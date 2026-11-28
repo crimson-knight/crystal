@@ -435,11 +435,20 @@ module Crystal::Mica::Encoding
     end
   end
 
-  # Shift_JIS (with the Windows extensions the Encoding Standard keeps).
+  # Shift_JIS (with the Windows extensions the Encoding Standard keeps),
+  # and CP932, which reads 0x80 as an error as glibc's iconv does.
   class ShiftJISDecoder < Decoder
     include LegacyByteLoop
 
     @leading = 0
+    # The largest byte read as the code point of the same value: 0x80 in
+    # Shift_JIS, 0x7F in CP932.
+    @last_direct_byte : Int32
+
+    def initialize(codec : Codec, error_mode : ErrorMode)
+      super(codec, error_mode)
+      @last_direct_byte = codec.cp932? ? 0x7F : 0x80
+    end
 
     private def idle? : Bool
       @leading == 0
@@ -469,7 +478,7 @@ module Crystal::Mica::Encoding
         restore(byte) if byte < 0x80
         return ERROR
       end
-      return byte if byte < 0x80 || byte == 0x80
+      return byte if byte <= @last_direct_byte
       return 0xFF61 - 0xA1 + byte if byte >= 0xA1 && byte <= 0xDF
       if (byte >= 0x81 && byte <= 0x9F) || (byte >= 0xE0 && byte <= 0xFC)
         @leading = byte

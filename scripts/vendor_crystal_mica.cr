@@ -28,8 +28,8 @@
 require "digest/sha256"
 require "file_utils"
 
-PINNED_COMMIT = "8a1bea29578049ffa52fcaa8f09362c9f5fdf0e1"
-PINNED_TREE   = "bb42dea60c0f96297446c48c07204859453cc594"
+PINNED_COMMIT = "ff889342c9d8ccee974096cf52236c6392cf0576"
+PINNED_TREE   = "ea1812176836f8832fc717fa0df5252eb2552ba2"
 
 # The parts of `Mica::Core` each component uses, in require order. The
 # encoding engine loads with `String`, before most of the standard library,

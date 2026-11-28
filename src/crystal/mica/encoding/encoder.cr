@@ -86,7 +86,7 @@ module Crystal::Mica::Encoding
         EUCJPEncoder.new(self, error_mode)
       when .iso2022_jp?
         ISO2022JPEncoder.new(self, error_mode)
-      when .shift_jis?
+      when .shift_jis?, .cp932?
         ShiftJISEncoder.new(self, error_mode)
       when .euckr?
         EUCKREncoder.new(self, error_mode)
@@ -645,15 +645,25 @@ module Crystal::Mica::Encoding
     end
   end
 
-  # Shift_JIS.
+  # Shift_JIS, and CP932 as glibc's iconv writes it.
   class ShiftJISEncoder < Encoder
     include EncoderLoop
 
+    # The largest code point written as the byte of the same value: U+0080
+    # in Shift_JIS, ASCII only in CP932.
+    @last_direct_code_point : Int32
+
+    def initialize(codec : Codec, error_mode : ErrorMode)
+      super(codec, error_mode)
+      @last_direct_code_point = codec.cp932? ? 0x7F : 0x80
+    end
+
     private def encode_code_point(code_point : Int32, output : Bytes, written : Int32) : Int32
-      if code_point <= 0x80
+      if code_point <= @last_direct_code_point
         output[written] = code_point.to_u8!
         return written + 1
       end
+      return encode_cp932_extension(code_point, output, written) if @codec.cp932? && cp932_extension?(code_point)
       if code_point == 0x00A5
         output[written] = 0x5C_u8
         return written + 1
@@ -677,6 +687,37 @@ module Crystal::Mica::Encoding
       output[written] = (leading + (leading < 0x1F ? 0x81 : 0xC1)).to_u8!
       output[written + 1] = (trailing + (trailing < 0x3F ? 0x40 : 0x41)).to_u8!
       written + 2
+    end
+
+    # Returns true when CP932 writes *code_point* other than Shift_JIS
+    # does: U+0080 (an error), the user-defined area, or one of glibc's
+    # encode-only mappings.
+    private def cp932_extension?(code_point : Int32) : Bool
+      code_point == 0x80 || (code_point >= 0xE000 && code_point <= 0xE757) || Tables.cp932_one_way_bytes(code_point) >= 0
+    end
+
+    private def encode_cp932_extension(code_point : Int32, output : Bytes, written : Int32) : Int32
+      if code_point >= 0xE000 && code_point <= 0xE757
+        # The decoder's user-defined rule, inverted: pointer 8836 on.
+        pointer = code_point - 0xE000 + 8836
+        leading = pointer // 188
+        trailing = pointer % 188
+        output[written] = (leading + 0xC1).to_u8!
+        output[written + 1] = (trailing + (trailing < 0x3F ? 0x40 : 0x41)).to_u8!
+        return written + 2
+      end
+      bytes = Tables.cp932_one_way_bytes(code_point)
+      if bytes < 0
+        @unmappable = code_point
+        return written
+      end
+      if bytes > 0xFF
+        output[written] = (bytes >> 8).to_u8!
+        output[written + 1] = (bytes & 0xFF).to_u8!
+        return written + 2
+      end
+      output[written] = bytes.to_u8!
+      written + 1
     end
   end
 

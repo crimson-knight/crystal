@@ -6,6 +6,7 @@ require "./tables/iso_2022_jp_katakana"
 require "./tables/euc_kr"
 require "./tables/gb18030"
 require "./tables/big5"
+require "./tables/glibc"
 
 # Lookups over the generated index tables (scripts/generate_encoding_tables.rb).
 # Every table is a read-only `Slice.literal`; nothing here allocates.
@@ -135,12 +136,21 @@ module Crystal::Mica::Encoding::Tables
     GB18030_RANGE_POINTERS.unsafe_fetch(index).to_i32 + code_point - GB18030_RANGE_CODE_POINTS.unsafe_fetch(index).to_i32
   end
 
-  # Index single-byte for a legacy single-byte *codec*: 128 code points
-  # for bytes 0x80 to 0xFF, 0 for none.
+  # Returns the bytes CP932 writes *code_point* as by one of glibc's
+  # encode-only mappings (one byte, or leading << 8 | trailing), or -1.
+  def self.cp932_one_way_bytes(code_point : Int32) : Int32
+    found = CP932_ONE_WAY_CODE_POINTS.bsearch_index { |candidate| candidate >= code_point }
+    return -1 unless found && CP932_ONE_WAY_CODE_POINTS.unsafe_fetch(found).to_i32 == code_point
+    CP932_ONE_WAY_BYTES.unsafe_fetch(found).to_i32
+  end
+
+  # Index single-byte for a legacy single-byte *codec* (or glibc's table
+  # for CP874 and MACCYRILLIC): 128 code points for bytes 0x80 to 0xFF, 0
+  # for none.
   def self.single_byte(codec : Codec) : Slice(UInt16)
     {% begin %}
       case codec
-      {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic) %}
+      {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic CP874 MacCyrillic) %}
         when Codec::{{ member.id }} then {{ member.upcase.id }}
       {% end %}
       when Codec::ISO8859_8_I    then ISO8859_8
@@ -153,7 +163,7 @@ module Crystal::Mica::Encoding::Tables
     {% end %}
   end
 
-  {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic) %}
+  {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic CP874 MacCyrillic) %}
     @@{{ member.downcase.id }}_reverse : ReverseTable? = nil
   {% end %}
 
@@ -163,7 +173,7 @@ module Crystal::Mica::Encoding::Tables
   def self.single_byte_reverse(codec : Codec) : ReverseTable?
     {% begin %}
       case codec
-      {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic) %}
+      {% for member in %w(IBM866 ISO8859_2 ISO8859_3 ISO8859_4 ISO8859_5 ISO8859_6 ISO8859_7 ISO8859_8 ISO8859_10 ISO8859_13 ISO8859_14 ISO8859_15 ISO8859_16 KOI8_R KOI8_U Macintosh Windows874 Windows1250 Windows1251 Windows1252 Windows1253 Windows1254 Windows1255 Windows1256 Windows1257 Windows1258 XMacCyrillic CP874 MacCyrillic) %}
         when Codec::{{ member.id }} then @@{{ member.downcase.id }}_reverse ||= ReverseTable.new({{ member.upcase.id }})
       {% end %}
       when Codec::ISO8859_8_I then @@iso8859_8_reverse ||= ReverseTable.new(ISO8859_8)
