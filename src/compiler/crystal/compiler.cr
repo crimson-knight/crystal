@@ -2149,6 +2149,9 @@ module Crystal
       units.each do |unit|
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
+        unit.list_of_partition_seconds.each_with_index do |(optimize_seconds, emit_seconds), index|
+          puts "   partition #{index}: optimized in #{optimize_seconds.round(2)} s, emitted in #{emit_seconds.round(2)} s"
+        end
       end
 
       if @link_skipped
@@ -3211,6 +3214,7 @@ module Crystal
           decided_by_bitcode_hash: decided_by_bitcode_hash?,
           partition_count: @compiled_partitions ? @part_count : 0,
           reused_partition_count: reused_partition_count,
+          list_of_partition_seconds: @list_of_partition_seconds,
         )
       end
 
@@ -3558,12 +3562,14 @@ module Crystal
         raise_unsplittable_module unless partitioned
         @compiled_partitions = true
         @reused_partition_count = list_of_partitions.count(&.reused?)
+        @list_of_partition_seconds = list_of_partitions.map { |partition| {partition.optimize_seconds, partition.emit_seconds} }
       end
 
       # How many partitions of the last compilation of this unit kept the
       # object of an earlier build (see `#compile_partitions_to_objects`).
       getter reused_partition_count = 0
       @compiled_partitions = false
+      @list_of_partition_seconds = [] of {Float64, Float64}
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the
@@ -3577,8 +3583,7 @@ module Crystal
           end
         end
         File.delete?(partition.record_name)
-        optimize_module partition.llvm_mod
-        partition.optimized = true
+        optimize_partition(partition)
         partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
       end
 
@@ -3601,16 +3606,22 @@ module Crystal
         end
 
         File.delete?(partition.record_name)
-        unless partition.optimized?
-          optimize_module llvm_module
-          partition.optimized = true
-        end
+        optimize_partition(partition) unless partition.optimized?
+        started_at = Time.instant
         drop_promotions_unused_by(llvm_module, names_the_others_use.to_a)
         emit_object llvm_module, partition.object_name
+        partition.emit_seconds = (Time.instant - started_at).total_seconds
         if bitcode_hash = partition.bitcode_hash
           PartitionObjectRecord.write(partition.record_name, bitcode_hash, partition.list_of_referenced_names.not_nil!,
             list_of_exports, partition.object_name)
         end
+      end
+
+      private def optimize_partition(partition : ReleasePartition) : Nil
+        started_at = Time.instant
+        optimize_module partition.llvm_mod
+        partition.optimized = true
+        partition.optimize_seconds = (Time.instant - started_at).total_seconds
       end
 
       # One partition of a unit split by `#compile_partitions_to_objects`:
@@ -3632,6 +3643,9 @@ module Crystal
         property list_of_referenced_names : Array(String)?
         property? optimized = false
         property? reused = false
+        # The seconds the partition's optimization and emission took.
+        property optimize_seconds = 0.0
+        property emit_seconds = 0.0
         property failure : Exception?
         @context : LLVM::Context?
         @llvm_mod : LLVM::Module?
