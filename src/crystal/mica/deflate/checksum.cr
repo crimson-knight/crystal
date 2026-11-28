@@ -48,8 +48,14 @@ module Crystal::Mica::Deflate
       # For a stream of *bytes* bytes: four 256-entry tables that move a
       # CRC register past that many bytes (multiply it by x^(8 * bytes)
       # modulo the polynomial), one table per byte of the register.
-      private def self.shift_tables(bytes : Int32) : StaticArray(UInt32, 1024)
-        tables = StaticArray(UInt32, 1024).new(0_u32)
+      #
+      # The tables are a `Slice` rather than a `StaticArray`: a 4 KiB
+      # `StaticArray` returned by value is moved one element at a time in
+      # the IR, a basic block of thousands of instructions in this method
+      # and in the constants' initializers that took seconds of instruction
+      # selection in every release build.
+      private def self.shift_tables(bytes : Int32) : Slice(UInt32)
+        tables = Slice(UInt32).new(1024, 0_u32)
         32.times do |bit|
           value = 1_u32 << bit
           (bytes // 8).times { value = crc32x(value, 0_u64) }
