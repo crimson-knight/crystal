@@ -597,7 +597,10 @@ describe "Compiler#release_partitions?" do
       # Calls across partitions keep some functions from being inlined and
       # removed, so the partitioned build defines more; only a few functions
       # of the whole-module build are inlined away instead.
-      (list_of_whole_functions - list_of_partitioned_functions).size.should be <= list_of_whole_functions.size // 20
+      list_of_inlined_away = list_of_whole_functions - list_of_partitioned_functions
+      unless list_of_inlined_away.size <= list_of_whole_functions.size // 20
+        fail "#{list_of_inlined_away.size} of #{list_of_whole_functions.size} functions of the whole-module build are missing: #{list_of_inlined_away.first(40).join(", ")}"
+      end
       list_of_partitioned_functions.size.should be <= list_of_whole_functions.size * 13 // 10
     end
   end
