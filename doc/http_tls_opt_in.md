@@ -40,10 +40,20 @@ and so on). A buffer of the wrong size given to `#final(dst)` raises
 `ArgumentError`, as before.
 
 Speed, as `Digest::X.digest(message)` against OpenSSL's EVP digest of the same
-name (what `Digest::X` ran on before): equal on 1 MiB messages, where both run
-the same processor instructions, and faster on short ones, which do not pay
-for OpenSSL's context allocation and lookup. The measured table is in the
-pull request that made the change.
+name (what `Digest::X` ran on before), measured for crimson-knight/crystal#110:
+
+| Chip family | 64 B and 1 KiB | 1 MiB |
+|---|---|---|
+| Apple M4, macOS (OpenSSL 4.1.0) | 1.1 to 3.9 times | 1.00 to 1.07 times |
+| Apple M4 and Neoverse, Linux aarch64 (OpenSSL 3.0.13) | 1.5 to 6.6 times | 1.00 to 1.34 times |
+| AMD Zen 4 (EPYC 9V45, 9V74), x86-64 | faster | 1.00 to 1.06 times |
+| AMD Zen 3 (EPYC 7763), x86-64 | faster | MD5, SHA-1 and SHA-256 1.00 to 1.06 times; SHA-384 and SHA-512 0.98 times |
+| Intel Xeon 6975P-C and Platinum 8573C, x86-64 | faster | SHA-1 0.99 times; the others 1.00 to 1.09 times |
+
+Short messages are faster everywhere because they do not pay for OpenSSL's
+context allocation and lookup. At 1 MiB both run the same processor SHA
+instructions where the chip has them. The two cases under 1.00 are tracked
+in amberframework/beryl#52.
 
 ## HTTP::Server TLS
 

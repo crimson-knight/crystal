@@ -112,9 +112,6 @@ module Crystal::Beryl::Crypto
   pinsrd $$3, 16(%r8), %xmm2
   pshufd $$0x1b, %xmm1, %xmm1
   movdqa (%rax), %xmm8
-1:
-  movdqa %xmm1, %xmm9
-  movdqa %xmm2, %xmm10
   movdqu (%r9), %xmm4
   movdqu 16(%r9), %xmm5
   movdqu 32(%r9), %xmm6
@@ -123,6 +120,9 @@ module Crystal::Beryl::Crypto
   pshufb %xmm8, %xmm5
   pshufb %xmm8, %xmm6
   pshufb %xmm8, %xmm7
+1:
+  movdqa %xmm1, %xmm9
+  movdqa %xmm2, %xmm10
 " %}
       {% for quad in 0...20 %}
         {% words = 4 + quad % 4 %}
@@ -144,11 +144,15 @@ module Crystal::Beryl::Crypto
         {% if quad >= 2 && quad <= 17 %}
           {% template = template + "  pxor %xmm#{words}, %xmm#{4 + (quad + 2) % 4}\n" %}
         {% end %}
+        {% if quad == 16 %}
+          {% template = template + "  lea 64(%r9), %r11\n  dec %r10\n  cmovnz %r11, %r9\n" %}
+        {% end %}
+        {% if quad >= 16 %}
+          {% template = template + "  movdqu #{(quad - 16) * 16}(%r9), %xmm#{words}\n  pshufb %xmm8, %xmm#{words}\n" %}
+        {% end %}
       {% end %}
       {% template = template + "  sha1nexte %xmm10, %xmm2
   paddd %xmm9, %xmm1
-  add $$64, %r9
-  dec %r10
   jnz 1b
   pshufd $$0x1b, %xmm1, %xmm1
   movdqu %xmm1, (%r8)
@@ -160,7 +164,7 @@ module Crystal::Beryl::Crypto
   .quad 0x0001020304050607
 9:
 " %}
-      asm({{ template }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
+      asm({{ template }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
     end
 
     # SHA-512 (also SHA-384 and SHA-512/256), in the layout of OpenSSL's
