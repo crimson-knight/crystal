@@ -4,7 +4,8 @@ require "digest/sha256"
 
 # The check `scripts/vendor_into.rb --check` runs in Beryl's repository: every
 # file of the vendored copy matches the sha256 its manifest pins, and no file
-# is there without a pin. Change Beryl in its own repository and vendor it
+# anywhere under the vendor directory is there without a pin (the manifest
+# itself is the one exemption). Change Beryl in its own repository and vendor it
 # again; an edit made here fails this spec.
 private struct VendoredFile
   include JSON::Serializable
@@ -43,10 +44,10 @@ describe "the vendored Beryl" do
 
   it "holds no file without a pin" do
     list_of_pinned_paths = manifest.list_of_files.map(&.path)
-    list_of_present_paths = Dir.glob(File.join(VENDOR_DIRECTORY, "beryl", "**", "*"))
+    list_of_present_paths = Dir.glob(File.join(VENDOR_DIRECTORY, "**", "*"), match: :dot_files)
       .select { |path| File.file?(path) }
-      .map { |path| Path[path].relative_to(VENDOR_DIRECTORY).to_s }
-    list_of_present_paths << "beryl.cr"
+      .map { |path| Path[path].relative_to(VENDOR_DIRECTORY).to_posix.to_s }
+      .reject { |path| path == "BERYL_VENDORED.json" }
     (list_of_present_paths - list_of_pinned_paths).should eq [] of String
   end
 end

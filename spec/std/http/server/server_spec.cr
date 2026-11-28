@@ -333,7 +333,7 @@ describe HTTP::Server do
             client_context.add_options(OpenSSL::SSL::Options::NO_TLS_V1_3)
             run_server(server) do
               TCPSocket.open(address.address, address.port) do |socket|
-                expect_raises(OpenSSL::SSL::Error) do
+                expect_raises(OpenSSL::SSL::Error, /protocol version/) do
                   OpenSSL::SSL::Socket::Client.new(socket, client_context)
                 end
               end
