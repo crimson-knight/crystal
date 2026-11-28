@@ -1,0 +1,40 @@
+name: parallel O3 release partitions on Linux (temporary)
+on: [push]
+permissions: {}
+jobs:
+  specs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: crystallang/crystal@sha256:34ac3d5dd5098f85790b800c046f2a6d7fc292193a706d7a3f1acc5f004b94c3
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: crimson-knight/crystal
+          ref: 7961769a3cb9b85b79d24818eb5d99932d3e5ede
+          persist-credentials: false
+      - name: Environment
+        run: |
+          uname -m; crystal --version; llvm-config --version || true; nproc; free -g
+      - name: Build the compiler at the PR head
+        run: make crystal
+      - name: Release units, island and partition specs
+        run: bin/crystal spec -Dwithout_interpreter spec/compiler/codegen/release_units_spec.cr
+      - name: Debug spec (the 105 invariant)
+        if: always()
+        run: bin/crystal spec -Dwithout_interpreter spec/compiler/codegen/debug_spec.cr
+      - name: Std specs in release mode (partitioned)
+        if: always()
+        run: |
+          status=0
+          for set in spec/std/regex_spec.cr spec/std/yaml/ spec/std/big/ spec/std/json/ "spec/std/string_spec.cr spec/std/hash_spec.cr"; do
+            echo "== $set"
+            bin/crystal spec --release --stats $set > /tmp/out.txt 2>&1 || status=1
+            grep -E "examples|release partitions|Error|BUG" /tmp/out.txt | tail -4
+          done
+          exit $status
