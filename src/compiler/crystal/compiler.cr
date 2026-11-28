@@ -199,10 +199,12 @@ module Crystal
     property? single_module = false
 
     # The most parts an optimized single-module build (`--release`) is split
-    # into for machine code emission, each part emitted on its own thread; the
-    # build uses at most `n_threads` parts. With 1 the module is emitted as one
-    # object file. The module is optimized as a whole before the split, so the
-    # optimized program is the same whatever the number of parts.
+    # into, each part emitted on its own thread. With 1 the module is emitted
+    # as one object file. An `O3` build is split into this many release
+    # partitions before it is optimized (see `#release_partitions?`), shared
+    # by `n_threads` threads; otherwise the module is optimized as a whole and
+    # then split into at most `n_threads` parts for emission, so the optimized
+    # program is the same whatever the number of parts.
     property release_units : Int32 = 8
 
     # The namespaces whose functions an optimized build split into parts
@@ -1065,7 +1067,8 @@ module Crystal
     # one only for an optimized single-module build of an executable or shared
     # library for this host on macOS or Linux, where every part's object goes
     # straight to the linker, and only when LLVM can split the module and
-    # compile the parts on several threads; at most `n_threads`.
+    # compile the parts on several threads; at most `n_threads` unless the
+    # build is partitioned (see `#release_partitions?`).
     private def release_parts_for(program, is_single_module, llvm_modules) : Int32
       return 1 unless is_single_module && llvm_modules.size == 1
       return 1 if @optimization_mode.o0? || @cross_compile || !@emit_targets.none?
