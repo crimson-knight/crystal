@@ -4,6 +4,7 @@ require "digest/sha1"
 
 describe Digest::SHA1 do
   it_acts_as_digest_algorithm Digest::SHA1
+  it_acts_as_block_hash_function Digest::SHA1, "SHA1", 64
 
   [
     {"", "da39a3ee5e6b4b0d3255bfef95601890afd80709", "2jmj7l5rSw0yVb/vlWAYkK/YBwk="},

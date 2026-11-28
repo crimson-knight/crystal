@@ -1,7 +1,11 @@
 require "./digest"
-require "openssl/digest"
+require "./block_hash_compatibility"
+require "crystal/vendor/beryl/crypto/compatibility/secure_hash_algorithm_1"
 
-# Implements the SHA1 digest algorithm.
+# Implements the SHA-1 digest algorithm (FIPS 180-4).
+#
+# The hash runs on Beryl's implementation, written in Crystal, with the
+# processor's SHA-1 instructions where it has them; it links no C library.
 #
 # NOTE: To use `SHA1`, you must explicitly import it with `require "digest/sha1"`
 #
@@ -9,18 +13,11 @@ require "openssl/digest"
 # used in security-related components, like password hashing. For passwords, see
 # `Crypto::Bcrypt::Password`. For a generic cryptographic hash, use SHA-256 via
 # `Digest::SHA256`.
-class Digest::SHA1 < ::OpenSSL::Digest
-  extend ClassMethods
+class Digest::SHA1 < ::Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1
+  include BlockHashCompatibility
 
-  def initialize
-    super("SHA1")
-  end
-
-  protected def initialize(ctx : LibCrypto::EVP_MD_CTX)
-    super("SHA1", ctx)
-  end
-
-  def dup
-    self.class.new(dup_ctx)
+  # Returns the name of the algorithm, as `OpenSSL::Digest#name` does.
+  def name : String
+    "SHA1"
   end
 end

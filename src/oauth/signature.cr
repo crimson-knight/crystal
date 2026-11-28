@@ -19,7 +19,7 @@ struct OAuth::Signature
 
   def compute(request : HTTP::Request, tls, ts : String, nonce : String) : String
     base_string = base_string(request, tls, ts, nonce)
-    Base64.strict_encode(OpenSSL::HMAC.digest :sha1, key, base_string)
+    Base64.strict_encode(::Crystal::Beryl::Crypto::V1::HMAC(::Digest::SHA1).authenticate(base_string, key: key))
   end
 
   def authorization_header(request : HTTP::Request, tls, ts : String, nonce : String) : String

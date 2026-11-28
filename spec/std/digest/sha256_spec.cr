@@ -4,6 +4,7 @@ require "digest/sha256"
 
 describe Digest::SHA256 do
   it_acts_as_digest_algorithm Digest::SHA256
+  it_acts_as_block_hash_function Digest::SHA256, "SHA256", 64
 
   [
     {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="},
