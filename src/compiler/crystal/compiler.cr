@@ -1077,6 +1077,12 @@ module Crystal
         return 1 unless LLVM.multithreaded?
       {% end %}
 
+      # Release partitions are optimized and emitted by fibers that share the
+      # threads, so their number is not bound by `n_threads`: with more
+      # partitions than threads, a thread that finishes early (on a
+      # performance core) takes the next one.
+      return @release_units.clamp(1..) if @release_partitions && @optimization_mode.o3?
+
       @release_units.clamp(1..@n_threads.clamp(1..))
     end
 
@@ -2149,8 +2155,10 @@ module Crystal
       units.each do |unit|
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
-        unit.list_of_partition_seconds.each_with_index do |(optimize_seconds, emit_seconds), index|
-          puts "   partition #{index}: optimized in #{optimize_seconds.round(2)} s, emitted in #{emit_seconds.round(2)} s"
+        puts "   split in #{unit.partition_split_seconds.round(2)} s"
+        unit.list_of_partition_seconds.each_with_index do |(optimize_seconds, emit_seconds, received_seconds, finished_seconds), index|
+          puts "   partition #{index}: received at #{received_seconds.round(2)} s, optimized in #{optimize_seconds.round(2)} s, " \
+               "emitted in #{emit_seconds.round(2)} s, done at #{finished_seconds.round(2)} s"
         end
       end
 
@@ -3215,6 +3223,7 @@ module Crystal
           partition_count: @compiled_partitions ? @part_count : 0,
           reused_partition_count: reused_partition_count,
           list_of_partition_seconds: @list_of_partition_seconds,
+          partition_split_seconds: @partition_split_seconds,
         )
       end
 
@@ -3504,6 +3513,8 @@ module Crystal
         end
 
         partitioned = false
+        split_started_at = Time.instant
+        list_of_partitions.each(&.started_at = split_started_at)
         {% if flag?(:without_mt) %}
           begin
             partitioned = llvm_mod.partition_to_bitcode(@part_count, Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
@@ -3511,6 +3522,7 @@ module Crystal
               list_of_partitions[index].load(bitcode)
             end
             raise_unsplittable_module unless partitioned
+            @partition_split_seconds = (Time.instant - split_started_at).total_seconds
             release_partitioned_module
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
@@ -3540,6 +3552,7 @@ module Crystal
               rescue ex
                 partition.failure = ex
               ensure
+                partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
                 partition.dispose
               end
             end
@@ -3550,6 +3563,7 @@ module Crystal
               Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
               list_of_partitions[index].bitcode_channel.send(bitcode)
             end
+            @partition_split_seconds = (Time.instant - split_started_at).total_seconds
             release_partitioned_module if partitioned
           ensure
             list_of_partitions.each(&.bitcode_channel.close)
@@ -3563,7 +3577,9 @@ module Crystal
         raise_unsplittable_module unless partitioned
         @compiled_partitions = true
         @reused_partition_count = list_of_partitions.count(&.reused?)
-        @list_of_partition_seconds = list_of_partitions.map { |partition| {partition.optimize_seconds, partition.emit_seconds} }
+        @list_of_partition_seconds = list_of_partitions.map do |partition|
+          {partition.optimize_seconds, partition.emit_seconds, partition.received_seconds, partition.finished_seconds}
+        end
       end
 
       # Frees the unit's module once it is split into partitions, which hold
@@ -3579,7 +3595,8 @@ module Crystal
       # object of an earlier build (see `#compile_partitions_to_objects`).
       getter reused_partition_count = 0
       @compiled_partitions = false
-      @list_of_partition_seconds = [] of {Float64, Float64}
+      @list_of_partition_seconds = [] of {Float64, Float64, Float64, Float64}
+      @partition_split_seconds = 0.0
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the
@@ -3654,9 +3671,14 @@ module Crystal
         property list_of_referenced_names : Array(String)?
         property? optimized = false
         property? reused = false
-        # The seconds the partition's optimization and emission took.
+        # The seconds the partition's optimization and emission took, and
+        # when (counted from the start of the split) its bitcode arrived and
+        # its object was done.
         property optimize_seconds = 0.0
         property emit_seconds = 0.0
+        property received_seconds = 0.0
+        property finished_seconds = 0.0
+        property started_at = Time.instant
         property failure : Exception?
         @context : LLVM::Context?
         @llvm_mod : LLVM::Module?
@@ -3666,6 +3688,7 @@ module Crystal
 
         # Parses the partition's *bitcode*, which it disposes of.
         def load(bitcode : LLVM::MemoryBuffer) : Nil
+          @received_seconds = (Time.instant - @started_at).total_seconds
           @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
