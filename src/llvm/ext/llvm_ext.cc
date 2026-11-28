@@ -3,9 +3,12 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSet.h>
+#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <cmath>
 #include <llvm/MC/MCAsmInfo.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/CommandLine.h>
@@ -21,6 +24,8 @@
 #include <llvm-c/TargetMachine.h>
 
 using namespace llvm;
+
+typedef struct LLVMOpaqueExtPartitionPlan *LLVMExtPartitionPlanRef;
 
 #define LLVM_VERSION_GE(major, minor) \
   (LLVM_VERSION_MAJOR > (major) || LLVM_VERSION_MAJOR == (major) && LLVM_VERSION_MINOR >= (minor))
@@ -182,6 +187,53 @@ void LLVMExtForEachDirectCallee(const Function &function, Callback &&callback) {
         if (Function *callee = call->getCalledFunction())
           callback(callee);
 }
+
+// The number of instructions of `function` that are likely to remain once it
+// is optimized: unoptimized Crystal code keeps every local variable in a stack
+// slot, so its allocas, the loads and stores of those slots, and debug and
+// lifetime intrinsics, which `mem2reg` and `SROA` remove, are not counted. A
+// better measure of a function's size after optimization (what the inliner
+// weighs) than its instruction count.
+unsigned LLVMExtEstimatedOptimizedSize(const Function &function) {
+  unsigned size = 0;
+  for (const BasicBlock &block : function)
+    for (const Instruction &instruction : block) {
+      if (isa<AllocaInst>(instruction) || isa<DbgInfoIntrinsic>(instruction) ||
+          instruction.isLifetimeStartOrEnd())
+        continue;
+      if (auto *load = dyn_cast<LoadInst>(&instruction))
+        if (isa<AllocaInst>(load->getPointerOperand()->stripPointerCasts()))
+          continue;
+      if (auto *store = dyn_cast<StoreInst>(&instruction))
+        if (isa<AllocaInst>(store->getPointerOperand()->stripPointerCasts()))
+          continue;
+      size += 1;
+    }
+  return std::max(size, 1u);
+}
+
+// A module split into parts by `LLVMExtPlanModulePartitions`: its bitcode,
+// written once after the promotion, and for each part what it keeps of it.
+struct PartitionPlan {
+  // A function's or variable's role in a part.
+  enum Role : uint8_t {
+    // Defined in another part, and declared here if this part uses it.
+    Drop,
+    // Defined in this part.
+    Home,
+    // Copied from another part as `available_externally`.
+    Import,
+    // Copied from another part as `internal` when only called directly.
+    ImportLocally,
+  };
+
+  SmallString<0> bitcode;
+  // Per part, by position in the module's list of functions (variables).
+  std::vector<std::vector<uint8_t>> list_of_function_roles;
+  std::vector<std::vector<uint8_t>> list_of_variable_roles;
+  // Per part, the local definitions of its own that were promoted.
+  std::vector<std::vector<std::string>> list_of_promotion_names;
+};
 #endif
 
 } // namespace
@@ -742,9 +794,10 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 #endif
 }
 
-// Split an unoptimized module into `parts` modules that can each be optimized
-// and emitted on a thread of their own, and hand each one to `callback` as
-// bitcode, in partition order.
+// Plan the split of an unoptimized module into `parts` modules that can each
+// be optimized and emitted on a thread of their own, promote what crosses the
+// parts, and write the module's bitcode once: each part is then read from it
+// by `LLVMExtPartitionPlanPartBitcode`, on any thread, all at the same time.
 //
 // The functions are first grouped into clusters: a function joins the cluster
 // of its callers when every use of it is a direct call from that one cluster
@@ -760,36 +813,41 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // other parts' bitcode stays the same and their objects can be reused.
 //
 // So that inlining across the parts keeps the hot paths fast, each part also
-// gets `available_externally` copies of the functions of other parts that its
-// functions call directly and that have at most `import_instruction_limit`
-// instructions (or are always inlined), followed `import_depth` levels deep,
-// and of the constant global variables its code reads. A global variable
+// gets copies of the functions of other parts that its functions call
+// directly and that have at most `import_instruction_limit` instructions
+// (counted by `LLVMExtEstimatedOptimizedSize`), or at most
+// `wider_import_instruction_limit` for a call that passes a constant number,
+// or are always inlined; followed `import_depth` levels deep, the limits
+// scaled by `import_limit_decay` at each level; and `available_externally`
+// copies of the constant global variables its code reads. A copy of at most
+// `local_import_instruction_limit` instructions that the part only calls
+// directly is `internal` (see `LLVMExtPartitionPlanPartBitcode`) and is not
+// promoted for that part; other copies are `available_externally`. A global
+// variable
 // lives in the one part whose functions use it, or in part 0 when several do
 // (or another variable's initializer names it). Functions that cannot move
 // (in a comdat, named by an alias, unnamed) and aliases and ifuncs stay in
-// part 0. Every function and variable keeps exactly one real definition, in
-// its home part.
+// part 0. Every function and variable keeps exactly one exported
+// definition, in its home part.
 //
 // Every definition that one part refers to in another is promoted the way
 // `LLVMExtSplitModuleToBitcode` promotes local definitions, and each part
 // records the local definitions of its own that were promoted (see
 // `LLVMExtInternalizeUnreferencedPromotions`). The module itself is changed
-// by the promotion and is not a part: the caller disposes of it. The callback
-// owns the buffer it receives and must dispose of it; it must not unwind (it
-// is called from C++).
+// by the promotion and is not a part: the caller disposes of it (the plan
+// does not refer to it) and of the plan (`LLVMExtDisposePartitionPlan`).
 //
-// Returns the number of parts handed to `callback` (always `parts`), or 0
-// without changing the module when `parts` is less than 2 or
+// Returns null without changing the module when `parts` is less than 2 or
 // `LLVMExtModuleCanBeSplit` is false for the module.
-unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
-                                         double cluster_share,
-                                         unsigned import_instruction_limit,
-                                         unsigned import_depth,
-                                         void (*callback)(void *data, unsigned index,
-                                                          LLVMMemoryBufferRef buffer),
-                                         void *data) {
+LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned parts,
+                                                    double cluster_share,
+                                                    unsigned import_instruction_limit,
+                                                    unsigned import_depth,
+                                                    unsigned local_import_instruction_limit,
+                                                    unsigned wider_import_instruction_limit,
+                                                    double import_limit_decay) {
   if (parts < 2 || !LLVMExtModuleCanBeSplit(M))
-    return 0;
+    return nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
 
@@ -813,7 +871,7 @@ unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
     }
   unsigned function_count = list_of_functions.size();
   if (function_count == 0)
-    return 0;
+    return nullptr;
 
   // Clusters, as a union-find forest over the function numbers. A root's
   // weight is its cluster's instruction count; a pinned cluster holds a
@@ -966,34 +1024,100 @@ unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
       home_of_value[&variable] = entry->second;
   }
 
+  // The size by which a copy is chosen: what is likely to remain of the
+  // function once it is optimized.
+  std::vector<unsigned> import_size(function_count);
+  for (unsigned number = 0; number < function_count; ++number)
+    import_size[number] = LLVMExtEstimatedOptimizedSize(*list_of_functions[number]);
   auto weight_of = [&](const Function &function) -> uint64_t {
-    return instruction_count[number_of_function.lookup(&function)];
+    return import_size[number_of_function.lookup(&function)];
   };
   // Each part's copies of the small functions it calls in other parts, and
   // of the constants its code reads in other parts; and everything its code
   // refers to.
-  auto can_import = [&](const Function &function) {
-    return can_move(function) && !function.hasFnAttribute(Attribute::NoInline) &&
-           (weight_of(function) <= import_instruction_limit ||
-            function.hasFnAttribute(Attribute::AlwaysInline));
+  // A call that passes a constant integer or float lets the inliner fold
+  // the branches of the callee that depend on it (`io << '.'` keeps only the
+  // ASCII path of `Char#to_s`), so such a callee is copied up to the larger
+  // `wider_import_instruction_limit`.
+  // A call that passes a constant number lets the inliner fold the
+  // branches of the callee that depend on it (`io << '.'` keeps only the
+  // ASCII path of `Char#to_s`), so such a callee is copied up to the larger
+  // `wider_import_instruction_limit`.
+  // Each level of calls below the part's own functions copies functions of
+  // `import_limit_decay` times the size of the level above, as ThinLTO's
+  // importer does: long chains of tiny wrappers are followed, large callees
+  // of copies are not.
+  auto can_import = [&](const Function &function, bool is_wider, unsigned depth) {
+    if (!can_move(function) || function.hasFnAttribute(Attribute::NoInline))
+      return false;
+    double scale = std::pow(import_limit_decay, depth);
+    double size = weight_of(function);
+    return size <= import_instruction_limit * scale ||
+           (is_wider && size <= wider_import_instruction_limit * scale) ||
+           function.hasFnAttribute(Attribute::AlwaysInline);
   };
+  // Which parameters of each function some call passes a constant number,
+  // directly or through a parameter of its caller that is one (`IO#<<(Char)`
+  // passes on the constant character it was given): a mask of the first 64.
+  std::vector<uint64_t> constant_parameters(function_count);
+  auto mask_of_constant_arguments = [&](const CallBase &call) {
+    uint64_t mask = 0;
+    uint64_t caller_mask = constant_parameters[number_of_function.lookup(call.getFunction())];
+    for (unsigned position = 0; position < std::min<unsigned>(call.arg_size(), 64); ++position) {
+      Value *argument = call.getArgOperand(position);
+      bool is_constant = isa<ConstantInt>(argument) || isa<ConstantFP>(argument);
+      if (auto *parameter = dyn_cast<Argument>(argument))
+        is_constant = parameter->getArgNo() < 64 && (caller_mask >> parameter->getArgNo()) & 1;
+      if (is_constant)
+        mask |= uint64_t(1) << position;
+    }
+    return mask;
+  };
+  {
+    std::vector<unsigned> worklist(function_count);
+    for (unsigned number = 0; number < function_count; ++number)
+      worklist[number] = function_count - 1 - number;
+    while (!worklist.empty()) {
+      unsigned number = worklist.back();
+      worklist.pop_back();
+      for (BasicBlock &block : *list_of_functions[number])
+        for (Instruction &instruction : block) {
+          auto *call = dyn_cast<CallBase>(&instruction);
+          Function *callee = call ? call->getCalledFunction() : nullptr;
+          if (!callee || callee->isDeclaration())
+            continue;
+          unsigned callee_number = number_of_function.lookup(callee);
+          uint64_t mask = constant_parameters[callee_number] | mask_of_constant_arguments(*call);
+          if (mask != constant_parameters[callee_number]) {
+            constant_parameters[callee_number] = mask;
+            worklist.push_back(callee_number);
+          }
+        }
+    }
+  }
+  auto passes_constant = [&](const CallBase &call) { return mask_of_constant_arguments(call) != 0; };
   std::vector<SmallPtrSet<Function *, 32>> imports_of_part(parts);
   std::vector<SmallPtrSet<GlobalVariable *, 32>> imported_constants_of_part(parts);
   std::vector<SmallPtrSet<GlobalValue *, 32>> references_of_part(parts);
+  std::vector<SmallPtrSet<Function *, 32>> local_imports_of_part(parts);
   for (unsigned part = 0; part < parts; ++part) {
     auto &imports = imports_of_part[part];
     SmallVector<Function *, 256> level(members_of_part[part].begin(), members_of_part[part].end());
     for (unsigned depth = 0; depth <= import_depth && !level.empty(); ++depth) {
       SmallVector<Function *, 256> next_level;
       for (Function *caller : level)
-        LLVMExtForEachDirectCallee(*caller, [&](Function *callee) {
-          // A copy calls functions of any other part, and they are copied
-          // in turn; the part's own functions are already there.
-          if (callee->isDeclaration() || home_of(callee) == part || !can_import(*callee) ||
-              !imports.insert(callee).second)
-            return;
-          next_level.push_back(callee);
-        });
+        for (BasicBlock &block : *caller)
+          for (Instruction &instruction : block) {
+            auto *call = dyn_cast<CallBase>(&instruction);
+            Function *callee = call ? call->getCalledFunction() : nullptr;
+            // A copy calls functions of any other part, and they are copied
+            // in turn; the part's own functions are already there.
+            if (!callee || callee->isDeclaration() || home_of(callee) == part ||
+                !can_import(*callee, passes_constant(*call), depth) ||
+                !imports.insert(callee).second)
+              continue;
+            next_level.push_back(callee);
+          }
       level = std::move(next_level);
     }
 
@@ -1037,6 +1161,32 @@ unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
           variable_worklist.push_back(referenced_variable);
       });
     }
+
+    // A copy that the part's code only calls directly becomes local to the
+    // part (see `LLVMExtPartitionPlanPartBitcode`) when it is small: the
+    // part then needs no exported definition of it, so
+    // its home part can keep it local too, as the whole module does.
+    auto is_in_part = [&](const Function *function) {
+      return home_of(function) == part || imports.contains(const_cast<Function *>(function));
+    };
+    auto &local_imports = local_imports_of_part[part];
+    for (Function *function : imports) {
+      if (weight_of(*function) > local_import_instruction_limit)
+        continue;
+      bool is_only_called_directly = llvm::all_of(function->uses(), [&](const Use &use) {
+        auto *instruction = dyn_cast<Instruction>(use.getUser());
+        if (!instruction)
+          return false;
+        if (!is_in_part(instruction->getFunction()))
+          return true;
+        auto *call = dyn_cast<CallBase>(instruction);
+        return call && call->isCallee(&use);
+      });
+      if (is_only_called_directly)
+        local_imports.insert(function);
+    }
+    for (Function *function : local_imports)
+      references.erase(function);
   }
 
   // Promote every definition a part refers to in another part, in module
@@ -1077,50 +1227,207 @@ unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
     if (crosses_parts(ifunc))
       promote(ifunc);
 
-  auto erase_unused_declarations = [](Module &target) {
-    for (Function &function : make_early_inc_range(target))
-      if (function.isDeclaration() && function.use_empty())
-        function.eraseFromParent();
-    for (GlobalVariable &variable : make_early_inc_range(target.globals()))
-      if (variable.isDeclaration() && variable.use_empty())
-        variable.eraseFromParent();
-  };
-
-  unsigned index = 0;
+  // What each part keeps of the promoted module: by position in the
+  // module's lists of functions and variables, which its bitcode keeps.
+  auto *plan = new PartitionPlan();
+  plan->list_of_function_roles.assign(parts, std::vector<uint8_t>());
+  plan->list_of_variable_roles.assign(parts, std::vector<uint8_t>());
+  plan->list_of_promotion_names.assign(parts, std::vector<std::string>());
   for (unsigned part = 0; part < parts; ++part) {
-    auto &imports = imports_of_part[part];
-    auto &imported_constants = imported_constants_of_part[part];
-    ValueToValueMapTy value_map;
-    std::unique_ptr<Module> part_module = CloneModule(module, value_map, [&](const GlobalValue *value) {
-      if (auto *function = dyn_cast<Function>(value))
-        return home_of(function) == part || imports.contains(const_cast<Function *>(function));
-      if (auto *variable = dyn_cast<GlobalVariable>(value))
-        return home_of(variable) == part ||
-               imported_constants.contains(const_cast<GlobalVariable *>(variable));
-      // Aliases and ifuncs live in part 0.
-      return part == 0;
-    });
-    for (Function *function : imports)
-      cast<GlobalValue>(value_map[function])->setLinkage(GlobalValue::AvailableExternallyLinkage);
-    for (GlobalVariable *variable : imported_constants)
-      cast<GlobalValue>(value_map[variable])->setLinkage(GlobalValue::AvailableExternallyLinkage);
-    erase_unused_declarations(*part_module);
-    SmallVector<GlobalValue *, 0> list_of_promotions;
+    auto &function_roles = plan->list_of_function_roles[part];
+    function_roles.reserve(module.size());
+    for (Function &function : module) {
+      uint8_t role = PartitionPlan::Drop;
+      if (!function.isDeclaration()) {
+        if (home_of(&function) == part)
+          role = PartitionPlan::Home;
+        else if (local_imports_of_part[part].contains(&function))
+          role = PartitionPlan::ImportLocally;
+        else if (imports_of_part[part].contains(&function))
+          role = PartitionPlan::Import;
+      }
+      function_roles.push_back(role);
+    }
+    auto &variable_roles = plan->list_of_variable_roles[part];
+    variable_roles.reserve(module.global_size());
+    for (GlobalVariable &variable : module.globals()) {
+      uint8_t role = PartitionPlan::Drop;
+      if (!variable.isDeclaration()) {
+        if (home_of(&variable) == part)
+          role = PartitionPlan::Home;
+        else if (imported_constants_of_part[part].contains(&variable))
+          role = PartitionPlan::Import;
+      }
+      variable_roles.push_back(role);
+    }
     for (GlobalValue *value : promotions_of_part[part])
-      list_of_promotions.push_back(cast<GlobalValue>(value_map[value]));
-    LLVMExtRecordPromotions(*part_module, list_of_promotions);
-
-    SmallString<0> bitcode;
-    raw_svector_ostream stream(bitcode);
-    WriteBitcodeToFile(*part_module, stream);
-    part_module.reset();
-    auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
-                                                 "crystal-release-partition");
-    callback(data, index++, wrap(buffer.release()));
+      plan->list_of_promotion_names[part].push_back(value->getName().str());
   }
-  return index;
+
+  // The module is written once; each part reads only its own functions'
+  // bodies from it (see `LLVMExtPartitionPlanPartBitcode`).
+  raw_svector_ostream stream(plan->bitcode);
+  WriteBitcodeToFile(module, stream);
+  return reinterpret_cast<LLVMExtPartitionPlanRef>(plan);
+#else
+  return nullptr;
+#endif
+}
+
+// The bitcode of part `index` of a module planned by
+// `LLVMExtPlanModulePartitions`. It reads the promoted module's bitcode into
+// an LLVM context of its own, materializing only the bodies of the part's
+// functions and of the functions it copies, so it can run on any thread, at
+// the same time as the other parts. What the part does not keep becomes a
+// declaration (a function or variable defined in another part) or is
+// removed (one it does not use).
+//
+// A copy the plan chose to make local (small, and every use of it in the part
+// a direct call) becomes `internal`: as in the whole module, the inliner and the
+// interprocedural passes then see a local function all of whose calls they
+// know, and an address taken in another part stays the one real definition's.
+// Other copies are `available_externally`.
+//
+// Returns null and sets `*error_message` (to be freed with
+// `LLVMDisposeMessage`) when the bitcode cannot be read.
+LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, unsigned index,
+                                                    char **error_message) {
+#if LLVM_VERSION_MAJOR >= 17
+  const PartitionPlan &plan = *reinterpret_cast<const PartitionPlan *>(P);
+  *error_message = nullptr;
+  auto fail = [&](Error error) -> LLVMMemoryBufferRef {
+    *error_message = strdup(toString(std::move(error)).c_str());
+    return nullptr;
+  };
+  if (index >= plan.list_of_function_roles.size())
+    return fail(createStringError(inconvertibleErrorCode(), "no such release partition"));
+
+  LLVMContext context;
+  Expected<std::unique_ptr<Module>> module_or_error = getLazyBitcodeModule(
+      MemoryBufferRef(StringRef(plan.bitcode.data(), plan.bitcode.size()), "crystal-release-partitions"),
+      context, /* ShouldLazyLoadMetadata */ true);
+  if (!module_or_error)
+    return fail(module_or_error.takeError());
+  Module &module = **module_or_error;
+
+  const auto &function_roles = plan.list_of_function_roles[index];
+  const auto &variable_roles = plan.list_of_variable_roles[index];
+  if (module.size() != function_roles.size() || module.global_size() != variable_roles.size())
+    return fail(createStringError(inconvertibleErrorCode(),
+                                  "release partition bitcode lists other values than its plan"));
+
+  unsigned position = 0;
+  for (Function &function : module) {
+    uint8_t role = function_roles[position++];
+    if (function.isDeclaration())
+      continue;
+    if (role == PartitionPlan::Drop) {
+      function.deleteBody();
+      function.setComdat(nullptr);
+    } else if (Error error = function.materialize()) {
+      return fail(std::move(error));
+    }
+  }
+  position = 0;
+  for (GlobalVariable &variable : module.globals()) {
+    uint8_t role = variable_roles[position++];
+    if (variable.isDeclaration())
+      continue;
+    if (role == PartitionPlan::Drop) {
+      variable.setInitializer(nullptr);
+      variable.setLinkage(GlobalValue::ExternalLinkage);
+      variable.setComdat(nullptr);
+    } else if (role == PartitionPlan::Import) {
+      variable.setLinkage(GlobalValue::AvailableExternallyLinkage);
+    }
+  }
+  // Aliases and ifuncs live in part 0; the other parts declare what they
+  // name (an alias cannot refer to another object).
+  if (index != 0) {
+    auto replace_by_declaration = [&](GlobalValue &value) {
+      GlobalValue *declaration;
+      if (auto *function_type = dyn_cast<FunctionType>(value.getValueType()))
+        declaration = Function::Create(function_type, GlobalValue::ExternalLinkage,
+                                       value.getAddressSpace(), "", &module);
+      else
+        declaration = new GlobalVariable(module, value.getValueType(), false,
+                                         GlobalValue::ExternalLinkage, nullptr, "", nullptr,
+                                         value.getThreadLocalMode(), value.getAddressSpace());
+      declaration->takeName(&value);
+      value.replaceAllUsesWith(declaration);
+    };
+    for (GlobalAlias &alias : make_early_inc_range(module.aliases())) {
+      replace_by_declaration(alias);
+      alias.eraseFromParent();
+    }
+    for (GlobalIFunc &ifunc : make_early_inc_range(module.ifuncs())) {
+      replace_by_declaration(ifunc);
+      ifunc.eraseFromParent();
+    }
+  }
+  if (Error error = module.materializeAll())
+    return fail(std::move(error));
+
+  auto is_only_called_directly = [](const Function &function) {
+    return llvm::all_of(function.uses(), [](const Use &use) {
+      auto *call = dyn_cast<CallBase>(use.getUser());
+      return call && call->isCallee(&use);
+    });
+  };
+  position = 0;
+  for (Function &function : module) {
+    uint8_t role = function_roles[position++];
+    if (role == PartitionPlan::ImportLocally) {
+      // The plan found only direct calls to it in this part, and exports
+      // no definition of it for this part.
+      if (!is_only_called_directly(function))
+        return fail(createStringError(inconvertibleErrorCode(),
+                                      "a local copy in a release partition is used other than by calls"));
+      function.setLinkage(GlobalValue::InternalLinkage);
+      function.setVisibility(GlobalValue::DefaultVisibility);
+      function.setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    } else if (role == PartitionPlan::Import) {
+      function.setLinkage(GlobalValue::AvailableExternallyLinkage);
+    }
+  }
+
+  for (Function &function : make_early_inc_range(module))
+    if (function.isDeclaration() && function.use_empty())
+      function.eraseFromParent();
+  for (GlobalVariable &variable : make_early_inc_range(module.globals()))
+    if (variable.isDeclaration() && variable.use_empty())
+      variable.eraseFromParent();
+
+  SmallVector<GlobalValue *, 0> list_of_promotions;
+  for (const std::string &name : plan.list_of_promotion_names[index])
+    if (GlobalValue *value = module.getNamedValue(name))
+      list_of_promotions.push_back(value);
+  LLVMExtRecordPromotions(module, list_of_promotions);
+
+  SmallString<0> bitcode;
+  raw_svector_ostream stream(bitcode);
+  WriteBitcodeToFile(module, stream);
+  auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
+                                               "crystal-release-partition");
+  return wrap(buffer.release());
+#else
+  *error_message = strdup("release partitions need LLVM 17 or later");
+  return nullptr;
+#endif
+}
+
+// The number of parts of a plan made by `LLVMExtPlanModulePartitions`.
+unsigned LLVMExtPartitionPlanPartCount(LLVMExtPartitionPlanRef P) {
+#if LLVM_VERSION_MAJOR >= 17
+  return reinterpret_cast<const PartitionPlan *>(P)->list_of_function_roles.size();
 #else
   return 0;
+#endif
+}
+
+void LLVMExtDisposePartitionPlan(LLVMExtPartitionPlanRef P) {
+#if LLVM_VERSION_MAJOR >= 17
+  delete reinterpret_cast<PartitionPlan *>(P);
 #endif
 }
 

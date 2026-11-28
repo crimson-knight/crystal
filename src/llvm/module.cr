@@ -160,40 +160,41 @@ class LLVM::Module
     MemoryBuffer.new(buffer) unless buffer.null?
   end
 
-  # Splits this unoptimized module into *parts* modules that can each be
-  # optimized and compiled on a thread of their own, and yields each part's
-  # index and bitcode, in order. The receiver owns the buffer: it parses it
-  # into a context of its own and disposes of it.
+  # Plans the split of this unoptimized module into *parts* modules that can
+  # each be optimized and compiled on a thread of their own, and returns the
+  # plan, which holds this module's bitcode: `PartitionPlan#part_bitcode`
+  # then reads each part from it, on any thread, all at the same time.
   #
   # A function stays in the part of its callers when they are all in one
   # part (as long as that cluster of functions stays within *cluster_share*
   # of the instructions per part), so the inliner still sees every call to
   # it. The clusters are cut, in name order, into parts of about
   # the same size, so an edit changes few parts. Each part also gets
-  # `available_externally` copies of the small functions (at most
-  # *import_instruction_limit* instructions, followed *import_depth* levels
-  # deep) it calls in other parts and of the constants it reads, so inlining
-  # across the parts is kept. Every definition one part refers to in another
-  # is promoted the way `#split_to_bitcode` promotes local definitions, and
-  # each part records its promotions (see
+  # copies of the small functions it calls in other parts (at most
+  # *import_instruction_limit* instructions, not counting the stack slots of
+  # local variables, or *wider_import_instruction_limit* for a call that
+  # passes a constant number), followed *import_depth* levels deep with the
+  # limits scaled by *import_limit_decay* at each level, and
+  # `available_externally` copies of the constants it reads, so inlining
+  # across the parts is kept. A copy of at most
+  # *local_import_instruction_limit* instructions that the part only calls
+  # directly is `internal`, as the function is in the whole module, and the
+  # part needs no exported definition of it; other copies are
+  # `available_externally`. Every definition one part refers to
+  # in another is promoted the way `#split_to_bitcode` promotes local
+  # definitions, and each part records its promotions (see
   # `#internalize_unreferenced_promotions`).
   #
-  # This module is changed by the promotion and is not one of the parts:
-  # the caller disposes of it afterwards. Returns `false`, yielding nothing
-  # and leaving the module unchanged, when *parts* is less than 2 or
-  # `#can_be_split?` is false. An exception raised by the block is re-raised
-  # once the split is over; later parts are disposed of.
-  def partition_to_bitcode(parts : Int32, cluster_share : Float64, import_instruction_limit : Int32,
-                           import_depth : Int32, &block : Int32, MemoryBuffer ->) : Bool
-    handoff = SplitHandoff.new(block)
-    produced = LibLLVMExt.partition_module_to_bitcode(self, parts, cluster_share,
-      import_instruction_limit, import_depth, ->(data, index, buffer) {
-      Box(SplitHandoff).unbox(data).receive(index.to_i32, MemoryBuffer.new(buffer))
-    }, Box.box(handoff))
-    if failure = handoff.failure
-      raise failure
-    end
-    produced > 0
+  # This module is changed by the promotion and the plan does not refer to
+  # it: the caller may dispose of it at once. Returns `nil`, leaving the
+  # module unchanged, when *parts* is less than 2 or `#can_be_split?` is
+  # false.
+  def plan_partitions(parts : Int32, *, cluster_share : Float64, import_instruction_limit : Int32,
+                      import_depth : Int32, local_import_instruction_limit : Int32,
+                      wider_import_instruction_limit : Int32, import_limit_decay : Float64) : PartitionPlan?
+    plan = LibLLVMExt.plan_module_partitions(self, parts, cluster_share, import_instruction_limit,
+      import_depth, local_import_instruction_limit, wider_import_instruction_limit, import_limit_decay)
+    PartitionPlan.new(plan) unless plan.null?
   end
 
   # The names of the functions and global variables this module declares and
@@ -208,7 +209,7 @@ class LLVM::Module
   end
 
   # The names of the definitions that `#split_off_island_to_bitcode` or
-  # `#partition_to_bitcode` promoted in this module and recorded (until
+  # `#plan_partitions` promoted in this module and recorded (until
   # `#internalize_unreferenced_promotions` removes the record).
   def list_of_recorded_promotion_names : Array(String)
     list_of_names = [] of String
@@ -220,7 +221,7 @@ class LLVM::Module
   end
 
   # Makes local again (internal, default visibility) each definition that
-  # `#split_off_island_to_bitcode` or `#partition_to_bitcode` promoted in
+  # `#split_off_island_to_bitcode` or `#plan_partitions` promoted in
   # this module and that is not named in *list_of_referenced_names*, the
   # declarations the other modules of the split still use once optimized. A pass such as `globaldce` can
   # then remove the ones this module no longer uses either.

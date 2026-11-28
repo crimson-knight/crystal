@@ -46,12 +46,19 @@ lib LibLLVMExt
   fun split_off_island_to_bitcode = LLVMExtSplitOffIslandToBitcode(m : LibLLVM::ModuleRef, prefixes : Char**, prefix_count : UInt,
                                                                    import_instruction_limit : UInt,
                                                                    import_depth : UInt) : LibLLVM::MemoryBufferRef
-  fun partition_module_to_bitcode = LLVMExtPartitionModuleToBitcode(m : LibLLVM::ModuleRef, parts : UInt,
-                                                                    cluster_share : LibC::Double,
-                                                                    import_instruction_limit : UInt,
-                                                                    import_depth : UInt,
-                                                                    callback : (Void*, UInt, LibLLVM::MemoryBufferRef ->),
-                                                                    data : Void*) : UInt
+  type PartitionPlanRef = Void*
+
+  fun plan_module_partitions = LLVMExtPlanModulePartitions(m : LibLLVM::ModuleRef, parts : UInt,
+                                                           cluster_share : LibC::Double,
+                                                           import_instruction_limit : UInt,
+                                                           import_depth : UInt,
+                                                           local_import_instruction_limit : UInt,
+                                                           wider_import_instruction_limit : UInt,
+                                                           import_limit_decay : LibC::Double) : PartitionPlanRef
+  fun partition_plan_part_bitcode = LLVMExtPartitionPlanPartBitcode(plan : PartitionPlanRef, index : UInt,
+                                                                    error_message : Char**) : LibLLVM::MemoryBufferRef
+  fun partition_plan_part_count = LLVMExtPartitionPlanPartCount(plan : PartitionPlanRef) : UInt
+  fun dispose_partition_plan = LLVMExtDisposePartitionPlan(plan : PartitionPlanRef)
   fun for_each_referenced_declaration = LLVMExtForEachReferencedDeclaration(m : LibLLVM::ModuleRef,
                                                                             callback : (Void*, Char*, SizeT ->),
                                                                             data : Void*)
