@@ -3512,6 +3512,7 @@ module Crystal
               list_of_partitions[index].load(bitcode)
             end
             raise_unsplittable_module unless partitioned
+            release_partitioned_module
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           ensure
@@ -3550,6 +3551,7 @@ module Crystal
               Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
               list_of_partitions[index].bitcode_channel.send(bitcode)
             end
+            release_partitioned_module if partitioned
           ensure
             list_of_partitions.each(&.bitcode_channel.close)
             workers.wait
@@ -3563,6 +3565,15 @@ module Crystal
         @compiled_partitions = true
         @reused_partition_count = list_of_partitions.count(&.reused?)
         @list_of_partition_seconds = list_of_partitions.map { |partition| {partition.optimize_seconds, partition.emit_seconds} }
+      end
+
+      # Frees the unit's module once it is split into partitions, which hold
+      # the whole program from then on, unless `--ll` prints it afterwards.
+      private def release_partitioned_module : Nil
+        return if compiler.dump_ll?
+
+        dispose_module
+        @llvm_mod = nil
       end
 
       # How many partitions of the last compilation of this unit kept the
