@@ -87,3 +87,46 @@ def it_acts_as_digest_algorithm(type : T.class) forall T
     type.new.file(path).final.should eq(type.digest(File.read(path)))
   end
 end
+
+# The API `Digest::MD5`, `Digest::SHA1` and the SHA-2 classes kept from the
+# time they subclassed `OpenSSL::Digest`, and the behavior a streaming hash
+# owes across block boundaries.
+def it_acts_as_block_hash_function(type : T.class, name : String, block_size : Int32) forall T
+  it "#name is the algorithm's name" do
+    type.new.name.should eq(name)
+  end
+
+  it "#block_size is the size of the compression function's block" do
+    type.new.block_size.should eq(block_size)
+  end
+
+  it "#final raises ArgumentError for a buffer of the wrong size" do
+    digest = type.new
+    expect_raises(ArgumentError, "Incorrect data size: #{digest.digest_size + 1}, expected: #{digest.digest_size}") do
+      digest.final(Bytes.new(digest.digest_size + 1))
+    end
+  end
+
+  it "#reset after #final starts a new message" do
+    digest = type.new
+    digest.update("abc").final
+    digest.reset.update("abc").final.should eq(type.digest("abc"))
+  end
+
+  it "streams across every split of messages around the block size" do
+    message = Bytes.new(block_size * 3 + 1) { |index| (index &* 31 &+ 7).to_u8! }
+    (0..message.size).each do |length|
+      expected = type.digest(message[0, length])
+      {1, block_size - 1, block_size, block_size + 1}.each do |split|
+        digest = type.new
+        offset = 0
+        while offset < length
+          piece = Math.min(split, length - offset)
+          digest.update(message[offset, piece])
+          offset += piece
+        end
+        digest.final.should eq(expected)
+      end
+    end
+  end
+end

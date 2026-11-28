@@ -1,5 +1,4 @@
 require "./digest"
-require "openssl/digest"
 
 # Wraps an `IO` by calculating a specified `Digest` on read or write operations.
 #

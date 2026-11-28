@@ -1,7 +1,11 @@
 require "./digest"
-require "openssl/digest"
+require "./block_hash_compatibility"
+require "crystal/vendor/beryl/crypto/compatibility/message_digest_5"
 
-# Implements the MD5 digest algorithm.
+# Implements the MD5 digest algorithm (RFC 1321).
+#
+# The hash runs on Beryl's implementation, written in Crystal; it
+# links no C library.
 #
 # NOTE: To use `MD5`, you must explicitly import it with `require "digest/md5"`
 #
@@ -9,18 +13,11 @@ require "openssl/digest"
 # used in security-related components, like password hashing. For passwords, see
 # `Crypto::Bcrypt::Password`. For a generic cryptographic hash, use SHA-256 via
 # `Digest::SHA256`.
-class Digest::MD5 < ::OpenSSL::Digest
-  extend ClassMethods
+class Digest::MD5 < ::Crystal::Beryl::Crypto::Compatibility::MessageDigest5
+  include BlockHashCompatibility
 
-  def initialize
-    super("MD5")
-  end
-
-  protected def initialize(ctx : LibCrypto::EVP_MD_CTX)
-    super("MD5", ctx)
-  end
-
-  def dup
-    self.class.new(dup_ctx)
+  # Returns the name of the algorithm, as `OpenSSL::Digest#name` does.
+  def name : String
+    "MD5"
   end
 end

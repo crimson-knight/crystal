@@ -272,7 +272,7 @@ describe HTTP::Server do
 
         begin
           expect_raises(ArgumentError, "missing private key") { server.bind "tls://127.0.0.1:8081" }
-          expect_raises(OpenSSL::Error, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
+          expect_raises({{ flag?(:use_openssl) ? OpenSSL::Error : File::NotFoundError }}, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
           expect_raises(ArgumentError, "missing certificate") { server.bind "tls://127.0.0.1:8081?key=#{private_key}" }
         ensure
           server.close
@@ -300,9 +300,9 @@ describe HTTP::Server do
         context.response.close
       end
 
-      server_context, client_context = http_tls_context_pair
+      server_context, client_context = http_server_tls_context_pair
 
-      socket = OpenSSL::SSL::Server.new(TCPServer.new("127.0.0.1", 0), server_context)
+      socket = http_tls_server(TCPServer.new("127.0.0.1", 0), server_context)
       server.bind socket
       ip_address1 = server.bind_tls "127.0.0.1", 0, server_context
       ip_address2 = socket.local_address
@@ -378,7 +378,7 @@ describe HTTP::Server do
       context.response.close
     end
 
-    server_context, client_context = http_tls_context_pair
+    server_context, client_context = http_server_tls_context_pair
     address = server.bind_tls "localhost", server_context
 
     run_server(server) do |server_done|
@@ -416,7 +416,7 @@ describe HTTP::Server do
       context.response.print "ok"
     end
 
-    server_context, client_context = http_tls_context_pair
+    server_context, client_context = http_server_tls_context_pair
     address = server.bind_tls "localhost", server_context
 
     run_server(server) do
@@ -507,9 +507,9 @@ describe HTTP::Server do
         local_address = context.request.local_address
       end
 
-      server_context, client_context = http_tls_context_pair
+      server_context, client_context = http_server_tls_context_pair
 
-      socket = OpenSSL::SSL::Server.new(TCPServer.new("127.0.0.1", 0), server_context)
+      socket = http_tls_server(TCPServer.new("127.0.0.1", 0), server_context)
       server.bind socket
       ip_address1 = server.bind_tls "127.0.0.1", 0, server_context
 

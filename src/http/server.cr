@@ -78,13 +78,16 @@ require "log"
 #
 # * TCP socket: `#bind_tcp`, `#bind_unused_port`
 # * TCP socket with TLS/SSL: `#bind_tls`, defined once the program requires
-#   `openssl` or `http/server/tls` (see below)
+#   `http/server/tls`, `http` or `openssl` (see below)
 # * Unix socket `#bind_unix`
 #
-# TLS is opt-in: `require "http/server"` alone links no OpenSSL. Requiring
-# `openssl` (directly or through `http/client`, `http/web_socket` or `http`) or
-# `http/server/tls`, before or after `http/server`, adds `#bind_tls` and the
-# `tls://` scheme of `#bind`.
+# TLS is opt-in: `require "http/server"` alone links no TLS. Requiring
+# `http/server/tls` (directly or through `http`) or `openssl`, before or after
+# `http/server`, adds `#bind_tls` and the `tls://` scheme of `#bind`. TLS runs
+# on Beryl (TLS 1.3, written in Crystal; no OpenSSL is linked) and takes an
+# `HTTP::Server::TLSServerContext`; a program that requires `openssl` can also
+# pass an `OpenSSL::SSL::Context::Server`, and a `-Duse_openssl` build runs
+# TLS on OpenSSL for one release.
 #
 # `#bind(uri : URI)` and `#bind(uri : String)` parse socket configuration for
 # one of these types from an `URI`. This can be useful for injecting plain text
@@ -332,9 +335,7 @@ class HTTP::Server
       # Expanded when this method is instantiated, after every file is
       # required, so the order of `require "openssl"` does not matter.
       {% if HTTP::Server.has_method?(:bind_tls) %}
-        context = OpenSSL::SSL::Context::Server.from_hash(uri.query_params)
-
-        bind_tls(address, context)
+        bind_tls(address, HTTP::Server.tls_server_context(uri.query_params))
       {% else %}
         raise ArgumentError.new %(Unsupported socket type: #{uri.scheme} (TLS needs `require "http/server/tls"` or `require "openssl"`))
       {% end %}
@@ -448,25 +449,23 @@ class HTTP::Server
       io.sync = false
     end
 
-    {% if HTTP::Server.has_method?(:bind_tls) %}
-      if io.is_a?(OpenSSL::SSL::Socket::Server)
-        begin
-          io.accept
-        rescue ex
-          Log.debug(exception: ex) { "Error during SSL handshake" }
-          return
-        end
-      end
-    {% end %}
+    return unless tls_handshake_completed?(io)
 
     @processor.process(io)
   ensure
     {% begin %}
       begin
         io.close
-      rescue IO::Error{% if HTTP::Server.has_method?(:bind_tls) %} | OpenSSL::SSL::Error{% end %}
+      rescue IO::Error{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Error") %} | OpenSSL::SSL::Error{% end %}
       end
     {% end %}
+  end
+
+  # A connection that is not a TLS socket waiting for its handshake is ready
+  # as it is. `http/server/tls` (and `http/server/tls/openssl`) add the
+  # overloads for the TLS sockets they bind.
+  private def tls_handshake_completed?(io : IO) : Bool
+    true
   end
 
   # This method handles exceptions raised at `Socket#accept?`.

@@ -56,15 +56,15 @@ module Crystal
         debian_package: "libgmp-dev",
         way_without_it: %(On a 64-bit target, build without -Duse_gmp and without require "big/lib_gmp" to run the big numbers on pure Crystal, which needs no C library.)),
       "ssl" => KnownLibrary.new(
-        reason: %(the program uses TLS or OpenSSL (require "openssl", an HTTPS client or server)),
+        reason: %(the program requires "openssl" or was built with -Duse_openssl),
         homebrew_formula: "openssl@3",
         debian_package: "libssl-dev",
-        way_without_it: "A program built with -Dwithout_openssl links no OpenSSL and has no TLS."),
+        way_without_it: %(Build without -Duse_openssl and without require "openssl": HTTP::Client and HTTP::Server#bind_tls run on Beryl, which needs no C library.)),
       "crypto" => KnownLibrary.new(
-        reason: %(the program uses OpenSSL's libcrypto (TLS, or Digest::SHA256 and SHA512)),
+        reason: %(the program requires "openssl" (or a part of it, such as "openssl/hmac") or was built with -Duse_openssl),
         homebrew_formula: "openssl@3",
         debian_package: "libssl-dev",
-        way_without_it: "A program built with -Dwithout_openssl links no OpenSSL and has no TLS."),
+        way_without_it: %(Build without -Duse_openssl and without require "openssl": Digest, OAuth, OAuth2 and TLS run on Beryl, which needs no C library.)),
       "xml2" => KnownLibrary.new(
         reason: %(the program requires "xml"),
         homebrew_formula: "libxml2",

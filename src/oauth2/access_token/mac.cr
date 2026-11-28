@@ -1,5 +1,7 @@
 require "random/secure"
-require "openssl/hmac"
+require "digest/sha1"
+require "digest/sha256"
+require "crystal/vendor/beryl/crypto/v1/hash_based_message_authentication_code"
 require "base64"
 require "./access_token"
 
@@ -37,12 +39,12 @@ class OAuth2::AccessToken::Mac < OAuth2::AccessToken
   def self.signature(ts, nonce : String, method : String, uri : String, host : String, port : Int32 | String, ext : String, mac_algorithm : String, mac_key : String) : String
     normalized_request_string = "#{ts}\n#{nonce}\n#{method}\n#{uri}\n#{host}\n#{port}\n#{ext}\n"
 
-    digest = case mac_algorithm
-             when "hmac-sha-1"   then OpenSSL::Algorithm::SHA1
-             when "hmac-sha-256" then OpenSSL::Algorithm::SHA256
-             else                     raise "Unsupported algorithm: #{mac_algorithm}"
-             end
-    Base64.strict_encode OpenSSL::HMAC.digest(digest, mac_key, normalized_request_string)
+    mac = case mac_algorithm
+          when "hmac-sha-1"   then ::Crystal::Beryl::Crypto::V1::HMAC(::Digest::SHA1).authenticate(normalized_request_string, key: mac_key)
+          when "hmac-sha-256" then ::Crystal::Beryl::Crypto::V1::HMAC(::Digest::SHA256).authenticate(normalized_request_string, key: mac_key)
+          else                     raise "Unsupported algorithm: #{mac_algorithm}"
+          end
+    Base64.strict_encode mac
   end
 
   def to_json(json : JSON::Builder) : Nil

@@ -1,72 +1,109 @@
-# TLS in `HTTP::Server` is opt-in
+# TLS, digests and HMAC without OpenSSL (the default)
 
-`require "http/server"` links no OpenSSL. A server that never asks for TLS
-has no `libssl` or `libcrypto` in `otool -L` (or `ldd`) and imports no
-`SSL_`, `BIO_`, `ERR_` or `X509_` symbol:
+A program that requires `http`, `http/server`, `http/client`,
+`http/web_socket`, `digest`, `oauth`, `oauth2`, `uuid`, `crypto/bcrypt` or
+`random/secure` links no OpenSSL. There is no `libssl` or `libcrypto` in
+`otool -L` (or `ldd`), and the binary imports no `SSL_`, `BIO_`, `ERR_`,
+`EVP_` or `X509_` symbol:
 
 ```console
-$ crystal build server.cr          # require "http/server" only
-$ otool -L server                  # no libssl, no libcrypto
-$ nm -u server | grep -cE '_(SSL|BIO|ERR|X509)_'
+$ crystal build app.cr             # require "http", "digest", "oauth", ...
+$ otool -L app                     # or ldd: no libssl, no libcrypto
+$ nm -u app | grep -cE '_(SSL|BIO|ERR|EVP|X509)_'
 0
 ```
 
-## How a program gets TLS
+TLS (client and server) runs on Beryl (`src/crystal/vendor/beryl`,
+`Crystal::Beryl`), TLS 1.3 written in Crystal. The digests and HMAC run on
+Beryl's hash functions, which use the processor's SHA-1, SHA-256 and SHA-512
+instructions where it has them.
 
-`HTTP::Server#bind_tls` and the `tls://` scheme of `HTTP::Server#bind` live
-in `src/http/server/tls.cr`. A program gets them by requiring any of:
+`require "openssl"` still works and still binds the system OpenSSL, for
+programs that ask for it. `-Duse_openssl` puts `HTTP::Client`,
+`HTTP::WebSocket` and `HTTP::Server#bind_tls` back on OpenSSL for one
+release.
+
+## Digests
+
+`Digest::MD5`, `Digest::SHA1`, `Digest::SHA224`, `Digest::SHA256`,
+`Digest::SHA384` and `Digest::SHA512` subclass Beryl's hash functions
+(`Crystal::Beryl::Crypto::V1::SecureHashWith256BitDigest` and its siblings)
+instead of `OpenSSL::Digest`. `Crystal::Digest::MD5`, `SHA1` and `SHA256`,
+which the compiler uses, are aliases of the same classes, so each algorithm
+has one implementation.
+
+Kept: `.digest`, `.hexdigest`, `.base64digest` (with data or a block),
+`#update`, `#<<`, `#file`, `#final`, `#final(dst)`, `#hexfinal` (all three
+forms), `#reset`, `#dup`, `#digest_size`, `#block_size` and `#name` (`"SHA256"`
+and so on). A buffer of the wrong size given to `#final(dst)` raises
+`ArgumentError`, as before.
+
+Speed, as `Digest::X.digest(message)` against OpenSSL's EVP digest of the same
+name (what `Digest::X` ran on before): equal on 1 MiB messages, where both run
+the same processor instructions, and faster on short ones, which do not pay
+for OpenSSL's context allocation and lookup. The measured table is in the
+pull request that made the change.
+
+## HTTP::Server TLS
+
+`HTTP::Server#bind_tls` and the `tls://` scheme of `HTTP::Server#bind` live in
+`src/http/server/tls.cr`. They take an `HTTP::Server::TLSServerContext`,
+which is `Crystal::Beryl::TLS::Context::Server` (or
+`OpenSSL::SSL::Context::Server` in a `-Duse_openssl` build):
+
+```crystal
+require "http/server"
+require "http/server/tls"
+
+server = HTTP::Server.new { |context| context.response.print "ok" }
+context = HTTP::Server::TLSServerContext.new
+context.certificate_chain = "server.crt"
+context.private_key = "server.key"
+server.bind_tls "0.0.0.0", 8443, context
+```
+
+A program gets the listener by requiring any of:
 
 | Require | Gets the TLS listener |
 |---|---|
 | `http/server` | no |
-| `http/server/tls` | yes |
-| `openssl`, before or after `http/server` | yes |
-| `http/client`, `http/web_socket` or `http` (each requires `openssl`) | yes |
+| `http/server/tls` | yes, on Beryl |
+| `http` | yes, on Beryl |
+| `openssl`, before or after `http/server` | yes: Beryl, plus `bind_tls` for an `OpenSSL::SSL::Context::Server` |
 
-Both orders work: `http/server.cr` ends by requiring `./server/tls` when
-`OpenSSL::SSL::Server` is already defined, and `openssl.cr` ends by requiring
-`./http/server/tls` when `HTTP::Server#bind_tcp` is already defined. Inside
-`HTTP::Server`, the TLS handshake in `handle_client` and the `tls://` branch
-of `bind` are guarded by `{% if HTTP::Server.has_method?(:bind_tls) %}` in
-the method body, which the compiler expands after every file is required.
+`tls://host:port?key=...&cert=...` takes the parameters it took before:
+`key`, `cert`, `verify_mode` (`none`, `peer`, `force-peer`) and `ca` (a PEM
+file of the CAs that issue client certificates; a directory of CAs needs
+`-Duse_openssl`).
 
-## What still requires OpenSSL
+## OAuth and OAuth2
 
-- `HTTP::Client` requires `openssl`, so `HTTP::Client.get("https://...")`
-  works with `require "http/client"` alone, as before.
-- `HTTP::WebSocket` is split in two. `http/web_socket/core.cr` holds the
-  socket and protocol that a server needs, and `HTTP::WebSocketHandler`
-  requires only that, so a server that accepts WebSockets links no OpenSSL.
-  `http/web_socket/client.cr` holds the four constructors that open a
-  connection (`HTTP::WebSocket.new(uri)`, `.new(host, path, port, tls)` and
-  the two `Protocol.new` overloads); it requires `http/client`.
-  `require "http/web_socket"` requires both, as before.
-- `Digest::SHA1`, `Digest::SHA256`, `Digest::SHA512`, `Digest::MD5`,
-  `OpenSSL::HMAC`, `OpenSSL::Cipher` and `OAuth` still use OpenSSL.
+`OAuth::Signature` (HMAC-SHA1) and `OAuth2::AccessToken::Mac` (HMAC-SHA1 and
+HMAC-SHA256) compute their MACs with `Crystal::Beryl::Crypto::V1::HMAC`.
+Signatures are byte-for-byte the same.
 
 ## Compatibility for plain Crystal programs
 
 | Program | Before | Now |
 |---|---|---|
-| `require "http"` and anything it defines | works | works, unchanged |
-| `require "http/client"` with `https://` | works | works, unchanged |
-| `require "http/web_socket"`, `wss://` | works | works, unchanged |
-| `require "http/server"`, plain HTTP | links OpenSSL | links no OpenSSL |
-| `require "http/server"` and `bind_tls` or `bind("tls://...")`, nothing else requiring `openssl` | works | `bind_tls`: compile error `undefined method 'bind_tls'` (and `OpenSSL` undefined for the context); `bind("tls://...")`: raises `ArgumentError` at run time, naming `require "http/server/tls"`. Fix: add `require "http/server/tls"` (or `require "openssl"`) |
-| A program that names `OpenSSL::...` after `require "http/server"` only | works | `undefined constant OpenSSL`. Fix: `require "openssl"` |
-| `require "http/server"` and `HTTP::WebSocket.new(uri)` (client side) without `require "http/web_socket"` | works | `undefined method`. Fix: `require "http/web_socket"` |
-| `require "http/web_socket/protocol"` alone, then `Protocol.new(host, path, ...)` | works | require `http/web_socket` |
-| `require "mime/media_type"` and `HTTP::...` without requiring `http` | works: `mime/media_type.cr` required all of `http` though it uses none of it | `undefined constant HTTP`. Fix: require the `http` part the program uses. `mime/multipart` now requires the HTTP types it takes (`http/headers`, `http/request`, `http/client/response`) itself |
-| `-Dwithout_openssl` | no TLS | no TLS, unchanged |
+| `require "digest"` and `Digest::SHA256` (or MD5, SHA1, SHA512) | links libcrypto | links nothing; same digests |
+| Code that names `OpenSSL::...` after requiring only `digest`, `oauth` or `oauth2` | worked: they required parts of `openssl` | `undefined constant OpenSSL`. Fix: `require "openssl"` (or `"openssl/hmac"`) |
+| `Digest::SHA256.new.is_a?(OpenSSL::Digest)`, `#to_unsafe`, `#to_unsafe_md` | `true`, OpenSSL pointers | `false`; no OpenSSL pointers. Use `OpenSSL::Digest.new("SHA256")` for an EVP context |
+| `require "http"` and `bind_tls` with an `OpenSSL::SSL::Context::Server` | worked | add `require "openssl"`; or build the context as `HTTP::Server::TLSServerContext` |
+| `require "http"` and `bind("tls://...")` | OpenSSL server | Beryl server, TLS 1.3 only. `-Duse_openssl` keeps OpenSSL for one release |
+| `HTTP::Server` with TLS 1.2 clients | served | refused (TLS 1.3 only); `-Duse_openssl` for one release |
+| `require "http/server"`, plain HTTP | links no OpenSSL | unchanged |
+| `HTTP::WebSocket` split (`http/web_socket/core.cr` for servers, `http/web_socket/client.cr` for opening connections) | | unchanged |
 
 Shards that support stock Crystal and want a server without OpenSSL can
 require `http/server` (instead of `http`) and
-`http/server/handlers/websocket_handler` (instead of `http/web_socket`):
-both paths exist in every Crystal release, and on this fork they bring in
-no OpenSSL.
+`http/server/handlers/websocket_handler` (instead of `http/web_socket`).
 
-## Later
+## What still uses OpenSSL
 
-Beryl, the pure-Crystal cryptography library, could back TLS here once its
-TLS layer is ready; that would let `http/client` and `http/server/tls` link
-no OpenSSL either. Out of scope for this change.
+- `require "openssl"` and everything under `OpenSSL::` (`OpenSSL::Cipher`,
+  `OpenSSL::HMAC`, `OpenSSL::PKCS5`, `OpenSSL::Digest`, `OpenSSL::SSL`),
+  for programs that ask for them.
+- `-Duse_openssl` builds.
+- Windows: the system root store is read through OpenSSL
+  (`src/crystal/system/win32/crypto.cr`).

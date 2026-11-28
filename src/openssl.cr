@@ -169,4 +169,5 @@ require "./openssl/cipher"
 # program that requires `http/server` later gets it from the end of that file.
 {% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Server") && HTTP::Server.has_method?(:bind_tcp) %}
   require "./http/server/tls"
+  require "./http/server/tls/openssl"
 {% end %}
