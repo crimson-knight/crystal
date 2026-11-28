@@ -595,13 +595,17 @@ describe "Compiler#release_partitions?" do
       list_of_whole_functions = function_symbol_names(nm, whole_executable).select { |name| name.includes?("::") || name.includes?("#") }
       list_of_partitioned_functions.any?(&.includes?("Regex::Mica::")).should be_true
       # Calls across partitions keep some functions from being inlined and
-      # removed, so the partitioned build defines more; only a few functions
-      # of the whole-module build are inlined away instead.
+      # removed, so the partitioned build defines more, and the inliner of a
+      # smaller module inlines away some that the whole module keeps. How many
+      # depends on the LLVM version (on LLVM 20 and 21 for this program: up to
+      # 8% inlined away, up to a third more defined); these bounds catch a
+      # split that renames or drops functions wholesale. That the program
+      # behaves the same is checked above.
       list_of_inlined_away = list_of_whole_functions - list_of_partitioned_functions
-      unless list_of_inlined_away.size <= list_of_whole_functions.size // 20
+      unless list_of_inlined_away.size <= list_of_whole_functions.size // 8
         fail "#{list_of_inlined_away.size} of #{list_of_whole_functions.size} functions of the whole-module build are missing: #{list_of_inlined_away.first(40).join(", ")}"
       end
-      list_of_partitioned_functions.size.should be <= list_of_whole_functions.size * 13 // 10
+      list_of_partitioned_functions.size.should be <= list_of_whole_functions.size * 3 // 2
     end
   end
 end
