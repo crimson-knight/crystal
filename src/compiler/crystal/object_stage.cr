@@ -33,7 +33,14 @@ module Crystal
         # reading the cached bitcode.
         getter? decided_by_bitcode_hash : Bool = false
 
-        def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false)
+        # How many release partitions the unit was compiled as (see
+        # `Compiler#release_partitions?`), 0 for a unit that was not
+        # partitioned, and how many of them kept their earlier object.
+        getter partition_count : Int32 = 0
+        getter reused_partition_count : Int32 = 0
+
+        def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
+                       @partition_count = 0, @reused_partition_count = 0)
         end
       end
 

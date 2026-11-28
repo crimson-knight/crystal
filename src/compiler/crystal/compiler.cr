@@ -6,6 +6,7 @@ require "crystal/digest/sha256"
 require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
+require "./codegen/partition_object_record"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
 {% if flag?(:msvc) %}
@@ -226,7 +227,36 @@ module Crystal
     # while the rest of the program is optimized as a whole and split into
     # parts. With `false` (`--no-release-islands`) the whole program is
     # optimized as one module. The program behaves the same either way.
+    # Release partitions (see `#release_partitions?`) take the place of the
+    # island when they are on.
     property? release_islands : Bool = true
+
+    # If `true` (the default), an `O3` build that is split into parts (see
+    # `#release_units`) splits the unoptimized program module into that
+    # many partitions, and optimizes and emits each one on a thread of its
+    # own (see `LLVM::Module#partition_to_bitcode`). A function whose callers
+    # are all in one partition is kept with them, and each partition imports
+    # copies of the small functions it calls in the others, so inlining
+    # across the partitions is kept. An edited build reuses the object of
+    # every partition whose bitcode did not change. With `false`
+    # (`--no-release-partitions`) the program module is optimized as a whole
+    # (with the island of `#release_islands?`) and then split for emission.
+    property? release_partitions : Bool = true
+
+    # The most instructions of a cluster of functions (a function with the
+    # functions only it calls, and theirs) that a release partition keeps
+    # together, as a share of the program's instructions per partition: a
+    # cluster that would grow past it is cut, so no partition is much larger
+    # than the others.
+    RELEASE_PARTITION_CLUSTER_SHARE = 0.5
+
+    # The most instructions of a function that a release partition copies
+    # from another partition (as `available_externally`), so calls across
+    # partitions can still be inlined.
+    RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT = 64
+
+    # How many levels of calls below a copied function are copied too.
+    RELEASE_PARTITION_IMPORT_DEPTH = 2
 
     # The default of `#resident_ir_megabytes`. A program of 300 Grant models
     # (about 10 GB of IR) generates its IR in the same time with 256 MB in
@@ -862,6 +892,7 @@ module Crystal
         current_bc_flags += "|parts=#{release_parts}"
       end
       current_bc_flags += "|islands" if release_islands_for?(release_parts)
+      current_bc_flags += "|partitions" if release_partitions_for?(release_parts)
       current_bc_flags
     end
 
@@ -1050,9 +1081,17 @@ module Crystal
     end
 
     # Whether a build emitted as *part_count* parts splits off an island
-    # module (see `#release_islands?`): only an `O3` build in parts does.
+    # module (see `#release_islands?`): only an `O3` build in parts that
+    # is not partitioned (see `#release_partitions_for?`) does.
     protected def release_islands_for?(part_count : Int32) : Bool
-      @release_islands && part_count > 1 && @optimization_mode.o3?
+      @release_islands && !release_partitions_for?(part_count) && part_count > 1 && @optimization_mode.o3?
+    end
+
+    # Whether a build emitted as *part_count* parts is partitioned before
+    # it is optimized (see `#release_partitions?`): only an `O3` build in
+    # parts is.
+    protected def release_partitions_for?(part_count : Int32) : Bool
+      @release_partitions && part_count > 1 && @optimization_mode.o3?
     end
 
     private def with_file_lock(output_dir, &)
@@ -2105,6 +2144,11 @@ module Crystal
         if pool.largest_worker_peak_memory_bytes > 0
           puts " - largest peak memory of one worker process: #{pool.largest_worker_peak_memory_bytes // megabyte} MB"
         end
+      end
+
+      units.each do |unit|
+        next if unit.partition_count == 0
+        puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
       end
 
       if @link_skipped
@@ -3165,6 +3209,8 @@ module Crystal
           bitcode_name: "#{name}.bc",
           reused_previous_compilation: reused_previous_compilation?,
           decided_by_bitcode_hash: decided_by_bitcode_hash?,
+          partition_count: @compiled_partitions ? @part_count : 0,
+          reused_partition_count: reused_partition_count,
         )
       end
 
@@ -3280,10 +3326,17 @@ module Crystal
         # ones it was written for.
         File.delete?(hash_record_name)
         File.delete?(object_name)
-        object_names.each { |name| File.delete?(name) }
         if @original_name == "_main"
-          delete_part_objects_of_every_count
+          # A partition's object is kept for as long as its record (see
+          # `PartitionObjectRecord`) says what it was built from: the build
+          # reuses it when its partition did not change. Other flags make
+          # every object unusable.
+          keeps_partition_objects = partitions_before_optimizing? && !@bc_flags_changed
+          object_names.each { |name| File.delete?(name) } unless keeps_partition_objects
+          delete_part_objects_of_every_count(except: keeps_partition_objects ? @part_count : nil)
           File.delete?(island_object_name)
+        else
+          object_names.each { |name| File.delete?(name) }
         end
       end
 
@@ -3314,11 +3367,20 @@ module Crystal
         end
       end
 
-      private def delete_part_objects_of_every_count
+      # Deletes the part objects of the unit (and their partition records),
+      # whatever number of parts the build that left them had, except the
+      # ones of a build in *except* parts.
+      private def delete_part_objects_of_every_count(except : Int32? = nil)
         part_prefix = "#{@name}.p"
+        kept_suffix = except ? "of#{except}" : nil
         Dir.each_child(@output_dir) do |child|
-          next unless child.starts_with?(part_prefix) && child.ends_with?(@object_extension)
-          next unless child[part_prefix.size...-@object_extension.size].matches?(/\A\d+of\d+\z/)
+          next unless child.starts_with?(part_prefix)
+
+          extension = {@object_extension, PartitionObjectRecord::FILE_EXTENSION}.find { |suffix| child.ends_with?(suffix) }
+          next unless extension
+          part_label = child[part_prefix.size...-extension.size]
+          next unless part_label.matches?(/\A\d+of\d+\z/)
+          next if kept_suffix && part_label.ends_with?(kept_suffix)
 
           File.delete?(File.join(@output_dir, child))
         end
@@ -3330,6 +3392,8 @@ module Crystal
       # and is optimized and emitted on a thread of its own while the rest of
       # the module is optimized and split into parts.
       private def compile_parts_to_objects
+        return compile_partitions_to_objects if partitions_before_optimizing?
+
         if island_bitcode = split_off_island
           compile_parts_and_island_to_objects(island_bitcode)
         else
@@ -3414,6 +3478,183 @@ module Crystal
             raise failure
           end
         {% end %}
+      end
+
+      # Splits the unit's unoptimized module into `part_count` partitions
+      # (see `LLVM::Module#partition_to_bitcode`), then optimizes and emits
+      # each partition on a thread of its own, as soon as it is split off.
+      #
+      # The split promoted every definition one partition refers to in
+      # another. Once every partition is optimized, each one makes local again
+      # the promotions the others no longer use, and removes the ones it does
+      # not use itself (inlining removed most uses), so the program keeps about
+      # the functions of a whole-module build.
+      #
+      # A partition whose bitcode and whose exports (the promotions the others
+      # use) are the ones its object was built with keeps that object (see
+      # `PartitionObjectRecord`); it takes part in the exchange of names with
+      # the names it used when it was optimized.
+      private def compile_partitions_to_objects : Nil
+        list_of_part_object_names = object_names
+        list_of_partitions = Array.new(@part_count) do |index|
+          ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
+        end
+
+        partitioned = false
+        {% if flag?(:without_mt) %}
+          begin
+            partitioned = llvm_mod.partition_to_bitcode(@part_count, Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+              Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
+              list_of_partitions[index].load(bitcode)
+            end
+            raise_unsplittable_module unless partitioned
+            list_of_partitions.each { |partition| prepare_partition(partition) }
+            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
+          ensure
+            list_of_partitions.each(&.dispose)
+          end
+        {% else %}
+          everyone_prepared = WaitGroup.new(@part_count)
+          workers = WaitGroup.new
+          list_of_partitions.each do |partition|
+            workers.spawn do
+              prepared = false
+              begin
+                if bitcode = partition.bitcode_channel.receive?
+                  partition.load(bitcode)
+                  prepare_partition(partition)
+                  prepared = true
+                end
+              rescue ex
+                partition.failure = ex
+              ensure
+                everyone_prepared.done
+              end
+              everyone_prepared.wait
+              begin
+                finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
+              rescue ex
+                partition.failure = ex
+              ensure
+                partition.dispose
+              end
+            end
+          end
+
+          begin
+            partitioned = llvm_mod.partition_to_bitcode(@part_count, Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+              Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
+              list_of_partitions[index].bitcode_channel.send(bitcode)
+            end
+          ensure
+            list_of_partitions.each(&.bitcode_channel.close)
+            workers.wait
+          end
+        {% end %}
+
+        if failure = list_of_partitions.compact_map(&.failure).first?
+          raise failure
+        end
+        raise_unsplittable_module unless partitioned
+        @compiled_partitions = true
+        @reused_partition_count = list_of_partitions.count(&.reused?)
+      end
+
+      # How many partitions of the last compilation of this unit kept the
+      # object of an earlier build (see `#compile_partitions_to_objects`).
+      getter reused_partition_count = 0
+      @compiled_partitions = false
+
+      # Optimizes *partition*, unless its record says its object was built
+      # from the same bitcode: then the names the record lists stand for the
+      # ones its optimized module would use.
+      private def prepare_partition(partition : ReleasePartition) : Nil
+        if record = PartitionObjectRecord.read?(partition.record_name)
+          if record.describes?(partition.bitcode_hash, partition.object_name)
+            partition.reusable_record = record
+            partition.list_of_referenced_names = record.list_of_referenced_names
+            return
+          end
+        end
+        File.delete?(partition.record_name)
+        optimize_module partition.llvm_mod
+        partition.optimized = true
+        partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
+      end
+
+      # Keeps the earlier object of *partition* when the other partitions
+      # use the same of its promotions as then; otherwise optimizes it (if
+      # that is still to do), makes local the promotions the others do not
+      # use, and emits its object and its record.
+      private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
+        names_the_others_use = Set(String).new
+        list_of_partitions.each do |other_partition|
+          next if other_partition.same?(partition)
+          other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
+        end
+        llvm_module = partition.llvm_mod
+        list_of_exports = llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
+
+        if (record = partition.reusable_record) && record.list_of_exports == list_of_exports
+          partition.reused = true
+          return
+        end
+
+        File.delete?(partition.record_name)
+        unless partition.optimized?
+          optimize_module llvm_module
+          partition.optimized = true
+        end
+        drop_promotions_unused_by(llvm_module, names_the_others_use.to_a)
+        emit_object llvm_module, partition.object_name
+        if bitcode_hash = partition.bitcode_hash
+          PartitionObjectRecord.write(partition.record_name, bitcode_hash, partition.list_of_referenced_names.not_nil!,
+            list_of_exports, partition.object_name)
+        end
+      end
+
+      # One partition of a unit split by `#compile_partitions_to_objects`:
+      # its bitcode, parsed into an LLVM context of its own so that it can be
+      # optimized and emitted on any thread, and what the exchange of names
+      # with the other partitions needs.
+      private class ReleasePartition
+        getter index : Int32
+        getter object_name : String
+        getter record_name : String
+        # The split hands the partition's bitcode over through this channel.
+        getter bitcode_channel = Channel(LLVM::MemoryBuffer).new(1)
+        # The hash of the partition's unoptimized bitcode (`BitcodeHash.of_part`).
+        getter bitcode_hash : String?
+        # The record of an earlier build of this partition from the same
+        # bitcode, whose object may be kept.
+        property reusable_record : PartitionObjectRecord?
+        # The declarations the optimized partition uses.
+        property list_of_referenced_names : Array(String)?
+        property? optimized = false
+        property? reused = false
+        property failure : Exception?
+        @context : LLVM::Context?
+        @llvm_mod : LLVM::Module?
+
+        def initialize(@index : Int32, @object_name : String, @record_name : String)
+        end
+
+        # Parses the partition's *bitcode*, which it disposes of.
+        def load(bitcode : LLVM::MemoryBuffer) : Nil
+          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
+          context = @context = LLVM::Context.new
+          @llvm_mod = IslandModule.parse(bitcode, context)
+        end
+
+        def llvm_mod : LLVM::Module
+          @llvm_mod || raise "BUG: release partition #{@index} was not loaded"
+        end
+
+        def dispose : Nil
+          @context.try(&.dispose)
+          @context = nil
+          @llvm_mod = nil
+        end
       end
 
       # The island module of a unit in parts, parsed into an LLVM context of
@@ -3648,6 +3889,18 @@ module Crystal
       # Whether this unit splits off an island module before it is optimized.
       private def splits_off_island? : Bool
         compiler.release_islands_for?(@part_count)
+      end
+
+      # Whether this unit is split into partitions before it is optimized
+      # (see `Compiler#release_partitions?`).
+      private def partitions_before_optimizing? : Bool
+        compiler.release_partitions_for?(@part_count)
+      end
+
+      # The record of what the object of partition *index* was built from
+      # (see `PartitionObjectRecord`).
+      private def partition_record_name(index : Int32) : String
+        Crystal.relative_filename("#{@output_dir}/#{@name}.p#{index}of#{@part_count}#{PartitionObjectRecord::FILE_EXTENSION}")
       end
 
       def object_names : Array(String)
