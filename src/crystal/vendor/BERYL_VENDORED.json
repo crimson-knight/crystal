@@ -1,6 +1,6 @@
 {
   "source": "https://github.com/amberframework/beryl",
-  "commit": "8bfd2656c16185150d42d6efe2345b7c175ea4d8",
+  "commit": "cc0948fd41b9026ceed2a60e601b8e3088d9a6f2",
   "namespace": "Crystal::Beryl",
   "made_by": "scripts/vendor_into.rb",
   "note": "A pinned copy. Change Beryl in its own repository, then run the script again; edits made here fail the check.",
@@ -592,8 +592,8 @@
     },
     {
       "path": "beryl/version.cr",
-      "sha256": "7ea25df1210184f6bafe96f14624d3fe34edbcc29aad9dd84d8655aa23b4535b",
-      "source_sha256": "36e6395aa2fe864ac8b8bec85a728e619d087fd09c8c0eaffd39694ea245246e"
+      "sha256": "ce8f8052a208403c4a9b940963115e7ac9f17fd1bd9bb47e1d48de623e0ddc36",
+      "source_sha256": "39a9be975608ad4a8a441949adafde4729c587e9d18fcf637551f883039e5ac8"
     }
   ]
 }
