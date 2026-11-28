@@ -659,7 +659,10 @@ class Crystal::Command
         opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
           compiler.release_islands = false
         end
-        opts.on("--no-release-partitions", "Optimize a release build emitted in parts as one module, then split it (by default it is split into partitions that are optimized in parallel)") do
+        opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run a few percent slower)") do
+          compiler.release_partitions = true
+        end
+        opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do
           compiler.release_partitions = false
         end
         opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default 512 per thread, at most a fifth of this machine's memory)") do |megabytes|
@@ -851,7 +854,10 @@ class Crystal::Command
     opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
       compiler.release_islands = false
     end
-    opts.on("--no-release-partitions", "Optimize a release build emitted in parts as one module, then split it (by default it is split into partitions that are optimized in parallel)") do
+    opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run a few percent slower)") do
+      compiler.release_partitions = true
+    end
+    opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do
       compiler.release_partitions = false
     end
     opts.on("--resident-ir-mb NUM", "Keep at most about NUM megabytes of LLVM IR in memory during IR generation, spilling idle modules to the cache directory (default #{Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES}, 0 is no limit)") do |resident_ir_megabytes|

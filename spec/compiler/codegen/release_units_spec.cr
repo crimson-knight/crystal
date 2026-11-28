@@ -487,8 +487,8 @@ describe "Compiler#release_islands?" do
 end
 
 describe "Compiler#release_partitions?" do
-  it "is on by default" do
-    Crystal::Compiler.new.release_partitions?.should be_true
+  it "is off by default" do
+    Crystal::Compiler.new.release_partitions?.should be_false
   end
 
   it "builds programs that behave the same partitioned and optimized as one module" do

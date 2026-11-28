@@ -200,9 +200,10 @@ module Crystal
 
     # The most parts an optimized single-module build (`--release`) is split
     # into, each part emitted on its own thread. With 1 the module is emitted
-    # as one object file. An `O3` build is split into this many release
-    # partitions before it is optimized (see `#release_partitions?`), shared
-    # by `n_threads` threads; otherwise the module is optimized as a whole and
+    # as one object file. With release partitions on (see
+    # `#release_partitions?`), an `O3` build is split into this many
+    # partitions before it is optimized, shared by `n_threads` threads;
+    # otherwise the module is optimized as a whole and
     # then split into at most `n_threads` parts for emission, so the optimized
     # program is the same whatever the number of parts.
     property release_units : Int32 = 8
@@ -223,7 +224,7 @@ module Crystal
     # How many levels of calls below a copied function are copied too.
     RELEASE_ISLAND_IMPORT_DEPTH = 2
 
-    # If `true` (the default), an `O3` build that is split into parts (see
+    # If `true` (`--release-partitions`), an `O3` build that is split into parts (see
     # `#release_units`) moves the functions of `RELEASE_ISLAND_NAMESPACES` into
     # an island module that is optimized and emitted on a thread of its own
     # while the rest of the program is optimized as a whole and split into
@@ -240,10 +241,13 @@ module Crystal
     # are all in one partition is kept with them, and each partition imports
     # copies of the small functions it calls in the others, so inlining
     # across the partitions is kept. An edited build reuses the object of
-    # every partition whose bitcode did not change. With `false`
-    # (`--no-release-partitions`) the program module is optimized as a whole
-    # (with the island of `#release_islands?`) and then split for emission.
-    property? release_partitions : Bool = true
+    # every partition whose bitcode did not change. With `false` (the
+    # default) the program module is optimized as a whole (with the island of
+    # `#release_islands?`) and then split for emission. Partitions are opt-in
+    # until a partitioned build runs as fast as a whole-module one: calls
+    # between partitions that the inliner cannot see cost a few percent in
+    # some code (hash lookups, float math).
+    property? release_partitions : Bool = false
 
     # The most instructions of a cluster of functions (a function with the
     # functions only it calls, and theirs) that a release partition keeps
