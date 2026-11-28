@@ -3376,7 +3376,6 @@ module Crystal
       # ones of a build in *except* parts.
       private def delete_part_objects_of_every_count(except : Int32? = nil)
         part_prefix = "#{@name}.p"
-        kept_suffix = except ? "of#{except}" : nil
         Dir.each_child(@output_dir) do |child|
           next unless child.starts_with?(part_prefix)
 
@@ -3384,7 +3383,7 @@ module Crystal
           next unless extension
           part_label = child[part_prefix.size...-extension.size]
           next unless part_label.matches?(/\A\d+of\d+\z/)
-          next if kept_suffix && part_label.ends_with?(kept_suffix)
+          next if except && part_label.matches?(/\A\d+of#{except}\z/)
 
           File.delete?(File.join(@output_dir, child))
         end
@@ -3622,9 +3621,10 @@ module Crystal
         drop_promotions_unused_by(llvm_module, names_the_others_use.to_a)
         emit_object llvm_module, partition.object_name
         partition.emit_seconds = (Time.instant - started_at).total_seconds
-        if bitcode_hash = partition.bitcode_hash
-          PartitionObjectRecord.write(partition.record_name, bitcode_hash, partition.list_of_referenced_names.not_nil!,
-            list_of_exports, partition.object_name)
+        bitcode_hash = partition.bitcode_hash
+        list_of_referenced_names = partition.list_of_referenced_names
+        if bitcode_hash && list_of_referenced_names
+          PartitionObjectRecord.write(partition.record_name, bitcode_hash, list_of_referenced_names, list_of_exports, partition.object_name)
         end
       end
 
