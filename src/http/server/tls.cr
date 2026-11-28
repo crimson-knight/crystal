@@ -45,13 +45,18 @@ class HTTP::Server
     # program is built with `-Duse_openssl`, which selects
     # `OpenSSL::SSL::Context::Server` for one release.
     #
+    # `certificate_chain=` and `private_key=` are the setters both builds
+    # share. Client certificates are asked for with `client_verify_mode=` and
+    # `client_ca_certificates=` here, and with `verify_mode=` and
+    # `ca_certificates=` on OpenSSL's context.
+    #
     # ```
     # context = HTTP::Server::TLSServerContext.new
     # context.certificate_chain = "/path/to/chain.pem" # leaf first
     # context.private_key = "/path/to/server.key"
     #
     # # Ask clients for a certificate issued by one CA (mutual TLS)
-    # context.client_verify_mode = Crystal::Beryl::TLS::ClientVerifyMode::Required
+    # context.client_verify_mode = :required
     # context.client_ca_certificates = "/path/to/clients-ca.pem"
     # ```
     alias TLSServerContext = Crystal::Beryl::TLS::Context::Server

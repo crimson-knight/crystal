@@ -19,9 +19,10 @@ Beryl's hash functions, which use the processor's SHA-1, SHA-256 and SHA-512
 instructions where it has them.
 
 `require "openssl"` still works and still binds the system OpenSSL, for
-programs that ask for it. `-Duse_openssl` puts `HTTP::Client`,
-`HTTP::WebSocket` and `HTTP::Server#bind_tls` back on OpenSSL for one
-release.
+programs that ask for it. `-Duse_openssl` is a legacy fallback for this one
+release only: it puts `HTTP::Client`, `HTTP::WebSocket` and
+`HTTP::Server#bind_tls` back on OpenSSL, and it is removed in the next
+release. TLS is 1.3 only; a peer that speaks only TLS 1.2 needs to upgrade.
 
 ## Digests
 
@@ -49,7 +50,12 @@ pull request that made the change.
 `HTTP::Server#bind_tls` and the `tls://` scheme of `HTTP::Server#bind` live in
 `src/http/server/tls.cr`. They take an `HTTP::Server::TLSServerContext`,
 which is `Crystal::Beryl::TLS::Context::Server` (or
-`OpenSSL::SSL::Context::Server` in a `-Duse_openssl` build):
+`OpenSSL::SSL::Context::Server` in a `-Duse_openssl` build).
+`certificate_chain=` and `private_key=` are the setters both builds share,
+so code that sets only those compiles either way. Client certificates are
+set differently: `client_verify_mode = :required` and
+`client_ca_certificates = "clients-ca.pem"` on Beryl, `verify_mode=` and
+`ca_certificates=` on OpenSSL.
 
 ```crystal
 require "http/server"
@@ -87,11 +93,13 @@ Signatures are byte-for-byte the same.
 | Program | Before | Now |
 |---|---|---|
 | `require "digest"` and `Digest::SHA256` (or MD5, SHA1, SHA512) | links libcrypto | links nothing; same digests |
-| Code that names `OpenSSL::...` after requiring only `digest`, `oauth` or `oauth2` | worked: they required parts of `openssl` | `undefined constant OpenSSL`. Fix: `require "openssl"` (or `"openssl/hmac"`) |
+| Code that names `OpenSSL::...` after requiring only `http`, `digest`, `oauth` or `oauth2` | worked: they required `openssl` or parts of it | `undefined constant OpenSSL`. Fix: `require "openssl"` (or `"openssl/hmac"`) anywhere in the program; the order of requires does not matter |
+| A shard that requires only `http` and declares an OpenSSL type, such as Kemal's `@ssl : OpenSSL::SSL::Context::Server?` | worked | fails to compile with `undefined constant`, even when the app never uses TLS. Fix: `require "openssl"` anywhere in the app |
 | `Digest::SHA256.new.is_a?(OpenSSL::Digest)`, `#to_unsafe`, `#to_unsafe_md` | `true`, OpenSSL pointers | `false`; no OpenSSL pointers. Use `OpenSSL::Digest.new("SHA256")` for an EVP context |
 | `require "http"` and `bind_tls` with an `OpenSSL::SSL::Context::Server` | worked | add `require "openssl"`; or build the context as `HTTP::Server::TLSServerContext` |
-| `require "http"` and `bind("tls://...")` | OpenSSL server | Beryl server, TLS 1.3 only. `-Duse_openssl` keeps OpenSSL for one release |
-| `HTTP::Server` with TLS 1.2 clients | served | refused (TLS 1.3 only); `-Duse_openssl` for one release |
+| `require "http"` and `bind("tls://...")` | OpenSSL server | Beryl server, TLS 1.3 only |
+| `bind("tls://...?key=missing.key")` | raised `OpenSSL::Error` | raises `File::NotFoundError` (an `IO::Error`); a `rescue OpenSSL::Error` around `bind` no longer matches |
+| `HTTP::Server` with TLS 1.2 clients | served | refused with the protocol_version alert (TLS 1.3 only). The clients need to upgrade; `-Duse_openssl` is a one-release legacy fallback, removed next release |
 | `require "http/server"`, plain HTTP | links no OpenSSL | unchanged |
 | `HTTP::WebSocket` split (`http/web_socket/core.cr` for servers, `http/web_socket/client.cr` for opening connections) | | unchanged |
 

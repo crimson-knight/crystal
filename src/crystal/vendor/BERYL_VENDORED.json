@@ -1,6 +1,6 @@
 {
   "source": "https://github.com/amberframework/beryl",
-  "commit": "8b823baa2b3a15b4b19e0a95436523004d3a78d3",
+  "commit": "412d37aa5828509345075c6a86a01feb6d6f1b3c",
   "namespace": "Crystal::Beryl",
   "made_by": "scripts/vendor_into.rb",
   "note": "A pinned copy. Change Beryl in its own repository, then run the script again; edits made here fail the check.",
@@ -132,8 +132,8 @@
     },
     {
       "path": "beryl/crypto/compatibility/message_digest_5.cr",
-      "sha256": "541c916519d1e2ea11c1c3ac19f2d4fac930be36e4fc05875ab64bb3e468a478",
-      "source_sha256": "c54c343289d0b993e145f50dd368e832be1307e8efde0f68eb6d926bc0806ba4"
+      "sha256": "5d4a920bfa38135ee59fe898dd9a0e80e98a18c7f87bdd5e2876e0da978dd87e",
+      "source_sha256": "f6f01715f021f113e75a09fd165d290d6c8971289aa86af5f04cc7691925aa3b"
     },
     {
       "path": "beryl/crypto/compatibility/password_based_key_derivation_function_2.cr",
