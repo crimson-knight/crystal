@@ -38,8 +38,9 @@ private def compile_release_units_program(directory, release_units, executable_n
   compiler.release!
   compiler.release_units = release_units
   # These specs compare the part split with a single object; the island
-  # has specs of its own.
+  # and the partitions have specs of their own.
   compiler.release_islands = false
+  compiler.release_partitions = false
   compiler.n_threads = 8
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   result = compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
@@ -182,6 +183,7 @@ private def compile_island_program(directory, executable_name, *, release_island
   compiler.release!
   compiler.release_units = 4
   compiler.release_islands = release_islands
+  compiler.release_partitions = false
   compiler.prelude = prelude
   compiler.n_threads = 8
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
@@ -199,6 +201,45 @@ end
 private def island_object_modification_time(directory) : Time
   cache_directory = Crystal::CacheDir.instance.directory_for(File.join(directory, "program.cr"))
   File.info(File.join(cache_directory, "_main.o3.island.o")).modification_time
+end
+
+# Builds `directory/program.cr` from *source* with `--release` in four parts,
+# partitioned before optimizing or (with `release_partitions: false`)
+# optimized as one module without an island.
+private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude")
+  program = File.join(directory, "program.cr")
+  File.write(program, source)
+  executable = File.join(directory, executable_name)
+
+  compiler = Crystal::Compiler.new
+  compiler.release!
+  compiler.release_units = 4
+  compiler.release_partitions = release_partitions
+  compiler.release_islands = false
+  compiler.prelude = prelude
+  compiler.n_threads = 8
+  ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+  compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+  executable
+end
+
+# The cache directory of the build of `directory/program.cr`.
+private def program_cache_directory(directory) : String
+  Crystal::CacheDir.instance.directory_for(File.join(directory, "program.cr"))
+end
+
+# When the release build of `directory/program.cr` last wrote each of its
+# four part objects.
+private def part_object_modification_times(directory) : Array(Time)
+  Array.new(4) do |index|
+    File.info(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")).modification_time
+  end
+end
+
+# The partition records of the release build of `directory/program.cr`.
+private def partition_record_filenames(directory) : Array(String)
+  cache_directory = program_cache_directory(directory)
+  Dir.children(cache_directory).select(&.matches?(/\A_main\.o3\.p\d+of4\.partition\z/)).sort.map { |child| File.join(cache_directory, child) }
 end
 
 private def expected_release_units_output(beta = 2)
@@ -265,6 +306,7 @@ describe "Compiler#release_units" do
       compiler = Crystal::Compiler.new
       compiler.release!
       compiler.release_units = 8
+      compiler.release_partitions = false
       compiler.n_threads = 2
       compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), File.join(directory, "two_threads"))
 
@@ -440,6 +482,130 @@ describe "Compiler#release_islands?" do
       # a few functions of the whole-module build are inlined away instead.
       (list_of_whole_functions - list_of_islands_functions).size.should be <= list_of_whole_functions.size // 20
       list_of_islands_functions.size.should be <= list_of_whole_functions.size * 13 // 10
+    end
+  end
+end
+
+describe "Compiler#release_partitions?" do
+  it "is off by default" do
+    Crystal::Compiler.new.release_partitions?.should be_false
+  end
+
+  it "builds programs that behave the same partitioned and optimized as one module" do
+    with_tempfile("release_partitions") do |directory|
+      Dir.mkdir_p(directory)
+      {
+        {"BETA = 2\n#{RELEASE_UNITS_PROGRAM}", expected_release_units_output},
+        {ISLAND_PROGRAM, "#{ISLAND_PROGRAM_OUTPUT}\n"},
+        {"require \"yaml\"\n#{ISLAND_BOUNDARY_PROGRAM}", ISLAND_BOUNDARY_PROGRAM_OUTPUT},
+      }.each do |source, expected_output|
+        partitioned_executable = compile_partition_program(directory, "partitioned", source)
+        partition_record_filenames(directory).size.should eq(4)
+        Process.capture(partitioned_executable).should eq(expected_output)
+
+        whole_executable = compile_partition_program(directory, "whole", source, release_partitions: false)
+        partition_record_filenames(directory).should be_empty
+        Process.capture(whole_executable).should eq(expected_output)
+      end
+    end
+  end
+
+  it "keeps the objects of the partitions an edit did not change" do
+    with_tempfile("release_partitions_edit") do |directory|
+      Dir.mkdir_p(directory)
+      compile_partition_program(directory, "first", "BETA = 2\n#{RELEASE_UNITS_PROGRAM}")
+      first_build_times = part_object_modification_times(directory)
+      unchanged_executable = compile_partition_program(directory, "unchanged", "BETA = 2\n#{RELEASE_UNITS_PROGRAM}")
+      part_object_modification_times(directory).should eq(first_build_times)
+      Process.capture(unchanged_executable).should eq(expected_release_units_output)
+
+      edited_executable = compile_partition_program(directory, "edited", "BETA = 7\n#{RELEASE_UNITS_PROGRAM}")
+      edited_build_times = part_object_modification_times(directory)
+      kept_count = edited_build_times.zip(first_build_times).count { |edited_time, first_time| edited_time == first_time }
+      kept_count.should be >= 1
+      kept_count.should be < 4
+      Process.capture(edited_executable).should eq(expected_release_units_output(7))
+    end
+  end
+
+  it "rebuilds a partition whose exports changed even when its bitcode did not" do
+    with_tempfile("release_partitions_exports") do |directory|
+      Dir.mkdir_p(directory)
+      compile_partition_program(directory, "first", "BETA = 2\n#{RELEASE_UNITS_PROGRAM}")
+      first_build_times = part_object_modification_times(directory)
+      # Records that name other exports than the partitions now have: each
+      # partition must be optimized again after the exchange of names.
+      partition_record_filenames(directory).each do |record_filename|
+        record = Crystal::PartitionObjectRecord.from_json(File.read(record_filename))
+        tampered_record = Crystal::PartitionObjectRecord.new(record.bitcode_hash, record.list_of_referenced_names,
+          record.list_of_exports + ["no.such.export"], record.object_stamp)
+        File.write(record_filename, tampered_record.to_json)
+      end
+
+      edited_executable = compile_partition_program(directory, "edited", "BETA = 7\n#{RELEASE_UNITS_PROGRAM}")
+      part_object_modification_times(directory).zip(first_build_times).each do |edited_time, first_time|
+        edited_time.should_not eq(first_time)
+      end
+      Process.capture(edited_executable).should eq(expected_release_units_output(7))
+    end
+  end
+
+  it "rebuilds every partition after a build in another mode" do
+    with_tempfile("release_partitions_modes") do |directory|
+      Dir.mkdir_p(directory)
+      source = "BETA = 2\n#{RELEASE_UNITS_PROGRAM}"
+      compile_partition_program(directory, "partitioned", source)
+      compile_partition_program(directory, "whole", source, release_partitions: false)
+      partitioned_again_executable = compile_partition_program(directory, "partitioned_again", source)
+
+      partition_record_filenames(directory).size.should eq(4)
+      Process.capture(partitioned_again_executable).should eq(expected_release_units_output)
+    end
+  end
+
+  it "links and runs a program with very few functions" do
+    with_tempfile("release_partitions_tiny") do |directory|
+      Dir.mkdir_p(directory)
+      executable = compile_partition_program(directory, "tiny", <<-CRYSTAL, prelude: "empty")
+        lib LibC
+          fun putchar(character : Int32) : Int32
+        end
+
+        fun main(argc : Int32, argv : UInt8**) : Int32
+          LibC.putchar(55)
+          LibC.putchar(10)
+          0
+        end
+        CRYSTAL
+
+      Process.capture(executable).should eq("7\n")
+    end
+  end
+
+  it "defines about the Crystal functions of the whole-module build, under the same names" do
+    nm = Process.find_executable("nm")
+    pending! "nm is not installed" unless nm
+
+    with_tempfile("release_partitions_symbols") do |directory|
+      Dir.mkdir_p(directory)
+      partitioned_executable = compile_partition_program(directory, "partitioned", ISLAND_PROGRAM)
+      whole_executable = compile_partition_program(directory, "whole", ISLAND_PROGRAM, release_partitions: false)
+
+      list_of_partitioned_functions = function_symbol_names(nm, partitioned_executable).select { |name| name.includes?("::") || name.includes?("#") }
+      list_of_whole_functions = function_symbol_names(nm, whole_executable).select { |name| name.includes?("::") || name.includes?("#") }
+      list_of_partitioned_functions.any?(&.includes?("Regex::Mica::")).should be_true
+      # Calls across partitions keep some functions from being inlined and
+      # removed, so the partitioned build defines more, and the inliner of a
+      # smaller module inlines away some that the whole module keeps. How many
+      # depends on the LLVM version (on LLVM 20 and 21 for this program: up to
+      # 8% inlined away, up to a third more defined); these bounds catch a
+      # split that renames or drops functions wholesale. That the program
+      # behaves the same is checked above.
+      list_of_inlined_away = list_of_whole_functions - list_of_partitioned_functions
+      unless list_of_inlined_away.size <= list_of_whole_functions.size // 8
+        fail "#{list_of_inlined_away.size} of #{list_of_whole_functions.size} functions of the whole-module build are missing: #{list_of_inlined_away.first(40).join(", ")}"
+      end
+      list_of_partitioned_functions.size.should be <= list_of_whole_functions.size * 3 // 2
     end
   end
 end

@@ -299,7 +299,7 @@ module Float::Printer::RyuPrintf
         j = p10bits &- e2
         # Temporary: j is usually around 128, and by shifting a bit, we push it to 128 or above, which is
         # a slightly faster code path in mulshift_mod1e9. Instead, we can just increase the multipliers.
-        digits = mulshift_mod1e9(m2 << 8, POW10_SPLIT[POW10_OFFSET[idx] &+ i], (j &+ 8).to_i32!)
+        digits = mulshift_mod1e9(m2 << 8, split_entry(POW10_SPLIT, POW10_OFFSET[idx] &+ i), (j &+ 8).to_i32!)
         if nonzero
           append_nine_digits(digits, result + index)
           index &+= 9
@@ -359,7 +359,7 @@ module Float::Printer::RyuPrintf
 
       # Temporary: j is usually around 128, and by shifting a bit, we push it to 128 or above, which is
       # a slightly faster code path in mulShift_mod1e9. Instead, we can just increase the multipliers.
-      digits = mulshift_mod1e9(m2 << 8, POW10_SPLIT_2[p], j &+ 8)
+      digits = mulshift_mod1e9(m2 << 8, split_entry(POW10_SPLIT_2, p), j &+ 8)
       if i < blocks &- 1
         append_nine_digits(digits, result + index)
         index &+= 9
@@ -458,7 +458,7 @@ module Float::Printer::RyuPrintf
         j = p10bits &- e2
         # Temporary: j is usually around 128, and by shifting a bit, we push it to 128 or above, which is
         # a slightly faster code path in mulshift_mod1e9. Instead, we can just increase the multipliers.
-        digits = mulshift_mod1e9(m2 << 8, POW10_SPLIT[POW10_OFFSET[idx] &+ i], (j &+ 8).to_i32!)
+        digits = mulshift_mod1e9(m2 << 8, split_entry(POW10_SPLIT, POW10_OFFSET[idx] &+ i), (j &+ 8).to_i32!)
         if printed_digits != 0
           if printed_digits &+ 9 > precision
             available_digits = 9_u32
@@ -491,7 +491,7 @@ module Float::Printer::RyuPrintf
         p = POW10_OFFSET_2[idx] &+ i &- MIN_BLOCK_2[idx]
         # Temporary: j is usually around 128, and by shifting a bit, we push it to 128 or above, which is
         # a slightly faster code path in mulShift_mod1e9. Instead, we can just increase the multipliers.
-        digits = p >= POW10_OFFSET_2[idx &+ 1] ? 0_u32 : mulshift_mod1e9(m2 << 8, POW10_SPLIT_2[p], j &+ 8)
+        digits = p >= POW10_OFFSET_2[idx &+ 1] ? 0_u32 : mulshift_mod1e9(m2 << 8, split_entry(POW10_SPLIT_2, p), j &+ 8)
 
         if printed_digits != 0
           if printed_digits &+ 9 > precision

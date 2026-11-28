@@ -33,7 +33,23 @@ module Crystal
         # reading the cached bitcode.
         getter? decided_by_bitcode_hash : Bool = false
 
-        def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false)
+        # How many release partitions the unit was compiled as (see
+        # `Compiler#release_partitions?`), 0 for a unit that was not
+        # partitioned, and how many of them kept their earlier object.
+        getter partition_count : Int32 = 0
+        getter reused_partition_count : Int32 = 0
+
+        # For each release partition, the seconds its optimization and its
+        # emission took (0 for a step it did not need), and when its bitcode
+        # arrived and its object was done, counted from the start of the
+        # split; and how long the split took.
+        getter list_of_partition_seconds : Array({Float64, Float64, Float64, Float64}) = [] of {Float64, Float64, Float64, Float64}
+        getter partition_split_seconds : Float64 = 0.0
+
+        def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
+                       @partition_count = 0, @reused_partition_count = 0,
+                       @list_of_partition_seconds = [] of {Float64, Float64, Float64, Float64},
+                       @partition_split_seconds = 0.0)
         end
       end
 

@@ -742,6 +742,388 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 #endif
 }
 
+// Split an unoptimized module into `parts` modules that can each be optimized
+// and emitted on a thread of their own, and hand each one to `callback` as
+// bitcode, in partition order.
+//
+// The functions are first grouped into clusters: a function joins the cluster
+// of its callers when every use of it is a direct call from that one cluster
+// (repeated to a fixed point, so a function's private helpers, and the
+// helpers' helpers, end up next to it), as long as the cluster stays within
+// `cluster_share` of the instructions per part (so no part grows much larger
+// than the others). A cluster's functions stay in one
+// part, so the inliner sees every call to them, as it does in the whole
+// module. The clusters are ordered by the name of their root (the function
+// that is called from more than one cluster, or not at all) and cut into
+// contiguous runs of about the same number of instructions: an edit that adds
+// or removes a few functions moves only the clusters next to a cut, so the
+// other parts' bitcode stays the same and their objects can be reused.
+//
+// So that inlining across the parts keeps the hot paths fast, each part also
+// gets `available_externally` copies of the functions of other parts that its
+// functions call directly and that have at most `import_instruction_limit`
+// instructions (or are always inlined), followed `import_depth` levels deep,
+// and of the constant global variables its code reads. A global variable
+// lives in the one part whose functions use it, or in part 0 when several do
+// (or another variable's initializer names it). Functions that cannot move
+// (in a comdat, named by an alias, unnamed) and aliases and ifuncs stay in
+// part 0. Every function and variable keeps exactly one real definition, in
+// its home part.
+//
+// Every definition that one part refers to in another is promoted the way
+// `LLVMExtSplitModuleToBitcode` promotes local definitions, and each part
+// records the local definitions of its own that were promoted (see
+// `LLVMExtInternalizeUnreferencedPromotions`). The module itself is changed
+// by the promotion and is not a part: the caller disposes of it. The callback
+// owns the buffer it receives and must dispose of it; it must not unwind (it
+// is called from C++).
+//
+// Returns the number of parts handed to `callback` (always `parts`), or 0
+// without changing the module when `parts` is less than 2 or
+// `LLVMExtModuleCanBeSplit` is false for the module.
+unsigned LLVMExtPartitionModuleToBitcode(LLVMModuleRef M, unsigned parts,
+                                         double cluster_share,
+                                         unsigned import_instruction_limit,
+                                         unsigned import_depth,
+                                         void (*callback)(void *data, unsigned index,
+                                                          LLVMMemoryBufferRef buffer),
+                                         void *data) {
+  if (parts < 2 || !LLVMExtModuleCanBeSplit(M))
+    return 0;
+#if LLVM_VERSION_MAJOR >= 17
+  Module &module = *unwrap(M);
+
+  SmallPtrSet<const GlobalObject *, 16> aliased_objects;
+  for (const GlobalAlias &alias : module.aliases())
+    if (const GlobalObject *object = alias.getAliaseeObject())
+      aliased_objects.insert(object);
+  auto can_move = [&](const Function &function) {
+    return !function.isDeclaration() && !function.hasAvailableExternallyLinkage() &&
+           !function.hasComdat() && function.hasName() &&
+           !aliased_objects.contains(&function);
+  };
+
+  // The defined functions, numbered in module order.
+  std::vector<Function *> list_of_functions;
+  DenseMap<const Function *, unsigned> number_of_function;
+  for (Function &function : module)
+    if (!function.isDeclaration()) {
+      number_of_function[&function] = list_of_functions.size();
+      list_of_functions.push_back(&function);
+    }
+  unsigned function_count = list_of_functions.size();
+  if (function_count == 0)
+    return 0;
+
+  // Clusters, as a union-find forest over the function numbers. A root's
+  // weight is its cluster's instruction count; a pinned cluster holds a
+  // function that cannot move and stays in part 0.
+  std::vector<unsigned> parent(function_count);
+  std::vector<uint64_t> weight(function_count);
+  std::vector<bool> pinned(function_count);
+  for (unsigned number = 0; number < function_count; ++number) {
+    parent[number] = number;
+    weight[number] = std::max(list_of_functions[number]->getInstructionCount(), 1u);
+    pinned[number] = !can_move(*list_of_functions[number]);
+  }
+  // Each function's own size, before the roots' weights grow.
+  const std::vector<uint64_t> instruction_count = weight;
+  auto root_of = [&](unsigned number) {
+    while (parent[number] != number) {
+      parent[number] = parent[parent[number]];
+      number = parent[number];
+    }
+    return number;
+  };
+
+  uint64_t all_instructions = 0;
+  for (uint64_t count : weight)
+    all_instructions += count;
+  const uint64_t cluster_instruction_limit =
+      std::max<uint64_t>(1, static_cast<uint64_t>(cluster_share * all_instructions / parts));
+  const unsigned no_cluster = ~0u;
+  // Rounds over every function until no function joins a cluster; each
+  // round can only merge clusters, so the rounds end.
+  for (bool joined = true; joined;) {
+    joined = false;
+    for (unsigned number = 0; number < function_count; ++number) {
+      Function *function = list_of_functions[number];
+      unsigned own_root = root_of(number);
+      if (pinned[own_root] || function->use_empty())
+        continue;
+      unsigned callers_root = no_cluster;
+      bool called_from_one_cluster = true;
+      for (const Use &use : function->uses()) {
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        if (!call || !call->isCallee(&use)) {
+          called_from_one_cluster = false;
+          break;
+        }
+        auto caller = number_of_function.find(call->getFunction());
+        if (caller == number_of_function.end()) {
+          called_from_one_cluster = false;
+          break;
+        }
+        unsigned caller_root = root_of(caller->second);
+        if (caller_root == own_root)
+          continue;
+        if (callers_root == no_cluster) {
+          callers_root = caller_root;
+        } else if (callers_root != caller_root) {
+          called_from_one_cluster = false;
+          break;
+        }
+      }
+      if (!called_from_one_cluster || callers_root == no_cluster)
+        continue;
+      if (!pinned[callers_root] &&
+          weight[own_root] + weight[callers_root] > cluster_instruction_limit)
+        continue;
+      parent[own_root] = callers_root;
+      weight[callers_root] += weight[own_root];
+      joined = true;
+    }
+  }
+
+  // Cut the clusters, in order of their roots' names, into runs of about
+  // the same number of instructions. A cluster goes to the part its middle
+  // falls in.
+  std::vector<unsigned> list_of_roots;
+  uint64_t movable_instructions = 0;
+  uint64_t total_instructions = 0;
+  for (unsigned number = 0; number < function_count; ++number)
+    if (root_of(number) == number) {
+      total_instructions += weight[number];
+      if (!pinned[number]) {
+        list_of_roots.push_back(number);
+        movable_instructions += weight[number];
+      }
+    }
+  llvm::sort(list_of_roots, [&](unsigned a, unsigned b) {
+    StringRef name_a = list_of_functions[a]->getName();
+    StringRef name_b = list_of_functions[b]->getName();
+    return name_a == name_b ? a < b : name_a < name_b;
+  });
+  std::vector<unsigned> part_of_root(function_count, 0);
+  // Part 0 also holds the pinned clusters, so the cut starts it shorter.
+  uint64_t pinned_instructions = total_instructions - movable_instructions;
+  uint64_t position = pinned_instructions;
+  for (unsigned root : list_of_roots) {
+    uint64_t middle = position + weight[root] / 2;
+    part_of_root[root] = std::min<uint64_t>(middle * parts / total_instructions, parts - 1);
+    position += weight[root];
+  }
+
+  DenseMap<const GlobalValue *, unsigned> home_of_value;
+  std::vector<SmallVector<Function *, 0>> members_of_part(parts);
+  for (unsigned number = 0; number < function_count; ++number) {
+    unsigned part = part_of_root[root_of(number)];
+    home_of_value[list_of_functions[number]] = part;
+    members_of_part[part].push_back(list_of_functions[number]);
+  }
+  auto home_of = [&](const GlobalValue *value) -> unsigned {
+    auto entry = home_of_value.find(value);
+    return entry == home_of_value.end() ? 0 : entry->second;
+  };
+
+  // A global variable lives with the one part whose functions use it.
+  // Constant expressions are looked through to the instruction that uses
+  // them; a variable named in another variable's initializer (or an alias or
+  // ifunc) stays in part 0.
+  SmallPtrSet<const Constant *, 32> visited;
+  DenseMap<const GlobalVariable *, unsigned> using_part_of_variable;
+  SmallPtrSet<const GlobalVariable *, 32> shared_variables;
+  for (unsigned part = 0; part < parts; ++part) {
+    visited.clear();
+    for (Function *function : members_of_part[part]) {
+      LLVMExtForEachGlobalUsedBy(*function, visited, [&](GlobalValue *value) {
+        auto *variable = dyn_cast<GlobalVariable>(value);
+        if (!variable || variable->isDeclaration())
+          return;
+        auto [entry, inserted] = using_part_of_variable.try_emplace(variable, part);
+        if (!inserted && entry->second != part)
+          shared_variables.insert(variable);
+      });
+    }
+  }
+  visited.clear();
+  auto note_named_by_initializer = [&](GlobalValue *value) {
+    if (auto *variable = dyn_cast<GlobalVariable>(value))
+      shared_variables.insert(variable);
+  };
+  for (const GlobalVariable &variable : module.globals())
+    if (variable.hasInitializer())
+      LLVMExtForEachGlobalIn(variable.getInitializer(), visited, note_named_by_initializer);
+  for (const GlobalAlias &alias : module.aliases())
+    LLVMExtForEachGlobalIn(alias.getAliasee(), visited, note_named_by_initializer);
+  for (const GlobalIFunc &ifunc : module.ifuncs())
+    LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_named_by_initializer);
+  for (GlobalVariable &variable : module.globals()) {
+    if (variable.isDeclaration() || variable.hasComdat() || shared_variables.contains(&variable))
+      continue;
+    auto entry = using_part_of_variable.find(&variable);
+    if (entry != using_part_of_variable.end())
+      home_of_value[&variable] = entry->second;
+  }
+
+  auto weight_of = [&](const Function &function) -> uint64_t {
+    return instruction_count[number_of_function.lookup(&function)];
+  };
+  // Each part's copies of the small functions it calls in other parts, and
+  // of the constants its code reads in other parts; and everything its code
+  // refers to.
+  auto can_import = [&](const Function &function) {
+    return can_move(function) && !function.hasFnAttribute(Attribute::NoInline) &&
+           (weight_of(function) <= import_instruction_limit ||
+            function.hasFnAttribute(Attribute::AlwaysInline));
+  };
+  std::vector<SmallPtrSet<Function *, 32>> imports_of_part(parts);
+  std::vector<SmallPtrSet<GlobalVariable *, 32>> imported_constants_of_part(parts);
+  std::vector<SmallPtrSet<GlobalValue *, 32>> references_of_part(parts);
+  for (unsigned part = 0; part < parts; ++part) {
+    auto &imports = imports_of_part[part];
+    SmallVector<Function *, 256> level(members_of_part[part].begin(), members_of_part[part].end());
+    for (unsigned depth = 0; depth <= import_depth && !level.empty(); ++depth) {
+      SmallVector<Function *, 256> next_level;
+      for (Function *caller : level)
+        LLVMExtForEachDirectCallee(*caller, [&](Function *callee) {
+          // A copy calls functions of any other part, and they are copied
+          // in turn; the part's own functions are already there.
+          if (callee->isDeclaration() || home_of(callee) == part || !can_import(*callee) ||
+              !imports.insert(callee).second)
+            return;
+          next_level.push_back(callee);
+        });
+      level = std::move(next_level);
+    }
+
+    auto &references = references_of_part[part];
+    visited.clear();
+    auto note_reference = [&](GlobalValue *value) { references.insert(value); };
+    for (Function *function : members_of_part[part])
+      LLVMExtForEachGlobalUsedBy(*function, visited, note_reference);
+    for (Function *function : imports)
+      LLVMExtForEachGlobalUsedBy(*function, visited, note_reference);
+    SmallVector<GlobalVariable *, 256> variable_worklist;
+    for (GlobalVariable &variable : module.globals())
+      if (!variable.isDeclaration() && home_of(&variable) == part)
+        variable_worklist.push_back(&variable);
+    if (part == 0) {
+      for (const GlobalAlias &alias : module.aliases())
+        LLVMExtForEachGlobalIn(alias.getAliasee(), visited, note_reference);
+      for (const GlobalIFunc &ifunc : module.ifuncs())
+        LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_reference);
+    }
+    for (GlobalValue *value : references)
+      if (auto *variable = dyn_cast<GlobalVariable>(value))
+        variable_worklist.push_back(variable);
+    // The initializers of the part's variables and of the constants it
+    // copies refer to more values (and copy more constants).
+    SmallPtrSet<GlobalVariable *, 32> looked_into;
+    auto &imported_constants = imported_constants_of_part[part];
+    while (!variable_worklist.empty()) {
+      GlobalVariable *variable = variable_worklist.pop_back_val();
+      if (!variable->hasInitializer() || !looked_into.insert(variable).second)
+        continue;
+      if (home_of(variable) != part) {
+        if (!variable->isConstant() || variable->hasAvailableExternallyLinkage() ||
+            variable->hasComdat() || variable->isThreadLocal())
+          continue;
+        imported_constants.insert(variable);
+      }
+      LLVMExtForEachGlobalIn(variable->getInitializer(), visited, [&](GlobalValue *value) {
+        references.insert(value);
+        if (auto *referenced_variable = dyn_cast<GlobalVariable>(value))
+          variable_worklist.push_back(referenced_variable);
+      });
+    }
+  }
+
+  // Promote every definition a part refers to in another part, in module
+  // order, so the names given to unnamed values do not depend on where the
+  // sets keep their pointers.
+  auto is_home_value = [&](const GlobalValue *value) {
+    if (isa<Function>(value) || isa<GlobalVariable>(value))
+      return !value->isDeclaration();
+    return true;
+  };
+  auto crosses_parts = [&](GlobalValue &value) {
+    if (!is_home_value(&value))
+      return false;
+    unsigned home = home_of(&value);
+    for (unsigned part = 0; part < parts; ++part)
+      if (part != home && references_of_part[part].contains(&value))
+        return true;
+    return false;
+  };
+  LinkPromoter promoter(module);
+  std::vector<SmallVector<GlobalValue *, 0>> promotions_of_part(parts);
+  auto promote = [&](GlobalValue &value) {
+    bool was_local = value.hasLocalLinkage();
+    promoter.promote(value);
+    if (was_local)
+      promotions_of_part[home_of(&value)].push_back(&value);
+  };
+  for (Function &function : module)
+    if (crosses_parts(function))
+      promote(function);
+  for (GlobalVariable &variable : module.globals())
+    if (crosses_parts(variable))
+      promote(variable);
+  for (GlobalAlias &alias : module.aliases())
+    if (crosses_parts(alias))
+      promote(alias);
+  for (GlobalIFunc &ifunc : module.ifuncs())
+    if (crosses_parts(ifunc))
+      promote(ifunc);
+
+  auto erase_unused_declarations = [](Module &target) {
+    for (Function &function : make_early_inc_range(target))
+      if (function.isDeclaration() && function.use_empty())
+        function.eraseFromParent();
+    for (GlobalVariable &variable : make_early_inc_range(target.globals()))
+      if (variable.isDeclaration() && variable.use_empty())
+        variable.eraseFromParent();
+  };
+
+  unsigned index = 0;
+  for (unsigned part = 0; part < parts; ++part) {
+    auto &imports = imports_of_part[part];
+    auto &imported_constants = imported_constants_of_part[part];
+    ValueToValueMapTy value_map;
+    std::unique_ptr<Module> part_module = CloneModule(module, value_map, [&](const GlobalValue *value) {
+      if (auto *function = dyn_cast<Function>(value))
+        return home_of(function) == part || imports.contains(const_cast<Function *>(function));
+      if (auto *variable = dyn_cast<GlobalVariable>(value))
+        return home_of(variable) == part ||
+               imported_constants.contains(const_cast<GlobalVariable *>(variable));
+      // Aliases and ifuncs live in part 0.
+      return part == 0;
+    });
+    for (Function *function : imports)
+      cast<GlobalValue>(value_map[function])->setLinkage(GlobalValue::AvailableExternallyLinkage);
+    for (GlobalVariable *variable : imported_constants)
+      cast<GlobalValue>(value_map[variable])->setLinkage(GlobalValue::AvailableExternallyLinkage);
+    erase_unused_declarations(*part_module);
+    SmallVector<GlobalValue *, 0> list_of_promotions;
+    for (GlobalValue *value : promotions_of_part[part])
+      list_of_promotions.push_back(cast<GlobalValue>(value_map[value]));
+    LLVMExtRecordPromotions(*part_module, list_of_promotions);
+
+    SmallString<0> bitcode;
+    raw_svector_ostream stream(bitcode);
+    WriteBitcodeToFile(*part_module, stream);
+    part_module.reset();
+    auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
+                                                 "crystal-release-partition");
+    callback(data, index++, wrap(buffer.release()));
+  }
+  return index;
+#else
+  return 0;
+#endif
+}
+
 // Call `callback` with the name of every function and global variable that
 // the module declares and uses: what it needs another object of the link to
 // define. Declarations of intrinsics are left out.
@@ -758,8 +1140,27 @@ void LLVMExtForEachReferencedDeclaration(LLVMModuleRef M,
       callback(data, variable.getName().data(), variable.getName().size());
 }
 
+// Call `callback` with the name of every definition that
+// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPartitionModuleToBitcode`
+// promoted in this module and recorded, in the order they were recorded.
+void LLVMExtForEachRecordedPromotion(LLVMModuleRef M,
+                                     void (*callback)(void *data, const char *name,
+                                                      size_t length),
+                                     void *data) {
+#if LLVM_VERSION_MAJOR >= 17
+  NamedMDNode *promotions = unwrap(M)->getNamedMetadata(LLVMExtPromotionsMetadataName);
+  if (!promotions)
+    return;
+  for (const MDNode *promotion : promotions->operands()) {
+    StringRef name = cast<MDString>(promotion->getOperand(0))->getString();
+    callback(data, name.data(), name.size());
+  }
+#endif
+}
+
 // Make local again (internal, default visibility) every definition that
-// `LLVMExtSplitOffIslandToBitcode` promoted in this module and whose name is
+// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPartitionModuleToBitcode`
+// promoted in this module and whose name is
 // not among the `name_count` strings of `referenced_names` (the declarations
 // the other, optimized module still uses), so that an optimization pass such
 // as `globaldce` can remove the ones no longer used here either. The record
