@@ -73,6 +73,17 @@ module Crystal::Mica::Encoding
     # directions: the web's Big5 decoder, and an encoder that also writes
     # HKSCS characters and the four composed pairs (`Ê̄` and so on).
     Big5HKSCS
+    # Windows Thai as glibc's iconv has it (its IBM874 table): the bytes
+    # windows-874 maps to C1 controls (0x81 and so on) are errors.
+    CP874
+    # Mac OS Cyrillic as glibc's iconv has it (its MAC-UK table): the
+    # web's x-mac-cyrillic with 0xFF as ¤ (U+00A4) instead of €.
+    MacCyrillic
+    # Windows Japanese as glibc's iconv has it: the web's Shift_JIS decoder
+    # with 0x80 an error, and an encoder that also writes the user-defined
+    # area (U+E000 to U+E757 as 0xF040 to 0xF9FC) and glibc's encode-only
+    # mappings (U+2014 as 0x815C, U+00A2 as 0x8191 and so on).
+    CP932
 
     # Returns the encoding's name: the Encoding Standard's name for the web
     # encodings (`"UTF-8"`, `"Shift_JIS"`, `"gb18030"`), the usual iconv
@@ -129,6 +140,9 @@ module Crystal::Mica::Encoding
       in .ucs2_be?        then "UCS-2BE"
       in .ucs2_le?        then "UCS-2LE"
       in .big5_hkscs?     then "BIG5-HKSCS"
+      in .cp874?          then "CP874"
+      in .mac_cyrillic?   then "MACCYRILLIC"
+      in .cp932?          then "CP932"
       end
     end
 
@@ -140,7 +154,7 @@ module Crystal::Mica::Encoding
     # Returns true for the encodings that share their single-byte decoder
     # and encoder (one byte is one code point or an error).
     def single_byte? : Bool
-      (value >= IBM866.value && value <= XMacCyrillic.value) || x_user_defined? || iso8859_1? || usascii?
+      (value >= IBM866.value && value <= XMacCyrillic.value) || x_user_defined? || iso8859_1? || usascii? || cp874? || mac_cyrillic?
     end
 
     # Returns true when the encoding has an encoder. The Encoding Standard

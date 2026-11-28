@@ -32,7 +32,7 @@ module Crystal::MicaEncoding
             else
               "#{from} -> #{to}"
             end
-    ArgumentError.new("Invalid encoding: #{names} (the built-in engine knows the WHATWG Encoding Standard's encodings plus UTF-16, UTF-32, UCS-2, ISO-8859-1, US-ASCII and BIG5-HKSCS; build with -Duse_libiconv or -Duse_iconv for others)")
+    ArgumentError.new("Invalid encoding: #{names} (the built-in engine knows the WHATWG Encoding Standard's encodings plus UTF-16, UTF-32, UCS-2, ISO-8859-1, US-ASCII, BIG5-HKSCS, CP874, MACCYRILLIC and CP932; build with -Duse_libiconv or -Duse_iconv for others)")
   end
 
   # The iconv engine's message for a conversion problem.
