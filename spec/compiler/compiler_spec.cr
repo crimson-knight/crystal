@@ -151,7 +151,7 @@ describe "Crystal::Compiler target CPU" do
 
   it "keys the object cache on the effective CPU, so --mcpu native and the default never share objects" do
     with_temp_executable "compiler_spec_mcpu" do |path|
-      source = compiler_datapath("compiler_sample")
+      source = File.expand_path(compiler_datapath("compiler_sample"))
       flags_file = File.join(Crystal::CacheDir.instance.directory_for(source), "bc_flags#{Crystal::Compiler::OptimizationMode::O0.suffix}")
       baseline = Crystal::Codegen::Target.new(Crystal::Config.host_target.to_s).baseline_cpu
 
