@@ -3,8 +3,7 @@ require "../../server"
 
 # `HTTP::Server#bind_tls` for an `OpenSSL::SSL::Context::Server`.
 #
-# In a `-Duse_openssl` build this is the server's TLS listener. In the
-# default build the listener runs on Beryl (`http/server/tls`), and these
+# The listener runs on Beryl (`http/server/tls`) in every build. These
 # overloads are added when the program also requires `openssl`, so code that
 # builds an `OpenSSL::SSL::Context::Server` keeps compiling.
 class HTTP::Server

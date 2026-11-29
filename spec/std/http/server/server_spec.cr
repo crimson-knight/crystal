@@ -272,7 +272,7 @@ describe HTTP::Server do
 
         begin
           expect_raises(ArgumentError, "missing private key") { server.bind "tls://127.0.0.1:8081" }
-          expect_raises({{ flag?(:use_openssl) ? OpenSSL::Error : File::NotFoundError }}, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
+          expect_raises(File::NotFoundError, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
           expect_raises(ArgumentError, "missing certificate") { server.bind "tls://127.0.0.1:8081?key=#{private_key}" }
         ensure
           server.close
@@ -280,67 +280,65 @@ describe HTTP::Server do
       end
 
       # The tls:// parameters as the Beryl listener reads them.
-      {% unless flag?(:use_openssl) %}
-        describe "on Beryl" do
-          certificate = datapath("openssl", "openssl.crt")
-          private_key = datapath("openssl", "openssl.key")
+      describe "on Beryl" do
+        certificate = datapath("openssl", "openssl.crt")
+        private_key = datapath("openssl", "openssl.key")
 
-          it "asks for a client certificate with verify_mode=peer and accepts a client without one" do
-            params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "peer", "ca" => certificate}
-            HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Optional
+        it "asks for a client certificate with verify_mode=peer and accepts a client without one" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "peer", "ca" => certificate}
+          HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Optional
 
-            server = HTTP::Server.new { |context| context.response.print "ok" }
-            address = server.bind "tls://127.0.0.1:0?#{params}"
-            run_server(server) do
-              HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure).body.should eq "ok"
-            end
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind "tls://127.0.0.1:0?#{params}"
+          run_server(server) do
+            HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure).body.should eq "ok"
           end
+        end
 
-          it "requires a client certificate with verify_mode=force-peer and ca=" do
-            params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => certificate}
-            HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Required
+        it "requires a client certificate with verify_mode=force-peer and ca=" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => certificate}
+          HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Required
 
-            server = HTTP::Server.new { |context| context.response.print "ok" }
-            address = server.bind "tls://127.0.0.1:0?#{params}"
-            run_server(server) do
-              error = expect_raises(Crystal::Beryl::TLS::Error) do
-                HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure)
-              end
-              error.alert_description.should eq Crystal::Beryl::TLS::AlertDescription::CertificateRequired
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind "tls://127.0.0.1:0?#{params}"
+          run_server(server) do
+            error = expect_raises(Crystal::Beryl::TLS::Error) do
+              HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure)
             end
+            error.alert_description.should eq Crystal::Beryl::TLS::AlertDescription::CertificateRequired
           end
+        end
 
-          it "raises ArgumentError for an unknown verify_mode" do
-            params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "sometimes"}
-            expect_raises(ArgumentError, %(unknown verify mode "sometimes")) do
-              HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
-            end
+        it "raises ArgumentError for an unknown verify_mode" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "sometimes"}
+          expect_raises(ArgumentError, %(unknown verify mode "sometimes")) do
+            HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
           end
+        end
 
-          it "raises ArgumentError when ca= names a directory" do
-            params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => datapath("openssl")}
-            expect_raises(ArgumentError, "names a directory") do
-              HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
-            end
+        it "raises ArgumentError when ca= names a directory" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => datapath("openssl")}
+          expect_raises(ArgumentError, "names a directory") do
+            HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
           end
+        end
 
-          it "refuses a client that offers at most TLS 1.2" do
-            params = URI::Params{"key" => private_key, "cert" => certificate}
-            server = HTTP::Server.new { |context| context.response.print "ok" }
-            address = server.bind("tls://127.0.0.1:0?#{params}").as(Socket::IPAddress)
-            client_context = OpenSSL::SSL::Context::Client.new
-            client_context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
-            client_context.add_options(OpenSSL::SSL::Options::NO_TLS_V1_3)
-            run_server(server) do
-              TCPSocket.open(address.address, address.port) do |socket|
-                expect_raises(OpenSSL::SSL::Error, /protocol version/) do
-                  OpenSSL::SSL::Socket::Client.new(socket, client_context)
-                end
+        it "refuses a client that offers at most TLS 1.2" do
+          params = URI::Params{"key" => private_key, "cert" => certificate}
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind("tls://127.0.0.1:0?#{params}").as(Socket::IPAddress)
+          client_context = OpenSSL::SSL::Context::Client.new
+          client_context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
+          client_context.add_options(OpenSSL::SSL::Options::NO_TLS_V1_3)
+          run_server(server) do
+            TCPSocket.open(address.address, address.port) do |socket|
+              expect_raises(OpenSSL::SSL::Error, /protocol version/) do
+                OpenSSL::SSL::Socket::Client.new(socket, client_context)
               end
             end
           end
         end
-      {% end %}
+      end
 
       it "fails with unknown scheme" do
         server = HTTP::Server.new { }
