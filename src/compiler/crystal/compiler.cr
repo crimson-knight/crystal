@@ -256,9 +256,11 @@ module Crystal
     # The memory one release partition is estimated to add while it is
     # optimized and emitted, per byte of the program's bitcode divided by
     # the number of partitions, and the memory each one adds besides.
-    # Measured on m4-mini-02 at `-O3` (8 partitions): the reference Amber
-    # app's partitions added CALIBRATE MB at the peak with 8 at a time and
-    # CALIBRATE MB with one at a time, from CALIBRATE MB of program bitcode.
+    # Measured on m4-mini-02 at `-O3` with 8 partitions of the reference
+    # Amber app (18 MB of program bitcode, so about 2.3 MB a partition): the
+    # peak footprint was 1,542 MB with 8 at a time, 1,275 MB with 4 and
+    # 1,008 MB with one, about 76 MB for each partition at a time, or 34
+    # bytes per byte of its bitcode. The estimate rounds that up.
     RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE = 40_i64
     RELEASE_PARTITION_BASE_MEMORY_BYTES             = 16_i64 * 1024 * 1024
 

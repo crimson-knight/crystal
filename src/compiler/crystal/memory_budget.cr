@@ -21,6 +21,9 @@ module Crystal
   #   `MALLOC_RELIEF_BYTES` of IR spilled.
   # * The object file workers share the budget less what the compiler
   #   process itself holds in that stage.
+  # * A release build runs only as many partitions at a time as fit in
+  #   what the compiler does not hold already (see
+  #   `Compiler#release_partition_worker_count`).
   #
   # A budget is a ceiling: it never raises a setting given explicitly on
   # the command line.
