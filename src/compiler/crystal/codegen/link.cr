@@ -222,8 +222,9 @@ module Crystal
       # CRYSTAL_LIBRARY_PATH), whose folders hold the host's collector: the
       # linker takes the first folder that holds a libgc. `--link-flags=-L...`
       # comes before these flags and still wins.
-      if target_gc_path = CrystalLibraryPath.target_gc_path(codegen_target, compiler_origin)
-        flags << quote_flag("-L#{target_gc_path}", cross_compiling)
+      bundled_gc_path = bundled_collector_path(compiler_origin)
+      if bundled_gc_path
+        flags << quote_flag("-L#{bundled_gc_path}", cross_compiling)
       end
 
       # Add CRYSTAL_LIBRARY_PATH locations, so the linker preferentially
@@ -232,8 +233,6 @@ module Crystal
         flags << quote_flag("-L#{path}", cross_compiling)
       end
 
-      collector_by_name = links_collector_by_name?
-
       link_annotations.reverse_each do |ann|
         if ldflags = ann.ldflags
           flags << ldflags
@@ -241,7 +240,7 @@ module Crystal
 
         # First, check pkg-config for the pkg-config module name if provided, then
         # check pkg-config with the lib name, then fall back to -lname
-        if collector_by_name && ann.lib == COLLECTOR_LIBRARY
+        if bundled_gc_path && ann.lib == COLLECTOR_LIBRARY
           flags << quote_flag("-l#{COLLECTOR_LIBRARY}", cross_compiling)
         elsif (pkg_config_name = ann.pkg_config) && (flag = pkg_config(pkg_config_name, static_build))
           flags << flag
@@ -262,17 +261,20 @@ module Crystal
       flags.join(" ")
     end
 
-    # Whether the collector links as `-lgc`, without asking pkg-config: for a
-    # target the compiler ships a collector for (`CrystalLibraryPath.target_gc_name`)
-    # built on another operating system. The host's pkg-config describes the
-    # host's own `bdw-gc` (Homebrew's macOS build, for example), which such a
-    # link rejects. Every other library still goes through pkg-config, so a
-    # pkg-config pointed at a target sysroot keeps working.
-    def links_collector_by_name? : Bool
+    # Returns the folder of the collector the compiler ships for this
+    # program's target (`CrystalLibraryPath.target_gc_path` under
+    # *compiler_origin*) when the program is built on another operating
+    # system, or `nil`. The link then searches that folder first and links
+    # the collector as `-lgc` without asking pkg-config, which describes the
+    # host's own `bdw-gc` (Homebrew's macOS build, for example). Without the
+    # folder (a compiler installed without the target archives), the
+    # collector goes through pkg-config as before, so a pkg-config pointed at
+    # a target sysroot keeps working; every other library always does.
+    def bundled_collector_path(compiler_origin : String? = CrystalLibraryPath.compiler_origin) : String?
       target = codegen_target
-      return false unless CrystalLibraryPath.target_gc_name(target)
+      return if Crystal::Config.host_target.os_name == target.os_name
 
-      Crystal::Config.host_target.os_name != target.os_name
+      CrystalLibraryPath.target_gc_path(target, compiler_origin)
     end
 
     private def lib_flags_wasm(cross_compiling)

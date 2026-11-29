@@ -95,27 +95,53 @@ describe "Crystal::CrystalLibraryPath.target_gc_name for Mac Catalyst" do
   end
 end
 
-describe "Crystal::Program#links_collector_by_name?" do
-  it "is false for the host's own target" do
-    program_for(Crystal::Config.host_target.to_s).links_collector_by_name?.should be_false
+# An origin folder that holds every target collector archive, for *block*.
+private def with_target_collectors(name : String, &)
+  with_tempfile(name) do |origin|
+    {"ios-simulator", "ios", "android-arm64"}.each do |target_name|
+      Dir.mkdir_p(File.join(origin, "gc", target_name))
+      File.write(File.join(origin, "gc", target_name, "libgc.a"), "")
+    end
+    yield origin
+  end
+end
+
+describe "Crystal::Program#bundled_collector_path" do
+  it "is nil for the host's own target" do
+    with_target_collectors("bundled-host") do |origin|
+      program_for(Crystal::Config.host_target.to_s).bundled_collector_path(origin).should be_nil
+    end
   end
 
   {% unless flag?(:ios) %}
-    it "is true for an iOS program built on another operating system" do
-      program_for("arm64-apple-ios16.0-simulator").links_collector_by_name?.should be_true
-      program_for("arm64-apple-ios16.0").links_collector_by_name?.should be_true
+    it "is the iOS folders for iOS programs built on another operating system" do
+      with_target_collectors("bundled-ios") do |origin|
+        program_for("arm64-apple-ios16.0-simulator").bundled_collector_path(origin).should eq(File.join(origin, "gc", "ios-simulator"))
+        program_for("arm64-apple-ios16.0").bundled_collector_path(origin).should eq(File.join(origin, "gc", "ios"))
+      end
     end
   {% end %}
 
   {% unless flag?(:android) %}
-    it "is true for an arm64 Android program built on another operating system" do
-      program_for("aarch64-linux-android26").links_collector_by_name?.should be_true
+    it "is the Android folder for an arm64 Android program built on another operating system" do
+      with_target_collectors("bundled-android") do |origin|
+        program_for("aarch64-linux-android26").bundled_collector_path(origin).should eq(File.join(origin, "gc", "android-arm64"))
+      end
     end
 
-    it "is false for a target the compiler ships no collector for" do
-      program_for("armv7-linux-androideabi26").links_collector_by_name?.should be_false
+    it "is nil for a target the compiler ships no collector for" do
+      with_target_collectors("bundled-armv7") do |origin|
+        program_for("armv7-linux-androideabi26").bundled_collector_path(origin).should be_nil
+      end
     end
   {% end %}
+
+  it "is nil when the compiler was installed without the target archives" do
+    with_tempfile("bundled-none") do |origin|
+      Dir.mkdir_p(origin)
+      program_for("aarch64-linux-android26").bundled_collector_path(origin).should be_nil
+    end
+  end
 end
 
 # A program for *triple* that uses the collector's `@[Link]` annotation (as
@@ -191,6 +217,24 @@ describe "Crystal::Program#lib_flags with target collectors" do
           list_of_flags.should contain("-lgc")
           list_of_flags.should_not contain("-L/host/bdw-gc/lib")
           list_of_flags.should contain("-lfakesysroot")
+        end
+      end
+    end
+  {% end %}
+
+  {% unless flag?(:ios) %}
+    it "keeps pkg-config's collector for iOS when the compiler has no iOS archive" do
+      pending! "pkg-config is not installed" unless Crystal::Program::PKG_CONFIG_PATH
+
+      with_tempfile("lib-flags-ios-no-archive-origin", "lib-flags-ios-no-archive-pkgconfig") do |origin, pkg_config_path|
+        Dir.mkdir_p(origin)
+        write_pkg_config_files(pkg_config_path)
+
+        with_env("PKG_CONFIG_PATH": pkg_config_path) do
+          lib_flags = program_linking_collector("arm64-apple-ios16.0-simulator").lib_flags(false, origin)
+
+          lib_flags.should contain("-L/host/bdw-gc/lib -lgc")
+          lib_flags.should_not contain(File.join(origin, "gc"))
         end
       end
     end
