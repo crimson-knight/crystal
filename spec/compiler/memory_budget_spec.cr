@@ -10,7 +10,7 @@ private def write_cgroup_files(root : String, files : Hash(String, String)) : Ni
 end
 
 private GIBIBYTE = 1024_i64 ** 3
-private PHYSICAL = 16 * GIBIBYTE
+private PHYSICAL = 16_i64 * GIBIBYTE
 
 describe Crystal::MemoryBudget do
   it "reads sizes in gigabytes, megabytes and plain megabytes" do
@@ -71,7 +71,7 @@ describe Crystal::MemoryBudget do
     it "takes a cgroup v2 limit, and none for max" do
       with_tempfile("cgroup_v2") do |root|
         write_cgroup_files(root, {"docker/abc/memory.max" => "2147483648"})
-        Crystal::MemoryBudget.from_limits("0::/docker/abc\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits("0::/docker/abc\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2_i64 * GIBIBYTE)
       end
       with_tempfile("cgroup_v2_max") do |root|
         write_cgroup_files(root, {"docker/abc/memory.max" => "max", "docker/abc/memory.high" => "max"})
@@ -82,9 +82,9 @@ describe Crystal::MemoryBudget do
     it "takes the smallest limit of the group and the groups above it, memory.high included" do
       with_tempfile("cgroup_v2_parent") do |root|
         write_cgroup_files(root, {"runner.slice/memory.max" => "3221225472", "runner.slice/job/memory.max" => "max"})
-        Crystal::MemoryBudget.from_limits("0::/runner.slice/job\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(3 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits("0::/runner.slice/job\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(3_i64 * GIBIBYTE)
         write_cgroup_files(root, {"runner.slice/job/memory.high" => "2147483648"})
-        Crystal::MemoryBudget.from_limits("0::/runner.slice/job\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits("0::/runner.slice/job\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2_i64 * GIBIBYTE)
       end
     end
 
@@ -112,7 +112,7 @@ describe Crystal::MemoryBudget do
         Crystal::MemoryBudget.from_limits("not a cgroup line\n", root, nil, nil, PHYSICAL).should be_nil
         Crystal::MemoryBudget.from_limits(nil, root, nil, nil, PHYSICAL).should be_nil
         write_cgroup_files(root, {"docker/abc/memory.max" => "2147483648"})
-        Crystal::MemoryBudget.from_limits("not a cgroup line\n0::/docker/abc\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits("not a cgroup line\n0::/docker/abc\n", root, nil, nil, PHYSICAL).try(&.bytes).should eq(2_i64 * GIBIBYTE)
       end
     end
 
@@ -120,8 +120,8 @@ describe Crystal::MemoryBudget do
       with_tempfile("cgroup_none") do |root|
         Dir.mkdir_p(root)
         Crystal::MemoryBudget.from_limits(nil, root, UInt64::MAX, UInt64::MAX, PHYSICAL).should be_nil
-        Crystal::MemoryBudget.from_limits(nil, root, UInt64::MAX, 3_u64 * 1024 ** 3, PHYSICAL).try(&.bytes).should eq(3 * GIBIBYTE)
-        Crystal::MemoryBudget.from_limits(nil, root, 2_u64 * 1024 ** 3, 3_u64 * 1024 ** 3, PHYSICAL).try(&.bytes).should eq(2 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits(nil, root, UInt64::MAX, 3_u64 * 1024 ** 3, PHYSICAL).try(&.bytes).should eq(3_i64 * GIBIBYTE)
+        Crystal::MemoryBudget.from_limits(nil, root, 2_u64 * 1024 ** 3, 3_u64 * 1024 ** 3, PHYSICAL).try(&.bytes).should eq(2_i64 * GIBIBYTE)
       end
     end
 
