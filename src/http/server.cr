@@ -86,8 +86,7 @@ require "log"
 # `http/server`, adds `#bind_tls` and the `tls://` scheme of `#bind`. TLS runs
 # on Beryl (TLS 1.3, written in Crystal; no OpenSSL is linked) and takes an
 # `HTTP::Server::TLSServerContext`; a program that requires `openssl` can also
-# pass an `OpenSSL::SSL::Context::Server`, and a `-Duse_openssl` build runs
-# TLS on OpenSSL for one release.
+# pass an `OpenSSL::SSL::Context::Server`.
 #
 # `#bind(uri : URI)` and `#bind(uri : String)` parse socket configuration for
 # one of these types from an `URI`. This can be useful for injecting plain text

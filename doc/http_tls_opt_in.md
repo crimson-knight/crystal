@@ -19,10 +19,11 @@ Beryl's hash functions, which use the processor's SHA-1, SHA-256 and SHA-512
 instructions where it has them.
 
 `require "openssl"` still works and still binds the system OpenSSL, for
-programs that ask for it. `-Duse_openssl` is a legacy fallback for this one
-release only: it puts `HTTP::Client`, `HTTP::WebSocket` and
-`HTTP::Server#bind_tls` back on OpenSSL, and it is removed in the next
-release. TLS is 1.3 only; a peer that speaks only TLS 1.2 needs to upgrade.
+programs that ask for it. `-Duse_openssl`, the one-release fallback, is
+removed: a program built with it compiles, links no OpenSSL through `http`,
+and speaks TLS on Beryl, in `HTTP::Client`, `HTTP::WebSocket` and
+`HTTP::Server#bind_tls` alike. TLS is 1.3 only; a peer that speaks only
+TLS 1.2 needs to upgrade.
 
 ## Digests
 
@@ -63,10 +64,10 @@ times on Zen 5 before, 1.06 times after. Intel Xeon was already 1.06 times.
 
 `HTTP::Server#bind_tls` and the `tls://` scheme of `HTTP::Server#bind` live in
 `src/http/server/tls.cr`. They take an `HTTP::Server::TLSServerContext`,
-which is `Crystal::Beryl::TLS::Context::Server` (or
-`OpenSSL::SSL::Context::Server` in a `-Duse_openssl` build).
-`certificate_chain=` and `private_key=` are the setters both builds share,
-so code that sets only those compiles either way. Client certificates are
+which is `Crystal::Beryl::TLS::Context::Server` in every build.
+`certificate_chain=` and `private_key=` are the setters it shares with
+`OpenSSL::SSL::Context::Server`, so code that sets only those compiles with
+either context. Client certificates are
 set differently: `client_verify_mode = :required` and
 `client_ca_certificates = "clients-ca.pem"` on Beryl, `verify_mode=` and
 `ca_certificates=` on OpenSSL.
@@ -93,8 +94,38 @@ A program gets the listener by requiring any of:
 
 `tls://host:port?key=...&cert=...` takes the parameters it took before:
 `key`, `cert`, `verify_mode` (`none`, `peer`, `force-peer`) and `ca` (a PEM
-file of the CAs that issue client certificates; a directory of CAs needs
-`-Duse_openssl`).
+file of the CAs that issue client certificates; for a directory of CAs,
+require `openssl` and pass an `OpenSSL::SSL::Context::Server` to
+`bind_tls`).
+
+## HTTP::Client and HTTP::WebSocket TLS
+
+`HTTP::Client` and `HTTP::WebSocket` take `tls: true` (the default context,
+`HTTP::Client.default_tls_context`), `false` or `nil`, or an
+`HTTP::Client::TLSClientContext`, which is `Crystal::Beryl::TLS::Context::Client`
+in every build. `-Duse_openssl` does not change that alias.
+
+A program that also requires `openssl`, before or after `http`, can pass an
+`OpenSSL::SSL::Context::Client` as `tls` in every build, as on stock Crystal.
+That connection runs on OpenSSL (`OpenSSL::SSL::Socket::Client`), and
+`client.openssl_tls_context` returns the context it was given. `client.tls`
+is `Crystal::Beryl::TLS::Context::Client` in every program, whatever else it
+requires, so Beryl calls such as `client.tls.list_of_alpn_protocols << "h2"`
+keep compiling when a shard adds `require "openssl"` or `"openssl/hmac"`. For
+a client given an OpenSSL context, `client.tls?` is `nil` and `client.tls`
+raises `NilAssertionError`; `client.uses_tls?` answers whether a client
+connects over TLS with either context.
+
+```crystal
+require "http/client"
+require "openssl"
+
+context = OpenSSL::SSL::Context::Client.new
+context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
+client = HTTP::Client.new("localhost", 8443, tls: context)
+client.openssl_tls_context # => context
+client.get("/")
+```
 
 ## OAuth and OAuth2
 
@@ -113,7 +144,13 @@ Signatures are byte-for-byte the same.
 | `require "http"` and `bind_tls` with an `OpenSSL::SSL::Context::Server` | worked | add `require "openssl"`; or build the context as `HTTP::Server::TLSServerContext` |
 | `require "http"` and `bind("tls://...")` | OpenSSL server | Beryl server, TLS 1.3 only |
 | `bind("tls://...?key=missing.key")` | raised `OpenSSL::Error` | raises `File::NotFoundError` (an `IO::Error`); a `rescue OpenSSL::Error` around `bind` no longer matches |
-| `HTTP::Server` with TLS 1.2 clients | served | refused with the protocol_version alert (TLS 1.3 only). The clients need to upgrade; `-Duse_openssl` is a one-release legacy fallback, removed next release |
+| `HTTP::Client.new(..., tls: OpenSSL::SSL::Context::Client.new)`, and the same for `HTTP::WebSocket.new` and `HTTP::Client.get` and its siblings | compiled only with `-Duse_openssl` | compiles in every build when the program requires `openssl` (before or after `http`); the connection runs on OpenSSL. Without `require "openssl"`: `undefined constant OpenSSL`; add the require, or build the context as `HTTP::Client::TLSClientContext` |
+| `client.tls` for a client given an `OpenSSL::SSL::Context::Client` | returned that context (with `-Duse_openssl`) | `client.tls?` is `nil` and `client.tls` raises `NilAssertionError`; read it from `client.openssl_tls_context` (defined when the program requires `openssl`). `client.tls` stays `Crystal::Beryl::TLS::Context::Client` in every program |
+| Code that asks whether a client is HTTPS with `client.tls?` (or `!client.tls?.nil?`) | worked for every context | `nil` for a client given an `OpenSSL::SSL::Context::Client`. Call `client.uses_tls?` instead, which is `true` for a Beryl or an OpenSSL context; `OAuth` and `OAuth2` sign with it |
+| Macro code that detects the full `HTTP::Client` with `HTTP::Client.has_constant?("TLSContext")` | `true` | `false` at top level: `TLSContext` is declared in a `macro finished` hook. Check `HTTP::Client.has_constant?("TLSClientContext")` instead; types, restrictions and aliases that name `TLSContext` are unchanged |
+| OpenSSL setters on `HTTP::Client::TLSClientContext`, such as `verify_mode = OpenSSL::SSL::VerifyMode::NONE`, `add_options` or `ciphers=` | compiled only with `-Duse_openssl` | fails: `TLSClientContext` is Beryl's context in every build. Fix: `HTTP::Client::TLSClientContext.insecure` for no verification (`ca_certificates=`, `certificate_chain=` and `private_key=` carry over), or `require "openssl"` and pass an `OpenSSL::SSL::Context::Client` |
+| `HTTP::Client` to a TLS 1.2-only server, default or Beryl context | connected with `-Duse_openssl` | raises `Crystal::Beryl::TLS::Error` naming TLS 1.3; the server needs to support TLS 1.3. A client given an `OpenSSL::SSL::Context::Client` negotiates the versions that context allows |
+| `HTTP::Server` with TLS 1.2 clients | served | refused with the protocol_version alert (TLS 1.3 only). The clients need to upgrade; the `-Duse_openssl` fallback is removed |
 | `require "http/server"`, plain HTTP | links no OpenSSL | unchanged |
 | `HTTP::WebSocket` split (`http/web_socket/core.cr` for servers, `http/web_socket/client.cr` for opening connections) | | unchanged |
 
@@ -126,6 +163,5 @@ require `http/server` (instead of `http`) and
 - `require "openssl"` and everything under `OpenSSL::` (`OpenSSL::Cipher`,
   `OpenSSL::HMAC`, `OpenSSL::PKCS5`, `OpenSSL::Digest`, `OpenSSL::SSL`),
   for programs that ask for them.
-- `-Duse_openssl` builds.
 - Windows: the system root store is read through OpenSSL
   (`src/crystal/system/win32/crypto.cr`).

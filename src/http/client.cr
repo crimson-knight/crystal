@@ -63,11 +63,9 @@ require "./client/tls"
 # ### Client certificates
 #
 # A server that asks for a client certificate (mutual TLS) gets the chain and
-# key set on the `TLSClientContext`. On Beryl, the default TLS stack, the
-# chain is a PEM file, leaf first, and the key a PEM private key (PKCS #8,
-# SEC 1 or PKCS #1); `certified_key=` takes both already loaded. A
-# `-Duse_openssl` build takes the same two setters on
-# `OpenSSL::SSL::Context::Client`.
+# key set on the `TLSClientContext`. The chain is a PEM file, leaf first, and
+# the key a PEM private key (PKCS #8, SEC 1 or PKCS #1); `certified_key=`
+# takes both already loaded.
 #
 # ```
 # require "http/client"
@@ -121,9 +119,11 @@ class HTTP::Client
   # ```
   getter port : Int32
 
-  # If this client uses TLS, returns its `TLSClientContext` (Beryl's
-  # `Crystal::Beryl::TLS::Context::Client`, or `OpenSSL::SSL::Context::Client`
-  # in a `-Duse_openssl` build), raises otherwise.
+  # If this client uses TLS through Beryl, returns its `TLSClientContext`
+  # (`Crystal::Beryl::TLS::Context::Client`), raises otherwise. The type is
+  # the same in every program, whatever else it requires. A client given an
+  # `OpenSSL::SSL::Context::Client` returns that context from
+  # `#openssl_tls_context` instead (defined when the program requires `openssl`).
   #
   # Changes made after the initial request will have no effect.
   #
@@ -132,9 +132,35 @@ class HTTP::Client
   #
   # client = HTTP::Client.new "www.example.com", tls: true
   # client.tls # => #<Crystal::Beryl::TLS::Context::Client ...>
+  # client.tls.list_of_alpn_protocols << "h2"
   # ```
   getter! tls : TLSClientContext
-  alias TLSContext = TLSClientContext | Bool | Nil
+
+  # Returns `true` if this client connects over TLS, with a `TLSClientContext`
+  # or, in a program that requires `openssl`, an `OpenSSL::SSL::Context::Client`.
+  # Use it to ask "is this HTTPS?": `#tls?` is `nil` for a client given an
+  # OpenSSL context.
+  #
+  # ```
+  # require "http/client"
+  #
+  # HTTP::Client.new("www.example.com", tls: true).uses_tls? # => true
+  # HTTP::Client.new("www.example.com").uses_tls?            # => false
+  # ```
+  def uses_tls? : Bool
+    !tls_context_for_connection.nil?
+  end
+
+  # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
+  # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
+  # for none, or a `TLSClientContext`. A program that requires `openssl`,
+  # before or after `http/client`, can also pass an
+  # `OpenSSL::SSL::Context::Client`. The alias is declared once every file is
+  # loaded, when that is known, so macro code that looks for the full client
+  # checks `HTTP::Client.has_constant?("TLSClientContext")` instead.
+  macro finished
+    alias TLSContext = TLSClientContext | {% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %} OpenSSL::SSL::Context::Client | {% end %} Bool | Nil
+  end
 
   # Whether automatic compression/decompression is enabled.
   property? compress : Bool = true
@@ -150,16 +176,30 @@ class HTTP::Client
   def initialize(@host : String, port = nil, tls : TLSContext = nil)
     check_host_only(@host)
 
-    @tls = case tls
-           when true
-             HTTP::Client.default_tls_context
-           when TLSClientContext
-             tls
-           when false, nil
-             nil
-           end
+    @tls = HTTP::Client.beryl_tls_context_for(tls)
+    is_using_tls = tls.is_a?(Bool) ? tls : !tls.nil?
+    @port = (port || (is_using_tls ? 443 : 80)).to_i
+    remember_openssl_tls_context(tls)
+  end
 
-    @port = (port || (@tls ? 443 : 80)).to_i
+  # The Beryl context `#tls` holds for a *tls* argument: the default context
+  # for `true`, the context itself, or `nil` for none (and, in a program that
+  # requires `openssl`, for an `OpenSSL::SSL::Context::Client`).
+  protected def self.beryl_tls_context_for(tls : Bool) : TLSClientContext?
+    tls ? default_tls_context : nil
+  end
+
+  protected def self.beryl_tls_context_for(tls : TLSClientContext) : TLSClientContext
+    tls
+  end
+
+  protected def self.beryl_tls_context_for(tls : Nil) : Nil
+    nil
+  end
+
+  # Keeps a given `OpenSSL::SSL::Context::Client`; `http/client/tls/openssl`
+  # defines it for programs that require `openssl`.
+  private def remember_openssl_tls_context(tls : TLSContext) : Nil
   end
 
   # Creates a new HTTP client bound to an existing `IO`.
@@ -856,7 +896,7 @@ class HTTP::Client
     io.write_timeout = @write_timeout if @write_timeout
     io.sync = false
 
-    if tls = @tls
+    if tls = tls_context_for_connection
       tcp_socket = io
       begin
         io = HTTP::Client.open_tls_socket(tcp_socket, tls, hostname.rchop('.'))
@@ -870,8 +910,14 @@ class HTTP::Client
     @io = io
   end
 
+  # The context the connection's TLS handshake runs with, or `nil` for plain
+  # HTTP. `http/client/tls/openssl` widens it to a given OpenSSL context.
+  private def tls_context_for_connection : TLSClientContext?
+    @tls
+  end
+
   private def host_header
-    if (@tls && @port != 443) || (!@tls && @port != 80)
+    if (uses_tls? && @port != 443) || (!uses_tls? && @port != 80)
       "#{@host}:#{@port}"
     else
       @host
@@ -894,17 +940,25 @@ class HTTP::Client
   protected def self.tls_flag(uri, context : TLSContext) : TLSContext
     scheme = uri.scheme
     raise ArgumentError.new("Missing scheme: #{uri}") if !scheme
-    case {scheme, context}
-    when {"http", false}, {"http", nil}
-      false
-    when {"http", TLSClientContext}
-      raise ArgumentError.new("TLS context given for HTTP URI")
-    when {"https", true}, {"https", nil}
-      true
-    when {"https", TLSClientContext}
-      context
+    if context.is_a?(Bool) || context.nil?
+      case {scheme, context}
+      when {"http", false}, {"http", nil}
+        false
+      when {"https", true}, {"https", nil}
+        true
+      else
+        raise ArgumentError.new "Unsupported scheme: #{scheme}"
+      end
     else
-      raise ArgumentError.new "Unsupported scheme: #{scheme}"
+      # A context: Beryl's, or OpenSSL's in a program that requires `openssl`.
+      case scheme
+      when "http"
+        raise ArgumentError.new("TLS context given for HTTP URI")
+      when "https"
+        context
+      else
+        raise ArgumentError.new "Unsupported scheme: #{scheme}"
+      end
     end
   end
 
@@ -971,3 +1025,10 @@ require "socket"
 require "uri"
 require "base64"
 require "./common"
+
+# A program that requires `openssl` can pass an `OpenSSL::SSL::Context::Client`
+# as `tls`; a program that requires `openssl` later gets it from the end of
+# `openssl.cr`.
+{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
+  require "./client/tls/openssl"
+{% end %}
