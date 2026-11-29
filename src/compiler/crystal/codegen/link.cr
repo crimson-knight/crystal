@@ -120,6 +120,48 @@ module Crystal
     class_getter paths : Array(String) do
       default_paths
     end
+
+    # The folder, inside the compiler's own directory, that holds the Boehm
+    # collectors built for targets other than the host. Each target's
+    # `libgc.a` sits in a folder named by `.target_gc_name`, for example
+    # `gc/ios-simulator/libgc.a` beside the compiler executable.
+    TARGET_GC_DIRECTORY = "gc"
+
+    # Returns the name of the folder that holds the collector built for
+    # *target*, or `nil` when the compiler ships none for it (the host's
+    # collector comes from the library path).
+    #
+    # ```
+    # target = Crystal::Codegen::Target.new("arm64-apple-ios16.0-simulator")
+    # Crystal::CrystalLibraryPath.target_gc_name(target) # => "ios-simulator"
+    # ```
+    def self.target_gc_name(target : Codegen::Target) : String?
+      return unless target.architecture == "aarch64"
+
+      if target.ios_simulator?
+        "ios-simulator"
+      elsif target.ios?
+        "ios"
+      elsif target.android?
+        "android-arm64"
+      end
+    end
+
+    # Returns the folder under *origin* (the compiler's directory) that holds
+    # a `libgc.a` built for *target*, or `nil` when there is none.
+    def self.target_gc_path(target : Codegen::Target, origin : String? = compiler_origin) : String?
+      return unless origin
+      return unless name = target_gc_name(target)
+
+      path = File.join(origin, TARGET_GC_DIRECTORY, name)
+      path if File.file?(File.join(path, "libgc.a"))
+    end
+
+    private def self.compiler_origin : String?
+      if executable_path = Process.executable_path
+        File.dirname(executable_path)
+      end
+    end
   end
 
   class Program
@@ -164,11 +206,21 @@ module Crystal
       # Instruct the linker to link statically if the user asks
       flags << "-static" if static_build
 
+      # A program for iOS or Android links the collector the compiler ships
+      # for that target. Its folder comes first: the linker takes the first
+      # folder that holds a libgc, and the library path below holds the
+      # host's. `--link-flags=-L...` comes before these flags and still wins.
+      if target_gc_path = CrystalLibraryPath.target_gc_path(codegen_target)
+        flags << quote_flag("-L#{target_gc_path}", cross_compiling)
+      end
+
       # Add CRYSTAL_LIBRARY_PATH locations, so the linker preferentially
       # searches user-given library paths.
       CrystalLibraryPath.paths.each do |path|
         flags << quote_flag("-L#{path}", cross_compiling)
       end
+
+      use_pkg_config = host_pkg_config_describes_target?
 
       link_annotations.reverse_each do |ann|
         if ldflags = ann.ldflags
@@ -177,9 +229,9 @@ module Crystal
 
         # First, check pkg-config for the pkg-config module name if provided, then
         # check pkg-config with the lib name, then fall back to -lname
-        if (pkg_config_name = ann.pkg_config) && (flag = pkg_config(pkg_config_name, static_build))
+        if use_pkg_config && (pkg_config_name = ann.pkg_config) && (flag = pkg_config(pkg_config_name, static_build))
           flags << flag
-        elsif (lib_name = ann.lib) && (flag = pkg_config(lib_name, static_build))
+        elsif use_pkg_config && (lib_name = ann.lib) && (flag = pkg_config(lib_name, static_build))
           flags << flag
         elsif (lib_name = ann.lib)
           flags << quote_flag("-l#{lib_name}", cross_compiling)
@@ -194,6 +246,17 @@ module Crystal
       flags << "-llog" if has_flag?("android")
 
       flags.join(" ")
+    end
+
+    # Whether the host's pkg-config describes libraries the target can link.
+    # It describes the host's own libraries (for example Homebrew's `bdw-gc`
+    # built for macOS), so an iOS or Android program built on another
+    # operating system links its libraries by name instead.
+    def host_pkg_config_describes_target? : Bool
+      target = codegen_target
+      return true unless target.ios? || target.android?
+
+      Crystal::Config.host_target.os_name == target.os_name
     end
 
     private def lib_flags_wasm(cross_compiling)

@@ -42,3 +42,68 @@ describe Crystal::CrystalLibraryPath do
     end
   end
 end
+
+describe "Crystal::CrystalLibraryPath.target_gc_name" do
+  it "names the folder of each target the compiler ships a collector for" do
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("arm64-apple-ios16.0-simulator")).should eq("ios-simulator")
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("arm64-apple-ios16.0")).should eq("ios")
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("aarch64-linux-android26")).should eq("android-arm64")
+  end
+
+  it "names no folder for the host's own targets" do
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("arm64-apple-macosx13.0")).should be_nil
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("aarch64-linux-gnu")).should be_nil
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("x86_64-apple-ios16.0-simulator")).should be_nil
+  end
+end
+
+describe "Crystal::CrystalLibraryPath.target_gc_path" do
+  it "returns the target's folder beside the compiler when it holds a libgc.a" do
+    with_tempfile("target-gc-origin") do |origin|
+      gc_path = File.join(origin, "gc", "ios-simulator")
+      Dir.mkdir_p(gc_path)
+      File.write(File.join(gc_path, "libgc.a"), "")
+
+      target = Crystal::Codegen::Target.new("arm64-apple-ios16.0-simulator")
+      Crystal::CrystalLibraryPath.target_gc_path(target, origin).should eq(gc_path)
+    end
+  end
+
+  it "returns nil when the target's folder holds no libgc.a" do
+    with_tempfile("target-gc-empty-origin") do |origin|
+      Dir.mkdir_p(File.join(origin, "gc", "android-arm64"))
+
+      target = Crystal::Codegen::Target.new("aarch64-linux-android26")
+      Crystal::CrystalLibraryPath.target_gc_path(target, origin).should be_nil
+    end
+  end
+
+  it "returns nil for a target the compiler ships no collector for" do
+    with_tempfile("target-gc-host-origin") do |origin|
+      Dir.mkdir_p(File.join(origin, "gc", "lib"))
+      File.write(File.join(origin, "gc", "lib", "libgc.a"), "")
+
+      target = Crystal::Codegen::Target.new("arm64-apple-macosx13.0")
+      Crystal::CrystalLibraryPath.target_gc_path(target, origin).should be_nil
+    end
+  end
+end
+
+describe "Crystal::Program#host_pkg_config_describes_target?" do
+  it "is true for the host's own target" do
+    program_for(Crystal::Config.host_target.to_s).host_pkg_config_describes_target?.should be_true
+  end
+
+  {% unless flag?(:ios) %}
+    it "is false for an iOS program built on another operating system" do
+      program_for("arm64-apple-ios16.0-simulator").host_pkg_config_describes_target?.should be_false
+      program_for("arm64-apple-ios16.0").host_pkg_config_describes_target?.should be_false
+    end
+  {% end %}
+
+  {% unless flag?(:android) %}
+    it "is false for an Android program built on another operating system" do
+      program_for("aarch64-linux-android26").host_pkg_config_describes_target?.should be_false
+    end
+  {% end %}
+end
