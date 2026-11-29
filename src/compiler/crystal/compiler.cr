@@ -2672,7 +2672,7 @@ module Crystal
       return part_count unless limit_bytes
 
       share_bytes = bitcode_bytesize // part_count
-      held_bytes = part_count * share_bytes * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      held_bytes = share_bytes * part_count * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
       working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
       room_bytes = limit_bytes - footprint_bytes - held_bytes
       (room_bytes // working_bytes).clamp(1_i64, part_count.to_i64).to_i32
