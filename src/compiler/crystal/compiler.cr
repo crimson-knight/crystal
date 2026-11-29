@@ -1340,16 +1340,15 @@ module Crystal
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
         link_flags += " --target=#{ndk_arch_triple}"
 
-        # Find NDK clang from ANDROID_NDK_HOME
-        ndk_home = ENV["ANDROID_NDK_HOME"]? || ENV["NDK_HOME"]? || ""
-        if ndk_home.empty?
+        # On Android the system clang links; from any other host the NDK's
+        # clang does, chosen by version (`AndroidNDK.find`). A
+        # cross-compilation prints the command for another machine, so it
+        # names the linker plainly.
+        {% if flag?(:android) %}
           linker = "clang"
-        else
-          # NDK prebuilt bin directory
-          prebuilt_glob = File.join(ndk_home, "toolchains", "llvm", "prebuilt", "*", "bin", "clang")
-          prebuilt_matches = Dir.glob(prebuilt_glob)
-          linker = prebuilt_matches.first? || "clang"
-        end
+        {% else %}
+          linker = @cross_compile ? "clang" : AndroidNDK.find.clang_path
+        {% end %}
 
         {linker, %(#{Process.quote_posix(linker)} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)}), object_names}
       else

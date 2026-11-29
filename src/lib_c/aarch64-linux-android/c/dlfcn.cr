@@ -1,4 +1,6 @@
-@[Link(ldflags: "/system/lib64/libdl.so")]
+# `-ldl` finds the NDK sysroot's libdl when linking from another host
+# through the NDK's clang, and the system's when linking on the device.
+@[Link("dl")]
 lib LibC
   RTLD_LAZY    = 0x00001
   RTLD_NOW     = 0x00002
