@@ -89,21 +89,129 @@ describe "Crystal::CrystalLibraryPath.target_gc_path" do
   end
 end
 
-describe "Crystal::Program#host_pkg_config_describes_target?" do
-  it "is true for the host's own target" do
-    program_for(Crystal::Config.host_target.to_s).host_pkg_config_describes_target?.should be_true
+describe "Crystal::CrystalLibraryPath.target_gc_name for Mac Catalyst" do
+  it "names no folder: neither the device nor the simulator archive fits" do
+    Crystal::CrystalLibraryPath.target_gc_name(Crystal::Codegen::Target.new("arm64-apple-ios16.0-macabi")).should be_nil
+  end
+end
+
+describe "Crystal::Program#links_collector_by_name?" do
+  it "is false for the host's own target" do
+    program_for(Crystal::Config.host_target.to_s).links_collector_by_name?.should be_false
   end
 
   {% unless flag?(:ios) %}
-    it "is false for an iOS program built on another operating system" do
-      program_for("arm64-apple-ios16.0-simulator").host_pkg_config_describes_target?.should be_false
-      program_for("arm64-apple-ios16.0").host_pkg_config_describes_target?.should be_false
+    it "is true for an iOS program built on another operating system" do
+      program_for("arm64-apple-ios16.0-simulator").links_collector_by_name?.should be_true
+      program_for("arm64-apple-ios16.0").links_collector_by_name?.should be_true
     end
   {% end %}
 
   {% unless flag?(:android) %}
-    it "is false for an Android program built on another operating system" do
-      program_for("aarch64-linux-android26").host_pkg_config_describes_target?.should be_false
+    it "is true for an arm64 Android program built on another operating system" do
+      program_for("aarch64-linux-android26").links_collector_by_name?.should be_true
+    end
+
+    it "is false for a target the compiler ships no collector for" do
+      program_for("armv7-linux-androideabi26").links_collector_by_name?.should be_false
     end
   {% end %}
+end
+
+# A program for *triple* that uses the collector's `@[Link]` annotation (as
+# `src/gc/boehm.cr` writes it) and one other library found through pkg-config.
+private def program_linking_collector(triple : String) : Crystal::Program
+  program = program_for(triple)
+  program.semantic(program.normalize(Crystal::Parser.parse(<<-CRYSTAL)))
+    @[Link("gc", pkg_config: "bdw-gc")]
+    lib LibCollector
+      fun collector_init = GC_init
+    end
+
+    @[Link("fakesysroot", pkg_config: "fakesysroot")]
+    lib LibFakeSysroot
+      fun fake_init = fake_init
+    end
+
+    LibCollector.collector_init
+    LibFakeSysroot.fake_init
+    CRYSTAL
+  program
+end
+
+# Writes `bdw-gc.pc` (the host's collector) and `fakesysroot.pc` (a library in
+# a target sysroot) into *pkg_config_path*.
+private def write_pkg_config_files(pkg_config_path : String) : Nil
+  Dir.mkdir_p(pkg_config_path)
+  File.write(File.join(pkg_config_path, "bdw-gc.pc"), "Name: bdw-gc\nDescription: host collector\nVersion: 8.2.12\nLibs: -L/host/bdw-gc/lib -lgc\n")
+  File.write(File.join(pkg_config_path, "fakesysroot.pc"), "Name: fakesysroot\nDescription: sysroot library\nVersion: 1.0\nLibs: -L/target/sysroot/lib -lfakesysroot\n")
+end
+
+describe "Crystal::Program#lib_flags with target collectors" do
+  {% unless flag?(:ios) %}
+    it "puts the iOS Simulator collector's folder first and links it by name" do
+      pending! "pkg-config is not installed" unless Crystal::Program::PKG_CONFIG_PATH
+
+      with_tempfile("lib-flags-ios-origin", "lib-flags-ios-pkgconfig") do |origin, pkg_config_path|
+        gc_path = File.join(origin, "gc", "ios-simulator")
+        Dir.mkdir_p(gc_path)
+        File.write(File.join(gc_path, "libgc.a"), "")
+        write_pkg_config_files(pkg_config_path)
+
+        with_env("PKG_CONFIG_PATH": pkg_config_path) do
+          list_of_flags = program_linking_collector("arm64-apple-ios16.0-simulator").lib_flags(false, origin).split(' ')
+
+          list_of_flags.first.should eq("-L#{gc_path}")
+          Crystal::CrystalLibraryPath.paths.each do |library_path|
+            (list_of_flags.index("-L#{library_path}") || -1).should be > 0
+          end
+          list_of_flags.should contain("-lgc")
+          list_of_flags.should_not contain("-L/host/bdw-gc/lib")
+          list_of_flags.should contain("-L/target/sysroot/lib")
+          list_of_flags.should contain("-lfakesysroot")
+        end
+      end
+    end
+  {% end %}
+
+  {% unless flag?(:android) %}
+    it "puts the Android collector's folder first" do
+      pending! "pkg-config is not installed" unless Crystal::Program::PKG_CONFIG_PATH
+
+      with_tempfile("lib-flags-android-origin", "lib-flags-android-pkgconfig") do |origin, pkg_config_path|
+        gc_path = File.join(origin, "gc", "android-arm64")
+        Dir.mkdir_p(gc_path)
+        File.write(File.join(gc_path, "libgc.a"), "")
+        write_pkg_config_files(pkg_config_path)
+
+        with_env("PKG_CONFIG_PATH": pkg_config_path) do
+          list_of_flags = program_linking_collector("aarch64-linux-android26").lib_flags(false, origin).split(' ')
+
+          list_of_flags.first.should eq("-L#{gc_path}")
+          list_of_flags.should contain("-lgc")
+          list_of_flags.should_not contain("-L/host/bdw-gc/lib")
+          list_of_flags.should contain("-lfakesysroot")
+        end
+      end
+    end
+  {% end %}
+
+  it "leaves the host's link as it was: pkg-config's collector, no target folder" do
+    pending! "pkg-config is not installed" unless Crystal::Program::PKG_CONFIG_PATH
+
+    with_tempfile("lib-flags-host-origin", "lib-flags-host-pkgconfig") do |origin, pkg_config_path|
+      {"ios-simulator", "ios", "android-arm64"}.each do |name|
+        Dir.mkdir_p(File.join(origin, "gc", name))
+        File.write(File.join(origin, "gc", name, "libgc.a"), "")
+      end
+      write_pkg_config_files(pkg_config_path)
+
+      with_env("PKG_CONFIG_PATH": pkg_config_path) do
+        lib_flags = program_linking_collector(Crystal::Config.host_target.to_s).lib_flags(false, origin)
+
+        lib_flags.should contain("-L/host/bdw-gc/lib -lgc")
+        lib_flags.should_not contain(File.join(origin, "gc"))
+      end
+    end
+  end
 end
