@@ -120,16 +120,69 @@ module Crystal
     class_getter paths : Array(String) do
       default_paths
     end
+
+    # The folder, inside the compiler's own directory, that holds the Boehm
+    # collectors built for targets other than the host. Each target's
+    # `libgc.a` sits in a folder named by `.target_gc_name`, for example
+    # `gc/ios-simulator/libgc.a` beside the compiler executable.
+    TARGET_GC_DIRECTORY = "gc"
+
+    # Returns the name of the folder that holds the collector built for
+    # *target*, or `nil` when the compiler ships none for it (the host's
+    # collector comes from the library path).
+    #
+    # ```
+    # target = Crystal::Codegen::Target.new("arm64-apple-ios16.0-simulator")
+    # Crystal::CrystalLibraryPath.target_gc_name(target) # => "ios-simulator"
+    # ```
+    def self.target_gc_name(target : Codegen::Target) : String?
+      return unless target.architecture == "aarch64"
+      # Mac Catalyst programs are iOS programs that run on macOS; neither
+      # archive fits them.
+      return if target.environment_parts.any?(&.starts_with?("macabi"))
+
+      if target.ios_simulator?
+        "ios-simulator"
+      elsif target.ios?
+        "ios"
+      elsif target.android?
+        "android-arm64"
+      end
+    end
+
+    # Returns the folder under *origin* (the folder of the compiler
+    # executable, `libexec` in the Homebrew keg) that holds a `libgc.a` built
+    # for *target*, or `nil` when there is none.
+    def self.target_gc_path(target : Codegen::Target, origin : String? = compiler_origin) : String?
+      return unless origin
+      return unless name = target_gc_name(target)
+
+      path = File.join(origin, TARGET_GC_DIRECTORY, name)
+      path if File.file?(File.join(path, "libgc.a"))
+    end
+
+    # The folder of the running compiler executable, which `$ORIGIN` names in
+    # `CRYSTAL_CONFIG_LIBRARY_PATH`, or `nil` when it cannot be found.
+    def self.compiler_origin : String?
+      if executable_path = Process.executable_path
+        File.dirname(executable_path)
+      end
+    end
   end
 
   class Program
-    def lib_flags(cross_compiling : Bool = false)
+    # The `@[Link]` library name of the Boehm collector (`src/gc/boehm.cr`).
+    COLLECTOR_LIBRARY = "gc"
+
+    # Returns the library flags of the link. *compiler_origin* is the folder
+    # that holds the target collectors (see `CrystalLibraryPath.target_gc_path`).
+    def lib_flags(cross_compiling : Bool = false, compiler_origin : String? = CrystalLibraryPath.compiler_origin)
       if has_flag?("wasm32")
         lib_flags_wasm(cross_compiling)
       elsif has_flag?("msvc")
         lib_flags_windows(cross_compiling)
       else
-        lib_flags_posix(cross_compiling)
+        lib_flags_posix(cross_compiling, compiler_origin)
       end
     end
 
@@ -157,12 +210,22 @@ module Crystal
       flags.join(" ")
     end
 
-    private def lib_flags_posix(cross_compiling)
+    private def lib_flags_posix(cross_compiling, compiler_origin)
       flags = [] of String
       static_build = has_flag?("static")
 
       # Instruct the linker to link statically if the user asks
       flags << "-static" if static_build
+
+      # A program for iOS or Android links the collector the compiler ships
+      # for that target. Its folder comes before the library path (including
+      # CRYSTAL_LIBRARY_PATH), whose folders hold the host's collector: the
+      # linker takes the first folder that holds a libgc. `--link-flags=-L...`
+      # comes before these flags and still wins.
+      bundled_gc_path = bundled_collector_path(compiler_origin)
+      if bundled_gc_path
+        flags << quote_flag("-L#{bundled_gc_path}", cross_compiling)
+      end
 
       # Add CRYSTAL_LIBRARY_PATH locations, so the linker preferentially
       # searches user-given library paths.
@@ -177,7 +240,9 @@ module Crystal
 
         # First, check pkg-config for the pkg-config module name if provided, then
         # check pkg-config with the lib name, then fall back to -lname
-        if (pkg_config_name = ann.pkg_config) && (flag = pkg_config(pkg_config_name, static_build))
+        if bundled_gc_path && ann.lib == COLLECTOR_LIBRARY
+          flags << quote_flag("-l#{COLLECTOR_LIBRARY}", cross_compiling)
+        elsif (pkg_config_name = ann.pkg_config) && (flag = pkg_config(pkg_config_name, static_build))
           flags << flag
         elsif (lib_name = ann.lib) && (flag = pkg_config(lib_name, static_build))
           flags << flag
@@ -194,6 +259,22 @@ module Crystal
       flags << "-llog" if has_flag?("android")
 
       flags.join(" ")
+    end
+
+    # Returns the folder of the collector the compiler ships for this
+    # program's target (`CrystalLibraryPath.target_gc_path` under
+    # *compiler_origin*) when the program is built on another operating
+    # system, or `nil`. The link then searches that folder first and links
+    # the collector as `-lgc` without asking pkg-config, which describes the
+    # host's own `bdw-gc` (Homebrew's macOS build, for example). Without the
+    # folder (a compiler installed without the target archives), the
+    # collector goes through pkg-config as before, so a pkg-config pointed at
+    # a target sysroot keeps working; every other library always does.
+    def bundled_collector_path(compiler_origin : String? = CrystalLibraryPath.compiler_origin) : String?
+      target = codegen_target
+      return if Crystal::Config.host_target.os_name == target.os_name
+
+      CrystalLibraryPath.target_gc_path(target, compiler_origin)
     end
 
     private def lib_flags_wasm(cross_compiling)
