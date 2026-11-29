@@ -119,49 +119,32 @@ class HTTP::Client
   # ```
   getter port : Int32
 
-  # `#tls` and `TLSContext` take an `OpenSSL::SSL::Context::Client` as well
-  # when the program requires `openssl`, before or after `http/client`. They
-  # are declared once every file is loaded, when that is known.
+  # If this client uses TLS through Beryl, returns its `TLSClientContext`
+  # (`Crystal::Beryl::TLS::Context::Client`), raises otherwise. The type is
+  # the same in every program, whatever else it requires. A client given an
+  # `OpenSSL::SSL::Context::Client` returns that context from
+  # `#openssl_tls_context` instead (defined when the program requires `openssl`).
+  #
+  # Changes made after the initial request will have no effect.
+  #
+  # ```
+  # require "http/client"
+  #
+  # client = HTTP::Client.new "www.example.com", tls: true
+  # client.tls # => #<Crystal::Beryl::TLS::Context::Client ...>
+  # client.tls.list_of_alpn_protocols << "h2"
+  # ```
+  getter! tls : TLSClientContext
+
+  # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
+  # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
+  # for none, or a `TLSClientContext`. A program that requires `openssl`,
+  # before or after `http/client`, can also pass an
+  # `OpenSSL::SSL::Context::Client`. The alias is declared once every file is
+  # loaded, when that is known, so macro code that looks for the full client
+  # checks `HTTP::Client.has_constant?("TLSClientContext")` instead.
   macro finished
-    {% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
-      # If this client uses TLS, returns its context, raises otherwise: a
-      # `TLSClientContext` (Beryl's `Crystal::Beryl::TLS::Context::Client`),
-      # or the `OpenSSL::SSL::Context::Client` it was given.
-      #
-      # Changes made after the initial request will have no effect.
-      #
-      # ```
-      # require "http/client"
-      #
-      # client = HTTP::Client.new "www.example.com", tls: true
-      # client.tls # => #<Crystal::Beryl::TLS::Context::Client ...>
-      # ```
-      getter! tls : TLSClientContext | OpenSSL::SSL::Context::Client
-
-      # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
-      # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
-      # for none, a `TLSClientContext`, or an `OpenSSL::SSL::Context::Client`.
-      alias TLSContext = TLSClientContext | OpenSSL::SSL::Context::Client | Bool | Nil
-    {% else %}
-      # If this client uses TLS, returns its `TLSClientContext` (Beryl's
-      # `Crystal::Beryl::TLS::Context::Client`), raises otherwise.
-      #
-      # Changes made after the initial request will have no effect.
-      #
-      # ```
-      # require "http/client"
-      #
-      # client = HTTP::Client.new "www.example.com", tls: true
-      # client.tls # => #<Crystal::Beryl::TLS::Context::Client ...>
-      # ```
-      getter! tls : TLSClientContext
-
-      # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
-      # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
-      # for none, or a `TLSClientContext`. A program that requires `openssl`
-      # can also pass an `OpenSSL::SSL::Context::Client`.
-      alias TLSContext = TLSClientContext | Bool | Nil
-    {% end %}
+    alias TLSContext = TLSClientContext | {% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %} OpenSSL::SSL::Context::Client | {% end %} Bool | Nil
   end
 
   # Whether automatic compression/decompression is enabled.
@@ -178,13 +161,30 @@ class HTTP::Client
   def initialize(@host : String, port = nil, tls : TLSContext = nil)
     check_host_only(@host)
 
-    @tls = if tls.is_a?(Bool)
-             tls ? HTTP::Client.default_tls_context : nil
-           else
-             tls
-           end
+    @tls = HTTP::Client.beryl_tls_context_for(tls)
+    is_using_tls = tls.is_a?(Bool) ? tls : !tls.nil?
+    @port = (port || (is_using_tls ? 443 : 80)).to_i
+    remember_openssl_tls_context(tls)
+  end
 
-    @port = (port || (@tls ? 443 : 80)).to_i
+  # The Beryl context `#tls` holds for a *tls* argument: the default context
+  # for `true`, the context itself, or `nil` for none (and, in a program that
+  # requires `openssl`, for an `OpenSSL::SSL::Context::Client`).
+  protected def self.beryl_tls_context_for(tls : Bool) : TLSClientContext?
+    tls ? default_tls_context : nil
+  end
+
+  protected def self.beryl_tls_context_for(tls : TLSClientContext) : TLSClientContext
+    tls
+  end
+
+  protected def self.beryl_tls_context_for(tls : Nil) : Nil
+    nil
+  end
+
+  # Keeps a given `OpenSSL::SSL::Context::Client`; `http/client/tls/openssl`
+  # defines it for programs that require `openssl`.
+  private def remember_openssl_tls_context(tls : TLSContext) : Nil
   end
 
   # Creates a new HTTP client bound to an existing `IO`.
@@ -881,7 +881,7 @@ class HTTP::Client
     io.write_timeout = @write_timeout if @write_timeout
     io.sync = false
 
-    if tls = @tls
+    if tls = tls_context_for_connection
       tcp_socket = io
       begin
         io = HTTP::Client.open_tls_socket(tcp_socket, tls, hostname.rchop('.'))
@@ -895,8 +895,15 @@ class HTTP::Client
     @io = io
   end
 
+  # The context the connection's TLS handshake runs with, or `nil` for plain
+  # HTTP. `http/client/tls/openssl` widens it to a given OpenSSL context.
+  private def tls_context_for_connection : TLSClientContext?
+    @tls
+  end
+
   private def host_header
-    if (@tls && @port != 443) || (!@tls && @port != 80)
+    is_using_tls = !!tls_context_for_connection
+    if (is_using_tls && @port != 443) || (!is_using_tls && @port != 80)
       "#{@host}:#{@port}"
     else
       @host
@@ -1004,3 +1011,10 @@ require "socket"
 require "uri"
 require "base64"
 require "./common"
+
+# A program that requires `openssl` can pass an `OpenSSL::SSL::Context::Client`
+# as `tls`; a program that requires `openssl` later gets it from the end of
+# `openssl.cr`.
+{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
+  require "./client/tls/openssl"
+{% end %}

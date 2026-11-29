@@ -174,7 +174,8 @@ require "./openssl/cipher"
 
 # A program that already required `http/client` can pass an
 # `OpenSSL::SSL::Context::Client` as `tls`; a program that requires
-# `http/client` later gets it from the end of `http/client/tls.cr`.
-{% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_constant?("TLSClientContext") %}
+# `http/client` later gets it from the end of `http/client.cr`. The check
+# names a method near the end of that file, so the overloads land after it.
+{% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_method?(:tls_context_for_connection) %}
   require "./http/client/tls/openssl"
 {% end %}

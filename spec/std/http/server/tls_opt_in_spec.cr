@@ -31,18 +31,18 @@ private PROBE = <<-CRYSTAL
   CRYSTAL
 
 # A client given an OpenSSL context, in a program that requires *list_of_libraries*
-# in that order. Prints whether `#tls` is that context, its type, and the
-# `TLSClientContext` alias (Beryl's).
+# in that order. Prints whether `#openssl_tls_context` is that context, the
+# type of `#tls`, and the `TLSClientContext` alias (Beryl's).
 private def openssl_client_program(list_of_libraries : Array(String)) : String
   <<-CRYSTAL
     #{list_of_libraries.map { |library| %(require "#{library}") }.join("\n")}
     context = OpenSSL::SSL::Context::Client.new
     client = HTTP::Client.new("example.com", tls: context)
-    print client.tls.same?(context), " ", typeof(client.tls), " ", HTTP::Client::TLSClientContext
+    print client.openssl_tls_context.same?(context), " ", typeof(client.tls), " ", HTTP::Client::TLSClientContext
     CRYSTAL
 end
 
-private OPENSSL_CLIENT_OUTPUT = "true (Crystal::Beryl::TLS::Context::Client | OpenSSL::SSL::Context::Client) Crystal::Beryl::TLS::Context::Client"
+private OPENSSL_CLIENT_OUTPUT = "true Crystal::Beryl::TLS::Context::Client Crystal::Beryl::TLS::Context::Client"
 
 describe "HTTP::Server TLS as an opt-in" do
   it "leaves OpenSSL out of a program that requires only http/server", tags: %w[slow] do
@@ -119,6 +119,19 @@ describe "HTTP::Server TLS as an opt-in" do
 
   it "keeps HTTP::Client's tls for an OpenSSL context when openssl is required after http/client", tags: %w[slow] do
     run_program("client_openssl_after", openssl_client_program(%w(http/client openssl))).should eq OPENSSL_CLIENT_OUTPUT
+  end
+
+  # A shard that requires openssl/hmac (which loads all of openssl) leaves
+  # Beryl-only calls on `#tls` compiling.
+  it "keeps #tls Beryl's context in a program that also requires openssl/hmac", tags: %w[slow] do
+    output = run_program("client_openssl_hmac", <<-CRYSTAL)
+      require "http/client"
+      require "openssl/hmac"
+      client = HTTP::Client.new("example.com", tls: true)
+      client.tls.list_of_alpn_protocols << "h2"
+      print client.tls.list_of_alpn_protocols, " ", typeof(client.tls)
+      CRYSTAL
+    output.should eq %(["h2"] Crystal::Beryl::TLS::Context::Client)
   end
 
   # HTTP::Client speaks TLS through Beryl in every build, so the WebSocket

@@ -80,10 +80,3 @@ class HTTP::Client
     nil
   end
 end
-
-# A program that requires `openssl` can pass an `OpenSSL::SSL::Context::Client`
-# as `tls`; a program that requires `openssl` later gets it from the end of
-# `openssl.cr`.
-{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
-  require "./tls/openssl"
-{% end %}

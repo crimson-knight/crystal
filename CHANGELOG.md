@@ -14,7 +14,10 @@
   after `http`), in every build, `bind_tls` still takes an
   `OpenSSL::SSL::Context::Server`, and `HTTP::Client` and `HTTP::WebSocket`
   still take an `OpenSSL::SSL::Context::Client` as `tls`, running that
-  connection on OpenSSL. OpenSSL setters on `HTTP::Client::TLSClientContext`
+  connection on OpenSSL; `client.openssl_tls_context` returns it, and
+  `client.tls` stays `Crystal::Beryl::TLS::Context::Client` in every
+  program. Macro checks for `HTTP::Client::TLSContext` read false at top
+  level; check `HTTP::Client::TLSClientContext`. OpenSSL setters on `HTTP::Client::TLSClientContext`
   (`verify_mode=`, `add_options`, `ciphers=`) no longer compile; use
   `TLSClientContext.insecure` or pass an OpenSSL context. `require "openssl"`
   and the `OpenSSL` module are unchanged for programs that use them

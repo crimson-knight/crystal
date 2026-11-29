@@ -138,7 +138,9 @@ describe HTTP::Client do
         _, client_context = ssl_context_pair
         client = HTTP::Client.new("127.0.0.1", address.port, tls: client_context)
         client.get("/").body.should eq "ok"
-        client.tls.should be(client_context)
+        client.openssl_tls_context.should be(client_context)
+        client.tls?.should be_nil
+        expect_raises(NilAssertionError, /use #openssl_tls_context/) { client.tls }
         HTTP::Client.get("https://#{address}/", tls: client_context).body.should eq "ok"
       ensure
         server.close
@@ -167,6 +169,14 @@ describe HTTP::Client do
       ensure
         server.close
       end
+    end
+
+    it "leaves #tls typed as Beryl's context for every client" do
+      client = HTTP::Client.new("example.com", tls: true)
+      client.tls.list_of_alpn_protocols << "h2"
+      client.tls.list_of_alpn_protocols.should eq ["h2"]
+      typeof(client.tls).should eq Crystal::Beryl::TLS::Context::Client
+      client.openssl_tls_context.should be_nil
     end
 
     it "is refused for an http URI" do
