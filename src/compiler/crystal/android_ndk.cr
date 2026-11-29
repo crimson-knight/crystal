@@ -23,10 +23,7 @@ module Crystal
 
     # The folders, besides those the environment names, that hold one folder
     # per installed NDK: the Homebrew `android-commandlinetools` SDK.
-    LIST_OF_FIXED_SEARCH_ROOTS = [
-      "/opt/homebrew/share/android-commandlinetools/ndk",
-      "/usr/local/share/android-commandlinetools/ndk",
-    ]
+    LIST_OF_FIXED_SEARCH_ROOTS = ["/opt/homebrew/share/android-commandlinetools/ndk"]
 
     # The folders, besides those the environment names, that each hold one
     # NDK: Homebrew's `android-ndk` cask.
@@ -189,10 +186,15 @@ module Crystal
       list_of_roots.each do |root|
         next unless Dir.exists?(root)
 
-        Dir.each_child(root) do |child|
-          if ndk = read(File.join(root, child))
-            list_of_ndks << ndk
+        # A folder the compiler may not read holds no NDK it could use.
+        begin
+          Dir.each_child(root) do |child|
+            if ndk = read(File.join(root, child))
+              list_of_ndks << ndk
+            end
           end
+        rescue File::Error
+          next
         end
       end
       list_of_ndks
@@ -208,7 +210,7 @@ module Crystal
         end
 
         installed = list_of_ndks.map(&.revision).sort!.join(", ").presence || "none"
-        raise Error.new("#{VERSION_VARIABLE} asks for Android NDK #{requested_version}, but the installed NDKs are: #{installed}. Install it with `sdkmanager \"ndk;#{requested_version}\"` or set ANDROID_NDK_HOME")
+        raise Error.new("#{VERSION_VARIABLE} asks for Android NDK #{requested_version}, but the installed NDKs are: #{installed}. Install it with `sdkmanager \"ndk;<revision>\"` (for example `ndk;28.2.13676358`) or set ANDROID_NDK_HOME")
       end
 
       list_of_versioned_ndks = list_of_ndks.compact_map do |ndk|
