@@ -136,6 +136,21 @@ class HTTP::Client
   # ```
   getter! tls : TLSClientContext
 
+  # Returns `true` if this client connects over TLS, with a `TLSClientContext`
+  # or, in a program that requires `openssl`, an `OpenSSL::SSL::Context::Client`.
+  # Use it to ask "is this HTTPS?": `#tls?` is `nil` for a client given an
+  # OpenSSL context.
+  #
+  # ```
+  # require "http/client"
+  #
+  # HTTP::Client.new("www.example.com", tls: true).uses_tls? # => true
+  # HTTP::Client.new("www.example.com").uses_tls?            # => false
+  # ```
+  def uses_tls? : Bool
+    !tls_context_for_connection.nil?
+  end
+
   # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
   # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
   # for none, or a `TLSClientContext`. A program that requires `openssl`,
@@ -902,8 +917,7 @@ class HTTP::Client
   end
 
   private def host_header
-    is_using_tls = !!tls_context_for_connection
-    if (is_using_tls && @port != 443) || (!is_using_tls && @port != 80)
+    if (uses_tls? && @port != 443) || (!uses_tls? && @port != 80)
       "#{@host}:#{@port}"
     else
       @host

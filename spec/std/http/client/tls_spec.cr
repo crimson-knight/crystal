@@ -140,6 +140,7 @@ describe HTTP::Client do
         client.get("/").body.should eq "ok"
         client.openssl_tls_context.should be(client_context)
         client.tls?.should be_nil
+        client.uses_tls?.should be_true
         expect_raises(NilAssertionError, /use #openssl_tls_context/) { client.tls }
         HTTP::Client.get("https://#{address}/", tls: client_context).body.should eq "ok"
       ensure
@@ -177,6 +178,8 @@ describe HTTP::Client do
       client.tls.list_of_alpn_protocols.should eq ["h2"]
       typeof(client.tls).should eq Crystal::Beryl::TLS::Context::Client
       client.openssl_tls_context.should be_nil
+      client.uses_tls?.should be_true
+      HTTP::Client.new("example.com").uses_tls?.should be_false
     end
 
     it "is refused for an http URI" do

@@ -16,7 +16,8 @@
   still take an `OpenSSL::SSL::Context::Client` as `tls`, running that
   connection on OpenSSL; `client.openssl_tls_context` returns it, and
   `client.tls` stays `Crystal::Beryl::TLS::Context::Client` in every
-  program. Macro checks for `HTTP::Client::TLSContext` read false at top
+  program; `client.uses_tls?` says whether a client connects over TLS with
+  either context (OAuth and OAuth2 sign with it). Macro checks for `HTTP::Client::TLSContext` read false at top
   level; check `HTTP::Client::TLSClientContext`. OpenSSL setters on `HTTP::Client::TLSClientContext`
   (`verify_mode=`, `add_options`, `ciphers=`) no longer compile; use
   `TLSClientContext.insecure` or pass an OpenSSL context. `require "openssl"`
