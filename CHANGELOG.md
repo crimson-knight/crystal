@@ -16,6 +16,14 @@
   `--mcpu native`. The object and IR caches key on the effective CPU, so
   switching between the default and `--mcpu native` never reuses objects
   built for the other.
+- `String#valid_encoding?` (`Unicode.valid?`, which Regex runs on its
+  haystack) picks a body compiled for BMI2 at run time on x86-64, so the
+  portable default validates as fast as a host-tuned build on Intel
+  processors (35% faster than the baseline body on a Xeon 6975P).
+- `@[TargetFeature]` functions keep the features given with `--mattr` (and
+  those a target always enables) in front of their own. Before, any
+  `--mattr` kept such a function from inlining its callees; BigInt
+  arithmetic ran 4.9x slower with `--mattr +popcnt` on x86-64.
 
 - `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` speak TLS
   through Beryl only. The `-Duse_openssl` opt-out is removed everywhere in
