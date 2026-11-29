@@ -253,16 +253,15 @@ module Crystal
     # many as fit in memory (see `#release_partition_worker_count`).
     property release_partition_workers : Int32?
 
-    # The memory one release partition is estimated to add while it is
-    # optimized and emitted, per byte of the program's bitcode divided by
-    # the number of partitions, and the memory each one adds besides.
-    # Measured on m4-mini-02 at `-O3` with 8 partitions of the reference
-    # Amber app (18 MB of program bitcode, so about 2.3 MB a partition): the
-    # peak footprint was 1,542 MB with 8 at a time, 1,275 MB with 4 and
-    # 1,008 MB with one, about 76 MB for each partition at a time, or 34
-    # bytes per byte of its bitcode. The estimate rounds that up.
-    RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE = 40_i64
-    RELEASE_PARTITION_BASE_MEMORY_BYTES             = 16_i64 * 1024 * 1024
+    # The memory a release partition is estimated to need, per byte of its
+    # share of the program bitcode (the bitcode divided by the number of
+    # partitions): `WORKING` while it is read, optimized or emitted, on top
+    # of `HELD`, which every partition keeps from the time it is optimized
+    # until all of them are (each emits only once it knows which of its
+    # functions the others use). CALIBRATION
+    RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE = 40_i64
+    RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 10_i64
+    RELEASE_PARTITION_BASE_MEMORY_BYTES              = 16_i64 * 1024 * 1024
 
     # Without a memory budget, the share of the machine's memory (in parts:
     # 3 of 4) that a release build's partitions may fill together with what
@@ -2227,7 +2226,8 @@ module Crystal
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
         puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s, " \
-             "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode)"
+             "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode, " \
+             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
@@ -2647,13 +2647,14 @@ module Crystal
     # How many of *part_count* release partitions, split from a program
     # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
     # at the same time: `#release_partition_workers` when it is set,
-    # otherwise as many as fit, at the estimated memory of each (see
-    # `RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE`), in what the memory
-    # budget (`--memory-budget`, or the memory limit of the container or
-    # process, see `MemoryBudget.from_system_limit`) leaves beside what the
-    # compiler holds now, or without a budget in three quarters of the
-    # machine's memory. At least one partition runs, however little fits.
-    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64) : Int32
+    # otherwise as many as fit in what the memory budget (`--memory-budget`,
+    # or the memory limit of the container or process, see
+    # `MemoryBudget.from_system_limit`) leaves beside what the compiler holds
+    # now (*footprint_bytes*), or without a budget in three quarters of the
+    # machine's memory, at the memory each is estimated to need (see
+    # `RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE`). At least one
+    # partition runs, however little fits.
+    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
       if worker_count = @release_partition_workers
         return worker_count.clamp(1..part_count)
       end
@@ -2664,15 +2665,11 @@ module Crystal
       end
       return part_count unless limit_bytes
 
-      footprint_bytes, _ = GCTuning.footprint_bytes
-      room_bytes = limit_bytes - footprint_bytes
-      (room_bytes // release_partition_estimated_memory_bytes(part_count, bitcode_bytesize)).clamp(1_i64, part_count.to_i64).to_i32
-    end
-
-    # The memory one of *part_count* release partitions of a program with
-    # *bitcode_bytesize* bytes of bitcode is estimated to add.
-    def release_partition_estimated_memory_bytes(part_count : Int32, bitcode_bytesize : Int64) : Int64
-      RELEASE_PARTITION_BASE_MEMORY_BYTES + bitcode_bytesize // part_count * RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE
+      share_bytes = bitcode_bytesize // part_count
+      held_bytes = part_count * share_bytes * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
+      room_bytes = limit_bytes - footprint_bytes - held_bytes
+      (room_bytes // working_bytes).clamp(1_i64, part_count.to_i64).to_i32
     end
 
     # Simplifies each function of *llvm_mod* on its own before the module is
@@ -3341,6 +3338,7 @@ module Crystal
           partition_simplification_seconds: @partition_simplification_seconds,
           partition_worker_count: @partition_worker_count,
           partition_bitcode_bytesize: @partition_bitcode_bytesize,
+          partition_footprint_bytes: @partition_footprint_bytes,
         )
       end
 
@@ -3652,7 +3650,8 @@ module Crystal
         begin
           @partition_split_seconds = (Time.instant - split_started_at).total_seconds
           @partition_bitcode_bytesize = plan.bitcode_bytesize
-          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize)
+          @partition_footprint_bytes, _ = GCTuning.footprint_bytes
+          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
@@ -3729,6 +3728,7 @@ module Crystal
       @partition_simplification_seconds = 0.0
       @partition_worker_count = 0
       @partition_bitcode_bytesize = 0_i64
+      @partition_footprint_bytes = 0_i64
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the

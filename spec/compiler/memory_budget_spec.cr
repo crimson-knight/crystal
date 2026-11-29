@@ -37,21 +37,20 @@ describe Crystal::MemoryBudget do
     megabyte = 1024_i64 * 1024
     compiler = Crystal::Compiler.new
     compiler.memory_budget = Crystal::MemoryBudget.parse("64G")
-    compiler.release_partition_worker_count(8, 8 * megabyte).should eq(8)
+    compiler.release_partition_worker_count(8, 8 * megabyte, 1024 * megabyte).should eq(8)
 
-    compiler = Crystal::Compiler.new
+    # 8 partitions of 2 MB of bitcode each: all of them held, and 3 at work.
+    held = 8 * 2 * Crystal::Compiler::RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+    working = 16 + 2 * Crystal::Compiler::RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
+    compiler.memory_budget = Crystal::MemoryBudget.new((1024 + held + 3 * working) * megabyte)
+    compiler.release_partition_worker_count(8, 16 * megabyte, 1024 * megabyte).should eq(3)
+
     compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
-    compiler.release_partition_worker_count(8, 1024 * megabyte).should eq(1)
+    compiler.release_partition_worker_count(8, 1024 * megabyte, 200 * megabyte).should eq(1)
 
     compiler.release_partition_workers = 3
-    compiler.release_partition_worker_count(8, 1024 * megabyte).should eq(3)
-    compiler.release_partition_worker_count(2, 1024 * megabyte).should eq(2)
-  end
-
-  it "estimates a release partition's memory from its share of the program's bitcode" do
-    compiler = Crystal::Compiler.new
-    compiler.release_partition_estimated_memory_bytes(8, 80_000_000).should eq(
-      Crystal::Compiler::RELEASE_PARTITION_BASE_MEMORY_BYTES + 10_000_000 * Crystal::Compiler::RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE)
+    compiler.release_partition_worker_count(8, 1024 * megabyte, 200 * megabyte).should eq(3)
+    compiler.release_partition_worker_count(2, 1024 * megabyte, 200 * megabyte).should eq(2)
   end
 
   {% unless flag?(:linux) %}
