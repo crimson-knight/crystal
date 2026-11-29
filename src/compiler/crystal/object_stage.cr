@@ -47,14 +47,16 @@ module Crystal
         getter partition_count : Int32 = 0
         getter reused_partition_count : Int32 = 0
 
-        # The timings of each release partition, and how long the split took.
+        # The timings of each release partition, how long the functions
+        # were simplified before the split, and how long the split took.
         getter list_of_partition_timings : Array(PartitionTiming) = [] of PartitionTiming
         getter partition_split_seconds : Float64 = 0.0
+        getter partition_simplification_seconds : Float64 = 0.0
 
         def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
                        @partition_count = 0, @reused_partition_count = 0,
                        @list_of_partition_timings = [] of PartitionTiming,
-                       @partition_split_seconds = 0.0)
+                       @partition_split_seconds = 0.0, @partition_simplification_seconds = 0.0)
         end
       end
 

@@ -234,19 +234,36 @@ module Crystal
     # island when they are on.
     property? release_islands : Bool = true
 
-    # If `true` (`--release-partitions`), an `O3` build that is split into
-    # parts (see `#release_units`) splits the unoptimized program module into
-    # that many partitions, and optimizes and emits each one on a thread of
-    # its own (see `LLVM::Module#plan_partitions`). A function whose callers
-    # are all in one partition is kept with them, and each partition imports
-    # copies of the small functions it calls in the others, so inlining
-    # across the partitions is kept. An edited build reuses the object of
-    # every partition whose bitcode did not change. With `false` (the
-    # default) the program module is optimized as a whole (with the island of
-    # `#release_islands?`) and then split for emission. Partitions are opt-in
-    # until a partitioned build runs as fast as a whole-module one: the
-    # reference Amber app serves about 1% fewer requests per second.
-    property? release_partitions : Bool = false
+    # If `true` (the default), an `O3` build that is split into parts (see
+    # `#release_units`) simplifies each function of the unoptimized program
+    # module on its own (`RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`), splits
+    # the module into that many partitions, and optimizes and emits each one
+    # on a thread of its own (see `LLVM::Module#plan_partitions`). A function
+    # whose callers are all in one partition is kept with them, and each
+    # partition imports copies of the small functions it calls in the
+    # others, so inlining across the partitions is kept. An edited build
+    # reuses the object of every partition whose bitcode did not change. With
+    # `false` (`--no-release-partitions`) the program module is optimized as a
+    # whole (with the island of `#release_islands?`) and then split for
+    # emission, which takes about 1.6 times as long.
+    property? release_partitions : Bool = true
+
+    # The passes that simplify each function of a release build's program
+    # module before it is split into partitions (see `#release_partitions?`):
+    # the function-local simplification that `default<O3>` begins with
+    # (stack slots to registers, folding, dead code). The partitions see the
+    # same functions either way, since these passes look at one function at
+    # a time; what changes is what the split measures. It chooses the copies
+    # of a partition by size and by the constant arguments of their calls,
+    # and both are close to what the inliner sees only once a function is
+    # simplified. On the reference Amber app this costs about 1.2 s of a
+    # clean build, and the partitioned program runs as fast as the
+    # whole-module one.
+    RELEASE_PARTITION_SIMPLIFICATION_PIPELINE = {% if LibLLVM::IS_LT_190 %}
+                                                  "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1>,simplifycfg)"
+                                                {% else %}
+                                                  "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)"
+                                                {% end %}
 
     # The most instructions of a cluster of functions (a function with the
     # functions only it calls, and theirs) that a release partition keeps
@@ -2187,7 +2204,7 @@ module Crystal
       units.each do |unit|
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
-        puts "   split in #{unit.partition_split_seconds.round(2)} s"
+        puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
@@ -2600,6 +2617,17 @@ module Crystal
 
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, "default<#{optimization_mode}>", target_machine, options)
+        end
+      {% end %}
+    end
+
+    # Simplifies each function of *llvm_mod* on its own before the module is
+    # split into release partitions (see
+    # `RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`).
+    protected def simplify_before_partitioning(llvm_mod, target_machine) : Nil
+      {% unless LibLLVM::IS_LT_130 %}
+        LLVM::PassBuilderOptions.new do |options|
+          LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
         end
       {% end %}
     end
@@ -3256,6 +3284,7 @@ module Crystal
           reused_partition_count: reused_partition_count,
           list_of_partition_timings: @list_of_partition_timings,
           partition_split_seconds: @partition_split_seconds,
+          partition_simplification_seconds: @partition_simplification_seconds,
         )
       end
 
@@ -3546,6 +3575,14 @@ module Crystal
           ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
         end
 
+        simplification_started_at = Time.instant
+        target_machine = compiler.create_target_machine
+        begin
+          compiler.simplify_before_partitioning(llvm_mod, target_machine)
+        ensure
+          target_machine.dispose
+        end
+        @partition_simplification_seconds = (Time.instant - simplification_started_at).total_seconds
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
         plan = llvm_mod.plan_partitions(@part_count,
@@ -3622,6 +3659,7 @@ module Crystal
       @compiled_partitions = false
       @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
+      @partition_simplification_seconds = 0.0
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the

@@ -101,6 +101,13 @@ crystal-build - Compile a Crystal program
   Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for details.
 *--release*::
   Compile in release mode. Equivalent to *-O3 --single-module*
+*--release-partitions*, *--no-release-partitions*::
+  A release build simplifies each function, splits the program into
+  *--release-units* partitions (8 by default) and optimizes them in
+  parallel; an edited build reuses the objects of the partitions it did
+  not change. This is the default. *--no-release-partitions* optimizes the
+  program as one module and splits it only for emission, which takes about
+  1.6 times as long.
 *-s*, *--stats*::
   Print statistics about the different compiler stages for the current build.
   Output time and used memory for each compiler process.

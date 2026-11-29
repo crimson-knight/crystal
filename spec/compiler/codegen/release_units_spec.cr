@@ -628,8 +628,8 @@ private IDENTITY_PROGRAM_OUTPUT = <<-TEXT
   TEXT
 
 describe "Compiler#release_partitions?" do
-  it "is off by default" do
-    Crystal::Compiler.new.release_partitions?.should be_false
+  it "is on by default" do
+    Crystal::Compiler.new.release_partitions?.should be_true
   end
 
   it "builds programs that behave the same partitioned and optimized as one module" do
