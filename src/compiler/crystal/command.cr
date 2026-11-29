@@ -659,7 +659,7 @@ class Crystal::Command
         opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
           compiler.release_islands = false
         end
-        opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run a few percent slower)") do
+        opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run about 1% slower)") do
           compiler.release_partitions = true
         end
         opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do
@@ -854,7 +854,7 @@ class Crystal::Command
     opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
       compiler.release_islands = false
     end
-    opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run a few percent slower)") do
+    opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run about 1% slower)") do
       compiler.release_partitions = true
     end
     opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do

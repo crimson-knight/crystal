@@ -21,6 +21,14 @@ module Crystal
       # The stage of the build that starts before the handoff and ends after it.
       STAGE_NAME = "Codegen (bc+obj)"
 
+      # When a release partition's bitcode was read (counted from the start
+      # of the split), how many seconds its optimization and its emission
+      # took (0 for a step it did not need), and when its object was done.
+      record PartitionTiming, received_seconds : Float64, optimize_seconds : Float64,
+        emit_seconds : Float64, finished_seconds : Float64 do
+        include JSON::Serializable
+      end
+
       # What `--stats` tells about one compilation unit.
       struct UnitSummary
         include JSON::Serializable
@@ -39,16 +47,13 @@ module Crystal
         getter partition_count : Int32 = 0
         getter reused_partition_count : Int32 = 0
 
-        # For each release partition, the seconds its optimization and its
-        # emission took (0 for a step it did not need), and when its bitcode
-        # arrived and its object was done, counted from the start of the
-        # split; and how long the split took.
-        getter list_of_partition_seconds : Array({Float64, Float64, Float64, Float64}) = [] of {Float64, Float64, Float64, Float64}
+        # The timings of each release partition, and how long the split took.
+        getter list_of_partition_timings : Array(PartitionTiming) = [] of PartitionTiming
         getter partition_split_seconds : Float64 = 0.0
 
         def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
                        @partition_count = 0, @reused_partition_count = 0,
-                       @list_of_partition_seconds = [] of {Float64, Float64, Float64, Float64},
+                       @list_of_partition_timings = [] of PartitionTiming,
                        @partition_split_seconds = 0.0)
         end
       end

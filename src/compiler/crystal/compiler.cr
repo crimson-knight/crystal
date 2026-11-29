@@ -221,10 +221,15 @@ module Crystal
     # across the boundary can still be inlined.
     RELEASE_ISLAND_IMPORT_INSTRUCTION_LIMIT = 64
 
+    # How much smaller (as a factor) a function copied for a call from a
+    # copy may be than one copied for a call from the partition's own code,
+    # level after level.
+    RELEASE_PARTITION_IMPORT_LIMIT_DECAY = 0.7
+
     # How many levels of calls below a copied function are copied too.
     RELEASE_ISLAND_IMPORT_DEPTH = 2
 
-    # If `true` (`--release-partitions`), an `O3` build that is split into parts (see
+    # If `true` (the default), an `O3` build that is split into parts (see
     # `#release_units`) moves the functions of `RELEASE_ISLAND_NAMESPACES` into
     # an island module that is optimized and emitted on a thread of its own
     # while the rest of the program is optimized as a whole and split into
@@ -234,19 +239,18 @@ module Crystal
     # island when they are on.
     property? release_islands : Bool = true
 
-    # If `true` (the default), an `O3` build that is split into parts (see
-    # `#release_units`) splits the unoptimized program module into that
-    # many partitions, and optimizes and emits each one on a thread of its
-    # own (see `LLVM::Module#partition_to_bitcode`). A function whose callers
+    # If `true` (`--release-partitions`), an `O3` build that is split into
+    # parts (see `#release_units`) splits the unoptimized program module into
+    # that many partitions, and optimizes and emits each one on a thread of
+    # its own (see `LLVM::Module#plan_partitions`). A function whose callers
     # are all in one partition is kept with them, and each partition imports
     # copies of the small functions it calls in the others, so inlining
     # across the partitions is kept. An edited build reuses the object of
     # every partition whose bitcode did not change. With `false` (the
     # default) the program module is optimized as a whole (with the island of
     # `#release_islands?`) and then split for emission. Partitions are opt-in
-    # until a partitioned build runs as fast as a whole-module one: calls
-    # between partitions that the inliner cannot see cost a few percent in
-    # some code (hash lookups, float math).
+    # until a partitioned build runs as fast as a whole-module one: the
+    # reference Amber app serves about 1% fewer requests per second.
     property? release_partitions : Bool = false
 
     # The most instructions of a cluster of functions (a function with the
@@ -257,12 +261,27 @@ module Crystal
     RELEASE_PARTITION_CLUSTER_SHARE = 0.5
 
     # The most instructions of a function that a release partition copies
-    # from another partition (as `available_externally`), so calls across
-    # partitions can still be inlined.
+    # from another partition, so calls across partitions can still be
+    # inlined. Sizes are counted without the stack slots of local variables
+    # and their loads and stores, which optimization removes.
     RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT = 64
 
+    # The most instructions of a copied function that a release partition
+    # makes `internal` when it only calls it directly (larger copies are
+    # `available_externally`): as in
+    # the whole module, the inliner and the interprocedural passes then see a
+    # local function and every call to it, and the function's home partition
+    # need not export it for this partition.
+    RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT = 64
+
+    # The most instructions of a function that a release partition copies
+    # for a call that passes it a constant number (directly or through the
+    # caller's own parameters), which lets the inliner fold the branches that
+    # depend on it.
+    RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT = 320
+
     # How many levels of calls below a copied function are copied too.
-    RELEASE_PARTITION_IMPORT_DEPTH = 2
+    RELEASE_PARTITION_IMPORT_DEPTH = 4
 
     # The default of `#resident_ir_megabytes`. A program of 300 Grant models
     # (about 10 GB of IR) generates its IR in the same time with 256 MB in
@@ -2167,9 +2186,9 @@ module Crystal
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
         puts "   split in #{unit.partition_split_seconds.round(2)} s"
-        unit.list_of_partition_seconds.each_with_index do |(optimize_seconds, emit_seconds, received_seconds, finished_seconds), index|
-          puts "   partition #{index}: received at #{received_seconds.round(2)} s, optimized in #{optimize_seconds.round(2)} s, " \
-               "emitted in #{emit_seconds.round(2)} s, done at #{finished_seconds.round(2)} s"
+        unit.list_of_partition_timings.each_with_index do |timing, index|
+          puts "   partition #{index}: read at #{timing.received_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
+               "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
         end
       end
 
@@ -3233,7 +3252,7 @@ module Crystal
           decided_by_bitcode_hash: decided_by_bitcode_hash?,
           partition_count: @compiled_partitions ? @part_count : 0,
           reused_partition_count: reused_partition_count,
-          list_of_partition_seconds: @list_of_partition_seconds,
+          list_of_partition_timings: @list_of_partition_timings,
           partition_split_seconds: @partition_split_seconds,
         )
       end
@@ -3504,8 +3523,10 @@ module Crystal
       end
 
       # Splits the unit's unoptimized module into `part_count` partitions
-      # (see `LLVM::Module#partition_to_bitcode`), then optimizes and emits
-      # each partition on a thread of its own, as soon as it is split off.
+      # (see `LLVM::Module#plan_partitions`), then reads, optimizes and
+      # emits each partition on a thread of its own, all at the same time:
+      # the plan holds the module bitcode, written once, and each partition
+      # loads only the bodies of its own functions and of its copies.
       #
       # The split promoted every definition one partition refers to in
       # another. Once every partition is optimized, each one makes local again
@@ -3523,73 +3544,64 @@ module Crystal
           ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
         end
 
-        partitioned = false
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
-        {% if flag?(:without_mt) %}
-          begin
-            partitioned = llvm_mod.partition_to_bitcode(@part_count, Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
-              Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
-              list_of_partitions[index].load(bitcode)
-            end
-            raise_unsplittable_module unless partitioned
-            @partition_split_seconds = (Time.instant - split_started_at).total_seconds
-            release_partitioned_module
+        plan = llvm_mod.plan_partitions(@part_count,
+          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
+          import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
+          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
+          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
+          import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
+        raise_unsplittable_module unless plan
+        @partition_split_seconds = (Time.instant - split_started_at).total_seconds
+        release_partitioned_module
+        begin
+          {% if flag?(:without_mt) %}
+            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
-          ensure
-            list_of_partitions.each(&.dispose)
-          end
-        {% else %}
-          everyone_prepared = WaitGroup.new(@part_count)
-          workers = WaitGroup.new
-          list_of_partitions.each do |partition|
-            workers.spawn do
-              prepared = false
-              begin
-                if bitcode = partition.bitcode_channel.receive?
-                  partition.load(bitcode)
+          {% else %}
+            everyone_prepared = WaitGroup.new(@part_count)
+            workers = WaitGroup.new
+            list_of_partitions.each do |partition|
+              workers.spawn do
+                prepared = false
+                begin
+                  partition.load(plan.part_bitcode(partition.index))
                   prepare_partition(partition)
                   prepared = true
+                rescue ex
+                  partition.failure = ex
+                ensure
+                  everyone_prepared.done
                 end
-              rescue ex
-                partition.failure = ex
-              ensure
-                everyone_prepared.done
-              end
-              everyone_prepared.wait
-              begin
-                finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
-              rescue ex
-                partition.failure = ex
-              ensure
-                partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
-                partition.dispose
+                everyone_prepared.wait
+                begin
+                  finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
+                rescue ex
+                  partition.failure = ex
+                ensure
+                  partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+                  partition.dispose
+                end
               end
             end
-          end
-
-          begin
-            partitioned = llvm_mod.partition_to_bitcode(@part_count, Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
-              Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT, Compiler::RELEASE_PARTITION_IMPORT_DEPTH) do |index, bitcode|
-              list_of_partitions[index].bitcode_channel.send(bitcode)
-            end
-            @partition_split_seconds = (Time.instant - split_started_at).total_seconds
-            release_partitioned_module if partitioned
-          ensure
-            list_of_partitions.each(&.bitcode_channel.close)
             workers.wait
-          end
-        {% end %}
+          {% end %}
+        ensure
+          list_of_partitions.each(&.dispose)
+          plan.dispose
+        end
 
         if failure = list_of_partitions.compact_map(&.failure).first?
           raise failure
         end
-        raise_unsplittable_module unless partitioned
         @compiled_partitions = true
         @reused_partition_count = list_of_partitions.count(&.reused?)
-        @list_of_partition_seconds = list_of_partitions.map do |partition|
-          {partition.optimize_seconds, partition.emit_seconds, partition.received_seconds, partition.finished_seconds}
+        @list_of_partition_timings = list_of_partitions.map do |partition|
+          ObjectStage::PartitionTiming.new(received_seconds: partition.received_seconds, optimize_seconds: partition.optimize_seconds,
+            emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
       end
 
@@ -3606,7 +3618,7 @@ module Crystal
       # object of an earlier build (see `#compile_partitions_to_objects`).
       getter reused_partition_count = 0
       @compiled_partitions = false
-      @list_of_partition_seconds = [] of {Float64, Float64, Float64, Float64}
+      @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
 
       # Optimizes *partition*, unless its record says its object was built
@@ -3671,8 +3683,6 @@ module Crystal
         getter index : Int32
         getter object_name : String
         getter record_name : String
-        # The split hands the partition's bitcode over through this channel.
-        getter bitcode_channel = Channel(LLVM::MemoryBuffer).new(1)
         # The hash of the partition's unoptimized bitcode (`BitcodeHash.of_part`).
         getter bitcode_hash : String?
         # The record of an earlier build of this partition from the same

@@ -205,8 +205,9 @@ end
 
 # Builds `directory/program.cr` from *source* with `--release` in four parts,
 # partitioned before optimizing or (with `release_partitions: false`)
-# optimized as one module without an island.
-private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude")
+# optimized as one module without an island, with the debug information
+# *debug* asks for.
+private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude", debug = Crystal::Debug::Default)
   program = File.join(directory, "program.cr")
   File.write(program, source)
   executable = File.join(directory, executable_name)
@@ -217,6 +218,7 @@ private def compile_partition_program(directory, executable_name, source, *, rel
   compiler.release_partitions = release_partitions
   compiler.release_islands = false
   compiler.prelude = prelude
+  compiler.debug = debug
   compiler.n_threads = 8
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
@@ -579,6 +581,81 @@ describe "Compiler#release_partitions?" do
         CRYSTAL
 
       Process.capture(executable).should eq("7\n")
+    end
+  end
+
+  it "keeps the file and line of each frame in a backtrace, with full debug information" do
+    with_tempfile("release_partitions_debug") do |directory|
+      Dir.mkdir_p(directory)
+      source = <<-CRYSTAL
+        @[NoInline]
+        def fail_with(value)
+          raise "boom \#{value}" if value > 0
+          value
+        end
+
+        @[NoInline]
+        def call_failing(value)
+          fail_with(value + 1) + 1
+        end
+
+        begin
+          call_failing(ARGV.size)
+        rescue ex
+          ex.backtrace.each { |frame| puts frame }
+        end
+        CRYSTAL
+
+      list_of_lines = {true, false}.map do |release_partitions|
+        executable = compile_partition_program(directory, release_partitions ? "partitioned" : "whole", source,
+          release_partitions: release_partitions, debug: Crystal::Debug::All)
+        output = IO::Memory.new
+        status = Process.run(executable, output: output, error: output)
+        fail "#{executable} exited with #{status.exit_code}:\n#{output}" unless status.success?
+        output.to_s.lines.compact_map(&.[/program\.cr:\d+/]?)
+      end
+      list_of_lines[0].should eq(["program.cr:3", "program.cr:9", "program.cr:13"])
+      list_of_lines[1].should eq(list_of_lines[0])
+    end
+  end
+
+  it "fails when a partition's object cannot be written, and keeps the other partitions for the next build" do
+    with_tempfile("release_partitions_failure") do |directory|
+      Dir.mkdir_p(directory)
+      source = "BETA = 2\n#{RELEASE_UNITS_PROGRAM}"
+      compile_partition_program(directory, "first", source)
+      first_build_times = part_object_modification_times(directory)
+
+      # Partition 2 has to be built again (its object is gone), and a
+      # directory stands where its object is written.
+      cache_directory = program_cache_directory(directory)
+      File.delete(File.join(cache_directory, "_main.o3.p2of4.o"))
+      blocked_path = File.join(cache_directory, "_main.o3.p2of4.o.tmp")
+      Dir.mkdir(blocked_path)
+      expect_raises(Exception) do
+        compile_partition_program(directory, "blocked", source)
+      end
+      File.exists?(File.join(cache_directory, "_main.o3.p2of4.partition")).should be_false
+
+      Dir.delete(blocked_path)
+      executable = compile_partition_program(directory, "recovered", source)
+      times = part_object_modification_times(directory)
+      {0, 1, 3}.each { |index| times[index].should eq(first_build_times[index]) }
+      times[2].should_not eq(first_build_times[2])
+      Process.capture(executable).should eq(expected_release_units_output)
+    end
+  end
+
+  it "builds the same objects from the same program" do
+    with_tempfile("release_partitions_determinism") do |directory|
+      Dir.mkdir_p(directory)
+      list_of_builds = {"first", "second"}.map do |name|
+        FileUtils.rm_rf(program_cache_directory(directory))
+        executable = compile_partition_program(directory, name, ISLAND_PROGRAM)
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+        Array.new(4) { |index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")) }
+      end
+      list_of_builds[0].should eq(list_of_builds[1])
     end
   end
 
