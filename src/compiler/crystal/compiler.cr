@@ -258,15 +258,17 @@ module Crystal
     # partitions): `WORKING` while it is read, optimized or emitted, on top
     # of `HELD`, which every partition keeps from the time it is optimized
     # until all of them are (each emits only once it knows which of its
-    # functions the others use). Measured with the reference Amber app on
-    # m4-mini-02 (8 partitions of about 2.2 MB of bitcode, 889 MiB held when
-    # they started): a peak footprint of 975, 1,059, 1,191 and 1,446 MiB
-    # with 1, 2, 4 and 8 at a time, so about 67 MiB, or 30 bytes per byte of
-    # bitcode, for each one at work, and little held. The estimates round
-    # both up: in Linux containers limited to 1.5 and 1.75 GiB the build
-    # ran 3 and 6 at a time and finished.
+    # functions the others use). Measured with the reference Amber app (8
+    # partitions of about 2.2 MB of bitcode). On m4-mini-02 the peak
+    # footprint was 975, 1,059, 1,191 and 1,446 MiB with 1, 2, 4 and 8 at a
+    # time, from 889 MiB when they started: about 67 MiB, or 30 bytes per
+    # byte of bitcode, for each one at work. In Linux containers, where
+    # about 1,000 MiB was resident when they started, 8 at a time finished
+    # in 2 GiB, and 3 at a time sometimes did not finish in 1.5 GiB, so the
+    # partitions held together take about 400 MiB there, or 24 bytes per
+    # byte of bitcode.
     RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE = 40_i64
-    RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 10_i64
+    RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 24_i64
     RELEASE_PARTITION_BASE_MEMORY_BYTES              = 16_i64 * 1024 * 1024
 
     # Without a memory budget, the share of the machine's memory (in parts:
