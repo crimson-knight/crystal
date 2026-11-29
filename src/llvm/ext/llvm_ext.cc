@@ -1044,8 +1044,13 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   // `import_limit_decay` times the size of the level above, as ThinLTO's
   // importer does: long chains of tiny wrappers are followed, large callees
   // of copies are not.
+  //
+  // A function the link may replace by another definition (`weak`, or
+  // `linkonce` without the one-definition rule) is never copied: a copy
+  // would bind this part's calls to this body.
   auto can_import = [&](const Function &function, bool is_wider, unsigned depth) {
-    if (!can_move(function) || function.hasFnAttribute(Attribute::NoInline))
+    if (!can_move(function) || function.isInterposable() ||
+        function.hasFnAttribute(Attribute::NoInline))
       return false;
     double scale = std::pow(import_limit_decay, depth);
     double size = weight_of(function);
@@ -1460,15 +1465,6 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
 #endif
 }
 
-// The number of parts of a plan made by `LLVMExtPlanModulePartitions`.
-unsigned LLVMExtPartitionPlanPartCount(LLVMExtPartitionPlanRef P) {
-#if LLVM_VERSION_MAJOR >= 17
-  return reinterpret_cast<const PartitionPlan *>(P)->list_of_function_roles.size();
-#else
-  return 0;
-#endif
-}
-
 void LLVMExtDisposePartitionPlan(LLVMExtPartitionPlanRef P) {
 #if LLVM_VERSION_MAJOR >= 17
   delete reinterpret_cast<PartitionPlan *>(P);
@@ -1492,7 +1488,7 @@ void LLVMExtForEachReferencedDeclaration(LLVMModuleRef M,
 }
 
 // Call `callback` with the name of every definition that
-// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPartitionModuleToBitcode`
+// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPlanModulePartitions`
 // promoted in this module and recorded, in the order they were recorded.
 void LLVMExtForEachRecordedPromotion(LLVMModuleRef M,
                                      void (*callback)(void *data, const char *name,
@@ -1510,7 +1506,7 @@ void LLVMExtForEachRecordedPromotion(LLVMModuleRef M,
 }
 
 // Make local again (internal, default visibility) every definition that
-// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPartitionModuleToBitcode`
+// `LLVMExtSplitOffIslandToBitcode` or `LLVMExtPlanModulePartitions`
 // promoted in this module and whose name is
 // not among the `name_count` strings of `referenced_names` (the declarations
 // the other, optimized module still uses), so that an optimization pass such

@@ -57,7 +57,6 @@ lib LibLLVMExt
                                                            import_limit_decay : LibC::Double) : PartitionPlanRef
   fun partition_plan_part_bitcode = LLVMExtPartitionPlanPartBitcode(plan : PartitionPlanRef, index : UInt,
                                                                     error_message : Char**) : LibLLVM::MemoryBufferRef
-  fun partition_plan_part_count = LLVMExtPartitionPlanPartCount(plan : PartitionPlanRef) : UInt
   fun dispose_partition_plan = LLVMExtDisposePartitionPlan(plan : PartitionPlanRef)
   fun for_each_referenced_declaration = LLVMExtForEachReferencedDeclaration(m : LibLLVM::ModuleRef,
                                                                             callback : (Void*, Char*, SizeT ->),

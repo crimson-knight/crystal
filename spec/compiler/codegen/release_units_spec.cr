@@ -488,6 +488,145 @@ describe "Compiler#release_islands?" do
   end
 end
 
+# A program whose functions live in namespaces that sort far apart, so that
+# a four-part split puts them in different partitions: they share a class
+# variable, a constant initialized once, string literals, symbols, a class,
+# and an exception raised in one partition and rescued by class in another.
+private IDENTITY_PROGRAM = <<-CRYSTAL
+  class Counter
+    @@count = 0
+    def self.bump : Int32
+      @@count += 1
+    end
+
+    def self.count : Int32
+      @@count
+    end
+  end
+
+  class SideEffects
+    class_property count = 0
+  end
+  LAZY = begin
+    SideEffects.count += 1
+    [1, 2, 3].map { |x| x * ARGV.size.succ }
+  end
+
+  class ProbeError < Exception
+  end
+
+  def small_add(a : Int32, b : Int32) : Int32
+    a + b
+  end
+
+  def tiny_flag(x : Int32) : Bool
+    x > 2
+  end
+
+  module Aaaa
+    @[NoInline]
+    def self.literal : String
+      "shared literal"
+    end
+
+    @[NoInline]
+    def self.work : Int32
+      Counter.bump
+      LAZY.sum + small_add(1, 2)
+    end
+
+    @[NoInline]
+    def self.adder_proc
+      ->small_add(Int32, Int32)
+    end
+
+    @[NoInline]
+    def self.raise_probe(x : Int32) : Int32
+      raise ProbeError.new("probe \#{x}") if tiny_flag(x)
+      x
+    end
+
+    @[NoInline]
+    def self.symbol : Symbol
+      :shared_symbol
+    end
+
+    @[NoInline]
+    def self.klass : Class
+      Counter
+    end
+  end
+
+  module Mmmm
+    @[NoInline]
+    def self.work : Int32
+      Counter.bump
+      LAZY.sum + small_add(3, 4)
+    end
+
+    @[NoInline]
+    def self.literal : String
+      "shared literal"
+    end
+  end
+
+  module Zzzz
+    @[NoInline]
+    def self.literal : String
+      "shared literal"
+    end
+
+    @[NoInline]
+    def self.work : Int32
+      Counter.bump
+      LAZY.sum + small_add(5, 6)
+    end
+
+    @[NoInline]
+    def self.adder_proc
+      ->small_add(Int32, Int32)
+    end
+
+    @[NoInline]
+    def self.catch_probe(x : Int32) : String
+      Aaaa.raise_probe(x).to_s
+    rescue ex : ProbeError
+      "caught \#{ex.class.name}: \#{ex.message}"
+    end
+
+    @[NoInline]
+    def self.symbol : Symbol
+      :shared_symbol
+    end
+
+    @[NoInline]
+    def self.klass : Class
+      Counter
+    end
+  end
+
+  puts Aaaa.work + Mmmm.work + Zzzz.work
+  puts "count=\#{Counter.count} side_effects=\#{SideEffects.count}"
+  puts "same_literal_a_z=\#{Aaaa.literal.same?(Zzzz.literal)} a_m=\#{Aaaa.literal.same?(Mmmm.literal)}"
+  puts "proc_call=\#{Aaaa.adder_proc.call(2, 3)} \#{Zzzz.adder_proc.call(4, 5)}"
+  puts Zzzz.catch_probe(1)
+  puts Zzzz.catch_probe(5)
+  puts "symbol_equal=\#{Aaaa.symbol == Zzzz.symbol} \#{Zzzz.symbol}"
+  puts "class_same=\#{Aaaa.klass == Zzzz.klass} \#{Zzzz.klass.name}"
+  CRYSTAL
+
+private IDENTITY_PROGRAM_OUTPUT = <<-TEXT
+  39
+  count=3 side_effects=1
+  same_literal_a_z=true a_m=true
+  proc_call=5 9
+  1
+  caught ProbeError: probe 5
+  symbol_equal=true shared_symbol
+  class_same=true Counter
+
+  TEXT
+
 describe "Compiler#release_partitions?" do
   it "is off by default" do
     Crystal::Compiler.new.release_partitions?.should be_false
@@ -509,6 +648,16 @@ describe "Compiler#release_partitions?" do
         partition_record_filenames(directory).should be_empty
         Process.capture(whole_executable).should eq(expected_output)
       end
+    end
+  end
+
+  it "keeps one class variable, constant, literal, symbol and exception class across the partitions" do
+    with_tempfile("release_partitions_identity") do |directory|
+      Dir.mkdir_p(directory)
+      partitioned_executable = compile_partition_program(directory, "partitioned", IDENTITY_PROGRAM)
+      Process.capture(partitioned_executable).should eq(IDENTITY_PROGRAM_OUTPUT)
+      whole_executable = compile_partition_program(directory, "whole", IDENTITY_PROGRAM, release_partitions: false)
+      Process.capture(whole_executable).should eq(IDENTITY_PROGRAM_OUTPUT)
     end
   end
 
@@ -632,7 +781,8 @@ describe "Compiler#release_partitions?" do
       File.delete(File.join(cache_directory, "_main.o3.p2of4.o"))
       blocked_path = File.join(cache_directory, "_main.o3.p2of4.o.tmp")
       Dir.mkdir(blocked_path)
-      expect_raises(Exception) do
+      # LLVM cannot open the object it emits: it reports the system error.
+      expect_raises(Exception, "Is a directory") do
         compile_partition_program(directory, "blocked", source)
       end
       File.exists?(File.join(cache_directory, "_main.o3.p2of4.partition")).should be_false

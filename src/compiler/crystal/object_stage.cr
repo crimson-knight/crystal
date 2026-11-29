@@ -24,7 +24,7 @@ module Crystal
       # When a release partition's bitcode was read (counted from the start
       # of the split), how many seconds its optimization and its emission
       # took (0 for a step it did not need), and when its object was done.
-      record PartitionTiming, received_seconds : Float64, optimize_seconds : Float64,
+      record PartitionTiming, read_seconds : Float64, optimize_seconds : Float64,
         emit_seconds : Float64, finished_seconds : Float64 do
         include JSON::Serializable
       end

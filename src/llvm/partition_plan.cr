@@ -6,11 +6,6 @@ class LLVM::PartitionPlan
   def initialize(@unwrap : LibLLVMExt::PartitionPlanRef)
   end
 
-  # The number of parts.
-  def part_count : Int32
-    LibLLVMExt.partition_plan_part_count(self).to_i32
-  end
-
   # The bitcode of the part at *index*, read out of the plan's bitcode in an
   # LLVM context of its own, which loads only the bodies of the part's
   # functions: several threads can read parts at the same time. The caller
@@ -25,6 +20,8 @@ class LLVM::PartitionPlan
     MemoryBuffer.new(buffer)
   end
 
+  # Frees the plan and its bitcode. A plan is disposed of once; later calls
+  # do nothing.
   def dispose : Nil
     return if @disposed
 
@@ -32,6 +29,11 @@ class LLVM::PartitionPlan
     LibLLVMExt.dispose_partition_plan(self)
   end
 
+  def finalize
+    dispose
+  end
+
+  # :nodoc:
   def to_unsafe
     @unwrap
   end
