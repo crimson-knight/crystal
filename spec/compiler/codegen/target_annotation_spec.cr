@@ -48,3 +48,31 @@ describe "Code gen: TargetFeature annotation" do
       CRYSTAL
   end
 end
+
+describe "Code gen: TargetFeature annotation with --mattr" do
+  it "keeps the target machine's features in front of the annotation's" do
+    with_tempfile("target_feature_mattr") do |directory|
+      Dir.mkdir_p(directory)
+      compiler = create_spec_compiler
+      compiler.prelude = "empty"
+      compiler.stdout = IO::Memory.new
+      compiler.cross_compile = true
+      compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-linux-gnu")
+      compiler.mattr = "+popcnt"
+      compiler.single_module = true
+      compiler.emit_targets = Crystal::Compiler::EmitTarget::LLVM_IR
+      source = Crystal::Compiler::Source.new("file0.cr", <<-CRYSTAL)
+        @[TargetFeature("+bmi2,+adx")]
+        def wide_multiply(value : UInt64) : UInt64
+          value &* value
+        end
+
+        wide_multiply(3_u64)
+        CRYSTAL
+      compiler.compile(source, File.join(directory, "program"))
+
+      ir = Dir.glob(File.join(directory, "*.ll")).join { |path| File.read(path) }
+      ir.should contain(%("target-features"="+popcnt,+bmi2,+adx"))
+    end
+  end
+end
