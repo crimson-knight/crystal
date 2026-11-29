@@ -28,6 +28,10 @@ module Crystal
       "/usr/local/share/android-commandlinetools/ndk",
     ]
 
+    # The folders, besides those the environment names, that each hold one
+    # NDK: Homebrew's `android-ndk` cask.
+    LIST_OF_FIXED_NDK_FOLDERS = ["/opt/homebrew/share/android-ndk"]
+
     # The environment variable that pins the SHA-256 of the NDK's clang.
     CLANG_HASH_VARIABLE = "CRYSTAL_ANDROID_NDK_CLANG_SHA256"
 
@@ -80,7 +84,7 @@ module Crystal
 
     # The clang driver in the NDK's prebuilt toolchain for the host.
     def clang_path : String
-      File.join(path, "toolchains", "llvm", "prebuilt", AndroidNDK.host_tag, "bin", "clang")
+      File.join(path, "toolchains", "llvm", "prebuilt", AndroidNDK.host_tag, "bin", {{ flag?(:win32) ? "clang.exe" : "clang" }})
     end
 
     # The name of the NDK's prebuilt toolchain folder for the host the
@@ -120,20 +124,50 @@ module Crystal
       list_of_roots.uniq
     end
 
+    # The folders that each hold one NDK, given the environment *env*: the
+    # legacy `ndk-bundle` of the SDKs `ANDROID_HOME` and `ANDROID_SDK_ROOT`
+    # name, then *list_of_fixed_folders*.
+    def self.list_of_single_ndk_folders(env : Hash(String, String), list_of_fixed_folders : Array(String) = LIST_OF_FIXED_NDK_FOLDERS) : Array(String)
+      list_of_folders = [] of String
+      {"ANDROID_HOME", "ANDROID_SDK_ROOT"}.each do |variable|
+        if sdk_path = env[variable]?.presence
+          list_of_folders << File.join(sdk_path, "ndk-bundle")
+        end
+      end
+      list_of_folders.concat(list_of_fixed_folders)
+      list_of_folders.uniq
+    end
+
     # Chooses the NDK from the environment *env* (see the type's description),
-    # searching *list_of_fixed_roots* too, and checks its clang. Raises
-    # `AndroidNDK::Error` when no NDK matches.
-    def self.find(env : Hash(String, String) = ENV.to_h, list_of_fixed_roots : Array(String) = LIST_OF_FIXED_SEARCH_ROOTS) : AndroidNDK
+    # searching *list_of_fixed_roots* and *list_of_fixed_folders* too, and
+    # checks its clang. Raises `AndroidNDK::Error` when no NDK matches.
+    def self.find(env : Hash(String, String) = ENV.to_h,
+                  list_of_fixed_roots : Array(String) = LIST_OF_FIXED_SEARCH_ROOTS,
+                  list_of_fixed_folders : Array(String) = LIST_OF_FIXED_NDK_FOLDERS) : AndroidNDK
       requested_version = env[VERSION_VARIABLE]?.presence
 
       ndk = if home_variable = LIST_OF_HOME_VARIABLES.find { |variable| env[variable]?.presence }
               from_home(home_variable, env[home_variable], requested_version)
             else
-              choose(list_of_installed(list_of_search_roots(env, list_of_fixed_roots)), requested_version)
+              list_of_ndks = list_of_installed(list_of_search_roots(env, list_of_fixed_roots))
+              list_of_single_ndk_folders(env, list_of_fixed_folders).each do |folder|
+                if single_ndk = read(folder)
+                  list_of_ndks << single_ndk
+                end
+              end
+              choose(list_of_ndks, requested_version)
             end
 
       ndk.check_clang(env[CLANG_HASH_VARIABLE]?.presence)
       ndk
+    end
+
+    # Like `.find`, but returns `nil` instead of raising. A cross-compilation
+    # uses it to print the NDK's clang in the link command when there is one.
+    def self.find?(env : Hash(String, String) = ENV.to_h) : AndroidNDK?
+      find(env)
+    rescue Error
+      nil
     end
 
     private def self.from_home(home_variable : String, home : String, requested_version : String?) : AndroidNDK
@@ -165,7 +199,8 @@ module Crystal
     end
 
     # Chooses from *list_of_ndks* the NDK *requested_version* names, or the
-    # newest one when it is `nil`. Raises `AndroidNDK::Error` when none fits.
+    # newest one when it is `nil` (a stable release before any prerelease).
+    # Raises `AndroidNDK::Error` when none fits.
     def self.choose(list_of_ndks : Array(AndroidNDK), requested_version : String?) : AndroidNDK
       if requested_version
         if ndk = list_of_ndks.find(&.version?(requested_version))
@@ -181,8 +216,14 @@ module Crystal
           {version, ndk}
         end
       end
-      if newest = list_of_versioned_ndks.max_by?(&.[0])
-        return newest[1]
+      newest = list_of_versioned_ndks.max_by? do |(version, _)|
+        {version.prerelease.identifiers.empty? ? 1 : 0, version}
+      end
+      return newest[1] if newest
+
+      unless list_of_ndks.empty?
+        list_of_revisions = list_of_ndks.map(&.revision).sort!.join(", ")
+        raise Error.new("No installed Android NDK has a version this compiler can order (#{list_of_revisions}). Name one with #{VERSION_VARIABLE} or ANDROID_NDK_HOME")
       end
 
       raise Error.new("An Android target needs the Android NDK's clang to link, and no NDK was found. Set ANDROID_NDK_HOME to the NDK's folder, or ANDROID_HOME to an SDK with the NDK installed (`sdkmanager \"ndk;<version>\"`)")

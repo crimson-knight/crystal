@@ -1342,12 +1342,17 @@ module Crystal
 
         # On Android the system clang links; from any other host the NDK's
         # clang does, chosen by version (`AndroidNDK.find`). A
-        # cross-compilation prints the command for another machine, so it
-        # names the linker plainly.
+        # cross-compilation only prints the command, so it names the NDK's
+        # clang when one is installed and plain `clang` otherwise.
         {% if flag?(:android) %}
           linker = "clang"
         {% else %}
-          linker = @cross_compile ? "clang" : AndroidNDK.find.clang_path
+          if @cross_compile
+            printed_ndk = AndroidNDK.find?
+            linker = printed_ndk ? printed_ndk.clang_path : "clang"
+          else
+            linker = AndroidNDK.find.clang_path
+          end
         {% end %}
 
         {linker, %(#{Process.quote_posix(linker)} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)}), object_names}
