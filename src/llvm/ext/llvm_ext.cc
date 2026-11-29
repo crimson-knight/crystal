@@ -9,6 +9,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <cmath>
+#include <functional>
 #include <llvm/MC/MCAsmInfo.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/CommandLine.h>
@@ -818,14 +819,14 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // (counted by `LLVMExtEstimatedOptimizedSize`), or at most
 // `wider_import_instruction_limit` for a call that passes a constant number,
 // or are always inlined; followed `import_depth` levels deep, the limits
-// scaled by `import_limit_decay` at each level; and `available_externally`
-// copies of the constant global variables its code reads. A copy of at most
+// scaled by `import_limit_decay` at each level, and only together with the
+// private helpers they call (see below); and `available_externally` copies
+// of the constant global variables its code reads. A copy of at most
 // `local_import_instruction_limit` instructions that the part only calls
 // directly is `internal` (see `LLVMExtPartitionPlanPartBitcode`) and is not
 // promoted for that part; other copies are `available_externally`. A global
-// variable
-// lives in the one part whose functions use it, or in part 0 when several do
-// (or another variable's initializer names it). Functions that cannot move
+// variable lives in the one part whose functions use it, or in part 0 when
+// several do (or another variable's initializer names it). Functions that cannot move
 // (in a comdat, named by an alias, unnamed) and aliases and ifuncs stay in
 // part 0. Every function and variable keeps exactly one exported
 // definition, in its home part.
@@ -1035,10 +1036,6 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   // Each part's copies of the small functions it calls in other parts, and
   // of the constants its code reads in other parts; and everything its code
   // refers to.
-  // A call that passes a constant integer or float lets the inliner fold
-  // the branches of the callee that depend on it (`io << '.'` keeps only the
-  // ASCII path of `Char#to_s`), so such a callee is copied up to the larger
-  // `wider_import_instruction_limit`.
   // A call that passes a constant number lets the inliner fold the
   // branches of the callee that depend on it (`io << '.'` keeps only the
   // ASCII path of `Char#to_s`), so such a callee is copied up to the larger
@@ -1096,6 +1093,52 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
     }
   }
   auto passes_constant = [&](const CallBase &call) { return mask_of_constant_arguments(call) != 0; };
+  // A private helper (a local function that one function alone calls, and
+  // that no other part's own code refers to) is inlined into its caller
+  // whatever its size in the whole module, and the interprocedural passes
+  // there know every argument it gets. A copy of its caller in another part
+  // would call it across the parts: the helper would be exported, and lose
+  // both in its home part too. So a function is copied into a part only if
+  // each private helper it calls in another part is copied there as well, as
+  // a local copy (small, and only called directly), followed the same way.
+  SmallPtrSet<const Function *, 32> referenced_by_other_parts;
+  for (unsigned part = 0; part < parts; ++part) {
+    visited.clear();
+    for (Function *function : members_of_part[part])
+      LLVMExtForEachGlobalUsedBy(*function, visited, [&](GlobalValue *value) {
+        if (auto *function_used = dyn_cast<Function>(value))
+          if (!function_used->isDeclaration() && home_of(function_used) != part)
+            referenced_by_other_parts.insert(function_used);
+      });
+  }
+  auto is_private_helper = [&](const Function &function) {
+    if (!function.hasLocalLinkage() || referenced_by_other_parts.contains(&function))
+      return false;
+    const Function *only_caller = nullptr;
+    for (const Use &use : function.uses()) {
+      auto *call = dyn_cast<CallBase>(use.getUser());
+      if (!call || !call->isCallee(&use) || (only_caller && only_caller != call->getFunction()))
+        return false;
+      only_caller = call->getFunction();
+    }
+    return only_caller != nullptr;
+  };
+  std::function<bool(const Function &, unsigned, unsigned)> copies_with_private_helpers =
+      [&](const Function &copy, unsigned part, unsigned depth) -> bool {
+    for (const BasicBlock &block : copy)
+      for (const Instruction &instruction : block) {
+        auto *call = dyn_cast<CallBase>(&instruction);
+        const Function *helper = call ? call->getCalledFunction() : nullptr;
+        if (!helper || helper == &copy || helper->isDeclaration() || home_of(helper) == part ||
+            !is_private_helper(*helper))
+          continue;
+        if (depth + 1 > import_depth || weight_of(*helper) > local_import_instruction_limit ||
+            !can_import(*helper, passes_constant(*call), depth + 1) ||
+            !copies_with_private_helpers(*helper, part, depth + 1))
+          return false;
+      }
+    return true;
+  };
   std::vector<SmallPtrSet<Function *, 32>> imports_of_part(parts);
   std::vector<SmallPtrSet<GlobalVariable *, 32>> imported_constants_of_part(parts);
   std::vector<SmallPtrSet<GlobalValue *, 32>> references_of_part(parts);
@@ -1114,6 +1157,7 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
             // in turn; the part's own functions are already there.
             if (!callee || callee->isDeclaration() || home_of(callee) == part ||
                 !can_import(*callee, passes_constant(*call), depth) ||
+                !copies_with_private_helpers(*callee, part, depth) ||
                 !imports.insert(callee).second)
               continue;
             next_level.push_back(callee);
