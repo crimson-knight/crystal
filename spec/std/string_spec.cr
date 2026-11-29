@@ -3185,6 +3185,25 @@ describe "String" do
       {% end %}
     end
 
+    it "valid_encoding? gives the same answer on every body the processor runs" do
+      padding = "a" * 70
+      list_of_samples = [] of Bytes
+      {% for bytes in VALID_UTF8_BYTE_SEQUENCES.keys + INVALID_UTF8_BYTE_SEQUENCES %}
+        list_of_samples << Bytes{{ bytes }}
+        # Past the 64-byte unrolled loop, so both of its loops see the sequence.
+        list_of_samples << (padding.to_slice + Bytes{{ bytes }})
+        list_of_samples << (Bytes{{ bytes }} + padding.to_slice)
+      {% end %}
+
+      list_of_samples.each do |bytes|
+        expected = Unicode.valid_with_baseline?(bytes)
+        Unicode.valid?(bytes).should eq(expected)
+        {% if flag?(:x86_64) %}
+          Unicode.valid_with_bmi2?(bytes).should eq(expected) if Unicode::UTF8Validation::HAS_BMI2
+        {% end %}
+      end
+    end
+
     it "scrubs" do
       string = String.new(Bytes[255, 129, 97, 255, 97])
       string.scrub.bytes.should eq([239, 191, 189, 239, 191, 189, 97, 239, 191, 189, 97])
