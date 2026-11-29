@@ -515,6 +515,8 @@ end
 private IDENTITY_PROGRAM = <<-CRYSTAL
   class Counter
     @@count = 0
+    class_getter list_of_literals = [] of String
+    class_getter list_of_symbols = [] of Symbol
     def self.bump : Int32
       @@count += 1
     end
@@ -552,6 +554,8 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     @[NoInline]
     def self.work : Int32
       Counter.bump
+      Counter.list_of_literals << "shared literal"
+      Counter.list_of_symbols << :shared_symbol
       LAZY.sum + small_add(1, 2) + raise_probe(0)
     end
 
@@ -581,6 +585,8 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     @[NoInline]
     def self.work : Int32
       Counter.bump
+      Counter.list_of_literals << "shared literal"
+      Counter.list_of_symbols << :shared_symbol
       LAZY.sum + small_add(3, 4)
     end
 
@@ -599,6 +605,8 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     @[NoInline]
     def self.work : Int32
       Counter.bump
+      Counter.list_of_literals << "shared literal"
+      Counter.list_of_symbols << :shared_symbol
       LAZY.sum + small_add(5, 6)
     end
 
@@ -637,6 +645,7 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
   puts Aaaa.work + Mmmm.work + Zzzz.work
   puts list_of_work.sum(&.call)
   puts "count=\#{Counter.count} side_effects=\#{SideEffects.count}"
+  puts "work_literals_same=\#{Counter.list_of_literals.all?(&.same?(Counter.list_of_literals.first))} work_symbols_same=\#{Counter.list_of_symbols.uniq.size == 1}"
   puts "same_literal_a_z=\#{Aaaa.literal.same?(list_of_literals[2].call) && list_of_literals[0].call.same?(Zzzz.literal)} a_m=\#{Aaaa.literal.same?(list_of_literals[1].call) && list_of_literals[0].call.same?(Mmmm.literal)}"
   puts "proc_call=\#{Aaaa.adder_proc.call(2, 3)} \#{list_of_adders[1].call.call(4, 5)} \#{list_of_adders[0].call.call(6, 7)} \#{Zzzz.adder_proc.call(8, 9)}"
   puts Zzzz.catch_probe(1)
@@ -649,6 +658,7 @@ private IDENTITY_PROGRAM_OUTPUT = <<-TEXT
   39
   39
   count=6 side_effects=1
+  work_literals_same=true work_symbols_same=true
   same_literal_a_z=true a_m=true
   proc_call=5 9 13 17
   1
