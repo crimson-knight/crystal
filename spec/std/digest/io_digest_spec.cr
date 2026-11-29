@@ -13,7 +13,7 @@ describe IO::Digest do
   end
 
   it "can be created with ongoing digest" do
-    base_digest = OpenSSL::Digest.new("SHA256")
+    base_digest = ::Digest::SHA256.new
     base_digest.update("foo")
 
     base_io = IO::Memory.new("bar")
@@ -29,7 +29,7 @@ describe IO::Digest do
 
   it "calculates digest from multiple reads" do
     base_io = IO::Memory.new("foo")
-    base_digest = OpenSSL::Digest.new("SHA256")
+    base_digest = ::Digest::SHA256.new
     io = IO::Digest.new(base_io, base_digest)
     slice = Bytes.new(2)
     io.read(slice).should eq(2)
@@ -43,8 +43,8 @@ describe IO::Digest do
 
   it "does not calculate digest on read" do
     base_io = IO::Memory.new("foo")
-    base_digest = OpenSSL::Digest.new("SHA256")
-    empty_digest = OpenSSL::Digest.new("SHA256").final
+    base_digest = ::Digest::SHA256.new
+    empty_digest = ::Digest::SHA256.new.final
     io = IO::Digest.new(base_io, base_digest, IO::Digest::DigestMode::Write)
     slice = Bytes.new(256)
     io.read(slice).should eq(3)
@@ -54,7 +54,7 @@ describe IO::Digest do
 
   it "calculates digest from writing" do
     base_io = IO::Memory.new
-    base_digest = OpenSSL::Digest.new("SHA256")
+    base_digest = ::Digest::SHA256.new
     io = IO::Digest.new(base_io, base_digest, IO::Digest::DigestMode::Write)
     io.write("foo".to_slice)
 
@@ -64,7 +64,7 @@ describe IO::Digest do
 
   it "calculates digest from writing a string" do
     base_io = IO::Memory.new
-    base_digest = OpenSSL::Digest.new("SHA256")
+    base_digest = ::Digest::SHA256.new
     io = IO::Digest.new(base_io, base_digest, IO::Digest::DigestMode::Write)
     io.print("foo")
 
@@ -74,7 +74,7 @@ describe IO::Digest do
 
   it "calculates digest from multiple writes" do
     base_io = IO::Memory.new
-    base_digest = OpenSSL::Digest.new("SHA256")
+    base_digest = ::Digest::SHA256.new
     io = IO::Digest.new(base_io, base_digest, IO::Digest::DigestMode::Write)
     io.write("fo".to_slice)
     io.write("o".to_slice)
@@ -85,8 +85,8 @@ describe IO::Digest do
 
   it "does not calculate digest on write" do
     base_io = IO::Memory.new
-    base_digest = OpenSSL::Digest.new("SHA256")
-    empty_digest = OpenSSL::Digest.new("SHA256").final
+    base_digest = ::Digest::SHA256.new
+    empty_digest = ::Digest::SHA256.new.final
     io = IO::Digest.new(base_io, base_digest, IO::Digest::DigestMode::Read)
     io.write("foo".to_slice)
 

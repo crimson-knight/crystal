@@ -12,8 +12,8 @@ require "./openssl/error"
 # `OpenSSL::SSL::Socket::Server` for servers.  These classes use a default context, but you can provide
 # your own by supplying an `OpenSSL::SSL::Context`.  For more control, consider subclassing `OpenSSL::SSL::Socket`.
 #
-# Hashing algorithms are provided by classes such as `Digest::SHA256` and `Digest::MD5`.  If you need
-# a different option, you can initialize one using the name of the digest with `OpenSSL::Digest`.
+# Hashing through OpenSSL uses `OpenSSL::Digest.new(name)` with the name of the digest. The stdlib's
+# `Digest::SHA256`, `Digest::MD5` and their siblings no longer use OpenSSL; they run on Beryl.
 # A Hash-based Message Authentication Code (HMAC) can be computed using `HMAC` and specifying a digest
 # `Algorithm`.
 #
@@ -169,4 +169,5 @@ require "./openssl/cipher"
 # program that requires `http/server` later gets it from the end of that file.
 {% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Server") && HTTP::Server.has_method?(:bind_tcp) %}
   require "./http/server/tls"
+  require "./http/server/tls/openssl"
 {% end %}

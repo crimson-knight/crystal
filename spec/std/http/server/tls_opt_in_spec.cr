@@ -1,5 +1,9 @@
 require "../../spec_helper"
 
+# Whether this build's TLS listener is OpenSSL's (-Duse_openssl); the
+# programs below are built the same way.
+private USES_OPENSSL = {{ flag?(:use_openssl) }}
+
 # `require "http/server"` alone links no OpenSSL; `openssl`, required before
 # or after it, or `http/server/tls` adds `HTTP::Server#bind_tls`. Each case is
 # its own program, since the answer depends on what the whole program requires.
@@ -8,7 +12,7 @@ require "../../spec_helper"
 private def run_program(name : String, source : String) : String
   with_tempfile("#{name}.cr") do |source_file|
     File.write(source_file, source)
-    compile_file(source_file, bin_name: name) do |executable_file|
+    compile_file(source_file, bin_name: name, flags: USES_OPENSSL ? %w(-Duse_openssl) : %w()) do |executable_file|
       output, error = IO::Memory.new, IO::Memory.new
       status = Process.run(executable_file, output: output, error: error)
       fail "program failed (#{status}):\n#{output}\n#{error}" unless status.success?
@@ -25,6 +29,7 @@ private PROBE = <<-CRYSTAL
   print HTTP::Server.new { }.responds_to?(:bind_tls)
   CRYSTAL
 
+# Whether this build's TLS listener is OpenSSL's (-Duse_openssl).
 describe "HTTP::Server TLS as an opt-in" do
   it "leaves OpenSSL out of a program that requires only http/server", tags: %w[slow] do
     output = run_program("plain_server", <<-CRYSTAL)
@@ -58,16 +63,35 @@ describe "HTTP::Server TLS as an opt-in" do
     run_program("openssl_before", %(require "openssl"\nrequire "http/server"\n#{PROBE})).should eq "true false true"
   end
 
+  # The listener runs on Beryl, so neither brings OpenSSL in, unless the
+  # build selects OpenSSL with -Duse_openssl.
   it "adds the TLS listener with require \"http/server/tls\"", tags: %w[slow] do
-    run_program("server_tls", %(require "http/server/tls"\n#{PROBE})).should eq "true false true"
+    run_program("server_tls", %(require "http/server/tls"\n#{PROBE})).should eq "#{USES_OPENSSL} false true"
   end
 
   it "keeps the TLS listener for require \"http\"", tags: %w[slow] do
-    run_program("http_all", %(require "http"\n#{PROBE})).should eq "true true true"
+    run_program("http_all", %(require "http"\n#{PROBE})).should eq "#{USES_OPENSSL} true true"
   end
 
-  # HTTP::Client speaks TLS through Beryl, so the WebSocket client no longer
-  # brings OpenSSL, and with it the OpenSSL listener, into the program.
+  it "keeps bind_tls for an OpenSSL context when the program requires openssl", tags: %w[slow] do
+    certificate_chain = datapath("openssl", "openssl.crt")
+    private_key = datapath("openssl", "openssl.key")
+    output = run_program("openssl_context", <<-CRYSTAL)
+      require "http"
+      require "openssl"
+      server = HTTP::Server.new { }
+      context = OpenSSL::SSL::Context::Server.new
+      context.certificate_chain = #{certificate_chain.inspect}
+      context.private_key = #{private_key.inspect}
+      print server.bind_tls("127.0.0.1", context).port > 0, " ", HTTP::Server::TLSServerContext
+      server.close
+      CRYSTAL
+    output.should eq "true #{USES_OPENSSL ? "OpenSSL::SSL::Context::Server" : "Crystal::Beryl::TLS::Context::Server"}"
+  end
+
+  # HTTP::Client speaks TLS through Beryl in every build, -Duse_openssl
+  # included, so the WebSocket client brings neither OpenSSL nor the TLS
+  # listener into the program.
   it "keeps HTTP::Client, without OpenSSL, for require \"http/web_socket\" with http/server", tags: %w[slow] do
     output = run_program("web_socket_client", <<-CRYSTAL)
       require "http/server"

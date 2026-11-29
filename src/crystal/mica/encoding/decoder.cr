@@ -101,7 +101,7 @@ module Crystal::Mica::Encoding
         EUCJPDecoder.new(self, error_mode)
       when .iso2022_jp?
         ISO2022JPDecoder.new(self, error_mode)
-      when .shift_jis?
+      when .shift_jis?, .cp932?
         ShiftJISDecoder.new(self, error_mode)
       when .euckr?
         EUCKRDecoder.new(self, error_mode)

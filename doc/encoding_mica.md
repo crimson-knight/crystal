@@ -33,6 +33,28 @@ Shift_JIS, EUC-KR) plus the iconv names programs commonly use: exact
 ISO-8859-1, US-ASCII, UTF-16 and UTF-32 with a byte order mark,
 UTF-32BE/LE, UCS-2, UCS-2BE/LE and BIG5-HKSCS.
 
+`CP874` (also `874`, `IBM874`), `MACCYRILLIC` (also `MAC-CYRILLIC`,
+`MAC-UK`, `MACUK`, `MACUKRAINIAN`) and `CP932` (also `932`,
+`CSWINDOWS31J`, `SJIS-OPEN`, `SJIS-WIN`, `MSCP932`, `WINDOWS-932`) convert
+byte for byte as glibc's iconv does. Their tables are generated from glibc
+2.43's IBM874 and MAC-UK charmaps and `iconvdata/CP932.irreversible`,
+pinned by commit and sha256 in Mica. `spec/std/string/encoding_glibc_differential_spec.cr`
+compares every byte, every CP932 two-byte sequence and every code point
+with glibc's output, captured once by
+`scripts/capture_glibc_encoding_fixture.cr` into
+`spec/std/data/encoding_glibc/`. The one difference: glibc writes nothing
+for the tag characters U+E0000 to U+E007F in any encoding, and the
+built-in engine refuses them. Amber V2 decodes forms posted in
+windows-874, x-mac-cyrillic and Shift_JIS through these three names. The
+web names `windows-874`, `x-mac-cyrillic`, `Shift_JIS` and `windows-31j`
+keep the Encoding Standard's tables.
+
+glibc's other spellings of the encodings the built-in engine converts
+exactly as glibc does are accepted too: `LATIN9`, `L7`, `LATIN8`,
+`ISO-CELTIC`, `CP912`, `IBM915`, `8859_5`, `OSF00010002`, `KOI8R`,
+`MS-ARAB`, `ANSI_X3.4`, `ISO-10646`, `OSF05010001` and the rest of their
+alias groups.
+
 Names are read with their iconv meaning, so code written for iconv keeps
 its results: `ISO-8859-1` is exact Latin-1 (byte 0x80 is U+0080, not the
 euro sign a browser would read), `US-ASCII` rejects bytes over 0x7F,
@@ -45,7 +67,7 @@ and writes the four composed pairs (0x8862, 0x8864, 0x88A3, 0x88A5).
 Any other name raises:
 
 ```text
-Invalid encoding: UTF-7 (the built-in engine knows the WHATWG Encoding Standard's encodings plus UTF-16, UTF-32, UCS-2, ISO-8859-1, US-ASCII and BIG5-HKSCS; build with -Duse_libiconv or -Duse_iconv for others)
+Invalid encoding: UTF-7 (the built-in engine knows the WHATWG Encoding Standard's encodings plus UTF-16, UTF-32, UCS-2, ISO-8859-1, US-ASCII, BIG5-HKSCS, CP874, MACCYRILLIC and CP932; build with -Duse_libiconv or -Duse_iconv for others)
 ```
 
 Build with `-Duse_iconv` for UTF-7, the EBCDIC code pages, ISO-2022-CN/KR
