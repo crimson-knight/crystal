@@ -37,3 +37,80 @@ describe LLVM::Module do
     end
   end
 end
+
+# An unoptimized module of two clusters: `aaa_root` alone, and `zzz_root` with
+# `zzz_wrapper` (called from both roots) and its private helper `zzz_helper`
+# (called by `zzz_wrapper` alone). Split in two, `aaa_root` is the first part.
+private PARTITIONED_IR = <<-LLVM
+  define void @aaa_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %first = add i32 %value, 1
+    %second = mul i32 %first, 3
+    %third = sub i32 %second, 7
+    %fourth = xor i32 %third, 11
+    %fifth = add i32 %fourth, 13
+    %sixth = mul i32 %fifth, 17
+    %seventh = sub i32 %sixth, 19
+    %eighth = xor i32 %seventh, 23
+    %ninth = add i32 %eighth, 29
+    %tenth = mul i32 %ninth, 31
+    store i32 %tenth, ptr %slot
+    call void @zzz_wrapper(ptr %slot, i32 1)
+    ret void
+  }
+
+  define void @zzz_root(ptr %slot) {
+    call void @zzz_wrapper(ptr %slot, i32 2)
+    ret void
+  }
+
+  define internal void @zzz_wrapper(ptr %slot, i32 %step) {
+    call void @zzz_helper(ptr %slot, i32 %step)
+    ret void
+  }
+
+  define internal void @zzz_helper(ptr %slot, i32 %step) {
+    %value = load i32, ptr %slot
+    %next = add i32 %value, %step
+    store i32 %next, ptr %slot
+    ret void
+  }
+  LLVM
+
+private def parse_ir_module(context : LLVM::Context, source : String) : LLVM::Module
+  ir_file = File.tempfile("partitioned", ".ll", &.print(source))
+  context.parse_ir(LLVM::MemoryBuffer.from_file(ir_file.path))
+ensure
+  ir_file.try(&.delete)
+end
+
+describe LLVM::Module do
+  describe "#plan_partitions" do
+    it "copies a small callee of another partition as a local function, together with its private helper" do
+      context = LLVM::Context.new
+      mod = parse_ir_module(context, PARTITIONED_IR)
+      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the module was not split" unless plan
+      begin
+        list_of_part_texts = Array.new(2) do |index|
+          part_context = LLVM::Context.new
+          LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
+        end
+        first_part, second_part = list_of_part_texts
+
+        first_part.should contain("define void @aaa_root(")
+        first_part.should contain("define internal void @zzz_wrapper(")
+        first_part.should contain("define internal void @zzz_helper(")
+        first_part.should_not contain("define void @zzz_root(")
+
+        second_part.should contain("define void @zzz_root(")
+        second_part.should contain("define internal void @zzz_wrapper(")
+        second_part.should contain("define internal void @zzz_helper(")
+        second_part.should_not contain("@aaa_root(")
+      ensure
+        plan.dispose
+      end
+    end
+  end
+end

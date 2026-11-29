@@ -221,11 +221,6 @@ module Crystal
     # across the boundary can still be inlined.
     RELEASE_ISLAND_IMPORT_INSTRUCTION_LIMIT = 64
 
-    # How much smaller (as a factor) a function copied for a call from a
-    # copy may be than one copied for a call from the partition's own code,
-    # level after level.
-    RELEASE_PARTITION_IMPORT_LIMIT_DECAY = 0.7
-
     # How many levels of calls below a copied function are copied too.
     RELEASE_ISLAND_IMPORT_DEPTH = 2
 
@@ -268,10 +263,10 @@ module Crystal
 
     # The most instructions of a copied function that a release partition
     # makes `internal` when it only calls it directly (larger copies are
-    # `available_externally`): as in
-    # the whole module, the inliner and the interprocedural passes then see a
-    # local function and every call to it, and the function's home partition
-    # need not export it for this partition.
+    # `available_externally`): as in the whole module, the inliner and the
+    # interprocedural passes then see a local function and every call to it,
+    # and the function's home partition need not export it for this
+    # partition.
     RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT = 64
 
     # The most instructions of a function that a release partition copies
@@ -282,6 +277,13 @@ module Crystal
 
     # How many levels of calls below a copied function are copied too.
     RELEASE_PARTITION_IMPORT_DEPTH = 4
+
+    # The factor by which each level of copies below a release partition's
+    # own code scales the size limits of the level above: a function copied
+    # for a call from a copy may have at most this times the instructions of
+    # one copied for a call from the partition's own code, and so on, level
+    # after level, as ThinLTO's importer does.
+    RELEASE_PARTITION_IMPORT_LIMIT_DECAY = 0.7
 
     # The default of `#resident_ir_megabytes`. A program of 300 Grant models
     # (about 10 GB of IR) generates its IR in the same time with 256 MB in
@@ -2187,7 +2189,7 @@ module Crystal
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
         puts "   split in #{unit.partition_split_seconds.round(2)} s"
         unit.list_of_partition_timings.each_with_index do |timing, index|
-          puts "   partition #{index}: read at #{timing.received_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
+          puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
         end
       end
@@ -3554,9 +3556,9 @@ module Crystal
           wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
           import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
         raise_unsplittable_module unless plan
-        @partition_split_seconds = (Time.instant - split_started_at).total_seconds
-        release_partitioned_module
         begin
+          @partition_split_seconds = (Time.instant - split_started_at).total_seconds
+          release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
@@ -3600,7 +3602,7 @@ module Crystal
         @compiled_partitions = true
         @reused_partition_count = list_of_partitions.count(&.reused?)
         @list_of_partition_timings = list_of_partitions.map do |partition|
-          ObjectStage::PartitionTiming.new(received_seconds: partition.received_seconds, optimize_seconds: partition.optimize_seconds,
+          ObjectStage::PartitionTiming.new(read_seconds: partition.read_seconds, optimize_seconds: partition.optimize_seconds,
             emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
       end
@@ -3693,11 +3695,11 @@ module Crystal
         property? optimized = false
         property? reused = false
         # The seconds the partition's optimization and emission took, and
-        # when (counted from the start of the split) its bitcode arrived and
+        # when (counted from the start of the split) its bitcode was read and
         # its object was done.
         property optimize_seconds = 0.0
         property emit_seconds = 0.0
-        property received_seconds = 0.0
+        property read_seconds = 0.0
         property finished_seconds = 0.0
         property started_at = Time.instant
         property failure : Exception?
@@ -3709,7 +3711,7 @@ module Crystal
 
         # Parses the partition's *bitcode*, which it disposes of.
         def load(bitcode : LLVM::MemoryBuffer) : Nil
-          @received_seconds = (Time.instant - @started_at).total_seconds
+          @read_seconds = (Time.instant - @started_at).total_seconds
           @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
