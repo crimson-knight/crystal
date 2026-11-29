@@ -171,3 +171,10 @@ require "./openssl/cipher"
   require "./http/server/tls"
   require "./http/server/tls/openssl"
 {% end %}
+
+# A program that already required `http/client` can pass an
+# `OpenSSL::SSL::Context::Client` as `tls`; a program that requires
+# `http/client` later gets it from the end of `http/client/tls.cr`.
+{% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_constant?("TLSClientContext") %}
+  require "./http/client/tls/openssl"
+{% end %}

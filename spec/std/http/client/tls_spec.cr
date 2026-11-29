@@ -1,6 +1,8 @@
 require "../spec_helper"
 require "http/server"
 require "http/client"
+require "http/web_socket"
+require "http/server/handlers/websocket_handler"
 require "../../../support/ssl"
 require "../../../support/http_tls"
 
@@ -120,6 +122,58 @@ describe HTTP::Client do
 
     it "uses the system roots for the default context" do
       HTTP::Client.default_tls_context.verify_mode.should eq Crystal::Beryl::TLS::VerifyMode::Peer
+    end
+  end
+
+  # A program that requires `openssl` (this spec does, through
+  # spec/support/http_tls.cr) can still pass an OpenSSL client context; that
+  # connection runs on OpenSSL. The server is Beryl, from `bind_tls`.
+  describe "with an OpenSSL client context" do
+    it "fetches a page and keeps the context it was given" do
+      server_context, _ = http_server_tls_context_pair
+      server = HTTP::Server.new { |context| context.response.print "ok" }
+      address = server.bind_tls "127.0.0.1", 0, server_context
+      spawn { server.listen }
+      begin
+        _, client_context = ssl_context_pair
+        client = HTTP::Client.new("127.0.0.1", address.port, tls: client_context)
+        client.get("/").body.should eq "ok"
+        client.tls.should be(client_context)
+        HTTP::Client.get("https://#{address}/", tls: client_context).body.should eq "ok"
+      ensure
+        server.close
+      end
+    end
+
+    it "opens a WebSocket over it" do
+      server_context, _ = http_server_tls_context_pair
+      handler = HTTP::WebSocketHandler.new do |socket, _context|
+        socket.on_message { |message| socket.send("echo #{message}") }
+      end
+      server = HTTP::Server.new([handler] of HTTP::Handler)
+      address = server.bind_tls "127.0.0.1", 0, server_context
+      spawn { server.listen }
+      begin
+        _, client_context = ssl_context_pair
+        socket = HTTP::WebSocket.new("127.0.0.1", "/", address.port, tls: client_context)
+        replies = Channel(String).new(1)
+        socket.on_message do |message|
+          replies.send(message)
+          socket.close
+        end
+        socket.send("hi")
+        spawn { socket.run }
+        replies.receive.should eq "echo hi"
+      ensure
+        server.close
+      end
+    end
+
+    it "is refused for an http URI" do
+      _, client_context = ssl_context_pair
+      expect_raises(ArgumentError, "TLS context given for HTTP URI") do
+        HTTP::Client.new(URI.parse("http://example.com"), tls: client_context)
+      end
     end
   end
 end

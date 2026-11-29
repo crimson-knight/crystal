@@ -54,7 +54,7 @@ class HTTP::Client
   rescue error : Crystal::Beryl::TLS::Error
     raise error unless LIST_OF_TLS_VERSION_ALERTS.includes?(error.alert_description)
     raise Crystal::Beryl::TLS::Error.new(
-      "#{hostname} did not agree to TLS 1.3 (#{error.message}). HTTP::Client speaks TLS 1.3 only", error.alert_description)
+      "#{hostname} did not agree to TLS 1.3 (#{error.message}). HTTP::Client speaks TLS 1.3 only; the server needs to support TLS 1.3", error.alert_description)
   end
 
   @@system_trust_store : Crystal::Beryl::Certificates::TrustStore? = nil
@@ -80,3 +80,10 @@ class HTTP::Client
     nil
   end
 end
+
+# A program that requires `openssl` can pass an `OpenSSL::SSL::Context::Client`
+# as `tls`; a program that requires `openssl` later gets it from the end of
+# `openssl.cr`.
+{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
+  require "./tls/openssl"
+{% end %}

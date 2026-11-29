@@ -2,17 +2,18 @@ require "../../spec_helper"
 
 # The programs below are built with -Duse_openssl when this spec is, which
 # shows the flag no longer changes what they link or which listener runs.
-private USES_OPENSSL = {{ flag?(:use_openssl) }}
+# One example builds its program with the flag in every run.
+private IS_BUILT_WITH_USE_OPENSSL_FLAG = {{ flag?(:use_openssl) }}
 
 # `require "http/server"` alone links no OpenSSL; `openssl`, required before
 # or after it, or `http/server/tls` adds `HTTP::Server#bind_tls`. Each case is
 # its own program, since the answer depends on what the whole program requires.
 # Each program gets its own file names, so examples running at once on
 # several threads do not overwrite each other's source or executable.
-private def run_program(name : String, source : String) : String
+private def run_program(name : String, source : String, *, flags : Array(String) = IS_BUILT_WITH_USE_OPENSSL_FLAG ? %w(-Duse_openssl) : %w()) : String
   with_tempfile("#{name}.cr") do |source_file|
     File.write(source_file, source)
-    compile_file(source_file, bin_name: name, flags: USES_OPENSSL ? %w(-Duse_openssl) : %w()) do |executable_file|
+    compile_file(source_file, bin_name: name, flags: flags) do |executable_file|
       output, error = IO::Memory.new, IO::Memory.new
       status = Process.run(executable_file, output: output, error: error)
       fail "program failed (#{status}):\n#{output}\n#{error}" unless status.success?
@@ -25,9 +26,23 @@ end
 # class, which http/server uses), HTTP::Server#bind_tls defined.
 private PROBE = <<-CRYSTAL
   print({{ @top_level.has_constant?("OpenSSL") }}, " ")
-  print({{ @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_constant?("TLSContext") }}, " ")
+  print({{ @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_constant?("TLSClientContext") }}, " ")
   print HTTP::Server.new { }.responds_to?(:bind_tls)
   CRYSTAL
+
+# A client given an OpenSSL context, in a program that requires *list_of_libraries*
+# in that order. Prints whether `#tls` is that context, its type, and the
+# `TLSClientContext` alias (Beryl's).
+private def openssl_client_program(list_of_libraries : Array(String)) : String
+  <<-CRYSTAL
+    #{list_of_libraries.map { |library| %(require "#{library}") }.join("\n")}
+    context = OpenSSL::SSL::Context::Client.new
+    client = HTTP::Client.new("example.com", tls: context)
+    print client.tls.same?(context), " ", typeof(client.tls), " ", HTTP::Client::TLSClientContext
+    CRYSTAL
+end
+
+private OPENSSL_CLIENT_OUTPUT = "true (Crystal::Beryl::TLS::Context::Client | OpenSSL::SSL::Context::Client) Crystal::Beryl::TLS::Context::Client"
 
 describe "HTTP::Server TLS as an opt-in" do
   it "leaves OpenSSL out of a program that requires only http/server", tags: %w[slow] do
@@ -85,6 +100,25 @@ describe "HTTP::Server TLS as an opt-in" do
       server.close
       CRYSTAL
     output.should eq "true Crystal::Beryl::TLS::Context::Server"
+  end
+
+  # Whatever flags this spec was built with, a program built with
+  # -Duse_openssl gets Beryl's contexts and no OpenSSL.
+  it "ignores -Duse_openssl", tags: %w[slow] do
+    output = run_program("use_openssl_flag", <<-CRYSTAL, flags: %w(-Duse_openssl))
+      require "http"
+      #{PROBE}
+      print " ", HTTP::Client::TLSClientContext, " ", HTTP::Server::TLSServerContext
+      CRYSTAL
+    output.should eq "false true true Crystal::Beryl::TLS::Context::Client Crystal::Beryl::TLS::Context::Server"
+  end
+
+  it "keeps HTTP::Client's tls for an OpenSSL context when openssl is required before http/client", tags: %w[slow] do
+    run_program("client_openssl_before", openssl_client_program(%w(openssl http/client))).should eq OPENSSL_CLIENT_OUTPUT
+  end
+
+  it "keeps HTTP::Client's tls for an OpenSSL context when openssl is required after http/client", tags: %w[slow] do
+    run_program("client_openssl_after", openssl_client_program(%w(http/client openssl))).should eq OPENSSL_CLIENT_OUTPUT
   end
 
   # HTTP::Client speaks TLS through Beryl in every build, so the WebSocket
