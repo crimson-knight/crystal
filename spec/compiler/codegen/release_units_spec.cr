@@ -688,10 +688,10 @@ describe "Compiler#release_partitions?" do
       partitioned_executable = compile_partition_program(directory, "partitioned", IDENTITY_PROGRAM)
       Process.capture(partitioned_executable).should eq(IDENTITY_PROGRAM_OUTPUT)
       if nm = Process.find_executable("nm")
+        # The functions that return a constant are folded into their callers
+        # and removed; these stay.
         part_of = defining_partitions(nm, directory)
         part_of["Aaaa::work"].should_not eq(part_of["Zzzz::work"])
-        part_of["Aaaa::literal"].should_not eq(part_of["Zzzz::literal"])
-        part_of["Aaaa::symbol"].should_not eq(part_of["Zzzz::symbol"])
         part_of["Aaaa::raise_probe"].should_not eq(part_of["Zzzz::catch_probe"])
       end
       whole_executable = compile_partition_program(directory, "whole", IDENTITY_PROGRAM, release_partitions: false)
