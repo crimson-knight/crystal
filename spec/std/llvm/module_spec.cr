@@ -77,6 +77,53 @@ private PARTITIONED_IR = <<-LLVM
   }
   LLVM
 
+# Like `PARTITIONED_IR`, but both roots call a `weak`, a `linkonce` and an
+# ordinary external callee of the second partition. The linker may replace a
+# weak or linkonce function with another definition, so a copy of it must
+# not be optimized into the caller.
+private INTERPOSABLE_IR = <<-LLVM
+  define void @aaa_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %first = add i32 %value, 1
+    %second = mul i32 %first, 3
+    %third = sub i32 %second, 7
+    %fourth = xor i32 %third, 11
+    %fifth = add i32 %fourth, 13
+    %sixth = mul i32 %fifth, 17
+    %seventh = sub i32 %sixth, 19
+    %eighth = xor i32 %seventh, 23
+    %ninth = add i32 %eighth, 29
+    %tenth = mul i32 %ninth, 31
+    store i32 %tenth, ptr %slot
+    call void @zzz_weak(ptr %slot)
+    call void @zzz_linkonce(ptr %slot)
+    call void @zzz_strong(ptr %slot)
+    ret void
+  }
+
+  define void @zzz_root(ptr %slot) {
+    call void @zzz_weak(ptr %slot)
+    call void @zzz_linkonce(ptr %slot)
+    call void @zzz_strong(ptr %slot)
+    ret void
+  }
+
+  define weak void @zzz_weak(ptr %slot) {
+    store i32 1, ptr %slot
+    ret void
+  }
+
+  define linkonce void @zzz_linkonce(ptr %slot) {
+    store i32 2, ptr %slot
+    ret void
+  }
+
+  define void @zzz_strong(ptr %slot) {
+    store i32 3, ptr %slot
+    ret void
+  }
+  LLVM
+
 private def parse_ir_module(context : LLVM::Context, source : String) : LLVM::Module
   ir_file = File.tempfile("partitioned", ".ll", &.print(source))
   context.parse_ir(LLVM::MemoryBuffer.from_file(ir_file.path))
@@ -108,6 +155,37 @@ describe LLVM::Module do
         second_part.should contain("define internal void @zzz_wrapper(")
         second_part.should contain("define internal void @zzz_helper(")
         second_part.should_not contain("@aaa_root(")
+      ensure
+        plan.dispose
+      end
+    end
+
+    it "copies no weak or linkonce callee of another partition, which the linker may replace" do
+      context = LLVM::Context.new
+      mod = parse_ir_module(context, INTERPOSABLE_IR)
+      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the module was not split" unless plan
+      begin
+        list_of_part_texts = Array.new(2) do |index|
+          part_context = LLVM::Context.new
+          LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
+        end
+        first_part, second_part = list_of_part_texts
+
+        first_part.should contain("define void @aaa_root(")
+        first_part.should contain("declare void @zzz_weak(")
+        first_part.should contain("declare void @zzz_linkonce(")
+        first_part.should_not contain("define internal void @zzz_weak(")
+        first_part.should_not contain("define internal void @zzz_linkonce(")
+        first_part.should_not contain("define available_externally void @zzz_weak(")
+        first_part.should_not contain("define available_externally void @zzz_linkonce(")
+        # The ordinary callee is copied, so the split did look for copies.
+        first_part.should contain("define internal void @zzz_strong(")
+
+        second_part.should contain("define weak void @zzz_weak(")
+        second_part.should contain("define linkonce void @zzz_linkonce(")
+        second_part.should contain("define void @zzz_strong(")
       ensure
         plan.dispose
       end

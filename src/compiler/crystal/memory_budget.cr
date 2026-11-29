@@ -111,13 +111,20 @@ module Crystal
         end
         list_of_paths << "/sys/fs/cgroup/memory.max" << "/sys/fs/cgroup/memory/memory.limit_in_bytes"
         list_of_paths.each do |path|
-          next unless text = File.read(path).strip.presence
-          return text.to_i64? # "max" (no limit) is nil
+          next unless text = read_limit_file(path)
 
-        rescue IO::Error | File::Error
+          return text.to_i64? # "max" (no limit) is nil
         end
         nil
       rescue IO::Error | File::Error | IndexError
+        nil
+      end
+
+      # The stripped text of the control-group file at *path*, `nil` when it
+      # is missing or empty.
+      private def self.read_limit_file(path : String) : String?
+        File.read(path).strip.presence
+      rescue File::Error
         nil
       end
 

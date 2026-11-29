@@ -2651,7 +2651,7 @@ module Crystal
     # process, see `MemoryBudget.from_system_limit`) leaves beside what the
     # compiler holds now, or without a budget in three quarters of the
     # machine's memory. At least one partition runs, however little fits.
-    protected def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64) : Int32
+    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64) : Int32
       if worker_count = @release_partition_workers
         return worker_count.clamp(1..part_count)
       end
@@ -2669,7 +2669,7 @@ module Crystal
 
     # The memory one of *part_count* release partitions of a program with
     # *bitcode_bytesize* bytes of bitcode is estimated to add.
-    protected def release_partition_estimated_memory_bytes(part_count : Int32, bitcode_bytesize : Int64) : Int64
+    def release_partition_estimated_memory_bytes(part_count : Int32, bitcode_bytesize : Int64) : Int64
       RELEASE_PARTITION_BASE_MEMORY_BYTES + bitcode_bytesize // part_count * RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE
     end
 

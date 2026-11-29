@@ -207,7 +207,7 @@ end
 # partitioned before optimizing or (with `release_partitions: false`)
 # optimized as one module without an island, with the debug information
 # *debug* asks for.
-private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude", debug = Crystal::Debug::Default)
+private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude", debug = Crystal::Debug::Default, workers = nil)
   program = File.join(directory, "program.cr")
   File.write(program, source)
   executable = File.join(directory, executable_name)
@@ -216,6 +216,7 @@ private def compile_partition_program(directory, executable_name, source, *, rel
   compiler.release!
   compiler.release_units = 4
   compiler.release_partitions = release_partitions
+  compiler.release_partition_workers = workers
   compiler.release_islands = false
   compiler.prelude = prelude
   compiler.debug = debug
@@ -242,6 +243,23 @@ end
 private def partition_record_filenames(directory) : Array(String)
   cache_directory = program_cache_directory(directory)
   Dir.children(cache_directory).select(&.matches?(/\A_main\.o3\.p\d+of4\.partition\z/)).sort.map { |child| File.join(cache_directory, child) }
+end
+
+# The partition (by index) whose object defines each function of the
+# release build of `directory/program.cr`, keyed by the function's name up
+# to its first `:` or `<` after the namespace (`Aaaa::work`). A function
+# defined in more than one object has the smallest index.
+private def defining_partitions(nm, directory) : Hash(String, Int32)
+  part_of = {} of String => Int32
+  4.times do |index|
+    object = File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")
+    function_symbol_names(nm, object).each do |name|
+      if match = name.match(/([A-Z]\w*::\w+)/)
+        part_of[match[1]] ||= index
+      end
+    end
+  end
+  part_of
 end
 
 private def expected_release_units_output(beta = 2)
@@ -492,6 +510,8 @@ end
 # a four-part split puts them in different partitions: they share a class
 # variable, a constant initialized once, string literals, symbols, a class,
 # and an exception raised in one partition and rescued by class in another.
+# The main program reaches them through procs only: a function that only
+# the main program calls would be kept in the main program's partition.
 private IDENTITY_PROGRAM = <<-CRYSTAL
   class Counter
     @@count = 0
@@ -532,7 +552,7 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     @[NoInline]
     def self.work : Int32
       Counter.bump
-      LAZY.sum + small_add(1, 2)
+      LAZY.sum + small_add(1, 2) + raise_probe(0)
     end
 
     @[NoInline]
@@ -605,14 +625,20 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     end
   end
 
-  puts Aaaa.work + Mmmm.work + Zzzz.work
+  list_of_work = [->Aaaa.work, ->Mmmm.work, ->Zzzz.work]
+  list_of_literals = [->Aaaa.literal, ->Mmmm.literal, ->Zzzz.literal]
+  list_of_adders = [->Aaaa.adder_proc, ->Zzzz.adder_proc]
+  list_of_symbols = [->Aaaa.symbol, ->Zzzz.symbol]
+  list_of_classes = [->Aaaa.klass, ->Zzzz.klass]
+  catch_probe = ->Zzzz.catch_probe(Int32)
+  puts list_of_work.sum(&.call)
   puts "count=\#{Counter.count} side_effects=\#{SideEffects.count}"
-  puts "same_literal_a_z=\#{Aaaa.literal.same?(Zzzz.literal)} a_m=\#{Aaaa.literal.same?(Mmmm.literal)}"
-  puts "proc_call=\#{Aaaa.adder_proc.call(2, 3)} \#{Zzzz.adder_proc.call(4, 5)}"
-  puts Zzzz.catch_probe(1)
-  puts Zzzz.catch_probe(5)
-  puts "symbol_equal=\#{Aaaa.symbol == Zzzz.symbol} \#{Zzzz.symbol}"
-  puts "class_same=\#{Aaaa.klass == Zzzz.klass} \#{Zzzz.klass.name}"
+  puts "same_literal_a_z=\#{list_of_literals[0].call.same?(list_of_literals[2].call)} a_m=\#{list_of_literals[0].call.same?(list_of_literals[1].call)}"
+  puts "proc_call=\#{list_of_adders[0].call.call(2, 3)} \#{list_of_adders[1].call.call(4, 5)}"
+  puts catch_probe.call(1)
+  puts catch_probe.call(5)
+  puts "symbol_equal=\#{list_of_symbols[0].call == list_of_symbols[1].call} \#{list_of_symbols[1].call}"
+  puts "class_same=\#{list_of_classes[0].call == list_of_classes[1].call} \#{list_of_classes[1].call.name}"
   CRYSTAL
 
 private IDENTITY_PROGRAM_OUTPUT = <<-TEXT
@@ -656,6 +682,13 @@ describe "Compiler#release_partitions?" do
       Dir.mkdir_p(directory)
       partitioned_executable = compile_partition_program(directory, "partitioned", IDENTITY_PROGRAM)
       Process.capture(partitioned_executable).should eq(IDENTITY_PROGRAM_OUTPUT)
+      if nm = Process.find_executable("nm")
+        part_of = defining_partitions(nm, directory)
+        part_of["Aaaa::work"].should_not eq(part_of["Zzzz::work"])
+        part_of["Aaaa::literal"].should_not eq(part_of["Zzzz::literal"])
+        part_of["Aaaa::symbol"].should_not eq(part_of["Zzzz::symbol"])
+        part_of["Aaaa::raise_probe"].should_not eq(part_of["Zzzz::catch_probe"])
+      end
       whole_executable = compile_partition_program(directory, "whole", IDENTITY_PROGRAM, release_partitions: false)
       Process.capture(whole_executable).should eq(IDENTITY_PROGRAM_OUTPUT)
     end
@@ -793,6 +826,19 @@ describe "Compiler#release_partitions?" do
       {0, 1, 3}.each { |index| times[index].should eq(first_build_times[index]) }
       times[2].should_not eq(first_build_times[2])
       Process.capture(executable).should eq(expected_release_units_output)
+    end
+  end
+
+  it "builds the same objects one partition at a time as all at once" do
+    with_tempfile("release_partitions_one_at_a_time") do |directory|
+      Dir.mkdir_p(directory)
+      list_of_builds = {8, 1}.map do |workers|
+        FileUtils.rm_rf(program_cache_directory(directory))
+        executable = compile_partition_program(directory, "workers#{workers}", ISLAND_PROGRAM, workers: workers)
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+        Array.new(4) { |index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")) }
+      end
+      list_of_builds[0].should eq(list_of_builds[1])
     end
   end
 

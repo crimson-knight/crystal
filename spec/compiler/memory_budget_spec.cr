@@ -33,6 +33,33 @@ describe Crystal::MemoryBudget do
     compiler.codegen_worker_memory_budget_bytes.should eq(512_i64 * 1024 ** 2)
   end
 
+  it "runs as many release partitions at a time as fit in the budget, and at least one" do
+    megabyte = 1024_i64 * 1024
+    compiler = Crystal::Compiler.new
+    compiler.memory_budget = Crystal::MemoryBudget.parse("64G")
+    compiler.release_partition_worker_count(8, 8 * megabyte).should eq(8)
+
+    compiler = Crystal::Compiler.new
+    compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+    compiler.release_partition_worker_count(8, 1024 * megabyte).should eq(1)
+
+    compiler.release_partition_workers = 3
+    compiler.release_partition_worker_count(8, 1024 * megabyte).should eq(3)
+    compiler.release_partition_worker_count(2, 1024 * megabyte).should eq(2)
+  end
+
+  it "estimates a release partition's memory from its share of the program's bitcode" do
+    compiler = Crystal::Compiler.new
+    compiler.release_partition_estimated_memory_bytes(8, 80_000_000).should eq(
+      Crystal::Compiler::RELEASE_PARTITION_BASE_MEMORY_BYTES + 10_000_000 * Crystal::Compiler::RELEASE_PARTITION_MEMORY_BYTES_PER_BITCODE_BYTE)
+  end
+
+  {% unless flag?(:linux) %}
+    it "takes no budget from the system outside Linux" do
+      Crystal::MemoryBudget.from_system_limit.should be_nil
+    end
+  {% end %}
+
   it "keeps the default IR in memory for a large budget" do
     Crystal::MemoryBudget.parse("16G").resident_ir_megabytes.should eq(Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES)
   end
