@@ -108,6 +108,11 @@ crystal-build - Compile a Crystal program
   not change. This is the default. *--no-release-partitions* optimizes the
   program as one module and splits it only for emission, which takes about
   1.6 times as long.
+*--release-partition-workers* _NUM_::
+  Optimize at most _NUM_ release partitions at the same time. By default as
+  many run as fit in the memory budget (*--memory-budget*, or the memory
+  limit of a Linux container) or, without one, in three quarters of the
+  machine's memory, and at least one.
 *-s*, *--stats*::
   Print statistics about the different compiler stages for the current build.
   Output time and used memory for each compiler process.
