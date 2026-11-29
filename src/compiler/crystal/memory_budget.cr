@@ -24,6 +24,10 @@ module Crystal
   #
   # A budget is a ceiling: it never raises a setting given explicitly on
   # the command line.
+  #
+  # Without `--memory-budget` or `CRYSTAL_MEMORY_BUDGET`, a memory limit
+  # that the system sets on the compiler (a container's, see
+  # `.from_system_limit`) is the budget.
   struct MemoryBudget
     # The heap size, as a share of the budget, from which the collector
     # collects more often.
@@ -48,6 +52,9 @@ module Crystal
     # time measurable.
     MALLOC_RELIEF_BYTES = 64_i64 * 1024 * 1024
 
+    # The smallest budget.
+    MINIMUM_BYTES = 256_i64 * 1024 * 1024
+
     getter bytes : Int64
 
     def initialize(@bytes : Int64)
@@ -63,9 +70,64 @@ module Crystal
               else          1024_i64 ** 2
               end
       bytes = (amount * scale).to_i64
-      raise Error.new("Invalid memory budget: #{text} (at least 256M)") if bytes < 256_i64 * 1024 * 1024
+      raise Error.new("Invalid memory budget: #{text} (at least 256M)") if bytes < MINIMUM_BYTES
       new(bytes)
     end
+
+    # The budget a memory limit that the system sets on this process gives,
+    # when it is smaller than the machine's memory: on Linux the limit of
+    # its control group (`memory.max`, or `memory.limit_in_bytes` of a
+    # version 1 hierarchy) and its address-space and data limits
+    # (`ulimit -v`, `ulimit -d`). `nil` when none is set.
+    def self.from_system_limit : MemoryBudget?
+      {% if flag?(:linux) %}
+        list_of_limits = [cgroup_limit_bytes, resource_limit_bytes(RLIMIT_AS), resource_limit_bytes(RLIMIT_DATA)].compact
+        limit_bytes = list_of_limits.min?
+        return unless limit_bytes
+        return if (physical_memory_bytes = CodegenWorkerPool.physical_memory_bytes) && limit_bytes >= physical_memory_bytes
+
+        new({limit_bytes, MINIMUM_BYTES}.max)
+      {% else %}
+        nil
+      {% end %}
+    end
+
+    {% if flag?(:linux) %}
+      # `RLIMIT_AS` and `RLIMIT_DATA` of `<sys/resource.h>` on Linux.
+      private RLIMIT_AS   = 9
+      private RLIMIT_DATA = 2
+
+      # The memory limit of this process's control group, from
+      # `/proc/self/cgroup` and the hierarchy under `/sys/fs/cgroup`.
+      private def self.cgroup_limit_bytes : Int64?
+        list_of_paths = [] of String
+        File.each_line("/proc/self/cgroup") do |line|
+          hierarchy, controllers, group = line.split(':', 3)
+          if hierarchy == "0" && controllers.empty?
+            list_of_paths << File.join("/sys/fs/cgroup", group, "memory.max")
+          elsif controllers.split(',').includes?("memory")
+            list_of_paths << File.join("/sys/fs/cgroup/memory", group, "memory.limit_in_bytes")
+          end
+        end
+        list_of_paths << "/sys/fs/cgroup/memory.max" << "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+        list_of_paths.each do |path|
+          next unless text = File.read(path).strip.presence
+          return text.to_i64? # "max" (no limit) is nil
+
+        rescue IO::Error | File::Error
+        end
+        nil
+      rescue IO::Error | File::Error | IndexError
+        nil
+      end
+
+      private def self.resource_limit_bytes(resource : Int32) : Int64?
+        return unless LibC.getrlimit(resource, out limit) == 0
+        return if limit.rlim_cur > Int64::MAX.to_u64
+
+        limit.rlim_cur.to_i64
+      end
+    {% end %}
 
     def megabytes : Int64
       @bytes // (1024 * 1024)

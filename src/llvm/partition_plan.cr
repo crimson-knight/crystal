@@ -20,6 +20,12 @@ class LLVM::PartitionPlan
     MemoryBuffer.new(buffer)
   end
 
+  # The size of the promoted module's bitcode, which the parts read from:
+  # about the size of the whole program's bitcode.
+  def bitcode_bytesize : Int64
+    LibLLVMExt.partition_plan_bitcode_size(self).to_i64
+  end
+
   # Frees the plan and its bitcode. A plan is disposed of once; later calls
   # do nothing.
   def dispose : Nil

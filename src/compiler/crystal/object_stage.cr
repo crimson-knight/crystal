@@ -52,11 +52,16 @@ module Crystal
         getter list_of_partition_timings : Array(PartitionTiming) = [] of PartitionTiming
         getter partition_split_seconds : Float64 = 0.0
         getter partition_simplification_seconds : Float64 = 0.0
+        # How many partitions were optimized at the same time, and the
+        # size of the program's bitcode they were split from.
+        getter partition_worker_count : Int32 = 0
+        getter partition_bitcode_bytesize : Int64 = 0_i64
 
         def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
                        @partition_count = 0, @reused_partition_count = 0,
                        @list_of_partition_timings = [] of PartitionTiming,
-                       @partition_split_seconds = 0.0, @partition_simplification_seconds = 0.0)
+                       @partition_split_seconds = 0.0, @partition_simplification_seconds = 0.0,
+                       @partition_worker_count = 0, @partition_bitcode_bytesize = 0_i64)
         end
       end
 

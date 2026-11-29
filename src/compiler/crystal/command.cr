@@ -665,6 +665,9 @@ class Crystal::Command
         opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (slower to build)") do
           compiler.release_partitions = false
         end
+        opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
+          compiler.release_partition_workers = worker_count.to_i?.try { |count| count if count > 0 } || raise Error.new("Invalid release partition worker count: #{worker_count}")
+        end
         opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default 512 per thread, at most a fifth of this machine's memory)") do |megabytes|
           megabyte_count = megabytes.to_i64? || raise Error.new("Invalid object memory budget: #{megabytes}")
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
@@ -763,8 +766,9 @@ class Crystal::Command
       end
     end
 
-    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET.
-    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) }
+    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET, or
+    # else the memory limit of the container or process, where one is set.
+    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) } || MemoryBudget.from_system_limit
       memory_budget.apply(compiler)
     end
 
@@ -859,6 +863,9 @@ class Crystal::Command
     end
     opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (slower to build)") do
       compiler.release_partitions = false
+    end
+    opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
+      compiler.release_partition_workers = worker_count.to_i?.try { |count| count if count > 0 } || raise Error.new("Invalid release partition worker count: #{worker_count}")
     end
     opts.on("--resident-ir-mb NUM", "Keep at most about NUM megabytes of LLVM IR in memory during IR generation, spilling idle modules to the cache directory (default #{Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES}, 0 is no limit)") do |resident_ir_megabytes|
       compiler.resident_ir_megabytes = resident_ir_megabytes.to_i? || raise Error.new("Invalid amount of resident IR: #{resident_ir_megabytes}")
