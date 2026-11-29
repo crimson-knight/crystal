@@ -844,6 +844,31 @@ describe "Compiler#release_partitions?" do
     end
   end
 
+  it "optimizes one partition at a time with one worker" do
+    with_tempfile("release_partitions_one_worker") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, ISLAND_PROGRAM)
+      compiler = Crystal::Compiler.new
+      compiler.release!
+      compiler.release_units = 4
+      compiler.release_islands = false
+      compiler.release_partition_workers = 1
+      compiler.n_threads = 8
+      ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+      compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), File.join(directory, "one_worker"))
+
+      summary = compiler.last_list_of_unit_summaries.find! { |unit| unit.partition_count > 0 }
+      summary.partition_worker_count.should eq(1)
+      # A partition is read only once the one before it was optimized.
+      list_of_timings = summary.list_of_partition_timings.sort_by(&.read_seconds)
+      list_of_timings.size.should eq(4)
+      list_of_timings.each_cons_pair do |earlier, later|
+        later.read_seconds.should be >= earlier.read_seconds + earlier.optimize_seconds
+      end
+    end
+  end
+
   it "builds the same objects one partition at a time as all at once" do
     with_tempfile("release_partitions_one_at_a_time") do |directory|
       Dir.mkdir_p(directory)

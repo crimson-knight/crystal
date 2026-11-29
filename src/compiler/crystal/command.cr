@@ -666,7 +666,7 @@ class Crystal::Command
           compiler.release_partitions = false
         end
         opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
-          compiler.release_partition_workers = worker_count.to_i?.try { |count| count if count > 0 } || raise Error.new("Invalid release partition worker count: #{worker_count}")
+          compiler.release_partition_workers = parse_release_partition_workers(worker_count)
         end
         opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default 512 per thread, at most a fifth of this machine's memory)") do |megabytes|
           megabyte_count = megabytes.to_i64? || raise Error.new("Invalid object memory budget: #{megabytes}")
@@ -865,7 +865,7 @@ class Crystal::Command
       compiler.release_partitions = false
     end
     opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
-      compiler.release_partition_workers = worker_count.to_i?.try { |count| count if count > 0 } || raise Error.new("Invalid release partition worker count: #{worker_count}")
+      compiler.release_partition_workers = parse_release_partition_workers(worker_count)
     end
     opts.on("--resident-ir-mb NUM", "Keep at most about NUM megabytes of LLVM IR in memory during IR generation, spilling idle modules to the cache directory (default #{Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES}, 0 is no limit)") do |resident_ir_megabytes|
       compiler.resident_ir_megabytes = resident_ir_megabytes.to_i? || raise Error.new("Invalid amount of resident IR: #{resident_ir_megabytes}")
@@ -902,6 +902,14 @@ class Crystal::Command
     target_specific_opts(opts, compiler)
     setup_compiler_warning_options(opts, compiler)
     opts.invalid_option { }
+  end
+
+  # The count of `--release-partition-workers`: a positive number.
+  private def parse_release_partition_workers(text : String) : Int32
+    worker_count = text.to_i?
+    raise Error.new("Invalid release partition worker count: #{text}") unless worker_count && worker_count > 0
+
+    worker_count
   end
 
   private def target_specific_opts(opts, compiler)

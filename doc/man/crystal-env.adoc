@@ -36,6 +36,9 @@ Please see ENVIRONMENT VARIABLES.
 *CRYSTAL_VERSION*::
 Contains Crystal version.
 
+*crystal env* does not print *CRYSTAL_MEMORY_BUDGET*, which the compiler
+also reads; see ENVIRONMENT VARIABLES in crystal(1).
+
 == Informative Variables
 
 These variables expose information about the Crystal compiler and cannot be configured externally.

@@ -472,6 +472,10 @@ module Crystal
     # rather than reused from the build before.
     getter last_list_of_rebuilt_module_names = [] of String
 
+    # What `--stats` tells about each compilation unit of the last build
+    # (empty when this process did not build the objects).
+    getter last_list_of_unit_summaries = [] of ObjectStage::UnitSummary
+
     # Phase 6: Signature tracking results from the last compilation.
     @last_body_only_count : Int32 = 0
     @last_structural_count : Int32 = 0
@@ -669,7 +673,8 @@ module Crystal
       print_macro_run_stats(program)
       if units
         @last_list_of_rebuilt_module_names = units.reject(&.reused_previous_compilation?).map(&.original_name)
-        print_codegen_stats(units.map(&.summary))
+        @last_list_of_unit_summaries = units.map(&.summary)
+        print_codegen_stats(@last_list_of_unit_summaries)
       end
       print_parse_cache_stats
       print_signature_stats
@@ -2683,7 +2688,7 @@ module Crystal
     # Simplifies each function of *llvm_mod* on its own before the module is
     # split into release partitions (see
     # `RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`).
-    protected def simplify_before_partitioning(llvm_mod, target_machine) : Nil
+    protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
       {% unless LibLLVM::IS_LT_130 %}
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
