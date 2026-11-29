@@ -100,7 +100,7 @@ _crystal() {
     '(--x86-asm-syntax)--x86-asm-syntax[X86 dialect for --emit-asm: att (default), intel]:'
     "(--ll)--ll[dump ll to Crystal's cache directory ]"
     '(--link-flags)--link-flags[additional flags to pass to the linker]:'
-    '(--mcpu)--mcpu[target specific cpu type]:'
+    '(--mcpu)--mcpu[target CPU (default: portable baseline; native: this machine)]:'
     '(--mattr)--mattr[target specific features]:'
     "(--no-codegen)--no-codegen[don't do code generation]"
     '(-o --output)'{-o,--output}'[output filename]:'

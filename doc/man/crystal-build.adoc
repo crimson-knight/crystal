@@ -72,17 +72,22 @@ crystal-build - Compile a Crystal program
   information on specifying linker flags on source, you can read the "C
   bindings" section of the documentation available on the official web site.
 *--mcpu* _CPU_::
-  Specify a specific CPU to generate code for. This will pass a `-mcpu` flag to
-  LLVM, and is only intended to be used for cross- compilation. For a list of
-  available CPUs, pass `--mcpu` help when building any Crystal source code.
-  Passing `--mcpu` native will pass the host CPU name to tune performance for
-  the host.
-*--mattr* _CPU_::
-  Override or control specific attributes of the target, such as whether SIMD
-  operations are enabled or not. The default set of attributes is set by the
-  current CPU. This will pass a `-mattr` flag to LLVM, and is only intended to
-  be used for cross-compilation. For a list of available attributes, invoke
-  `llvm-as < /dev/null | llc -march=xyz -mattr=help`.`
+  Specify the CPU to generate code for. This passes a `-mcpu` flag to LLVM.
+  Without it, code is generated for the target's portable baseline, so the
+  program runs on every machine of its target family: `generic` (the x86-64
+  instruction set) for x86_64, `apple-m1` for AArch64 macOS, and `generic`
+  (Armv8.0-A) for other AArch64 targets. The standard library still picks
+  faster code paths (for example AVX2, SHA or BMI2 instructions) at run time on
+  processors that have them. Passing `--mcpu native` generates code for the
+  CPU of the machine running the compiler; such a program may stop with an
+  illegal instruction on an older processor, so use it only for programs that
+  run where they are built. For a list of available CPUs, pass `--mcpu help`
+  when building any Crystal source code.
+*--mattr* _FEATURES_::
+  Enable or disable specific attributes of the target, such as SIMD
+  instructions, on top of those of the CPU chosen by `--mcpu` (or of the
+  baseline). This passes a `-mattr` flag to LLVM. For a list of available
+  attributes, invoke `llvm-as < /dev/null | llc -march=xyz -mattr=help`.
 *--mcmodel* default|kernel|tiny|small|medium|large::
   Specifies a specific code model to generate code for. This will pass a
   `--code-model` flag to LLVM.

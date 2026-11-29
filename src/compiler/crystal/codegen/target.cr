@@ -274,25 +274,37 @@ class Crystal::Codegen::Target
     end
   end
 
+  # The CPU code is generated for when no `--mcpu` is given: the oldest
+  # processor of the target's family, so that a program built on one machine
+  # runs on every machine of that family. Faster paths for newer processors
+  # are chosen at run time (`@[TargetFeature]` bodies behind a CPUID, HWCAP
+  # or `sysctl` check); `--mcpu native` tunes the whole program for the
+  # building machine instead.
+  #
+  # - x86-64: `generic`, the x86-64 instruction set (SSE2) with LLVM's
+  #   generic scheduling, the same as upstream Crystal and clang.
+  # - AArch64 on macOS: `apple-m1`, the first Apple Silicon processor; every
+  #   Mac with an AArch64 processor has at least its features, and clang
+  #   uses it for this target too.
+  # - AArch64 elsewhere: `generic` (Armv8.0-A), as upstream Crystal.
+  # - Any other architecture: empty, so LLVM picks the triple's default.
+  def baseline_cpu : String
+    case @architecture
+    when "x86_64"
+      "generic"
+    when "aarch64"
+      macos? ? "apple-m1" : "generic"
+    else
+      ""
+    end
+  end
+
+  # Creates the LLVM target machine for this target. An empty *cpu* means
+  # `#baseline_cpu`, never the CPU of the machine running the compiler.
   def to_target_machine(cpu = "", features = "", optimization_mode = Compiler::OptimizationMode::O0,
                         code_model = LLVM::CodeModel::Default) : LLVM::TargetMachine
-    # Auto-detect host CPU when building for the same architecture and no
-    # explicit CPU was requested. This allows LLVM to use native instruction
-    # scheduling and feature detection for the host machine.
-    if cpu.empty?
-      host_triple = LLVM.default_target_triple
-      host_arch = host_triple.split('-', 2).first
-      # Normalize host architecture the same way we normalize @architecture
-      host_arch = case host_arch
-                  when "i486", "i586", "i686" then "i386"
-                  when "amd64"                then "x86_64"
-                  when "arm64"                then "aarch64"
-                  else                             host_arch
-                  end
-      if host_arch == @architecture
-        cpu = LLVM.host_cpu_name
-      end
-    end
+    requested_cpu = cpu
+    cpu = baseline_cpu if cpu.empty?
 
     case @architecture
     when "i386", "x86_64"
@@ -305,7 +317,7 @@ class Crystal::Codegen::Target
       # Enable most conservative FPU for hard-float capable targets, unless a
       # CPU is defined (it will most certainly enable a better FPU) or
       # features contains a floating-point definition.
-      if cpu.empty? && !features.includes?("fp") && armhf?
+      if requested_cpu.empty? && !features.includes?("fp") && armhf?
         features = Target.join_features(features, "+vfp2")
       end
     when "avr"

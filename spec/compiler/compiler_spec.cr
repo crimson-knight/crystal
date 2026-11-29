@@ -118,3 +118,53 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
     Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: false).should be_nil
   end
 end
+
+describe "Crystal::Compiler target CPU" do
+  it "generates code for the target's baseline CPU when no --mcpu is given" do
+    {
+      "x86_64-unknown-linux-gnu"  => "generic",
+      "aarch64-unknown-linux-gnu" => "generic",
+      "aarch64-apple-darwin"      => "apple-m1",
+      "x86_64-apple-macosx"       => "generic",
+    }.each do |triple, baseline|
+      compiler = Crystal::Compiler.new
+      compiler.codegen_target = Crystal::Codegen::Target.new(triple)
+      compiler.effective_mcpu.should eq(baseline)
+      compiler.create_target_machine.cpu.should eq(baseline)
+    end
+  end
+
+  it "treats an empty --mcpu as no --mcpu" do
+    compiler = Crystal::Compiler.new
+    compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-unknown-linux-gnu")
+    compiler.mcpu = ""
+    compiler.effective_mcpu.should eq("generic")
+  end
+
+  it "generates code for the CPU --mcpu names" do
+    compiler = Crystal::Compiler.new
+    compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-unknown-linux-gnu")
+    compiler.mcpu = "znver4"
+    compiler.effective_mcpu.should eq("znver4")
+    compiler.create_target_machine.cpu.should eq("znver4")
+  end
+
+  it "keys the object cache on the effective CPU, so --mcpu native and the default never share objects" do
+    with_temp_executable "compiler_spec_mcpu" do |path|
+      source = compiler_datapath("compiler_sample")
+      flags_file = File.join(Crystal::CacheDir.instance.directory_for(source), "bc_flags#{Crystal::Compiler::OptimizationMode::O0.suffix}")
+      baseline = Crystal::Codegen::Target.new(Crystal::Config.host_target.to_s).baseline_cpu
+
+      Crystal::Command.run ["build"].concat(program_flags_options).concat([source, "-o", path])
+      File.read(flags_file).should contain("|cpu=#{baseline}|")
+      Process.capture(path).should eq("Hello!")
+
+      Crystal::Command.run ["build", "--mcpu", "native"].concat(program_flags_options).concat([source, "-o", path])
+      File.read(flags_file).should contain("|cpu=#{LLVM.host_cpu_name}|")
+      Process.capture(path).should eq("Hello!")
+
+      Crystal::Command.run ["build"].concat(program_flags_options).concat([source, "-o", path])
+      File.read(flags_file).should contain("|cpu=#{baseline}|")
+    end
+  end
+end

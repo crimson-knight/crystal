@@ -92,8 +92,22 @@ module Crystal
     # Additional link flags to pass to the linker.
     property link_flags : String?
 
-    # Sets the mcpu. Check LLVM docs to learn about this.
+    # The LLVM CPU name code is generated for (`--mcpu`). When `nil` or
+    # empty, the target's portable baseline is used (see
+    # `Codegen::Target#baseline_cpu`); `--mcpu native` sets the name of the
+    # CPU running the compiler.
     property mcpu : String?
+
+    # The CPU code is generated for: `mcpu`, or the target's baseline when
+    # none is given. Caches key on this name, so objects built for the
+    # baseline and for a named CPU are never mixed.
+    def effective_mcpu : String
+      if (requested_cpu = @mcpu) && !requested_cpu.empty?
+        requested_cpu
+      else
+        @codegen_target.baseline_cpu
+      end
+    end
 
     # Sets the mattr (features). Check LLVM docs to learn about this.
     property mattr : String?
@@ -965,7 +979,7 @@ module Crystal
     # The flags object files are built with: an object built with other
     # flags is never reused.
     private def current_bc_flags(release_parts = 1) : String
-      current_bc_flags = "#{@codegen_target}|#{@mcpu}|#{@mattr}|#{@link_flags}|#{@mcmodel}"
+      current_bc_flags = "#{@codegen_target}|cpu=#{effective_mcpu}|#{@mattr}|#{@link_flags}|#{@mcmodel}"
       if release_parts > 1
         current_bc_flags += "|parts=#{release_parts}"
       end
@@ -2018,7 +2032,7 @@ module Crystal
       String.build do |io|
         io << Crystal::Config.version << '|' << Crystal::Config.build_commit << '|' << LibLLVM::VERSION
         io << "|compiler=" << IrSkip.compiler_identity
-        io << '|' << @codegen_target << '|' << @mcpu << '|' << @mattr << '|' << @mcmodel
+        io << '|' << @codegen_target << "|cpu=" << effective_mcpu << '|' << @mattr << '|' << @mcmodel
         io << '|' << debug.value << '|' << frame_pointers << '|' << optimization_mode
         io << '|' << program.flags.to_a.sort!.join(',')
         io << "|segment=" << @module_segment_instructions

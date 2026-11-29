@@ -913,7 +913,7 @@ class Crystal::Command
   end
 
   private def target_specific_opts(opts, compiler)
-    opts.on("--mcpu CPU", "Target specific cpu type") do |cpu|
+    opts.on("--mcpu CPU", "Target CPU: a portable baseline when omitted, 'native' for this machine, 'help' to list") do |cpu|
       if cpu == "native"
         compiler.mcpu = LLVM.host_cpu_name
       else
@@ -926,7 +926,7 @@ class Crystal::Command
         end
       end
     end
-    opts.on("--mattr CPU", "Target specific features") do |features|
+    opts.on("--mattr FEATURES", "Target specific features, added to those of the CPU") do |features|
       compiler.mattr = features
     end
     opts.on("--mcmodel MODEL", "Target specific code model") do |mcmodel|
