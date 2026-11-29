@@ -625,27 +625,32 @@ private IDENTITY_PROGRAM = <<-CRYSTAL
     end
   end
 
+  # Each probe function is called both by the main program and by a proc's
+  # function: called from two clusters, it is a root of its own, placed by
+  # its name.
   list_of_work = [->Aaaa.work, ->Mmmm.work, ->Zzzz.work]
   list_of_literals = [->Aaaa.literal, ->Mmmm.literal, ->Zzzz.literal]
   list_of_adders = [->Aaaa.adder_proc, ->Zzzz.adder_proc]
   list_of_symbols = [->Aaaa.symbol, ->Zzzz.symbol]
   list_of_classes = [->Aaaa.klass, ->Zzzz.klass]
   catch_probe = ->Zzzz.catch_probe(Int32)
+  puts Aaaa.work + Mmmm.work + Zzzz.work
   puts list_of_work.sum(&.call)
   puts "count=\#{Counter.count} side_effects=\#{SideEffects.count}"
-  puts "same_literal_a_z=\#{list_of_literals[0].call.same?(list_of_literals[2].call)} a_m=\#{list_of_literals[0].call.same?(list_of_literals[1].call)}"
-  puts "proc_call=\#{list_of_adders[0].call.call(2, 3)} \#{list_of_adders[1].call.call(4, 5)}"
-  puts catch_probe.call(1)
+  puts "same_literal_a_z=\#{Aaaa.literal.same?(list_of_literals[2].call) && list_of_literals[0].call.same?(Zzzz.literal)} a_m=\#{Aaaa.literal.same?(list_of_literals[1].call) && list_of_literals[0].call.same?(Mmmm.literal)}"
+  puts "proc_call=\#{Aaaa.adder_proc.call(2, 3)} \#{list_of_adders[1].call.call(4, 5)} \#{list_of_adders[0].call.call(6, 7)} \#{Zzzz.adder_proc.call(8, 9)}"
+  puts Zzzz.catch_probe(1)
   puts catch_probe.call(5)
-  puts "symbol_equal=\#{list_of_symbols[0].call == list_of_symbols[1].call} \#{list_of_symbols[1].call}"
-  puts "class_same=\#{list_of_classes[0].call == list_of_classes[1].call} \#{list_of_classes[1].call.name}"
+  puts "symbol_equal=\#{Aaaa.symbol == list_of_symbols[1].call && list_of_symbols[0].call == Zzzz.symbol} \#{Zzzz.symbol}"
+  puts "class_same=\#{Aaaa.klass == list_of_classes[1].call && list_of_classes[0].call == Zzzz.klass} \#{Zzzz.klass.name}"
   CRYSTAL
 
 private IDENTITY_PROGRAM_OUTPUT = <<-TEXT
   39
-  count=3 side_effects=1
+  39
+  count=6 side_effects=1
   same_literal_a_z=true a_m=true
-  proc_call=5 9
+  proc_call=5 9 13 17
   1
   caught ProbeError: probe 5
   symbol_equal=true shared_symbol
