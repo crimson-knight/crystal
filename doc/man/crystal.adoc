@@ -166,6 +166,11 @@ paths can be separated by ":".
 The pattern '$ORIGIN' at the start of the path expands to the directory
 where the compiler binary is located. For example, '$ORIGIN/../share/crystal/src' resolves the standard library path relative to the compiler location in a generic way, independent of the absolute paths (assuming the relative location is correct).
 
+=== CRYSTAL_MEMORY_BUDGET
+
+A memory budget for the compilation, as *--memory-budget* takes it (for
+example `4G`); *--memory-budget* takes precedence. See crystal-build(1).
+
 === CRYSTAL_OPTS
 
 Defines options for the Crystal compiler to be used besides the command

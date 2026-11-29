@@ -1465,6 +1465,16 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
 #endif
 }
 
+// The size in bytes of the promoted module's bitcode that a plan made by
+// `LLVMExtPlanModulePartitions` holds, which its parts read from.
+size_t LLVMExtPartitionPlanBitcodeSize(LLVMExtPartitionPlanRef P) {
+#if LLVM_VERSION_MAJOR >= 17
+  return reinterpret_cast<const PartitionPlan *>(P)->bitcode.size();
+#else
+  return 0;
+#endif
+}
+
 void LLVMExtDisposePartitionPlan(LLVMExtPartitionPlanRef P) {
 #if LLVM_VERSION_MAJOR >= 17
   delete reinterpret_cast<PartitionPlan *>(P);

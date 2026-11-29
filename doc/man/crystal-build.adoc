@@ -101,6 +101,32 @@ crystal-build - Compile a Crystal program
   Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for details.
 *--release*::
   Compile in release mode. Equivalent to *-O3 --single-module*
+*--release-units* _NUM_::
+  Emit an optimized single-module build as _NUM_ object files in parallel,
+  and with release partitions split it into _NUM_ partitions (8 by default).
+*--release-partitions*, *--no-release-partitions*::
+  A release build simplifies each function, splits the program into
+  *--release-units* partitions (8 by default) and optimizes them in
+  parallel; an edited build reuses the objects of the partitions it did
+  not change. This is the default. *--no-release-partitions* optimizes the
+  program as one module and splits it only for emission, which takes about
+  1.6 times as long.
+*--release-partition-workers* _NUM_::
+  Optimize at most _NUM_ release partitions at the same time. By default as
+  many run as fit in the memory budget (*--memory-budget*, or the memory
+  limit of a Linux container) or, without one, in three quarters of the
+  machine's memory, and at least one.
+*--memory-budget* _SIZE_::
+  Fit the compilation in about _SIZE_ of memory, for example `4G` or `4096M`
+  (also *CRYSTAL_MEMORY_BUDGET*). Near the budget the garbage collector
+  collects more often, less LLVM IR stays in memory during code generation,
+  the object file workers share the budget, and a release build optimizes
+  fewer partitions at a time. Without it, on Linux, the memory limit of the
+  process's control group (the smallest *memory.max* or *memory.high* of its
+  group and the groups above it, or the version 1 *memory.limit_in_bytes*)
+  or its *ulimit -v* or *ulimit -d* is the budget, when it is below the
+  machine's memory; so a build in a container with a memory limit adapts
+  all of these without a flag.
 *-s*, *--stats*::
   Print statistics about the different compiler stages for the current build.
   Output time and used memory for each compiler process.

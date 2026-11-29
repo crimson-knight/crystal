@@ -656,21 +656,24 @@ class Crystal::Command
         opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8; at most --threads unless release partitions are on)") do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
-        opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
+        opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
           compiler.release_islands = false
         end
-        opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run about 1% slower)") do
+        opts.on("--release-partitions", "Split a release build into --release-units partitions before optimizing, and optimize them in parallel (the default)") do
           compiler.release_partitions = true
         end
-        opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do
+        opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (slower to build)") do
           compiler.release_partitions = false
+        end
+        opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
+          compiler.release_partition_workers = parse_release_partition_workers(worker_count)
         end
         opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default 512 per thread, at most a fifth of this machine's memory)") do |megabytes|
           megabyte_count = megabytes.to_i64? || raise Error.new("Invalid object memory budget: #{megabytes}")
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
           compiler.codegen_worker_memory_budget_bytes = megabyte_count * 1024 * 1024
         end
-        opts.on("--memory-budget SIZE", "Fit the compilation in about SIZE of memory, for example 4G or 4096M (also CRYSTAL_MEMORY_BUDGET): collect garbage more often near the budget, keep less LLVM IR in memory, share the budget among the object file workers") do |size|
+        opts.on("--memory-budget SIZE", "Fit the compilation in about SIZE of memory, for example 4G or 4096M (also CRYSTAL_MEMORY_BUDGET): collect garbage more often near the budget, keep less LLVM IR in memory, share the budget among the object file workers, optimize fewer release partitions at a time; without it a container's memory limit is the budget") do |size|
           @memory_budget = MemoryBudget.parse(size)
         end
         opts.on("--no-object-stage-handoff", "Build object files and link from the compiler process that generated the code") do
@@ -763,8 +766,9 @@ class Crystal::Command
       end
     end
 
-    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET.
-    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) }
+    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET, or
+    # else the memory limit of the container or process, where one is set.
+    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) } || MemoryBudget.from_system_limit
       memory_budget.apply(compiler)
     end
 
@@ -851,14 +855,17 @@ class Crystal::Command
     opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8; at most --threads unless release partitions are on)") do |release_units|
       compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
     end
-    opts.on("--no-release-islands", "Optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
+    opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
       compiler.release_islands = false
     end
-    opts.on("--release-partitions", "Opt in: split a release build into --release-units partitions before optimizing, and optimize them in parallel (faster to build; the program may run about 1% slower)") do
+    opts.on("--release-partitions", "Split a release build into --release-units partitions before optimizing, and optimize them in parallel (the default)") do
       compiler.release_partitions = true
     end
-    opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (the default)") do
+    opts.on("--no-release-partitions", "Optimize a release build as one module, then split it for emission (slower to build)") do
       compiler.release_partitions = false
+    end
+    opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
+      compiler.release_partition_workers = parse_release_partition_workers(worker_count)
     end
     opts.on("--resident-ir-mb NUM", "Keep at most about NUM megabytes of LLVM IR in memory during IR generation, spilling idle modules to the cache directory (default #{Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES}, 0 is no limit)") do |resident_ir_megabytes|
       compiler.resident_ir_megabytes = resident_ir_megabytes.to_i? || raise Error.new("Invalid amount of resident IR: #{resident_ir_megabytes}")
@@ -895,6 +902,14 @@ class Crystal::Command
     target_specific_opts(opts, compiler)
     setup_compiler_warning_options(opts, compiler)
     opts.invalid_option { }
+  end
+
+  # The count of `--release-partition-workers`: a positive number.
+  private def parse_release_partition_workers(text : String) : Int32
+    worker_count = text.to_i?
+    raise Error.new("Invalid release partition worker count: #{text}") unless worker_count && worker_count > 0
+
+    worker_count
   end
 
   private def target_specific_opts(opts, compiler)

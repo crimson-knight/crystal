@@ -21,9 +21,16 @@ module Crystal
   #   `MALLOC_RELIEF_BYTES` of IR spilled.
   # * The object file workers share the budget less what the compiler
   #   process itself holds in that stage.
+  # * A release build runs only as many partitions at a time as fit in
+  #   what the compiler does not hold already (see
+  #   `Compiler#release_partition_worker_count`).
   #
   # A budget is a ceiling: it never raises a setting given explicitly on
   # the command line.
+  #
+  # Without `--memory-budget` or `CRYSTAL_MEMORY_BUDGET`, a memory limit
+  # that the system sets on the compiler (a container's, see
+  # `.from_system_limit`) is the budget.
   struct MemoryBudget
     # The heap size, as a share of the budget, from which the collector
     # collects more often.
@@ -48,6 +55,9 @@ module Crystal
     # time measurable.
     MALLOC_RELIEF_BYTES = 64_i64 * 1024 * 1024
 
+    # The smallest budget.
+    MINIMUM_BYTES = 256_i64 * 1024 * 1024
+
     getter bytes : Int64
 
     def initialize(@bytes : Int64)
@@ -62,10 +72,119 @@ module Crystal
               when "g" then 1024_i64 ** 3
               else          1024_i64 ** 2
               end
-      bytes = (amount * scale).to_i64
-      raise Error.new("Invalid memory budget: #{text} (at least 256M)") if bytes < 256_i64 * 1024 * 1024
+      scaled_amount = amount * scale
+      raise Error.new("Invalid memory budget: #{text} (too large)") unless scaled_amount < Int64::MAX.to_f64
+      bytes = scaled_amount.to_i64
+      raise Error.new("Invalid memory budget: #{text} (at least 256M)") if bytes < MINIMUM_BYTES
       new(bytes)
     end
+
+    # The budget a memory limit that the system sets on this process gives:
+    # on Linux the limit of its control group (see `.cgroup_limit_bytes`)
+    # and its address-space and data limits (`ulimit -v`, `ulimit -d`). See
+    # `.from_limits`.
+    def self.from_system_limit : MemoryBudget?
+      {% if flag?(:linux) %}
+        cgroup_text = begin
+          File.read("/proc/self/cgroup")
+        rescue File::Error
+          nil
+        end
+        from_limits(cgroup_text, "/sys/fs/cgroup",
+          resource_limit(LibC::RLIMIT_AS), resource_limit(LibC::RLIMIT_DATA),
+          CodegenWorkerPool.physical_memory_bytes)
+      {% else %}
+        nil
+      {% end %}
+    end
+
+    # The budget the smallest of these limits gives, when it is smaller than
+    # *physical_memory_bytes*: the control-group limit found from
+    # *cgroup_text* (the text of `/proc/self/cgroup`) under *cgroup_root*
+    # (see `.cgroup_limit_bytes`), and the address-space and data limits
+    # (`RLIM_INFINITY` is no limit). A limit below `MINIMUM_BYTES` gives
+    # the smallest budget. `nil` when no limit is set, or the smallest is at
+    # least the machine's memory (as cgroup v1's "unlimited" value is).
+    def self.from_limits(cgroup_text : String?, cgroup_root : String,
+                         address_space_limit : UInt64?, data_limit : UInt64?,
+                         physical_memory_bytes : Int64?) : MemoryBudget?
+      list_of_limits = [cgroup_limit_bytes(cgroup_text, cgroup_root), rlimit_bytes(address_space_limit), rlimit_bytes(data_limit)].compact
+      limit_bytes = list_of_limits.min?
+      return unless limit_bytes
+      return if physical_memory_bytes && limit_bytes >= physical_memory_bytes
+
+      new({limit_bytes, MINIMUM_BYTES}.max)
+    end
+
+    # The smallest memory limit of the control group that *cgroup_text*
+    # (the text of `/proc/self/cgroup`) names, and of every group above it,
+    # read from the hierarchy under *cgroup_root*: a parent's limit binds
+    # the process too, even when its own group says `max`. Version 2 (the
+    # `0::` line) counts `memory.max` and also `memory.high`, above which
+    # the kernel throttles the group and reclaims its memory, so a build
+    # that goes past it slows to a crawl; version 1 (a line whose
+    # controllers include `memory`) counts `memory.limit_in_bytes`. Without
+    # *cgroup_text*, the files at the root of both hierarchies count. A
+    # missing file, `max` and a malformed line are no limit.
+    def self.cgroup_limit_bytes(cgroup_text : String?, cgroup_root : String) : Int64?
+      list_of_paths = [] of String
+      if cgroup_text
+        cgroup_text.each_line do |line|
+          fields = line.strip.split(':', 3)
+          next unless fields.size == 3
+
+          hierarchy, controllers, group = fields
+          if hierarchy == "0" && controllers.empty?
+            each_group_up_to_root(cgroup_root, group) do |directory|
+              list_of_paths << File.join(directory, "memory.max") << File.join(directory, "memory.high")
+            end
+          elsif controllers.split(',').includes?("memory")
+            each_group_up_to_root(File.join(cgroup_root, "memory"), group) do |directory|
+              list_of_paths << File.join(directory, "memory.limit_in_bytes")
+            end
+          end
+        end
+      else
+        list_of_paths << File.join(cgroup_root, "memory.max") << File.join(cgroup_root, "memory.high")
+        list_of_paths << File.join(cgroup_root, "memory", "memory.limit_in_bytes")
+      end
+      list_of_paths.compact_map { |path| read_limit_file(path).try(&.to_i64?) }.min?
+    end
+
+    # Yields the directory of *group* under *root*, then each directory
+    # above it, up to *root* itself.
+    private def self.each_group_up_to_root(root : String, group : String, &) : Nil
+      list_of_names = group.split('/').reject(&.empty?)
+      list_of_names.size.downto(0) do |count|
+        yield File.join([root] + list_of_names.first(count))
+      end
+    end
+
+    # The stripped text of the control-group file at *path*, `nil` when it
+    # is missing or empty.
+    private def self.read_limit_file(path : String) : String?
+      File.read(path).strip.presence
+    rescue File::Error
+      nil
+    end
+
+    # *limit* in bytes, `nil` when there is none or it is `RLIM_INFINITY`.
+    private def self.rlimit_bytes(limit : UInt64?) : Int64?
+      return unless limit
+      return if limit > Int64::MAX.to_u64
+
+      limit.to_i64
+    end
+
+    {% if flag?(:linux) %}
+      # The soft limit of *resource* (see `getrlimit`), `nil` when it cannot
+      # be read.
+      private def self.resource_limit(resource : Int32) : UInt64?
+        return unless LibC.getrlimit(resource, out limit) == 0
+
+        limit.rlim_cur.to_u64
+      end
+    {% end %}
 
     def megabytes : Int64
       @bytes // (1024 * 1024)

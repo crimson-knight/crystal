@@ -6,7 +6,11 @@ lib LibC
     rlim_max : RlimT
   end
 
+  RLIMIT_DATA = 2
+
   RLIMIT_NOFILE = 7
+
+  RLIMIT_AS = 9
 
   fun getrlimit(Int, Rlimit*) : Int
 

@@ -234,19 +234,65 @@ module Crystal
     # island when they are on.
     property? release_islands : Bool = true
 
-    # If `true` (`--release-partitions`), an `O3` build that is split into
-    # parts (see `#release_units`) splits the unoptimized program module into
-    # that many partitions, and optimizes and emits each one on a thread of
-    # its own (see `LLVM::Module#plan_partitions`). A function whose callers
-    # are all in one partition is kept with them, and each partition imports
-    # copies of the small functions it calls in the others, so inlining
-    # across the partitions is kept. An edited build reuses the object of
-    # every partition whose bitcode did not change. With `false` (the
-    # default) the program module is optimized as a whole (with the island of
-    # `#release_islands?`) and then split for emission. Partitions are opt-in
-    # until a partitioned build runs as fast as a whole-module one: the
-    # reference Amber app serves about 1% fewer requests per second.
-    property? release_partitions : Bool = false
+    # If `true` (the default), an `O3` build that is split into parts (see
+    # `#release_units`) simplifies each function of the unoptimized program
+    # module on its own (`RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`), splits
+    # the module into that many partitions, and optimizes and emits each one
+    # on a thread of its own (see `LLVM::Module#plan_partitions`). A function
+    # whose callers are all in one partition is kept with them, and each
+    # partition imports copies of the small functions it calls in the
+    # others, so inlining across the partitions is kept. An edited build
+    # reuses the object of every partition whose bitcode did not change. With
+    # `false` (`--no-release-partitions`) the program module is optimized as a
+    # whole (with the island of `#release_islands?`) and then split for
+    # emission, which takes about 1.6 times as long.
+    property? release_partitions : Bool = true
+
+    # How many release partitions are optimized and emitted at the same
+    # time (`--release-partition-workers`). `nil` (the default) takes as
+    # many as fit in memory (see `#release_partition_worker_count`).
+    property release_partition_workers : Int32?
+
+    # The memory a release partition is estimated to need, per byte of its
+    # share of the program bitcode (the bitcode divided by the number of
+    # partitions): `WORKING` while it is read, optimized or emitted, on top
+    # of `HELD`, which every partition keeps from the time it is optimized
+    # until all of them are (each emits only once it knows which of its
+    # functions the others use). Measured with the reference Amber app (8
+    # partitions of about 2.2 MB of bitcode). On m4-mini-02 the peak
+    # footprint was 975, 1,059, 1,191 and 1,446 MiB with 1, 2, 4 and 8 at a
+    # time, from 889 MiB when they started: about 67 MiB, or 30 bytes per
+    # byte of bitcode, for each one at work. In Linux containers, where
+    # about 1,000 MiB was resident when they started, 8 at a time finished
+    # in 2 GiB, and 3 at a time sometimes did not finish in 1.5 GiB, so the
+    # partitions held together take about 400 MiB there, or 24 bytes per
+    # byte of bitcode.
+    RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE = 40_i64
+    RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 24_i64
+    RELEASE_PARTITION_BASE_MEMORY_BYTES              = 16_i64 * 1024 * 1024
+
+    # Without a memory budget, the share of the machine's memory (in parts:
+    # 3 of 4) that a release build's partitions may fill together with what
+    # the compiler already holds.
+    RELEASE_PARTITION_PHYSICAL_MEMORY_NUMERATOR   = 3
+    RELEASE_PARTITION_PHYSICAL_MEMORY_DENOMINATOR = 4
+
+    # The passes that simplify each function of a release build's program
+    # module before it is split into partitions (see `#release_partitions?`):
+    # the function-local simplification that `default<O3>` begins with
+    # (stack slots to registers, folding, dead code). The partitions see the
+    # same functions either way, since these passes look at one function at
+    # a time; what changes is what the split measures. It chooses the copies
+    # of a partition by size and by the constant arguments of their calls,
+    # and both are close to what the inliner sees only once a function is
+    # simplified. On the reference Amber app this costs about 1.2 s of a
+    # clean build, and the partitioned program runs as fast as the
+    # whole-module one.
+    RELEASE_PARTITION_SIMPLIFICATION_PIPELINE = {% if LibLLVM::IS_LT_190 %}
+                                                  "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1>,simplifycfg)"
+                                                {% else %}
+                                                  "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)"
+                                                {% end %}
 
     # The most instructions of a cluster of functions (a function with the
     # functions only it calls, and theirs) that a release partition keeps
@@ -425,6 +471,10 @@ module Crystal
     # The modules of the last compilation whose object file was built
     # rather than reused from the build before.
     getter last_list_of_rebuilt_module_names = [] of String
+
+    # What `--stats` tells about each compilation unit of the last build
+    # (empty when this process did not build the objects).
+    getter last_list_of_unit_summaries = [] of ObjectStage::UnitSummary
 
     # Phase 6: Signature tracking results from the last compilation.
     @last_body_only_count : Int32 = 0
@@ -623,7 +673,8 @@ module Crystal
       print_macro_run_stats(program)
       if units
         @last_list_of_rebuilt_module_names = units.reject(&.reused_previous_compilation?).map(&.original_name)
-        print_codegen_stats(units.map(&.summary))
+        @last_list_of_unit_summaries = units.map(&.summary)
+        print_codegen_stats(@last_list_of_unit_summaries)
       end
       print_parse_cache_stats
       print_signature_stats
@@ -2187,7 +2238,9 @@ module Crystal
       units.each do |unit|
         next if unit.partition_count == 0
         puts " - #{unit.reused_partition_count}/#{unit.partition_count} release partitions of #{unit.original_name} kept their .o files"
-        puts "   split in #{unit.partition_split_seconds.round(2)} s"
+        puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s, " \
+             "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode, " \
+             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
@@ -2600,6 +2653,45 @@ module Crystal
 
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, "default<#{optimization_mode}>", target_machine, options)
+        end
+      {% end %}
+    end
+
+    # How many of *part_count* release partitions, split from a program
+    # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
+    # at the same time: `#release_partition_workers` when it is set,
+    # otherwise as many as fit in what the memory budget (`--memory-budget`,
+    # or the memory limit of the container or process, see
+    # `MemoryBudget.from_system_limit`) leaves beside what the compiler holds
+    # now (*footprint_bytes*), or without a budget in three quarters of the
+    # machine's memory, at the memory each is estimated to need (see
+    # `RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE`). At least one
+    # partition runs, however little fits.
+    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
+      if worker_count = @release_partition_workers
+        return worker_count.clamp(1..part_count)
+      end
+
+      limit_bytes = @memory_budget.try(&.bytes)
+      limit_bytes ||= CodegenWorkerPool.physical_memory_bytes.try do |physical_memory_bytes|
+        physical_memory_bytes // RELEASE_PARTITION_PHYSICAL_MEMORY_DENOMINATOR * RELEASE_PARTITION_PHYSICAL_MEMORY_NUMERATOR
+      end
+      return part_count unless limit_bytes
+
+      share_bytes = bitcode_bytesize // part_count
+      held_bytes = share_bytes * part_count * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
+      room_bytes = limit_bytes - footprint_bytes - held_bytes
+      (room_bytes // working_bytes).clamp(1_i64, part_count.to_i64).to_i32
+    end
+
+    # Simplifies each function of *llvm_mod* on its own before the module is
+    # split into release partitions (see
+    # `RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`).
+    protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
+      {% unless LibLLVM::IS_LT_130 %}
+        LLVM::PassBuilderOptions.new do |options|
+          LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
         end
       {% end %}
     end
@@ -3256,6 +3348,10 @@ module Crystal
           reused_partition_count: reused_partition_count,
           list_of_partition_timings: @list_of_partition_timings,
           partition_split_seconds: @partition_split_seconds,
+          partition_simplification_seconds: @partition_simplification_seconds,
+          partition_worker_count: @partition_worker_count,
+          partition_bitcode_bytesize: @partition_bitcode_bytesize,
+          partition_footprint_bytes: @partition_footprint_bytes,
         )
       end
 
@@ -3546,6 +3642,14 @@ module Crystal
           ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
         end
 
+        simplification_started_at = Time.instant
+        target_machine = compiler.create_target_machine
+        begin
+          compiler.simplify_before_partitioning(llvm_mod, target_machine)
+        ensure
+          target_machine.dispose
+        end
+        @partition_simplification_seconds = (Time.instant - simplification_started_at).total_seconds
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
         plan = llvm_mod.plan_partitions(@part_count,
@@ -3558,17 +3662,26 @@ module Crystal
         raise_unsplittable_module unless plan
         begin
           @partition_split_seconds = (Time.instant - split_started_at).total_seconds
+          @partition_bitcode_bytesize = plan.bitcode_bytesize
+          @partition_footprint_bytes, _ = GCTuning.footprint_bytes
+          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
+            # At most `@partition_worker_count` partitions are read and
+            # optimized, or emitted, at the same time: each holds a slot of
+            # *slots* while it does.
+            slots = Channel(Nil).new(@partition_worker_count)
+            @partition_worker_count.times { slots.send(nil) }
             everyone_prepared = WaitGroup.new(@part_count)
             workers = WaitGroup.new
             list_of_partitions.each do |partition|
               workers.spawn do
                 prepared = false
+                slots.receive
                 begin
                   partition.load(plan.part_bitcode(partition.index))
                   prepare_partition(partition)
@@ -3576,9 +3689,11 @@ module Crystal
                 rescue ex
                   partition.failure = ex
                 ensure
+                  slots.send(nil)
                   everyone_prepared.done
                 end
                 everyone_prepared.wait
+                slots.receive
                 begin
                   finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
                 rescue ex
@@ -3586,6 +3701,7 @@ module Crystal
                 ensure
                   partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
                   partition.dispose
+                  slots.send(nil)
                 end
               end
             end
@@ -3622,6 +3738,10 @@ module Crystal
       @compiled_partitions = false
       @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
+      @partition_simplification_seconds = 0.0
+      @partition_worker_count = 0
+      @partition_bitcode_bytesize = 0_i64
+      @partition_footprint_bytes = 0_i64
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the
