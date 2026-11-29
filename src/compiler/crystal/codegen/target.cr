@@ -281,8 +281,9 @@ class Crystal::Codegen::Target
   # or `sysctl` check); `--mcpu native` tunes the whole program for the
   # building machine instead.
   #
-  # - x86-64: `generic`, the x86-64 instruction set (SSE2) with LLVM's
-  #   generic scheduling, the same as upstream Crystal and clang.
+  # - x86-64: `generic`, the x86-64 instruction set (SSE2) with generic
+  #   scheduling, as clang (`-march=x86-64 -mtune=generic`); an empty CPU
+  #   would give the same instructions with `i586` scheduling.
   # - AArch64 on macOS: `apple-m1`, the first Apple Silicon processor; every
   #   Mac with an AArch64 processor has at least its features, and clang
   #   uses it for this target too.
