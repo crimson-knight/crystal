@@ -815,7 +815,15 @@ class Crystal::CodeGenVisitor
       context.fun.add_attribute LLVM::Attribute::NoInline
 
       context.fun.add_attribute LLVM::Attribute::OptimizeNone if optimize_none
-      context.fun.add_target_dependent_attribute("target-features", features) if features
+      if features
+        # A function's "target-features" replace the target machine's for that
+        # function, so the machine's own (`--mattr`, the ones a target always
+        # enables) come first. Without them a function compiled for, say,
+        # `+bmi2,+adx` under `--mattr +popcnt` could inline none of its callees,
+        # whose features would no longer be a subset of its own.
+        machine_features = @program.target_machine.feature_string
+        context.fun.add_target_dependent_attribute("target-features", Codegen::Target.join_features(machine_features, features))
+      end
       context.fun.add_target_dependent_attribute("target-cpu", cpu) if cpu
     else
       context.fun.add_attribute LLVM::Attribute::AlwaysInline if target_def.always_inline?

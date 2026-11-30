@@ -2,6 +2,37 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Portable binaries by default.** Without `--mcpu`, code is generated for
+  the target's baseline CPU again: `generic` (the x86-64 instruction set)
+  for x86_64, `apple-m1` for AArch64 macOS, `generic` (Armv8.0-A) for other
+  AArch64 targets. Since 2026-02 (550402b08) the compiler had used the CPU
+  of the machine running it, so a binary built on a runner with AVX-512 died
+  with an illegal instruction (SIGILL, exit 132) on one without it; Homebrew
+  bottles, release archives and macro run seeds all carried the build
+  machine's features. The standard library's runtime-dispatched paths
+  (Beryl's SHA, AES, AVX2 and AVX-512 code, BigNum's BMI2/ADX kernels,
+  Mica's CRC) still run on processors that have them. To keep the old
+  host tuning for a program that only runs where it is built, pass
+  `--mcpu native`. The object and IR caches key on the effective CPU, so
+  switching between the default and `--mcpu native` never reuses objects
+  built for the other. On x86-64 the floor is SSE3 rather than plain
+  x86-64: the statically linked collector from the agent-crystal keg carries
+  one SSE3 instruction (`movddup` in `GC_init_headers`); every x86-64
+  processor since about 2005 has it.
+- `String#valid_encoding?` (`Unicode.valid?`, which Regex runs on its
+  haystack) picks a body compiled for BMI2 at run time on x86-64, so the
+  portable default validates as fast as a host-tuned build on Intel
+  processors (35% faster than the baseline body on a Xeon 6975P). The
+  interpreter (`crystal i`) always runs the baseline body. For benches and
+  tests, `-Dunicode_baseline_validation` forces the baseline body, alongside
+  `-Dberyl_portable_hashes`, `-Dberyl_portable_ciphers` and
+  `-Dbignum_generic_kernels`, which force the portable Beryl and BigNum
+  bodies.
+- `@[TargetFeature]` functions keep the features given with `--mattr` (and
+  those a target always enables) in front of their own. Before, any
+  `--mattr` kept such a function from inlining its callees; BigInt
+  arithmetic ran 4.9x slower with `--mattr +popcnt` on x86-64.
+
 - `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` speak TLS
   through Beryl only. The `-Duse_openssl` opt-out is removed everywhere in
   the HTTP stack: `HTTP::Client::TLSClientContext` is always

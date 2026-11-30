@@ -18,7 +18,7 @@ complete -c crystal -n "__fish_seen_subcommand_from build" -s f -l format -d "Ou
 complete -c crystal -n "__fish_seen_subcommand_from build" -l error-trace -d "Show full error trace"
 complete -c crystal -n "__fish_seen_subcommand_from build" -l ll -d "Dump ll to Crystal's cache directory"
 complete -c crystal -n "__fish_seen_subcommand_from build" -l link-flags -d "Additional flags to pass to the linker"
-complete -c crystal -n "__fish_seen_subcommand_from build" -l mcpu -d "Target specific cpu type"
+complete -c crystal -n "__fish_seen_subcommand_from build" -l mcpu -d "Target CPU (default: portable baseline; native: this machine)"
 complete -c crystal -n "__fish_seen_subcommand_from build" -l mattr -d "Target specific features"
 complete -c crystal -n "__fish_seen_subcommand_from build" -l mcmodel -d "Target specific code model"
 complete -c crystal -n "__fish_seen_subcommand_from build" -l warnings -d "Which warnings detect. (default: all)" -a "all none" -f
@@ -76,7 +76,7 @@ complete -c crystal -n "__fish_seen_subcommand_from eval" -s s -l stats -d "Enab
 complete -c crystal -n "__fish_seen_subcommand_from eval" -s p -l progress -d "Enable progress output"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -s t -l time -d "Enable execution time output"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l no-color -d "Disable colored output"
-complete -c crystal -n "__fish_seen_subcommand_from eval" -l mcpu -d "Target specific cpu type"
+complete -c crystal -n "__fish_seen_subcommand_from eval" -l mcpu -d "Target CPU (default: portable baseline; native: this machine)"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l mattr -d "Target specific features"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l mcmodel -d "Target specific code model"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l warnings -d "Which warnings detect. (default: all)" -a "all none" -f
@@ -100,7 +100,7 @@ complete -c crystal -n "__fish_seen_subcommand_from run" -s f -l format -d "Outp
 complete -c crystal -n "__fish_seen_subcommand_from run" -l error-trace -d "Show full error trace"
 complete -c crystal -n "__fish_seen_subcommand_from run" -l ll -d "Dump ll to Crystal's cache directory"
 complete -c crystal -n "__fish_seen_subcommand_from run" -l link-flags -d "Additional flags to pass to the linker"
-complete -c crystal -n "__fish_seen_subcommand_from run" -l mcpu -d "Target specific cpu type"
+complete -c crystal -n "__fish_seen_subcommand_from run" -l mcpu -d "Target CPU (default: portable baseline; native: this machine)"
 complete -c crystal -n "__fish_seen_subcommand_from run" -l mattr -d "Target specific features"
 complete -c crystal -n "__fish_seen_subcommand_from run" -l mcmodel -d "Target specific code model"
 complete -c crystal -n "__fish_seen_subcommand_from run" -l warnings -d "Which warnings detect. (default: all)" -a "all none" -f
@@ -129,7 +129,7 @@ complete -c crystal -n "__fish_seen_subcommand_from spec" -s s -l stats -d "Enab
 complete -c crystal -n "__fish_seen_subcommand_from spec" -s p -l progress -d "Enable progress output"
 complete -c crystal -n "__fish_seen_subcommand_from spec" -s t -l time -d "Enable execution time output"
 complete -c crystal -n "__fish_seen_subcommand_from spec" -l no-color -d "Disable colored output"
-complete -c crystal -n "__fish_seen_subcommand_from spec" -l mcpu -d "Target specific cpu type"
+complete -c crystal -n "__fish_seen_subcommand_from spec" -l mcpu -d "Target CPU (default: portable baseline; native: this machine)"
 complete -c crystal -n "__fish_seen_subcommand_from spec" -l mattr -d "Target specific features"
 complete -c crystal -n "__fish_seen_subcommand_from spec" -l mcmodel -d "Target specific code model"
 complete -c crystal -n "__fish_seen_subcommand_from spec" -l warnings -d "Which warnings detect. (default: all)" -a "all none" -f
