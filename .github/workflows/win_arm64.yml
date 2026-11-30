@@ -128,7 +128,7 @@ jobs:
 
       - name: Cross-compile Crystal
         run: |
-          # The upstream bootstrap compiler that builds this one needs libffi-8.dll.
+          # CRYSTAL_DIR is the upstream release compiler, which needs libffi-8.dll.
           cp dlls/libffi-8.dll "$env:CRYSTAL_DIR/"
           cp dlls/libz.dll "$env:CRYSTAL_DIR/"
           cp "dlls/libcrypto-$env:CI_SSL_MAJOR-arm64.dll" "$env:CRYSTAL_DIR/"

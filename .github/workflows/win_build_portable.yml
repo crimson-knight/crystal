@@ -159,7 +159,9 @@ jobs:
 
       - name: Build Crystal
         run: |
-          # The upstream bootstrap compiler that builds this one needs libffi-8.dll.
+          # On x86_64, CRYSTAL_DIR is the upstream release compiler, which needs
+          # libffi-8.dll. The aarch64 stage-1 compiler is built from this tree and
+          # does not use it.
           cp dlls/libffi-8.dll "$env:CRYSTAL_DIR/"
           cp dlls/libz.dll "$env:CRYSTAL_DIR/"
           cp "dlls/libcrypto-$env:CI_SSL_MAJOR-$env:WIN_ARCH.dll" "$env:CRYSTAL_DIR/"
@@ -187,6 +189,9 @@ jobs:
           mkdir crystal/lib
           cp shards/bin/shards.exe crystal/
           cp shards/bin/shards.pdb crystal/
+          # libs/ and dlls/ also hold libffi (ffi.lib, ffi-dynamic.lib,
+          # libffi-8.dll), built for the upstream compiler above; the compiler in
+          # this package does not link it.
           cp libs/* crystal/lib/
           cp dlls/* crystal/
           cp README.md crystal/
