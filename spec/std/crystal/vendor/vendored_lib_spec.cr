@@ -15,6 +15,7 @@ private struct VendoredLibFile
 
   getter path : String = ""
   getter sha256 : String? = nil
+  getter source_sha256 : String? = nil
   getter symlink_target : String? = nil
 end
 
@@ -23,6 +24,7 @@ private struct VendoredLibFork
 
   getter commit : String = ""
   getter reason : String = ""
+  getter list_of_paths : Array(String) = [] of String
 end
 
 private struct VendoredLibManifest
@@ -31,6 +33,8 @@ private struct VendoredLibManifest
   getter shard : String = ""
   getter source : String = ""
   getter commit : String = ""
+  getter version : String = ""
+  getter lock_checksum : String? = nil
   getter list_of_fork_changes : Array(VendoredLibFork) = [] of VendoredLibFork
   getter list_of_files : Array(VendoredLibFile) = [] of VendoredLibFile
 end
@@ -46,6 +50,7 @@ private struct LockedShard
 
   getter git : String = ""
   getter version : String = ""
+  getter checksum : String? = nil
 end
 
 private struct ShardLock
@@ -66,7 +71,7 @@ end
 
 # Every file and symbolic link under *directory*, relative to it, without
 # following links: shards adds a `lib -> ..` link inside each shard.
-private def list_of_entries_under(directory : String, relative = "") : Array(String)
+private def list_of_entries_under(directory : String, relative : String = "") : Array(String)
   list_of_entries = [] of String
   Dir.children(File.join(directory, relative)).each do |child|
     child_relative = relative.empty? ? child : "#{relative}/#{child}"
@@ -83,9 +88,13 @@ end
 private def matches_pin?(directory : String, file : VendoredLibFile) : Bool
   absolute = File.join(directory, file.path)
   if target = file.symlink_target
-    # A checkout without symbolic links (Windows) writes the target into a file.
     return File.readlink(absolute) == target if symlink?(absolute)
-    File.file?(absolute) && File.read(absolute) == target
+    {% if flag?(:win32) %}
+      # A Windows checkout without symbolic links writes the target into a file.
+      File.file?(absolute) && File.read(absolute) == target
+    {% else %}
+      false
+    {% end %}
   elsif pinned_sha256 = file.sha256
     !symlink?(absolute) && File.file?(absolute) && Digest::SHA256.new.file(absolute).hexfinal == pinned_sha256
   else
@@ -125,20 +134,30 @@ describe "the shards vendored in lib/" do
       manifest = VendoredLibManifest.from_json(File.read(File.join(MANIFEST_DIRECTORY, "#{name}.json")))
       copy_directory = File.join(LIB_DIRECTORY, name)
 
-      it "pins the source and commit shard.lock pins" do
+      it "pins the source, commit, version and checksum shard.lock pins" do
         locked = lock.shards[name]?
         locked.should_not be_nil
         if locked
           manifest.shard.should eq name
           manifest.source.should eq locked.git
           manifest.commit.should match(/\A[0-9a-f]{40}\z/)
-          locked.version.should end_with "+git.commit.#{manifest.commit}"
+          locked.version.should eq "#{manifest.version}+git.commit.#{manifest.commit}"
+          manifest.lock_checksum.should eq locked.checksum
         end
       end
 
       it "gives every fork change a commit and a reason" do
         manifest.list_of_fork_changes.reject { |change| change.commit.matches?(/\A[0-9a-f]{40}\z/) && !change.reason.empty? }
           .map(&.commit).should eq [] of String
+      end
+
+      it "names a fork change for every file that differs from upstream" do
+        list_of_changed_paths = manifest.list_of_fork_changes.flat_map(&.list_of_paths)
+        manifest.list_of_files
+          .select { |file| file.sha256 && file.sha256 != file.source_sha256 }
+          .map(&.path)
+          .reject { |path| list_of_changed_paths.includes?(path) }
+          .should eq [] of String
       end
 
       it "matches the sha256 of every pinned file" do

@@ -5,13 +5,13 @@
   "version": "0.6.0",
   "lock_checksum": "sha256-v2:29b41d7d0ac34b2135200d4249957a02069be29510e50cb12fd38566d357f9b4",
   "made_by": "scripts/vendored_lib_manifest.rb",
-  "note": "The copy of markd that the compiler builds from, pinned to https://github.com/icyleaf/markd.git at 9db69c0aba807d6186903a0b5fcadc1450bc2be4 (the commit shard.lock pins). shard.lock's checksum covers the upstream tree; this manifest covers the committed copy, which every file's sha256 below pins. The copy differs from upstream in 5 file(s) (.github/workflows/ci.yml, src/markd/parsers/block.cr, src/markd/rule.cr, src/markd/rules/code_block.cr, src/markd/rules/table.cr): list_of_fork_changes says which commit changed each and why. So `minecart install --frozen` refuses this lib/, and reinstalling from upstream would drop those changes. To change the copy, commit the change, give the commit a reason in scripts/vendored_lib_manifest.rb and run it again; spec/std/crystal/vendor/vendored_lib_spec.cr fails on any edit, added file or deleted file it has not recorded.",
+  "note": "The copy of markd that the compiler builds from, pinned to https://github.com/icyleaf/markd.git at 9db69c0aba807d6186903a0b5fcadc1450bc2be4 (the commit shard.lock pins). shard.lock's checksum covers the upstream tree; this manifest covers the committed copy, which every file's sha256 below pins. The copy differs from upstream in 5 files (.github/workflows/ci.yml, src/markd/parsers/block.cr, src/markd/rule.cr, src/markd/rules/code_block.cr, src/markd/rules/table.cr): list_of_fork_changes says which commit changed each and why. So `minecart install --frozen` refuses this lib/, and reinstalling from upstream would drop those changes. To change the copy, commit the change, give the commit a reason in scripts/vendored_lib_manifest.rb and run it again; spec/std/crystal/vendor/vendored_lib_spec.cr fails on any edit, added file or deleted file it has not recorded.",
   "list_of_fork_changes": [
     {
       "commit": "6222b86a42b9c3a67d4763930359f27823aab96b",
       "date": "2026-09-17",
       "subject": "Update GH Actions (#17427)",
-      "reason": "Upstream Crystal (#17427) bumped actions/cache from v3 to v6 in every workflow of the repository, this vendored copy's CI file included. The file is not compiled.",
+      "reason": "Upstream Crystal (#17427) updated GitHub Actions versions; in this copy it bumped actions/cache from v3 to v6 in markd's own CI workflow. The file is not compiled.",
       "list_of_paths": [
         ".github/workflows/ci.yml"
       ]
@@ -20,7 +20,7 @@
       "commit": "2b6f41a86352c79e71a059e5fbca0d4068e19302",
       "date": "2026-11-21",
       "subject": "Write the doc generator's regexes without lookaround",
-      "reason": "The code fence rules used lookahead and lookbehind, which Mica has no support for; the checks run in Crystal now, so `crystal docs` works on every regex engine. markd's 681 examples pass on PCRE2 and Mica.",
+      "reason": "CODE_FENCE and CLOSING_CODE_FENCE used lookaheads, which Mica has no support for. They are written without lookaround now, with the fence captured as a group, so `crystal docs` works on every regex engine. markd's 681 examples pass on PCRE2 and Mica.",
       "list_of_paths": [
         "src/markd/rules/code_block.cr"
       ]

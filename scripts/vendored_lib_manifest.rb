@@ -43,12 +43,12 @@ LIST_OF_FORK_CHANGE_REASONS = {
     "found in Crystal (Markd::Rule.table_cell_separator? and .split_table_cells) instead " \
     "of TABLE_CELL_SEPARATOR's lookbehind. The results match PCRE2 on the original patterns.",
   "2b6f41a86352c79e71a059e5fbca0d4068e19302" =>
-    "The code fence rules used lookahead and lookbehind, which Mica has no support for; " \
-    "the checks run in Crystal now, so `crystal docs` works on every regex engine. " \
-    "markd's 681 examples pass on PCRE2 and Mica.",
+    "CODE_FENCE and CLOSING_CODE_FENCE used lookaheads, which Mica has no support for. " \
+    "They are written without lookaround now, with the fence captured as a group, so " \
+    "`crystal docs` works on every regex engine. markd's 681 examples pass on PCRE2 and Mica.",
   "6222b86a42b9c3a67d4763930359f27823aab96b" =>
-    "Upstream Crystal (#17427) bumped actions/cache from v3 to v6 in every workflow of the " \
-    "repository, this vendored copy's CI file included. The file is not compiled.",
+    "Upstream Crystal (#17427) updated GitHub Actions versions; in this copy it bumped " \
+    "actions/cache from v3 to v6 in markd's own CI workflow. The file is not compiled.",
   "6591f0dec6c408cc66ab507900985647c48548f6" =>
     "Upstream Crystal (#17024) ran the mbake formatter over every Makefile of the " \
     "repository, this vendored copy's included (`sort |\\` became `sort | \\`). " \
@@ -220,16 +220,22 @@ def write_manifests
   list_of_unlocked = Dir.children(LIB_DIRECTORY).select { |child| File.directory?(File.join(LIB_DIRECTORY, child)) } - shards.keys
   abort "lib/ holds shards shard.lock does not list: #{list_of_unlocked.join(", ")}" unless list_of_unlocked.empty?
 
-  FileUtils.mkdir_p(MANIFEST_DIRECTORY)
-  Dir.glob(File.join(MANIFEST_DIRECTORY, "*.json")).each { |path| File.delete(path) }
+  # Build every manifest before writing any, so a stop (a missing reason, say)
+  # leaves the committed manifests as they were.
+  manifest_by_name = {}
   Dir.mktmpdir("vendored_lib") do |scratch|
     shards.each do |name, locked|
       upstream_directory = File.join(scratch, name)
       clone_upstream(locked["source"], locked["commit"], upstream_directory)
-      manifest = build_shard_manifest(name, locked, upstream_directory)
-      File.write(File.join(MANIFEST_DIRECTORY, "#{name}.json"), JSON.pretty_generate(manifest) + "\n")
-      puts "#{name}: #{manifest["list_of_files"].size} entries, #{manifest["list_of_fork_changes"].size} fork change(s)"
+      manifest_by_name[name] = build_shard_manifest(name, locked, upstream_directory)
     end
+  end
+
+  FileUtils.mkdir_p(MANIFEST_DIRECTORY)
+  Dir.glob(File.join(MANIFEST_DIRECTORY, "*.json")).each { |path| File.delete(path) }
+  manifest_by_name.each do |name, manifest|
+    File.write(File.join(MANIFEST_DIRECTORY, "#{name}.json"), JSON.pretty_generate(manifest) + "\n")
+    puts "#{name}: #{manifest["list_of_files"].size} entries, fork changes: #{manifest["list_of_fork_changes"].size}"
   end
   File.write(File.join(MANIFEST_DIRECTORY, TOP_LEVEL_MANIFEST), JSON.pretty_generate(build_top_level_manifest) + "\n")
 end
@@ -237,14 +243,16 @@ end
 def entry_matches?(directory, entry)
   absolute = File.join(directory, entry["path"])
   if (target = entry["symlink_target"])
-    # A checkout without symbolic links (Windows) writes the target as the file's content.
-    File.symlink?(absolute) ? File.readlink(absolute) == target : File.file?(absolute) && File.binread(absolute) == target
+    return File.readlink(absolute) == target if File.symlink?(absolute)
+    # A Windows checkout without symbolic links writes the target as the file's content.
+    Gem.win_platform? && File.file?(absolute) && File.binread(absolute) == target
   else
     File.file?(absolute) && !File.symlink?(absolute) && sha256_of(absolute) == entry["sha256"]
   end
 end
 
 def list_of_problems_in(directory, list_of_files, label)
+  return ["#{label}: missing"] unless File.directory?(directory)
   list_of_pinned = list_of_files.map { |entry| entry["path"] }
   list_of_present = list_of_entries_under(directory)
   list_of_problems = list_of_files.reject { |entry| entry_matches?(directory, entry) }.map do |entry|
@@ -253,13 +261,40 @@ def list_of_problems_in(directory, list_of_files, label)
   list_of_problems + (list_of_present - list_of_pinned).map { |path| "#{label}#{path}: not in the manifest" }
 end
 
+# What the spec checks beyond the hashes: the manifest agrees with shard.lock,
+# every fork change has a reason, and every file that differs from upstream
+# is named by a fork change.
+def list_of_lock_problems(name, manifest, shards)
+  list_of_problems = []
+  if (locked = shards[name])
+    %w[source commit version].each do |key|
+      list_of_problems << "etc/vendored_lib/#{name}.json: #{key} differs from shard.lock" unless manifest[key] == locked[key]
+    end
+    list_of_problems << "etc/vendored_lib/#{name}.json: lock_checksum differs from shard.lock" unless manifest["lock_checksum"] == locked["checksum"]
+  else
+    list_of_problems << "etc/vendored_lib/#{name}.json: shard.lock has no #{name}"
+  end
+  list_of_changed_paths = manifest["list_of_fork_changes"].flat_map { |change| change["list_of_paths"] }
+  manifest["list_of_fork_changes"].each do |change|
+    list_of_problems << "etc/vendored_lib/#{name}.json: #{change["commit"]} has no reason" if change["reason"].to_s.empty?
+  end
+  manifest["list_of_files"].each do |entry|
+    next unless entry.key?("sha256") && entry["sha256"] != entry["source_sha256"]
+    list_of_problems << "lib/#{name}/#{entry["path"]}: differs from upstream with no fork change" unless list_of_changed_paths.include?(entry["path"])
+  end
+  list_of_problems
+end
+
 def check_manifests
+  shards = locked_shards
   list_of_problems = []
   list_of_shard_names = Dir.glob(File.join(MANIFEST_DIRECTORY, "*.json")).map { |path| File.basename(path, ".json") } - [File.basename(TOP_LEVEL_MANIFEST, ".json")]
   list_of_shard_names.sort.each do |name|
     manifest = JSON.parse(File.read(File.join(MANIFEST_DIRECTORY, "#{name}.json")))
     list_of_problems.concat(list_of_problems_in(File.join(LIB_DIRECTORY, name), manifest["list_of_files"], "lib/#{name}/"))
+    list_of_problems.concat(list_of_lock_problems(name, manifest, shards))
   end
+  list_of_problems.concat((shards.keys - list_of_shard_names).map { |name| "etc/vendored_lib/#{name}.json: missing for a shard in shard.lock" })
   top_level = JSON.parse(File.read(File.join(MANIFEST_DIRECTORY, TOP_LEVEL_MANIFEST)))
   list_of_pinned = top_level["list_of_files"].map { |entry| entry["path"] }
   list_of_problems.concat(top_level["list_of_files"].reject { |entry| entry_matches?(LIB_DIRECTORY, entry) }.map { |entry| "lib/#{entry["path"]}: changed or missing" })
