@@ -837,7 +837,6 @@ describe Process do
     end
 
     it "doesn't capture closed stderr" do
-      # FIXME: Autocasting breaks in the interpreter
       result = Process.capture_result([exe, "pu", "echo", "--stderr", "hello"], error: Process::Redirect::Close)
       result.status.success?.should be_true
       result.output?.should eq ""
@@ -938,7 +937,6 @@ describe Process do
     end
 
     it "doesn't capture closed stderr" do
-      # FIXME: Autocasting breaks in the interpreter
       result = Process.capture_result?([exe, "pu", "echo", "--stderr", "hello"], error: Process::Redirect::Close).should be_a(Process::Result)
       result.status.success?.should be_true
       result.output?.should eq ""

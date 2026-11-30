@@ -1,7 +1,6 @@
 require "./spec_helper"
 require "../support/thread"
 
-# interpreter doesn't support threads yet (#14287)
 describe Thread do
   it "allows passing an argumentless fun to execute" do
     a = 0

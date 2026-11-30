@@ -159,6 +159,7 @@ jobs:
 
       - name: Build Crystal
         run: |
+          # The upstream bootstrap compiler that builds this one needs libffi-8.dll.
           cp dlls/libffi-8.dll "$env:CRYSTAL_DIR/"
           cp dlls/libz.dll "$env:CRYSTAL_DIR/"
           cp "dlls/libcrypto-$env:CI_SSL_MAJOR-$env:WIN_ARCH.dll" "$env:CRYSTAL_DIR/"

@@ -7,11 +7,12 @@
   exit with status 1. The compiler no longer carries the interpreter or its
   libffi binding (`Crystal::Repl`, `Crystal::FFI`), so no build of it links
   libffi, and the vendored `reply` shard (the REPL line editor) is dropped
-  from `shard.yml` and `lib/`. The `interpreter=1` make switch, the `-Dwithout_interpreter` flag,
-  the `interpreter_spec` and `crystal-pu` make targets, and the standard
-  library's `flag?(:interpreted)` code paths and interpreter primitives
-  (`Crystal::Interpreter`) are gone; compiled programs build and behave as
-  before. `make interpreter=1` still builds, and the variable has no effect.
+  from `shard.yml` and `lib/`. The `interpreter=1` make switch, the
+  `-Dwithout_interpreter` flag, the `interpreter_spec` and `crystal-pu` make
+  targets, and the standard library's `flag?(:interpreted)` code paths and
+  interpreter primitives (`Crystal::Interpreter`) are gone; compiled programs
+  build and behave as before. `make interpreter=1` still builds, and the
+  variable has no effect.
 
 - **Portable binaries by default.** Without `--mcpu`, code is generated for
   the target's baseline CPU again: `generic` (the x86-64 instruction set)
@@ -33,15 +34,16 @@
 - `String#valid_encoding?` (`Unicode.valid?`, which Regex runs on its
   haystack) picks a body compiled for BMI2 at run time on x86-64, so the
   portable default validates as fast as a host-tuned build on Intel
-  processors (35% faster than the baseline body on a Xeon 6975P). For benches and
-  tests, `-Dunicode_baseline_validation` forces the baseline body, alongside
-  `-Dberyl_portable_hashes`, `-Dberyl_portable_ciphers` and
+  processors (35% faster than the baseline body on a Xeon 6975P). For
+  benches and tests, `-Dunicode_baseline_validation` forces the baseline
+  body, alongside `-Dberyl_portable_hashes`, `-Dberyl_portable_ciphers` and
   `-Dbignum_generic_kernels`, which force the portable Beryl and BigNum
   bodies.
 - `@[TargetFeature]` functions keep the features given with `--mattr` (and
   those a target always enables) in front of their own. Before, any
   `--mattr` kept such a function from inlining its callees; BigInt
   arithmetic ran 4.9x slower with `--mattr +popcnt` on x86-64.
+
 - `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` speak TLS
   through Beryl only. The `-Duse_openssl` opt-out is removed everywhere in
   the HTTP stack: `HTTP::Client::TLSClientContext` is always

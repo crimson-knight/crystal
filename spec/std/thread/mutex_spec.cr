@@ -1,7 +1,6 @@
 require "../spec_helper"
 require "../../support/thread"
 
-# interpreter doesn't support threads yet (#14287)
 describe Thread::Mutex do
   it "synchronizes" do
     a = 0
