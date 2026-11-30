@@ -22,10 +22,9 @@ module Crystal::InferPersist
   # * `fill`: `fill_fields(object.as(T))` for class number *index*.
   #
   # A virtual type (an instance variable typed with a class that has
-  # subclasses, such as `Call#parent_visitor` in a compiler with the
-  # interpreter, whose `MultidispatchMainVisitor` inherits `MainVisitor`) is
-  # neither a class nor a struct to a macro and prints as the class itself:
-  # the walk takes the class.
+  # subclasses, such as `ProcLiteral#def`, typed `Def`, which `External`
+  # inherits) is neither a class nor a struct to a macro and prints as the
+  # class itself: the walk takes the class.
   macro persistable_case(kind, index, object)
     {% roots = [Crystal::InferPersist::Roots] %}
     {% for sub in Crystal::ASTNode.all_subclasses %}{% roots << sub %}{% end %}

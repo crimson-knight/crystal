@@ -1,0 +1,284 @@
+{
+  "shard": "markd",
+  "source": "https://github.com/icyleaf/markd.git",
+  "commit": "9db69c0aba807d6186903a0b5fcadc1450bc2be4",
+  "version": "0.6.0",
+  "lock_checksum": "sha256-v2:29b41d7d0ac34b2135200d4249957a02069be29510e50cb12fd38566d357f9b4",
+  "made_by": "scripts/vendored_lib_manifest.rb",
+  "note": "The copy of markd that the compiler builds from, pinned to https://github.com/icyleaf/markd.git at 9db69c0aba807d6186903a0b5fcadc1450bc2be4 (the commit shard.lock pins). shard.lock's checksum covers the upstream tree; this manifest covers the committed copy, which every file's sha256 below pins. The copy differs from upstream in 5 files (.github/workflows/ci.yml, src/markd/parsers/block.cr, src/markd/rule.cr, src/markd/rules/code_block.cr, src/markd/rules/table.cr): list_of_fork_changes says which commit changed each and why. So `minecart install --frozen` refuses this lib/, and reinstalling from upstream would drop those changes. To change the copy, commit the change, give the commit a reason in scripts/vendored_lib_manifest.rb and run it again; spec/std/crystal/vendor/vendored_lib_spec.cr fails on any edit, added file or deleted file it has not recorded.",
+  "list_of_fork_changes": [
+    {
+      "commit": "6222b86a42b9c3a67d4763930359f27823aab96b",
+      "date": "2026-09-17",
+      "subject": "Update GH Actions (#17427)",
+      "reason": "Upstream Crystal (#17427) updated GitHub Actions versions; in this copy it bumped actions/cache from v3 to v6 in markd's own CI workflow. The file is not compiled.",
+      "list_of_paths": [
+        ".github/workflows/ci.yml"
+      ]
+    },
+    {
+      "commit": "2b6f41a86352c79e71a059e5fbca0d4068e19302",
+      "date": "2026-11-21",
+      "subject": "Write the doc generator's regexes without lookaround",
+      "reason": "CODE_FENCE and CLOSING_CODE_FENCE used lookaheads, which Mica has no support for. They are written without lookaround now, with the fence captured as a group, so `crystal docs` works on every regex engine. markd's 681 examples pass on PCRE2 and Mica.",
+      "list_of_paths": [
+        "src/markd/rules/code_block.cr"
+      ]
+    },
+    {
+      "commit": "8031fa1d81ba32509a2f2fb38ce8f0dd312d5f9a",
+      "date": "2026-11-23",
+      "subject": "markd 0.6.0 tables: drop the possessive quantifier and lookbehind for Mica",
+      "reason": "Mica, the fork's regex engine, has no possessive quantifiers and no lookbehind. markd 0.6.0's TABLE_HEADING_SEPARATOR drops its '+', and table cell separators are found in Crystal (Markd::Rule.table_cell_separator? and .split_table_cells) instead of TABLE_CELL_SEPARATOR's lookbehind. The results match PCRE2 on the original patterns.",
+      "list_of_paths": [
+        "src/markd/parsers/block.cr",
+        "src/markd/rule.cr",
+        "src/markd/rules/table.cr"
+      ]
+    }
+  ],
+  "list_of_paths_left_out": [
+
+  ],
+  "list_of_files": [
+    {
+      "path": ".ameba.yml",
+      "sha256": "da9ff4309189bbd2d3ff0ebad7b11892c22cb333dfb7829ca1793475db9531a5",
+      "source_sha256": "da9ff4309189bbd2d3ff0ebad7b11892c22cb333dfb7829ca1793475db9531a5"
+    },
+    {
+      "path": ".github/trafico.yml",
+      "sha256": "4b0544b794926b19d4d365f571694d271e8a32ebd29d6b5c5198c8f6cdaf42a2",
+      "source_sha256": "4b0544b794926b19d4d365f571694d271e8a32ebd29d6b5c5198c8f6cdaf42a2"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "sha256": "5624383040e13745eecbd2dfb15ef96d7f1a6c33456969b3d0ffca0807d2c2c7",
+      "source_sha256": "311dca0ce2492fb91d74e69037c020dc43ec2797d8e001aeedf5bffeae6f48da"
+    },
+    {
+      "path": ".github/workflows/release.yml",
+      "sha256": "84cdac6677bbfe875cd123a2d2b1ec9c709e9b64f9ed6e0f69be2ab278319f09",
+      "source_sha256": "84cdac6677bbfe875cd123a2d2b1ec9c709e9b64f9ed6e0f69be2ab278319f09"
+    },
+    {
+      "path": ".gitignore",
+      "sha256": "b59bca4c98fdbf8eaa96c75c0d3e8ade37c1f630dc0147709e28d8436d8589e7",
+      "source_sha256": "b59bca4c98fdbf8eaa96c75c0d3e8ade37c1f630dc0147709e28d8436d8589e7"
+    },
+    {
+      "path": ".vscode/launch.json",
+      "sha256": "09ab98c4e9c55336c89685428704fd02b0b98ab39fa2060da70afd0a70b8908a",
+      "source_sha256": "09ab98c4e9c55336c89685428704fd02b0b98ab39fa2060da70afd0a70b8908a"
+    },
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "32506e6181c102a667103cafdc0017b975bb3e01f157b4d32c483708e4dfe2c7",
+      "source_sha256": "32506e6181c102a667103cafdc0017b975bb3e01f157b4d32c483708e4dfe2c7"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "aa9f0ff5bcc4c3670a2acdf907c14eb72303efa6a913b00fced91149c55b85e7",
+      "source_sha256": "aa9f0ff5bcc4c3670a2acdf907c14eb72303efa6a913b00fced91149c55b85e7"
+    },
+    {
+      "path": "README.md",
+      "sha256": "f9fe21f1bafd2987f0ca696519abf3ec420038a7488d422e63bf402b7da1be16",
+      "source_sha256": "f9fe21f1bafd2987f0ca696519abf3ec420038a7488d422e63bf402b7da1be16"
+    },
+    {
+      "path": "lib",
+      "symlink_target": ".."
+    },
+    {
+      "path": "shard.yml",
+      "sha256": "10e49bc42001934ce23719d1cb3ea79e49c08adb22f5fc76c18a5577b2851879",
+      "source_sha256": "10e49bc42001934ce23719d1cb3ea79e49c08adb22f5fc76c18a5577b2851879"
+    },
+    {
+      "path": "spec/api_spec.cr",
+      "sha256": "9731616ab511f25512702bbe3fcfeafa318413832388bad8f574e95fd930bb42",
+      "source_sha256": "9731616ab511f25512702bbe3fcfeafa318413832388bad8f574e95fd930bb42"
+    },
+    {
+      "path": "spec/fixtures/alert.txt",
+      "sha256": "bacaf2670952589a0e0ca333ad430a0b9e1500cfa55b70fb23a84500821b9793",
+      "source_sha256": "bacaf2670952589a0e0ca333ad430a0b9e1500cfa55b70fb23a84500821b9793"
+    },
+    {
+      "path": "spec/fixtures/emoji.txt",
+      "sha256": "878cc2245995047a69a9e5ddc0daae033a9475b03cf0e92df980a7ecc6b85f45",
+      "source_sha256": "878cc2245995047a69a9e5ddc0daae033a9475b03cf0e92df980a7ecc6b85f45"
+    },
+    {
+      "path": "spec/fixtures/gfm-extensions.txt",
+      "sha256": "45b943d3c8d2962c2362c578f4f9e928a3b43e2c3c134b62deab1e8fcc6c6ec5",
+      "source_sha256": "45b943d3c8d2962c2362c578f4f9e928a3b43e2c3c134b62deab1e8fcc6c6ec5"
+    },
+    {
+      "path": "spec/fixtures/gfm-regression.txt",
+      "sha256": "8c241e6a58c10d73cf48d365d95a453063b9da4ceee3cf83bd8e488d1eb79b99",
+      "source_sha256": "8c241e6a58c10d73cf48d365d95a453063b9da4ceee3cf83bd8e488d1eb79b99"
+    },
+    {
+      "path": "spec/fixtures/gfm-spec.txt",
+      "sha256": "7dc799e466d55ddb7791c0c94933eebcb804810df380c1d862110a103c51136e",
+      "source_sha256": "7dc799e466d55ddb7791c0c94933eebcb804810df380c1d862110a103c51136e"
+    },
+    {
+      "path": "spec/fixtures/regression.txt",
+      "sha256": "a0f1aafc09f224bab30f25c32af1fe66e6c4efbe6b347ec009d6841d7f8dbbf9",
+      "source_sha256": "a0f1aafc09f224bab30f25c32af1fe66e6c4efbe6b347ec009d6841d7f8dbbf9"
+    },
+    {
+      "path": "spec/fixtures/smart_punct.txt",
+      "sha256": "5ba9c2a2c39d8ee3211bb3538e61bb6707554e0eb23ac86f2b5f5c243556da58",
+      "source_sha256": "5ba9c2a2c39d8ee3211bb3538e61bb6707554e0eb23ac86f2b5f5c243556da58"
+    },
+    {
+      "path": "spec/fixtures/spec.txt",
+      "sha256": "1df16455b3585f02cbd49a46d04509f6f92abab0dcd0ceea18f35f2ffb9076f1",
+      "source_sha256": "1df16455b3585f02cbd49a46d04509f6f92abab0dcd0ceea18f35f2ffb9076f1"
+    },
+    {
+      "path": "spec/markd_spec.cr",
+      "sha256": "d71e69a1b824da5f42b1aff09ad5e06456906d167f77b848cbd02a0ebd02061d",
+      "source_sha256": "d71e69a1b824da5f42b1aff09ad5e06456906d167f77b848cbd02a0ebd02061d"
+    },
+    {
+      "path": "spec/spec_helper.cr",
+      "sha256": "c2850d5a92bf1b262f351aeff5aa9caa8289abff931dae3c0dcf006a50ba0fdf",
+      "source_sha256": "c2850d5a92bf1b262f351aeff5aa9caa8289abff931dae3c0dcf006a50ba0fdf"
+    },
+    {
+      "path": "src/markd.cr",
+      "sha256": "ea09181b645ed21e86a8cbdd4395ebedf4062745a5522d74b8e580148238cc0a",
+      "source_sha256": "ea09181b645ed21e86a8cbdd4395ebedf4062745a5522d74b8e580148238cc0a"
+    },
+    {
+      "path": "src/markd/html_entities.cr",
+      "sha256": "df2129cf0f77321de28b156b2418f35c00fde2a294cd7a27dca14f395b460a77",
+      "source_sha256": "df2129cf0f77321de28b156b2418f35c00fde2a294cd7a27dca14f395b460a77"
+    },
+    {
+      "path": "src/markd/mappings/decode.cr",
+      "sha256": "82a4c32c240037161116d71f33a9a09dcfd9b98ebbc83830e1129f802311a081",
+      "source_sha256": "82a4c32c240037161116d71f33a9a09dcfd9b98ebbc83830e1129f802311a081"
+    },
+    {
+      "path": "src/markd/mappings/emoji.cr",
+      "sha256": "4f0510bb9492fd8ff206c1d0ae7e63193958d534879f342e49405ad30096795f",
+      "source_sha256": "4f0510bb9492fd8ff206c1d0ae7e63193958d534879f342e49405ad30096795f"
+    },
+    {
+      "path": "src/markd/mappings/entities.cr",
+      "sha256": "72996991da7d750fd9cc9ebcb93fe0727ba46a33711e026e36985fdf01d6ca98",
+      "source_sha256": "72996991da7d750fd9cc9ebcb93fe0727ba46a33711e026e36985fdf01d6ca98"
+    },
+    {
+      "path": "src/markd/mappings/legacy.cr",
+      "sha256": "3d2b8c5d0e3649a9576af4bc7e79b7adf82b6e52d84b488adf136c14250c6d07",
+      "source_sha256": "3d2b8c5d0e3649a9576af4bc7e79b7adf82b6e52d84b488adf136c14250c6d07"
+    },
+    {
+      "path": "src/markd/node.cr",
+      "sha256": "67d185d7b1f6968a8c13146eeb62122bce8a0e73d70e0fcd684cb42ef5658b65",
+      "source_sha256": "67d185d7b1f6968a8c13146eeb62122bce8a0e73d70e0fcd684cb42ef5658b65"
+    },
+    {
+      "path": "src/markd/options.cr",
+      "sha256": "27b79f2441127d34da96ed02d63edd7e80d36fdc13424e9742e7d4be0bd592bf",
+      "source_sha256": "27b79f2441127d34da96ed02d63edd7e80d36fdc13424e9742e7d4be0bd592bf"
+    },
+    {
+      "path": "src/markd/parser.cr",
+      "sha256": "3f4bca065f5b9a5c8c5dc7f917d1c158beca97412da4064015562d12a01424d0",
+      "source_sha256": "3f4bca065f5b9a5c8c5dc7f917d1c158beca97412da4064015562d12a01424d0"
+    },
+    {
+      "path": "src/markd/parsers/block.cr",
+      "sha256": "2fcba7c9e146a9a24934b6cb848501b4c8edb38a2ddb6a8cd1370ea8f1e777d0",
+      "source_sha256": "86a1dbcbe71929f7097c401bf84602dd5132b14b0cb9f8e59a62a9cdce932c7c"
+    },
+    {
+      "path": "src/markd/parsers/inline.cr",
+      "sha256": "7c4a307c356d01047a6734d4bc3bff3e64ef8983ebc4e9618397fca65f958284",
+      "source_sha256": "7c4a307c356d01047a6734d4bc3bff3e64ef8983ebc4e9618397fca65f958284"
+    },
+    {
+      "path": "src/markd/renderer.cr",
+      "sha256": "27ac95c81871a29bdf69cdb7556541b3ab4d79e1ed81e7a04ea7bd71e7c5729e",
+      "source_sha256": "27ac95c81871a29bdf69cdb7556541b3ab4d79e1ed81e7a04ea7bd71e7c5729e"
+    },
+    {
+      "path": "src/markd/renderers/html_renderer.cr",
+      "sha256": "edc5aedcbb616b33705ad31868df7d8168eaf158db23697bae38e8985b91f351",
+      "source_sha256": "edc5aedcbb616b33705ad31868df7d8168eaf158db23697bae38e8985b91f351"
+    },
+    {
+      "path": "src/markd/rule.cr",
+      "sha256": "349df53ec09ece7b5c080672c03e0c27f4999e4d5e05ad1bbe7fc46a735cad3c",
+      "source_sha256": "d6aca7e54eefd109c856d8369572240829ee7538337d89879473c87c8eaeaa94"
+    },
+    {
+      "path": "src/markd/rules/block_quote.cr",
+      "sha256": "5b8460ba6c5a5426e031acbed0f5a899fcf1c7ea45f589c7d3dbbc5470562d3a",
+      "source_sha256": "5b8460ba6c5a5426e031acbed0f5a899fcf1c7ea45f589c7d3dbbc5470562d3a"
+    },
+    {
+      "path": "src/markd/rules/code_block.cr",
+      "sha256": "d762ab6bb9c8b57b28f57954e50a1d51d8ebab5ba7411c828a6d79fb67dd58bb",
+      "source_sha256": "0dfccb2cff39aaba05be992a9a317f7f5e4eeb0dba2a6a702d0329b940664a12"
+    },
+    {
+      "path": "src/markd/rules/document.cr",
+      "sha256": "ca606295e1f7262f8ba28ab3855f96d2b5f8c47059e63871ab503315ba628bbb",
+      "source_sha256": "ca606295e1f7262f8ba28ab3855f96d2b5f8c47059e63871ab503315ba628bbb"
+    },
+    {
+      "path": "src/markd/rules/heading.cr",
+      "sha256": "835e7b5fd015775af7852a6633ef3138ad4ea2bff19fc0ee70c18503155788b9",
+      "source_sha256": "835e7b5fd015775af7852a6633ef3138ad4ea2bff19fc0ee70c18503155788b9"
+    },
+    {
+      "path": "src/markd/rules/html_block.cr",
+      "sha256": "96d5d0c4c292df8705265805cfe557f2383c7edd28b863094382cc474fb20d77",
+      "source_sha256": "96d5d0c4c292df8705265805cfe557f2383c7edd28b863094382cc474fb20d77"
+    },
+    {
+      "path": "src/markd/rules/item.cr",
+      "sha256": "fd0d61a8844512979a8924a3b1ca688281403c2af4f6d96e2316403243bfffd9",
+      "source_sha256": "fd0d61a8844512979a8924a3b1ca688281403c2af4f6d96e2316403243bfffd9"
+    },
+    {
+      "path": "src/markd/rules/list.cr",
+      "sha256": "385e2fbbf6aa2e4631e4d945b64a916a0e1ba24f4dfb8ecee70d778fa16fce63",
+      "source_sha256": "385e2fbbf6aa2e4631e4d945b64a916a0e1ba24f4dfb8ecee70d778fa16fce63"
+    },
+    {
+      "path": "src/markd/rules/paragraph.cr",
+      "sha256": "a68249f6d7e87de27ead5a850c443802df34e7f0634a69cd7f7cafc14d2a0844",
+      "source_sha256": "a68249f6d7e87de27ead5a850c443802df34e7f0634a69cd7f7cafc14d2a0844"
+    },
+    {
+      "path": "src/markd/rules/table.cr",
+      "sha256": "e7f1d6916a23bb618b4851f46060ee22685ef933a08c99837ba3384ca733a633",
+      "source_sha256": "53ff0301a2293ce4ed99d350a0ffce92df24321ec889948469c91c3487a48a16"
+    },
+    {
+      "path": "src/markd/rules/thematic_break.cr",
+      "sha256": "df584f75b88729c903536b81a66f63c6ea6cd996f3e2a84bec88913af6b39fcd",
+      "source_sha256": "df584f75b88729c903536b81a66f63c6ea6cd996f3e2a84bec88913af6b39fcd"
+    },
+    {
+      "path": "src/markd/utils.cr",
+      "sha256": "86056f933c9b881808a5f1262e40f22a8c908890dd0f9a46101af7424f3e33ac",
+      "source_sha256": "86056f933c9b881808a5f1262e40f22a8c908890dd0f9a46101af7424f3e33ac"
+    },
+    {
+      "path": "src/markd/version.cr",
+      "sha256": "fe25d1d81b06242caa71f560bb55650a36666d9d90c3c2766f794e95866d4ef8",
+      "source_sha256": "fe25d1d81b06242caa71f560bb55650a36666d9d90c3c2766f794e95866d4ef8"
+    }
+  ]
+}

@@ -15,8 +15,10 @@ class Crystal::CodeGenVisitor
   # that is about 80 s of a one-method edit. The type tables module is
   # small and compiles in about a second.
   #
-  # In a single module build (`--single-module`, the interpreter, a
-  # cross-compilation) they stay in the main module, defined on first use.
+  # In a single module build (`--release`, `--single-module`, a
+  # cross-compilation, an `--emit` build, a wasm32 target, or
+  # `Program#evaluate` in the compiler specs) they stay in the main module,
+  # defined on first use.
   module TypeTables
     MODULE_NAME = "~type_tables"
 
