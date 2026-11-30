@@ -89,7 +89,6 @@ describe Fiber::ExecutionContext::GlobalQueue do
     end
   end
 
-  # interpreter doesn't support threads yet (#14287)
   describe "thread safety" do
     it "one by one", tags: %w[slow] do
       {% if flag?(:win32) && flag?(:aarch64) %}

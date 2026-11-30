@@ -204,7 +204,6 @@ describe Fiber::ExecutionContext::Runnables do
     end
   end
 
-  # interpreter doesn't support threads yet (#14287)
   describe "thread safety" do
     it "stress test", tags: %w[slow] do
       n = 7

@@ -73,10 +73,10 @@ class Crystal::Program
     new_expansions = @progress_tracker.stage("Semantic (top level)") do
       visitor = TopLevelVisitor.new(self)
 
-      # This is mainly for the interpreter so that vars are populated
-      # for macro calls.
-      # For compiled Crystal this should have no effect because we always
-      # use a new MainVisitor which will have no vars.
+      # Copies the vars of a MainVisitor passed in by the caller, so macro
+      # calls at the top level can see them. No caller passes one now, so
+      # main_visitor is the default new MainVisitor with no vars, and this
+      # copy does nothing.
       visitor.vars = main_visitor.vars.dup unless main_visitor.vars.empty?
 
       node.accept visitor

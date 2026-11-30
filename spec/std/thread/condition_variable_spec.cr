@@ -1,7 +1,6 @@
 require "../spec_helper"
 require "../../support/thread"
 
-# interpreter doesn't support threads yet (#14287)
 describe Thread::ConditionVariable do
   it "signals" do
     mutex = Thread::Mutex.new
