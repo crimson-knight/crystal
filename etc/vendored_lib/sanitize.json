@@ -1,0 +1,199 @@
+{
+  "shard": "sanitize",
+  "source": "https://github.com/straight-shoota/sanitize.git",
+  "commit": "75c141b619c77956e88f557149566cd28876398b",
+  "version": "0.1.0",
+  "lock_checksum": "sha256-v2:66ffa63b594506e09133cb78e2cde3bdc62f6bcc965e8685a6797603c93161a9",
+  "made_by": "scripts/vendored_lib_manifest.rb",
+  "note": "The copy of sanitize that the compiler builds from, pinned to https://github.com/straight-shoota/sanitize.git at 75c141b619c77956e88f557149566cd28876398b (the commit shard.lock pins). shard.lock's checksum covers the upstream tree; this manifest covers the committed copy, which every file's sha256 below pins. The copy differs from upstream in 1 file(s) (Makefile): list_of_fork_changes says which commit changed each and why. So `minecart install --frozen` refuses this lib/, and reinstalling from upstream would drop those changes. To change the copy, commit the change, give the commit a reason in scripts/vendored_lib_manifest.rb and run it again; spec/std/crystal/vendor/vendored_lib_spec.cr fails on any edit, added file or deleted file it has not recorded.",
+  "list_of_fork_changes": [
+    {
+      "commit": "6591f0dec6c408cc66ab507900985647c48548f6",
+      "date": "2026-05-31",
+      "subject": "Apply `mbake` formatter for `Makefile` (#17024)",
+      "reason": "Upstream Crystal (#17024) ran the mbake formatter over every Makefile of the repository, this vendored copy's included (`sort |\\` became `sort | \\`). The file is not compiled.",
+      "list_of_paths": [
+        "Makefile"
+      ]
+    }
+  ],
+  "list_of_paths_left_out": [
+
+  ],
+  "list_of_files": [
+    {
+      "path": ".circleci/config.yml",
+      "sha256": "a8f29c1138980289a01d94bf2b8980a039d1873b31c285c73835f1cdf4061a24",
+      "source_sha256": "a8f29c1138980289a01d94bf2b8980a039d1873b31c285c73835f1cdf4061a24"
+    },
+    {
+      "path": ".editorconfig",
+      "sha256": "e9a7b55e354e5a7e9995f316899465aeb237ad86a8f37b3c51bc43178b8c4284",
+      "source_sha256": "e9a7b55e354e5a7e9995f316899465aeb237ad86a8f37b3c51bc43178b8c4284"
+    },
+    {
+      "path": ".gitignore",
+      "sha256": "38cd6634d0ff6f66efb853007101987dc29215d91c2ee19bcbceb1ad409a726e",
+      "source_sha256": "38cd6634d0ff6f66efb853007101987dc29215d91c2ee19bcbceb1ad409a726e"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "Makefile",
+      "sha256": "c93f1733f927ed0c2bbf22de67db668216130e6942d87a22a9e90e8c4f95c404",
+      "source_sha256": "1c55be3785c3bf535d4ef098e1950e81554bd0074f8f33a92c07b7f7c53989c6"
+    },
+    {
+      "path": "README.md",
+      "sha256": "d2d8d78a887f64896fa4f104e2e35c895fc20cb311936088a55a70203a4f2dbb",
+      "source_sha256": "d2d8d78a887f64896fa4f104e2e35c895fc20cb311936088a55a70203a4f2dbb"
+    },
+    {
+      "path": "lib",
+      "symlink_target": ".."
+    },
+    {
+      "path": "scripts/generate-docs.sh",
+      "sha256": "c12335c0837c8a7a680a622f4abb950c5cfc2d7e9028a00005fede35d33cdacd",
+      "source_sha256": "c12335c0837c8a7a680a622f4abb950c5cfc2d7e9028a00005fede35d33cdacd"
+    },
+    {
+      "path": "shard.yml",
+      "sha256": "e55189456ba0152d8a95574931ba07f25c20f30361471c15427c5625c7eece80",
+      "source_sha256": "e55189456ba0152d8a95574931ba07f25c20f30361471c15427c5625c7eece80"
+    },
+    {
+      "path": "spec/html_sanitizer/basic.hrx",
+      "sha256": "181b28a200320826d54c4609ab37b2f2f045549e7ec3dc9e4e457da7a4f4498c",
+      "source_sha256": "181b28a200320826d54c4609ab37b2f2f045549e7ec3dc9e4e457da7a4f4498c"
+    },
+    {
+      "path": "spec/html_sanitizer/class.hrx",
+      "sha256": "1caa85c15c895d7dab6a6b54cfea2deb226566e19c6c5a9485e3f8ca9ed4e78c",
+      "source_sha256": "1caa85c15c895d7dab6a6b54cfea2deb226566e19c6c5a9485e3f8ca9ed4e78c"
+    },
+    {
+      "path": "spec/html_sanitizer/combined_policies.hrx",
+      "sha256": "1b72699ce588efe17e3909cd303ee7a1d6fc3d578564f2365b5a11e06a3e0efe",
+      "source_sha256": "1b72699ce588efe17e3909cd303ee7a1d6fc3d578564f2365b5a11e06a3e0efe"
+    },
+    {
+      "path": "spec/html_sanitizer/combined_policies_spec.cr",
+      "sha256": "4ef6d88c001bb179968225df0a100acd9e89f6eddb876f0e6e145d6401000ef2",
+      "source_sha256": "4ef6d88c001bb179968225df0a100acd9e89f6eddb876f0e6e145d6401000ef2"
+    },
+    {
+      "path": "spec/html_sanitizer/default.hrx",
+      "sha256": "ec7899d98cc4242f5739c0498661ad37a36d631ed75a63a95193a6ca751e8e0d",
+      "source_sha256": "ec7899d98cc4242f5739c0498661ad37a36d631ed75a63a95193a6ca751e8e0d"
+    },
+    {
+      "path": "spec/html_sanitizer/html_sanitizer_spec.cr",
+      "sha256": "af8da358d514afa859ff239464ac68858a174290c5cc8aed4b4ffb0855be3de9",
+      "source_sha256": "af8da358d514afa859ff239464ac68858a174290c5cc8aed4b4ffb0855be3de9"
+    },
+    {
+      "path": "spec/html_sanitizer/img.hrx",
+      "sha256": "ea2293e2c35f75593816cfe41ea4dfca7011abc20b15909d6706133745d39221",
+      "source_sha256": "ea2293e2c35f75593816cfe41ea4dfca7011abc20b15909d6706133745d39221"
+    },
+    {
+      "path": "spec/html_sanitizer/links.hrx",
+      "sha256": "019bc08bb33f8e7f9391f9a0b810a788dd7c8b23ab84e7ce03b94ec2369f9d04",
+      "source_sha256": "019bc08bb33f8e7f9391f9a0b810a788dd7c8b23ab84e7ce03b94ec2369f9d04"
+    },
+    {
+      "path": "spec/html_sanitizer/protocol-based-javascript.hrx",
+      "sha256": "e735d3a82739aa68cbe1fb9c1bb7d646dbdf5ff79d0312e6aebaa08d682645f5",
+      "source_sha256": "e735d3a82739aa68cbe1fb9c1bb7d646dbdf5ff79d0312e6aebaa08d682645f5"
+    },
+    {
+      "path": "spec/html_sanitizer/protocol_javascript.hrx",
+      "sha256": "4ca991342cd7b38960e8eb8b384471ed98d714a304e27930fe00bf0c24fa8340",
+      "source_sha256": "4ca991342cd7b38960e8eb8b384471ed98d714a304e27930fe00bf0c24fa8340"
+    },
+    {
+      "path": "spec/html_sanitizer/url_spec.cr",
+      "sha256": "f7fc871b669a6b984a027b2f5b7f8ced084ff9886225430fea918fb37d7f3308",
+      "source_sha256": "f7fc871b669a6b984a027b2f5b7f8ced084ff9886225430fea918fb37d7f3308"
+    },
+    {
+      "path": "spec/html_sanitizer/xss.hrx",
+      "sha256": "68ac4c48ff26a70814172ea22a757cd1b9a51b5ef4f2252a609c4c8d37f3fda9",
+      "source_sha256": "68ac4c48ff26a70814172ea22a757cd1b9a51b5ef4f2252a609c4c8d37f3fda9"
+    },
+    {
+      "path": "spec/spec_helper.cr",
+      "sha256": "f16eea77f4b3c0f554407882f8ddc7c967a0f516caa21d588827b75c5b4a561f",
+      "source_sha256": "f16eea77f4b3c0f554407882f8ddc7c967a0f516caa21d588827b75c5b4a561f"
+    },
+    {
+      "path": "spec/support/hrx.cr",
+      "sha256": "cce3091a3e3f3b2affdd3636934555de249fc0c94a287fcd64f118ccdd88d769",
+      "source_sha256": "cce3091a3e3f3b2affdd3636934555de249fc0c94a287fcd64f118ccdd88d769"
+    },
+    {
+      "path": "spec/text_policy.hrx",
+      "sha256": "a21cc0db1cf2916bb08a0c79b1eb2fec22b44236496697a35525a09eeceb6187",
+      "source_sha256": "a21cc0db1cf2916bb08a0c79b1eb2fec22b44236496697a35525a09eeceb6187"
+    },
+    {
+      "path": "spec/text_policy_spec.cr",
+      "sha256": "7804b34f48c0f7c0e43a17ebea1b89c4e573e29da05522505e2696764198dafe",
+      "source_sha256": "7804b34f48c0f7c0e43a17ebea1b89c4e573e29da05522505e2696764198dafe"
+    },
+    {
+      "path": "spec/uri_sanitizer_spec.cr",
+      "sha256": "116b70168b1d009e40a25cf2e4fc50f8b6a10bf1778c900316bcb08020e84c1e",
+      "source_sha256": "116b70168b1d009e40a25cf2e4fc50f8b6a10bf1778c900316bcb08020e84c1e"
+    },
+    {
+      "path": "src/adapter/libxml2.cr",
+      "sha256": "890a712e8d7383be249f085511dbbc8a90f2f3ef5846cb466810af4ea31b8791",
+      "source_sha256": "890a712e8d7383be249f085511dbbc8a90f2f3ef5846cb466810af4ea31b8791"
+    },
+    {
+      "path": "src/policy.cr",
+      "sha256": "5f06d30435aabc8bdb77e6742518eb911152eb5f0f0de9727db906f8b09c41c7",
+      "source_sha256": "5f06d30435aabc8bdb77e6742518eb911152eb5f0f0de9727db906f8b09c41c7"
+    },
+    {
+      "path": "src/policy/html_sanitizer.cr",
+      "sha256": "eeb7d998d7766970ec7e9c7ba82becf3ef6d30ca64007606fad1c0f88f1e93fd",
+      "source_sha256": "eeb7d998d7766970ec7e9c7ba82becf3ef6d30ca64007606fad1c0f88f1e93fd"
+    },
+    {
+      "path": "src/policy/html_sanitizer/safelist.cr",
+      "sha256": "6e04e1d5226cdeb3f08366685ff9f06451e610da81f3ec52478d174918b89af5",
+      "source_sha256": "6e04e1d5226cdeb3f08366685ff9f06451e610da81f3ec52478d174918b89af5"
+    },
+    {
+      "path": "src/policy/text.cr",
+      "sha256": "aad5923d22226a6e61e4ccf8c0940702f44123b9df8607a2fb645aa291fcae7c",
+      "source_sha256": "aad5923d22226a6e61e4ccf8c0940702f44123b9df8607a2fb645aa291fcae7c"
+    },
+    {
+      "path": "src/policy/whitelist.cr",
+      "sha256": "99261e10a8820b3fb324cb9792cfce6b0e67f90a87b39f3ee72e30320bd7c175",
+      "source_sha256": "99261e10a8820b3fb324cb9792cfce6b0e67f90a87b39f3ee72e30320bd7c175"
+    },
+    {
+      "path": "src/processor.cr",
+      "sha256": "295f67010a4dea96515d38a2aa9891c3115951ab86d8d2e4c0fef3e9bcfe9b6c",
+      "source_sha256": "295f67010a4dea96515d38a2aa9891c3115951ab86d8d2e4c0fef3e9bcfe9b6c"
+    },
+    {
+      "path": "src/sanitize.cr",
+      "sha256": "c64c1b036204d202219eef7cdde8350b3c48aa73dcb1560a6b87706d92abeb47",
+      "source_sha256": "c64c1b036204d202219eef7cdde8350b3c48aa73dcb1560a6b87706d92abeb47"
+    },
+    {
+      "path": "src/uri_sanitizer.cr",
+      "sha256": "3c7f2a9ac015a61195606f292e9762c214924f399852c3de712230efdd557edc",
+      "source_sha256": "3c7f2a9ac015a61195606f292e9762c214924f399852c3de712230efdd557edc"
+    }
+  ]
+}

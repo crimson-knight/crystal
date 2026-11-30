@@ -160,8 +160,8 @@ class Crystal::Loader
       # of the current working directory altogether
       # (https://docs.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order)
       #
-      # Note that the compiler's directory and PATH are effectively searched
-      # twice when coming from the interpreter
+      # The compiler itself loads no DLLs: it calls only `Loader.search_libraries`,
+      # when linking. This path runs in the loader specs.
       load_dll?(dll)
     end
   end
