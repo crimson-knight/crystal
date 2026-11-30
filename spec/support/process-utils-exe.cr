@@ -4,9 +4,7 @@ require "option_parser"
 # testing process spawn behaviour in `spec/std/process_spec.cr`.
 # It can be built into the spec executable which can just spawn itself
 # with `pu` as first argument, followed by the command name.
-# Alternatively, it can be built as a standalone executable which
-# we use for interpreter tests because in interpreted mode there is
-# no executable we could call again.
+# Alternatively, it can be built as a standalone executable.
 {% if @type.has_constant?(:Spec) %}
   class Spec::CLI
     def main(args)

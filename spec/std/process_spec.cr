@@ -36,12 +36,6 @@ private def path_search_command
   {% end %}
 end
 
-# interpreted code doesn't receive SIGCHLD for `#wait` to work (#12241)
-{% if flag?(:interpreted) && !flag?(:win32) %}
-  pending Process
-  {% skip_file %}
-{% end %}
-
 describe Process do
   describe ".new (args)" do
     it "raises if args is empty" do

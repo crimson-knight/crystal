@@ -4,10 +4,8 @@ require "option_parser"
 # This loader component imitates the behaviour of `ld.so` for linking and loading
 # dynamic libraries at runtime.
 #
-# It provides a tool for interpreted mode, where the compiler does not generate
-# an object file that could be passed to the linker. Instead, `Crystal::Loader`
-# takes over the job of discovering libraries, loading them into memory and
-# finding symbols inside them.
+# The compiler uses its library search to locate the `.lib` files of a build
+# for the MSVC linker (`Crystal::Loader.search_libraries`).
 #
 # See system-specific implementations in ./loader for details.
 class Crystal::Loader

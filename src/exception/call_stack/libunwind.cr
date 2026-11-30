@@ -45,7 +45,6 @@ struct Exception::CallStack
     {% end %}
   end
 
-  {% if flag?(:interpreted) %} @[Primitive(:interpreter_call_stack_unwind)] {% end %}
   protected def self.unwind : Array(Void*)
     callstack = Array(Void*).new(32)
     backtrace_fn = ->(context : LibUnwind::Context, data : Void*) do

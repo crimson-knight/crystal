@@ -36,7 +36,7 @@ end
 # printed and the warnings of the build.
 private def output_with_this_compiler(source : String, executable : String) : {String, Array(String)}
   compiler = create_spec_compiler
-  compiler.flags.concat(%w[without_interpreter without_libxml2 without_openssl without_zlib])
+  compiler.flags.concat(%w[without_libxml2 without_openssl without_zlib])
   compiler.compile(Crystal::Compiler::Source.new(source, File.read(source)), executable)
   {Process.capture(executable), compiler.warnings.infos}
 end

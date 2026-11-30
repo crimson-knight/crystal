@@ -1,4 +1,4 @@
-set -l crystal_commands init build clear_cache docs env eval i interactive play run spec tool help version
+set -l crystal_commands init build clear_cache docs env eval play run spec tool help version
 set -l tool_subcommands context dependencies expand flags format hierarchy implementations types unreachable
 
 complete -c crystal -s h -l help -d "Show help" -x
@@ -82,8 +82,6 @@ complete -c crystal -n "__fish_seen_subcommand_from eval" -l mcmodel -d "Target 
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l warnings -d "Which warnings detect. (default: all)" -a "all none" -f
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l error-on-warnings -d "Treat warnings as errors"
 complete -c crystal -n "__fish_seen_subcommand_from eval" -l exclude-warnings -d "Exclude warnings from path (default: lib)"
-
-complete -c crystal -n "not __fish_seen_subcommand_from $crystal_commands" -a "i interactive" -d "starts interactive Crystal"
 
 complete -c crystal -n "not __fish_seen_subcommand_from $crystal_commands" -a "play" -d "starts Crystal playground server"
 complete -c crystal -n "__fish_seen_subcommand_from play" -s p -l port -d "Runs the playground on the specified port"

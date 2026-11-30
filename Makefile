@@ -11,7 +11,7 @@ all: ##
 ## Clean up built files then build the compiler
 ##   $ make clean crystal
 ## Build the compiler in release mode
-##   $ make crystal release=1 interpreter=1
+##   $ make crystal release=1
 ## Build all assets for a package install (compiler and manpages)
 ##   $ make build
 ## Build and install crystal package
@@ -36,7 +36,6 @@ verbose            ?= ## Run specs in verbose mode
 junit_output       ?= ## Path to output junit results
 static             ?= ## Enable static linking
 target             ?= ## Cross-compilation target
-interpreter        ?= ## Enable interpreter feature
 check              ?= ## Enable only check when running format
 order              ?= random## Enable order for spec execution (values: "default" | "random" | seed number)
 deref_symlinks     ?= ## Dereference symbolic links for `make install`
@@ -48,7 +47,7 @@ SOURCES      := $(shell find src -name '*.cr')
 SPEC_SOURCES := $(shell find spec -name '*.cr')
 MAN1PAGES    := $(patsubst doc/man/%.adoc,man/%.1,$(wildcard doc/man/*.adoc))
 override FLAGS += -D strict_multi_assign -D preview_overload_order $(if $(release),--release )$(if $(stats),--stats )$(if $(progress),--progress )$(if $(threads),--threads $(threads) )$(if $(debug),-d )$(if $(static),--static )$(if $(LDFLAGS),--link-flags="$(LDFLAGS)" )$(if $(target),--cross-compile --target $(target) )
-override COMPILER_FLAGS += $(if $(interpreter),,-Dwithout_interpreter )$(if $(docs_sanitizer),,-Dwithout_libxml2 ) -Dwithout_openssl -Dwithout_zlib$(if $(sequential_codegen), -Dwithout_mt,)
+override COMPILER_FLAGS += $(if $(docs_sanitizer),,-Dwithout_libxml2 ) -Dwithout_openssl -Dwithout_zlib$(if $(sequential_codegen), -Dwithout_mt,)
 SPEC_WARNINGS_OFF := --exclude-warnings spec/std --exclude-warnings spec/compiler --exclude-warnings spec/primitives --exclude-warnings src/float/printer --exclude-warnings src/random.cr
 override SPEC_FLAGS += $(if $(verbose),-v )$(if $(junit_output),--junit_output $(junit_output) )$(if $(order),--order=$(order) )
 CRYSTAL_CONFIG_LIBRARY_PATH := '$$ORIGIN/../lib/crystal'
@@ -153,10 +152,6 @@ primitives_spec: $(O)/primitives_spec$(EXE) ## Run primitives specs
 .PHONY: cli_spec
 cli_spec: $(O)/cli_spec$(EXE) ## Run compiler CLI specs
 	$(O)/cli_spec$(EXE) $(SPEC_FLAGS)
-
-.PHONY: interpreter_spec
-interpreter_spec: $(O)/interpreter_spec$(EXE) ## Run interpreter specs
-	$(O)/interpreter_spec$(EXE) $(SPEC_FLAGS)
 
 .PHONY: simple_smoke_test
 simple_smoke_test: ## Build std specs as a smoke test
@@ -309,11 +304,6 @@ $(O)/cli_spec$(EXE): $(O)/$(CRYSTAL_BIN) $(DEPS) $(SOURCES) $(SPEC_SOURCES)
 	@mkdir -p $(O)
 	$(EXPORT_CC) ./bin/crystal build $(FLAGS) $(SPEC_WARNINGS_OFF) -o $@ spec/cli_spec.cr
 
-$(O)/interpreter_spec$(EXE): $(DEPS) $(SOURCES) $(SPEC_SOURCES)
-	$(eval interpreter=1)
-	@mkdir -p $(O)
-	$(EXPORT_CC) ./bin/crystal build $(FLAGS) $(COMPILER_FLAGS) $(SPEC_WARNINGS_OFF) -o $@ spec/compiler/interpreter_spec.cr
-
 $(O)/$(CRYSTAL_BIN): $(DEPS) $(SOURCES)
 	$(call check_llvm_config)
 	@mkdir -p $(O)
@@ -325,10 +315,6 @@ $(O)/$(CRYSTAL_BIN): $(DEPS) $(SOURCES)
 $(LLVM_EXT_OBJ): $(LLVM_EXT_DIR)/llvm_ext.cc
 	$(call check_llvm_config)
 	$(CXX) -c $(CXXFLAGS) -o $@ $< $(if $(LLVM_CONFIG),$(shell $(LLVM_CONFIG) --cxxflags))
-
-$(O)/crystal-pu$(EXE): spec/support/process-utils.cr $(SOURCES)
-	@mkdir -p $(O)
-	$(EXPORT_CC) ./bin/crystal build $(FLAGS) -o $@ $<
 
 man/: $(MAN1PAGES)
 

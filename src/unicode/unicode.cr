@@ -74,10 +74,9 @@ module Unicode
   # On x86-64 processors with BMI2 the loop runs a body compiled for `+bmi2`,
   # chosen at run time: each step shifts by a variable count, which BMI2's
   # `shrx` does in one micro-operation where `shr` by `cl` takes three on Intel
-  # processors. Both bodies inline the same loop and give the same answer. The
-  # interpreter always runs the other body.
+  # processors. Both bodies inline the same loop and give the same answer.
   def self.valid?(bytes : Bytes) : Bool
-    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    {% if flag?(:x86_64) %}
       return valid_with_bmi2?(bytes) if UTF8Validation::HAS_BMI2
     {% end %}
     valid_with_baseline?(bytes)
@@ -130,10 +129,9 @@ module Unicode
   # :nodoc:
   # Whether this processor has BMI2 (CPUID leaf 7, EBX bit 8), read once when
   # the program starts. `-Dunicode_baseline_validation` keeps it false, so a
-  # test can run the baseline body on a processor that has BMI2. The
-  # interpreter runs no inline assembly, so it keeps it false too.
+  # test can run the baseline body on a processor that has BMI2.
   module UTF8Validation
-    {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:unicode_baseline_validation) %}
+    {% if flag?(:x86_64) && !flag?(:unicode_baseline_validation) %}
       private def self.has_bmi2? : Bool
         eax = 0_u32
         ebx = 0_u32
