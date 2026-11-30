@@ -104,9 +104,6 @@ jobs:
       - name: Run compiler specs
         run: make -f Makefile.win compiler_spec
 
-      - name: Run interpreter specs
-        run: make -f Makefile.win interpreter_spec
-
       - name: Run primitives specs
         run: make -f Makefile.win -o .build\crystal.exe primitives_spec # we know the compiler is fresh; do not rebuild it here
 
@@ -164,48 +161,6 @@ jobs:
         run: make -f Makefile.win std_spec FLAGS="${{ matrix.opts.flags || '' }}"
         env:
           CRYSTAL_WORKERS: ${{ matrix.opts.workers || 1 }}
-
-  run-tests-with-interpreter:
-    name: Run tests with interpreter
-    runs-on: ${{ inputs.runs-on }}
-    needs: [build-release]
-    if: ${{ !cancelled() }}
-    steps:
-      - name: Disable CRLF line ending substitution
-        run: |
-          git config --global core.autocrlf false
-
-      - name: Download Crystal source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download Crystal executable
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: crystal-${{ inputs.arch }}-windows-msvc
-          path: build
-
-      - name: Set up environment
-        run: |
-          Add-Content $env:GITHUB_PATH "$(pwd)\build"
-          Add-Content $env:GITHUB_ENV "CRYSTAL_SPEC_COMPILER_BIN=$(pwd)\build\crystal.exe"
-          Add-Content $env:GITHUB_ENV "LLVM_VERSION=$env:INPUTS_LLVM_VERSION"
-          Add-Content $env:GITHUB_ENV "LLVM_TARGETS=$env:INPUTS_LLVM_TARGETS"
-          Add-Content $env:GITHUB_ENV "LLVM_LDFLAGS=$env:INPUTS_LLVM_LDFLAGS"
-        env:
-          INPUTS_LLVM_VERSION: ${{ inputs.llvm_version }}
-          INPUTS_LLVM_TARGETS: ${{ inputs.llvm_targets }}
-          INPUTS_LLVM_LDFLAGS: ${{ inputs.llvm_ldflags }}
-
-      - name: Build crystal-pu
-        run: make -f Makefile.win build\crystal-pu.exe O=build
-
-      - name: Run stdlib specs with interpreter
-        run: bin\crystal i spec\std_spec.cr
-
-      - name: Run primitives specs with interpreter
-        run: bin\crystal i spec\primitives_spec.cr
 
   build-installer:
     name: Build installer

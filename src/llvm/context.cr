@@ -9,7 +9,7 @@ module LLVM
   #
   # :nodoc:
   def self.forget_finalizer(object : Reference) : Nil
-    {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:interpreted) %}
+    {% unless flag?(:gc_none) || flag?(:wasm32) %}
       LibGC.register_finalizer_ignore_self(object.as(Void*), nil, nil, nil, nil)
     {% end %}
   end

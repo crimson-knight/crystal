@@ -40,7 +40,6 @@ class Crystal::Command
         docs                     generate documentation
         env                      print Crystal environment information
         eval                     eval code from args or standard input
-        i/interactive            starts interactive Crystal
         play                     starts Crystal playground server
         run (default)            build and run program
         spec                     build and run specs (in spec directory)
@@ -135,14 +134,9 @@ class Crystal::Command
     when command == "eval"
       options.shift
       eval
-    when command.in?("i", "interactive")
-      options.shift
-      {% if flag?(:without_interpreter) %}
-        STDERR.puts "Crystal was compiled without interpreter support"
-        exit 1
-      {% else %}
-        repl
-      {% end %}
+    when command.in?("i", "interactive", "interpret")
+      STDERR.puts "'crystal #{command}' has been removed: crystal-alpha has no interpreter; use 'crystal run FILE' to build and run a program"
+      exit 1
     when command == "run"
       options.shift
       run_command(single_file: false)

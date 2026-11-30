@@ -14,9 +14,6 @@ dependencies:
     github: icyleaf/markd
     # v0.6.0
     commit: 9db69c0aba807d6186903a0b5fcadc1450bc2be4
-  reply:
-    github: I3oris/reply
-    commit: 13f7eba083f138dd063c68b859c8e315f44fb523
   sanitize:
     github: straight-shoota/sanitize
     commit: 75c141b619c77956e88f557149566cd28876398b

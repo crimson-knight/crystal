@@ -205,7 +205,7 @@ describe Fiber::ExecutionContext::Runnables do
   end
 
   # interpreter doesn't support threads yet (#14287)
-  pending_interpreted describe: "thread safety" do
+  describe "thread safety" do
     it "stress test", tags: %w[slow] do
       n = 7
       increments = 7919
