@@ -15,11 +15,19 @@
   host tuning for a program that only runs where it is built, pass
   `--mcpu native`. The object and IR caches key on the effective CPU, so
   switching between the default and `--mcpu native` never reuses objects
-  built for the other.
+  built for the other. On x86-64 the floor is SSE3 rather than plain
+  x86-64: the statically linked collector from the agent-crystal keg carries
+  one SSE3 instruction (`movddup` in `GC_init_headers`); every x86-64
+  processor since about 2005 has it.
 - `String#valid_encoding?` (`Unicode.valid?`, which Regex runs on its
   haystack) picks a body compiled for BMI2 at run time on x86-64, so the
   portable default validates as fast as a host-tuned build on Intel
-  processors (35% faster than the baseline body on a Xeon 6975P).
+  processors (35% faster than the baseline body on a Xeon 6975P). The
+  interpreter (`crystal i`) always runs the baseline body. For benches and
+  tests, `-Dunicode_baseline_validation` forces the baseline body, alongside
+  `-Dberyl_portable_hashes`, `-Dberyl_portable_ciphers` and
+  `-Dbignum_generic_kernels`, which force the portable Beryl and BigNum
+  bodies.
 - `@[TargetFeature]` functions keep the features given with `--mattr` (and
   those a target always enables) in front of their own. Before, any
   `--mattr` kept such a function from inlining its callees; BigInt
