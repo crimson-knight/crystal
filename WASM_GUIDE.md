@@ -347,8 +347,9 @@ LLVM IR → WASM Object (.o)
     ▼  wasm-ld (links wasi-libc, libgc, libpcre2, etc.)
 Linked WASM Module (.wasm) — uses legacy exception handling format
     │
-    ▼  wasm-opt --spill-pointers --asyncify (Binaryen; one run, spill first;
-    │  --spill-pointers only with a collector)
+    ▼  wasm-opt --spill-pointers --optimize-level=N --asyncify (Binaryen; one
+    │  run, spill first; --spill-pointers only with a collector; _start, the
+    │  collector and wasi-libc's exit and stdio left uninstrumented)
 Asyncify-instrumented WASM — fiber switching enabled, pointers visible to the GC
     │
     ▼  wasm-merge (Binaryen)
@@ -365,6 +366,28 @@ Without fibers (`-Dfrontend_no_fibers`) the asyncify and wasm-merge steps are
 skipped, and the first run is `--spill-pointers` alone. The last pass uses
 the same level as the compiler (`--release` is `-O3`), so a release module
 gets a final `wasm-opt -O3`.
+
+**Which functions asyncify instruments.** Asyncify assumes any indirect call
+can switch fibers. Boehm GC's functions and wasi-libc's `exit` and stdio
+functions make indirect calls, and Crystal reaches `exit` from every
+allocation, so the compiler leaves them out of the instrumentation
+(`Crystal::Compiler.wasm_asyncify_removelist`); otherwise every function
+that allocates would be instrumented. The `--optimize-level` and
+`--shrink-level` settings give asyncify the build's level, at which it
+optimizes its own instrumentation; they run no pass ahead of
+`--spill-pointers`, which must see every pointer while it is still in a
+local.
+
+### Finalizers
+
+A finalizer runs inside the collector, which asyncify leaves uninstrumented,
+so on wasm32 a finalizer must not switch fibers. One that does (for example,
+one that waits on a `Mutex`, `Channel`, `sleep` or IO while another fiber is
+runnable) stops the program with exit status 1 and
+`FATAL: a finalizer tried to switch fibers` on stderr. The same holds for
+`exit` called inside a finalizer: the `at_exit` handlers run there, and
+`Log`'s handler switches fibers. Do that work after the finalizer instead,
+for example by queueing it for a fiber.
 
 **Why legacy EH then translate?** Binaryen's Asyncify pass doesn't yet support
 the new `try_table`/`exnref` instructions. The workaround is: compile with

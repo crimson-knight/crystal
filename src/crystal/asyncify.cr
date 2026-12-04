@@ -144,8 +144,9 @@ module Crystal::Asyncify
 
   @@finalizer_depth = 0
 
+  # :nodoc:
   # Runs a finalizer. The compiler leaves Boehm GC's functions out of the
-  # asyncify instrumentation (`Crystal::Compiler::WASM_ASYNCIFY_REMOVELIST`),
+  # asyncify instrumentation (`Crystal::Compiler.wasm_asyncify_removelist`),
   # and the collector calls finalizers from inside them, so a fiber switch
   # started by a finalizer could not unwind through the collector: it would
   # corrupt memory. `unwind` stops the program instead while one runs.

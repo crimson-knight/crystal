@@ -3,10 +3,11 @@
 # fibers. This program checks both halves:
 #
 # 1. finalizers that finish without waiting still run (it prints how many);
-# 2. a finalizer that waits on a Channel stops the program with exit status 1
-#    and a FATAL line on stderr, instead of corrupting memory.
+# 2. a finalizer that switches fibers (it waits on a Channel while another
+#    fiber is runnable) stops the program with exit status 1 and a FATAL line
+#    on stderr, instead of corrupting memory.
 #
-# Build: bin/crystal build spec/wasm32/finalizer_switch_guard.cr -o wasm32_finalizer_switch_guard.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+# Build: bin/crystal build spec/wasm32/finalizer_switch_guard.cr -o wasm32_finalizer_switch_guard.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt
 # Run:   wasmtime run -W exceptions=y wasm32_finalizer_switch_guard.wasm
 # Expect: exit status 1; stdout "finalizers that finish: <more than 0>";
 #         stderr starts with "FATAL: a finalizer tried to switch fibers".
@@ -57,6 +58,9 @@ puts "finalizers that finish: #{FinishingFinalizer.finished_count}"
 STDOUT.flush
 exit 2 if FinishingFinalizer.finished_count == 0
 
+# A second runnable fiber, so the waiting finalizer's Channel#receive switches
+# to it; with the main fiber alone the receive would wait forever instead.
+spawn { loop { Fiber.yield } }
 channel = Channel(Nil).new
 allocate_waiting_finalizers(1_000, channel)
 collect_and_churn

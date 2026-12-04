@@ -2836,9 +2836,9 @@ module Crystal
     # The functions asyncify leaves uninstrumented: `_start`, the asyncify
     # boundary (`src/crystal/system/wasi/main.cr`), the collector's functions
     # when the program links one, and wasi-libc's exit and stdio functions.
-    def self.wasm_asyncify_removelist(needs_pointer_spills : Bool) : Array(String)
+    def self.wasm_asyncify_removelist(links_a_collector : Bool) : Array(String)
       list_of_names = ["_start"]
-      list_of_names.concat(WASM_ASYNCIFY_REMOVELIST_COLLECTOR) if needs_pointer_spills
+      list_of_names.concat(WASM_ASYNCIFY_REMOVELIST_COLLECTOR) if links_a_collector
       list_of_names.concat(WASM_ASYNCIFY_REMOVELIST_C_LIBRARY)
       list_of_names
     end
@@ -2870,7 +2870,8 @@ module Crystal
         if options = wasm_optimize_level_options(optimization_mode)
           list_of_flags << options
         end
-        removelist = wasm_asyncify_removelist(needs_pointer_spills).join(',')
+        # A build spills pointers exactly when it links a collector (not -Dgc_none).
+        removelist = wasm_asyncify_removelist(links_a_collector: needs_pointer_spills).join(',')
         list_of_flags << "--asyncify" \
                          " #{Process.quote_posix("--pass-arg=asyncify-removelist@#{removelist}")}" \
                          " --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
