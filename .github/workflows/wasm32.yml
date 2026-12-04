@@ -147,7 +147,7 @@ jobs:
         run: wasmtime run -W exceptions=y wasm32_fiber_test.wasm
 
       # ── Finalizer switch guard (asyncify leaves the collector uninstrumented) ──
-      # These last two steps test the fork's wasm-opt pipeline only once this job
+      # The four steps below test the fork's wasm-opt pipeline only once this job
       # builds the fork's compiler; with the container's Crystal 1.21 alone they
       # build without it. Until then compiler_wasm_check.rb (AC8 evidence) runs them.
       - name: Build spec/wasm32/finalizer_switch_guard.cr
@@ -167,7 +167,7 @@ jobs:
           grep -q "finalizers that finish: [1-9]" guard.out
           grep -q "FATAL: a finalizer tried to switch fibers" guard.err
 
-      # ── GC roots across a collecting callee (no pass may run ahead of --spill-pointers) ──
+      # ── GC roots across a collecting callee (a smoke check; the flag spec pins the pass order) ──
       - name: Build spec/wasm32/gc_root_across_collect.cr (release)
         run: bin/crystal build spec/wasm32/gc_root_across_collect.cr -o wasm32_gc_root_across_collect.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt --release
         env:

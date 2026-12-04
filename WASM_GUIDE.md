@@ -387,9 +387,11 @@ runnable) stops the program with exit status 1 and
 `FATAL: a finalizer tried to switch fibers` on stderr. The same holds for
 `exit` called inside a finalizer: the `at_exit` handlers run there, and
 `Log`'s handler switches fibers. Do that work after the finalizer instead,
-with a step that cannot wait: push it onto an `Array` that a fiber drains, or
-`spawn` a fiber to do it. A `Channel#send` that has to wait switches fibers
-too.
+with a step that cannot wait: `spawn` a fiber to do it (`spawn` queues the
+fiber and does not switch). A `Channel#send` that has to wait switches fibers
+too, and a finalizer must not add to a container that other code also grows
+(an `Array` grows by reallocating, and a collection can run in the middle of
+that).
 
 **Why legacy EH then translate?** Binaryen's Asyncify pass doesn't yet support
 the new `try_table`/`exnref` instructions. The workaround is: compile with
