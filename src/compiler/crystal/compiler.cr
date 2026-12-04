@@ -2812,7 +2812,8 @@ module Crystal
     # (collection callbacks, finalizers, `atexit` handlers, stdio's write and
     # read functions), and asyncify must assume an indirect call can switch
     # fibers, so without this list it instruments every function that can reach
-    # one: every function that allocates, which is most of a program. None of
+    # one: every function that allocates, which is most of a program (Crystal
+    # calls `GC.oom`, and so `exit`, when an allocation fails). None of
     # them can switch fibers: the collector calls back into Crystal
     # (`GC.before_collect`, the start callback, finalizers) holding its lock,
     # where a switch could never work, and Crystal registers no C `atexit`
