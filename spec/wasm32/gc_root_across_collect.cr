@@ -1,9 +1,10 @@
-# A caller holds a fresh allocation only in an expression while a callee
-# collects and allocates. `--spill-pointers` keeps such a pointer visible to
-# the collector only while it sits in a local, so this program fails (wrong
-# contents, or a trap) if a later change runs an optimization pass ahead of
-# the spill and moves the pointer out of its local. Build it with --release,
-# which goes through the asyncify level settings and the final -O3.
+# A smoke check that a fresh allocation held only across a callee that
+# collects and allocates keeps its contents in a --release build, which goes
+# through the asyncify level settings and the final -O3. It is a weak
+# detector: in review 3's negative control it failed 1 time in 2,000 with no
+# `--spill-pointers` at all, and not at all with an `-O3` pass put ahead of the
+# spill. What keeps that order is the flag spec in
+# spec/compiler/compiler_spec.cr, which pins the exact wasm-opt arguments.
 #
 # Build: bin/crystal build spec/wasm32/gc_root_across_collect.cr -o wasm32_gc_root_across_collect.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt --release
 # Run:   wasmtime run -W exceptions=y wasm32_gc_root_across_collect.wasm

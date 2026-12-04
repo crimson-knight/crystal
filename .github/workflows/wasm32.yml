@@ -147,6 +147,9 @@ jobs:
         run: wasmtime run -W exceptions=y wasm32_fiber_test.wasm
 
       # ── Finalizer switch guard (asyncify leaves the collector uninstrumented) ──
+      # These last two steps test the fork's wasm-opt pipeline only once this job
+      # builds the fork's compiler; with the container's Crystal 1.21 alone they
+      # build without it. Until then compiler_wasm_check.rb (AC8 evidence) runs them.
       - name: Build spec/wasm32/finalizer_switch_guard.cr
         run: bin/crystal build spec/wasm32/finalizer_switch_guard.cr -o wasm32_finalizer_switch_guard.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt
         env:
