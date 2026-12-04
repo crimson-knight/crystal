@@ -138,7 +138,7 @@ class LLVM::Module
   #
   # The island holds every defined function whose name, after an optional
   # leading `*` or `~`, starts with one of the prefixes (such as
-  # `"Regex::Mica::"`), and every function that only island functions call.
+  # `"Crystal::Mica::"`), and every function that only island functions call.
   # Each module also gets `available_externally` copies of the small
   # functions (at most *import_instruction_limit* instructions, followed
   # *import_depth* levels deep) it calls in the other, and the island copies

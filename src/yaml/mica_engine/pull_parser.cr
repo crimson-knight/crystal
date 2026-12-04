@@ -1,4 +1,4 @@
-require "../mica/yaml"
+require "crystal/mica/yaml"
 
 # :nodoc:
 module YAML::MicaEngine
@@ -7,7 +7,7 @@ module YAML::MicaEngine
   LIBYAML_VERSION = {0, 2, 5}
 
   # :nodoc:
-  def self.scalar_style(style : Mica::YAML::ScalarStyle) : ::YAML::ScalarStyle
+  def self.scalar_style(style : Crystal::Mica::YAML::ScalarStyle) : ::YAML::ScalarStyle
     ::YAML::ScalarStyle.new(style.value)
   end
 end
@@ -53,8 +53,8 @@ class YAML::PullParser
   # reached.
   property alias_anchor_multiplier = 10
 
-  @parser : Mica::YAML::PullParser?
-  @failure : Mica::Error?
+  @parser : Crystal::Mica::YAML::PullParser?
+  @failure : Crystal::Mica::Error?
 
   def initialize(@content : String | IO)
     @closed = false
@@ -68,11 +68,11 @@ class YAML::PullParser
 
     begin
       # Mica reads the stream start event when it is created.
-      parser = Mica::YAML::PullParser.new(content, limits: Mica::YAML::ParseLimits::LIBYAML, timeout: nil,
-        dialect: Mica::YAML::Dialect::LibYAML)
+      parser = Crystal::Mica::YAML::PullParser.new(content, limits: Crystal::Mica::YAML::ParseLimits::LIBYAML, timeout: nil,
+        dialect: Crystal::Mica::YAML::Dialect::LibYAML)
       @parser = parser
       @kind = EventKind.new(parser.kind.value)
-    rescue error : Mica::Error
+    rescue error : Crystal::Mica::Error
       @failure = error
       raise_failure(error)
     end
@@ -142,7 +142,7 @@ class YAML::PullParser
 
     begin
       @kind = EventKind.new(parser.read_next.value)
-    rescue error : Mica::Error
+    rescue error : Crystal::Mica::Error
       @failure = error
       @kind = EventKind::NONE
       raise_failure(error)
@@ -341,15 +341,15 @@ class YAML::PullParser
   # problem with its mark, and the context with its mark when there is one.
   # An input error (invalid UTF-8, a control character) has no mark in
   # libyaml, so it reports line 1, column 1.
-  private def raise_failure(error : Mica::Error) : NoReturn
-    if error.is_a?(Mica::YAML::SyntaxError)
+  private def raise_failure(error : Crystal::Mica::Error) : NoReturn
+    if error.is_a?(Crystal::Mica::YAML::SyntaxError)
       context = error.context
       context_position = error.context_position
       if context && context_position
         context_info = {context, context_position.line, context_position.column}
       end
       raise error.detail, error.line_number, error.column_number, context_info
-    elsif error.is_a?(Mica::ParseError)
+    elsif error.is_a?(Crystal::Mica::ParseError)
       raise error.detail, 1, 1
     else
       raise error.message.to_s, 1, 1

@@ -1,3 +1,4 @@
+require "./version"
 require "./deflate"
 
 # gzip streams (RFC 1952): one or more members, each a header, DEFLATE

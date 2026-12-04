@@ -1,3 +1,4 @@
+require "./version"
 require "./deflate"
 
 # zlib streams (RFC 1950): a two-byte header, DEFLATE data and an Adler-32

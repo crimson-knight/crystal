@@ -1,4 +1,4 @@
-require "regex/mica/regex"
+require "crystal/mica/regex"
 
 module Crystal
   # :nodoc:
@@ -17,18 +17,18 @@ module Crystal
     # or nil. When *filename* (the literal's file) lives in a shard, the
     # message names the shard and how to upgrade it.
     def self.error?(source : String, options : Regex::CompileOptions, filename : String? = nil) : String?
-      Regex::Mica::Regex::Syntax.check(source, dialect: :crystal,
-        compile_limits: Regex::Mica::Regex::CompileLimits::TRUSTED_PATTERN,
+      Crystal::Mica::Regex::Syntax.check(source, dialect: :crystal,
+        compile_limits: Crystal::Mica::Regex::CompileLimits::TRUSTED_PATTERN,
         options: mica_options(options))
       nil
-    rescue error : Regex::Mica::Regex::UnsupportedConstructError
+    rescue error : Crystal::Mica::Regex::UnsupportedConstructError
       unsupported = "#{error.construct} (at #{error.byte_offset}) is not supported."
       if shard_file = shard_file?(filename)
         "#{unsupported} #{shard_advice(shard_file)}"
       else
         "#{unsupported} Build with -Duse_pcre2 to run this pattern on PCRE2. See doc/regex_mica.md for rewrites."
       end
-    rescue error : Regex::Mica::ParseError
+    rescue error : Crystal::Mica::ParseError
       detail = "#{error.detail} at #{error.byte_offset}"
       if shard_file = shard_file?(filename)
         "#{detail}. #{shard_advice(shard_file)}"
@@ -60,13 +60,13 @@ module Crystal
       "or build with -Duse_pcre2 to run this pattern on PCRE2. See doc/regex_mica.md for rewrites."
     end
 
-    private def self.mica_options(options : Regex::CompileOptions) : Regex::Mica::Regex::CompileOptions
-      flags = Regex::Mica::Regex::CompileOptions::None
-      flags |= Regex::Mica::Regex::CompileOptions::IgnoreCase if options.ignore_case?
+    private def self.mica_options(options : Regex::CompileOptions) : Crystal::Mica::Regex::CompileOptions
+      flags = Crystal::Mica::Regex::CompileOptions::None
+      flags |= Crystal::Mica::Regex::CompileOptions::IgnoreCase if options.ignore_case?
       if options.multiline?
-        flags |= Regex::Mica::Regex::CompileOptions::Multiline | Regex::Mica::Regex::CompileOptions::DotAll
+        flags |= Crystal::Mica::Regex::CompileOptions::Multiline | Crystal::Mica::Regex::CompileOptions::DotAll
       end
-      flags |= Regex::Mica::Regex::CompileOptions::Extended if options.extended?
+      flags |= Crystal::Mica::Regex::CompileOptions::Extended if options.extended?
       flags
     end
   end

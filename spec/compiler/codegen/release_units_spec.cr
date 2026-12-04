@@ -86,7 +86,7 @@ private ISLAND_PROGRAM_OUTPUT = <<-OUTPUT
 # class variables, a mutable constant, string literals, thread-local
 # storage, blocks and an exception raised in the island.
 private ISLAND_BOUNDARY_PROGRAM = <<-'CRYSTAL'
-  module Regex::Mica::BoundaryProbe
+  module Crystal::Mica::BoundaryProbe
     @@counter = 0
     TABLE = [1, 2, 3]
     @[ThreadLocal]
@@ -143,19 +143,19 @@ private ISLAND_BOUNDARY_PROGRAM = <<-'CRYSTAL'
     end
   end
 
-  3.times { Regex::Mica::BoundaryProbe.bump }
-  puts Regex::Mica::BoundaryProbe.counter
-  Regex::Mica::BoundaryProbe.grow_table
-  puts Regex::Mica::BoundaryProbe::TABLE.inspect
-  puts Regex::Mica::BoundaryProbe::TABLE.object_id == Regex::Mica::BoundaryProbe.table_id
-  puts Regex::Mica::BoundaryProbe.literal.object_id == "island-literal".object_id
-  puts Regex::Mica::BoundaryProbe.next_thread_counter, Regex::Mica::BoundaryProbe.next_thread_counter
-  Regex::Mica::BoundaryProbe.hit_program_side
+  3.times { Crystal::Mica::BoundaryProbe.bump }
+  puts Crystal::Mica::BoundaryProbe.counter
+  Crystal::Mica::BoundaryProbe.grow_table
+  puts Crystal::Mica::BoundaryProbe::TABLE.inspect
+  puts Crystal::Mica::BoundaryProbe::TABLE.object_id == Crystal::Mica::BoundaryProbe.table_id
+  puts Crystal::Mica::BoundaryProbe.literal.object_id == "island-literal".object_id
+  puts Crystal::Mica::BoundaryProbe.next_thread_counter, Crystal::Mica::BoundaryProbe.next_thread_counter
+  Crystal::Mica::BoundaryProbe.hit_program_side
   ProgramSide.hit
   puts ProgramSide.hits
-  puts Regex::Mica::BoundaryProbe.call_back { ProgramSide.hits * 10 }
+  puts Crystal::Mica::BoundaryProbe.call_back { ProgramSide.hits * 10 }
   begin
-    Regex::Mica::BoundaryProbe.raise_above_two(3)
+    Crystal::Mica::BoundaryProbe.raise_above_two(3)
   rescue error
     puts error.message
     puts error.backtrace.any?(&.includes?("raise_above_two"))
@@ -496,7 +496,7 @@ describe "Compiler#release_islands?" do
 
       list_of_islands_functions = function_symbol_names(nm, islands_executable).select { |name| name.includes?("::") || name.includes?("#") }
       list_of_whole_functions = function_symbol_names(nm, whole_executable).select { |name| name.includes?("::") || name.includes?("#") }
-      list_of_islands_functions.any?(&.includes?("Regex::Mica::")).should be_true
+      list_of_islands_functions.any?(&.includes?("Crystal::Mica::Regex::")).should be_true
       # The boundary keeps some small functions from being inlined and
       # removed on both sides, so the island build defines a few more; only
       # a few functions of the whole-module build are inlined away instead.
@@ -906,7 +906,7 @@ describe "Compiler#release_partitions?" do
 
       list_of_partitioned_functions = function_symbol_names(nm, partitioned_executable).select { |name| name.includes?("::") || name.includes?("#") }
       list_of_whole_functions = function_symbol_names(nm, whole_executable).select { |name| name.includes?("::") || name.includes?("#") }
-      list_of_partitioned_functions.any?(&.includes?("Regex::Mica::")).should be_true
+      list_of_partitioned_functions.any?(&.includes?("Crystal::Mica::Regex::")).should be_true
       # Calls across partitions keep some functions from being inlined and
       # removed, so the partitioned build defines more, and the inliner of a
       # smaller module inlines away some that the whole module keeps. How many

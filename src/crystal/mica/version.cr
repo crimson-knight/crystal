@@ -2,6 +2,11 @@
 
 # :nodoc:
 module Crystal::Mica
-  VERSION = "0.2.0"
-  COMMIT  = "ff889342c9d8ccee974096cf52236c6392cf0576"
+  VERSION = "0.3.0"
+  TAG     = "v0.4.0"
+  COMMIT  = "8860ece611a77ac53f4bb93f0f5a05d5bd5e9137"
+end
+
+# :nodoc:
+module Crystal::Mica::Core
 end
