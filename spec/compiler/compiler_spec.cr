@@ -95,27 +95,87 @@ describe "Compiler" do
   end
 end
 
-# The asyncify flags of a wasm32 build with fibers; `_start` stays uninstrumented.
-private ASYNCIFY_FLAGS = "--asyncify --pass-arg=asyncify-removelist@_start --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
+# The functions a wasm32 build leaves out of asyncify, with and without a collector.
+private REMOVELIST_WITH_COLLECTOR = "_start,GC_*,alloc_mark_stack,block_unmap_inner," \
+                                    "__funcs_on_exit,__stdio_exit,__uflow,__toread,__fwritex,fwrite,vfprintf"
+private REMOVELIST_WITHOUT_COLLECTOR = "_start,__funcs_on_exit,__stdio_exit,__uflow,__toread,__fwritex,fwrite,vfprintf"
 
-describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
-  it "spills pointers before asyncify in a build with fibers and a collector" do
-    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true)
-      .should eq("--spill-pointers #{ASYNCIFY_FLAGS}")
+# The asyncify flags of a wasm32 build with fibers, for one removelist. The
+# removelist is shell-quoted when it needs it (`GC_*` is a glob).
+private def asyncify_flags(removelist : String) : String
+  "--asyncify #{Process.quote_posix("--pass-arg=asyncify-removelist@#{removelist}")} " \
+  "--pass-arg=asyncify-imports@env.crystal_asyncify_switch"
+end
+
+describe "Crystal::Compiler.wasm_asyncify_removelist" do
+  it "leaves _start, the collector and wasi-libc's exit and stdio out of asyncify" do
+    Crystal::Compiler.wasm_asyncify_removelist(links_a_collector: true).should eq(%w[
+      _start
+      GC_* alloc_mark_stack block_unmap_inner
+      __funcs_on_exit __stdio_exit __uflow __toread __fwritex fwrite vfprintf
+    ])
   end
 
-  it "spills pointers without fibers" do
-    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: true)
+  it "names no collector function in a build without one (-Dgc_none)" do
+    Crystal::Compiler.wasm_asyncify_removelist(links_a_collector: false).should eq(%w[
+      _start
+      __funcs_on_exit __stdio_exit __uflow __toread __fwritex fwrite vfprintf
+    ])
+  end
+end
+
+describe "Crystal::Compiler.wasm_optimize_level_options" do
+  it "matches each optimization mode to Binaryen's level and shrink settings" do
+    {
+      Crystal::Compiler::OptimizationMode::O0 => nil,
+      Crystal::Compiler::OptimizationMode::O1 => "--optimize-level=1 --shrink-level=0",
+      Crystal::Compiler::OptimizationMode::O2 => "--optimize-level=2 --shrink-level=0",
+      Crystal::Compiler::OptimizationMode::O3 => "--optimize-level=3 --shrink-level=0",
+      Crystal::Compiler::OptimizationMode::Os => "--optimize-level=2 --shrink-level=1",
+      Crystal::Compiler::OptimizationMode::Oz => "--optimize-level=2 --shrink-level=2",
+    }.each do |mode, options|
+      Crystal::Compiler.wasm_optimize_level_options(mode).should eq(options)
+    end
+  end
+end
+
+describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
+  it "shell-quotes the removelist only when it holds the GC_* glob" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O0)
+      .to_s.should contain("'--pass-arg=asyncify-removelist@_start,GC_*,")
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: false,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O0)
+      .to_s.should_not contain("'")
+  end
+
+  it "spills pointers before asyncify in a build with fibers and a collector" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O0)
+      .should eq("--spill-pointers #{asyncify_flags(REMOVELIST_WITH_COLLECTOR)}")
+  end
+
+  it "gives asyncify the build's optimization level as a setting, with no pass ahead of the spill" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O3)
+      .should eq("--spill-pointers --optimize-level=3 --shrink-level=0 #{asyncify_flags(REMOVELIST_WITH_COLLECTOR)}")
+  end
+
+  it "spills pointers without fibers, with no level (no asyncify to read it)" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O3)
       .should eq("--spill-pointers")
   end
 
-  it "runs only asyncify with -Dgc_none" do
-    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: false)
-      .should eq(ASYNCIFY_FLAGS)
+  it "runs only asyncify with -Dgc_none, naming no collector function" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: false,
+      optimization_mode: Crystal::Compiler::OptimizationMode::Oz)
+      .should eq("--optimize-level=2 --shrink-level=2 #{asyncify_flags(REMOVELIST_WITHOUT_COLLECTOR)}")
   end
 
   it "runs neither without fibers and with -Dgc_none" do
-    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: false).should be_nil
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: false,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O3).should be_nil
   end
 end
 

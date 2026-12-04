@@ -2,6 +2,21 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **wasm32 programs run about twice as fast where they allocate.** Asyncify
+  (the pass that lets fibers switch) assumes any indirect call can switch
+  fibers, and Boehm GC and wasi-libc's exit and stdio functions make indirect
+  calls, so every function that allocates was instrumented. The compiler now
+  leaves those C functions out (`Crystal::Compiler.wasm_asyncify_removelist`)
+  and passes the build's optimization level to asyncify as a setting
+  (`--optimize-level`, `--shrink-level`), so it optimizes its own
+  instrumentation. On the Amber codec benchmark in Chrome on an Apple M4,
+  JSON went from 2.5-5.4 times its native arm64 time to 1.0-2.2 times, and
+  CBOR from 2.5-3.2 to 1.2-1.7. A finalizer now runs inside the uninstrumented
+  collector, so on wasm32 a finalizer that switches fibers (for example, one
+  that waits on a `Mutex`, `Channel`, `sleep` or IO while another fiber is
+  runnable) stops the program with a FATAL message; see WASM_GUIDE.md,
+  "Finalizers".
+
 - The interpreter is removed. `crystal i`, `crystal interactive` and
   `crystal interpret` print one line saying so, point to `crystal run`, and
   exit with status 1. The compiler no longer carries the interpreter or its

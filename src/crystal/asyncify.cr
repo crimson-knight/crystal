@@ -142,11 +142,34 @@ module Crystal::Asyncify
     fiber.@context.asyncify_data.value.current_location.null?
   end
 
+  @@finalizer_depth = 0
+
+  # :nodoc:
+  # Runs a finalizer. The compiler leaves Boehm GC's functions out of the
+  # asyncify instrumentation (`Crystal::Compiler.wasm_asyncify_removelist`),
+  # and the collector calls finalizers from inside them, so a fiber switch
+  # started by a finalizer could not unwind through the collector: it would
+  # corrupt memory. `unwind` stops the program instead while one runs.
+  def self.run_finalizer(& : ->) : Nil
+    @@finalizer_depth += 1
+    begin
+      yield
+    ensure
+      @@finalizer_depth -= 1
+    end
+  end
+
   # Trigger an unwind (suspend the current fiber) via the helper module.
   # The helper's crystal_asyncify_switch is NOT asyncified (it's merged
   # after the asyncify pass), so during rewind it correctly calls
   # asyncify_stop_rewind instead of asyncify_start_unwind.
   def self.unwind(*, unwind_data : LibAsyncify::Data*, target_fiber : Fiber) : Nil
+    if @@finalizer_depth > 0
+      message = "FATAL: a finalizer tried to switch fibers (it waited on a Mutex, Channel, sleep or IO); " \
+                "on wasm32 a finalizer must finish without waiting\n"
+      LibC.write(2, message.to_unsafe, message.bytesize)
+      LibC.exit(1)
+    end
     @@next_fiber = target_fiber
     @@state = State::Unwinding
     LibCrystalAsyncify.crystal_asyncify_switch(unwind_data.as(Void*))

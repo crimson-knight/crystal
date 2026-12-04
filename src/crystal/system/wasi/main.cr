@@ -27,8 +27,9 @@ end
     LibWasi.proc_exit(status) if status != 0
   end
 {% else %}
-  # IMPORTANT: _start is excluded from asyncify instrumentation via
-  # --pass-arg=asyncify-removelist@_start in the wasm-opt pass. This makes
+  # IMPORTANT: _start is excluded from asyncify instrumentation by the
+  # compiler's asyncify removelist (`Crystal::Compiler.wasm_asyncify_removelist`
+  # in src/compiler/crystal/compiler.cr). This makes
   # it the "asyncify boundary". When asyncified code unwinds during a fiber
   # switch, all asyncified functions save their state and return, and
   # control returns here. _start manages the unwind/rewind cycle.
