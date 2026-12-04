@@ -95,8 +95,12 @@ describe "Compiler" do
   end
 end
 
-# The asyncify flags of a wasm32 build with fibers; `_start` stays uninstrumented.
-private ASYNCIFY_FLAGS = "--asyncify --pass-arg=asyncify-removelist@_start --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
+# The asyncify flags of a wasm32 build with fibers; `_start` and the C
+# runtime's collector, exit and stdio functions stay uninstrumented.
+private ASYNCIFY_FLAGS = "--asyncify " \
+                         "--pass-arg=asyncify-removelist@_start,GC_*,alloc_mark_stack,block_unmap_inner," \
+                         "__funcs_on_exit,__stdio_exit,__uflow,__toread,__fwritex,fwrite,vfprintf " \
+                         "--pass-arg=asyncify-imports@env.crystal_asyncify_switch"
 
 describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
   it "spills pointers before asyncify in a build with fibers and a collector" do
@@ -116,6 +120,25 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
 
   it "runs neither without fibers and with -Dgc_none" do
     Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: false).should be_nil
+  end
+
+  it "optimizes at the build's level before both passes, so asyncify optimizes its instrumentation" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O3)
+      .should eq("-O3 --spill-pointers #{ASYNCIFY_FLAGS}")
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: true,
+      optimization_mode: Crystal::Compiler::OptimizationMode::Os)
+      .should eq("-Os --spill-pointers")
+  end
+
+  it "adds no optimization level when neither pass runs" do
+    Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: true, needs_pointer_spills: false,
+      optimization_mode: Crystal::Compiler::OptimizationMode::O3).should be_nil
+  end
+
+  it "leaves the collector and the C runtime's indirect callers out of asyncify" do
+    Crystal::Compiler::WASM_ASYNCIFY_REMOVELIST.should contain("_start")
+    Crystal::Compiler::WASM_ASYNCIFY_REMOVELIST.should contain("GC_*")
   end
 end
 

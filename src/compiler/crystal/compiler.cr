@@ -2794,7 +2794,7 @@ module Crystal
                              skip_fibers : Bool, needs_pointer_spills : Bool) : Nil
       quoted = Process.quote_posix(output_filename)
 
-      if pass_flags = Compiler.wasm_spill_and_asyncify_flags(skip_fibers, needs_pointer_spills)
+      if pass_flags = Compiler.wasm_spill_and_asyncify_flags(skip_fibers, needs_pointer_spills, optimization_mode)
         run_wasm_opt_pass(quoted, pass_flags, "spill-pointers and asyncify")
       end
       run_wasm_merge(output_filename) unless skip_fibers
@@ -2806,21 +2806,48 @@ module Crystal
       end
     end
 
+    # The functions asyncify leaves uninstrumented: `_start`, the boundary, and
+    # the C runtime's Boehm GC (`GC_*`, `alloc_mark_stack`, `block_unmap_inner`)
+    # and wasi-libc exit and stdio paths. Each of those makes indirect calls
+    # (collection callbacks, finalizers, `atexit` handlers, stdio's write and
+    # read functions), and asyncify must assume an indirect call can switch
+    # fibers, so without this list it instruments every function that can reach
+    # one: every function that allocates, which is most of a program. None of
+    # them can switch fibers: the collector calls back into Crystal
+    # (`GC.before_collect`, the start callback, finalizers) holding its lock,
+    # where a switch could never work, and Crystal registers no C `atexit`
+    # handler. Crystal's own indirect calls (procs) stay instrumented.
+    WASM_ASYNCIFY_REMOVELIST = %w[
+      _start GC_* alloc_mark_stack block_unmap_inner
+      __funcs_on_exit __stdio_exit __uflow __toread __fwritex fwrite vfprintf
+    ]
+
     # The `wasm-opt` flags of steps 1 and 2 of the wasm32 post-link step, or
     # `nil` when neither runs. Both passes go to one `wasm-opt` run because
     # asyncify finds `_start` by its name, and `wasm-opt` drops the name
     # section when it writes a module, so a separate spill run before it
     # would hide `_start` and asyncify would instrument the boundary too.
-    def self.wasm_spill_and_asyncify_flags(skip_fibers : Bool, needs_pointer_spills : Bool) : String?
+    #
+    # Outside `-O0` the run starts with the optimization level (`-O3` for
+    # `--release`). That optimizes the linked module before the two passes, so
+    # they spill and save fewer locals, and it sets the level at which asyncify
+    # optimizes its own instrumentation; without a level asyncify leaves that
+    # unoptimized, and step 5 recovers only part of it.
+    def self.wasm_spill_and_asyncify_flags(skip_fibers : Bool, needs_pointer_spills : Bool,
+                                           optimization_mode : OptimizationMode = OptimizationMode::O0) : String?
       list_of_flags = [] of String
       list_of_flags << "--spill-pointers" if needs_pointer_spills
       unless skip_fibers
-        # _start is the asyncify boundary, so it stays uninstrumented.
         list_of_flags << "--asyncify" \
-                         " --pass-arg=asyncify-removelist@_start" \
+                         " --pass-arg=asyncify-removelist@#{WASM_ASYNCIFY_REMOVELIST.join(',')}" \
                          " --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
       end
-      list_of_flags.join(' ').presence
+      return nil if list_of_flags.empty?
+
+      if level = wasm_opt_level(optimization_mode)
+        list_of_flags.unshift(level)
+      end
+      list_of_flags.join(' ')
     end
 
     # The `wasm-opt` optimization flag that matches *optimization_mode*, or
