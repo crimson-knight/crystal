@@ -386,12 +386,14 @@ one that waits on a `Mutex`, `Channel`, `sleep` or IO while another fiber is
 runnable) stops the program with exit status 1 and
 `FATAL: a finalizer tried to switch fibers` on stderr. The same holds for
 `exit` called inside a finalizer: the `at_exit` handlers run there, and
-`Log`'s handler switches fibers. Do that work after the finalizer instead,
-with a step that cannot wait: `spawn` a fiber to do it (`spawn` queues the
-fiber and does not switch). A `Channel#send` that has to wait switches fibers
-too, and a finalizer must not add to a container that other code also grows
-(an `Array` grows by reallocating, and a collection can run in the middle of
-that).
+`Log`'s handler switches fibers. Keep a finalizer to releasing what its
+object owns (closing a handle, freeing memory it allocated by hand). For any
+other work, set an `Atomic` flag, or write to a slot allocated before the
+program needs it, and let a fiber started at program start check it. A
+finalizer runs in the middle of an allocation, so it must not add to anything
+that other code also grows: an `Array`, a `Channel`, and `spawn` itself (which
+adds to the scheduler's queue and takes a stack from the stack pool). A
+`Channel#send` that has to wait also switches fibers.
 
 **Why legacy EH then translate?** Binaryen's Asyncify pass doesn't yet support
 the new `try_table`/`exnref` instructions. The workaround is: compile with
