@@ -1,0 +1,61 @@
+name: Vendored Sources
+
+# Regenerates the standard library's copies of Mica (src/crystal/mica/) and
+# Beryl (src/crystal/vendor/) from the tags their manifests name, and fails
+# when a committed file differs from the tagged release. The scripts verify
+# that each tag is its pinned tag object, resolves to its pinned commit and
+# tree, and that its release tarball (`git archive --format=tar.gz
+# --prefix=NAME-VERSION/`) has the pinned sha256.
+
+on:
+  push:
+    paths:
+      - 'src/crystal/mica/**'
+      - 'src/crystal/vendor/**'
+      - 'scripts/vendor_crystal_mica.cr'
+      - 'scripts/vendor_beryl.rb'
+      - '.github/workflows/vendored-sources.yml'
+  pull_request:
+    paths:
+      - 'src/crystal/mica/**'
+      - 'src/crystal/vendor/**'
+      - 'scripts/vendor_crystal_mica.cr'
+      - 'scripts/vendor_beryl.rb'
+      - '.github/workflows/vendored-sources.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mica:
+    runs-on: ubuntu-latest
+    name: "Mica matches its tag"
+    container: crystallang/crystal:1.21.0-alpine@sha256:82ed00e2f1d0d45267c76e45def3c97e4c2ef20bf8005067ab0124a393f610fc
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare src/crystal/mica/ with the tag in its manifest
+        run: |
+          tag="$(sed -n 's/^  "tag": "\(.*\)",$/\1/p' src/crystal/mica/VENDORED.json)"
+          crystal run scripts/vendor_crystal_mica.cr -- --tag "$tag" --check
+
+  beryl:
+    runs-on: ubuntu-latest
+    name: "Beryl matches its tag"
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare src/crystal/vendor/ with the tag in its manifest
+        run: |
+          tag="$(sed -n 's/^  "tag": "\(.*\)",$/\1/p' src/crystal/vendor/BERYL_VENDORED.json)"
+          /usr/bin/ruby scripts/vendor_beryl.rb --tag "$tag" --check

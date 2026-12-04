@@ -1,4 +1,4 @@
-require "../mica/yaml"
+require "crystal/mica/yaml"
 
 # A YAML builder generates valid YAML.
 #
@@ -52,7 +52,7 @@ class YAML::Builder
 
   # Creates a `YAML::Builder` that will write to the given `IO`.
   def initialize(@io : IO)
-    @emitter = Mica::YAML::Emitter.new(TextOutput.new(@io))
+    @emitter = Crystal::Mica::YAML::Emitter.new(TextOutput.new(@io))
     @closed = false
     @nesting = 0
   end
@@ -109,14 +109,14 @@ class YAML::Builder
     string = value.to_s
     implicit = tag.nil?
     emit("scalar") do
-      @emitter.scalar(string, anchor, tag, implicit, implicit, Mica::YAML::ScalarStyle.new(style.value))
+      @emitter.scalar(string, anchor, tag, implicit, implicit, Crystal::Mica::YAML::ScalarStyle.new(style.value))
     end
   end
 
   # Starts a sequence.
   def start_sequence(anchor : String? = nil, tag : String? = nil, style : YAML::SequenceStyle = YAML::SequenceStyle::ANY) : Nil
     emit("sequence_start") do
-      @emitter.sequence_start(anchor, tag, tag.nil?, Mica::YAML::SequenceStyle.new(style.value))
+      @emitter.sequence_start(anchor, tag, tag.nil?, Crystal::Mica::YAML::SequenceStyle.new(style.value))
     end
     increase_nesting
   end
@@ -136,7 +136,7 @@ class YAML::Builder
   # Starts a mapping.
   def start_mapping(anchor : String? = nil, tag : String? = nil, style : YAML::MappingStyle = YAML::MappingStyle::ANY) : Nil
     emit("mapping_start") do
-      @emitter.mapping_start(anchor, tag, tag.nil?, Mica::YAML::MappingStyle.new(style.value))
+      @emitter.mapping_start(anchor, tag, tag.nil?, Crystal::Mica::YAML::MappingStyle.new(style.value))
     end
     increase_nesting
   end
@@ -205,7 +205,7 @@ class YAML::Builder
 
   private def emit(event_name : String, &) : Nil
     yield
-  rescue error : Mica::YAML::EmitError
+  rescue error : Crystal::Mica::YAML::EmitError
     raise YAML::Error.new("Error emitting #{event_name}: #{error.message}")
   end
 

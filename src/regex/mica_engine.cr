@@ -1,4 +1,4 @@
-require "./mica/regex"
+require "crystal/mica/regex"
 
 # :nodoc:
 #
@@ -12,17 +12,17 @@ module Regex::MicaEngine
   # Compile limits for every pattern: Crystal programs compile patterns they
   # wrote, so the trusted preset applies (64 KiB of pattern, a million
   # program states).
-  COMPILE_LIMITS = Regex::Mica::Regex::CompileLimits::TRUSTED_PATTERN
+  COMPILE_LIMITS = Crystal::Mica::Regex::CompileLimits::TRUSTED_PATTERN
 
   # Search limits for every match: the allowance grows with the haystack and
   # the program, up to 10^9 operations per call. Running out raises
   # `Regex::Error`, as PCRE2's match limit does.
-  SEARCH_LIMITS = Regex::Mica::Regex::SearchLimits::TRUSTED_INPUT
+  SEARCH_LIMITS = Crystal::Mica::Regex::SearchLimits::TRUSTED_INPUT
 
-  @expression : Regex::Mica::Regex::Expression
+  @expression : Crystal::Mica::Regex::Expression
 
   def self.version : String
-    "Mica #{Regex::Mica::VERSION} (PCRE2 #{DIALECT_VERSION.join('.')} dialect)"
+    "Mica #{Crystal::Mica::VERSION} (PCRE2 #{DIALECT_VERSION.join('.')} dialect)"
   end
 
   # Mica reads patterns as PCRE2 10.49 does, so feature checks written
@@ -42,7 +42,7 @@ module Regex::MicaEngine
   # How many compiled expressions `cached_expression` keeps.
   EXPRESSION_CACHE_CAPACITY = 256
 
-  @@expression_cache = Hash({String, Regex::Mica::Regex::CompileOptions}, Regex::Mica::Regex::Expression).new
+  @@expression_cache = Hash({String, Crystal::Mica::Regex::CompileOptions}, Crystal::Mica::Regex::Expression).new
   @@expression_cache_lock = Thread::Mutex.new
 
   # Returns the compiled expression for *source* and *options*, compiling it
@@ -54,7 +54,7 @@ module Regex::MicaEngine
   # immutable and safe to share between fibers and threads, so `Regex`
   # values with the same source and options share one. The cache holds
   # the most recent `EXPRESSION_CACHE_CAPACITY` expressions.
-  protected def self.cached_expression(source : String, options : Regex::Mica::Regex::CompileOptions) : Regex::Mica::Regex::Expression
+  protected def self.cached_expression(source : String, options : Crystal::Mica::Regex::CompileOptions) : Crystal::Mica::Regex::Expression
     key = {source, options}
     if expression = @@expression_cache_lock.synchronize { @@expression_cache[key]? }
       return expression
@@ -70,13 +70,13 @@ module Regex::MicaEngine
     expression
   end
 
-  protected def self.compile(source : String, options : Regex::Mica::Regex::CompileOptions, & : ArgumentError -> _) : Regex::Mica::Regex::Expression
-    Regex::Mica::Regex::Expression.new(source, options, compile_limits: COMPILE_LIMITS)
-  rescue error : Regex::Mica::Regex::UnsupportedConstructError
+  protected def self.compile(source : String, options : Crystal::Mica::Regex::CompileOptions, & : ArgumentError -> _) : Crystal::Mica::Regex::Expression
+    Crystal::Mica::Regex::Expression.new(source, options, compile_limits: COMPILE_LIMITS)
+  rescue error : Crystal::Mica::Regex::UnsupportedConstructError
     yield Regex::UnsupportedSyntaxError.new(error.construct, error.byte_offset.to_i32)
-  rescue error : Regex::Mica::EncodingError
+  rescue error : Crystal::Mica::EncodingError
     yield ArgumentError.new("UTF-8 error: #{error.detail} at #{error.byte_offset}")
-  rescue error : Regex::Mica::ParseError
+  rescue error : Crystal::Mica::ParseError
     if source.valid_encoding?
       yield ArgumentError.new("#{error.detail} at #{error.byte_offset}")
     else
@@ -84,28 +84,28 @@ module Regex::MicaEngine
     end
   end
 
-  protected def self.compile_options(options : Regex::CompileOptions) : Regex::Mica::Regex::CompileOptions
-    flags = Regex::Mica::Regex::CompileOptions::None
+  protected def self.compile_options(options : Regex::CompileOptions) : Crystal::Mica::Regex::CompileOptions
+    flags = Crystal::Mica::Regex::CompileOptions::None
     Regex::CompileOptions.each do |option|
       next unless options.includes?(option)
       flags |= case option
-               when .ignore_case?    then Regex::Mica::Regex::CompileOptions::IgnoreCase
-               when .multiline?      then Regex::Mica::Regex::CompileOptions::Multiline | Regex::Mica::Regex::CompileOptions::DotAll
-               when .multiline_only? then Regex::Mica::Regex::CompileOptions::Multiline
-               when .dotall?         then Regex::Mica::Regex::CompileOptions::DotAll
-               when .extended?       then Regex::Mica::Regex::CompileOptions::Extended
-               when .anchored?       then Regex::Mica::Regex::CompileOptions::Anchored
-               when .dollar_endonly? then Regex::Mica::Regex::CompileOptions::DollarEndOnly
-               when .firstline?      then Regex::Mica::Regex::CompileOptions::FirstLine
-               when .endanchored?    then Regex::Mica::Regex::CompileOptions::EndAnchored
+               when .ignore_case?    then Crystal::Mica::Regex::CompileOptions::IgnoreCase
+               when .multiline?      then Crystal::Mica::Regex::CompileOptions::Multiline | Crystal::Mica::Regex::CompileOptions::DotAll
+               when .multiline_only? then Crystal::Mica::Regex::CompileOptions::Multiline
+               when .dotall?         then Crystal::Mica::Regex::CompileOptions::DotAll
+               when .extended?       then Crystal::Mica::Regex::CompileOptions::Extended
+               when .anchored?       then Crystal::Mica::Regex::CompileOptions::Anchored
+               when .dollar_endonly? then Crystal::Mica::Regex::CompileOptions::DollarEndOnly
+               when .firstline?      then Crystal::Mica::Regex::CompileOptions::FirstLine
+               when .endanchored?    then Crystal::Mica::Regex::CompileOptions::EndAnchored
                when .utf_8?, .dupnames?, .ucp?
                  # Mica always reads patterns as UTF-8 with Unicode
                  # properties and duplicate names allowed.
-                 Regex::Mica::Regex::CompileOptions::None
+                 Crystal::Mica::Regex::CompileOptions::None
                when .no_utf_check?
                  # Mica validates every haystack as it reads it; skipping the
                  # check is not offered.
-                 Regex::Mica::Regex::CompileOptions::None
+                 Crystal::Mica::Regex::CompileOptions::None
                when .match_invalid_utf?
                  raise ArgumentError.new("Regex option MATCH_INVALID_UTF is not supported by the Mica engine")
                else
@@ -123,14 +123,14 @@ module Regex::MicaEngine
     !options.match_invalid_utf?
   end
 
-  private def mica_match_options(options : Regex::Options) : Regex::Mica::Regex::MatchOptions
-    flags = Regex::Mica::Regex::MatchOptions::None
+  private def mica_match_options(options : Regex::Options) : Crystal::Mica::Regex::MatchOptions
+    flags = Crystal::Mica::Regex::MatchOptions::None
     Regex::Options.each do |option|
       next unless options.includes?(option)
       flags |= case option
-               when .anchored?     then Regex::Mica::Regex::MatchOptions::Anchored
-               when .endanchored?  then Regex::Mica::Regex::MatchOptions::EndAnchored
-               when .no_utf_check? then Regex::Mica::Regex::MatchOptions::None
+               when .anchored?     then Crystal::Mica::Regex::MatchOptions::Anchored
+               when .endanchored?  then Crystal::Mica::Regex::MatchOptions::EndAnchored
+               when .no_utf_check? then Crystal::Mica::Regex::MatchOptions::None
                else
                  raise ArgumentError.new("Invalid regex option #{option} for `match`")
                end
@@ -142,15 +142,15 @@ module Regex::MicaEngine
     flags
   end
 
-  private def mica_match_options(options : Regex::MatchOptions) : Regex::Mica::Regex::MatchOptions
-    flags = Regex::Mica::Regex::MatchOptions::None
+  private def mica_match_options(options : Regex::MatchOptions) : Crystal::Mica::Regex::MatchOptions
+    flags = Crystal::Mica::Regex::MatchOptions::None
     Regex::MatchOptions.each do |option|
       next unless options.includes?(option)
       flags |= case option
-               when .anchored?     then Regex::Mica::Regex::MatchOptions::Anchored
-               when .endanchored?  then Regex::Mica::Regex::MatchOptions::EndAnchored
-               when .no_jit?       then Regex::Mica::Regex::MatchOptions::None
-               when .no_utf_check? then Regex::Mica::Regex::MatchOptions::None
+               when .anchored?     then Crystal::Mica::Regex::MatchOptions::Anchored
+               when .endanchored?  then Crystal::Mica::Regex::MatchOptions::EndAnchored
+               when .no_jit?       then Crystal::Mica::Regex::MatchOptions::None
+               when .no_utf_check? then Crystal::Mica::Regex::MatchOptions::None
                else
                  raise "Unreachable"
                end
@@ -167,7 +167,7 @@ module Regex::MicaEngine
   end
 
   protected def self.error_impl(source)
-    compile(source, Regex::Mica::Regex::CompileOptions::None) { |error| return error.message }
+    compile(source, Crystal::Mica::Regex::CompileOptions::None) { |error| return error.message }
     nil
   end
 
@@ -224,7 +224,7 @@ module Regex::MicaEngine
   # Searches *haystack* from *byte_index* and returns the offsets of every
   # group as PCRE2's ovector holds them (begin and end pairs, -1 for a group
   # that did not take part), or nil.
-  private def find_offsets(haystack : String, byte_index : Int32, options : Regex::Mica::Regex::MatchOptions) : Int32*?
+  private def find_offsets(haystack : String, byte_index : Int32, options : Crystal::Mica::Regex::MatchOptions) : Int32*?
     @expression.search_groups(haystack, byte_index, options, limits: SEARCH_LIMITS) do |groups|
       offsets = Pointer(Int32).malloc(groups.size &* 2)
       groups.size.times do |group|
@@ -293,9 +293,9 @@ module Regex::MicaEngine
   # PCRE2's match limit is.
   protected def self.run_search(&)
     yield
-  rescue error : Regex::Mica::EncodingError
+  rescue error : Crystal::Mica::EncodingError
     raise ArgumentError.new("Regex match error: UTF-8 error: #{error.detail} at #{error.byte_offset}")
-  rescue error : Regex::Mica::LimitExceededError
+  rescue error : Crystal::Mica::LimitExceededError
     raise Regex::Error.new("Regex match error: #{error.message}")
   end
 

@@ -1,6 +1,7 @@
 {% if flag?(:use_libz) %}
   require "lib_z"
 {% else %}
+  require "crystal/mica/core"
   require "crystal/mica/deflate/checksum"
 {% end %}
 require "./digest"

@@ -549,7 +549,7 @@ for (unsigned part_index = 0; part_index < parts; ++part_index) {
 // leading `*` or `~`, starts with one of the `prefix_count` strings of
 // `prefixes`, and every defined function whose only uses are direct calls
 // from island functions (repeated to a fixed point, which brings in the
-// generic instances only the island calls, such as `Array(Regex::Mica::Node)`
+// generic instances only the island calls, such as `Array(Crystal::Mica::Regex::Hir::Node)`
 // methods). Functions in a comdat or named by an alias stay where they are.
 //
 // So that inlining across the boundary keeps the hot paths fast, each module

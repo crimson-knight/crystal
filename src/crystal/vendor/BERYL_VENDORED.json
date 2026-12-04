@@ -1,8 +1,12 @@
 {
   "source": "https://github.com/amberframework/beryl",
-  "commit": "cc0948fd41b9026ceed2a60e601b8e3088d9a6f2",
+  "tag": "v0.2.6",
+  "tag_object": "9b06702c36012e04d3776e8685922ac631304123",
+  "commit": "d3c04cfb1764992cbffbda6f6c48fa83e8724464",
+  "tree": "0c3b7992429387318ade654d0122a7e941544846",
+  "tarball_sha256": "7555c54b789df1f3b153a39b73ae8c2ec3f8be71de89c812ff480edbc8a2b9f7",
   "namespace": "Crystal::Beryl",
-  "made_by": "scripts/vendor_into.rb",
+  "made_by": "scripts/vendor_beryl.rb, which runs Beryl's scripts/vendor_into.rb at the tag",
   "note": "A pinned copy. Change Beryl in its own repository, then run the script again; edits made here fail the check.",
   "list_of_files": [
     {
@@ -22,8 +26,8 @@
     },
     {
       "path": "beryl/certificates/certificate.cr",
-      "sha256": "7b6bea719d66e29f0e71d3c92f3a684c8b1709a257be166c6ee4e6a89bfe83da",
-      "source_sha256": "2c25d66b1ed5ab0273982c516a395b0bca25d0367a0c9c04068acfc55a1b2c9f"
+      "sha256": "7eef8ff6e03f05969dde7712679612b8680c57fa67de09fb58d55bdf5cb522a4",
+      "source_sha256": "f5f4d1b755c363f102f6fff6de3a0058e7b33c2f8d3e6f2ef8653eb6fc285ba2"
     },
     {
       "path": "beryl/certificates/certificate_revocation_list.cr",
@@ -562,8 +566,8 @@
     },
     {
       "path": "beryl/tls/record_layer.cr",
-      "sha256": "5b815ce18662d8db39ef3a99c5c0347c7181f69a61276581e5dc0d06b71c97ce",
-      "source_sha256": "3e633626fa1acf8c7346975e2b80a2c9eae4e80f96c9a69d89d7a53b85f0699a"
+      "sha256": "cfe02a26c9c6cadc5ad98702d612328f6c88b9cc726965de0031e8af5ed26b7e",
+      "source_sha256": "482148865c718ab650c1163d5494a7a35bb02a1f1c9b0d88203897cefe01e0cb"
     },
     {
       "path": "beryl/tls/record_protection.cr",
@@ -582,8 +586,8 @@
     },
     {
       "path": "beryl/tls/socket.cr",
-      "sha256": "2693d8864f9035e2dd46c369b305f98ec116b556912c489bf7568bd297158014",
-      "source_sha256": "4ab80bf17861e9534586ca29dfff5729f7624472f8e56cb7fa9da90deefe97d2"
+      "sha256": "e26e6f35a7f5a8426af0f092f274156b04906a5dbbd049f3c4a00acc636ade7f",
+      "source_sha256": "f4beef8000147317453bffe435c25a8c6e0058504c384015442f265f9494f786"
     },
     {
       "path": "beryl/tls/transcript_hash.cr",
@@ -592,8 +596,8 @@
     },
     {
       "path": "beryl/version.cr",
-      "sha256": "ce8f8052a208403c4a9b940963115e7ac9f17fd1bd9bb47e1d48de623e0ddc36",
-      "source_sha256": "39a9be975608ad4a8a441949adafde4729c587e9d18fcf637551f883039e5ac8"
+      "sha256": "7460966c2693c3a43e6dbfaf73ae0674281fbef1752a65dd7f613aa785b3be38",
+      "source_sha256": "781873949b7584a2daf35f7c447b1c1f85ed32ea40877c6134c70e23cfd9f5cb"
     }
   ]
 }
