@@ -387,9 +387,11 @@ runnable) stops the program with exit status 1 and
 `FATAL: a finalizer tried to switch fibers` on stderr. The same holds for
 `exit` called inside a finalizer: the `at_exit` handlers run there, and
 `Log`'s handler switches fibers. Keep a finalizer to releasing what its
-object owns: closing a handle with the raw close and no flush, as
-`IO::FileDescriptor#finalize` does (a buffered `IO#close` flushes first, and
-that write can switch fibers), or freeing memory it allocated by hand. For any
+object owns: closing a plain descriptor with `LibC.close(fd)` and no flush, as
+`IO::FileDescriptor#finalize` does (`IO::Buffered#close` flushes first, and
+that write can switch fibers), or freeing memory it allocated by hand. An
+`IO::FileDescriptor` or `File` the object holds closes itself through its own
+finalizer. For any
 other work, set an `Atomic` held in a slot allocated before any finalizer that
 writes it can run, and let a fiber started at program start check it. A
 finalizer runs in the middle of an allocation, so it must not add to anything
