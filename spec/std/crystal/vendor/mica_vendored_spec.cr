@@ -23,7 +23,8 @@ private struct VendoredMicaManifest
   getter version : String = ""
   getter commit : String = ""
   getter tree : String = ""
-  getter archive_sha256 : String = ""
+  getter tag_object : String = ""
+  getter tarball_sha256 : String = ""
   getter namespace : String = ""
   getter list_of_files : Array(VendoredMicaFile) = [] of VendoredMicaFile
 end
@@ -39,7 +40,8 @@ describe "the vendored Mica" do
     manifest.tag.should eq "v#{manifest.version}"
     manifest.commit.should match(/\A[0-9a-f]{40}\z/)
     manifest.tree.should match(/\A[0-9a-f]{40}\z/)
-    manifest.archive_sha256.should match(/\A[0-9a-f]{64}\z/)
+    manifest.tag_object.should match(/\A[0-9a-f]{40}\z/)
+    manifest.tarball_sha256.should match(/\A[0-9a-f]{64}\z/)
     manifest.namespace.should eq "Crystal::Mica"
   end
 

@@ -40,10 +40,11 @@ documents compared against libyaml 0.2.5 with 0 disagreements, and
   and emitter, DEFLATE with zlib and gzip, the encoding engine, and the
   `Mica::Core` files those use, once. `scripts/vendor_crystal_mica.cr`
   generates it from a tagged Mica release (`--tag v0.4.0`): it stops
-  unless the tag resolves to the pinned commit and tree and `git archive`
-  of that commit has the pinned sha256, reads every file from that commit,
-  and writes `src/crystal/mica/VENDORED.json` with the tag, commit, tree,
-  archive sha256 and the sha256 of every file.
+  unless the tag is the pinned tag object and resolves to the pinned commit
+  and tree and the release tarball (`git archive --format=tar.gz
+  --prefix=mica-VERSION/`) has the pinned sha256, reads every file from
+  that commit, and writes `src/crystal/mica/VENDORED.json` with the tag, tag
+  object, commit, tree, tarball sha256 and the sha256 of every file.
   `spec/std/crystal/vendor/mica_vendored_spec.cr` checks the committed files
   against that manifest, and `--check` (run by
   `.github/workflows/vendored-sources.yml`) regenerates the copy from the
@@ -113,8 +114,9 @@ same bytes.
 
 1. Tag the new Mica release in Mica's repository.
 2. Add the tag to `PINS` in `scripts/vendor_crystal_mica.cr`, with
-   `git rev-parse <tag>^{commit}`, `git rev-parse <tag>^{tree}` and the
-   sha256 of `git archive --format=tar <commit>`.
+   `git rev-parse <tag>`, `git rev-parse <tag>^{commit}`,
+   `git rev-parse <tag>^{tree}` and the sha256 of
+   `git archive --format=tar.gz --prefix=mica-<version>/ <commit>`.
 3. `crystal run scripts/vendor_crystal_mica.cr -- --tag <tag>`
 4. Run the specs the script's header lists, on Mica and on the C
    libraries (`-Duse_pcre2 -Duse_libyaml -Duse_libz -Duse_libiconv`).

@@ -3,8 +3,9 @@ name: Vendored Sources
 # Regenerates the standard library's copies of Mica (src/crystal/mica/) and
 # Beryl (src/crystal/vendor/) from the tags their manifests name, and fails
 # when a committed file differs from the tagged release. The scripts verify
-# that each tag resolves to its pinned commit and tree and that `git archive`
-# of the commit has the pinned sha256.
+# that each tag is its pinned tag object, resolves to its pinned commit and
+# tree, and that its release tarball (`git archive --format=tar.gz
+# --prefix=NAME-VERSION/`) has the pinned sha256.
 
 on:
   push:

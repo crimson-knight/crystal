@@ -64,10 +64,11 @@ four are independent.
   and emitter, DEFLATE with zlib and gzip, the encoding engine, and the
   `Mica::Core` files those use, once. `scripts/vendor_crystal_mica.cr`
   generates it from a tagged Mica release (`--tag v0.4.0`): it stops
-  unless the tag resolves to the pinned commit and tree and `git archive`
-  of that commit has the pinned sha256, reads every file from that commit,
-  and writes `src/crystal/mica/VENDORED.json` with the tag, commit, tree,
-  archive sha256 and the sha256 of every file.
+  unless the tag is the pinned tag object and resolves to the pinned commit
+  and tree and the release tarball (`git archive --format=tar.gz
+  --prefix=mica-VERSION/`) has the pinned sha256, reads every file from
+  that commit, and writes `src/crystal/mica/VENDORED.json` with the tag, tag
+  object, commit, tree, tarball sha256 and the sha256 of every file.
   `spec/std/crystal/vendor/mica_vendored_spec.cr` checks the committed files
   against that manifest, and `--check` (run by
   `.github/workflows/vendored-sources.yml`) regenerates the copy from the

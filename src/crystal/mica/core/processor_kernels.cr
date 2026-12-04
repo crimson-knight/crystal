@@ -101,7 +101,8 @@ module Crystal::Mica::Core
 
     # What the kernels use: what the processor has, or nothing under
     # `-Dmica_generic_kernels`. Advanced SIMD is part of every AArch64
-    # processor.
+    # processor. The AVX2 build needs the `TargetFeature` annotation, which
+    # Crystal has from 1.20.0, so older compilers run the generic body.
     {% if flag?(:mica_generic_kernels) %}
       HAS_CRC32_INSTRUCTIONS = false
       HAS_CARRYLESS_MULTIPLY = false
@@ -110,7 +111,7 @@ module Crystal::Mica::Core
     {% else %}
       HAS_CRC32_INSTRUCTIONS = CRC32_INSTRUCTIONS_FOUND
       HAS_CARRYLESS_MULTIPLY = CARRYLESS_MULTIPLY_FOUND
-      HAS_AVX2               = AVX2_FOUND
+      HAS_AVX2               = AVX2_FOUND && {{ compare_versions(Crystal::VERSION, "1.20.0") >= 0 }}
       HAS_ADVANCED_SIMD      = {{ flag?(:aarch64) }}
     {% end %}
 

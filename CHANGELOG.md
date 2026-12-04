@@ -10,10 +10,11 @@
   the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
   gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
   regenerated from Beryl v0.2.6. `scripts/vendor_crystal_mica.cr` and
-  `scripts/vendor_beryl.rb` take a tag, stop unless it resolves to the pinned
-  commit and tree and `git archive` of that commit has the pinned sha256, and
-  write a manifest naming the tag, commit, tree, archive sha256 and every
-  file's sha256 (`src/crystal/mica/VENDORED.json`,
+  `scripts/vendor_beryl.rb` take a tag, stop unless it is the pinned tag
+  object, resolves to the pinned commit and tree, and its release tarball
+  (`git archive --format=tar.gz --prefix=NAME-VERSION/`) has the pinned
+  sha256, and write a manifest naming the tag, tag object, commit, tree,
+  tarball sha256 and every file's sha256 (`src/crystal/mica/VENDORED.json`,
   `src/crystal/vendor/BERYL_VENDORED.json`). Specs check the files against
   the manifests offline, and each script's `--check` (run by the
   `Vendored Sources` workflow) regenerates the copy from the tag and fails on

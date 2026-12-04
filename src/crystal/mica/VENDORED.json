@@ -1,10 +1,11 @@
 {
   "source": "https://github.com/amberframework/mica",
   "tag": "v0.4.0",
-  "version": "0.3.0",
-  "commit": "8860ece611a77ac53f4bb93f0f5a05d5bd5e9137",
-  "tree": "6272af52530768a82ac1484a6bc4aebc3f4412b7",
-  "archive_sha256": "68d21b48374f0e00775d5de5558ebf557d67add6a500d4e2d9eb639e28c33616",
+  "tag_object": "1d75d551fe6ceec69a527dd3223816ed06ce7efb",
+  "version": "0.4.0",
+  "commit": "36badd67f0ef3ebad632b0a5e53262af9ffe3deb",
+  "tree": "adc62be737336edb2317d1f68ce8ee2cdfced2af",
+  "tarball_sha256": "d300b61d00fc54199336cfb821586963b34454a5f274405d76ca55e5e4fe2726",
   "namespace": "Crystal::Mica",
   "made_by": "scripts/vendor_crystal_mica.cr",
   "note": "A pinned copy of a tagged Mica release. Change Mica in its own repository, tag it, and run the script again; edits made here fail the check.",
@@ -39,7 +40,7 @@
     },
     {
       "path": "core/processor_kernels.cr",
-      "sha256": "37ae0a7708a2ef702060519e407d4a6b313e6bd2bcd15ce999c1cddab6e5feac"
+      "sha256": "efd1f512d08f3038615822ac0e6da21a7d070814cf42a25b9ecd6a283e9a6339"
     },
     {
       "path": "core/utf8.cr",
@@ -59,7 +60,7 @@
     },
     {
       "path": "deflate/checksum.cr",
-      "sha256": "4d9df17f15d45c889bed61622fedaebcdcf0d707c7d61094461edf3bb59b95ad"
+      "sha256": "7016f48b17f12c4d1ec11a79735fda6adc1b1e83d9f4976abf606c1b36e42f06"
     },
     {
       "path": "deflate/decode_limits.cr",
@@ -419,7 +420,7 @@
     },
     {
       "path": "version.cr",
-      "sha256": "c1cdd577d9acbd8d581cdf335573e6092974a5c378d72ccdec9c76ccb968447a"
+      "sha256": "f1927d04af417cd6d65abf6be5b694f1bd11fba22af15def6f12b982103a1c77"
     },
     {
       "path": "yaml.cr",

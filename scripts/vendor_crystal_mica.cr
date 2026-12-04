@@ -21,13 +21,14 @@
 #
 # The script fetches *tag* from https://github.com/amberframework/mica (or
 # reads it from the clone given with `--source`) and stops unless the tag
-# resolves to the pinned commit and tree, `git archive --format=tar` of that
-# commit has the pinned sha256, and `src/mica.cr` carries the tag's version.
+# is the pinned tag object and resolves to the pinned commit and tree, the
+# release tarball (`git archive --format=tar.gz --prefix=mica-VERSION/` of the
+# commit) has the pinned sha256, and `src/mica.cr` carries the tag's version.
 # Every file is read from that commit, never from a working tree. It moves
 # every declaration from the top-level `Mica` namespace into `Crystal::Mica`
 # (so an application can still require the mica shard at any version without
 # the two copies reopening each other) and writes `src/crystal/mica/VENDORED.json`,
-# which names the tag, commit, tree, archive sha256 and the sha256 of every
+# which names the tag, tag object, commit, tree, tarball sha256 and the sha256 of every
 # file. `spec/std/crystal/vendor/mica_vendored_spec.cr` checks the committed files
 # against that manifest offline.
 #
@@ -35,9 +36,10 @@
 # byte, with `src/crystal/mica/`; it exits 1 and names every file that differs,
 # is missing or has no pin. CI runs it (`.github/workflows/vendored-sources.yml`).
 #
-# To move to a new Mica release: add its tag, commit, tree and archive sha256
-# to `PINS` (from `git rev-parse TAG^{commit}`, `git rev-parse TAG^{tree}` and
-# `git archive --format=tar COMMIT | shasum -a 256` in a Mica clone), run the
+# To move to a new Mica release: add its tag object, commit, tree and tarball
+# sha256 to `PINS` (from `git rev-parse TAG`, `git rev-parse TAG^{commit}`,
+# `git rev-parse TAG^{tree}` and `git archive --format=tar.gz
+# --prefix=mica-VERSION/ COMMIT | shasum -a 256` in a Mica clone), run the
 # script with the new tag, and run `spec/std/regex_spec.cr`, `spec/std/regex/`,
 # `spec/std/yaml/`, `spec/std/compress/`, `spec/std/string_spec.cr`,
 # `spec/std/io/io_spec.cr`, `spec/std/digest/` and `spec/std/http/`, and again
@@ -54,15 +56,17 @@ MADE_BY           = "scripts/vendor_crystal_mica.cr"
 MANIFEST_NAME     = "VENDORED.json"
 TARGET            = File.expand_path("../src/crystal/mica", __DIR__)
 
-# A tagged Mica release: the commit the tag resolves to, its tree, and the
-# sha256 of `git archive --format=tar COMMIT`.
-record Pin, commit : String, tree : String, archive_sha256 : String
+# A tagged Mica release: the annotated tag object, the commit it resolves to,
+# its tree, and the sha256 of the release tarball
+# (`git archive --format=tar.gz --prefix=mica-VERSION/ COMMIT`).
+record Pin, tag_object : String, commit : String, tree : String, tarball_sha256 : String
 
 PINS = {
   "v0.4.0" => Pin.new(
-    commit: "8860ece611a77ac53f4bb93f0f5a05d5bd5e9137",
-    tree: "6272af52530768a82ac1484a6bc4aebc3f4412b7",
-    archive_sha256: "68d21b48374f0e00775d5de5558ebf557d67add6a500d4e2d9eb639e28c33616",
+    tag_object: "1d75d551fe6ceec69a527dd3223816ed06ce7efb",
+    commit: "36badd67f0ef3ebad632b0a5e53262af9ffe3deb",
+    tree: "adc62be737336edb2317d1f68ce8ee2cdfced2af",
+    tarball_sha256: "d300b61d00fc54199336cfb821586963b34454a5f274405d76ca55e5e4fe2726",
   ),
 }
 
@@ -128,14 +132,16 @@ struct MicaRelease
   getter version : String
 
   def initialize(@repository : String, @tag : String, @pin : Pin)
+    tag_object = git(@repository, "rev-parse", "--verify", "refs/tags/#{@tag}").strip
+    abort "tag #{@tag} is object #{tag_object}, the pin is #{@pin.tag_object}" unless tag_object == @pin.tag_object
     commit = git(@repository, "rev-parse", "--verify", "refs/tags/#{@tag}^{commit}").strip
     abort "tag #{@tag} resolves to #{commit}, the pin is #{@pin.commit}" unless commit == @pin.commit
     tree = git(@repository, "rev-parse", "--verify", "#{commit}^{tree}").strip
     abort "commit #{commit} has tree #{tree}, the pin is #{@pin.tree}" unless tree == @pin.tree
-    archive_sha256 = archive_sha256_of(commit)
-    abort "git archive of #{commit} has sha256 #{archive_sha256}, the pin is #{@pin.archive_sha256}" unless archive_sha256 == @pin.archive_sha256
     @version = read("src/mica.cr")[/VERSION = "([^"]+)"/, 1]? || abort "no VERSION in src/mica.cr at #{@tag}"
     abort "src/mica.cr at #{@tag} says #{@version}, expected #{@tag.lchop('v')}" unless "v#{@version}" == @tag
+    tarball_sha256 = tarball_sha256_of(commit, "mica-#{@version}/")
+    abort "the release tarball of #{commit} has sha256 #{tarball_sha256}, the pin is #{@pin.tarball_sha256}" unless tarball_sha256 == @pin.tarball_sha256
   end
 
   def read(path : String) : String
@@ -147,9 +153,9 @@ struct MicaRelease
     git(@repository, "ls-tree", "-r", "--name-only", @pin.commit, "--", directory).lines.sort!
   end
 
-  private def archive_sha256_of(commit : String) : String
+  private def tarball_sha256_of(commit : String, prefix : String) : String
     digest = Digest::SHA256.new
-    process = Process.new("git", ["-C", @repository, "archive", "--format=tar", commit], output: Process::Redirect::Pipe, error: Process::Redirect::Inherit)
+    process = Process.new("git", ["-C", @repository, "archive", "--format=tar.gz", "--prefix=#{prefix}", commit], output: Process::Redirect::Pipe, error: Process::Redirect::Inherit)
     buffer = Bytes.new(64 * 1024)
     while (count = process.output.read(buffer)) > 0
       digest.update(buffer[0, count])
@@ -220,10 +226,11 @@ def write_copy(release : MicaRelease, destination : String) : Nil
     json.object do
       json.field "source", SOURCE_REPOSITORY
       json.field "tag", release.tag
+      json.field "tag_object", release.pin.tag_object
       json.field "version", release.version
       json.field "commit", release.pin.commit
       json.field "tree", release.pin.tree
-      json.field "archive_sha256", release.pin.archive_sha256
+      json.field "tarball_sha256", release.pin.tarball_sha256
       json.field "namespace", "Crystal::Mica"
       json.field "made_by", MADE_BY
       json.field "note", "A pinned copy of a tagged Mica release. Change Mica in its own repository, tag it, and run the script again; edits made here fail the check."
@@ -271,7 +278,7 @@ OptionParser.parse do |parser|
 end
 
 chosen_tag = request.tag || abort("--tag is required: the copy comes from one tagged Mica release")
-pin = PINS[chosen_tag]? || abort("#{chosen_tag} has no pin; add its commit, tree and archive sha256 to PINS")
+pin = PINS[chosen_tag]? || abort("#{chosen_tag} has no pin; add its tag object, commit, tree and tarball sha256 to PINS")
 
 workspace = File.tempname("vendor_crystal_mica")
 Dir.mkdir_p(workspace)

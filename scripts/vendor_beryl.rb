@@ -11,11 +11,12 @@
 #
 # The script fetches *tag* from https://github.com/amberframework/beryl (or
 # reads it from the clone given with `--source`) and stops unless the tag
-# resolves to the pinned commit and tree, `git archive --format=tar` of that
-# commit has the pinned sha256, and `src/beryl/version.cr` carries the tag's
+# is the pinned tag object and resolves to the pinned commit and tree, the
+# release tarball (`git archive --format=tar.gz --prefix=beryl-VERSION/` of the
+# commit) has the pinned sha256, and `src/beryl/version.cr` carries the tag's
 # version. It then runs Beryl's own `scripts/vendor_into.rb`, from a worktree
 # of that commit, with `--namespace Crystal`, and adds the tag, tree and
-# archive sha256 to the manifest it writes (`BERYL_VENDORED.json`).
+# tarball sha256 to the manifest it writes (`BERYL_VENDORED.json`).
 # `spec/std/crystal/vendor/beryl_vendored_spec.cr` checks the committed files
 # against that manifest offline.
 #
@@ -24,9 +25,10 @@
 # differs, is missing or has no pin. CI runs it
 # (`.github/workflows/vendored-sources.yml`).
 #
-# To move to a new Beryl release: add its tag, commit, tree and archive sha256
-# to PINS (from `git rev-parse TAG^{commit}`, `git rev-parse TAG^{tree}` and
-# `git archive --format=tar COMMIT | shasum -a 256` in a Beryl clone), run the
+# To move to a new Beryl release: add its tag object, commit, tree and tarball
+# sha256 to PINS (from `git rev-parse TAG`, `git rev-parse TAG^{commit}`,
+# `git rev-parse TAG^{tree}` and `git archive --format=tar.gz
+# --prefix=beryl-VERSION/ COMMIT | shasum -a 256` in a Beryl clone), run the
 # script with the new tag, and run `spec/std/crystal/vendor/`,
 # `spec/std/digest/`, `spec/std/http/` and `spec/std/openssl/`.
 
@@ -43,15 +45,17 @@ SOURCE_REPOSITORY = "https://github.com/amberframework/beryl"
 MANIFEST_NAME = "BERYL_VENDORED.json"
 MADE_BY = "scripts/vendor_beryl.rb, which runs Beryl's scripts/vendor_into.rb at the tag"
 
-# A tagged Beryl release: the commit the tag resolves to, its tree, and the
-# sha256 of `git archive --format=tar COMMIT`.
-Pin = Struct.new(:commit, :tree, :archive_sha256, keyword_init: true)
+# A tagged Beryl release: the annotated tag object, the commit it resolves to,
+# its tree, and the sha256 of the release tarball
+# (`git archive --format=tar.gz --prefix=beryl-VERSION/ COMMIT`).
+Pin = Struct.new(:tag_object, :commit, :tree, :tarball_sha256, keyword_init: true)
 
 PINS = {
   "v0.2.6" => Pin.new(
-    commit: "d14599436532a28029a100c410646de03895637b",
-    tree: "0da347c65e2a95091706bc45f9f0c3dcbea01817",
-    archive_sha256: "6897eafe166ef2446726fcfaeb8dc0a7f12338aa87b24c18e16ed37ce0fec67c",
+    tag_object: "9b06702c36012e04d3776e8685922ac631304123",
+    commit: "d3c04cfb1764992cbffbda6f6c48fa83e8724464",
+    tree: "0c3b7992429387318ade654d0122a7e941544846",
+    tarball_sha256: "7555c54b789df1f3b153a39b73ae8c2ec3f8be71de89c812ff480edbc8a2b9f7",
   ),
 }.freeze
 
@@ -70,10 +74,10 @@ def git(repository, *arguments)
   run("git", "-C", repository, *arguments)
 end
 
-def archive_sha256_of(repository, commit)
+def tarball_sha256_of(repository, commit, prefix)
   digest = Digest::SHA256.new
   status = nil
-  Open3.popen2("git", "-C", repository, "archive", "--format=tar", commit) do |_input, output, waiter|
+  Open3.popen2("git", "-C", repository, "archive", "--format=tar.gz", "--prefix=#{prefix}", commit) do |_input, output, waiter|
     output.binmode
     while (chunk = output.read(64 * 1024))
       digest.update(chunk)
@@ -86,16 +90,18 @@ end
 
 # Stops unless *tag* in *repository* is the release *pin* names.
 def verify_release(repository, tag, pin)
+  tag_object = git(repository, "rev-parse", "--verify", "refs/tags/#{tag}").strip
+  fail_with("tag #{tag} is object #{tag_object}, the pin is #{pin.tag_object}") unless tag_object == pin.tag_object
   commit = git(repository, "rev-parse", "--verify", "refs/tags/#{tag}^{commit}").strip
   fail_with("tag #{tag} resolves to #{commit}, the pin is #{pin.commit}") unless commit == pin.commit
   tree = git(repository, "rev-parse", "--verify", "#{commit}^{tree}").strip
   fail_with("commit #{commit} has tree #{tree}, the pin is #{pin.tree}") unless tree == pin.tree
-  archive_sha256 = archive_sha256_of(repository, commit)
-  unless archive_sha256 == pin.archive_sha256
-    fail_with("git archive of #{commit} has sha256 #{archive_sha256}, the pin is #{pin.archive_sha256}")
-  end
   version = git(repository, "show", "#{commit}:src/beryl/version.cr")[/VERSION = "([^"]+)"/, 1]
   fail_with("src/beryl/version.cr at #{tag} says #{version.inspect}, expected #{tag.delete_prefix("v")}") unless "v#{version}" == tag
+  tarball_sha256 = tarball_sha256_of(repository, commit, "beryl-#{version}/")
+  unless tarball_sha256 == pin.tarball_sha256
+    fail_with("the release tarball of #{commit} has sha256 #{tarball_sha256}, the pin is #{pin.tarball_sha256}")
+  end
 end
 
 # Writes the copy of *tag* into *destination* with Beryl's own script, run
@@ -116,9 +122,10 @@ def write_copy(repository, tag, pin, destination, workspace)
   release = {
     "source" => manifest.fetch("source"),
     "tag" => tag,
+    "tag_object" => pin.tag_object,
     "commit" => pin.commit,
     "tree" => pin.tree,
-    "archive_sha256" => pin.archive_sha256,
+    "tarball_sha256" => pin.tarball_sha256,
   }
   manifest = release.merge(manifest.reject { |key, _| release.key?(key) }).merge("made_by" => MADE_BY)
   File.write(manifest_path, JSON.pretty_generate(manifest) + "\n")
@@ -140,7 +147,7 @@ OptionParser.new do |parser|
 end.parse!
 
 tag = options[:tag] || fail_with("--tag is required: the copy comes from one tagged Beryl release")
-pin = PINS[tag] || fail_with("#{tag} has no pin; add its commit, tree and archive sha256 to PINS")
+pin = PINS[tag] || fail_with("#{tag} has no pin; add its tag object, commit, tree and tarball sha256 to PINS")
 
 Dir.mktmpdir("vendor_beryl") do |workspace|
   repository = options[:source] && File.expand_path(options[:source])
