@@ -53,8 +53,14 @@ module Crystal::Mica::Deflate
       # For a stream of *bytes* bytes: four 256-entry tables that move a
       # CRC register past that many bytes (multiply it by x^(8 * bytes)
       # modulo the polynomial), one table per byte of the register.
-      private def self.shift_tables(bytes : Int32) : StaticArray(UInt32, 1024)
-        tables = StaticArray(UInt32, 1024).new(0_u32)
+      #
+      # The tables are a `Slice` rather than a `StaticArray`: a 4 KiB
+      # `StaticArray` returned by value is moved one element at a time in
+      # the IR, a basic block of thousands of instructions in this method
+      # and in the constants' initializers that took seconds of instruction
+      # selection in every release build.
+      private def self.shift_tables(bytes : Int32) : Slice(UInt32)
+        tables = Slice(UInt32).new(1024, 0_u32)
         32.times do |bit|
           value = 1_u32 << bit
           (bytes // 8).times { value = crc32x(value, 0_u64) }
@@ -502,7 +508,7 @@ module Crystal::Mica::Deflate
       end
     {% end %}
 
-    {% if flag?(:x86_64) && compare_versions(Crystal::VERSION, "1.20.0") >= 0 %}
+    {% if flag?(:x86_64) && Core::ProcessorKernels::TARGET_FEATURE_ANNOTATION_AVAILABLE %}
       # :nodoc:
       #
       # The same loop compiled for AVX2, whose 256-bit registers sum twice
@@ -515,8 +521,9 @@ module Crystal::Mica::Deflate
     {% elsif flag?(:x86_64) %}
       # :nodoc:
       #
-      # Crystal before 1.20.0 has no `TargetFeature` annotation, so there is
-      # no AVX2 build: this is the generic loop, and
+      # This compiler has no `TargetFeature` annotation
+      # (`Core::ProcessorKernels::TARGET_FEATURE_ANNOTATION_AVAILABLE`), so
+      # there is no AVX2 build: this is the generic loop, and
       # `Core::ProcessorKernels::HAS_AVX2` is false.
       def self.update_with_avx2(adler : UInt32, pointer : UInt8*, count : Int32) : UInt32
         update_generic(adler, pointer, count)

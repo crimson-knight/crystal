@@ -2,9 +2,9 @@
 
 # :nodoc:
 module Crystal::Mica
-  VERSION = "0.4.0"
-  TAG     = "v0.4.0"
-  COMMIT  = "36badd67f0ef3ebad632b0a5e53262af9ffe3deb"
+  VERSION = "0.4.1"
+  TAG     = "v0.4.1"
+  COMMIT  = "ff1d1a555b586986debe6e39e9e748ae44b64572"
 end
 
 # :nodoc:
