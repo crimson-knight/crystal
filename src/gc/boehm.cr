@@ -400,7 +400,14 @@ module GC
 
   private def self.add_finalizer_impl(object : T) forall T
     LibGC.register_finalizer_ignore_self(object.as(Void*),
-      ->(obj, data) { obj.as(T).finalize },
+      ->(obj, data) {
+        {% if flag?(:wasm32) && !flag?(:frontend_no_fibers) %}
+          # The collector is not instrumented for fiber switches on wasm32.
+          Crystal::Asyncify.run_finalizer { obj.as(T).finalize }
+        {% else %}
+          obj.as(T).finalize
+        {% end %}
+      },
       nil, nil, nil)
     nil
   end

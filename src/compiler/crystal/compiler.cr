@@ -2774,7 +2774,13 @@ module Crystal
     #    the stack. It only understands legacy exception handling
     #    (try/catch), so it runs before step 4.
     #    `crystal_asyncify_switch` is declared an async import so its callers
-    #    save and restore their state around it.
+    #    save and restore their state around it. `_start` and the C runtime
+    #    functions in `wasm_asyncify_removelist` stay uninstrumented, and
+    #    outside `-O0` the run carries the optimization level as a setting
+    #    (`--optimize-level`, `--shrink-level`), at which asyncify optimizes
+    #    its own instrumentation. The setting runs no pass ahead of step 1:
+    #    an optimization pass there would move pointers out of locals into
+    #    expressions, where step 1 cannot spill them.
     # 3. `wasm-merge` adds asyncify_helper.wasm, whose `crystal_*` wrappers
     #    call the `asyncify_*` functions the pass just created. It runs after
     #    the pass so the helper's imports and the pass's definitions do not
@@ -2806,49 +2812,70 @@ module Crystal
       end
     end
 
-    # The functions asyncify leaves uninstrumented: `_start`, the boundary, and
-    # the C runtime's Boehm GC (`GC_*`, `alloc_mark_stack`, `block_unmap_inner`)
-    # and wasi-libc exit and stdio paths. Each of those makes indirect calls
-    # (collection callbacks, finalizers, `atexit` handlers, stdio's write and
-    # read functions), and asyncify must assume an indirect call can switch
-    # fibers, so without this list it instruments every function that can reach
-    # one: every function that allocates, which is most of a program (Crystal
-    # calls `GC.oom`, and so `exit`, when an allocation fails). None of
-    # them can switch fibers: the collector calls back into Crystal
-    # (`GC.before_collect`, the start callback, finalizers) holding its lock,
-    # where a switch could never work, and Crystal registers no C `atexit`
-    # handler. Crystal's own indirect calls (procs) stay instrumented.
-    WASM_ASYNCIFY_REMOVELIST = %w[
-      _start GC_* alloc_mark_stack block_unmap_inner
-      __funcs_on_exit __stdio_exit __uflow __toread __fwritex fwrite vfprintf
-    ]
+    # Boehm GC's functions, which asyncify leaves uninstrumented in a build with
+    # a collector. They make indirect calls (the start callback,
+    # `GC.before_collect`, the warn proc, finalizers), and asyncify must assume
+    # an indirect call can switch fibers, so without this list it instruments
+    # every function that can reach one: every function that allocates. None of
+    # the collection callbacks can switch: they run in the middle of a
+    # collection, where a switch never worked, and `GC.syscall`
+    # (`GC_do_blocking`) is not used on wasi. Finalizers run outside the
+    # collector's lock and could switch before; `Crystal::Asyncify.run_finalizer`
+    # now stops the program with a message if one tries.
+    WASM_ASYNCIFY_REMOVELIST_COLLECTOR = {"GC_*", "alloc_mark_stack", "block_unmap_inner"}
+
+    # wasi-libc's exit and stdio functions, which asyncify leaves uninstrumented.
+    # `exit` calls each C `atexit` handler through `__funcs_on_exit`, and the
+    # stdio functions call their FILE's read and write functions, all indirectly.
+    # Crystal reaches `exit` from every allocation (`GC.oom` when one fails), so
+    # this list matters as much as the collector's. Crystal registers no C
+    # `atexit` handler and its IO does not use FILE, so no Crystal code runs
+    # from these functions.
+    WASM_ASYNCIFY_REMOVELIST_C_LIBRARY = {"__funcs_on_exit", "__stdio_exit", "__uflow", "__toread", "__fwritex", "fwrite", "vfprintf"}
+
+    # The functions asyncify leaves uninstrumented: `_start`, the asyncify
+    # boundary (`src/crystal/system/wasi/main.cr`), the collector's functions
+    # when the program links one, and wasi-libc's exit and stdio functions.
+    def self.wasm_asyncify_removelist(needs_pointer_spills : Bool) : Array(String)
+      list_of_names = ["_start"]
+      list_of_names.concat(WASM_ASYNCIFY_REMOVELIST_COLLECTOR) if needs_pointer_spills
+      list_of_names.concat(WASM_ASYNCIFY_REMOVELIST_C_LIBRARY)
+      list_of_names
+    end
+
+    # The `wasm-opt` options that give asyncify *optimization_mode*'s level
+    # without running any pass, or `nil` at `-O0`. They match Binaryen's own
+    # `-O1` to `-O3`, `-Os` and `-Oz`.
+    def self.wasm_optimize_level_options(optimization_mode : OptimizationMode) : String?
+      case optimization_mode
+      when .o0? then nil
+      when .os? then "--optimize-level=2 --shrink-level=1"
+      when .oz? then "--optimize-level=2 --shrink-level=2"
+      else           "--optimize-level=#{optimization_mode.value} --shrink-level=0"
+      end
+    end
 
     # The `wasm-opt` flags of steps 1 and 2 of the wasm32 post-link step, or
     # `nil` when neither runs. Both passes go to one `wasm-opt` run because
     # asyncify finds `_start` by its name, and `wasm-opt` drops the name
     # section when it writes a module, so a separate spill run before it
     # would hide `_start` and asyncify would instrument the boundary too.
-    #
-    # Outside `-O0` the run starts with the optimization level (`-O3` for
-    # `--release`). That optimizes the linked module before the two passes, so
-    # they spill and save fewer locals, and it sets the level at which asyncify
-    # optimizes its own instrumentation; without a level asyncify leaves that
-    # unoptimized, and step 5 recovers only part of it.
+    # The removelist is quoted: the command runs in a shell, and `GC_*` would
+    # otherwise be a glob.
     def self.wasm_spill_and_asyncify_flags(skip_fibers : Bool, needs_pointer_spills : Bool,
-                                           optimization_mode : OptimizationMode = OptimizationMode::O0) : String?
+                                           optimization_mode : OptimizationMode) : String?
       list_of_flags = [] of String
       list_of_flags << "--spill-pointers" if needs_pointer_spills
       unless skip_fibers
+        if options = wasm_optimize_level_options(optimization_mode)
+          list_of_flags << options
+        end
+        removelist = wasm_asyncify_removelist(needs_pointer_spills).join(',')
         list_of_flags << "--asyncify" \
-                         " --pass-arg=asyncify-removelist@#{WASM_ASYNCIFY_REMOVELIST.join(',')}" \
+                         " #{Process.quote_posix("--pass-arg=asyncify-removelist@#{removelist}")}" \
                          " --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
       end
-      return nil if list_of_flags.empty?
-
-      if level = wasm_opt_level(optimization_mode)
-        list_of_flags.unshift(level)
-      end
-      list_of_flags.join(' ')
+      list_of_flags.join(' ').presence
     end
 
     # The `wasm-opt` optimization flag that matches *optimization_mode*, or
