@@ -2,6 +2,28 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **One Mica and one Beryl in the standard library, each from a tagged
+  release.** The standard library carried three copies of Mica, each with its
+  own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,
+  `YAML::Mica` and `Crystal::Mica` from two untagged commits). It now carries
+  one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.0:
+  the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
+  gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
+  regenerated from Beryl v0.2.6. `scripts/vendor_crystal_mica.cr` and
+  `scripts/vendor_beryl.rb` take a tag, stop unless it resolves to the pinned
+  commit and tree and `git archive` of that commit has the pinned sha256, and
+  write a manifest naming the tag, commit, tree, archive sha256 and every
+  file's sha256 (`src/crystal/mica/VENDORED.json`,
+  `src/crystal/vendor/BERYL_VENDORED.json`). Specs check the files against
+  the manifests offline, and each script's `--check` (run by the
+  `Vendored Sources` workflow) regenerates the copy from the tag and fails on
+  any difference. Regex and YAML run the same engine code as before. From
+  the newer Mica: CRC-32 and Adler-32 pick a kernel for the processor at
+  startup on Linux and x86-64 as well as on Apple silicon
+  (`-Dmica_generic_kernels` forces the generic bodies), and the UTF-16 and
+  CJK legacy encoders and decoders take faster paths. From the newer Beryl:
+  `Crystal::Beryl::TLS::Socket#close_write` and `#write_closed?`.
+
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch
   fibers, and Boehm GC and wasi-libc's exit and stdio functions make indirect
