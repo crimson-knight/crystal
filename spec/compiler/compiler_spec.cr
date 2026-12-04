@@ -100,9 +100,11 @@ private REMOVELIST_WITH_COLLECTOR = "_start,GC_*,alloc_mark_stack,block_unmap_in
                                     "__funcs_on_exit,__stdio_exit,__uflow,__toread,__fwritex,fwrite,vfprintf"
 private REMOVELIST_WITHOUT_COLLECTOR = "_start,__funcs_on_exit,__stdio_exit,__uflow,__toread,__fwritex,fwrite,vfprintf"
 
-# The asyncify flags of a wasm32 build with fibers, for one removelist.
+# The asyncify flags of a wasm32 build with fibers, for one removelist. The
+# removelist is shell-quoted when it needs it (`GC_*` is a glob).
 private def asyncify_flags(removelist : String) : String
-  "--asyncify '--pass-arg=asyncify-removelist@#{removelist}' --pass-arg=asyncify-imports@env.crystal_asyncify_switch"
+  "--asyncify #{Process.quote_posix("--pass-arg=asyncify-removelist@#{removelist}")} " \
+  "--pass-arg=asyncify-imports@env.crystal_asyncify_switch"
 end
 
 describe "Crystal::Compiler.wasm_asyncify_removelist" do
@@ -138,6 +140,10 @@ describe "Crystal::Compiler.wasm_optimize_level_options" do
 end
 
 describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
+  it "quotes the removelist that holds the GC_* glob" do
+    asyncify_flags(REMOVELIST_WITH_COLLECTOR).should contain("'--pass-arg=asyncify-removelist@_start,GC_*,")
+  end
+
   it "spills pointers before asyncify in a build with fibers and a collector" do
     Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
       optimization_mode: Crystal::Compiler::OptimizationMode::O0)
