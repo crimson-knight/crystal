@@ -371,11 +371,14 @@ module Crystal::Mica::Core
     private ERROR_SHIFT  = ValidationState::Error.value.to_u64 * 6
     private ACCEPT_SHIFT = ValidationState::Accept.value.to_u64 * 6
 
+    @@validation_storage = uninitialized StaticArray(UInt64, 256)
+
     # One row per byte value: for each state, the shift of the state that
     # byte leads to, at bit `6 × state` ("shift DFA": the next state is
-    # `(row >> state) & 63`).
+    # `(row >> state) & 63`). Static storage filled in place
+    # (scripts/check_static_array_constants.cr).
     private VALIDATION_TABLE = begin
-      table = StaticArray(UInt64, 256).new(0_u64)
+      table = Slice.new(pointerof(@@validation_storage).as(UInt64*), 256)
       256.times do |byte|
         row = 0_u64
         ValidationState.each do |state|

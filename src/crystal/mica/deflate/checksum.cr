@@ -6,10 +6,15 @@ module Crystal::Mica::Deflate
   # Mica::Deflate::CRC32.update(0_u32, "123456789".to_slice) # => 0xCBF43926
   # ```
   module CRC32
+    @@table_storage = uninitialized StaticArray(UInt32, 2048)
+
     # Eight 256-entry tables: table k maps a byte to its CRC contribution
-    # k bytes ahead.
+    # k bytes ahead. Static storage filled in place: an 8 KiB `StaticArray`
+    # constant is copied into place one element at a time, which cost
+    # seconds of every release build (scripts/check_static_array_constants.cr),
+    # and a `Slice` of its own would sit in the collector's heap.
     TABLES = begin
-      tables = StaticArray(UInt32, 2048).new(0_u32)
+      tables = Slice.new(pointerof(@@table_storage).as(UInt32*), 2048)
       256.times do |index|
         crc = index.to_u32
         8.times { crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xEDB88320_u32 : crc >> 1 }

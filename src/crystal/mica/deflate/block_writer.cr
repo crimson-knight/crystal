@@ -100,16 +100,20 @@ module Crystal::Mica::Deflate
     # Code lengths of the fixed distance code.
     FIXED_DISTANCE_LENGTHS = StaticArray(UInt8, 30).new(5_u8)
 
-    # The symbol tables of the fixed codes, built once.
+    @@fixed_storage = uninitialized SymbolTables
+
+    # The symbol tables of the fixed codes, built once, in static storage.
+    # A `SymbolTables` constant (2,168 bytes) was copied into place one
+    # element at a time at startup, and into a local for every fixed block
+    # (scripts/check_static_array_constants.cr).
     FIXED_TABLES = begin
       literal_codes = StaticArray(UInt16, 288).new(0_u16)
       distance_codes = StaticArray(UInt16, 30).new(0_u16)
       HuffmanCodeBuilder.assign_canonical_codes(FIXED_LITERAL_LENGTHS.to_unsafe, literal_codes.to_unsafe, 288)
       HuffmanCodeBuilder.assign_canonical_codes(FIXED_DISTANCE_LENGTHS.to_unsafe, distance_codes.to_unsafe, 30)
-      tables = SymbolTables.new
-      tables.fill(FIXED_LITERAL_LENGTHS.to_unsafe, literal_codes.to_unsafe, 288, FIXED_DISTANCE_LENGTHS.to_unsafe,
+      @@fixed_storage.fill(FIXED_LITERAL_LENGTHS.to_unsafe, literal_codes.to_unsafe, 288, FIXED_DISTANCE_LENGTHS.to_unsafe,
         distance_codes.to_unsafe, DISTANCE_CODES)
-      tables
+      pointerof(@@fixed_storage)
     end
 
     # What the symbol loop reads for one block: for each literal byte and
@@ -279,8 +283,7 @@ module Crystal::Mica::Deflate
       elsif fixed_bytes == smallest_bytes
         reserve(@sink ? 1 : fixed_bytes + 1)
         put_bits((1_u32 << 1) | (is_final ? 1_u32 : 0_u32), 3)
-        tables = FIXED_TABLES
-        write_symbols(symbols, symbol_count, pointerof(tables))
+        write_symbols(symbols, symbol_count, FIXED_TABLES)
       else
         reserve(@sink ? MAX_DYNAMIC_HEADER_BYTES : dynamic_bytes + 1)
         put_bits((2_u32 << 1) | (is_final ? 1_u32 : 0_u32), 3)

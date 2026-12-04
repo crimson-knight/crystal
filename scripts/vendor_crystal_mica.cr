@@ -15,9 +15,9 @@
 #
 # Usage:
 #
-#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.1
-#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.1 --check
-#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.1 --source path/to/mica/clone
+#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.2
+#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.2 --check
+#     crystal run scripts/vendor_crystal_mica.cr -- --tag v0.4.2 --source path/to/mica/clone
 #
 # The script fetches *tag* from https://github.com/amberframework/mica (or
 # reads it from the clone given with `--source`) and stops unless the tag
@@ -62,11 +62,11 @@ TARGET            = File.expand_path("../src/crystal/mica", __DIR__)
 record Pin, tag_object : String, commit : String, tree : String, tarball_sha256 : String
 
 PINS = {
-  "v0.4.1" => Pin.new(
-    tag_object: "aacea5b0e3725fedc62b2cd2a16686b55862641a",
-    commit: "ff1d1a555b586986debe6e39e9e748ae44b64572",
-    tree: "6d42a906ea0c0a19da52a612f095da495f892624",
-    tarball_sha256: "375f83f9102ad74179714e3f49f8066e20fcb31ecce0bda2de0b0d46342cad1f",
+  "v0.4.2" => Pin.new(
+    tag_object: "1f3874f1d0ed404d59ba90cdf18a38ff4d3226cc",
+    commit: "20e75f2fe3064b89506760b375af5583570d0a6c",
+    tree: "3037df4f5c016ae42e51eaf21bae089fb1297f95",
+    tarball_sha256: "9ef50aa286ebee508b6d2b56278d30ab6efb268559d9df5aa5716e81f8a82c9c",
   ),
 }
 

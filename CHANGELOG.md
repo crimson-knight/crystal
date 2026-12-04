@@ -6,7 +6,7 @@
   release.** The standard library carried three copies of Mica, each with its
   own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,
   `YAML::Mica` and `Crystal::Mica` from two untagged commits). It now carries
-  one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.1:
+  one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.2:
   the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
   gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
   regenerated from Beryl v0.2.6. `scripts/vendor_crystal_mica.cr` and

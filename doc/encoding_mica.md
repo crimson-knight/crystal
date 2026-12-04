@@ -92,7 +92,7 @@ or ê waiting for a combining mark) are closed at the end of the write.
   the `Crystal::Mica` namespace: the regex engine, the YAML pull parser
   and emitter, DEFLATE with zlib and gzip, the encoding engine, and the
   `Mica::Core` files those use, once. `scripts/vendor_crystal_mica.cr`
-  generates it from a tagged Mica release (`--tag v0.4.1`): it stops
+  generates it from a tagged Mica release (`--tag v0.4.2`): it stops
   unless the tag is the pinned tag object and resolves to the pinned commit
   and tree and the release tarball (`git archive --format=tar.gz
   --prefix=mica-VERSION/`) has the pinned sha256, reads every file from

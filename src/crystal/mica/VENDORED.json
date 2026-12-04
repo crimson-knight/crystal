@@ -1,11 +1,11 @@
 {
   "source": "https://github.com/amberframework/mica",
-  "tag": "v0.4.1",
-  "tag_object": "aacea5b0e3725fedc62b2cd2a16686b55862641a",
-  "version": "0.4.1",
-  "commit": "ff1d1a555b586986debe6e39e9e748ae44b64572",
-  "tree": "6d42a906ea0c0a19da52a612f095da495f892624",
-  "tarball_sha256": "375f83f9102ad74179714e3f49f8066e20fcb31ecce0bda2de0b0d46342cad1f",
+  "tag": "v0.4.2",
+  "tag_object": "1f3874f1d0ed404d59ba90cdf18a38ff4d3226cc",
+  "version": "0.4.2",
+  "commit": "20e75f2fe3064b89506760b375af5583570d0a6c",
+  "tree": "3037df4f5c016ae42e51eaf21bae089fb1297f95",
+  "tarball_sha256": "9ef50aa286ebee508b6d2b56278d30ab6efb268559d9df5aa5716e81f8a82c9c",
   "namespace": "Crystal::Mica",
   "made_by": "scripts/vendor_crystal_mica.cr",
   "note": "A pinned copy of a tagged Mica release. Change Mica in its own repository, tag it, and run the script again; edits made here fail the check.",
@@ -44,7 +44,7 @@
     },
     {
       "path": "core/utf8.cr",
-      "sha256": "e48194d9bf26bb47308db4471e31675457ed328f097273822be5239a90edfebe"
+      "sha256": "6c206c151406b0865cdc7e3216837a76045389d137507f1987e2b9dc535a5423"
     },
     {
       "path": "core/work_budget.cr",
@@ -56,11 +56,11 @@
     },
     {
       "path": "deflate/block_writer.cr",
-      "sha256": "4c2415d2cd70ff1e094ca5c93b22609490f2a8da1aabcc11cdb3ddf5578f7804"
+      "sha256": "268b9c2d3de71cca9399c015af235213229890570fcfc637a0f0416f24267295"
     },
     {
       "path": "deflate/checksum.cr",
-      "sha256": "6b6b0412ebe02fbcd7b2ed750663442b955fa7024496accbbc4638a24a90b946"
+      "sha256": "28fb1a1a015101c5fc32f2a1e62289e2a958c922e541a244243ef8bad3ea7d78"
     },
     {
       "path": "deflate/decode_limits.cr",
@@ -420,7 +420,7 @@
     },
     {
       "path": "version.cr",
-      "sha256": "498d7b28046c867b154656ed750e6b3f223b27aa061d52876e4d2bc3169328dc"
+      "sha256": "3fa3e0f4a4d03168d70cf92f5c8acaaab44f2576b6fce5236a1b7cf39e8af237"
     },
     {
       "path": "yaml.cr",
