@@ -1,6 +1,7 @@
 require "../../spec_helper"
 require "json"
 require "digest/sha256"
+require "crystal/mica/version"
 
 # The offline half of `scripts/vendor_crystal_mica.cr --check`: every file of
 # the vendored Mica matches the sha256 its manifest pins, and no file under
