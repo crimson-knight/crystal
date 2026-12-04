@@ -143,10 +143,10 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
   it "shell-quotes the removelist only when it holds the GC_* glob" do
     Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: true,
       optimization_mode: Crystal::Compiler::OptimizationMode::O0)
-      .should contain("'--pass-arg=asyncify-removelist@_start,GC_*,")
+      .to_s.should contain("'--pass-arg=asyncify-removelist@_start,GC_*,")
     Crystal::Compiler.wasm_spill_and_asyncify_flags(skip_fibers: false, needs_pointer_spills: false,
       optimization_mode: Crystal::Compiler::OptimizationMode::O0)
-      .should_not contain("'")
+      .to_s.should_not contain("'")
   end
 
   it "spills pointers before asyncify in a build with fibers and a collector" do
