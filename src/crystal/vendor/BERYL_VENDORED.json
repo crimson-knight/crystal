@@ -1,8 +1,11 @@
 {
   "source": "https://github.com/amberframework/beryl",
-  "commit": "cc0948fd41b9026ceed2a60e601b8e3088d9a6f2",
+  "tag": "v0.2.6",
+  "commit": "d14599436532a28029a100c410646de03895637b",
+  "tree": "0da347c65e2a95091706bc45f9f0c3dcbea01817",
+  "archive_sha256": "6897eafe166ef2446726fcfaeb8dc0a7f12338aa87b24c18e16ed37ce0fec67c",
   "namespace": "Crystal::Beryl",
-  "made_by": "scripts/vendor_into.rb",
+  "made_by": "scripts/vendor_beryl.rb, which runs Beryl's scripts/vendor_into.rb at the tag",
   "note": "A pinned copy. Change Beryl in its own repository, then run the script again; edits made here fail the check.",
   "list_of_files": [
     {
@@ -562,8 +565,8 @@
     },
     {
       "path": "beryl/tls/record_layer.cr",
-      "sha256": "5b815ce18662d8db39ef3a99c5c0347c7181f69a61276581e5dc0d06b71c97ce",
-      "source_sha256": "3e633626fa1acf8c7346975e2b80a2c9eae4e80f96c9a69d89d7a53b85f0699a"
+      "sha256": "cfe02a26c9c6cadc5ad98702d612328f6c88b9cc726965de0031e8af5ed26b7e",
+      "source_sha256": "482148865c718ab650c1163d5494a7a35bb02a1f1c9b0d88203897cefe01e0cb"
     },
     {
       "path": "beryl/tls/record_protection.cr",
@@ -582,8 +585,8 @@
     },
     {
       "path": "beryl/tls/socket.cr",
-      "sha256": "2693d8864f9035e2dd46c369b305f98ec116b556912c489bf7568bd297158014",
-      "source_sha256": "4ab80bf17861e9534586ca29dfff5729f7624472f8e56cb7fa9da90deefe97d2"
+      "sha256": "e26e6f35a7f5a8426af0f092f274156b04906a5dbbd049f3c4a00acc636ade7f",
+      "source_sha256": "f4beef8000147317453bffe435c25a8c6e0058504c384015442f265f9494f786"
     },
     {
       "path": "beryl/tls/transcript_hash.cr",

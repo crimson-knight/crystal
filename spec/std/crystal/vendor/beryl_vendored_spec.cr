@@ -2,7 +2,7 @@ require "../../spec_helper"
 require "json"
 require "digest/sha256"
 
-# The check `scripts/vendor_into.rb --check` runs in Beryl's repository: every
+# The offline half of `scripts/vendor_beryl.rb --check`: every
 # file of the vendored copy matches the sha256 its manifest pins, and no file
 # anywhere under the vendor directory is there without a pin (the manifest
 # itself is the one exemption). Change Beryl in its own repository and vendor it
@@ -18,7 +18,10 @@ private struct VendoredManifest
   include JSON::Serializable
 
   getter source : String = ""
+  getter tag : String = ""
   getter commit : String = ""
+  getter tree : String = ""
+  getter archive_sha256 : String = ""
   getter namespace : String = ""
   getter list_of_files : Array(VendoredFile) = [] of VendoredFile
 end
@@ -28,9 +31,12 @@ private VENDOR_DIRECTORY = File.expand_path("../../../../src/crystal/vendor", __
 describe "the vendored Beryl" do
   manifest = VendoredManifest.from_json(File.read(File.join(VENDOR_DIRECTORY, "BERYL_VENDORED.json")))
 
-  it "pins one Beryl commit under the Crystal namespace" do
+  it "pins one tagged Beryl release under the Crystal namespace" do
     manifest.source.should eq "https://github.com/amberframework/beryl"
+    manifest.tag.should match(/\Av\d+\.\d+\.\d+\z/)
     manifest.commit.should match(/\A[0-9a-f]{40}\z/)
+    manifest.tree.should match(/\A[0-9a-f]{40}\z/)
+    manifest.archive_sha256.should match(/\A[0-9a-f]{64}\z/)
     manifest.namespace.should eq "Crystal::Beryl"
   end
 
