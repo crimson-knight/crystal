@@ -345,6 +345,10 @@ class Crystal::CodeGenVisitor
     old_llvm_context = @llvm_context
     old_llvm_typer = @llvm_typer
     old_builder = self.builder
+    # Whether the caller's block already ended (`unreachable` after a call
+    # that does not return). Positioning the builder there again below clears
+    # the flag, and the caller would then add code after the terminator.
+    caller_block_ended = old_builder.end
     old_debug_location = @current_debug_location
     old_fun = context.fun
 
@@ -505,6 +509,7 @@ class Crystal::CodeGenVisitor
       # was just generated may be disposed while the caller still holds this.
       @last = llvm_nil
       position_at_end old_position
+      @builder.end = caller_block_ended
 
       @ensure_exception_handlers = old_ensure_exception_handlers
       @rescue_block = old_rescue_block
