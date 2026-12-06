@@ -281,6 +281,55 @@ describe "Compiler#resident_modules and Compiler#resident_ir_megabytes" do
     end
   end
 
+  it "generates the deferred functions of a deep chain in a proc literal when the top-level code ends in a call that does not return" do
+    with_tempfile("module_spill_deep_chain_before_exit") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      # The chain of 12 functions is reached only through a proc literal,
+      # which the top-level code generates itself, so its deferred end is
+      # still waiting when the top-level code ends. `exit` was generated
+      # inside the literal, so the last statement generates nothing new and
+      # ends the main function with `unreachable`. Generating the deferred
+      # functions then put the builder back at the end of that block and
+      # cleared its end flag, and the main function got a `ret` after the
+      # `unreachable` (crimson-knight/crystal#116: "Terminator found in the
+      # middle of a basic block").
+      File.write(program, <<-CRYSTAL)
+        require "prelude"
+
+        {% for index in 1..12 %}
+          module Step{{index}}
+            def self.call(value : Int32) : Int32
+              {% if index < 12 %}
+                Step{{index + 1}}.call(value + {{index}})
+              {% else %}
+                value + {{index}}
+              {% end %}
+            end
+          end
+        {% end %}
+
+        work = -> do
+          result = Step1.call(0)
+          exit(1) if result != 78
+          puts result
+        end
+        work.call
+        exit 0
+        CRYSTAL
+      executable = File.join(directory, "deep_chain_before_exit")
+
+      compiler = Crystal::Compiler.new
+      compiler.resident_ir_megabytes = 1
+      ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+      compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+
+      module_spill = compiler.last_module_spill.should_not be_nil
+      module_spill.deferred_fun_count.should be > 0
+      Process.capture(executable).should eq("78\n")
+    end
+  end
+
   it "keeps every module in memory with 0" do
     with_tempfile("module_spill_off") do |directory|
       Dir.mkdir_p(directory)
