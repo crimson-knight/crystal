@@ -644,10 +644,10 @@ class Crystal::Command
         opts.on("--single-module", "Generate a single LLVM module") do
           compiler.single_module = true
         end
-        opts.on("--threads NUM", "Maximum number of threads to use") do |n_threads|
+        opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
           compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
         end
-        opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8; at most --threads unless release partitions are on)") do |release_units|
+        opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 12 or more fast cores; --threads bounds how many are built at once)") do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
         opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
@@ -843,10 +843,10 @@ class Crystal::Command
     opts.on("--single-module", "Generate a single LLVM module") do
       compiler.single_module = true
     end
-    opts.on("--threads NUM", "Maximum number of threads to use") do |n_threads|
+    opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
       compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
     end
-    opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8; at most --threads unless release partitions are on)") do |release_units|
+    opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 12 or more fast cores; --threads bounds how many are built at once)") do |release_units|
       compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
     end
     opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
@@ -1032,6 +1032,13 @@ class Crystal::Command
 
   private def new_compiler
     compiler = Compiler.new
+    # The thread limit of CRYSTAL_BUILD_THREADS; --threads, read after this,
+    # takes precedence.
+    if thread_limit_text = ENV["CRYSTAL_BUILD_THREADS"]?.presence
+      thread_limit = Compiler.thread_limit_from?(thread_limit_text)
+      abort! "invalid CRYSTAL_BUILD_THREADS: #{thread_limit_text}", :USAGE_ERROR unless thread_limit
+      compiler.n_threads = thread_limit
+    end
     compiler.codegen_worker_executable = @codegen_worker_executable
     @compiler = compiler
   end

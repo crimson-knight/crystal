@@ -108,10 +108,15 @@ crystal-build - Compile a Crystal program
   Compile in release mode. Equivalent to *-O3 --single-module*
 *--release-units* _NUM_::
   Emit an optimized single-module build as _NUM_ object files in parallel,
-  and with release partitions split it into _NUM_ partitions (8 by default).
+  and with release partitions split it into _NUM_ partitions. By default
+  the count follows the machine: 8, or 16 on a machine with 12 or more
+  fast cores (the performance cores of Apple silicon; every core
+  elsewhere). The program a partitioned build produces depends on the
+  count, so give the count to build the same program on every machine.
+  *--stats* prints the count and where it came from.
 *--release-partitions*, *--no-release-partitions*::
   A release build simplifies each function, splits the program into
-  *--release-units* partitions (8 by default) and optimizes them in
+  *--release-units* partitions and optimizes them in
   parallel; an edited build reuses the objects of the partitions it did
   not change. This is the default. *--no-release-partitions* optimizes the
   program as one module and splits it only for emission, which takes about
@@ -120,7 +125,9 @@ crystal-build - Compile a Crystal program
   Optimize at most _NUM_ release partitions at the same time. By default as
   many run as fit in the memory budget (*--memory-budget*, or the memory
   limit of a Linux container) or, without one, in three quarters of the
-  machine's memory, and at least one.
+  machine's memory, and at least one; never more than *--threads*, or than
+  the machine's fast cores less one of every eight (which stay free for
+  the rest of the machine) and at least 8.
 *--memory-budget* _SIZE_::
   Fit the compilation in about _SIZE_ of memory, for example `4G` or `4096M`
   (also *CRYSTAL_MEMORY_BUDGET*). Near the budget the garbage collector
@@ -143,8 +150,12 @@ crystal-build - Compile a Crystal program
   Generate a single LLVM module.  By default, one LLVM module is created for
   each type in a program.  *--release* implies this option.
 *--threads* _NUM_::
-  Maximum number of threads to use for code generation. The default is 8
-  threads.
+  Use at most _NUM_ threads, in debug and release builds alike (also
+  *CRYSTAL_BUILD_THREADS*). The default is every core of the machine. Give
+  a smaller number to run several builds at once or to keep a machine free
+  for other work. The limit bounds how many release partitions are
+  optimized at the same time and never how many there are, so a limited
+  build produces the program an unlimited one does.
 *--target* _TRIPLE_::
   Enable target triple; intended to use for cross-compilation. See llvm
   documentation for more information about target triple.

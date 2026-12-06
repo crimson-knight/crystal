@@ -301,8 +301,15 @@ private def function_symbol_names(nm, executable)
 end
 
 describe "Compiler#release_units" do
-  it "defaults to emitting the optimized module as eight parts" do
-    Crystal::Compiler.new.release_units.should eq(8)
+  it "defaults to the count for this machine's cores, and keeps a count that is given" do
+    compiler = Crystal::Compiler.new
+    compiler.release_units.should eq(Crystal::MachineCores.detect.release_unit_count)
+    {8, 16}.should contain(compiler.release_units)
+    compiler.release_units_follow_machine?.should be_true
+
+    compiler.release_units = 5
+    compiler.release_units.should eq(5)
+    compiler.release_units_follow_machine?.should be_false
   end
 
   it "builds a release program from parts that behaves like the single-object build" do
@@ -879,6 +886,54 @@ describe "Compiler#release_partitions?" do
         Array.new(4) { |index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")) }
       end
       list_of_builds[0].should eq(list_of_builds[1])
+    end
+  end
+
+  it "runs at most --threads partitions at a time, and builds the same objects with the limit as without" do
+    with_tempfile("release_partitions_thread_limit") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, ISLAND_PROGRAM)
+      list_of_builds = {8, 2}.map do |thread_limit|
+        FileUtils.rm_rf(program_cache_directory(directory))
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 4
+        compiler.release_islands = false
+        compiler.n_threads = thread_limit
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        executable = File.join(directory, "threads#{thread_limit}")
+        compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+
+        summary = compiler.last_list_of_unit_summaries.find! { |unit| unit.partition_count > 0 }
+        summary.partition_count.should eq(4)
+        summary.partition_worker_count.should eq({thread_limit, 4}.min)
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+        Array.new(4) { |index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")) }
+      end
+      list_of_builds[0].should eq(list_of_builds[1])
+    end
+  end
+
+  it "builds programs that behave the same whatever the number of partitions" do
+    with_tempfile("release_partitions_counts") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, ISLAND_PROGRAM)
+      {2, 8, 12, 16}.each do |release_units|
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = release_units
+        compiler.release_islands = false
+        compiler.n_threads = 8
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        executable = File.join(directory, "units#{release_units}")
+        compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+
+        summary = compiler.last_list_of_unit_summaries.find! { |unit| unit.partition_count > 0 }
+        summary.partition_count.should eq(release_units)
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+      end
     end
   end
 
