@@ -3715,7 +3715,16 @@ module Crystal
         simplification_started_at = Time.instant
         target_machine = compiler.create_target_machine
         begin
-          compiler.simplify_before_partitioning(llvm_mod, target_machine)
+          # I1 probe instrumentation: dump the module before and after the
+          # pre-split simplification, and skip that simplification on request.
+          if probe_dir = ENV["CRYSTAL_PROBE_PARTITION_DUMP_DIR"]?.presence
+            Dir.mkdir_p(probe_dir)
+            llvm_mod.write_bitcode_to_file(File.join(probe_dir, "presplit-raw.bc"))
+          end
+          compiler.simplify_before_partitioning(llvm_mod, target_machine) unless ENV["CRYSTAL_PROBE_SKIP_PRESPLIT_SIMPLIFY"]? == "1"
+          if probe_dir = ENV["CRYSTAL_PROBE_PARTITION_DUMP_DIR"]?.presence
+            llvm_mod.write_bitcode_to_file(File.join(probe_dir, "presplit-simplified.bc"))
+          end
         ensure
           target_machine.dispose
         end
@@ -3903,6 +3912,9 @@ module Crystal
         def load(bitcode : LLVM::MemoryBuffer) : Nil
           @read_seconds = (Time.instant - @started_at).total_seconds
           @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
+          if probe_dir = ENV["CRYSTAL_PROBE_PARTITION_DUMP_DIR"]?.presence
+            File.write(File.join(probe_dir, "p#{@index}.bc"), bitcode.to_slice)
+          end
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
         end
