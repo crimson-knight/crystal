@@ -125,6 +125,7 @@ jobs:
           shopt -s nullglob
           list_of_spec_files=()
           for spec_file in $FORK_SPEC_GROUPS; do
+            [ -f "$spec_file" ] || continue
             case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
             list_of_spec_files+=("$spec_file")
           done
@@ -190,8 +191,8 @@ jobs:
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           echo "LLVM_CONFIG=$RUNNER_TEMP/llvm/bin/llvm-config" >> "$GITHUB_ENV"
           # This LLVM links statically against libc++; the compiler's default
-          # flags name only libstdc++, so the link gets libc++ as well.
-          echo "LLVM_LDFLAGS=$("$RUNNER_TEMP/llvm/bin/llvm-config" --libs --system-libs --ldflags | tr '\n' ' ') -lc++" >> "$GITHUB_ENV"
+          # flags name only libstdc++, so the link gets libc++ and libc++abi too.
+          echo "LLVM_LDFLAGS=$("$RUNNER_TEMP/llvm/bin/llvm-config" --libs --system-libs --ldflags | tr '\n' ' ') -lc++ -lc++abi" >> "$GITHUB_ENV"
           echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
@@ -210,6 +211,7 @@ jobs:
           shopt -s nullglob
           list_of_spec_files=()
           for spec_file in $FORK_SPEC_GROUPS; do
+            [ -f "$spec_file" ] || continue
             case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
             list_of_spec_files+=("$spec_file")
           done
