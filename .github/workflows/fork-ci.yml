@@ -64,11 +64,12 @@ env:
     spec/compiler/codegen/released_body_spec.cr
     spec/compiler/memory_budget_spec.cr
     spec/compiler/macro/macro_run_seed_spec.cr
-  # The patterns above that may match no file: a branch from before the file
-  # existed still runs the rest. Every other pattern must match a file, so a
+  # The patterns above that may match no file: open pull requests add these
+  # files, and a branch from before they existed still runs the rest. Every other pattern must match a file, so a
   # renamed or deleted spec file fails its job instead of leaving it quietly.
   SPEC_FILES_THAT_MAY_BE_ABSENT: >-
     spec/compiler/machine_cores_spec.cr
+    spec/compiler/incremental/*_spec.cr
   # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
   # which these runners do not carry.
   FORK_SPEC_EXCLUDED: >-
@@ -198,7 +199,10 @@ jobs:
           shopt -s nullglob
           list_of_spec_files=()
           for spec_pattern in "${list_of_spec_patterns[@]}"; do
-            list_of_matches=($spec_pattern)
+            list_of_matches=()
+            for spec_file in $spec_pattern; do
+              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
+            done
             if [ "${#list_of_matches[@]}" = 0 ]; then
               case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
                 *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
@@ -259,6 +263,10 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           LLVM_FORMULA_VERSION: 21.1.8_1
           LLVM_BOTTLE_SHA256: aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+          LLVM_DEPENDENCY_PINS: |-
+            lz4 1.11.1_0 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d installed=1.11.1
+            xz 5.8.4_0 d291ad2277682238329b0e4d249e5e2c948c4b10cd64dba1963d897330ad88dd installed=5.8.4
+            zstd 1.6.0_0 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4 installed=1.6.0
         run: |
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal"
           cd "$RUNNER_TEMP/downloads"
@@ -279,11 +287,16 @@ jobs:
             exit 1
           fi
 
-          # What llvm@21 was installed with: every formula it depends on, with
-          # the version and bottle the runner's Homebrew holds for it.
-          for formula in $(brew deps llvm@21); do
-            brew info --json=v2 "$formula" | jq -r '.formulae[0] | "dependency \(.name) \(.versions.stable)_\(.revision) \(.bottle.stable.files.arm64_tahoe.sha256 // .bottle.stable.files.all.sha256) installed=\(.installed[0].version // "none")"'
-          done
+          # Every formula llvm@21 depends on is pinned the same way: the
+          # version and bottle the runner holds, and that version installed.
+          list_of_dependencies="$(for formula in $(brew deps llvm@21); do
+            brew info --json=v2 "$formula" | jq -r '.formulae[0] | "\(.name) \(.versions.stable)_\(.revision) \(.bottle.stable.files.arm64_tahoe.sha256 // .bottle.stable.files.all.sha256) installed=\(.installed[0].version // "none")"'
+          done)"
+          if [ "$list_of_dependencies" != "$LLVM_DEPENDENCY_PINS" ]; then
+            echo "::error::llvm@21 dependencies differ from the pinned list"
+            diff <(echo "$LLVM_DEPENDENCY_PINS") <(echo "$list_of_dependencies") || true
+            exit 1
+          fi
 
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "$GITHUB_ENV"
@@ -352,7 +365,10 @@ jobs:
           shopt -s nullglob
           list_of_spec_files=()
           for spec_pattern in "${list_of_spec_patterns[@]}"; do
-            list_of_matches=($spec_pattern)
+            list_of_matches=()
+            for spec_file in $spec_pattern; do
+              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
+            done
             if [ "${#list_of_matches[@]}" = 0 ]; then
               case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
                 *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
