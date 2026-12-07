@@ -1503,6 +1503,10 @@ module Crystal
       end
     end
 
+    # The linker option that gives each kind of code section an output
+    # section of its own (see `#keep_text_section_prefixes`).
+    KEEP_TEXT_SECTION_PREFIX_FLAG = "-Wl,-z,keep-text-section-prefix"
+
     # Asks lld or mold to give each kind of code section an output section of
     # its own (`-z keep-text-section-prefix`): LLVM emits the functions it
     # marks cold (the `NoReturn` raise helpers, for one) into `.text.unlikely.`
@@ -1512,13 +1516,47 @@ module Crystal
     # where the single-object build has it all in one place. With the option
     # the cold functions of every object are laid out together, in object
     # order, and the other code likewise, so both builds place every function
-    # in the same order. GNU ld groups these sections by itself. A command
-    # line that already names the option, either way, is left as it is.
+    # in the same order. GNU ld groups these sections by itself.
+    #
+    # The option is passed only to a linker that takes it (see
+    # `.linker_keeps_text_section_prefixes?`). A command line that already
+    # names the option, either way, is left as it is, and so is the command a
+    # cross-compilation prints, which another machine's linker runs.
     private def keep_text_section_prefixes(link_flags : String) : String
-      return link_flags unless link_flags.includes?("-fuse-ld=lld") || link_flags.includes?("-fuse-ld=mold")
+      return link_flags if @cross_compile
       return link_flags if link_flags.includes?("keep-text-section-prefix")
 
-      link_flags + " -Wl,-z,keep-text-section-prefix"
+      linker_choice = {"-fuse-ld=lld", "-fuse-ld=mold"}.find { |choice| link_flags.includes?(choice) }
+      return link_flags unless linker_choice
+      return link_flags unless Compiler.linker_keeps_text_section_prefixes?(linker_choice)
+
+      "#{link_flags} #{KEEP_TEXT_SECTION_PREFIX_FLAG}"
+    end
+
+    # Whether the linker that *linker_choice* names (`-fuse-ld=lld` or
+    # `-fuse-ld=mold`) takes `-z keep-text-section-prefix`. A trial link of an
+    # empty C program answers that once for a linker executable: the answer is
+    # kept in the cache directory under the linker's path, size and
+    # modification time. A linker that rejects the option (an old mold, for
+    # one) links without it.
+    protected def self.linker_keeps_text_section_prefixes?(linker_choice : String) : Bool
+      linker_path = Process.find_executable(linker_choice == "-fuse-ld=mold" ? "mold" : "ld.lld")
+      linker_info = linker_path ? File.info?(linker_path) : nil
+      linker_identity = {DEFAULT_LINKER, linker_choice, linker_path, linker_info.try(&.size), linker_info.try(&.modification_time.to_unix_ns)}.join('\0')
+      answer_filename = CacheDir.instance.join("linker-keeps-text-section-prefix-#{Crystal::Digest::SHA1.hexdigest(linker_identity)[0, 16]}")
+      if File.exists?(answer_filename)
+        return File.read(answer_filename).strip == "yes"
+      end
+
+      trial_filename = "#{answer_filename}.#{Process.pid}.trial"
+      status = Process.run(DEFAULT_LINKER, ["-x", "c", "-", "-o", trial_filename, linker_choice, KEEP_TEXT_SECTION_PREFIX_FLAG],
+        input: IO::Memory.new("int main(void) { return 0; }\n"), output: Process::Redirect::Close, error: Process::Redirect::Close)
+      File.delete?(trial_filename)
+      is_accepted = status.success?
+      File.write(answer_filename, is_accepted ? "yes\n" : "no\n")
+      is_accepted
+    rescue IO::Error
+      false
     end
 
     # Tests if `mold` or `lld` are available and prefers them as linkers over

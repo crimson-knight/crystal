@@ -1,16 +1,16 @@
 name: Lint
-# crystal-alpha fork: by schedule or by hand only, never on pull requests or
-# branch pushes, so a pull request's checks show only what the fork ships.
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
 # Why:
 # upstream's contributor lint suite (prek: ameba, typos, mbake, Makefile.win
 # parity, asciidoc). Seth ruled on 2026-11-09 that amber-lsp, not ameba,
 # lints the Crystal ecosystem, and Makefile.win is Windows-only; Fork CI
 # checks formatting with the branch's own formatter
-# Run it on the fork's branch: gh workflow run lint.yml --ref incremental-compilation
-# (a scheduled run fires only from the default branch's copy of this file).
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run lint.yml --ref incremental-compilation
 on:
-  schedule:
-    - cron: '0 5 * * 1'
   workflow_dispatch:
 
 permissions: {}

@@ -1,15 +1,15 @@
 name: Forward Compatibility
 
-# crystal-alpha fork: by schedule or by hand only, never on pull requests or
-# branch pushes, so a pull request's checks show only what the fork ships.
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
 # Why:
 # upstream's matrix of older bootstrap compilers; the tap bootstraps with
 # 1.20.0, which Fork CI uses
-# Run it on the fork's branch: gh workflow run forward-compatibility.yml --ref incremental-compilation
-# (a scheduled run fires only from the default branch's copy of this file).
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run forward-compatibility.yml --ref incremental-compilation
 on:
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions: {}

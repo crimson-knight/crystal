@@ -85,7 +85,8 @@ class Thread
       return unless @fork_generation == Thread.fork_generation
 
       ret = LibC.pthread_cond_destroy(self)
-      raise RuntimeError.from_os_error("pthread_cond_destroy", Errno.new(ret)) unless ret == 0
+      # The collector calls this: an exception must not unwind through it.
+      Crystal::System.print_error("Thread::ConditionVariable#finalize: pthread_cond_destroy failed with errno %d\n", ret) unless ret == 0
     end
 
     def to_unsafe
