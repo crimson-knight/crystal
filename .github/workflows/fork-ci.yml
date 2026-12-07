@@ -189,6 +189,9 @@ jobs:
           rm crystal.tar.gz llvm.tar.xz
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           echo "LLVM_CONFIG=$RUNNER_TEMP/llvm/bin/llvm-config" >> "$GITHUB_ENV"
+          # This LLVM links statically against libc++; the compiler's default
+          # flags name only libstdc++, so the link gets libc++ as well.
+          echo "LLVM_LDFLAGS=$("$RUNNER_TEMP/llvm/bin/llvm-config" --libs --system-libs --ldflags | tr '\n' ' ') -lc++" >> "$GITHUB_ENV"
           echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
