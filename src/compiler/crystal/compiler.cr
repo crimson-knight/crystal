@@ -1456,6 +1456,7 @@ module Crystal
         # large program faster than ld64.lld: 0.7 s against 1.6 to 4 s for
         # Grant300's 7,759 objects (notes/rebuild-30s.md), so it stays.
         link_flags = use_modern_linker(link_flags) unless program.has_flag?("darwin")
+        link_flags = keep_text_section_prefixes(link_flags)
 
         # The system linker warns once per object file built for a newer
         # macOS than it links for, and Clang's default for the link differs
@@ -1500,6 +1501,24 @@ module Crystal
       unless status.success?
         stderr.puts "Warning: #{objcopy} could not remove the #{PRIVATE_SYMBOL_PREFIX}* symbols from #{output_filename}"
       end
+    end
+
+    # Asks lld or mold to give each kind of code section an output section of
+    # its own (`-z keep-text-section-prefix`): LLVM emits the functions it
+    # marks cold (the `NoReturn` raise helpers, for one) into `.text.unlikely.`
+    # of each ELF object, and both linkers otherwise lay the objects out one
+    # after another, each with its cold functions behind its other code. A
+    # release build emitted in parts then had cold code after every part,
+    # where the single-object build has it all in one place. With the option
+    # the cold functions of every object are laid out together, in object
+    # order, and the other code likewise, so both builds place every function
+    # in the same order. GNU ld groups these sections by itself. A command
+    # line that already names the option, either way, is left as it is.
+    private def keep_text_section_prefixes(link_flags : String) : String
+      return link_flags unless link_flags.includes?("-fuse-ld=lld") || link_flags.includes?("-fuse-ld=mold")
+      return link_flags if link_flags.includes?("keep-text-section-prefix")
+
+      link_flags + " -Wl,-z,keep-text-section-prefix"
     end
 
     # Tests if `mold` or `lld` are available and prefers them as linkers over
