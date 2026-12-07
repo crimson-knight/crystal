@@ -102,7 +102,7 @@ jobs:
             "$BUILD_IMAGE" /bin/sh -c "$1"
           EOF
           chmod +x "$RUNNER_TEMP/in-image"
-          "$RUNNER_TEMP/in-image" 'crystal --version && llvm-config --version'
+          "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
 
       - name: Build the compiler from this branch
         run: |
