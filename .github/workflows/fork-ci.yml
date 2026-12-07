@@ -111,7 +111,10 @@ jobs:
 
       - name: Check formatting with this branch's formatter
         if: matrix.arch == 'x86_64'
-        run: '"$RUNNER_TEMP/in-image" "make format check=1"'
+        # The sources of `make format`, less the vendored copies of Mica and
+        # Beryl, which must match their tagged releases byte for byte
+        # (vendored-sources.yml checks them).
+        run: '"$RUNNER_TEMP/in-image" "bin/crystal tool format --check --exclude src/crystal/mica --exclude src/crystal/vendor src spec samples scripts"'
 
       - name: Standard library specs
         run: '"$RUNNER_TEMP/in-image" "make std_spec threads=1"'
