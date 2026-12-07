@@ -70,6 +70,14 @@ RELEASE = %w[--release].freeze
 
 # name, base flags, flipped flags, base environment, flipped environment
 CASES = [
+  # Controls: no setting changes. The sixth element names what happens to the source between
+  # the first and the second build in the shared cache.
+  ["control: build twice", [], [], {}, {}, :nothing],
+  ["control: touch helper.cr", [], [], {}, {}, :touch],
+  ["control: edit helper.cr and put it back", [], [], {}, {}, :edit_and_revert],
+  ["control: build twice (release)", RELEASE, RELEASE, {}, {}, :nothing],
+  ["control: touch helper.cr (release)", RELEASE, RELEASE, {}, {}, :touch],
+  ["control: edit helper.cr and put it back (release)", RELEASE, RELEASE, {}, {}, :edit_and_revert],
   ["--release on", [], %w[--release]],
   ["--release off", %w[--release], []],
   ["-O0 to -O1", %w[-O0], %w[-O1]],
@@ -145,8 +153,10 @@ def write_program
 end
 
 # Returns {sha256 of the binary, program output, error text or nil}.
-def build(flags, environment)
-  FileUtils.rm_f(BINARY)
+# A clean build starts without an executable. The builds that follow in the shared cache find
+# the executable of the build before at the output path, as a developer's second build does.
+def build(flags, environment, keep_executable: false)
+  FileUtils.rm_f(BINARY) unless keep_executable
   FileUtils.rm_rf("#{BINARY}.dwarf")
   FileUtils.rm_rf("#{BINARY}.dSYM")
   env = {"CRYSTAL_CACHE_DIR" => CACHE}.merge(environment || {})
@@ -172,6 +182,30 @@ def empty_cache
   FileUtils.mkdir_p(CACHE)
 end
 
+# Copies every cached object file to WORK/objects/<label> and returns that folder.
+def copy_of_objects(label)
+  folder = File.join(WORK, "objects", label)
+  FileUtils.rm_rf(folder)
+  FileUtils.mkdir_p(folder)
+  Dir.glob(File.join(CACHE, "**", "*.o")).each { |path| FileUtils.cp(path, folder) }
+  folder
+end
+
+# Keeps both copies of every object that differs from the clean build's, for a later diff:
+# WORK/differing/<case>/<object>.clean.o and <object>.incremental.o.
+def keep_differing_objects(name, clean_folder, clean)
+  cached = object_snapshot
+  list_of_differing = clean.keys.select { |object| cached[object] && cached[object][0] != clean[object][0] }
+  return if list_of_differing.empty?
+  folder = File.join(WORK, "differing", name.gsub(/[^\w.=-]+/, "_"))
+  FileUtils.rm_rf(folder)
+  FileUtils.mkdir_p(folder)
+  list_of_differing.first(6).each do |object|
+    FileUtils.cp(File.join(clean_folder, object), File.join(folder, "#{object}.clean.o"))
+    FileUtils.cp(Dir.glob(File.join(CACHE, "**", object)).first, File.join(folder, "#{object}.incremental.o"))
+  end
+end
+
 # Objects of the clean build that the cache holds with other content, or lacks.
 def count_of_objects_differing(clean, cached)
   clean.count { |name, (digest, _)| cached[name].nil? || cached[name][0] != digest }
@@ -179,7 +213,7 @@ end
 
 write_program
 rows = []
-CASES.each_with_index do |(name, base_flags, flipped_flags, base_env, flipped_env), index|
+CASES.each_with_index do |(name, base_flags, flipped_flags, base_env, flipped_env, source_change), index|
   next if PATTERN && name !~ PATTERN
 
   unless (base_flags + flipped_flags).any? { |flag| flag.include?("debug") || flag == "--dsymutil" }
@@ -192,6 +226,7 @@ CASES.each_with_index do |(name, base_flags, flipped_flags, base_env, flipped_en
   empty_cache
   clean_flipped, clean_flipped_output, flipped_error = build(flipped_flags, flipped_env) unless error
   clean_flipped_objects = object_snapshot
+  clean_flipped_object_files = copy_of_objects("clean")
   empty_cache
   clean_flipped_again, = build(flipped_flags, flipped_env) unless error || flipped_error
   objects_deterministic = count_of_objects_differing(clean_flipped_objects, object_snapshot).zero?
@@ -204,12 +239,26 @@ CASES.each_with_index do |(name, base_flags, flipped_flags, base_env, flipped_en
 
   empty_cache
   build(base_flags, base_env)
+  helper = File.join(SOURCE_DIRECTORY, "helper.cr")
+  later = Time.now + 5
+  case source_change
+  when :touch
+    File.utime(later, later, helper)
+  when :edit_and_revert
+    File.write(helper, HELPER.sub("rjust(6", "rjust(7"))
+    File.utime(later, later, helper)
+    build(base_flags, base_env, keep_executable: true)
+    File.write(helper, HELPER)
+    File.utime(later + 5, later + 5, helper)
+  end
   before = object_snapshot
-  after_flip, after_flip_output, = build(flipped_flags, flipped_env)
+  after_flip, after_flip_output, = build(flipped_flags, flipped_env, keep_executable: true)
+  keep_differing_objects(name, clean_flipped_object_files, clean_flipped_objects)
   after = object_snapshot
   rebuilt = clean_flipped_objects.keys.count { |object| after[object] && (before[object].nil? || before[object][1] != after[object][1]) }
   stale_objects = count_of_objects_differing(clean_flipped_objects, after)
-  after_flip_back, = build(base_flags, base_env)
+  after_flip_back, = build(base_flags, base_env, keep_executable: true)
+  write_program if source_change
 
   binary_deterministic = clean_flipped == clean_flipped_again
   shape = clean_base == clean_flipped && clean_base_output == clean_flipped_output ? "neutral" : "changing"

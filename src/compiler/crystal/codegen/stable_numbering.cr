@@ -46,6 +46,18 @@ module Crystal
     # The segments of every type that has more than one, by module name.
     property segments_by_module_name : Hash(String, Segments) = {} of String => Segments
 
+    # The segment size (`Compiler#module_segment_instructions`) the kept
+    # segments were cut at. Nil in a numbering written before this was kept.
+    property module_segment_instructions : Int64? = nil
+
+    # Forgets the kept segments unless they were cut at
+    # *module_segment_instructions*, and notes that size for the segments
+    # this build keeps.
+    def keep_segments_only_for(module_segment_instructions : Int64) : Nil
+      segments_by_module_name.clear unless @module_segment_instructions == module_segment_instructions
+      @module_segment_instructions = module_segment_instructions
+    end
+
     # A short name for the function named *mangled_name* (names are long).
     # Two functions with one digest only share a segment.
     def self.function_digest(mangled_name : String) : String

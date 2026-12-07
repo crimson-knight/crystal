@@ -7,6 +7,7 @@ require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
+require "./codegen/link_record"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
 {% if flag?(:msvc) %}
@@ -614,10 +615,16 @@ module Crystal
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
+          # The same sources built with other settings are another build.
+          any_changed ||= cached_data.build_shape_identity != build_shape_identity
 
           unless any_changed
+            # An executable at the output path is kept only when it is the
+            # one the previous compilation linked (see `LinkRecord`).
             expanded_output = File.expand_path(output_filename)
-            if File.exists?(expanded_output)
+            cache_directory = CacheDir.instance.directory_for(source)
+            link_record = @no_cache ? nil : LinkRecord.read?(cache_directory)
+            if link_record && link_record.describes_executable?(cache_directory, expanded_output)
               compilation_skipped = true
               @compilation_skipped = true
             end
@@ -1021,6 +1028,9 @@ module Crystal
       # same way. Emitted LLVM IR keeps the names of local values, which
       # such a build drops.
       stable_numbering = @incremental && !@no_cache && @emit_targets.none? ? StableNumbering.load(output_dir) : nil
+      # Segments kept from a build with another segment size would cut the
+      # types of this build at that size.
+      stable_numbering.try &.keep_segments_only_for(@module_segment_instructions.to_i64)
       program.stable_numbering = stable_numbering
       # The branches a dispatch leaves out depend on the whole program, so the
       # analysis runs before code generation, and the keys of IR skipping
@@ -1604,13 +1614,23 @@ module Crystal
       # from cache and the output binary already exists. The linker inputs are
       # identical, so the output would be byte-for-byte the same.
       # An object with patched lines is reused, but not as the link saw it.
+      #
+      # The executable must also be the one linked from these files: the
+      # link record says so (see `LinkRecord`). Without it, an executable
+      # left by other settings, by another state of the program or by
+      # anything else at the output path would be kept.
       all_reused = @incremental && !@no_cache && units.all? { |unit| unit.reused_previous_compilation? && !unit.patched_lines? }
-      @link_skipped = all_reused && File.exists?(output_filename)
+      link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
+      @link_skipped = false
+      if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
+        @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names)
+      end
 
       if @link_skipped
         @progress_tracker.stage("Codegen (linking)") { }
       else
         @progress_tracker.stage("Codegen (linking)") do
+          LinkRecord.delete(output_dir)
           linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
           split_into_parts = units.any? { |unit| unit.part_count > 1 }
@@ -1629,6 +1649,9 @@ module Crystal
             needs_pointer_spills: !program.has_flag?("gc_none"))
         end
       end
+
+      # The executable is finished: nothing below changes it.
+      LinkRecord.write(output_dir, output_filename, link_command, object_names) if link_command && !@link_skipped
 
       units
     end
@@ -1698,17 +1721,78 @@ module Crystal
       end
     end
 
+    # Every setting that changes what a build writes, as one text. An
+    # incremental build skips semantic analysis and code generation only when
+    # the build before had the same sources and the same text (see
+    # `IncrementalCacheData#build_shape_identity`).
+    #
+    # A new flag or environment switch that changes the object files or the
+    # executable goes here, with a line in
+    # `spec/compiler/incremental/build_shape_identity_spec.cr`. Settings that
+    # only change how the compiler works (thread counts, memory budgets) stay
+    # out, so that changing them reuses everything.
+    def build_shape_identity : String
+      String.build do |io|
+        io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << IrSkip.compiler_identity
+        io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
+        io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
+        io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
+        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
+        io << "|segment=" << @module_segment_instructions
+        io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
+        io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
+        LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
+      end
+    end
+
+    # Environment variables that change what a build writes: where source
+    # and libraries are found, the linker driver, and the switches of code
+    # generation that are read from the environment.
+    LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES = {
+      "CRYSTAL_PATH", "CRYSTAL_LIBRARY_PATH", "CC",
+      "CRYSTAL_SHARE_OWNER_SHAPES", "CRYSTAL_SHARE_BLOCK_INSTANCES",
+    }
+
+    # Only an incremental build can skip the linker, so only it keeps the
+    # record of the link.
+    private def keeps_link_record? : Bool
+      @incremental && !@no_cache
+    end
+
+    # What `LinkRecord` keeps of the linker command: the command before its
+    # library flags are expanded (expanding runs `pkg-config`, too slow for a
+    # build that then skips the linker), and whether private symbols are
+    # stripped.
+    private def link_record_command(program, units, object_names, output_filename, output_dir) : String
+      source_dir = Dir.current
+      split_into_parts = units.any? { |unit| unit.part_count > 1 }
+      Dir.cd(output_dir) do
+        linker_name, command, args = linker_command(program, object_names, output_filename, output_dir, source_dir: source_dir)
+        String.build do |io|
+          io << linker_name << '\n' << command << '\n'
+          args.try &.join(io, '\n')
+          io << "\nprivate symbols stripped" if split_into_parts
+        end
+      end
+    end
+
     # Links the object files with a linker command that was put together
     # earlier (see `#linker_invocation`), as the last step of a build that
-    # was handed to `ObjectStage`.
+    # was handed to `ObjectStage`, and leaves the record of the link
+    # (*link_record_command* and *list_of_object_names*, see `LinkRecord`).
     protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
-                                    output_filename : String, output_dir : String) : Nil
+                                    output_filename : String, output_dir : String,
+                                    link_record_command : String?, list_of_object_names : Array(String)) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
       @progress_tracker.stage("Codegen (linking)") do
+        LinkRecord.delete(output_dir)
         Dir.cd(output_dir) { run_linker linker_name, command, args }
+        if link_record_command
+          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names)
+        end
       end
     end
 
@@ -1785,6 +1869,8 @@ module Crystal
           linker_name: linker_name,
           linker_command: command,
           list_of_linker_arguments: args,
+          link_record_command: keeps_link_record? ? link_record_command(program, units, object_names, output_filename, output_dir) : nil,
+          list_of_object_names: object_names,
           output_directory: output_dir,
           output_filename: output_filename,
           writes_dwarf_companion: writes_dwarf_companion,
@@ -2545,6 +2631,7 @@ module Crystal
         macro_program_runs: program.set_of_macro_program_runs.empty? ? nil : program.set_of_macro_program_runs.to_a,
         working_directory: Dir.current,
         sources_checked_at_unix_ms: @sources_checked_at_unix_ms,
+        build_shape_identity: build_shape_identity,
       )
 
       IncrementalCache.save(output_dir, data, cache_filename)

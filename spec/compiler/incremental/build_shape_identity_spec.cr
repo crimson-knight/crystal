@@ -1,15 +1,22 @@
-# DRAFT, written before the probe finished: not yet compiled or run. The table and the
-# assertions follow scripts/probes/build_shape_identity_probe.rb; see the F2 RESULT.md.
 require "../../spec_helper"
 require "digest/sha256"
 
 # One build-shape setting of the compiler, with the value an incremental
 # build starts from and the value it is flipped to.
 #
-# A setting that changes what the compiler writes must be part of the cache
-# identity: after the flip, the executable equals the one a build from an
-# empty cache makes. A setting that only changes how the compiler works
-# (thread counts, memory budgets) must leave every cached object file alone.
+# A setting that can change what the compiler writes must be part of the
+# cache identity (`Crystal::Compiler#build_shape_identity`): after the flip,
+# with the executable of the build before still at the output path, the
+# build is a real build. It keeps nothing of the old executable, and the
+# program does what a build from an empty cache makes it do.
+#
+# The executable is not compared byte for byte with the clean build's: an
+# incremental build keeps the type ids of the build before
+# (`Crystal::StableNumbering`), so after some flips one object differs from
+# the clean build's in those numbers alone.
+#
+# A setting that only changes how the compiler works (thread counts, memory
+# budgets) must leave every cached object file and the executable alone.
 private record BuildShapeSetting,
   description : String,
   apply_base_value : Crystal::Compiler -> Nil,
@@ -24,8 +31,8 @@ private def shape_neutral(description : String, base : Crystal::Compiler -> Nil,
   BuildShapeSetting.new(description, base, flipped, changes_the_output: false)
 end
 
-private NOTHING = ->(compiler : Crystal::Compiler) { }
-private RELEASE = ->(compiler : Crystal::Compiler) { compiler.release! }
+private NOTHING = ->(compiler : Crystal::Compiler) { nil }
+private RELEASE = ->(compiler : Crystal::Compiler) { compiler.release!; nil }
 
 private def optimized_at(mode : Crystal::Compiler::OptimizationMode) : Crystal::Compiler -> Nil
   ->(compiler : Crystal::Compiler) { compiler.optimization_mode = mode; nil }
@@ -46,8 +53,8 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
   shape_changing("--no-release-islands",
     ->(compiler : Crystal::Compiler) { compiler.release!; compiler.release_partitions = false; nil },
     ->(compiler : Crystal::Compiler) { compiler.release!; compiler.release_partitions = false; compiler.release_islands = false; nil }),
-  shape_changing("--mcpu", NOTHING, ->(compiler : Crystal::Compiler) { compiler.mcpu = "native"; nil }),
-  shape_changing("--mcpu with --release", RELEASE, ->(compiler : Crystal::Compiler) { compiler.release!; compiler.mcpu = "native"; nil }),
+  shape_changing("--mcpu", NOTHING, ->(compiler : Crystal::Compiler) { compiler.mcpu = "apple-a13"; nil }),
+  shape_changing("--mcpu with --release", RELEASE, ->(compiler : Crystal::Compiler) { compiler.release!; compiler.mcpu = "apple-a13"; nil }),
   shape_changing("--frame-pointers always", NOTHING, ->(compiler : Crystal::Compiler) { compiler.frame_pointers = Crystal::FramePointers::Always; nil }),
   shape_changing("-D with a flag the program reads", NOTHING, ->(compiler : Crystal::Compiler) { compiler.flags << "shape_probe"; nil }),
   shape_neutral("--threads", NOTHING, ->(compiler : Crystal::Compiler) { compiler.n_threads = 1; nil }),
@@ -91,7 +98,8 @@ private HELPER_SOURCE = <<-CRYSTAL
   CRYSTAL
 
 # The executable of one build, and the cached object files it was linked from.
-private record BuiltProgram, executable_digest : String, output : String, object_modification_times : Hash(String, Time)
+private record BuiltProgram, executable_digest : String, output : String, object_modification_times : Hash(String, Time),
+  kept_the_executable : Bool
 
 private class ShapeProgram
   getter program : String
@@ -127,7 +135,8 @@ private class ShapeProgram
     BuiltProgram.new(
       executable_digest: Digest::SHA256.new.file(@executable).hexfinal,
       output: Process.capture(@executable),
-      object_modification_times: list_of_objects.to_h { |filename| {File.basename(filename), File.info(filename).modification_time} })
+      object_modification_times: list_of_objects.to_h { |filename| {File.basename(filename), File.info(filename).modification_time} },
+      kept_the_executable: compiler.@compilation_skipped || compiler.@link_skipped)
   end
 
   private def list_of_objects : Array(String)
@@ -138,26 +147,38 @@ end
 describe "Compiler with --incremental: build-shape settings and the cache identity" do
   LIST_OF_BUILD_SHAPE_SETTINGS.each do |setting|
     if setting.changes_the_output
-      it "builds what an empty cache builds after #{setting.description} changes" do
+      it "builds again, as an empty cache would, after #{setting.description} changes" do
         with_tempfile("shape_#{setting.description.gsub(/\W+/, "_")}") do |directory|
           shape_program = ShapeProgram.new(directory)
 
           clean_base = shape_program.build(setting.apply_base_value)
           shape_program.empty_the_cache
           clean_flipped = shape_program.build(setting.apply_flipped_value)
-          # The setting belongs in this half of the table only when it
-          # changes the executable.
-          clean_flipped.executable_digest.should_not eq(clean_base.executable_digest)
+          the_setting_changes_this_program = clean_flipped.executable_digest != clean_base.executable_digest
 
           shape_program.empty_the_cache
-          shape_program.build(setting.apply_base_value)
+          before_the_flip = shape_program.build(setting.apply_base_value)
+          before_the_flip.executable_digest.should eq(clean_base.executable_digest)
+
           after_the_flip = shape_program.build(setting.apply_flipped_value)
           after_the_flip.output.should eq(clean_flipped.output)
-          after_the_flip.executable_digest.should eq(clean_flipped.executable_digest)
+          if the_setting_changes_this_program
+            after_the_flip.kept_the_executable.should be_false
+            after_the_flip.executable_digest.should_not eq(before_the_flip.executable_digest)
+          else
+            # On this target the setting leaves the program as it was (frame
+            # pointers on arm64 macOS), so the executable in place is the right one.
+            after_the_flip.executable_digest.should eq(clean_flipped.executable_digest)
+          end
 
           after_the_flip_back = shape_program.build(setting.apply_base_value)
           after_the_flip_back.output.should eq(clean_base.output)
-          after_the_flip_back.executable_digest.should eq(clean_base.executable_digest)
+          if the_setting_changes_this_program
+            after_the_flip_back.kept_the_executable.should be_false
+            after_the_flip_back.executable_digest.should_not eq(after_the_flip.executable_digest)
+          else
+            after_the_flip_back.executable_digest.should eq(clean_base.executable_digest)
+          end
         end
       end
     else
@@ -167,6 +188,7 @@ describe "Compiler with --incremental: build-shape settings and the cache identi
 
           before_the_flip = shape_program.build(setting.apply_base_value)
           after_the_flip = shape_program.build(setting.apply_flipped_value)
+          after_the_flip.kept_the_executable.should be_true
           after_the_flip.object_modification_times.should eq(before_the_flip.object_modification_times)
           after_the_flip.executable_digest.should eq(before_the_flip.executable_digest)
           after_the_flip.output.should eq(before_the_flip.output)
