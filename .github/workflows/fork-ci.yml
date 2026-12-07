@@ -96,6 +96,7 @@ jobs:
           # Seccomp is off because the default profile blocks io_uring.
           exec docker run --rm -u "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
             -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
             -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
             --security-opt seccomp=unconfined \
