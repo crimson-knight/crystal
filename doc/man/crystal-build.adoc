@@ -109,12 +109,38 @@ crystal-build - Compile a Crystal program
 *--release-units* _NUM_::
   Emit an optimized single-module build as _NUM_ object files in parallel,
   and with release partitions split it into _NUM_ partitions. By default
-  the count follows the machine: 8, or 16 on a machine with 16 or more
-  fast cores (the performance cores of Apple silicon; every core
-  elsewhere) where 16 leave one core of every eight free for the rest of
-  the machine. The program a partitioned build produces depends on the
-  count, so give the count to build the same program on every machine.
-  *--stats* prints the count and where it came from.
+  the count follows the cores the compiler may use: 8, or 16 with 16 or
+  more fast cores, where 16 leave one core of every eight free for the
+  rest of the machine and the thread limit (*--threads*) is at least 16.
+  The cores are counted as follows. On macOS the fast cores are the
+  performance cores (*hw.perflevel0.logicalcpu*). On Linux the compiler
+  counts the logical CPUs its CPU affinity allows (*taskset*, *docker
+  --cpuset-cpus*), bounded by the CPU quota of its control group (*docker
+  --cpus*, a Kubernetes CPU limit: *cpu.max*, or the version 1
+  *cpu.cfs_quota_us* over *cpu.cfs_period_us*, rounded down); its fast
+  cores are the physical cores of the fastest kind (the performance cores
+  of an Intel hybrid processor from */sys/devices/cpu_core/cpus*, the cores
+  with the highest *cpu_capacity* on Arm big.LITTLE, every core otherwise),
+  with the hyperthreads of one core counted once, in proportion to the
+  CPUs the process may use. Where the system does not describe its cores,
+  every CPU the compiler may use counts as a fast core. *--stats* prints
+  the count and where it came from.
++
+*Reproducible builds:* the program a partitioned build produces depends on
+the count, because what is inlined across partitions does, so two machines
+with different defaults build different binaries from the same command
+line. A published build gives the count, so its sha256 is the same on
+every build host: the Makefile passes *--release-units 8* to a release
+build of the compiler (the count every published compiler used before the
+default followed the machine).
++
+Why only 8 and 16: the speed of the built program was measured on one
+program only, a server application, at 8, 10, 12, 14, 16, 20 and 24
+partitions. Built in 12 partitions it answered about 9% fewer requests
+per second than at the other counts, in two separate builds. The cause of
+that slowdown has not been found: a partition boundary that separates a
+hot caller from its callee is suspected, not proven. Other programs may
+have a slow count of their own.
 *--release-partitions*, *--no-release-partitions*::
   A release build simplifies each function, splits the program into
   *--release-units* partitions and optimizes them in
@@ -149,12 +175,19 @@ crystal-build - Compile a Crystal program
   Generate a single LLVM module.  By default, one LLVM module is created for
   each type in a program.  *--release* implies this option.
 *--threads* _NUM_::
-  Use at most _NUM_ threads, in debug and release builds alike (also
-  *CRYSTAL_BUILD_THREADS*). The default is every core of the machine. Give
-  a smaller number to run several builds at once or to keep a machine free
-  for other work. The limit bounds how many release partitions are
-  optimized at the same time and never how many there are, so a limited
-  build produces the program an unlimited one does.
+  Use at most _NUM_ threads (also *CRYSTAL_BUILD_THREADS*; *--threads*
+  takes precedence), in debug and release builds alike. _NUM_ is a whole
+  number of at least 1; anything else is a usage error. The limit caps
+  both the worker threads and the partitions: the compiler cuts its
+  scheduler's threads to _NUM_; at most _NUM_ LLVM modules, object files
+  or release partitions are built at the same time; and below 16 a release
+  build whose count follows the machine keeps 8 partitions instead of 16.
+  A count given with *--release-units* never changes with the limit, so a
+  limited build with a given count produces the same program as an
+  unlimited one. The garbage collector's marking threads are not counted.
+  The default is the CPUs the compiler may use (*CRYSTAL_WORKERS* when it
+  is set). Give a smaller number to run several builds at once or to keep
+  a machine free for other work.
 *--target* _TRIPLE_::
   Enable target triple; intended to use for cross-compilation. See llvm
   documentation for more information about target triple.

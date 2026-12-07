@@ -31,6 +31,7 @@ release            ?= ## Compile in release mode
 stats              ?= ## Enable statistics output
 progress           ?= ## Enable progress output
 threads            ?= ## Maximum number of threads to use
+release_units      ?= 8## Partitions of a release build (--release-units); fixed so a published build is the same on every host
 debug              ?= ## Add symbolic debug info
 verbose            ?= ## Run specs in verbose mode
 junit_output       ?= ## Path to output junit results
@@ -46,7 +47,18 @@ O            := .build
 SOURCES      := $(shell find src -name '*.cr')
 SPEC_SOURCES := $(shell find spec -name '*.cr')
 MAN1PAGES    := $(patsubst doc/man/%.adoc,man/%.1,$(wildcard doc/man/*.adoc))
-override FLAGS += -D strict_multi_assign -D preview_overload_order $(if $(release),--release )$(if $(stats),--stats )$(if $(progress),--progress )$(if $(threads),--threads $(threads) )$(if $(debug),-d )$(if $(static),--static )$(if $(LDFLAGS),--link-flags="$(LDFLAGS)" )$(if $(target),--cross-compile --target $(target) )
+# A release build gives its partition count (--release-units): this fork's
+# compiler otherwise picks 8 or 16 from the cores of the build machine, and
+# the program a partitioned build produces, so a published compiler's
+# sha256, depends on the count. A published build's count is fixed so its
+# sha256 is the same on every build host; 8 is the count every published
+# compiler was built with. A bootstrap compiler without release partitions
+# (upstream Crystal, which the Homebrew tap and CI build with) neither knows
+# the option nor depends on a count, so the option goes only to a compiler
+# whose help lists it; `make check_release_units` checks the command line.
+release_units_flag = $(if $(crystal_knows_release_units),--release-units $(release_units) )
+crystal_knows_release_units = $(eval crystal_knows_release_units := $(shell ./bin/crystal build --help 2>/dev/null | grep -q -e '--release-units' && echo 1))$(crystal_knows_release_units)
+override FLAGS += -D strict_multi_assign -D preview_overload_order $(if $(release),--release $(release_units_flag))$(if $(stats),--stats )$(if $(progress),--progress )$(if $(threads),--threads $(threads) )$(if $(debug),-d )$(if $(static),--static )$(if $(LDFLAGS),--link-flags="$(LDFLAGS)" )$(if $(target),--cross-compile --target $(target) )
 override COMPILER_FLAGS += $(if $(docs_sanitizer),,-Dwithout_libxml2 ) -Dwithout_openssl -Dwithout_zlib$(if $(sequential_codegen), -Dwithout_mt,)
 SPEC_WARNINGS_OFF := --exclude-warnings spec/std --exclude-warnings spec/compiler --exclude-warnings spec/primitives --exclude-warnings src/float/printer --exclude-warnings src/random.cr
 override SPEC_FLAGS += $(if $(verbose),-v )$(if $(junit_output),--junit_output $(junit_output) )$(if $(order),--order=$(order) )
@@ -183,6 +195,17 @@ docs: ## Generate standard library documentation
 
 .PHONY: crystal
 crystal: $(O)/$(CRYSTAL_BIN) ## Build the compiler [default]
+
+.PHONY: check_release_units
+check_release_units: ## Fail unless a release build of the compiler gives its partition count (--release-units)
+	@case '$(release_units)' in ''|*[!0-9]*|0*) echo "check_release_units: release_units must be a whole number of at least 1, not '$(release_units)'" >&2; exit 1;; esac
+	@for target in crystal build; do \
+	  line=$$($(MAKE) --no-print-directory -n -B $$target release=1 crystal_knows_release_units=1 LLVM_VERSION=check | grep -e ' build .*src/compiler/crystal.cr'); \
+	  case " $$line " in \
+	    *" --release-units $(release_units) "*) echo "check_release_units: make $$target release=1 gives --release-units $(release_units)";; \
+	    *) echo "check_release_units: the release build's command line lacks --release-units $(release_units) (make $$target):" >&2; echo "$$line" >&2; exit 1;; \
+	  esac; \
+	done
 
 .PHONY: build
 build: ## Build all files for a package install (currently the compiler and manpages)

@@ -301,15 +301,37 @@ private def function_symbol_names(nm, executable)
 end
 
 describe "Compiler#release_units" do
-  it "defaults to the count for this machine's cores, and keeps a count that is given" do
+  it "defaults to the count for the cores the compiler may use, under the thread limit, and keeps a count that is given" do
     compiler = Crystal::Compiler.new
-    compiler.release_units.should eq(Crystal::MachineCores.detect.release_unit_count)
-    {8, 16}.should contain(compiler.release_units)
+    compiler.n_threads = 24
+    compiler.machine_cores = Crystal::MachineCores.new(fast_core_count: 4, core_count: 10)
+    compiler.release_units.should eq(8)
     compiler.release_units_follow_machine?.should be_true
+
+    compiler.machine_cores = Crystal::MachineCores.new(fast_core_count: 16, core_count: 24)
+    compiler.release_units.should eq(16)
+    compiler.n_threads = 4
+    compiler.release_units.should eq(8)
 
     compiler.release_units = 5
     compiler.release_units.should eq(5)
     compiler.release_units_follow_machine?.should be_false
+    compiler.n_threads = 24
+    compiler.machine_cores = Crystal::MachineCores.new(fast_core_count: 1, core_count: 1)
+    compiler.release_units.should eq(5)
+  end
+
+  it "says in --stats where the count came from and the thread limit" do
+    compiler = Crystal::Compiler.new
+    compiler.n_threads = 24
+    compiler.machine_cores = Crystal::MachineCores.new(fast_core_count: 16, core_count: 24)
+    compiler.release_units_explanation(16).should eq("16 partitions from this machine (16 fast of 24 cores); at most 24 threads (--threads, CRYSTAL_BUILD_THREADS)")
+
+    compiler.n_threads = 4
+    compiler.release_units_explanation(8).should eq("8 partitions from this machine (16 fast of 24 cores, fewer for the thread limit); at most 4 threads (--threads, CRYSTAL_BUILD_THREADS)")
+
+    compiler.release_units = 8
+    compiler.release_units_explanation(8).should eq("8 partitions as given (--release-units); at most 4 threads (--threads, CRYSTAL_BUILD_THREADS)")
   end
 
   it "builds a release program from parts that behaves like the single-object build" do
@@ -910,6 +932,59 @@ describe "Compiler#release_partitions?" do
         summary.partition_worker_count.should eq({thread_limit, 4}.min)
         Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
         Array.new(4) { |index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{index}of4.o")) }
+      end
+      list_of_builds[0].should eq(list_of_builds[1])
+    end
+  end
+
+  it "builds a default release in 16 partitions on 16 fast cores, and in 8 under a thread limit below 16" do
+    with_tempfile("release_partitions_follow_machine") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, ISLAND_PROGRAM)
+      {24 => 16, 4 => 8}.each do |thread_limit, expected_partition_count|
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_islands = false
+        compiler.n_threads = thread_limit
+        compiler.machine_cores = Crystal::MachineCores.new(fast_core_count: 16, core_count: 24)
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        executable = File.join(directory, "threads#{thread_limit}")
+        compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+
+        summary = compiler.last_list_of_unit_summaries.find! { |unit| unit.partition_count > 0 }
+        summary.partition_count.should eq(expected_partition_count)
+        summary.partition_worker_count.should be <= thread_limit
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+      end
+    end
+  end
+
+  it "builds the same objects from a given count whatever cores the machine has" do
+    with_tempfile("release_partitions_given_count") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, ISLAND_PROGRAM)
+      list_of_machines = {
+        Crystal::MachineCores.new(fast_core_count: 4, core_count: 10),
+        Crystal::MachineCores.new(fast_core_count: 16, core_count: 24),
+      }
+      list_of_builds = list_of_machines.map_with_index do |machine_cores, index|
+        FileUtils.rm_rf(program_cache_directory(directory))
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 8
+        compiler.release_islands = false
+        compiler.n_threads = 8
+        compiler.machine_cores = machine_cores
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        executable = File.join(directory, "machine#{index}")
+        compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+
+        summary = compiler.last_list_of_unit_summaries.find! { |unit| unit.partition_count > 0 }
+        summary.partition_count.should eq(8)
+        Process.capture(executable).should eq("#{ISLAND_PROGRAM_OUTPUT}\n")
+        Array.new(8) { |part_index| File.read(File.join(program_cache_directory(directory), "_main.o3.p#{part_index}of8.o")) }
       end
       list_of_builds[0].should eq(list_of_builds[1])
     end

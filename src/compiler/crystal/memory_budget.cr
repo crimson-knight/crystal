@@ -135,11 +135,11 @@ module Crystal
 
           hierarchy, controllers, group = fields
           if hierarchy == "0" && controllers.empty?
-            each_group_up_to_root(cgroup_root, group) do |directory|
+            ControlGroup.each_group_up_to_root(cgroup_root, group) do |directory|
               list_of_paths << File.join(directory, "memory.max") << File.join(directory, "memory.high")
             end
           elsif controllers.split(',').includes?("memory")
-            each_group_up_to_root(File.join(cgroup_root, "memory"), group) do |directory|
+            ControlGroup.each_group_up_to_root(File.join(cgroup_root, "memory"), group) do |directory|
               list_of_paths << File.join(directory, "memory.limit_in_bytes")
             end
           end
@@ -148,24 +148,7 @@ module Crystal
         list_of_paths << File.join(cgroup_root, "memory.max") << File.join(cgroup_root, "memory.high")
         list_of_paths << File.join(cgroup_root, "memory", "memory.limit_in_bytes")
       end
-      list_of_paths.compact_map { |path| read_limit_file(path).try(&.to_i64?) }.min?
-    end
-
-    # Yields the directory of *group* under *root*, then each directory
-    # above it, up to *root* itself.
-    private def self.each_group_up_to_root(root : String, group : String, &) : Nil
-      list_of_names = group.split('/').reject(&.empty?)
-      list_of_names.size.downto(0) do |count|
-        yield File.join([root] + list_of_names.first(count))
-      end
-    end
-
-    # The stripped text of the control-group file at *path*, `nil` when it
-    # is missing or empty.
-    private def self.read_limit_file(path : String) : String?
-      File.read(path).strip.presence
-    rescue File::Error
-      nil
+      list_of_paths.compact_map { |path| ControlGroup.read_limit_file(path).try(&.to_i64?) }.min?
     end
 
     # *limit* in bytes, `nil` when there is none or it is `RLIM_INFINITY`.

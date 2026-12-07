@@ -70,6 +70,20 @@ class Crystal::Command
         --help, -h               show this help
     USAGE
 
+  # The help of `--threads` (see `Compiler#n_threads`).
+  THREADS_HELP = "Use at most NUM threads (also CRYSTAL_BUILD_THREADS; --threads wins). " \
+                 "The limit caps both the worker threads and the partitions: at most NUM threads work, " \
+                 "at most NUM modules, object files or release partitions are built at once, " \
+                 "and below 16 a release build keeps 8 partitions instead of a machine's 16. " \
+                 "A count given with --release-units is kept. " \
+                 "Default: the CPUs this process may use (CRYSTAL_WORKERS when set)"
+
+  # The help of `--release-units` (see `Compiler#release_units`).
+  RELEASE_UNITS_HELP = "Build an optimized single-module program as NUM parts in parallel " \
+                       "(release partitions, or object files with --no-release-partitions). " \
+                       "Default: 8, or 16 with 16 or more fast cores, cores to spare and a thread limit of at least 16. " \
+                       "The program depends on the count: a published build gives it (the Makefile gives 8)"
+
   # Runs the command line in *options*.
   #
   # *codegen_worker_executable* is the compiler executable to start as
@@ -644,10 +658,10 @@ class Crystal::Command
         opts.on("--single-module", "Generate a single LLVM module") do
           compiler.single_module = true
         end
-        opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
-          compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
+        opts.on("--threads NUM", THREADS_HELP) do |thread_limit_text|
+          compiler.n_threads = thread_limit_from!(thread_limit_text, "--threads")
         end
-        opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 16 or more fast cores and cores to spare; --threads bounds how many are built at once)") do |release_units|
+        opts.on("--release-units NUM", RELEASE_UNITS_HELP) do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
         opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
@@ -843,10 +857,10 @@ class Crystal::Command
     opts.on("--single-module", "Generate a single LLVM module") do
       compiler.single_module = true
     end
-    opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
-      compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
+    opts.on("--threads NUM", THREADS_HELP) do |thread_limit_text|
+      compiler.n_threads = thread_limit_from!(thread_limit_text, "--threads")
     end
-    opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 16 or more fast cores and cores to spare; --threads bounds how many are built at once)") do |release_units|
+    opts.on("--release-units NUM", RELEASE_UNITS_HELP) do |release_units|
       compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
     end
     opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
@@ -1027,7 +1041,12 @@ class Crystal::Command
   end
 
   private def parse_with_crystal_opts(& : OptionParser ->)
-    Command.parse_with_crystal_opts(@options) { |opts| yield opts }
+    option_parser = Command.parse_with_crystal_opts(@options) { |opts| yield opts }
+    # The thread limit is final once the options are read.
+    if compiler = @compiler
+      limit_worker_threads(compiler)
+    end
+    option_parser
   end
 
   private def new_compiler
@@ -1035,11 +1054,27 @@ class Crystal::Command
     # The thread limit of CRYSTAL_BUILD_THREADS; --threads, read after this,
     # takes precedence.
     if thread_limit_text = ENV["CRYSTAL_BUILD_THREADS"]?.presence
-      thread_limit = Compiler.thread_limit_from?(thread_limit_text)
-      abort! "invalid CRYSTAL_BUILD_THREADS: #{thread_limit_text}", :USAGE_ERROR unless thread_limit
-      compiler.n_threads = thread_limit
+      compiler.n_threads = thread_limit_from!(thread_limit_text, "CRYSTAL_BUILD_THREADS")
     end
     compiler.codegen_worker_executable = @codegen_worker_executable
     @compiler = compiler
+  end
+
+  # The thread limit *text* gives (see `Compiler.thread_limit_from?`); a
+  # usage error naming *source* for anything but a whole number of at
+  # least 1.
+  private def thread_limit_from!(text : String, source : String) : Int32
+    Compiler.thread_limit_from?(text) ||
+      abort!("invalid #{source}: #{text.inspect} (give a whole number of threads, at least 1)", :USAGE_ERROR)
+  end
+
+  # Cuts the scheduler's threads to the thread limit (`Compiler#n_threads`),
+  # so the limit caps the threads that work and not only the jobs handed to
+  # them. Never adds threads.
+  private def limit_worker_threads(compiler : Compiler) : Nil
+    {% if Fiber.has_constant?(:ExecutionContext) %}
+      default_context = Fiber::ExecutionContext.default
+      default_context.resize(compiler.n_threads) if compiler.n_threads < default_context.capacity
+    {% end %}
   end
 end

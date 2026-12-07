@@ -122,7 +122,15 @@ module Crystal
     # (useful to type-check a program)
     property? no_codegen = false
 
-    # Maximum number of LLVM modules that are compiled in parallel
+    # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`). At most this
+    # many threads do the compiler's parallel work (the command line cuts
+    # the scheduler's threads to it), and at most this many LLVM modules,
+    # object files or release partitions are built at the same time. A
+    # release build whose count follows the machine (see `#release_units`)
+    # takes the larger count only when the limit lets all its partitions
+    # run at once; a count given with `--release-units` never changes with
+    # the limit. By default the CPUs this process may use (`CRYSTAL_WORKERS`
+    # when it is set).
     property n_threads : Int32 = {% if Fiber.has_constant?(:ExecutionContext) %}
       Fiber::ExecutionContext.default_workers_count
     {% elsif flag?(:win32) %}
@@ -131,8 +139,9 @@ module Crystal
       8
     {% end %}
 
-    # The thread limit that *text* gives (the value of
-    # `CRYSTAL_BUILD_THREADS`): a whole number of at least 1.
+    # The thread limit that *text* gives (the value of `--threads` or
+    # `CRYSTAL_BUILD_THREADS`): a whole number of at least 1, `nil` for
+    # anything else (0, a negative number, a word).
     def self.thread_limit_from?(text : String) : Int32?
       thread_limit = text.strip.to_i?
       thread_limit if thread_limit && thread_limit >= 1
@@ -228,23 +237,37 @@ module Crystal
     # then split into at most `n_threads` parts for emission, so the optimized
     # program is the same whatever the number of parts.
     #
-    # The default follows the machine (see `MachineCores#release_unit_count`):
-    # 8, or 16 on a machine with 16 or more fast cores and cores to spare,
-    # so a release build fills the cores it has. A partitioned build's
+    # The default follows the cores this process may use (see
+    # `MachineCores#release_unit_count`): 8, or 16 with 16 or more fast
+    # cores, cores to spare and a thread limit (`#n_threads`) of at least
+    # 16, so a release build fills the cores it has. A partitioned build's
     # program depends on the count (what is inlined across partitions does),
-    # so a build that must produce the same program on every machine gives
-    # the count (`--release-units`).
-    getter release_units : Int32 = MachineCores.detect.release_unit_count
+    # so a build that must produce the same program on every machine, such
+    # as a published one, gives the count (`--release-units`).
+    def release_units : Int32
+      @release_units || machine_cores.release_unit_count(@n_threads)
+    end
+
+    # Sets the count of `#release_units`, which then no longer follows the
+    # machine or the thread limit.
+    def release_units=(release_units : Int32)
+      @release_units = release_units
+    end
+
+    # The count given with `--release-units`; `nil` while the count follows
+    # the machine.
+    @release_units : Int32? = nil
 
     # Whether `#release_units` is the default for this machine rather than a
     # count that was given.
-    getter? release_units_follow_machine : Bool = true
-
-    # Sets the count of `#release_units`, which then no longer follows the
-    # machine.
-    def release_units=(@release_units : Int32)
-      @release_units_follow_machine = false
+    def release_units_follow_machine? : Bool
+      @release_units.nil?
     end
+
+    # The cores the default `#release_units` follows: those this process may
+    # use (see `MachineCores.detect`), read once per compiler. Set it to
+    # build as on a machine with other cores.
+    property machine_cores : MachineCores { MachineCores.detect }
 
     # The namespaces whose functions an optimized build split into parts
     # (`--release`) moves out of the program module into an island module of
@@ -1195,20 +1218,24 @@ module Crystal
       {% end %}
 
       # Release partitions are optimized and emitted by fibers that share the
-      # threads, so their number is not bound by `n_threads`: with more
-      # partitions than threads, a thread that finishes early (on a
-      # performance core) takes the next one.
-      return @release_units.clamp(1..) if @release_partitions && @optimization_mode.o3?
+      # threads, so their number is not cut to `n_threads` (the default
+      # count only picks 8 over 16 below 16 threads, see `#release_units`):
+      # with more partitions than threads, a thread that finishes early (on
+      # a performance core) takes the next one.
+      return release_units.clamp(1..) if @release_partitions && @optimization_mode.o3?
 
-      @release_units.clamp(1..@n_threads.clamp(1..))
+      release_units.clamp(1..@n_threads.clamp(1..))
     end
 
     # One line for `--stats` that says where the number of partitions of a
-    # release build came from, and the thread limit they share.
-    protected def release_units_explanation(part_count : Int32) : String
-      source = if @release_units_follow_machine
-                 machine_cores = MachineCores.detect
-                 "from this machine (#{machine_cores.fast_core_count} fast of #{machine_cores.core_count} cores)"
+    # release build (*part_count*) came from, and the thread limit they
+    # share, for example `16 partitions from this machine (16 fast of 24
+    # cores); at most 24 threads (--threads, CRYSTAL_BUILD_THREADS)`.
+    def release_units_explanation(part_count : Int32) : String
+      source = if release_units_follow_machine?
+                 cores = machine_cores
+                 limited = cores.release_unit_count(@n_threads) < cores.release_unit_count
+                 "from this machine (#{cores.fast_core_count} fast of #{cores.core_count} cores#{", fewer for the thread limit" if limited})"
                else
                  "as given (--release-units)"
                end

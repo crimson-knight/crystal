@@ -168,8 +168,9 @@ where the compiler binary is located. For example, '$ORIGIN/../share/crystal/src
 
 === CRYSTAL_BUILD_THREADS
 
-The most threads a build uses, as *--threads* takes it; *--threads* takes
-precedence. See crystal-build(1).
+The thread limit of a build, as *--threads* takes it (a whole number of at
+least 1); *--threads* takes precedence. It caps both the worker threads and
+the partitions of a release build. See crystal-build(1).
 
 === CRYSTAL_MEMORY_BUDGET
 
