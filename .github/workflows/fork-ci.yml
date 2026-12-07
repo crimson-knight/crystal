@@ -110,6 +110,16 @@ jobs:
           "$RUNNER_TEMP/in-image" 'make crystal stats=1'
           "$RUNNER_TEMP/in-image" 'bin/crystal --version'
 
+      - name: Release-build the compiler with itself
+        # The branch's compiler builds itself in release mode, the way a
+        # published build is made (make crystal release=1, which gives
+        # --release-units 8 where the branch's Makefile has it). The specs
+        # below then run with an optimized compiler.
+        run: |
+          touch src/compiler/crystal.cr
+          "$RUNNER_TEMP/in-image" 'make crystal release=1 stats=1 FLAGS=--no-debug'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
       - name: Check formatting with this branch's formatter
         if: matrix.arch == 'x86_64'
         # The sources of `make format`, less the vendored copies of Mica and
@@ -121,6 +131,7 @@ jobs:
         run: '"$RUNNER_TEMP/in-image" "make std_spec threads=1"'
 
       - name: Incremental compilation and release pipeline specs
+        timeout-minutes: 30
         run: |
           shopt -s nullglob
           list_of_spec_files=()
@@ -215,10 +226,23 @@ jobs:
           make crystal stats=1
           bin/crystal --version
 
+      - name: Release-build the compiler with itself
+        # As on Linux: the branch's compiler builds itself in release mode.
+        run: |
+          touch src/compiler/crystal.cr
+          make crystal release=1 stats=1 FLAGS=--no-debug
+          bin/crystal --version
+
       - name: Standard library specs
-        run: make std_spec threads=1
+        # Upstream's spec "Process .run $PATH empty still finds in current
+        # directory" (spec/std/process_spec.cr:636) passes on macOS only when
+        # $PATH has an empty entry, as in upstream CI's nix shell; it fails
+        # with upstream 1.22.3's own Process code too. The trailing colon gives
+        # the run that same $PATH.
+        run: PATH="$PATH:" make std_spec threads=1
 
       - name: Incremental compilation and release pipeline specs
+        timeout-minutes: 30
         run: |
           shopt -s nullglob
           list_of_spec_files=()
