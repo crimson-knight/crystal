@@ -1,42 +1,39 @@
 module Crystal
   # The processor cores of the machine the compiler runs on, as far as the
-  # system tells them apart, and how a release build is split and run on
-  # such a machine (see `Compiler#release_units`).
+  # system tells them apart, and how many partitions a release build is
+  # split into on such a machine (see `Compiler#release_units`).
   #
   # A release build optimizes its partitions at the same time, one core
-  # each, so the number of partitions decides how many cores the build can
-  # fill. On a machine with fast and slow cores (Apple silicon's
+  # each, so the number of partitions decides how many cores the build
+  # fills. On a machine with fast and slow cores (Apple silicon's
   # performance and efficiency cores) a partition on a slow core takes about
-  # twice as long and the build waits for it, so both numbers follow the
-  # fast cores.
+  # twice as long and the build waits for it, so the count follows the fast
+  # cores.
   #
-  # The count of partitions is one of two, because the program a build
-  # produces depends on it: what is inlined across partitions does, and a
-  # measured server answered 10% fewer requests built in 12 partitions than
-  # in 8 or in 16. Two counts keep the programs that machines build apart
-  # to two shapes, each measured.
+  # The count is one of two, because the program a build produces depends
+  # on it: what is inlined across partitions does, and a measured server
+  # answered 9% fewer requests built in 12 partitions than in 8, 10, 14 or
+  # 16. Two counts keep the programs that machines build to two shapes,
+  # each measured. All the partitions of a build run at the same time when
+  # memory allows, so the count is also what keeps cores free: 16
+  # partitions run 14 at a time gained less than half of what 16 at once
+  # gained over 8, because every partition waits for the last one to be
+  # optimized.
   struct MachineCores
-    # The partitions of a release build on a machine with fewer than
-    # `FAST_CORES_FOR_MORE_RELEASE_UNITS` fast cores: the count every machine
-    # used before the count followed the machine. It is also the fewest
-    # partitions that run at the same time by default, so such a machine
-    # builds as it did.
+    # The partitions of a release build on most machines: the count every
+    # machine used before the count followed the machine.
     RELEASE_UNITS = 8
 
-    # The partitions of a release build on a machine with at least
-    # `FAST_CORES_FOR_MORE_RELEASE_UNITS` fast cores. Every partition holds
-    # copies of the small functions it calls in the others, so the program
-    # grows with the count (5% from 8 to 16), and a build gains no time past
-    # 16 (measured on 16 fast cores).
+    # The partitions of a release build on a machine with at least this
+    # many fast cores, when the build leaves `#reserved_core_count` cores
+    # free. Every partition holds copies of the small functions it calls in
+    # the others, so the program grows with the count (5% from 8 to 16), and
+    # a build gains no time past 16 (measured on 16 fast cores).
     MORE_RELEASE_UNITS = 16
 
-    # The fast cores from which a release build is split into
-    # `MORE_RELEASE_UNITS` partitions.
-    FAST_CORES_FOR_MORE_RELEASE_UNITS = 12
-
-    # Of every this many fast cores, one is left to the rest of the machine
+    # Of every this many cores, one is left to the rest of the machine
     # (see `#reserved_core_count`).
-    FAST_CORES_PER_RESERVED_CORE = 8
+    CORES_PER_RESERVED_CORE = 8
 
     # The cores of the fastest kind (the performance cores of Apple
     # silicon); every core, where the system does not tell kinds apart.
@@ -56,28 +53,22 @@ module Crystal
       new(fast_core_count.clamp(1..core_count), core_count)
     end
 
-    # The fast cores a build leaves to the person at the machine and to
-    # whatever else runs on it: one of every
-    # `FAST_CORES_PER_RESERVED_CORE`, none on a machine with fewer.
+    # The cores, of any kind, that a release build with the default count
+    # leaves to the person at the machine and to whatever else runs on it:
+    # one of every `CORES_PER_RESERVED_CORE`.
     def reserved_core_count : Int32
-      @fast_core_count // FAST_CORES_PER_RESERVED_CORE
-    end
-
-    # The fast cores a build fills by default.
-    def usable_fast_core_count : Int32
-      (@fast_core_count - reserved_core_count).clamp(1..)
+      @core_count // CORES_PER_RESERVED_CORE
     end
 
     # The number of partitions of a release build on this machine when
-    # `--release-units` does not give one.
+    # `--release-units` does not give one: `MORE_RELEASE_UNITS` when each
+    # gets a fast core and the reserve stays free, `RELEASE_UNITS` otherwise.
     def release_unit_count : Int32
-      @fast_core_count >= FAST_CORES_FOR_MORE_RELEASE_UNITS ? MORE_RELEASE_UNITS : RELEASE_UNITS
-    end
-
-    # The most release partitions that are optimized at the same time by
-    # default: the fast cores less the reserve, and at least `RELEASE_UNITS`.
-    def release_partition_concurrency : Int32
-      {usable_fast_core_count, RELEASE_UNITS}.max
+      if @fast_core_count >= MORE_RELEASE_UNITS && @core_count - MORE_RELEASE_UNITS >= reserved_core_count
+        MORE_RELEASE_UNITS
+      else
+        RELEASE_UNITS
+      end
     end
 
     private def self.fast_core_count_of_this_machine : Int32?

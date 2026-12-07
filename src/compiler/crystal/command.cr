@@ -647,7 +647,7 @@ class Crystal::Command
         opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
           compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
         end
-        opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 12 or more fast cores; --threads bounds how many are built at once)") do |release_units|
+        opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 16 or more fast cores and cores to spare; --threads bounds how many are built at once)") do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
         opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
@@ -846,7 +846,7 @@ class Crystal::Command
     opts.on("--threads NUM", "Use at most NUM threads, in debug and release builds alike (also CRYSTAL_BUILD_THREADS; default: every core of the machine)") do |n_threads|
       compiler.n_threads = n_threads.to_i? || raise Error.new("Invalid thread count: #{n_threads}")
     end
-    opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 12 or more fast cores; --threads bounds how many are built at once)") do |release_units|
+    opts.on("--release-units NUM", "Emit an optimized single-module build as NUM object files in parallel (default 8, or 16 on a machine with 16 or more fast cores and cores to spare; --threads bounds how many are built at once)") do |release_units|
       compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
     end
     opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do

@@ -60,12 +60,6 @@ describe Crystal::MemoryBudget do
     compiler.release_partition_worker_count(2, 8 * megabyte, 1024 * megabyte).should eq(2)
     compiler.n_threads = 8
 
-    # More partitions than the machine's fast cores less its reserve run
-    # that many at a time, however much memory there is.
-    compiler.n_threads = 64
-    compiler.release_partition_worker_count(64, 8 * megabyte, 1024 * megabyte).should eq({64, Crystal::MachineCores.detect.release_partition_concurrency}.min)
-    compiler.n_threads = 8
-
     # 8 partitions of 2 MB of bitcode each: all of them held, and 3 at work.
     held = 8 * 2 * Crystal::Compiler::RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
     working = 16 + 2 * Crystal::Compiler::RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE

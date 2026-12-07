@@ -109,9 +109,10 @@ crystal-build - Compile a Crystal program
 *--release-units* _NUM_::
   Emit an optimized single-module build as _NUM_ object files in parallel,
   and with release partitions split it into _NUM_ partitions. By default
-  the count follows the machine: 8, or 16 on a machine with 12 or more
+  the count follows the machine: 8, or 16 on a machine with 16 or more
   fast cores (the performance cores of Apple silicon; every core
-  elsewhere). The program a partitioned build produces depends on the
+  elsewhere) where 16 leave one core of every eight free for the rest of
+  the machine. The program a partitioned build produces depends on the
   count, so give the count to build the same program on every machine.
   *--stats* prints the count and where it came from.
 *--release-partitions*, *--no-release-partitions*::
@@ -125,9 +126,7 @@ crystal-build - Compile a Crystal program
   Optimize at most _NUM_ release partitions at the same time. By default as
   many run as fit in the memory budget (*--memory-budget*, or the memory
   limit of a Linux container) or, without one, in three quarters of the
-  machine's memory, and at least one; never more than *--threads*, or than
-  the machine's fast cores less one of every eight (which stay free for
-  the rest of the machine) and at least 8.
+  machine's memory, and at least one; never more than *--threads*.
 *--memory-budget* _SIZE_::
   Fit the compilation in about _SIZE_ of memory, for example `4G` or `4096M`
   (also *CRYSTAL_MEMORY_BUDGET*). Near the budget the garbage collector

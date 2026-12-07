@@ -229,11 +229,11 @@ module Crystal
     # program is the same whatever the number of parts.
     #
     # The default follows the machine (see `MachineCores#release_unit_count`):
-    # 8, or 16 on a machine with 12 or more fast cores, so a release build
-    # fills the cores it has. A partitioned build's program depends on the
-    # count (what is inlined across partitions does), so a build that must
-    # produce the same program on every machine gives the count
-    # (`--release-units`).
+    # 8, or 16 on a machine with 16 or more fast cores and cores to spare,
+    # so a release build fills the cores it has. A partitioned build's
+    # program depends on the count (what is inlined across partitions does),
+    # so a build that must produce the same program on every machine gives
+    # the count (`--release-units`).
     getter release_units : Int32 = MachineCores.detect.release_unit_count
 
     # Whether `#release_units` is the default for this machine rather than a
@@ -1208,12 +1208,11 @@ module Crystal
     protected def release_units_explanation(part_count : Int32) : String
       source = if @release_units_follow_machine
                  machine_cores = MachineCores.detect
-                 "from this machine (#{machine_cores.fast_core_count} fast of #{machine_cores.core_count} cores, #{machine_cores.reserved_core_count} left free)"
+                 "from this machine (#{machine_cores.fast_core_count} fast of #{machine_cores.core_count} cores)"
                else
                  "as given (--release-units)"
                end
-      "#{part_count} partitions #{source}; at most #{@n_threads} threads (--threads, CRYSTAL_BUILD_THREADS)" \
-      " and #{MachineCores.detect.release_partition_concurrency} partitions at a time on this machine"
+      "#{part_count} partitions #{source}; at most #{@n_threads} threads (--threads, CRYSTAL_BUILD_THREADS)"
     end
 
     # Whether a build emitted as *part_count* parts splits off an island
@@ -2718,18 +2717,16 @@ module Crystal
     # now (*footprint_bytes*), or without a budget in three quarters of the
     # machine's memory, at the memory each is estimated to need (see
     # `RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE`), and never more
-    # than `n_threads` or than `MachineCores#release_partition_concurrency`.
-    # At least one partition runs, however little fits.
+    # than `n_threads`. At least one partition runs, however little fits.
     def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
       if worker_count = @release_partition_workers
         return worker_count.clamp(1..part_count)
       end
 
-      # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`) and the cores
-      # the machine keeps free bound how many run at once, never how many
-      # partitions there are, so a limited build produces the program an
-      # unlimited one does.
-      most_at_a_time = {part_count, @n_threads, MachineCores.detect.release_partition_concurrency}.min.clamp(1..)
+      # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`) bounds how
+      # many run at once, never how many partitions there are, so a limited
+      # build produces the program an unlimited one does.
+      most_at_a_time = part_count.clamp(1..@n_threads.clamp(1..))
 
       limit_bytes = @memory_budget.try(&.bytes)
       limit_bytes ||= CodegenWorkerPool.physical_memory_bytes.try do |physical_memory_bytes|
