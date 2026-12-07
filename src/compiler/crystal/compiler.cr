@@ -112,6 +112,16 @@ module Crystal
     # Sets the mattr (features). Check LLVM docs to learn about this.
     property mattr : String?
 
+    # Generates code for the machine running the compiler (`--mcpu native`):
+    # its CPU name and the features it reports, with any `mattr` after them.
+    # The name alone stands for every feature of that CPU model, and a
+    # virtual machine that hides some of them stops the program at the first
+    # hidden instruction.
+    def target_this_machine : Nil
+      @mcpu = LLVM.host_cpu_name
+      @mattr = Codegen::Target.join_features(LLVM.host_cpu_features, @mattr || "")
+    end
+
     # If `false`, color won't be used in output messages.
     property? color = true
 
