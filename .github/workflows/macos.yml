@@ -1,6 +1,17 @@
 name: macOS CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by schedule or by hand only, never on pull requests or
+# branch pushes, so a pull request's checks show only what the fork ships.
+# Why:
+# upstream's macOS matrix in a nix shell (LLVM 16), including Intel macOS,
+# which the fork does not ship. Fork CI covers arm64 macOS with the tap's
+# LLVM 21
+# Run it on the fork's branch: gh workflow run macos.yml --ref incremental-compilation
+# (a scheduled run fires only from the default branch's copy of this file).
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -80,4 +91,4 @@ jobs:
         run: bin/ci prepare_build
 
       - name: Test
-        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'
+        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make crystal std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'

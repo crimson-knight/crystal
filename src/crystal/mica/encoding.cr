@@ -1,4 +1,5 @@
 require "./version"
+
 # Character-set conversion in Crystal, to the WHATWG Encoding Standard
 # (https://encoding.spec.whatwg.org/), with no iconv.
 #
