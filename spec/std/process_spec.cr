@@ -635,6 +635,9 @@ describe Process do
 
       it "empty still finds in current directory" do
         pending! unless {{ flag?(:unix) }}
+        # On macOS the program is found in the current directory only through an
+        # empty entry in $PATH, which upstream CI's nix shell has.
+        pending! "needs an empty entry in $PATH" if {{ flag?(:darwin) }} && !ENV["PATH"]?.to_s.split(Process::PATH_DELIMITER).includes?("")
 
         with_tempfile("crystal-spec-run") do |dir|
           Dir.mkdir dir
