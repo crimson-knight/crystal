@@ -304,7 +304,7 @@ module LLVM
   # Exception handling model for a target machine.
   # Maps to LLVMExceptionModel (LLVM 22+).
   enum ExceptionModel
-    Default  # Use target default (maps to ExceptionHandling::None)
+    Default # Use target default (maps to ExceptionHandling::None)
     DwarfCFI
     SjLj
     ARM

@@ -4,7 +4,11 @@ require "c/pthread"
 class Thread
   # :nodoc:
   class Mutex
+    # The value of `Thread.fork_generation` when this mutex was made.
+    @fork_generation : Int32
+
     def initialize
+      @fork_generation = Thread.fork_generation
       attributes = uninitialized LibC::PthreadMutexattrT
       LibC.pthread_mutexattr_init(pointerof(attributes))
       LibC.pthread_mutexattr_settype(pointerof(attributes), LibC::PTHREAD_MUTEX_ERRORCHECK)
@@ -44,8 +48,15 @@ class Thread
     end
 
     def finalize
+      # A mutex made before this process was forked may be held by a thread
+      # that exists only in the parent: `pthread_mutex_destroy` then answers
+      # `EBUSY` in the child for good. The child leaves such a mutex alone;
+      # it holds nothing outside its own memory.
+      return unless @fork_generation == Thread.fork_generation
+
       ret = LibC.pthread_mutex_destroy(self)
-      raise RuntimeError.from_os_error("pthread_mutex_destroy", Errno.new(ret)) unless ret == 0
+      # The collector calls this: an exception must not unwind through it.
+      Crystal::System.print_error("Thread::Mutex#finalize: pthread_mutex_destroy failed with errno %d\n", ret) unless ret == 0
     end
 
     def to_unsafe

@@ -44,7 +44,7 @@ private class InferPersistProject
       "CRYSTAL_INFER_REUSE_REPORT" => report_filename,
     }
     env.merge!(extra_env)
-    result = Process.capture_result([crystal, "build", "--incremental", "main.cr", "-o", "app"], env: env, chdir: @directory)
+    result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"], env: env, chdir: @directory)
     report = JSON.parse(File.exists?(report_filename) ? File.read(report_filename) : "{}")
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed, report}

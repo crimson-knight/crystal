@@ -1,6 +1,17 @@
 name: macOS CI
 
-on: [push, pull_request]
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# upstream's macOS matrix in a nix shell (LLVM 16), including Intel macOS,
+# which the fork does not ship. Fork CI covers arm64 macOS with the tap's
+# LLVM 21
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run macos.yml --ref incremental-compilation
+on:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -80,4 +91,4 @@ jobs:
         run: bin/ci prepare_build
 
       - name: Test
-        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'
+        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make crystal std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'

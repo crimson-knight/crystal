@@ -1,34 +1,16 @@
 name: Agent Crystal Compatibility
 
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# a toolchain-switching smoke test that downloads upstream 1.19.1 and 1.20.0
+# without a sha256 check. Fork CI builds the fork, its docs and samples on
+# the same platforms on every pull request
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run agent-crystal-compatibility.yml --ref incremental-compilation
 on:
-  push:
-    branches:
-      - master
-      - incremental-compilation
-      - wasm-support
-    paths:
-      - .github/workflows/agent-crystal-compatibility.yml
-      - bin/ci
-      - scripts/compatibility_release_gate.sh
-      - scripts/crystal_toolchain.sh
-      - samples/fibonacci.cr
-      - samples/wordcount.cr
-      - src/**
-      - spec/**
-      - Makefile
-  pull_request:
-    paths:
-      - .github/workflows/agent-crystal-compatibility.yml
-      - bin/ci
-      - scripts/compatibility_release_gate.sh
-      - scripts/crystal_toolchain.sh
-      - samples/fibonacci.cr
-      - samples/wordcount.cr
-      - src/**
-      - spec/**
-      - Makefile
-  schedule:
-    - cron: '0 7 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -91,6 +73,11 @@ jobs:
       # stdlib docs must build with every release.
       - name: Build standard library docs
         run: bin/ci with_build_env 'make docs threads=1'
+
+      # The gate links programs on the runner itself, outside the build image.
+      - name: Install the Boehm GC library on the Linux runner
+        if: ${{ matrix.travis_os_name == 'linux' }}
+        run: sudo apt-get install -y libgc-dev
 
       - name: Run compatibility release gate
         env:
