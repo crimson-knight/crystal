@@ -1,6 +1,13 @@
 name: WebAssembly CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by hand only, never on pull requests or branch pushes, so
+# a pull request's checks show only what the fork ships.
+# Why:
+# the wasm32 target, which the fork's Homebrew tap does not ship a compiler
+# for
+# By hand: gh workflow run wasm32.yml --ref incremental-compilation
+on:
+  workflow_dispatch:
 
 permissions: {}
 

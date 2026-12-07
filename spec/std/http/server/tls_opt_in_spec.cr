@@ -86,6 +86,15 @@ describe "HTTP::Server TLS as an opt-in" do
     run_program("http_all", %(require "http"\n#{PROBE})).should eq "false true true"
   end
 
+  # The playground agent opens its connection this way after require "http".
+  it "keeps the HTTP::WebSocket constructors that open a connection for require \"http\"", tags: %w[slow] do
+    output = run_program("http_web_socket", <<-CRYSTAL)
+      require "http"
+      print typeof(HTTP::WebSocket.new(URI.parse("ws://127.0.0.1:1")))
+      CRYSTAL
+    output.should eq "HTTP::WebSocket"
+  end
+
   it "keeps bind_tls for an OpenSSL context when the program requires openssl", tags: %w[slow] do
     certificate_chain = datapath("openssl", "openssl.crt")
     private_key = datapath("openssl", "openssl.key")

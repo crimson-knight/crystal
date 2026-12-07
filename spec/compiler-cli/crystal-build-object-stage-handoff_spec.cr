@@ -37,7 +37,13 @@ describe "`crystal build` with the object stage handoff" do
         list_of_stage_names.count("Codegen (crystal)").should eq(1)
         list_of_stage_names.count("Codegen (bc+obj)").should eq(1)
         list_of_stage_names.count("Codegen (linking)").should eq(1)
-        list_of_stage_names.last(4).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)", "dsymutil"])
+        {% if flag?(:darwin) %}
+          list_of_stage_names.last(4).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)", "dsymutil"])
+        {% else %}
+          # dsymutil, which writes the debug companion, is a stage on macOS only.
+          list_of_stage_names.last(3).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)"])
+          list_of_stage_names.should_not contain("dsymutil")
+        {% end %}
         build.output.should match(/\[\d+\/17\] \[\d+\/\d+\] Codegen \(bc\+obj\)/)
 
         list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
