@@ -182,7 +182,8 @@ describe "Compiler with --incremental: skipping the linker" do
 
       build_incrementally(program, executable)
       digest_before = digest_of(executable)
-      rebuild = build_incrementally(program, executable, link_flags: "-Wl,-headerpad,0x4000")
+      # A linker option that changes the executable and that the host linker knows.
+      rebuild = build_incrementally(program, executable, link_flags: {% if flag?(:darwin) %}"-Wl,-headerpad,0x4000"{% else %}"-Wl,--build-id=0x0123456789abcdef"{% end %})
       rebuild.compilation_skipped?.should be_false
       rebuild.link_skipped?.should be_false
       digest_of(executable).should_not eq(digest_before)

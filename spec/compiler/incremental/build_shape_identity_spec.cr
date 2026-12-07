@@ -101,6 +101,12 @@ private RELEASE_WITHOUT_PARTITIONS = RELEASE.and("--release --no-release-partiti
 # A directory on no search path, for the environment rows.
 private EXTRA_DIRECTORY = File.join(Dir.tempdir, "build_shape_identity_extra")
 
+# A CPU other than the baseline, a feature to turn off and a linker option
+# that changes the executable, each one the host's LLVM target and linker know.
+private OTHER_CPU        = {% if flag?(:aarch64) %}"apple-a13"{% else %}"x86-64-v2"{% end %}
+private OTHER_FEATURES   = {% if flag?(:aarch64) %}"-neon"{% else %}"-avx"{% end %}
+private OTHER_LINK_FLAGS = {% if flag?(:darwin) %}"-Wl,-headerpad,0x4000"{% else %}"-Wl,--build-id=0x0123456789abcdef"{% end %}
+
 # A new build-shape flag is one line here.
 private LIST_OF_BUILD_SHAPE_SETTINGS = [
   shape_changing("--release", DEFAULT, RELEASE),
@@ -116,13 +122,13 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
   shape_changing("--no-release-partitions", RELEASE, RELEASE_WITHOUT_PARTITIONS),
   shape_changing("--no-release-islands", RELEASE_WITHOUT_PARTITIONS,
     RELEASE_WITHOUT_PARTITIONS.and("--release --no-release-partitions --no-release-islands", ->(compiler : Crystal::Compiler) { compiler.release_islands = false; nil })),
-  shape_changing("--mcpu", DEFAULT, configured("--mcpu apple-a13") { |compiler| compiler.mcpu = "apple-a13"; nil }),
-  shape_changing("--mcpu with --release", RELEASE, RELEASE.and("--release --mcpu apple-a13", ->(compiler : Crystal::Compiler) { compiler.mcpu = "apple-a13"; nil })),
-  shape_changing("--mattr", RELEASE, RELEASE.and("--release --mattr", ->(compiler : Crystal::Compiler) { compiler.mattr = "-neon"; nil })),
+  shape_changing("--mcpu", DEFAULT, configured("--mcpu #{OTHER_CPU}") { |compiler| compiler.mcpu = OTHER_CPU; nil }),
+  shape_changing("--mcpu with --release", RELEASE, RELEASE.and("--release --mcpu #{OTHER_CPU}", ->(compiler : Crystal::Compiler) { compiler.mcpu = OTHER_CPU; nil })),
+  shape_changing("--mattr", RELEASE, RELEASE.and("--release --mattr", ->(compiler : Crystal::Compiler) { compiler.mattr = OTHER_FEATURES; nil })),
   shape_changing("--mcmodel", DEFAULT, configured("--mcmodel large") { |compiler| compiler.mcmodel = LLVM::CodeModel::Large; nil }),
   shape_changing("--frame-pointers always", DEFAULT, configured("--frame-pointers always") { |compiler| compiler.frame_pointers = Crystal::FramePointers::Always; nil }),
   shape_changing("-D with a flag the program reads", DEFAULT, configured("-D shape_probe") { |compiler| compiler.flags << "shape_probe"; nil }),
-  shape_changing("--link-flags", DEFAULT, configured("--link-flags") { |compiler| compiler.link_flags = "-Wl,-headerpad,0x4000"; nil }),
+  shape_changing("--link-flags", DEFAULT, configured("--link-flags") { |compiler| compiler.link_flags = OTHER_LINK_FLAGS; nil }),
   shape_changing("--debug", DEFAULT, with_debug("--debug", Crystal::Debug::All) { nil }),
   shape_changing("--no-debug", with_debug("--debug", Crystal::Debug::All) { nil }, DEFAULT),
   shape_changing("--module-segment-instructions", DEFAULT,
