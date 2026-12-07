@@ -1,6 +1,18 @@
 name: Linux CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by schedule or by hand only, never on pull requests or
+# branch pushes, so a pull request's checks show only what the fork ships.
+# Why:
+# upstream's Linux matrix (glibc and musl, x86_64 and aarch64, MT and
+# event-loop variants, a 1.14.1 bootstrap). Fork CI covers the Linux builds
+# the tap ships (glibc x86_64 and aarch64); musl, the extra runtime variants
+# and old bootstraps are not shipped
+# Run it on the fork's branch: gh workflow run linux.yml --ref incremental-compilation
+# (a scheduled run fires only from the default branch's copy of this file).
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -31,10 +43,12 @@ jobs:
           - aarch64
           - aarch64-musl
         env: [{}]
+        # Upstream 1.14.1 cannot parse the fork's standard library; the oldest
+        # bootstrap the fork supports is 1.20.0, the one the Homebrew tap uses.
         include:
           - arch: x86_64
             env:
-              CRYSTAL_BOOTSTRAP_VERSION: 1.14.1
+              CRYSTAL_BOOTSTRAP_VERSION: 1.20.0
     steps:
       - name: Download Crystal source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,7 +103,7 @@ jobs:
           bin/ci with_build_env crystal version
 
       - name: Test
-        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'
+        run: bin/ci with_build_env 'CRYSTAL_WORKERS=${{ matrix.opts.workers || 1 }} make crystal std_spec threads=1 FLAGS="${{ matrix.opts.flags || '' }}"'
 
   check_format:
     env:

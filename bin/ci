@@ -101,7 +101,9 @@ prepare_system() {
 
 build() {
   with_build_env 'bin/crystal run scripts/print_regex_config.cr'
-  with_build_env 'make std_spec clean threads=1 junit_output=.junit/std_spec.xml'
+  # Build this branch's compiler first: bin/crystal then runs the std specs with it,
+  # not with the bootstrap compiler, which lacks the fork's options (--dsymutil).
+  with_build_env 'make crystal std_spec threads=1 junit_output=.junit/std_spec.xml'
 
   case $ARCH in
     i386)
@@ -122,7 +124,7 @@ build() {
       with_build_env 'make docs threads=1'
       ;;
     *)
-      with_build_env 'make crystal primitives_spec std_spec compiler_spec docs threads=1 junit_output=.junit/spec.xml DOCS_OPTIONS="--json-config-url=/api/versions.json --canonical-base-url=https://crystal-lang.org/api/latest/"'
+      with_build_env 'make crystal primitives_spec compiler_spec docs threads=1 junit_output=.junit/spec.xml DOCS_OPTIONS="--json-config-url=/api/versions.json --canonical-base-url=https://crystal-lang.org/api/latest/"'
       ;;
   esac
 

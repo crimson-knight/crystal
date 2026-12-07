@@ -1,6 +1,15 @@
 name: Windows CI
 
-on: [push, pull_request, workflow_dispatch]
+# crystal-alpha fork: by schedule or by hand only, never on pull requests or
+# branch pushes, so a pull request's checks show only what the fork ships.
+# Why:
+# Windows (MSVC x64 and ARM64), a platform the fork does not ship
+# Run it on the fork's branch: gh workflow run win.yml --ref incremental-compilation
+# (a scheduled run fires only from the default branch's copy of this file).
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 
