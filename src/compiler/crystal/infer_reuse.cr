@@ -58,6 +58,8 @@ module Crystal::InferReuse
     "CRYSTAL_WORKERS", REPORT_VARIABLE, VERIFY_VARIABLE, "CRYSTAL_IR_SKIP_REPORT", "CRYSTAL_IR_SKIP_VERIFY",
     # How a type-inference snapshot is written (`InferPersist`), not what it holds.
     "CRYSTAL_INFER_PERSIST_SAVE",
+    # How many threads build the object files (`--threads`), not what they hold.
+    "CRYSTAL_BUILD_THREADS",
   }
 
   DEFAULT_IDLE_SECONDS = 1800

@@ -50,8 +50,15 @@ describe Crystal::MemoryBudget do
   it "runs as many release partitions at a time as fit in the budget, and at least one" do
     megabyte = 1024_i64 * 1024
     compiler = Crystal::Compiler.new
+    compiler.n_threads = 8
     compiler.memory_budget = Crystal::MemoryBudget.parse("64G")
     compiler.release_partition_worker_count(8, 8 * megabyte, 1024 * megabyte).should eq(8)
+
+    # The thread limit bounds how many run at once, whatever fits in memory.
+    compiler.n_threads = 3
+    compiler.release_partition_worker_count(8, 8 * megabyte, 1024 * megabyte).should eq(3)
+    compiler.release_partition_worker_count(2, 8 * megabyte, 1024 * megabyte).should eq(2)
+    compiler.n_threads = 8
 
     # 8 partitions of 2 MB of bitcode each: all of them held, and 3 at work.
     held = 8 * 2 * Crystal::Compiler::RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
