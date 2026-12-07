@@ -174,25 +174,37 @@ jobs:
           persist-credentials: false
 
       - name: Install the bootstrap compiler and LLVM, verified by sha256
-        # Crystal 1.20.0-1 is the tap's bootstrap; LLVM 21 is the tap's
-        # llvm@21, here as the LLVM project's own release build.
+        # Crystal 1.20.0-1 and Homebrew's llvm@21 are what the tap builds with.
+        # Homebrew checks the llvm@21 bottle it pours against the sha256 in the
+        # formula; this step first checks that the formula still names the
+        # pinned version and bottle, and fails when Homebrew has moved on.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          LLVM_FORMULA_VERSION: 21.1.8_1
+          LLVM_BOTTLE_SHA256: aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
         run: |
-          mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/llvm"
+          mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal"
           cd "$RUNNER_TEMP/downloads"
           curl -fsSL -o crystal.tar.gz https://github.com/crystal-lang/crystal/releases/download/1.20.0/crystal-1.20.0-1-darwin-universal.tar.gz
-          curl -fsSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-macOS-ARM64.tar.xz
-          shasum -a 256 -c - <<'EOF'
-          d852706dc1c58bd9abc68756f6eceb88f5ac10b01f2bd0d9a3b93e1f26b5036c  crystal.tar.gz
-          b95bdd32a33a81ee4d40363aaeb26728a26783fcef26a4d80f65457433ea4669  llvm.tar.xz
-          EOF
+          echo "d852706dc1c58bd9abc68756f6eceb88f5ac10b01f2bd0d9a3b93e1f26b5036c  crystal.tar.gz" | shasum -a 256 -c -
           tar -xzf crystal.tar.gz -C "$RUNNER_TEMP/crystal" --strip-components=1
-          tar -xJf llvm.tar.xz -C "$RUNNER_TEMP/llvm" --strip-components=1
-          rm crystal.tar.gz llvm.tar.xz
+          rm crystal.tar.gz
+
+          formula_facts="$(brew info --json=v2 llvm@21 | jq -r '.formulae[0] | "\(.versions.stable)_\(.revision) \(.bottle.stable.files.arm64_tahoe.sha256)"')"
+          if [ "$formula_facts" != "$LLVM_FORMULA_VERSION $LLVM_BOTTLE_SHA256" ]; then
+            echo "::error::llvm@21 formula is '$formula_facts', pinned '$LLVM_FORMULA_VERSION $LLVM_BOTTLE_SHA256'"
+            exit 1
+          fi
+          brew install llvm@21
+          installed="$(brew list --versions llvm@21)"
+          if [ "$installed" != "llvm@21 $LLVM_FORMULA_VERSION" ]; then
+            echo "::error::installed '$installed', pinned 'llvm@21 $LLVM_FORMULA_VERSION'"
+            exit 1
+          fi
+
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
-          echo "LLVM_CONFIG=$RUNNER_TEMP/llvm/bin/llvm-config" >> "$GITHUB_ENV"
-          # This LLVM links statically against libc++; the compiler's default
-          # flags name only libstdc++, so the link gets libc++ and libc++abi too.
-          echo "LLVM_LDFLAGS=$("$RUNNER_TEMP/llvm/bin/llvm-config" --libs --system-libs --ldflags | tr '\n' ' ') -lc++ -lc++abi" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "$GITHUB_ENV"
           echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
