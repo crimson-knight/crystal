@@ -26,6 +26,7 @@ lib LibLLVM
   fun get_default_target_triple = LLVMGetDefaultTargetTriple : Char*
   fun normalize_target_triple = LLVMNormalizeTargetTriple(triple : Char*) : Char*
   fun get_host_cpu_name = LLVMGetHostCPUName : Char*
+  fun get_host_cpu_features = LLVMGetHostCPUFeatures : Char*
 
   {% unless LibLLVM::IS_LT_180 %}
     # TargetMachineOptions API (LLVM 18+)

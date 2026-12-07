@@ -32,7 +32,10 @@ module Crystal
       file_modules.each_value do |file_module|
         release_semantic_only_data(file_module, visited, edge_releaser) { released += 1 }
       end
-      vars.each_value &.release_bindings
+      # A top-level variable keeps its edge to `nil_var`: codegen starts such
+      # a variable as nil (`CodeGenVisitor#bound_to_mod_nil?`), and without the
+      # edge it would read whatever the stack held.
+      vars.each_value &.release_bindings(nil_var)
       if edge_releaser && main_node
         edge_releaser.release(main_node)
         class_var_initializers.each do |initializer|

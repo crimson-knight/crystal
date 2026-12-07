@@ -84,17 +84,28 @@ module AppState
   @@label : LibObjC::Id = Pointer(Void).null
   @@click_count : Int32 = 0
 
-  def self.label; @@label; end
-  def self.label=(v); @@label = v; end
-  def self.click_count; @@click_count; end
-  def self.click_count=(v); @@click_count = v; end
+  def self.label
+    @@label
+  end
+
+  def self.label=(v)
+    @@label = v
+  end
+
+  def self.click_count
+    @@click_count
+  end
+
+  def self.click_count=(v)
+    @@click_count = v
+  end
 end
 
 # --- ObjC Delegate Class ---
 
 app_delegate_cls = LibObjC.objc_allocateClassPair(cls("NSObject"), "CrystalAppDelegate", 0)
 
-did_finish = ->(this : LibObjC::Id, _sel : LibObjC::SEL, _notif : LibObjC::Id) {}
+did_finish = ->(this : LibObjC::Id, _sel : LibObjC::SEL, _notif : LibObjC::Id) { }
 LibObjC.class_addMethod(app_delegate_cls, sel("applicationDidFinishLaunching:"),
   did_finish.pointer.as(Void*), "v@:@")
 

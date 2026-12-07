@@ -7,8 +7,8 @@
 
 # Memory management for WASM output buffer
 OUTPUT_BUFFER_SIZE = 65536
-OUTPUT_BUFFER     = Pointer(UInt8).malloc(OUTPUT_BUFFER_SIZE)
-OUTPUT_LENGTH     = Pointer(Int32).malloc(1)
+OUTPUT_BUFFER      = Pointer(UInt8).malloc(OUTPUT_BUFFER_SIZE)
+OUTPUT_LENGTH      = Pointer(Int32).malloc(1)
 
 def write_output(text : String)
   bytes = text.to_slice
@@ -30,13 +30,16 @@ end
 # Feature 2: Structs - Position
 struct Position
   property x : Int32, y : Int32
+
   def initialize(@x, @y); end
 end
+
 # Feature 11: Named Tuples - Monster stat definitions
 MONSTER_STATS = {
   goblin:   {name: "Goblin Scavenger", hp: 28, attack: 5, xp: 15},
   skeleton: {name: "Skeleton Knight", hp: 55, attack: 9, xp: 40},
 }
+
 # Feature 3: Classes - Monster, Room, Hero
 class Monster
   property name : String, hp : Int32, max_hp : Int32
@@ -81,6 +84,7 @@ class Hero
     @inventory.includes?(item)
   end
 end
+
 # Game Engine
 class Game
   property hero : Hero, rooms : Hash(Int32, Room)
@@ -143,18 +147,18 @@ class Game
 
     # Feature 7: Regex - command matching (PCRE2)
     case cmd
-    when "help"             then do_help
-    when "look", "l"        then do_look
-    when /^(north|n)$/      then do_move(Direction::North)
-    when /^(south|s)$/      then do_move(Direction::South)
-    when /^(east|e)$/       then do_move(Direction::East)
-    when /^(west|w)$/       then do_move(Direction::West)
-    when "attack", "a"      then do_attack
-    when /^take\s+(.+)$/    then do_take($1)
-    when "use potion"       then do_use_potion
-    when "inventory", "i"   then do_inventory
-    when "stats"            then do_stats
-    when "riddle"           then do_riddle
+    when "help"           then do_help
+    when "look", "l"      then do_look
+    when /^(north|n)$/    then do_move(Direction::North)
+    when /^(south|s)$/    then do_move(Direction::South)
+    when /^(east|e)$/     then do_move(Direction::East)
+    when /^(west|w)$/     then do_move(Direction::West)
+    when "attack", "a"    then do_attack
+    when /^take\s+(.+)$/  then do_take($1)
+    when "use potion"     then do_use_potion
+    when "inventory", "i" then do_inventory
+    when "stats"          then do_stats
+    when "riddle"         then do_riddle
     else
       # Feature 9: Exception handling - invalid commands
       begin
@@ -320,7 +324,7 @@ fun game_command(input_ptr : UInt8*, input_len : Int32) : Int32 # Process comman
   OUTPUT_LENGTH.value
 end
 
-fun game_get_output : UInt8*          # Pointer to output buffer
+fun game_get_output : UInt8* # Pointer to output buffer
   OUTPUT_BUFFER
 end
 
@@ -328,19 +332,19 @@ fun game_alloc(size : Int32) : UInt8* # Allocate WASM memory for JS input
   Pointer(UInt8).malloc(size)
 end
 
-fun game_get_room : Int32    # Current room ID for JS rendering
+fun game_get_room : Int32 # Current room ID for JS rendering
   GAME.value.hero.room_id
 end
 
-fun game_get_hp : Int32      # Hero HP for JS health bar
+fun game_get_hp : Int32 # Hero HP for JS health bar
   GAME.value.hero.hp
 end
 
-fun game_get_max_hp : Int32  # Hero max HP
+fun game_get_max_hp : Int32 # Hero max HP
   GAME.value.hero.max_hp
 end
 
-fun game_get_status : Int32  # Game status: 1=won, -1=dead, 0=playing
+fun game_get_status : Int32 # Game status: 1=won, -1=dead, 0=playing
   case GAME.value.status
   when .won?  then 1
   when .dead? then -1

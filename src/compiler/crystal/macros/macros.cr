@@ -95,20 +95,20 @@ class Crystal::Program
     normalized_node
   end
 
-# *vars* are the names of the local variables in scope, or the variables
-# themselves: the parser then asks them by name, so a scope of thousands of
-# variables is not copied for every macro expanded in it.
-private def new_macro_parser(generated_source : String, vars : Set(String)) : Parser
-  @program.new_parser(generated_source, var_scopes: [vars.dup])
-end
+  # *vars* are the names of the local variables in scope, or the variables
+  # themselves: the parser then asks them by name, so a scope of thousands of
+  # variables is not copied for every macro expanded in it.
+  private def new_macro_parser(generated_source : String, vars : Set(String)) : Parser
+    @program.new_parser(generated_source, var_scopes: [vars.dup])
+  end
 
-private def new_macro_parser(generated_source : String, vars : MetaVars) : Parser
-  parser = @program.new_parser(generated_source, var_scopes: [Set(String).new])
-  parser.outer_local_var_lookup = ->(name : String) { vars.has_key?(name) }
-  parser
-end
+  private def new_macro_parser(generated_source : String, vars : MetaVars) : Parser
+    parser = @program.new_parser(generated_source, var_scopes: [Set(String).new])
+    parser.outer_local_var_lookup = ->(name : String) { vars.has_key?(name) }
+    parser
+  end
 
-record MacroRunResult, stdout : String, stderr : String, status : Process::Status
+  record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
   {% if flag?(:without_llvm) %}
     # `{{ "{{ run(...) }}".id }}` requires compiling and executing a full

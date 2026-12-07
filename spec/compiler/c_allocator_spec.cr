@@ -1,10 +1,17 @@
 require "../spec_helper"
 
+# A call the optimizer keeps: in a release build of the specs, a malloc whose
+# block is only freed is removed, and the count never moves.
+@[NoInline]
+private def allocate_from_the_c_allocator(size : Int32) : Void*
+  LibC.malloc(LibC::SizeT.new(size))
+end
+
 describe Crystal::CAllocator do
   {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
     it "counts the bytes handed out by malloc" do
       before = Crystal::CAllocator.bytes_in_use
-      block = LibC.malloc(64 * 1024 * 1024)
+      block = allocate_from_the_c_allocator(64 * 1024 * 1024)
       begin
         Crystal::CAllocator.bytes_in_use.should be >= before + 64 * 1024 * 1024
         Crystal::CAllocator.bytes_allocated.should be >= Crystal::CAllocator.bytes_in_use

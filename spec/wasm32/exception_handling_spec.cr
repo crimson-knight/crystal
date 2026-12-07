@@ -323,7 +323,7 @@ describe "WASM Exception Handling" do
     end
 
     it "rescues exception from a proc call" do
-      p = ->{ raise "proc error"; 0 }
+      p = -> { raise "proc error"; 0 }
       result = begin
         p.call
         "not reached"

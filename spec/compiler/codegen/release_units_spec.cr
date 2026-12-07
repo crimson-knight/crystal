@@ -29,7 +29,7 @@ private RELEASE_UNITS_PROGRAM = <<-CRYSTAL
   puts (1..4).map { |number| risky(number) rescue "rescued" }.inspect
   CRYSTAL
 
-private def compile_release_units_program(directory, release_units, executable_name, beta = 2)
+private def compile_release_units_program(directory, release_units, executable_name, beta = 2, link_flags : String? = nil)
   program = File.join(directory, "program.cr")
   File.write(program, "BETA = #{beta}\n#{RELEASE_UNITS_PROGRAM}")
   executable = File.join(directory, executable_name)
@@ -42,6 +42,7 @@ private def compile_release_units_program(directory, release_units, executable_n
   compiler.release_islands = false
   compiler.release_partitions = false
   compiler.n_threads = 8
+  compiler.link_flags = link_flags if link_flags
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   result = compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
   {executable, result}
@@ -291,6 +292,20 @@ private def symbol_names(nm, executable)
   Process.capture([nm, executable]).lines.map { |line| line.split(' ', 3).last.chomp }
 end
 
+# Builds the program of `directory` as one object and as four parts, linked
+# with *link_flags*, and expects the functions both executables share to be
+# in the same address order.
+private def expect_parts_in_single_object_order(nm, directory, *, link_flags : String?)
+  single_executable, _ = compile_release_units_program(directory, 1, "single", link_flags: link_flags)
+  parts_executable, _ = compile_release_units_program(directory, 4, "parts", link_flags: link_flags)
+
+  single_order = function_names_by_address(nm, single_executable)
+  parts_order = function_names_by_address(nm, parts_executable)
+  list_of_shared_names = single_order & parts_order
+  list_of_shared_names.size.should be > 100
+  (parts_order & list_of_shared_names).should eq(list_of_shared_names)
+end
+
 # The names of the functions (text symbols, `T` or `t`) in an executable.
 private def function_symbol_names(nm, executable)
   Process.capture([nm, executable]).lines.compact_map do |line|
@@ -402,16 +417,27 @@ describe "Compiler#release_units" do
 
     with_tempfile("release_units_order") do |directory|
       Dir.mkdir_p(directory)
-      single_executable, _ = compile_release_units_program(directory, 1, "single")
-      parts_executable, _ = compile_release_units_program(directory, 4, "parts")
-
-      single_order = function_names_by_address(nm, single_executable)
-      parts_order = function_names_by_address(nm, parts_executable)
-      list_of_shared_names = single_order & parts_order
-      list_of_shared_names.size.should be > 100
-      (parts_order & list_of_shared_names).should eq(list_of_shared_names)
+      expect_parts_in_single_object_order(nm, directory, link_flags: nil)
     end
   end
+
+  # Each ELF linker lays input sections out in its own way (see
+  # `Compiler#keep_text_section_prefixes`): the order must hold with every one
+  # that is installed, not only with the one the compiler picks here.
+  {% if flag?(:linux) && !flag?(:android) %}
+    { {"lld", "ld.lld"}, {"mold", "mold"}, {"bfd", "ld.bfd"} }.each do |linker_name, linker_executable|
+      it "lays out the functions in the order of the single-object build when #{linker_name} links" do
+        nm = Process.find_executable("nm")
+        pending! "nm is not installed" unless nm
+        pending! "#{linker_executable} is not installed" unless Process.find_executable(linker_executable)
+
+        with_tempfile("release_units_order_#{linker_name}") do |directory|
+          Dir.mkdir_p(directory)
+          expect_parts_in_single_object_order(nm, directory, link_flags: "-fuse-ld=#{linker_name}")
+        end
+      end
+    end
+  {% end %}
 end
 
 describe "Compiler#release_islands?" do

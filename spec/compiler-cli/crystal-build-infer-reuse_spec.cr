@@ -31,7 +31,7 @@ private class InferReuseProject
       "CRYSTAL_INFER_REUSE_REPORT"        => report_filename,
       "CRYSTAL_INFER_SERVER_IDLE_SECONDS" => "120",
     }
-    result = Process.capture_result([crystal, "build", "--incremental", *list_of_extra_args, "main.cr", "-o", "app"], env: env, chdir: @directory)
+    result = capture_result_within([crystal, "build", "--incremental", *list_of_extra_args, "main.cr", "-o", "app"], env: env, chdir: @directory)
     report = JSON.parse(File.exists?(report_filename) ? File.read(report_filename) : "{}")
     report["server_pid"]?.try { |pid| @list_of_server_pids << pid.as_i64 }
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
