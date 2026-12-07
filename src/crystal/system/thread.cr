@@ -65,6 +65,14 @@ class Thread
   # all thread objects, so the GC can see them (it doesn't scan thread locals)
   @@threads = uninitialized Thread::LinkedList(Thread)
 
+  # :nodoc:
+  #
+  # How many times this process was made by `fork` from a multithreaded
+  # parent (see `.keep_only_current_after_fork`). A `Thread::ConditionVariable`
+  # keeps the count it was created under: its finalizer can then tell that
+  # the threads counted as its waiters may exist only in the parent.
+  class_getter fork_generation : Int32 = 0
+
   protected def self.threads : Thread::LinkedList(Thread)
     @@threads
   end
@@ -143,6 +151,7 @@ class Thread
   # garbage collector's hooks never reach them. The compiler's build server
   # (`Crystal::InferReuse.fork_process`) uses it.
   def self.keep_only_current_after_fork : Nil
+    @@fork_generation &+= 1
     current = Thread.current
     # Without allocating: a collection now would still see the other threads.
     loop do

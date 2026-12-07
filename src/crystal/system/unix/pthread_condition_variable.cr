@@ -4,7 +4,11 @@ require "c/pthread"
 class Thread
   # :nodoc:
   class ConditionVariable
+    # The value of `Thread.fork_generation` when this variable was made.
+    @fork_generation : Int32
+
     def initialize
+      @fork_generation = Thread.fork_generation
       attributes = uninitialized LibC::PthreadCondattrT
       LibC.pthread_condattr_init(pointerof(attributes))
 
@@ -73,8 +77,15 @@ class Thread
     end
 
     def finalize
+      # A variable made before this process was forked may still count
+      # threads of the parent as its waiters. glibc's `pthread_cond_destroy`
+      # blocks until every counted waiter has woken up, which never happens
+      # in the child (macOS returns `EBUSY` there), so the child leaves such
+      # a variable alone: it holds nothing outside its own memory.
+      return unless @fork_generation == Thread.fork_generation
+
       ret = LibC.pthread_cond_destroy(self)
-      raise RuntimeError.from_os_error("pthread_cond_broadcast", Errno.new(ret)) unless ret == 0
+      raise RuntimeError.from_os_error("pthread_cond_destroy", Errno.new(ret)) unless ret == 0
     end
 
     def to_unsafe
