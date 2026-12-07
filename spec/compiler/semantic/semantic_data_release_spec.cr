@@ -25,6 +25,27 @@ describe "Program#release_semantic_only_data" do
     foo.metaclass.as(ModuleType).macros.not_nil!["baz"].first.body.should be_a(Nop)
   end
 
+  # Codegen starts a variable that depends on the nil variable as nil; a
+  # top-level variable that lost the edge was read uninitialized, so a
+  # program that read an unset `$~` crashed instead of raising.
+  it "keeps the edge that makes codegen start a top-level variable as nil" do
+    result = semantic(%(
+      def match
+        if 1 == 2
+          $~ = "matched"
+        end
+      end
+
+      match
+      $~
+      ), inject_primitives: true)
+    program = result.program
+
+    program.release_semantic_only_data(result.node)
+
+    program.vars["$~"].dependencies.any?(&.same?(program.nil_var)).should be_true
+  end
+
   it "keeps the typed def instances that codegen reads" do
     result = semantic(%(
       class Foo
