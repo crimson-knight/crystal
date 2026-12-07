@@ -128,6 +128,12 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter sources_checked_at_unix_ms : Int64? = nil
 
+    # Every setting of the previous compilation that changes what a build
+    # writes (`Compiler#build_shape_identity`): a build with unchanged sources
+    # and other settings is another build. Nil in an old cache.
+    @[JSON::Field(emit_null: false)]
+    getter build_shape_identity : String? = nil
+
     def initialize(@compiler_version : String, @codegen_target : String,
                    @flags : Array(String), @prelude : String,
                    @file_fingerprints : Hash(String, FileFingerprint),
@@ -137,7 +143,8 @@ module Crystal
                    @glob_requires : Array(Program::GlobRequire)? = nil,
                    @macro_program_runs : Array(Program::MacroProgramRun)? = nil,
                    @working_directory : String? = nil,
-                   @sources_checked_at_unix_ms : Int64? = nil)
+                   @sources_checked_at_unix_ms : Int64? = nil,
+                   @build_shape_identity : String? = nil)
     end
   end
 
