@@ -1,0 +1,114 @@
+name: Fork scheduled checks
+
+# crystal-alpha fork. A scheduled run fires only from the default branch's
+# copy of a workflow, and the fork's work lives on incremental-compilation.
+# This file is the one schedule: every night it starts the workflows that
+# pull requests no longer run (upstream's platform and library matrices), as
+# they are on incremental-compilation, and a few hours later it reads their
+# results and opens or updates one issue that lists the failing ones. When
+# they all pass again it says so on that issue and closes it.
+#
+# By hand: gh workflow run fork-scheduled.yml -f step=start   (or step=report)
+
+on:
+  schedule:
+    - cron: '10 6 * * *'  # start the checks
+    - cron: '10 11 * * *' # report their results
+  workflow_dispatch:
+    inputs:
+      step:
+        description: start the checks, or report their results
+        type: choice
+        options: [start, report]
+        default: start
+
+permissions: {}
+
+env:
+  CHECKED_BRANCH: incremental-compilation
+  LIST_OF_WORKFLOW_FILES: >-
+    linux.yml macos.yml llvm.yml openssl.yml regex-engine.yml xml.yml
+    yaml-engine.yml smoke.yml forward-compatibility.yml
+    agent-crystal-compatibility.yml lint.yml
+  ISSUE_TITLE: Scheduled checks are failing on incremental-compilation
+
+jobs:
+  start:
+    name: Start the checks on incremental-compilation
+    if: github.event.schedule == '10 6 * * *' || (github.event_name == 'workflow_dispatch' && inputs.step == 'start')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Start each workflow as it is on the branch
+        run: |
+          status=0
+          for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+            if gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$CHECKED_BRANCH"; then
+              echo "started $workflow_file"
+            else
+              echo "::error::could not start $workflow_file on $CHECKED_BRANCH"
+              status=1
+            fi
+          done
+          exit $status
+
+  report:
+    name: Report the results in an issue
+    if: github.event.schedule == '10 11 * * *' || (github.event_name == 'workflow_dispatch' && inputs.step == 'report')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read the newest run of each workflow and open, update or close the issue
+        run: |
+          list_of_failing_rows=""
+          list_of_all_rows=""
+          for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+            run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
+              --json status,conclusion,url,createdAt,headSha --jq '.[0] | "\(.status) \(.conclusion) \(.url) \(.createdAt) \(.headSha[0:12])"' || true)"
+            if [ -z "$run_facts" ] || [ "$run_facts" = "null null null null null" ]; then
+              row="| $workflow_file | never ran | | | |"
+              list_of_failing_rows="$list_of_failing_rows$row"$'\n'
+            else
+              read -r run_status run_conclusion run_url run_created_at run_commit <<< "$run_facts"
+              age_hours=$(( ( $(date -u +%s) - $(date -u -d "$run_created_at" +%s) ) / 3600 ))
+              if [ "$run_status" != completed ]; then
+                result="still $run_status"
+              elif [ "$age_hours" -ge 30 ]; then
+                result="no run since $run_created_at (last: $run_conclusion)"
+              else
+                result="$run_conclusion"
+              fi
+              row="| $workflow_file | $result | $run_commit | $run_created_at | $run_url |"
+              [ "$result" = success ] || list_of_failing_rows="$list_of_failing_rows$row"$'\n'
+            fi
+            list_of_all_rows="$list_of_all_rows$row"$'\n'
+          done
+
+          table_head=$'| Workflow | Result | Commit | Started | Run |\n|---|---|---|---|---|\n'
+          open_issue_number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
+            --jq "map(select(.title == \"$ISSUE_TITLE\")) | .[0].number // empty")"
+
+          if [ -n "$list_of_failing_rows" ]; then
+            body="The nightly checks of \`$CHECKED_BRANCH\` (started by fork-scheduled.yml) have failures, as of $(date -u +%Y-%m-%dT%H:%MZ)."$'\n\n'"Failing:"$'\n\n'"$table_head$list_of_failing_rows"$'\n'"All:"$'\n\n'"$table_head$list_of_all_rows"
+            if [ -n "$open_issue_number" ]; then
+              gh issue edit "$open_issue_number" --repo "$GITHUB_REPOSITORY" --body "$body"
+              gh issue comment "$open_issue_number" --repo "$GITHUB_REPOSITORY" --body "Still failing on $(date -u +%Y-%m-%d):"$'\n\n'"$table_head$list_of_failing_rows"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+            fi
+            echo "::warning::scheduled checks are failing; see the issue \"$ISSUE_TITLE\""
+          elif [ -n "$open_issue_number" ]; then
+            gh issue comment "$open_issue_number" --repo "$GITHUB_REPOSITORY" --body "All scheduled checks pass on $(date -u +%Y-%m-%d):"$'\n\n'"$table_head$list_of_all_rows"
+            gh issue close "$open_issue_number" --repo "$GITHUB_REPOSITORY"
+          else
+            echo "all scheduled checks pass"
+          fi
