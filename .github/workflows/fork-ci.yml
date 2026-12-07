@@ -2,12 +2,19 @@ name: Fork CI
 
 # The checks every pull request to crystal-alpha runs. They cover the platforms
 # the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
-# Linux and arm64 Linux) and the fork's own work: each job builds the compiler
-# from the branch with the bootstrap compiler the tap builds with (upstream
-# Crystal 1.20.0), then runs the standard library specs and the compiler spec
-# groups for incremental compilation and the release pipeline with that
-# compiler, and checks that a release build gives an explicit partition count
-# (--release-units 8).
+# Linux and arm64 Linux) and the fork's own work. Each job builds the compiler
+# from the branch with the bootstrap compiler and LLVM the tap builds with
+# (upstream Crystal 1.20.0; LLVM 21 on macOS), lets that compiler build itself
+# in release mode, and then runs one part of the checks with it:
+#
+#   std        the standard library specs, a release build with an explicit
+#              partition count (--release-units 8), and on x86_64 Linux the
+#              format check and the docs build
+#   release    the release pipeline specs (partitions, islands, release units,
+#              main-function parts, machine cores)
+#   incremental  the incremental compilation specs (the `crystal build` CLI
+#              specs, the build server, persisted inference, module segments,
+#              line patches, stable numbering, the macro run seed)
 #
 # Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
@@ -35,23 +42,23 @@ env:
     -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib
     --exclude-warnings spec/std --exclude-warnings spec/compiler
     --exclude-warnings src/float/printer --exclude-warnings src/random.cr
-  # The compiler spec groups that cover incremental compilation and the
-  # release pipeline. A spec file a branch adds to one of these folders or
-  # names joins the run on its own; a pattern with no file is left out.
-  FORK_SPEC_GROUPS: >-
+  # The compiler spec groups. A spec file a branch adds that matches one of
+  # these patterns joins the run on its own; a pattern with no file is left out.
+  RELEASE_SPEC_GROUP: >-
+    spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/main_parts_spec.cr
+    spec/compiler/machine_cores_spec.cr
+  INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
     spec/compiler/infer_reuse/*_spec.cr
-    spec/compiler/codegen/release_units_spec.cr
     spec/compiler/codegen/module_segments_spec.cr
-    spec/compiler/codegen/main_parts_spec.cr
     spec/compiler/codegen/module_spill_spec.cr
     spec/compiler/codegen/line_patch_spec.cr
     spec/compiler/codegen/stable_numbering_spec.cr
     spec/compiler/codegen/released_body_spec.cr
     spec/compiler/memory_budget_spec.cr
-    spec/compiler/machine_cores_spec.cr
     spec/compiler/macro/macro_run_seed_spec.cr
   # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
   # which these runners do not carry.
@@ -61,17 +68,14 @@ env:
 
 jobs:
   linux:
-    name: "Linux ${{ matrix.arch }}"
-    runs-on: ${{ matrix.runs_on }}
-    timeout-minutes: 75
+    name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            runs_on: ubuntu-24.04
-          - arch: aarch64
-            runs_on: ubuntu-24.04-arm
+        arch: [x86_64, aarch64]
+        part: [std, release, incremental]
     env:
       # Upstream Crystal 1.20.0 with its LLVM, Boehm GC and C libraries, the
       # bootstrap version the tap builds with; the digest names the multi-arch
@@ -92,12 +96,14 @@ jobs:
           mkdir -p .ci/home .ci/cache
           cat > "$RUNNER_TEMP/in-image" <<'EOF'
           #!/bin/sh
-          # Runs one shell command in the build image, in the checkout.
-          # Seccomp is off because the default profile blocks io_uring.
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH as bin/crystal gives it. Seccomp is
+          # off because the default profile blocks io_uring.
           exec docker run --rm -t -u "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
             -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
             -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
             -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
             --security-opt seccomp=unconfined \
             "$BUILD_IMAGE" /bin/sh -c "$1"
@@ -113,39 +119,27 @@ jobs:
       - name: Release-build the compiler with itself
         # The branch's compiler builds itself in release mode, the way a
         # published build is made (make crystal release=1, which gives
-        # --release-units 8 where the branch's Makefile has it). The specs
-        # below then run with an optimized compiler.
+        # --release-units 8 where the branch's Makefile has it). Everything
+        # below runs with this optimized compiler.
         run: |
           touch src/compiler/crystal.cr
           "$RUNNER_TEMP/in-image" 'make crystal release=1 stats=1 FLAGS=--no-debug'
           "$RUNNER_TEMP/in-image" 'bin/crystal --version'
 
       - name: Check formatting with this branch's formatter
-        if: matrix.arch == 'x86_64'
+        if: matrix.part == 'std' && matrix.arch == 'x86_64'
         # The sources of `make format`, less the vendored copies of Mica and
         # Beryl, which must match their tagged releases byte for byte
         # (vendored-sources.yml checks them).
         run: '"$RUNNER_TEMP/in-image" "bin/crystal tool format --check --exclude src/crystal/mica --exclude src/crystal/vendor src spec samples scripts"'
 
       - name: Standard library specs
+        if: matrix.part == 'std'
         timeout-minutes: 25
         run: '"$RUNNER_TEMP/in-image" "make std_spec threads=1"'
 
-      - name: Incremental compilation and release pipeline specs
-        timeout-minutes: 30
-        run: |
-          shopt -s nullglob
-          list_of_spec_files=()
-          for spec_file in $FORK_SPEC_GROUPS; do
-            [ -f "$spec_file" ] || continue
-            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
-            list_of_spec_files+=("$spec_file")
-          done
-          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
-          "$RUNNER_TEMP/in-image" "bin/crystal build --stats $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose"
-
       - name: Release build with --release-units 8
+        if: matrix.part == 'std'
         run: |
           # The Makefile's own check of the release command line, where the
           # branch has it (make check_release_units).
@@ -167,14 +161,35 @@ jobs:
           fi
 
       - name: Standard library docs
-        if: matrix.arch == 'x86_64'
+        if: matrix.part == 'std' && matrix.arch == 'x86_64'
         # amber-lsp builds src/docs_main.cr for its standard library lookup.
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
+      - name: Compiler specs (${{ matrix.part }})
+        if: matrix.part != 'std'
+        timeout-minutes: 40
+        env:
+          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+        run: |
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_file in $SPEC_GROUP; do
+            [ -f "$spec_file" ] || continue
+            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+            list_of_spec_files+=("$spec_file")
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose"
+
   macos:
-    name: "macOS arm64"
+    name: "macOS arm64 (${{ matrix.part }})"
     runs-on: macos-26
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [std, release, incremental]
     defaults:
       run:
         shell: bash
@@ -236,30 +251,12 @@ jobs:
           bin/crystal --version
 
       - name: Standard library specs
+        if: matrix.part == 'std'
         timeout-minutes: 25
-        # Upstream's spec "Process .run $PATH empty still finds in current
-        # directory" (spec/std/process_spec.cr:636) passes on macOS only when
-        # $PATH has an empty entry, as in upstream CI's nix shell; it fails
-        # with upstream 1.22.3's own Process code too. The trailing colon gives
-        # the run that same $PATH.
-        run: PATH="$PATH:" script -q /dev/null make std_spec threads=1 verbose=1
-
-      - name: Incremental compilation and release pipeline specs
-        timeout-minutes: 30
-        run: |
-          shopt -s nullglob
-          list_of_spec_files=()
-          for spec_file in $FORK_SPEC_GROUPS; do
-            [ -f "$spec_file" ] || continue
-            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
-            list_of_spec_files+=("$spec_file")
-          done
-          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
-          bin/crystal build --stats $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
-          # A terminal, so each example's line shows as it runs.
-          script -q /dev/null .build/fork_spec --verbose
+        run: make std_spec threads=1
 
       - name: Release build with --release-units 8
+        if: matrix.part == 'std'
         run: |
           if make -n check_release_units >/dev/null 2>&1; then
             make check_release_units release_units=8
@@ -276,3 +273,22 @@ jobs:
             echo "::error::a release build with --release-units 8 left $part_count of 8 partition objects and $other_count others"
             exit 1
           fi
+
+      - name: Compiler specs (${{ matrix.part }})
+        if: matrix.part != 'std'
+        timeout-minutes: 50
+        env:
+          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+        run: |
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_file in $SPEC_GROUP; do
+            [ -f "$spec_file" ] || continue
+            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+            list_of_spec_files+=("$spec_file")
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
+          # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
+          # the specs that run .build/crystal themselves.
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose
