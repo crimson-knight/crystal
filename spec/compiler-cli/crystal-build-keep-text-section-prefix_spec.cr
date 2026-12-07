@@ -4,7 +4,7 @@ require "./spec_helper"
 # `Crystal::Compiler#keep_text_section_prefixes`).
 {% skip_file unless flag?(:linux) && !flag?(:android) %}
 
-private KEEP_TEXT_SECTION_PREFIX_OPTION = "keep-text-section-prefix"
+private KEEP_TEXT_SECTION_PREFIX_OPTION = "-Wl,-z,keep-text-section-prefix"
 
 # A linker driver that records each command line it gets in *log_filename*
 # and refuses the option, as a linker that does not know it would; every
@@ -15,7 +15,7 @@ private def write_driver_that_refuses_the_option(driver_filename : String, log_f
     echo "$*" >> #{Process.quote_posix(log_filename)}
     for argument in "$@"; do
       case "$argument" in
-        *#{KEEP_TEXT_SECTION_PREFIX_OPTION}*)
+        #{KEEP_TEXT_SECTION_PREFIX_OPTION})
           echo "unknown option: $argument" >&2
           exit 1
           ;;

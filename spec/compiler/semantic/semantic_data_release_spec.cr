@@ -30,6 +30,8 @@ describe "Program#release_semantic_only_data" do
   # program that read an unset `$~` crashed instead of raising.
   it "keeps the edge that makes codegen start a top-level variable as nil" do
     result = semantic(%(
+      class Object; def not_nil!; self; end; end
+
       def match
         if 1 == 2
           $~ = "matched"
