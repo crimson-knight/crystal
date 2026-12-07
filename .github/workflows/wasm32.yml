@@ -1,6 +1,16 @@
 name: WebAssembly CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by schedule or by hand only, never on pull requests or
+# branch pushes, so a pull request's checks show only what the fork ships.
+# Why:
+# the wasm32 target, which the fork's Homebrew tap does not ship a compiler
+# for
+# Run it on the fork's branch: gh workflow run wasm32.yml --ref incremental-compilation
+# (a scheduled run fires only from the default branch's copy of this file).
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 

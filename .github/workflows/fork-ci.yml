@@ -1,0 +1,235 @@
+name: Fork CI
+
+# The checks every pull request to crystal-alpha runs. They cover the platforms
+# the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
+# Linux and arm64 Linux) and the fork's own work: each job builds the compiler
+# from the branch with the bootstrap compiler the tap builds with (upstream
+# Crystal 1.20.0), then runs the standard library specs and the compiler spec
+# groups for incremental compilation and the release pipeline with that
+# compiler, and checks that a release build gives an explicit partition count
+# (--release-units 8).
+#
+# Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
+# other LLVM versions, cross-compilation smoke tests) and upstream's lint
+# suite run by schedule or by hand instead; each of those workflow files says
+# why at its `on:` block.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - incremental-compilation
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' }}
+
+env:
+  SPEC_SPLIT_DOTS: 160
+  # Compiler flags of `make compiler_spec`, for the spec groups below.
+  FORK_SPEC_FLAGS: >-
+    -D strict_multi_assign -D preview_overload_order
+    -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib
+    --exclude-warnings spec/std --exclude-warnings spec/compiler
+    --exclude-warnings src/float/printer --exclude-warnings src/random.cr
+  # The compiler spec groups that cover incremental compilation and the
+  # release pipeline. A spec file a branch adds to one of these folders or
+  # names joins the run on its own; a pattern with no file is left out.
+  FORK_SPEC_GROUPS: >-
+    spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler/incremental_rebuild_spec.cr
+    spec/compiler/incremental/*_spec.cr
+    spec/compiler/infer_reuse/*_spec.cr
+    spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/module_segments_spec.cr
+    spec/compiler/codegen/main_parts_spec.cr
+    spec/compiler/codegen/module_spill_spec.cr
+    spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler/codegen/stable_numbering_spec.cr
+    spec/compiler/codegen/released_body_spec.cr
+    spec/compiler/memory_budget_spec.cr
+    spec/compiler/machine_cores_spec.cr
+    spec/compiler/macro/macro_run_seed_spec.cr
+  # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
+  # which these runners do not carry.
+  FORK_SPEC_EXCLUDED: >-
+    spec/compiler-cli/crystal-build-android_spec.cr
+    spec/compiler-cli/crystal-build-wasm32_spec.cr
+
+jobs:
+  linux:
+    name: "Linux ${{ matrix.arch }}"
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-24.04
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+    env:
+      # Upstream Crystal 1.20.0 with its LLVM, Boehm GC and C libraries, the
+      # bootstrap version the tap builds with; the digest names the multi-arch
+      # index, so each runner pulls its own architecture.
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout.
+          # Seccomp is off because the default profile blocks io_uring.
+          exec docker run --rm -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
+            --security-opt seccomp=unconfined \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
+
+      - name: Build the compiler from this branch
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Check formatting with this branch's formatter
+        if: matrix.arch == 'x86_64'
+        # The sources of `make format`, less the vendored copies of Mica and
+        # Beryl, which must match their tagged releases byte for byte
+        # (vendored-sources.yml checks them).
+        run: '"$RUNNER_TEMP/in-image" "bin/crystal tool format --check --exclude src/crystal/mica --exclude src/crystal/vendor src spec samples scripts"'
+
+      - name: Standard library specs
+        run: '"$RUNNER_TEMP/in-image" "make std_spec threads=1"'
+
+      - name: Incremental compilation and release pipeline specs
+        run: |
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_file in $FORK_SPEC_GROUPS; do
+            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+            list_of_spec_files+=("$spec_file")
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          "$RUNNER_TEMP/in-image" "bin/crystal spec $FORK_SPEC_FLAGS ${list_of_spec_files[*]}"
+
+      - name: Release build with --release-units 8
+        run: |
+          # The Makefile's own check of the release command line, where the
+          # branch has it (make check_release_units).
+          if "$RUNNER_TEMP/in-image" 'make -n check_release_units >/dev/null 2>&1'; then
+            "$RUNNER_TEMP/in-image" 'make check_release_units release_units=8'
+          else
+            echo "::notice::this branch's Makefile has no check_release_units target; the release build below still runs"
+          fi
+          # A release build with an explicit partition count must leave exactly
+          # that many partition objects of the main module, and the program runs.
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_CACHE_DIR=/mnt/.ci/release-units bin/crystal build --release --release-units 8 samples/fibonacci.cr -o .build/fibonacci-release && .build/fibonacci-release'
+          list_of_part_names="$(find .ci/release-units -name '_main.o3.p*of*.o' -printf '%f\n' | sort -u)"
+          echo "$list_of_part_names"
+          part_count="$(echo "$list_of_part_names" | grep -c -E '^_main\.o3\.p[0-7]of8\.o$' || true)"
+          other_count="$(echo "$list_of_part_names" | grep -v -E '^_main\.o3\.p[0-7]of8\.o$' | grep -c . || true)"
+          if [ "$part_count" != 8 ] || [ "$other_count" != 0 ]; then
+            echo "::error::a release build with --release-units 8 left $part_count of 8 partition objects and $other_count others"
+            exit 1
+          fi
+
+      - name: Standard library docs
+        if: matrix.arch == 'x86_64'
+        # amber-lsp builds src/docs_main.cr for its standard library lookup.
+        run: '"$RUNNER_TEMP/in-image" "make docs"'
+
+  macos:
+    name: "macOS arm64"
+    runs-on: macos-26
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      CRYSTAL_CACHE_DIR: ${{ github.workspace }}/.ci/cache
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the bootstrap compiler and LLVM, verified by sha256
+        # Crystal 1.20.0-1 is the tap's bootstrap; LLVM 21 is the tap's
+        # llvm@21, here as the LLVM project's own release build.
+        run: |
+          mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/llvm"
+          cd "$RUNNER_TEMP/downloads"
+          curl -fsSL -o crystal.tar.gz https://github.com/crystal-lang/crystal/releases/download/1.20.0/crystal-1.20.0-1-darwin-universal.tar.gz
+          curl -fsSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-macOS-ARM64.tar.xz
+          shasum -a 256 -c - <<'EOF'
+          d852706dc1c58bd9abc68756f6eceb88f5ac10b01f2bd0d9a3b93e1f26b5036c  crystal.tar.gz
+          b95bdd32a33a81ee4d40363aaeb26728a26783fcef26a4d80f65457433ea4669  llvm.tar.xz
+          EOF
+          tar -xzf crystal.tar.gz -C "$RUNNER_TEMP/crystal" --strip-components=1
+          tar -xJf llvm.tar.xz -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm crystal.tar.gz llvm.tar.xz
+          echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$RUNNER_TEMP/llvm/bin/llvm-config" >> "$GITHUB_ENV"
+          # This LLVM links statically against libc++; the compiler's default
+          # flags name only libstdc++, so the link gets libc++ as well.
+          echo "LLVM_LDFLAGS=$("$RUNNER_TEMP/llvm/bin/llvm-config" --libs --system-libs --ldflags | tr '\n' ' ') -lc++" >> "$GITHUB_ENV"
+          echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
+          mkdir -p "$CRYSTAL_CACHE_DIR"
+
+      - name: Build the compiler from this branch
+        run: |
+          crystal --version
+          "$LLVM_CONFIG" --version
+          make crystal stats=1
+          bin/crystal --version
+
+      - name: Standard library specs
+        run: make std_spec threads=1
+
+      - name: Incremental compilation and release pipeline specs
+        run: |
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_file in $FORK_SPEC_GROUPS; do
+            case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+            list_of_spec_files+=("$spec_file")
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          bin/crystal spec $FORK_SPEC_FLAGS "${list_of_spec_files[@]}"
+
+      - name: Release build with --release-units 8
+        run: |
+          if make -n check_release_units >/dev/null 2>&1; then
+            make check_release_units release_units=8
+          else
+            echo "::notice::this branch's Makefile has no check_release_units target; the release build below still runs"
+          fi
+          CRYSTAL_CACHE_DIR="$PWD/.ci/release-units" bin/crystal build --release --release-units 8 samples/fibonacci.cr -o .build/fibonacci-release
+          .build/fibonacci-release
+          list_of_part_names="$(find .ci/release-units -name '_main.o3.p*of*.o' -exec basename {} \; | sort -u)"
+          echo "$list_of_part_names"
+          part_count="$(echo "$list_of_part_names" | grep -c -E '^_main\.o3\.p[0-7]of8\.o$' || true)"
+          other_count="$(echo "$list_of_part_names" | grep -v -E '^_main\.o3\.p[0-7]of8\.o$' | grep -c . || true)"
+          if [ "$part_count" != 8 ] || [ "$other_count" != 0 ]; then
+            echo "::error::a release build with --release-units 8 left $part_count of 8 partition objects and $other_count others"
+            exit 1
+          fi
