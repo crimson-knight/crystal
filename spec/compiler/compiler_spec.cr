@@ -220,7 +220,10 @@ describe "Crystal::Compiler target CPU" do
       Process.capture(path).should eq("Hello!")
 
       Crystal::Command.run ["build", "--mcpu", "native"].concat(program_flags_options).concat([source, "-o", path])
-      File.read(flags_file).should contain("|cpu=#{LLVM.host_cpu_name}|")
+      # The features the machine reports go with the name: on a virtual
+      # machine that hides some of the CPU model's features, the name alone
+      # gives a program that stops at an invalid instruction.
+      File.read(flags_file).should contain("|cpu=#{LLVM.host_cpu_name}|#{LLVM.host_cpu_features}|")
       Process.capture(path).should eq("Hello!")
 
       Crystal::Command.run ["build"].concat(program_flags_options).concat([source, "-o", path])

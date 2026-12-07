@@ -101,6 +101,13 @@ module LLVM
     String.new LibLLVM.get_host_cpu_name
   end
 
+  # The features the CPU running this program reports, as an LLVM feature
+  # string (`+sse2,-avx512f,...`). A virtual machine can hide features of the
+  # CPU model `host_cpu_name` returns; this list is what it lets through.
+  def self.host_cpu_features : String
+    string_and_dispose(LibLLVM.get_host_cpu_features)
+  end
+
   def self.normalize_triple(triple : String) : String
     normalized = LibLLVM.normalize_target_triple(triple)
     normalized = LLVM.string_and_dispose(normalized)

@@ -312,15 +312,15 @@ puts inventory
 section "Named Tuples & Hash"
 # ----------------------------------------------------------
 room_descriptions = {
-  "entrance"  => "A damp stone corridor stretches before you. Torches flicker on the walls.",
+  "entrance"   => "A damp stone corridor stretches before you. Torches flicker on the walls.",
   "goblin_den" => "Bones litter the floor. Something moves in the shadows...",
-  "treasure"  => "Gold glints in the torchlight! A chest sits against the far wall.",
-  "boss_room" => "A massive chamber. The air crackles with dark energy.",
+  "treasure"   => "Gold glints in the torchlight! A chest sits against the far wall.",
+  "boss_room"  => "A massive chamber. The air crackles with dark energy.",
 }
 
 item_stats = {
-  "Iron Sword"   => {damage: 8, weight: 5.0},
-  "Fire Staff"   => {damage: 12, weight: 3.0},
+  "Iron Sword"    => {damage: 8, weight: 5.0},
+  "Fire Staff"    => {damage: 12, weight: 3.0},
   "Health Potion" => {heal: 30, weight: 0.5},
 }
 

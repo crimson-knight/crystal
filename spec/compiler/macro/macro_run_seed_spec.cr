@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "file_utils"
+require "../../support/env"
 
 # Builds a stand-in standard library (`<root>/src`, one symlink per entry of
 # the real one, plus a macro run program) and points `CRYSTAL_PATH` at it.

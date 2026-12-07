@@ -1,22 +1,15 @@
 name: Regex Engine CI
 
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# upstream's PCRE/PCRE2 matrix on Alpine (musl); the default Mica engine runs
+# in Fork CI's standard library specs
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run regex-engine.yml --ref incremental-compilation
 on:
-  push:
-    paths:
-      - 'src/regex.cr'
-      - 'src/regex/**'
-      - 'spec/std/regex_spec.cr'
-      - 'spec/std/regex/**'
-      - '.github/workflows/regex-engine.yml'
-  pull_request:
-    paths:
-      - 'src/regex.cr'
-      - 'src/regex/**'
-      - 'spec/std/regex_spec.cr'
-      - 'spec/std/regex/**'
-      - '.github/workflows/regex-engine.yml'
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions: {}
