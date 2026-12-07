@@ -180,7 +180,9 @@ jobs:
           done
           printf 'spec file: %s\n' "${list_of_spec_files[@]}"
           "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose"
+          # Standard input is empty, as on a runner without a terminal: the specs'
+          # compilers, build servers and programs never read the terminal.
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose < /dev/null"
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
@@ -291,4 +293,4 @@ jobs:
           bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
           # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
           # the specs that run .build/crystal themselves.
-          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose < /dev/null
