@@ -1,5 +1,7 @@
 require "json"
 require "./cached_object_record"
+require "./cache_dir"
+require "crystal/digest/md5"
 
 module Crystal
   # What the cache directory knows about the last executable linked from it:
@@ -17,12 +19,27 @@ module Crystal
   # The record is deleted before the linker runs and written once the
   # executable is finished, so it describes the executable for as long as it
   # is there. Files are told apart by their stamps (size and modification
-  # time), as in `CachedObjectRecord`: the object files of a large program
-  # are hundreds of megabytes, too much to read again on every build.
+  # time), as in `CachedObjectRecord`, and each unit's object files also by
+  # the hash of the bitcode they were built from, read from the unit's
+  # `.hash` record (`CachedObjectRecord`), which the reuse check has already
+  # read: a build interrupted after it rewrote an object, within the
+  # timestamp granularity of the file system, leaves stamps that still match
+  # and a `.hash` record that does not.
+  #
+  # The link, everything that changes the executable after it, and the
+  # writing of this record happen under a lock on the output path
+  # (`.with_output_lock`): a second compiler linking another program to the
+  # same path waits, so the stamp in a record is always the one of the
+  # executable its own build produced.
   struct LinkRecord
     include JSON::Serializable
 
     FILE_NAME = "executable.link"
+
+    # The number of lock files that output paths share (see
+    # `.with_output_lock`): enough that unrelated builds rarely wait for each
+    # other, few enough that the cache directory never fills with them.
+    OUTPUT_LOCK_STRIPES = 16
 
     # The absolute path of the executable.
     getter output_filename : String
@@ -39,7 +56,12 @@ module Crystal
     getter list_of_object_names : Array(String)
     getter list_of_object_stamps : Array(CachedObjectRecord::FileStamp)
 
-    def initialize(@output_filename, @executable_stamp, @link_command, @list_of_object_names, @list_of_object_stamps)
+    # The bitcode hash in each unit's `.hash` record when the executable was
+    # linked, in the order of the units; `nil` for a unit without a record.
+    getter list_of_module_hashes : Array(String?)
+
+    def initialize(@output_filename, @executable_stamp, @link_command, @list_of_object_names,
+                   @list_of_object_stamps, @list_of_module_hashes)
     end
 
     def self.filename(output_dir : String) : String
@@ -47,7 +69,8 @@ module Crystal
     end
 
     # The record in *output_dir*, or `nil` when there is none that can be
-    # read.
+    # read (missing, unreadable, truncated, or from a compiler that kept
+    # other fields).
     def self.read?(output_dir : String) : LinkRecord?
       from_json(File.read(filename(output_dir)))
     rescue File::Error | JSON::ParseException
@@ -58,16 +81,36 @@ module Crystal
       File.delete?(filename(output_dir))
     end
 
+    # The lock file that guards links to *output_filename* (an absolute
+    # path). Output paths share `OUTPUT_LOCK_STRIPES` files in the cache
+    # root, chosen by a hash of the path.
+    def self.output_lock_filename(output_filename : String) : String
+      stripe = Crystal::Digest::MD5.hexdigest(output_filename)[0].to_i(16) % OUTPUT_LOCK_STRIPES
+      CacheDir.instance.join("executable-link-#{stripe}.lock")
+    end
+
+    # Runs the block holding the lock of *output_filename* (an absolute
+    # path). Another compiler cannot replace the executable at that path
+    # between this build's link and the stamp its record takes.
+    def self.with_output_lock(output_filename : String, &)
+      File.open(output_lock_filename(output_filename), "w") do |lock_file|
+        lock_file.flock_exclusive { yield }
+      end
+    end
+
     # Writes the record of *output_filename*, just linked with *link_command*
-    # from the files named *list_of_object_names* in *output_dir*. When the
+    # from the files named *list_of_object_names* in *output_dir*, of units
+    # whose `.hash` records are *list_of_hash_record_names*. When the
     # executable or an object file is missing, no record is left.
     def self.write(output_dir : String, output_filename : String, link_command : String,
-                   list_of_object_names : Array(String)) : Nil
+                   list_of_object_names : Array(String), list_of_hash_record_names : Array(String)) : Nil
       delete(output_dir)
       executable_stamp = CachedObjectRecord::FileStamp.of?(output_filename) || return
       list_of_object_stamps = stamps_of(output_dir, list_of_object_names) || return
+      list_of_module_hashes = module_hashes_of(list_of_hash_record_names)
 
-      record = new(output_filename, executable_stamp, link_command, list_of_object_names, list_of_object_stamps)
+      record = new(output_filename, executable_stamp, link_command, list_of_object_names,
+        list_of_object_stamps, list_of_module_hashes)
       # Renamed into place: a reader finds a whole record or none.
       temporary_filename = "#{filename(output_dir)}.#{Process.pid}.tmp"
       File.write(temporary_filename, record.to_json)
@@ -76,17 +119,21 @@ module Crystal
 
     # Whether the executable at *output_filename* is the one this record was
     # written for, and was linked with *link_command* from the files now
-    # named *list_of_object_names* in *output_dir*.
+    # named *list_of_object_names* in *output_dir*, built from the bitcode
+    # the `.hash` records *list_of_hash_record_names* name now.
     def describes_link?(output_dir : String, output_filename : String, link_command : String,
-                        list_of_object_names : Array(String)) : Bool
+                        list_of_object_names : Array(String), list_of_hash_record_names : Array(String)) : Bool
       @link_command == link_command && @list_of_object_names == list_of_object_names &&
+        @list_of_module_hashes == self.class.module_hashes_of(list_of_hash_record_names) &&
         describes_executable?(output_dir, output_filename)
     end
 
     # Whether the executable at *output_filename* is the one this record was
     # written for, and the object files it was linked from are still the ones
     # in *output_dir*. A build that found no source and no setting changed
-    # asks this before it keeps the executable.
+    # asks this before it keeps the executable. It needs no bitcode hashes:
+    # the incremental cache that let it skip is written only after a build
+    # linked, so an interrupted build cannot have left it.
     def describes_executable?(output_dir : String, output_filename : String) : Bool
       return false unless @output_filename == output_filename
       return false unless CachedObjectRecord::FileStamp.of?(output_filename) == @executable_stamp
@@ -103,6 +150,16 @@ module Crystal
         list_of_object_stamps << object_stamp
       end
       list_of_object_stamps
+    end
+
+    # The bitcode hash in each of the `.hash` records named
+    # *list_of_hash_record_names*. The reuse check read them already, so
+    # this is a `stat` each (see `CachedObjectRecord.read?`).
+    protected def self.module_hashes_of(list_of_hash_record_names : Array(String)) : Array(String?)
+      list_of_hash_record_names.map do |hash_record_name|
+        hash_record = CachedObjectRecord.read?(hash_record_name)
+        hash_record ? hash_record.module_hash : nil
+      end
     end
   end
 end

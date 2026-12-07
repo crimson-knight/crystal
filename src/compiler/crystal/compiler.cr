@@ -501,11 +501,11 @@ module Crystal
     @last_file_contents : Hash(String, String)? = nil
 
     # Whether linking was skipped in the last compilation (all .o files reused).
-    @link_skipped : Bool = false
+    getter? link_skipped : Bool = false
 
     # Whether the entire compilation (semantic + codegen) was skipped because
     # no source files changed and the output binary already exists.
-    @compilation_skipped : Bool = false
+    getter? compilation_skipped : Bool = false
 
     # The listening socket and status pipe from the build server that started
     # this compiler, which keeps the typed program for the next build (see
@@ -1621,39 +1621,57 @@ module Crystal
       # anything else at the output path would be kept.
       all_reused = @incremental && !@no_cache && units.all? { |unit| unit.reused_previous_compilation? && !unit.patched_lines? }
       link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
-      @link_skipped = false
-      if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
-        @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names)
-      end
+      list_of_hash_record_names = units.map(&.hash_record_name)
 
-      if @link_skipped
-        @progress_tracker.stage("Codegen (linking)") { }
-      else
-        @progress_tracker.stage("Codegen (linking)") do
-          LinkRecord.delete(output_dir)
-          linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
-          Dir.cd(output_dir) { run_linker linker_name, command, args }
-          split_into_parts = units.any? { |unit| unit.part_count > 1 }
-          remove_private_symbols(output_filename) if split_into_parts && program.codegen_target.linux?
+      holding_the_output_lock(output_filename) do
+        @link_skipped = false
+        if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
+          @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
+        end
+
+        if @link_skipped
+          @progress_tracker.stage("Codegen (linking)") { }
+        else
+          @progress_tracker.stage("Codegen (linking)") do
+            LinkRecord.delete(output_dir)
+            linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
+            Dir.cd(output_dir) { run_linker linker_name, command, args }
+            split_into_parts = units.any? { |unit| unit.part_count > 1 }
+            remove_private_symbols(output_filename) if split_into_parts && program.codegen_target.linux?
+          end
+        end
+
+        if program.has_flag?("wasm32")
+          @progress_tracker.stage("Codegen (wasm-opt)") do
+            # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
+            # asyncify layer, so skip the --asyncify pass and the asyncify_helper
+            # merge. This is a runtime check of the *target* program's flags, not
+            # a macro flag on the compiler binary itself.
+            run_wasm_opt(output_filename, @optimization_mode,
+              skip_fibers: program.has_flag?("frontend_no_fibers"),
+              needs_pointer_spills: !program.has_flag?("gc_none"))
+          end
+        end
+
+        # The executable is finished: nothing below changes it.
+        if link_command && !@link_skipped
+          LinkRecord.write(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
         end
       end
-
-      if program.has_flag?("wasm32")
-        @progress_tracker.stage("Codegen (wasm-opt)") do
-          # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
-          # asyncify layer, so skip the --asyncify pass and the asyncify_helper
-          # merge. This is a runtime check of the *target* program's flags, not
-          # a macro flag on the compiler binary itself.
-          run_wasm_opt(output_filename, @optimization_mode,
-            skip_fibers: program.has_flag?("frontend_no_fibers"),
-            needs_pointer_spills: !program.has_flag?("gc_none"))
-        end
-      end
-
-      # The executable is finished: nothing below changes it.
-      LinkRecord.write(output_dir, output_filename, link_command, object_names) if link_command && !@link_skipped
 
       units
+    end
+
+    # Runs the block holding the lock of the output path when this build
+    # keeps a link record (see `LinkRecord.with_output_lock`): from the
+    # decision to link until the record is written, no other compiler
+    # replaces the executable.
+    private def holding_the_output_lock(output_filename : String, &)
+      if keeps_link_record?
+        LinkRecord.with_output_lock(output_filename) { yield }
+      else
+        yield
+      end
     end
 
     private def sequential_codegen(units)
@@ -1733,7 +1751,7 @@ module Crystal
     # out, so that changing them reuses everything.
     def build_shape_identity : String
       String.build do |io|
-        io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << IrSkip.compiler_identity
+        io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << Compiler.executable_stamp
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
@@ -1743,6 +1761,18 @@ module Crystal
         io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
         LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
       end
+    end
+
+    # The running compiler's executable as `#build_shape_identity` tells it
+    # apart: its size and modification time. A development build carries no
+    # build commit, so two of them with one version differ only here. A
+    # `stat`, not a hash of the executable (`IrSkip.compiler_identity`
+    # reads and hashes all of it): a build that skips everything pays for
+    # this on every run.
+    class_getter executable_stamp : String do
+      executable = Process.executable_path
+      stamp = executable ? CachedObjectRecord::FileStamp.of?(executable) : nil
+      stamp ? "#{stamp.byte_size}@#{stamp.modified_at_unix_ns}" : "unknown-#{Random::Secure.hex(8)}"
     end
 
     # Environment variables that change what a build writes: where source
@@ -1779,19 +1809,27 @@ module Crystal
     # Links the object files with a linker command that was put together
     # earlier (see `#linker_invocation`), as the last step of a build that
     # was handed to `ObjectStage`, and leaves the record of the link
-    # (*link_record_command* and *list_of_object_names*, see `LinkRecord`).
+    # (*link_record_command*, *list_of_object_names* and
+    # *list_of_hash_record_names*, see `LinkRecord`).
     protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
                                     output_filename : String, output_dir : String,
-                                    link_record_command : String?, list_of_object_names : Array(String)) : Nil
+                                    link_record_command : String?, list_of_object_names : Array(String),
+                                    list_of_hash_record_names : Array(String)) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
       @progress_tracker.stage("Codegen (linking)") do
-        LinkRecord.delete(output_dir)
-        Dir.cd(output_dir) { run_linker linker_name, command, args }
-        if link_record_command
-          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names)
+        unless link_record_command
+          LinkRecord.delete(output_dir)
+          Dir.cd(output_dir) { run_linker linker_name, command, args }
+          next
+        end
+
+        LinkRecord.with_output_lock(output_filename) do
+          LinkRecord.delete(output_dir)
+          Dir.cd(output_dir) { run_linker linker_name, command, args }
+          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
         end
       end
     end
@@ -1871,6 +1909,7 @@ module Crystal
           list_of_linker_arguments: args,
           link_record_command: keeps_link_record? ? link_record_command(program, units, object_names, output_filename, output_dir) : nil,
           list_of_object_names: object_names,
+          list_of_hash_record_names: units.map(&.hash_record_name),
           output_directory: output_dir,
           output_filename: output_filename,
           writes_dwarf_companion: writes_dwarf_companion,

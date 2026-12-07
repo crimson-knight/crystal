@@ -88,6 +88,7 @@ module Crystal
         # What the link record keeps of this link (see `LinkRecord`).
         getter link_record_command : String?
         getter list_of_object_names : Array(String) = [] of String
+        getter list_of_hash_record_names : Array(String) = [] of String
         getter output_directory : String
         getter output_filename : String
         getter? writes_dwarf_companion : Bool
@@ -133,7 +134,8 @@ module Crystal
                        @pending_incremental_cache_filename, @list_of_warnings, @error_on_warnings,
                        @list_of_line_patch_checks = [] of LinePatch::Verification::Check,
                        @writes_dwarf_companion_in_background = false,
-                       @link_record_command = nil, @list_of_object_names = [] of String)
+                       @link_record_command = nil, @list_of_object_names = [] of String,
+                       @list_of_hash_record_names = [] of String)
         end
 
         # A compiler that builds objects, links and reports as the one this
@@ -179,7 +181,7 @@ module Crystal
         @compiler.verify_line_patches(@handoff.list_of_line_patch_checks)
         @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
           @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
-          @handoff.link_record_command, @handoff.list_of_object_names)
+          @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
         write_dwarf_companion
         keep_incremental_cache
         CacheDir.instance.cleanup if @handoff.cleans_cache_directory?
