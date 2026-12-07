@@ -47,6 +47,15 @@ jobs:
         run: |
           status=0
           for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+            workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
+            if [ "$workflow_state" = disabled_manually ]; then
+              echo "::notice::$workflow_file was disabled by hand; it stays off"
+              continue
+            fi
+            # GitHub switches a workflow off after 60 days without activity.
+            if [ "$workflow_state" = disabled_inactivity ]; then
+              gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"
+            fi
             if gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$CHECKED_BRANCH"; then
               echo "started $workflow_file"
             else
@@ -72,6 +81,11 @@ jobs:
           list_of_failing_rows=""
           list_of_all_rows=""
           for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+            workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
+            if [ "$workflow_state" = disabled_manually ]; then
+              list_of_all_rows="$list_of_all_rows| $workflow_file | disabled by hand | | | |"$'\n'
+              continue
+            fi
             run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
               --json status,conclusion,url,createdAt,headSha --jq '.[0] | "\(.status) \(.conclusion) \(.url) \(.createdAt) \(.headSha[0:12])"' || true)"
             if [ -z "$run_facts" ] || [ "$run_facts" = "null null null null null" ]; then
