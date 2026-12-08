@@ -2,6 +2,11 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- The standard library's copy of Beryl (`Crystal::Beryl`, behind `Digest`, `HTTP`
+  over TLS and the rest) moves from a 0.2.5 snapshot to the 0.2.10 release. TLS
+  connections used from several threads end cleanly whichever thread closes
+  them, and a TLS client's GREASE draw always ends.
+
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch
   fibers, and Boehm GC and wasi-libc's exit and stdio functions make indirect

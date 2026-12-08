@@ -39,7 +39,12 @@ module Crystal::Beryl::TLS
 
     @transcript = TranscriptHash.new
     @has_sent_change_cipher_spec = false
+    @list_of_alpn_protocols_to_offer : Array(String)? = nil
     @secrets = HandshakeSecrets.new
+
+    # What the profile verdict of the outcome is computed from.
+    @list_of_signature_schemes_used = [] of SignatureScheme
+    @list_of_chains_presented = [] of Array(Certificates::Certificate)
 
     def initialize(@record_layer : RecordLayer, @context : Context::Server)
       @randomness = @context.randomness
@@ -57,6 +62,7 @@ module Crystal::Beryl::TLS
     end
 
     private def run_handshake : HandshakeOutcome
+      @context.check_cnsa_2_profile
       # The compatibility change_cipher_spec may come only after the first
       # ClientHello (RFC 9846 §5).
       @record_layer.is_change_cipher_spec_allowed = false
@@ -66,6 +72,10 @@ module Crystal::Beryl::TLS
       client_hello = Messages::ClientHello.decode(Messages.unwrap(client_hello_message)[1])
       check_client_hello(client_hello)
       selection = select_parameters(client_hello, nil)
+      # The certificate for the name the client asked for. A second
+      # ClientHello repeats the first one's server_name, so this holds for
+      # both; a name the server does not serve is refused before any reply.
+      certified_key = @context.certified_key_for_server_name(selection.server_name)
       refuse_early_data(client_hello, after_hello_retry_request: false)
 
       unless selection.client_key_share
@@ -97,6 +107,11 @@ module Crystal::Beryl::TLS
         unless second_selection.client_key_share && second_selection.group == selection.group && second_selection.cipher_suite == selection.cipher_suite
           raise Error.new("the second ClientHello does not answer the HelloRetryRequest", AlertDescription::IllegalParameter)
         end
+        # The certificate was chosen by the first ClientHello's name, so the
+        # second must name the same server (or, like the first, none).
+        unless second_selection.server_name == selection.server_name
+          raise Error.new("the second ClientHello names another server", AlertDescription::IllegalParameter)
+        end
         client_hello, client_hello_message, selection = second_hello, second_message, second_selection
         @record_layer.is_skipping_plaintext_early_data = false
         @record_layer.early_data_skip_budget = 0
@@ -115,16 +130,18 @@ module Crystal::Beryl::TLS
           client_certificate_verifier = @context.client_certificate_verifier
         end
         list_of_offered_schemes = client_hello.extension(ExtensionType::SignatureAlgorithms).try { |contents| ExtensionCodec.decode_u16_list(contents) } || [] of UInt16
-        certificate_scheme = @context.certified_key.signature_scheme_for(list_of_offered_schemes) ||
+        certificate_scheme = certified_key.signature_scheme_for(list_of_offered_schemes) ||
                              raise Error.new("the client offers no signature scheme this server's key signs", AlertDescription::HandshakeFailure)
       end
       @transcript.add(client_hello_message)
 
-      key_exchange = KeyExchange.generate(selection.group, @randomness)
-      shared_secret = @secrets.held(key_exchange.shared_secret(selection.client_key_share || raise Error.new("no client key share")))
+      # The server's share is computed from the client's, as a KEM needs.
+      client_key_share = selection.client_key_share || raise Error.new("no client key share")
+      key_exchange_response = KeyExchange.respond(selection.group, client_key_share, @randomness)
+      shared_secret = @secrets.held(key_exchange_response.shared_secret)
       list_of_server_hello_extensions = [
         Messages::Extension.new(ExtensionType::KeyShare.value, ExtensionCodec.encode_server_key_share(
-          ExtensionCodec::KeyShareEntry.new(selection.group.value, key_exchange.public_key_bytes))),
+          ExtensionCodec::KeyShareEntry.new(selection.group.value, key_exchange_response.server_key_exchange))),
       ]
       if selected_identity
         list_of_server_hello_extensions << Messages::Extension.new(ExtensionType::PreSharedKey.value, ExtensionCodec.encode_selected_identity(selected_identity))
@@ -161,12 +178,13 @@ module Crystal::Beryl::TLS
       write_and_record(build_certificate_request) if client_certificate_verifier
 
       if scheme = certificate_scheme
-        certified_key = @context.certified_key
         entries = certified_key.list_of_certificates.map { |certificate| Messages::CertificateEntry.new(certificate.encoded, [] of Messages::Extension) }
         write_and_record(Messages::CertificateMessage.new(Bytes.empty, entries).encode)
         content = Messages::CertificateVerify.signed_content(@transcript.digest(hash), is_server: true)
         signature = certified_key.sign(scheme, content, @randomness)
         write_and_record(Messages::CertificateVerify.new(scheme.value, signature).encode)
+        @list_of_signature_schemes_used << scheme
+        @list_of_chains_presented << certified_key.list_of_certificates
       end
       write_and_record(Messages::Finished.new(KeySchedule.finished_verify_data(hash, server_handshake_secret, @transcript.digest(hash))).encode)
 
@@ -202,9 +220,15 @@ module Crystal::Beryl::TLS
       resumption_master_secret = @secrets.handed_on(schedule.resumption_master_secret(@transcript.digest(hash)))
       @transcript.clear
 
+      profile_violation = Cnsa2Profile.negotiation_violation(selection.cipher_suite, selection.group, @list_of_signature_schemes_used,
+        @list_of_chains_presented, is_resumed: !resumed_state.nil?,
+        is_resuming_profile_session: resumed_state.try(&.established_under_cnsa_2_profile?) || false)
+      if @context.requires_cnsa_2_profile? && profile_violation
+        raise Error.new("the CNSA 2.0 profile is required, and #{profile_violation}", AlertDescription::HandshakeFailure)
+      end
       outcome = HandshakeOutcome.new(selection.cipher_suite, client_application_secret, server_application_secret,
         exporter_master_secret, resumption_master_secret, selection.alpn_protocol, selection.server_name,
-        list_of_peer_certificates, !resumed_state.nil?, selection.peer_record_size_limit, selection.group)
+        list_of_peer_certificates, !resumed_state.nil?, selection.peer_record_size_limit, selection.group, profile_violation)
       send_session_tickets(client_hello, outcome)
       outcome
     end
@@ -214,8 +238,10 @@ module Crystal::Beryl::TLS
     # names of the client trust store's roots when they fit the context's
     # limit.
     private def build_certificate_request : Bytes
-      list_of_schemes = CertificateVerifier::LIST_OF_VERIFIED_SIGNATURE_SCHEMES.map(&.value)
-      list_of_certificate_schemes = list_of_schemes + [SignatureScheme::RsaPkcs1Sha256, SignatureScheme::RsaPkcs1Sha384, SignatureScheme::RsaPkcs1Sha512].map(&.value)
+      list_of_schemes = @context.list_of_signature_schemes.map(&.value)
+      # Under the CNSA 2.0 profile a client chain is held to the same one
+      # scheme (§8.3).
+      list_of_certificate_schemes = @context.requires_cnsa_2_profile? ? list_of_schemes : list_of_schemes + [SignatureScheme::RsaPkcs1Sha256, SignatureScheme::RsaPkcs1Sha384, SignatureScheme::RsaPkcs1Sha512].map(&.value)
       list_of_extensions = [
         Messages::Extension.new(ExtensionType::SignatureAlgorithms.value, ExtensionCodec.encode_u16_list(list_of_schemes)),
         Messages::Extension.new(ExtensionType::SignatureAlgorithmsCert.value, ExtensionCodec.encode_u16_list(list_of_certificate_schemes)),
@@ -268,13 +294,14 @@ module Crystal::Beryl::TLS
         raise Error.new("the client certificate's key usage leaves out digitalSignature", AlertDescription::BadCertificate)
       end
       verifier.verify_chain(list_of_certificates, nil)
+      @context.check_cnsa_2_profile_of_peer_chain(list_of_certificates)
       @transcript.add(message)
 
       certificate_verify_message = @record_layer.read_handshake_message
       expect_type(certificate_verify_message, HandshakeType::CertificateVerify)
       certificate_verify = Messages::CertificateVerify.decode(Messages.unwrap(certificate_verify_message)[1])
       scheme = SignatureScheme.from_value?(certificate_verify.signature_scheme_value)
-      unless scheme && CertificateVerifier::LIST_OF_VERIFIED_SIGNATURE_SCHEMES.includes?(scheme)
+      unless scheme && @context.list_of_signature_schemes.includes?(scheme)
         raise Error.new("the client signed with scheme #{certificate_verify.signature_scheme_value}, which was not requested", AlertDescription::IllegalParameter)
       end
       # A scheme for another key type (or another curve) is a wrong
@@ -286,6 +313,8 @@ module Crystal::Beryl::TLS
       unless verifier.verify_signature(leaf, scheme, content, certificate_verify.signature)
         raise Error.new("the client's CertificateVerify does not verify", AlertDescription::DecryptError)
       end
+      @list_of_signature_schemes_used << scheme
+      @list_of_chains_presented << list_of_certificates
       @transcript.add(certificate_verify_message)
       list_of_certificates
     end
@@ -423,21 +452,15 @@ module Crystal::Beryl::TLS
                        end
                        {previous.group, entry.key_exchange}
                      else
-                       shared_group = @context.list_of_groups.find { |candidate| list_of_shares.any? { |entry| entry.group_value == candidate.value } }
-                       if shared_group
-                         {shared_group, list_of_shares.find! { |entry| entry.group_value == shared_group.value }.key_exchange}
-                       else
-                         wanted = @context.list_of_groups.find { |candidate| list_of_client_groups.includes?(candidate.value) } ||
-                                  raise Error.new("no key exchange group in common", AlertDescription::HandshakeFailure)
-                         {wanted, nil}
-                       end
+                       choose_group(client_group_values, list_of_shares)
                      end
 
       alpn_protocol = nil
       if contents = client_hello.extension(ExtensionType::ApplicationLayerProtocolNegotiation)
         list_of_offered = ExtensionCodec.decode_protocol_names(contents)
-        unless @context.list_of_alpn_protocols.empty?
-          alpn_protocol = @context.list_of_alpn_protocols.find { |protocol| list_of_offered.includes?(protocol) } ||
+        list_of_server_protocols = list_of_alpn_protocols_to_offer
+        unless list_of_server_protocols.empty?
+          alpn_protocol = list_of_server_protocols.find { |protocol| list_of_offered.includes?(protocol) } ||
                           raise Error.new("no ALPN protocol in common", AlertDescription::NoApplicationProtocol)
         end
       end
@@ -447,6 +470,46 @@ module Crystal::Beryl::TLS
         @record_layer.largest_outgoing_fragment_bytesize = Math.min(RecordLayer::LARGEST_FRAGMENT_BYTESIZE, limit - 1)
       end
       Selection.new(cipher_suite, group, share, alpn_protocol, server_name, record_size_limit)
+    end
+
+    # The ALPN protocols this handshake selects from, in order of
+    # preference: what `Context::Server#alpn_protocol_chooser` returns, asked
+    # once per handshake (a second ClientHello repeats the first one's ALPN
+    # list), or `list_of_alpn_protocols` when no chooser is set. A chooser
+    # that raises ends the handshake with internal_error.
+    private def list_of_alpn_protocols_to_offer : Array(String)
+      @list_of_alpn_protocols_to_offer ||= if chooser = @context.alpn_protocol_chooser
+                                             begin
+                                               chooser.call
+                                             rescue error
+                                               raise Error.new("the ALPN protocol chooser raised: #{error.message}", AlertDescription::InternalError)
+                                             end
+                                           else
+                                             @context.list_of_alpn_protocols
+                                           end
+    end
+
+    # The group for the first ClientHello and the client's share for it, or
+    # nil for the share when a HelloRetryRequest must ask for one.
+    #
+    # The server's order decides. When the first of its groups that the
+    # client lists is post-quantum, it is chosen even without a share. Otherwise
+    # the first of its groups the client sent a share for is chosen, which saves
+    # a round trip, and only when there is none does the first group the client
+    # lists get a HelloRetryRequest.
+    private def choose_group(client_group_values : Set(UInt16), list_of_shares : Array(ExtensionCodec::KeyShareEntry)) : {NamedGroup, Bytes?}
+      first_supported_group = @context.list_of_groups.find { |candidate| client_group_values.includes?(candidate.value) } ||
+                              raise Error.new("no key exchange group in common", AlertDescription::HandshakeFailure)
+      share_by_group_value = list_of_shares.to_h { |entry| {entry.group_value, entry.key_exchange} }
+      if first_supported_group.post_quantum?
+        return {first_supported_group, share_by_group_value[first_supported_group.value]?}
+      end
+      shared_group = @context.list_of_groups.find { |candidate| share_by_group_value.has_key?(candidate.value) }
+      if shared_group
+        {shared_group, share_by_group_value[shared_group.value]}
+      else
+        {first_supported_group, nil}
+      end
     end
 
     # Beryl never accepts 0-RTT. A client that sent early_data has its
@@ -473,6 +536,11 @@ module Crystal::Beryl::TLS
         state = SealedSessionState.open(identity.identity, @context.ticket_key)
         next unless state
         next unless state.cipher_suite.hash_algorithm == hash
+        # A context held to the CNSA 2.0 profile resumes only a session
+        # whose ticket says, under the ticket key's authentication, that
+        # its handshake met the profile: whichever server sealed it, and
+        # whenever the key was set.
+        next if @context.requires_cnsa_2_profile? && !state.established_under_cnsa_2_profile?
         # A ticket from the future (another process's clock, or a forged
         # issue time under a shared key) is never resumed.
         age_milliseconds = now_milliseconds - state.issued_at_unix_milliseconds
@@ -508,6 +576,7 @@ module Crystal::Beryl::TLS
       end
       list_of_certificates = state.list_of_peer_certificate_data.map { |data| Certificates::Certificate.new(data) }
       @context.client_certificate_verifier.verify_chain(list_of_certificates, nil)
+      return nil if @context.requires_cnsa_2_profile? && Cnsa2Profile.chain_violation(list_of_certificates)
       list_of_certificates
     rescue Certificates::Error | CertificateRejected
       nil
@@ -526,7 +595,7 @@ module Crystal::Beryl::TLS
         pre_shared_key = KeySchedule.resumption_pre_shared_key(hash, outcome.resumption_master_secret, nonce)
         age_add = IO::ByteFormat::BigEndian.decode(UInt32, @randomness.random_bytes(4))
         state = SealedSessionState.new(outcome.cipher_suite, pre_shared_key, Time.utc.to_unix_ms, lifetime, age_add,
-          outcome.alpn_protocol, outcome.server_name, list_of_peer_certificate_data)
+          outcome.alpn_protocol, outcome.server_name, list_of_peer_certificate_data, outcome.meets_cnsa_2_profile?)
         ticket = state.seal(@context.ticket_key)
         Crypto::SecretWiping.wipe(pre_shared_key)
         @record_layer.write_handshake(Messages::NewSessionTicket.new(lifetime, age_add, nonce, ticket).encode)

@@ -48,8 +48,10 @@ module Crystal::Beryl::Certificates
   #   roots have a serial number of 0);
   # - inside its validity period at the validation time (anchors included);
   # - a key Beryl verifies with (RSA of 2,048 to 8,192 bits, P-256, P-384,
-  #   Ed25519) and, for every certificate below an anchor, a signature by
-  #   its issuer in one of the algorithms listed in `SignatureAlgorithm`.
+  #   Ed25519, ML-DSA) and, for every certificate below an anchor, a
+  #   signature by its issuer in one of the algorithms listed in
+  #   `SignatureAlgorithm`; for an ML-DSA key, a key usage that names a
+  #   signing use and no other (RFC 9881 §5);
   #
   # Issuers (intermediates and anchors): basic constraints present,
   # critical and with cA set; keyCertSign when key usage is present; a
@@ -202,6 +204,13 @@ module Crystal::Beryl::Certificates
         when ObjectIdentifiers::POLICY_CONSTRAINTS
           return "policy constraints are not critical (RFC 5280 §4.2.1.11)" unless extension.is_critical
         end
+      end
+      if certificate.subject_public_key_info.ml_dsa? && (usage = certificate.key_usage)
+        # RFC 9881 §5: an ML-DSA key signs and does nothing else.
+        signing_uses = KeyUsage::DigitalSignature | KeyUsage::ContentCommitment | KeyUsage::KeyCertificateSign | KeyUsage::CrlSign
+        other_uses = KeyUsage::KeyEncipherment | KeyUsage::DataEncipherment | KeyUsage::KeyAgreement | KeyUsage::EncipherOnly | KeyUsage::DecipherOnly
+        return "an ML-DSA key whose key usage names no signing use (RFC 9881 §5)" if (usage & signing_uses).none?
+        return "an ML-DSA key whose key usage names encipherment or key agreement (RFC 9881 §5)" unless (usage & other_uses).none?
       end
       if (count = certificate.authority_information_access_count) && count == 0
         return "an authority information access extension with no access description"

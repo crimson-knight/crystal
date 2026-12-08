@@ -35,12 +35,18 @@ module Crystal::Beryl::TLS
     @hello_retry_cipher_suite : CipherSuite? = nil
     @secrets = HandshakeSecrets.new
 
+    # What the profile verdict of the outcome is computed from.
+    @is_resuming_profile_session = false
+    @list_of_signature_schemes_used = [] of SignatureScheme
+    @list_of_chains_presented = [] of Array(Certificates::Certificate)
+
     def initialize(@record_layer : RecordLayer, @context : Context::Client, @hostname : String?)
       @randomness = @context.randomness
     end
 
     # Runs the handshake.
     def perform : HandshakeOutcome
+      @context.check_cnsa_2_profile
       offer = build_first_offer
       @record_layer.write_handshake(offer.message, legacy_record_version: ProtocolVersion::TLS_1_0)
       @record_layer.flush
@@ -56,6 +62,7 @@ module Crystal::Beryl::TLS
     # it ends, and on failure the ones it would have handed on too.
     def complete(offer : Offer) : HandshakeOutcome
       offer.session_ticket.try { |ticket| @secrets.held(ticket.resumption_pre_shared_key) }
+      offer.list_of_key_exchanges.each { |exchange| @secrets.held(exchange) }
       outcome = run_handshake(offer)
       @secrets.complete
       outcome
@@ -83,6 +90,8 @@ module Crystal::Beryl::TLS
       key_exchange = offer.list_of_key_exchanges.find { |exchange| exchange.group.value == key_share.group_value }
       raise Error.new("the server's key share is for a group the client sent no share for", AlertDescription::IllegalParameter) unless key_exchange
       shared_secret = @secrets.held(key_exchange.shared_secret(key_share.key_exchange))
+      # The private keys are done with once the shared secret exists.
+      offer.list_of_key_exchanges.each(&.wipe)
 
       pre_shared_key = nil
       session_ticket = offer.session_ticket
@@ -147,6 +156,7 @@ module Crystal::Beryl::TLS
         end
         check_leaf_entry(certificate_message.list_of_entries.first, list_of_peer_certificates.first)
         @context.certificate_verifier.verify_chain(list_of_peer_certificates, @hostname)
+        @context.check_cnsa_2_profile_of_peer_chain(list_of_peer_certificates)
         @transcript.add(message)
 
         message = read_message(HandshakeType::CertificateVerify)
@@ -159,6 +169,8 @@ module Crystal::Beryl::TLS
         unless @context.certificate_verifier.verify_signature(list_of_peer_certificates.first, scheme, content, certificate_verify.signature)
           raise Error.new("the server's CertificateVerify does not verify", AlertDescription::DecryptError)
         end
+        @list_of_signature_schemes_used << scheme
+        @list_of_chains_presented << list_of_peer_certificates
         @transcript.add(message)
       end
 
@@ -189,9 +201,14 @@ module Crystal::Beryl::TLS
       resumption_master_secret = @secrets.handed_on(schedule.resumption_master_secret(@transcript.digest(hash)))
       @transcript.clear
 
+      profile_violation = Cnsa2Profile.negotiation_violation(cipher_suite, key_exchange.group, @list_of_signature_schemes_used,
+        @list_of_chains_presented, is_resumed: is_resumed, is_resuming_profile_session: @is_resuming_profile_session)
+      if @context.requires_cnsa_2_profile? && profile_violation
+        raise Error.new("the CNSA 2.0 profile is required, and #{profile_violation}", AlertDescription::HandshakeFailure)
+      end
       HandshakeOutcome.new(cipher_suite, client_application_secret, server_application_secret, exporter_master_secret,
         resumption_master_secret, alpn_protocol, server_name_sent(offer), list_of_peer_certificates, is_resumed,
-        peer_record_size_limit, key_exchange.group)
+        peer_record_size_limit, key_exchange.group, profile_violation)
     end
 
     # Checks a CertificateRequest (§4.3.2) and returns the signature scheme
@@ -224,9 +241,17 @@ module Crystal::Beryl::TLS
       certified_key = @context.certified_key?
       scheme = certified_key ? certified_key.signature_scheme_for(list_of_requested_scheme_values) : nil
       unless certified_key && scheme
+        # §8.4 of the profile: a client that is asked answers with a
+        # certificate, so one that has none to give ends the handshake.
+        if @context.requires_cnsa_2_profile?
+          raise Error.new("the CNSA 2.0 profile is required, and the server asks for a certificate this client cannot present",
+            AlertDescription::HandshakeFailure)
+        end
         write_and_record(Messages::CertificateMessage.new(request_context, [] of Messages::CertificateEntry).encode)
         return
       end
+      @list_of_signature_schemes_used << scheme
+      @list_of_chains_presented << certified_key.list_of_certificates
 
       list_of_entries = certified_key.list_of_certificates.map do |certificate|
         Messages::CertificateEntry.new(certificate.encoded, [] of Messages::Extension)
@@ -359,7 +384,13 @@ module Crystal::Beryl::TLS
       @transcript.replace_with_message_hash(hash)
       @transcript.add(message)
 
-      list_of_key_exchanges = selected_group ? [KeyExchange.generate(NamedGroup.new(selected_group), @randomness)] : offer.list_of_key_exchanges
+      list_of_key_exchanges = if selected_group
+                                # The first shares are not used again.
+                                offer.list_of_key_exchanges.each(&.wipe)
+                                [@secrets.held(KeyExchange.generate(NamedGroup.new(selected_group), @randomness))]
+                              else
+                                offer.list_of_key_exchanges
+                              end
       session_ticket = offer.session_ticket
       session_ticket = nil if session_ticket && session_ticket.cipher_suite.hash_algorithm != hash
 
@@ -413,8 +444,13 @@ module Crystal::Beryl::TLS
       list_of_groups.unshift(grease[2]) if grease
       list_of_extensions << Messages::Extension.new(ExtensionType::SupportedGroups.value, ExtensionCodec.encode_u16_list(list_of_groups))
       list_of_schemes = @context.list_of_signature_schemes.map(&.value)
+      # RFC 8701 §2 reserves GREASE values for signature_algorithms too; the
+      # same value leads signature_algorithms_cert, which copies this list.
+      list_of_schemes.unshift(grease[5]) if grease
       list_of_extensions << Messages::Extension.new(ExtensionType::SignatureAlgorithms.value, ExtensionCodec.encode_u16_list(list_of_schemes))
-      list_of_certificate_schemes = list_of_schemes + [SignatureScheme::RsaPkcs1Sha256, SignatureScheme::RsaPkcs1Sha384, SignatureScheme::RsaPkcs1Sha512].map(&.value)
+      # Under the CNSA 2.0 profile the chain is held to the same one scheme
+      # (§8.2); otherwise RSA PKCS #1 v1.5 is accepted inside a chain too.
+      list_of_certificate_schemes = @context.requires_cnsa_2_profile? ? list_of_schemes : list_of_schemes + [SignatureScheme::RsaPkcs1Sha256, SignatureScheme::RsaPkcs1Sha384, SignatureScheme::RsaPkcs1Sha512].map(&.value)
       list_of_extensions << Messages::Extension.new(ExtensionType::SignatureAlgorithmsCert.value, ExtensionCodec.encode_u16_list(list_of_certificate_schemes))
       list_of_shares = list_of_key_exchanges.map { |exchange| ExtensionCodec::KeyShareEntry.new(exchange.group.value, exchange.public_key_bytes) }
       list_of_shares.unshift(ExtensionCodec::KeyShareEntry.new(grease[2], Bytes[0])) if grease
@@ -446,6 +482,10 @@ module Crystal::Beryl::TLS
       # Resumption skips certificate checks, so a ticket is used only by a
       # context that would have verified its server the same way.
       return nil unless ticket.certificate_verifier.same?(@context.certificate_verifier)
+      # Nor does it stand in for a connection held to the CNSA 2.0 profile
+      # unless it came from one.
+      return nil if @context.requires_cnsa_2_profile? && !ticket.is_established_under_cnsa_2_profile
+      @is_resuming_profile_session = ticket.is_established_under_cnsa_2_profile
       ticket
     end
 
@@ -472,22 +512,16 @@ module Crystal::Beryl::TLS
       message
     end
 
-    # Five distinct GREASE values (RFC 8701 §2): 0x?A?A with a random
-    # nibble.
+    # Six distinct GREASE values (RFC 8701 §2): 0x?A?A, where the six
+    # nibbles are the first six of a shuffle of all sixteen, so any random
+    # bytes give six values in six steps.
     private def grease_values : Array(UInt16)
-      list_of_values = [] of UInt16
       random = @randomness.random_bytes(16)
-      random.each do |byte|
-        nibble = (byte & 0x0F).to_u16
-        value = (nibble << 12) | 0x0A00_u16 | (nibble << 4) | 0x000A_u16
-        list_of_values << value unless list_of_values.includes?(value)
-        break if list_of_values.size == 5
+      list_of_nibbles = Array(UInt16).new(16, &.to_u16)
+      Array(UInt16).new(6) do |index|
+        list_of_nibbles.swap(index, index + random[index] % (16 - index))
+        list_of_nibbles[index] * 0x1010_u16 + 0x0A0A_u16
       end
-      while list_of_values.size < 5
-        candidate = ((list_of_values.size.to_u16 + 1) * 0x1010_u16) | 0x0A0A_u16
-        list_of_values << candidate unless list_of_values.includes?(candidate)
-      end
-      list_of_values
     end
 
     # Checks EncryptedExtensions against the offer (§4.3.1). Returns the

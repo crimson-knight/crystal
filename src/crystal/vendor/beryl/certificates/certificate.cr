@@ -109,9 +109,15 @@ module Crystal::Beryl::Certificates
         certificate.enter(to_be_signed_element) do |fields|
           explicit_version = fields.read_optional_element(DER::Tag.context_specific(0, is_constructed: true))
           if explicit_version
-            @version = 1 + fields.enter(explicit_version, &.read_small_integer).to_i32
+            # The INTEGER is the version less one, and may be up to 64 bits:
+            # check its range before narrowing it.
+            version_less_one = fields.enter(explicit_version, &.read_small_integer)
             # DER omits a DEFAULT, so an explicit v1 is not DER.
-            raise DER_ERROR.new("an explicit version 1", explicit_version.offset) unless 2 <= @version <= 3
+            raise DER_ERROR.new("an explicit version 1", explicit_version.offset) if version_less_one == 0
+            unless 1 <= version_less_one <= 2
+              raise DER_ERROR.new("a certificate version other than v1, v2 or v3", explicit_version.offset)
+            end
+            @version = 1 + version_less_one.to_i32
           end
           @serial_number = fields.read_integer_bytes
           inner_signature_algorithm = SignatureAlgorithm.read(fields)

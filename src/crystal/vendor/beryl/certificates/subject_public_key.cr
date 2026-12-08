@@ -4,7 +4,8 @@ require "./error"
 
 module Crystal::Beryl::Certificates
   # The public key types a certificate can carry that Beryl verifies with.
-  alias VerificationKey = Crypto::V1::RSA::PublicKey | Crypto::V1::P256::PublicKey | Crypto::V1::P384::PublicKey | Crypto::V1::Ed25519::VerificationKey
+  alias VerificationKey = Crypto::V1::RSA::PublicKey | Crypto::V1::P256::PublicKey | Crypto::V1::P384::PublicKey | Crypto::V1::Ed25519::VerificationKey |
+                          Crypto::V1::MLDSA44::VerificationKey | Crypto::V1::MLDSA65::VerificationKey | Crypto::V1::MLDSA87::VerificationKey
 
   # A SubjectPublicKeyInfo (RFC 5280 §4.1.2.7): an algorithm identifier and
   # the key bytes.
@@ -19,7 +20,9 @@ module Crystal::Beryl::Certificates
   #   requirements §6.1.5), an odd public exponent from 3 to 2^32 - 1;
   # - EC (`id-ecPublicKey`): the named curves P-256 and P-384 (RFC 5480);
   #   explicit curve parameters are refused (baseline requirements §7.1.3.1.2);
-  # - Ed25519 (RFC 8410), with absent parameters.
+  # - Ed25519 (RFC 8410), with absent parameters;
+  # - ML-DSA-44, ML-DSA-65 and ML-DSA-87 (RFC 9881 §4), with absent
+  #   parameters and a key of exactly the size of its parameter set.
   class SubjectPublicKeyInfo
     getter algorithm : Encoding::DER::ObjectIdentifier
     # The algorithm parameters element, when present.
@@ -28,6 +31,11 @@ module Crystal::Beryl::Certificates
     getter key_bytes : Bytes
     # The whole SubjectPublicKeyInfo encoding.
     getter encoded : Bytes
+
+    # Whether the key is an ML-DSA key, by its algorithm identifier.
+    def ml_dsa? : Bool
+      {ObjectIdentifiers::ML_DSA_44, ObjectIdentifiers::ML_DSA_65, ObjectIdentifiers::ML_DSA_87}.includes?(@algorithm)
+    end
 
     @verification_key : VerificationKey? = nil
     @unusable_key_reason : String? = nil
@@ -110,6 +118,15 @@ module Crystal::Beryl::Certificates
       when ObjectIdentifiers::ED25519
         return unusable("an Ed25519 key has no algorithm parameters (RFC 8410 §3)") if parameters
         Crypto::V1::Ed25519::VerificationKey.new(@key_bytes)
+      when ObjectIdentifiers::ML_DSA_44
+        return unusable("an ML-DSA key has no algorithm parameters (RFC 9881 §2)") if parameters
+        Crypto::V1::MLDSA44::VerificationKey.new(@key_bytes)
+      when ObjectIdentifiers::ML_DSA_65
+        return unusable("an ML-DSA key has no algorithm parameters (RFC 9881 §2)") if parameters
+        Crypto::V1::MLDSA65::VerificationKey.new(@key_bytes)
+      when ObjectIdentifiers::ML_DSA_87
+        return unusable("an ML-DSA key has no algorithm parameters (RFC 9881 §2)") if parameters
+        Crypto::V1::MLDSA87::VerificationKey.new(@key_bytes)
       else
         unusable("the key algorithm #{@algorithm} is not one Beryl verifies with")
       end
@@ -143,8 +160,13 @@ module Crystal::Beryl::Certificates
       RsaPss
       Ecdsa
       Ed25519
+      # Pure ML-DSA with an empty context string (RFC 9881 §3); HashML-DSA
+      # is not an X.509 signature algorithm (RFC 9881 §8.3).
+      MlDsa44
+      MlDsa65
+      MlDsa87
       # An algorithm Beryl does not verify: SHA-1 or MD5 signatures, DSA,
-      # ML-DSA, or a known algorithm with parameters it refuses.
+      # or a known algorithm with parameters it refuses.
       Unsupported
     end
 
@@ -193,6 +215,10 @@ module Crystal::Beryl::Certificates
       when ObjectIdentifiers::ED25519
         return unsupported unless parameters.nil? # RFC 8410 §3
         {Scheme::Ed25519, HashFunction::None}
+      when ObjectIdentifiers::ML_DSA_44, ObjectIdentifiers::ML_DSA_65, ObjectIdentifiers::ML_DSA_87
+        return unsupported unless parameters.nil? # RFC 9881 §2
+        scheme = identifier == ObjectIdentifiers::ML_DSA_44 ? Scheme::MlDsa44 : (identifier == ObjectIdentifiers::ML_DSA_65 ? Scheme::MlDsa65 : Scheme::MlDsa87)
+        {scheme, HashFunction::None}
       when ObjectIdentifiers::RSASSA_PSS
         return unsupported unless parameters
         hash = pss_hash(parameters, reader)
@@ -275,7 +301,8 @@ module Crystal::Beryl::Certificates
     end
 
     # Returns whether *signature* is this algorithm's signature of *message*
-    # under *key*. A key of the wrong type for the algorithm gives `false`.
+    # under *key*. A key of the wrong type for the algorithm gives `false`:
+    # an ML-DSA-65 signature, for one, verifies only under an ML-DSA-65 key.
     def verify(key : VerificationKey, message : Bytes, signature : Bytes) : Bool
       case @scheme
       in .rsa_pkcs1?
@@ -311,6 +338,12 @@ module Crystal::Beryl::Certificates
       in .ed25519?
         return false unless key.is_a?(Crypto::V1::Ed25519::VerificationKey)
         key.verify(message, signature)
+      in .ml_dsa44?
+        key.is_a?(Crypto::V1::MLDSA44::VerificationKey) && key.verify(message, signature)
+      in .ml_dsa65?
+        key.is_a?(Crypto::V1::MLDSA65::VerificationKey) && key.verify(message, signature)
+      in .ml_dsa87?
+        key.is_a?(Crypto::V1::MLDSA87::VerificationKey) && key.verify(message, signature)
       in .unsupported?
         false
       end

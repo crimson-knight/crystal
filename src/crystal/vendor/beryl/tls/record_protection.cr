@@ -24,12 +24,16 @@ module Crystal::Beryl::TLS
     @authenticated_encryption : Crypto::V1::AuthenticatedEncryption
     @iv : Bytes
     @nonce : Bytes
+    @is_wiped = false
 
     def initialize(@cipher_suite : CipherSuite, traffic_secret : Bytes)
       key, @iv = KeySchedule.traffic_key_and_iv(@cipher_suite.hash_algorithm, traffic_secret, @cipher_suite.key_bytesize)
       @authenticated_encryption = @cipher_suite.build_authenticated_encryption(key)
       Crypto::SecretWiping.wipe(key)
       @nonce = Bytes.new(KeySchedule::IV_BYTESIZE)
+      # Another thread may wipe this direction as soon as a record layer
+      # holds it: what it wipes is in memory before that.
+      Atomic.fence
     end
 
     # The tag size of every TLS 1.3 AEAD.
@@ -73,6 +77,7 @@ module Crystal::Beryl::TLS
       @authenticated_encryption.encrypt(inner_plaintext, into: record + HEADER_BYTESIZE, nonce: next_nonce,
         associated_data: record[0, HEADER_BYTESIZE])
       Crypto::SecretWiping.wipe(inner_plaintext)
+      ensure_not_wiped_meanwhile
       record
     end
 
@@ -93,7 +98,9 @@ module Crystal::Beryl::TLS
       return nil if ciphertext.size < tag_bytesize
       inner_plaintext = plaintext_storage[0, ciphertext.size - tag_bytesize]
       nonce = peek_nonce
-      return nil unless @authenticated_encryption.decrypt(ciphertext, into: inner_plaintext, nonce: nonce, associated_data: header)
+      is_authentic = @authenticated_encryption.decrypt(ciphertext, into: inner_plaintext, nonce: nonce, associated_data: header)
+      ensure_not_wiped_meanwhile
+      return nil unless is_authentic
       advance_sequence_number
       # Content, type and padding together stay within 2^14 + 1 bytes (§5.4).
       if inner_plaintext.size > LARGEST_INNER_PLAINTEXT_BYTESIZE
@@ -114,11 +121,23 @@ module Crystal::Beryl::TLS
 
     # Wipes the key material this direction holds: the AEAD's key and
     # everything derived from it, the IV and the last nonce. A wiped
-    # direction raises `Crypto::KeyWiped` on `seal` and `open`.
+    # direction raises `Crypto::KeyWiped` on `seal` and `open`, and so does
+    # one that another thread wipes while it seals or opens a record.
     def wipe : Nil
+      @is_wiped = true
+      # Pairs with the fence in `ensure_not_wiped_meanwhile`.
+      Atomic.fence
       @authenticated_encryption.wipe
       Crypto::SecretWiping.wipe(@iv)
       Crypto::SecretWiping.wipe(@nonce)
+    end
+
+    # Called once the key was used and before the result is: with the
+    # fence, a thread that met any wiped byte of the key or the IV sees
+    # `@is_wiped` here, so nothing a half-wiped key made is used.
+    private def ensure_not_wiped_meanwhile : Nil
+      Atomic.fence
+      raise Crypto::KeyWiped.new("this record protection was wiped while it was in use") if @is_wiped
     end
 
     private def next_nonce : Bytes

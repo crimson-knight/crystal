@@ -1,7 +1,12 @@
 module Crystal::Beryl::Certificates
-  # The Public Suffix List (https://publicsuffix.org), used to refuse a
-  # wildcard that covers a whole public suffix such as `*.co.uk` or
-  # `*.s3.amazonaws.com` (CA/Browser Forum baseline requirements §3.2.2.6).
+  # The ICANN section of the Public Suffix List (https://publicsuffix.org),
+  # used to refuse a wildcard that covers a whole registry-controlled suffix
+  # such as `*.com` or `*.co.uk`. CA/Browser Forum baseline requirements
+  # §3.2.2.6 forbid issuing those and tell CAs to consult the "ICANN
+  # DOMAINS" section only; Chromium verifies the same way. The PRIVATE
+  # section (`s3.amazonaws.com`, `appspot.com`) lists names whose operators
+  # asked browsers to isolate their tenants; it is not read, so a wildcard
+  # such as `*.s3.amazonaws.com` that a CA issued to Amazon still matches.
   #
   # The list is `data/public_suffix_list.dat`, pinned by sha256 (see
   # `SHA256`) and updated with `scripts/update_certificate_data.rb`. It is
@@ -18,16 +23,26 @@ module Crystal::Beryl::Certificates
 
     TEXT = {{ read_file("#{__DIR__}/data/public_suffix_list.dat") }}
 
-    # The three kinds of rule.
+    # The markers around the ICANN section, the only rules read.
+    ICANN_SECTION_BEGIN = "// ===BEGIN ICANN DOMAINS==="
+    ICANN_SECTION_END   = "// ===END ICANN DOMAINS==="
+
+    # The three kinds of rule, from the ICANN section.
     record Rules, list_of_names : Set(String), list_of_wildcard_parents : Set(String), list_of_exceptions : Set(String)
 
     class_getter rules : Rules do
       names = Set(String).new
       wildcard_parents = Set(String).new
       exceptions = Set(String).new
+      in_icann_section = false
       TEXT.each_line do |line|
         rule = line.strip
-        next if rule.empty? || rule.starts_with?("//") || !rule.ascii_only?
+        if rule.starts_with?(ICANN_SECTION_BEGIN)
+          in_icann_section = true
+        elsif rule.starts_with?(ICANN_SECTION_END)
+          break
+        end
+        next if !in_icann_section || rule.empty? || rule.starts_with?("//") || !rule.ascii_only?
 
         rule = rule.downcase
         if rule.starts_with?('!')
@@ -42,9 +57,10 @@ module Crystal::Beryl::Certificates
     end
 
     # Returns whether *name* (lowercase, without a final dot) is a public
-    # suffix: a name listed, a name under a listed wildcard and not listed
-    # as an exception, or a single label (the list's implicit `*` rule).
-    def self.public_suffix?(name : String) : Bool
+    # suffix by the ICANN section: a name listed, a name under a listed
+    # wildcard and not listed as an exception, or a single label (the
+    # list's implicit `*` rule).
+    def self.icann_public_suffix?(name : String) : Bool
       return false if rules.list_of_exceptions.includes?(name)
       return true if rules.list_of_names.includes?(name)
 

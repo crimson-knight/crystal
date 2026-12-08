@@ -14,9 +14,10 @@ module Crystal::Beryl::TLS
   # that had one.
   struct SealedSessionState
     # A version byte at the front, so a later format can coexist. Version 2
-    # added the client's certificate chain; a version 1 ticket is not
-    # opened, and its client gets a full handshake.
-    FORMAT_VERSION = 2_u8
+    # added the client's certificate chain and version 3 whether the
+    # session met the CNSA 2.0 profile; a ticket of an earlier version is
+    # not opened, and its client gets a full handshake.
+    FORMAT_VERSION = 3_u8
     # The most bytes of client certificates a ticket carries. A server
     # sends no tickets after a handshake whose client chain is larger, so
     # every ticket stays well inside NewSessionTicket's two-byte length.
@@ -37,9 +38,14 @@ module Crystal::Beryl::TLS
     # The DER of the client's certificate chain, leaf first; empty when the
     # client sent none.
     getter list_of_peer_certificate_data : Array(Bytes)
+    # Whether the handshake this ticket came from met the CNSA 2.0 profile
+    # (`HandshakeOutcome#meets_cnsa_2_profile?`). Sealed with the rest, so
+    # only a holder of the ticket key can set it.
+    getter? established_under_cnsa_2_profile : Bool
 
     def initialize(@cipher_suite, @resumption_pre_shared_key, @issued_at_unix_milliseconds, @lifetime_seconds,
-                   @ticket_age_add, @alpn_protocol, @server_name, @list_of_peer_certificate_data = [] of Bytes)
+                   @ticket_age_add, @alpn_protocol, @server_name, @list_of_peer_certificate_data = [] of Bytes,
+                   @established_under_cnsa_2_profile = false)
     end
 
     # Returns the sealed ticket.
@@ -47,6 +53,7 @@ module Crystal::Beryl::TLS
       writer = Messages::MessageWriter.new
       writer.write_u8(FORMAT_VERSION)
       writer.write_u16(@cipher_suite.value)
+      writer.write_u8(@established_under_cnsa_2_profile ? 1_u8 : 0_u8)
       writer.write_vector8(@resumption_pre_shared_key)
       writer.write_u32((@issued_at_unix_milliseconds >> 32).to_u32!)
       writer.write_u32((@issued_at_unix_milliseconds & 0xFFFF_FFFF).to_u32!)
@@ -72,6 +79,8 @@ module Crystal::Beryl::TLS
       return nil unless reader.read_u8 == FORMAT_VERSION
       suite = CipherSuite.from_value?(reader.read_u16)
       return nil unless suite
+      profile_byte = reader.read_u8
+      return nil unless profile_byte <= 1_u8
       pre_shared_key = reader.read_vector8.dup
       issued_at = (reader.read_u32.to_i64 << 32) | reader.read_u32.to_i64
       lifetime = reader.read_u32
@@ -86,7 +95,7 @@ module Crystal::Beryl::TLS
       reader.finish
       Crypto::SecretWiping.wipe(plaintext)
       new(suite, pre_shared_key, issued_at, lifetime, age_add, alpn.empty? ? nil : alpn, server_name.empty? ? nil : server_name,
-        list_of_peer_certificate_data)
+        list_of_peer_certificate_data, profile_byte == 1_u8)
     rescue Error
       nil
     end
@@ -105,7 +114,8 @@ module Crystal::Beryl::TLS
     received_at : Time::Instant,
     lifetime : Time::Span,
     alpn_protocol : String?,
-    certificate_verifier : CertificateVerifier do
+    certificate_verifier : CertificateVerifier,
+    is_established_under_cnsa_2_profile : Bool = false do
     # Returns whether the ticket is still within its lifetime.
     def usable_at?(now : Time::Instant) : Bool
       now - received_at < lifetime
