@@ -113,7 +113,10 @@ module Crystal::Beryl::Certificates
             # check its range before narrowing it.
             version_less_one = fields.enter(explicit_version, &.read_small_integer)
             # DER omits a DEFAULT, so an explicit v1 is not DER.
-            raise DER_ERROR.new("an explicit version 1", explicit_version.offset) unless 1 <= version_less_one <= 2
+            raise DER_ERROR.new("an explicit version 1", explicit_version.offset) if version_less_one == 0
+            unless 1 <= version_less_one <= 2
+              raise DER_ERROR.new("a certificate version other than v1, v2 or v3", explicit_version.offset)
+            end
             @version = 1 + version_less_one.to_i32
           end
           @serial_number = fields.read_integer_bytes

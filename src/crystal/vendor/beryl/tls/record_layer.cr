@@ -22,6 +22,12 @@ module Crystal::Beryl::TLS
   # kilobytes. It reads ahead into its own buffer, so it turns off read
   # buffering on an `IO::Buffered` under it, for good: the bytes would
   # otherwise be buffered twice.
+  #
+  # Records it writes are gathered, plaintext and protected alike, and go
+  # to the IO in one write: at `flush` (a handshake flight, an alert), at
+  # the end of `write_application_data`, or as soon as more than one
+  # largest record would be waiting. Over a socket with Nagle off, a flight is
+  # then one write instead of one per record, header and body.
   class RecordLayer
     # The largest plaintext fragment (§5.1).
     LARGEST_FRAGMENT_BYTESIZE = 16_384
@@ -82,7 +88,10 @@ module Crystal::Beryl::TLS
     # Buffers reused for every record, grown on demand, so a connection
     # does not allocate for each record it reads or writes.
     @read_plaintext_storage = Bytes.empty
+    # Records written and not yet sent: the first `@gathered_bytesize`
+    # bytes. Records are sealed straight into it.
     @write_record_storage = Bytes.empty
+    @gathered_bytesize = 0
     @write_scratch_storage = Bytes.empty
 
     def initialize(@io : IO, @limits : Limits = Limits.new)
@@ -102,13 +111,16 @@ module Crystal::Beryl::TLS
     # Writes the one-byte compatibility change_cipher_spec record
     # (Appendix D.4), always in plaintext.
     def write_change_cipher_spec : Nil
-      @io.write(Bytes[ContentType::ChangeCipherSpec.value, 0x03, 0x03, 0x00, 0x01, 0x01])
+      gather(Bytes[ContentType::ChangeCipherSpec.value, 0x03, 0x03, 0x00, 0x01, 0x01])
     end
 
-    # Writes *content* as application data records.
+    # Writes *content* as application data records and sends them, with
+    # any handshake records gathered before them, in one write (one per
+    # largest record for longer content). The IO is not flushed.
     def write_application_data(content : Bytes) : Nil
       raise ConnectionClosed.new("the connection was closed for writing", AlertDescription::CloseNotify) if @closed_for_writing
       write_content(ContentType::ApplicationData, content, ProtocolVersion::TLS_1_2)
+      send_gathered
     end
 
     # Writes an alert. Errors from the IO are swallowed: an alert is the
@@ -117,13 +129,44 @@ module Crystal::Beryl::TLS
       return if @closed_for_writing
       @closed_for_writing = true if description.close_notify? || level.fatal?
       write_content(ContentType::Alert, Bytes[level.value, description.value], ProtocolVersion::TLS_1_2)
-      @io.flush
+      flush
     rescue IO::Error
     end
 
-    # Flushes the IO.
+    # Sends the gathered records in one write, then flushes the IO.
     def flush : Nil
+      send_gathered
       @io.flush
+    end
+
+    # Sends the gathered records to the IO in one write, without flushing it.
+    def send_gathered : Nil
+      return if @gathered_bytesize == 0
+      gathered = @write_record_storage[0, @gathered_bytesize]
+      @gathered_bytesize = 0
+      @io.write(gathered)
+    end
+
+    # Lets go of the read-ahead, plaintext and write buffers when nothing
+    # waits in them, so an idle connection holds none sized for a past
+    # record (a handshake flight, a ClientHello). The next record sizes
+    # them again.
+    def release_idle_buffers : Nil
+      if @read_start == @read_end
+        @read_storage = Bytes.empty
+        @read_start = 0
+        @read_end = 0
+      end
+      @read_plaintext_storage = Bytes.empty
+      if @gathered_bytesize == 0
+        @write_record_storage = Bytes.empty
+        @write_scratch_storage = Bytes.empty
+      end
+    end
+
+    # The bytes gathered and not yet sent.
+    def gathered_bytesize : Int32
+      @gathered_bytesize
     end
 
     # :nodoc:
@@ -133,6 +176,12 @@ module Crystal::Beryl::TLS
     def buffer_bytesizes : NamedTuple(read: Int32, read_plaintext: Int32, write_record: Int32, write_scratch: Int32, handshake: Int32)
       {read: @read_storage.size, read_plaintext: @read_plaintext_storage.size, write_record: @write_record_storage.size,
        write_scratch: @write_scratch_storage.size, handshake: Math.max(@handshake_storage.size, @handshake_buffer.size)}
+    end
+
+    # Whether bytes read from the IO wait here that no record has taken yet:
+    # whole records not yet opened, or the start of one. It never reads.
+    def holds_unopened_bytes? : Bool
+      @read_end > @read_start
     end
 
     # Returns whether no part of a handshake message is waiting. A key
@@ -188,19 +237,44 @@ module Crystal::Beryl::TLS
         fragment = content[offset, Math.min(fragment_limit, content.size - offset)]
         if protection = @write_protection
           inner_bytesize = fragment.size + 1
-          @write_record_storage = storage_of_at_least(@write_record_storage, RecordProtection::HEADER_BYTESIZE + inner_bytesize + protection.tag_bytesize,
-            LARGEST_PROTECTED_RECORD_BYTESIZE)
+          record_storage = gathering_room(RecordProtection::HEADER_BYTESIZE + inner_bytesize + protection.tag_bytesize)
           @write_scratch_storage = storage_of_at_least(@write_scratch_storage, inner_bytesize, RecordProtection::LARGEST_INNER_PLAINTEXT_BYTESIZE)
-          @io.write(protection.seal(content_type, fragment, into: @write_record_storage, scratch: @write_scratch_storage))
+          @gathered_bytesize += protection.seal(content_type, fragment, into: record_storage, scratch: @write_scratch_storage).size
         else
-          header = Bytes[content_type.value, (legacy_record_version >> 8).to_u8, (legacy_record_version & 0xFF).to_u8,
-            (fragment.size >> 8).to_u8, (fragment.size & 0xFF).to_u8]
-          @io.write(header)
-          @io.write(fragment)
+          record_storage = gathering_room(RecordProtection::HEADER_BYTESIZE + fragment.size)
+          record_storage[0] = content_type.value
+          record_storage[1] = (legacy_record_version >> 8).to_u8
+          record_storage[2] = (legacy_record_version & 0xFF).to_u8
+          record_storage[3] = (fragment.size >> 8).to_u8
+          record_storage[4] = (fragment.size & 0xFF).to_u8
+          fragment.copy_to(record_storage + RecordProtection::HEADER_BYTESIZE)
+          @gathered_bytesize += RecordProtection::HEADER_BYTESIZE + fragment.size
         end
         offset += fragment.size
         break if offset >= content.size
       end
+    end
+
+    # Appends *bytes* to the gathered records.
+    private def gather(bytes : Bytes) : Nil
+      bytes.copy_to(gathering_room(bytes.size))
+      @gathered_bytesize += bytes.size
+    end
+
+    # Returns room for *bytesize* more bytes after the gathered records,
+    # sending them first when they and the new bytes would pass one
+    # largest protected record. The storage grows, doubling, to fit.
+    private def gathering_room(bytesize : Int32) : Bytes
+      if @gathered_bytesize > 0 && @gathered_bytesize + bytesize > LARGEST_PROTECTED_RECORD_BYTESIZE
+        send_gathered
+      end
+      needed = @gathered_bytesize + bytesize
+      if needed > @write_record_storage.size
+        storage = Bytes.new(Math.max(needed, Math.min(@write_record_storage.size * 2, LARGEST_PROTECTED_RECORD_BYTESIZE)))
+        @write_record_storage[0, @gathered_bytesize].copy_to(storage)
+        @write_record_storage = storage
+      end
+      @write_record_storage[@gathered_bytesize, bytesize]
     end
 
     # Reads records until one carries handshake or application data.

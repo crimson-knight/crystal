@@ -97,10 +97,30 @@ module Crystal::Beryl::TLS
     Secp521r1 = 0x0019
     X25519    = 0x001D
     X448      = 0x001E
+    # ML-KEM-768 combined with X25519 (draft-ietf-tls-ecdhe-mlkem), the
+    # hybrid group Chrome, Firefox, Cloudflare and OpenSSL 3.5+ offer first.
+    X25519MLKEM768 = 0x11EC
+    # ML-KEM-1024 on its own (draft-ietf-tls-mlkem), the one group of the
+    # CNSA 2.0 profile for TLS (draft-becker-cnsa2-tls-profile). Supported,
+    # and offered only by a context that lists it.
+    MLKEM1024 = 0x0202
 
     # Returns whether Beryl can run a key exchange on *value*.
     def self.supported_value?(value : UInt16) : Bool
-      value == 0x001D_u16 || value == 0x0017_u16
+      group = from_value?(value)
+      !group.nil? && group.supported?
+    end
+
+    # Returns whether `KeyExchange.generate` has an exchange for this group.
+    def supported? : Bool
+      in?(X25519MLKEM768, MLKEM1024, X25519, Secp256r1)
+    end
+
+    # Returns whether the exchange on this group holds against an attacker
+    # with a quantum computer. A server picks such a group whenever the
+    # client supports it, even at the cost of a HelloRetryRequest.
+    def post_quantum? : Bool
+      in?(X25519MLKEM768, MLKEM1024)
     end
   end
 
@@ -122,6 +142,16 @@ module Crystal::Beryl::TLS
     RsaPssPssSha512      = 0x080b
     RsaPkcs1Sha1         = 0x0201
     EcdsaSha1            = 0x0203
+    # ML-DSA (draft-ietf-tls-mldsa §3): pure ML-DSA with an empty context
+    # string, under a certificate key of the same parameter set.
+    MlDsa44 = 0x0904
+    MlDsa65 = 0x0905
+    MlDsa87 = 0x0906
+
+    # Whether this is one of the three ML-DSA schemes.
+    def ml_dsa? : Bool
+      in?(MlDsa44, MlDsa65, MlDsa87)
+    end
   end
 
   # The legacy and current protocol version numbers.
