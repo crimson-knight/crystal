@@ -4,7 +4,8 @@ require "./subject_public_key"
 
 module Crystal::Beryl::Certificates
   # The private key types a key file can hold that Beryl signs with.
-  alias SigningKey = Crypto::V1::RSA::PrivateKey | Crypto::V1::P256::PrivateKey | Crypto::V1::Ed25519::SigningKey
+  alias SigningKey = Crypto::V1::RSA::PrivateKey | Crypto::V1::P256::PrivateKey | Crypto::V1::Ed25519::SigningKey |
+                     Crypto::V1::MLDSA44::SigningKey | Crypto::V1::MLDSA65::SigningKey | Crypto::V1::MLDSA87::SigningKey
 
   # Reads private keys from the files TLS servers are configured with:
   # PKCS #8 (`PRIVATE KEY`, RFC 5958), SEC 1 (`EC PRIVATE KEY`, RFC 5915)
@@ -14,7 +15,9 @@ module Crystal::Beryl::Certificates
   # key = Crystal::Beryl::Certificates::PrivateKeyFile.read_pem(File.read("server.key"))
   # ```
   #
-  # Keys: RSA with two primes, 2,048 to 4,096 bits; P-256; Ed25519.
+  # Keys: RSA with two primes, 2,048 to 4,096 bits; P-256; Ed25519; ML-DSA-44,
+  # ML-DSA-65 and ML-DSA-87 in the three forms of RFC 9881 §6 (the seed, the
+  # expanded key, or both).
   # Encrypted PKCS #8 files are not read. The DER Beryl decodes from PEM is
   # wiped once the key is built; the caller owns, and should wipe, the text
   # or bytes it hands in. The lengths in a key's DER are public (they are
@@ -67,6 +70,15 @@ module Crystal::Beryl::Certificates
           seed = DER::Reader.new(private_key).read_octet_string
           raise UnsupportedKey.new("an Ed25519 key of #{seed.size} bytes") unless seed.size == Crypto::V1::Ed25519::SEED_BYTESIZE
           Crypto::V1::Ed25519::SigningKey.new(seed)
+        when ObjectIdentifiers::ML_DSA_44
+          raise UnsupportedKey.new("an ML-DSA key with algorithm parameters") if parameters
+          read_module_lattice_signing_key(Crypto::V1::MLDSA44::SigningKey, private_key)
+        when ObjectIdentifiers::ML_DSA_65
+          raise UnsupportedKey.new("an ML-DSA key with algorithm parameters") if parameters
+          read_module_lattice_signing_key(Crypto::V1::MLDSA65::SigningKey, private_key)
+        when ObjectIdentifiers::ML_DSA_87
+          raise UnsupportedKey.new("an ML-DSA key with algorithm parameters") if parameters
+          read_module_lattice_signing_key(Crypto::V1::MLDSA87::SigningKey, private_key)
         else
           raise UnsupportedKey.new("the key algorithm #{algorithm}")
         end
@@ -77,6 +89,38 @@ module Crystal::Beryl::Certificates
       raise MalformedCertificate.new("the PKCS #8 key is malformed: #{error.message}")
     rescue error : Crypto::Error
       raise UnsupportedKey.new("the key is refused: #{error.message}")
+    end
+
+    # Reads an ML-DSA private key (RFC 9881 §6), a CHOICE told apart by its
+    # tag: the 32-byte seed under [0], the expanded key as an OCTET STRING,
+    # or a SEQUENCE of both. With both, the expanded key must be the one
+    # the seed generates, byte for byte, or the key is refused as malformed
+    # (the consistency check of RFC 9881 §8.2). An expanded key on its own
+    # passes the checks of `SigningKey.new`: its t₀ and tr must be what its
+    # ρ, s₁ and s₂ determine.
+    private def self.read_module_lattice_signing_key(key_type : T.class, private_key : Bytes) : T forall T
+      reader = DER::Reader.new(private_key)
+      element = reader.read_element
+      reader.finish
+      case element.tag
+      when DER::Tag.context_specific(0, is_constructed: false)
+        key_type.from_seed(element.content)
+      when DER::OCTET_STRING
+        key_type.new(element.content)
+      when DER::SEQUENCE
+        seed, expanded = reader.enter(element) { |both| {both.read_octet_string, both.read_octet_string} }
+        key = key_type.from_seed(seed)
+        generated = key.to_slice
+        is_consistent = generated.size == expanded.size && ::Crypto::Subtle.constant_time_compare(generated, expanded)
+        Crypto::SecretWiping.wipe(generated)
+        unless is_consistent
+          key.wipe
+          raise MalformedCertificate.new("the ML-DSA key's expanded form is not the one its seed generates (RFC 9881 §8.2)")
+        end
+        key
+      else
+        raise MalformedCertificate.new("an ML-DSA private key is a seed, an expanded key or both (RFC 9881 §6)")
+      end
     end
 
     # Reads a DER ECPrivateKey (RFC 5915). *curve* is the curve the

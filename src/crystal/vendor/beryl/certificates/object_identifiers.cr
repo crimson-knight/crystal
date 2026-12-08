@@ -12,6 +12,12 @@ module Crystal::Beryl::Certificates
     ELLIPTIC_CURVE_PUBLIC_KEY = OID.parse("1.2.840.10045.2.1")
     ED25519                   = OID.parse("1.3.101.112")
 
+    # ML-DSA (RFC 9881 §2): each identifier names both a public key and the
+    # signatures made with it.
+    ML_DSA_44 = OID.parse("2.16.840.1.101.3.4.3.17")
+    ML_DSA_65 = OID.parse("2.16.840.1.101.3.4.3.18")
+    ML_DSA_87 = OID.parse("2.16.840.1.101.3.4.3.19")
+
     # Named curves (RFC 5480 §2.1.1.1).
     SECP256R1 = OID.parse("1.2.840.10045.3.1.7")
     SECP384R1 = OID.parse("1.3.132.0.34")

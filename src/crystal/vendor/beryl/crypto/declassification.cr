@@ -28,9 +28,15 @@ module Crystal::Beryl::Crypto
     # Returns *published* unchanged: bytes computed from secrets that are
     # about to be handed out, such as the two halves of a signature, on
     # their way into code written for public data (the signature encoder).
+    # The address passes through the same empty assembly as a verdict does,
+    # so the compiled caller reads the published bytes through what this
+    # call returned and not through the secret buffer it passed in.
     @[NoInline]
     def self.reveal(published : Bytes) : Bytes
-      published
+      address = published.to_unsafe.address
+      revealed = 0_u64
+      asm("" : "=r"(revealed) : "0"(address) :: "volatile")
+      Bytes.new(Pointer(UInt8).new(revealed), published.size, read_only: published.read_only?)
     end
 
     # Returns *padding_bytesize* unchanged: the number of padding bytes at the

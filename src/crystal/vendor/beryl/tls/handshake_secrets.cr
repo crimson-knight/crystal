@@ -1,5 +1,6 @@
 require "../crypto/secret_wiping"
 require "./key_schedule"
+require "./handshake_randomness"
 
 module Crystal::Beryl::TLS
   # :nodoc:
@@ -11,6 +12,7 @@ module Crystal::Beryl::TLS
   class HandshakeSecrets
     @list_of_held_secrets = [] of Bytes
     @list_of_held_schedules = [] of KeySchedule
+    @list_of_held_key_exchanges = [] of KeyExchange
     @list_of_handed_on_secrets = [] of Bytes
     @is_complete = false
 
@@ -24,6 +26,13 @@ module Crystal::Beryl::TLS
     def held(schedule : KeySchedule) : KeySchedule
       @list_of_held_schedules << schedule
       schedule
+    end
+
+    # Records *key_exchange*, whose private keys the handshake alone uses,
+    # and returns it.
+    def held(key_exchange : KeyExchange) : KeyExchange
+      @list_of_held_key_exchanges << key_exchange
+      key_exchange
     end
 
     # Records *secret* as one the finished handshake hands to the
@@ -43,9 +52,11 @@ module Crystal::Beryl::TLS
     # finished.
     def wipe : Nil
       @list_of_held_schedules.each(&.wipe)
+      @list_of_held_key_exchanges.each(&.wipe)
       @list_of_held_secrets.each { |secret| Crypto::SecretWiping.wipe(secret) }
       @list_of_handed_on_secrets.each { |secret| Crypto::SecretWiping.wipe(secret) } unless @is_complete
       @list_of_held_schedules.clear
+      @list_of_held_key_exchanges.clear
       @list_of_held_secrets.clear
       @list_of_handed_on_secrets.clear
     end

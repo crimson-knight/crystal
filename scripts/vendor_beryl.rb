@@ -5,9 +5,9 @@
 # `Digest`, `HTTP` over TLS and the rest; see `doc/http_tls_opt_in.md`) into
 # `src/crystal/vendor/`, taken from a tagged Beryl release.
 #
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.6
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.6 --check
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.6 --source path/to/beryl/clone
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.10
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.10 --check
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.10 --source path/to/beryl/clone
 #
 # The script fetches *tag* from https://github.com/amberframework/beryl (or
 # reads it from the clone given with `--source`) and stops unless the tag
@@ -51,6 +51,12 @@ MADE_BY = "scripts/vendor_beryl.rb, which runs Beryl's scripts/vendor_into.rb at
 Pin = Struct.new(:tag_object, :commit, :tree, :tarball_sha256, keyword_init: true)
 
 PINS = {
+  "v0.2.10" => Pin.new(
+    tag_object: "95f1ddfe35edb065d9045781baf1a2da5d409872",
+    commit: "9a21a4b6ec97c81e07bc89ec1089742b19578eb5",
+    tree: "95187b723dab7cd67823a5ddb38dd6919933370c",
+    tarball_sha256: "a61b1dcbd43025c3db8e71f58ce7430160e41618c8c7998b58df93a9aa75cf33",
+  ),
   "v0.2.6" => Pin.new(
     tag_object: "9b06702c36012e04d3776e8685922ac631304123",
     commit: "d3c04cfb1764992cbffbda6f6c48fa83e8724464",

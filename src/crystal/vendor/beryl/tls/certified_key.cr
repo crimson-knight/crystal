@@ -10,7 +10,8 @@ module Crystal::Beryl::TLS
   # ```
   #
   # Keys: P-256 (signs `ecdsa_secp256r1_sha256`), RSA 2,048 to 4,096 bits
-  # (`rsa_pss_rsae_sha256/384/512`), Ed25519 (`ed25519`).
+  # (`rsa_pss_rsae_sha256/384/512`), Ed25519 (`ed25519`), ML-DSA-44, ML-DSA-65
+  # and ML-DSA-87 (`mldsa44`, `mldsa65`, `mldsa87`).
   class CertifiedKey
     getter list_of_certificates : Array(Certificates::Certificate)
     getter private_key : Certificates::SigningKey
@@ -31,6 +32,12 @@ module Crystal::Beryl::TLS
         [SignatureScheme::EcdsaSecp256r1Sha256]
       elsif key.is_a?(Crypto::V1::Ed25519::SigningKey)
         [SignatureScheme::Ed25519]
+      elsif key.is_a?(Crypto::V1::MLDSA44::SigningKey)
+        [SignatureScheme::MlDsa44]
+      elsif key.is_a?(Crypto::V1::MLDSA65::SigningKey)
+        [SignatureScheme::MlDsa65]
+      elsif key.is_a?(Crypto::V1::MLDSA87::SigningKey)
+        [SignatureScheme::MlDsa87]
       else
         [SignatureScheme::RsaPssRsaeSha256, SignatureScheme::RsaPssRsaeSha384, SignatureScheme::RsaPssRsaeSha512]
       end
@@ -43,12 +50,20 @@ module Crystal::Beryl::TLS
 
     # Signs *content* (the CertificateVerify input) with *scheme*, which
     # must be one of `list_of_signature_schemes`. RSA-PSS draws its salt
-    # (one hash long, RFC 9846 §4.2.3) from *randomness*.
+    # (one hash long, RFC 9846 §4.2.3) from *randomness*. ML-DSA signs the
+    # content as it stands, with an empty context string and fresh
+    # randomness of its own (draft-ietf-tls-mldsa §3; FIPS 204 Algorithm 2).
     def sign(scheme : SignatureScheme, content : Bytes, randomness : HandshakeRandomness) : Bytes
       key = @private_key
       if key.is_a?(Crypto::V1::P256::PrivateKey) && scheme.ecdsa_secp256r1_sha256?
         key.sign(content)
       elsif key.is_a?(Crypto::V1::Ed25519::SigningKey) && scheme.ed25519?
+        key.sign(content)
+      elsif key.is_a?(Crypto::V1::MLDSA44::SigningKey) && scheme.ml_dsa44?
+        key.sign(content)
+      elsif key.is_a?(Crypto::V1::MLDSA65::SigningKey) && scheme.ml_dsa65?
+        key.sign(content)
+      elsif key.is_a?(Crypto::V1::MLDSA87::SigningKey) && scheme.ml_dsa87?
         key.sign(content)
       elsif key.is_a?(Crypto::V1::RSA::PrivateKey)
         case scheme
