@@ -1,0 +1,80 @@
+# crystal-alpha and upstream Crystal
+
+crystal-alpha is the Crystal compiler and standard library kept in this
+repository, crimson-knight/crystal. On 2026-12-09 it separated fully from
+upstream Crystal ([crystal-lang/crystal](https://github.com/crystal-lang/crystal)).
+The whole tree is maintained here. Upstream is a reference we read; every
+upstream change that enters this tree does so through a filed decision.
+
+## The separation point
+
+| What | Commit | Date |
+|---|---|---|
+| Upstream tag `1.22.3`, the last upstream release in our history (merged as `76b6f23619d053e4e4fb2ba608772e1ce0ced1c7`) | `3462c0774d5353a76c5f95cf51cea597ba7b8f29` (tag object `127bbd0e4ba41d6f8b80d5b722d953fb190489b4`) | 2026-11-13 |
+| Merge base with upstream `master` (upstream tag `1.22.2`) | `1447d239ffd7b0456fcc183731c5e684b6b074f7` | 2026-10-29 |
+| Our head at the separation (`incremental-compilation`) | `2254fe864f93f5ef7c5a15ca3db0d4042947f42d` | 2026-12-08 |
+
+- **Date of separation:** 2026-12-09.
+- **The merge base is the point the tooling uses.** Every upstream `master`
+  commit after `1447d239ffd7b0456fcc183731c5e684b6b074f7` is upstream's work
+  alone. [`scripts/upstream_separation.sh`](scripts/upstream_separation.sh)
+  holds that commit for the scripts below.
+
+## What stays compatible
+
+A program that compiles and runs on Crystal 1.22.x compiles and runs the same
+on crystal-alpha.
+
+- **Proof:** the [crimson-knight/crystal-conformance](https://github.com/crimson-knight/crystal-conformance)
+  suite runs Crystal 1.22.x programs on both compilers and compares the
+  results.
+- **Scope:** the language, the standard library API, and the behavior of
+  programs built with them.
+
+## Direction: AI-first
+
+crystal-alpha grows toward a stricter, AI-first compiled language.
+
+- **Stricter checks** such as `crystal tool strict` give one clear way to write
+  each thing, so code written by an AI agent is checked early and read easily.
+- **Plain Crystal applications stay compatible.** The conformance suite holds
+  that line for programs written against Crystal 1.22.x while the language
+  grows stricter.
+- **Merging back with upstream one day stays possible.** We keep that option
+  open.
+- **Stability comes first.** Performance work follows a stable baseline.
+
+## How an upstream change is considered
+
+Nothing arrives from upstream on its own. Each upstream change we consider
+gets a decision record.
+
+1. **File a record** under [`doc/upstream-decisions/`](doc/upstream-decisions/):
+   one Markdown file per upstream pull request, named with its number (for
+   example `17997-http-request-hostname-byte-offset.md`), or per upstream
+   commit without a pull request (`commit-<first 12 characters of the id>-<topic>.md`).
+2. **State the decision**, adopt or decline, with the reason and what it means
+   for compatibility. [`doc/upstream-decisions/README.md`](doc/upstream-decisions/README.md)
+   gives the format.
+3. **Port an adopted change as a new commit of ours** on its own branch, with
+   the record linked from the pull request. The port can adapt the change to
+   our tree.
+
+The pull request check `no-upstream-merge` in
+[`.github/workflows/fork-ci.yml`](.github/workflows/fork-ci.yml) fetches
+upstream `master` and fails a pull request whose commits include any upstream
+`master` commit made after the separation point. A ported change has a new
+commit id and passes. [`scripts/upstream_reference_report.sh`](scripts/upstream_reference_report.sh)
+lists upstream's commits since the separation point next to the decision
+recorded for each.
+
+## License and attribution
+
+crystal-alpha is derived from Crystal, created by Manas Technology Solutions
+and the Crystal contributors, and is distributed under the same terms.
+
+- [LICENSE](LICENSE) (Apache License 2.0) and [NOTICE.md](NOTICE.md) are kept
+  as upstream wrote them.
+- The copyright notices in the source files stay in place.
+- crystal-alpha is maintained separately; the Crystal authors do not maintain
+  or endorse it.
