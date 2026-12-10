@@ -90,6 +90,47 @@ private def wasm_custom_section_names(path : String) : Array(String)
   names
 end
 
+# The function names the `name` section of the WebAssembly module at *path*
+# holds (its function-names subsection, id 1), or none.
+private def wasm_function_names(path : String) : Array(String)
+  bytes = File.open(path, &.getb_to_end)
+  position = 8 # the magic number and the version
+  while position < bytes.size
+    id = bytes[position]
+    section_size, position = read_wasm_leb128(bytes, position + 1)
+    section_end = position + section_size
+    if id == 0
+      name_size, name_start = read_wasm_leb128(bytes, position)
+      if String.new(bytes[name_start, name_size]) == "name"
+        return wasm_name_section_function_names(bytes, name_start + name_size, section_end)
+      end
+    end
+    position = section_end
+  end
+  [] of String
+end
+
+# The entries of the function-names subsection between *position* and
+# *section_end*, the contents of a `name` section.
+private def wasm_name_section_function_names(bytes : Bytes, position : Int32, section_end : Int32) : Array(String)
+  while position < section_end
+    subsection_id = bytes[position]
+    subsection_size, position = read_wasm_leb128(bytes, position + 1)
+    if subsection_id == 1
+      count, position = read_wasm_leb128(bytes, position)
+      return Array.new(count) do
+        _function_index, position = read_wasm_leb128(bytes, position)
+        name_size, position = read_wasm_leb128(bytes, position)
+        name = String.new(bytes[position, name_size])
+        position += name_size
+        name
+      end
+    end
+    position += subsection_size
+  end
+  [] of String
+end
+
 # The unsigned LEB128 number at *position* in *bytes*, and the position after it.
 private def read_wasm_leb128(bytes : Bytes, position : Int32) : {Int32, Int32}
   value = 0
@@ -312,6 +353,13 @@ describe "`crystal build --target wasm32-wasi`" do
       sections.should contain("name")
       # DWARF is stripped before Binaryen optimizes, so -O3 runs in full.
       sections.select(&.starts_with?(".debug")).should be_empty
+
+      # A step without `-g` leaves a `name` section with no function names in
+      # it, so the names themselves are checked: the C entry point, and the
+      # Crystal function behind the fixture's rescued exception.
+      function_names = wasm_function_names(program_path)
+      function_names.should contain("main")
+      function_names.any?(&.starts_with?("*raise<")).should be_true
     end
   end
 

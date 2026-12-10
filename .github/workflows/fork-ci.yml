@@ -82,7 +82,8 @@ env:
     spec/compiler/machine_cores_spec.cr
     spec/compiler/incremental/*_spec.cr
   # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
-  # which these runners do not carry.
+  # which these runners do not carry. The wasm32 SIMD job, which has wasm-ld
+  # and Binaryen, runs crystal-build-wasm32_spec.cr.
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
@@ -388,6 +389,12 @@ jobs:
       - name: Run the SIMD specs under wasmtime (scalar fallback)
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
+
+      - name: Run the wasm32 build specs (wasm-ld, Binaryen, --wasm-names)
+        timeout-minutes: 30
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_build_spec spec/compiler-cli/crystal-build-wasm32_spec.cr'
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_build_spec --verbose < /dev/null'
 
   llvm15-simd:
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
