@@ -67,7 +67,10 @@ module Crystal
             next if untyped_def.is_a?(External)
             # A body out of memory is let go without parsing it again.
             if untyped_def.lazy_body?
-              untyped_def.release_body(body_was_read: false)
+              # The `initialize` of a struct is parsed again for its
+              # `Def#argument_assigns`, which code generation reads (see
+              # `CodeGenVisitor#static_class_var_initializer`); it is small.
+              untyped_def.release_body(body_was_read: type.struct? && untyped_def.name == "initialize")
               on_release.call
               next
             end
