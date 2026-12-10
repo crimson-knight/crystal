@@ -139,6 +139,7 @@ lib LibLLVM
     fun const_string_in_context2 = LLVMConstStringInContext2(c : ContextRef, str : Char*, length : SizeT, dont_null_terminate : Bool) : ValueRef
   {% end %}
   fun const_struct_in_context = LLVMConstStructInContext(c : ContextRef, constant_vals : ValueRef*, count : UInt, packed : Bool) : ValueRef
+  fun const_named_struct = LLVMConstNamedStruct(struct_ty : TypeRef, constant_vals : ValueRef*, count : UInt) : ValueRef
   fun const_array = LLVMConstArray(element_ty : TypeRef, constant_vals : ValueRef*, length : UInt) : ValueRef
   fun const_vector = LLVMConstVector(scalar_constant_vals : ValueRef*, size : UInt) : ValueRef
   {% unless LibLLVM::IS_LT_210 %}

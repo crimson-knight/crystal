@@ -413,6 +413,7 @@ correct output that all modern runtimes support.
 | `-Dwithout_openssl` | Disable OpenSSL (required, not available for WASM) |
 | `--release` | Enable optimizations (recommended, significantly reduces binary size) |
 | `--no-debug` | Leave out debug information; with it the module carries no absolute source paths |
+| `--wasm-names` | Keep function names (the `name` section) for profiling; strips DWARF so Binaryen optimizes as usual |
 | `-Dfrontend_no_fibers` | No fibers: no asyncify pass, so every function runs faster and the module is about half the size |
 | `-Dgc_none` | No collector: memory is allocated with `malloc` and never freed |
 | `-Dwithout_main` | Build a WASI reactor (`_initialize` and exports) instead of a command (`_start`) |
@@ -427,6 +428,7 @@ A hello-world program compiles to roughly **1-6 MB** depending on optimization:
 
 - **Debug mode** (~6 MB): All functions asyncify-instrumented, no optimization
 - **Release mode** (~0.5-2 MB): `wasm-opt -O3` applied by Binaryen, dead code eliminated
+- **Profiling builds**: Binaryen leaves the function names (the WebAssembly `name` section) out of the module unless asked to keep them, so by default a V8 or browser profiler shows functions by index. `--wasm-names` keeps them: every post-link `wasm-opt` and `wasm-merge` step runs with `-g`. DWARF passes through Binaryen with or without it, and with DWARF present Binaryen runs only the passes that keep it valid, so `--wasm-names` strips DWARF before the first step: the module is optimized as a build without names is, and the profile shows the code you ship. The cost is the name section alone. Builds without `--wasm-names` are unchanged
 - **Lean release** (a few hundred KB): see [Lean release builds](#lean-release-builds)
 
 The main contributors to binary size are:
