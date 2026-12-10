@@ -3457,12 +3457,12 @@ module Crystal
         return if compiler.no_cache?
         return unless list_of_part_hashes = @list_of_part_hashes
 
-        hash_record_name = self.hash_record_name
-        object_names = self.object_names
+        record_filename = hash_record_name
+        list_of_object_names = object_names
         if deferred && (checkpoint_writer = compiler.checkpoint_writer)
-          checkpoint_writer.write { CachedObjectRecord.write(hash_record_name, list_of_part_hashes, object_names) }
+          checkpoint_writer.write { CachedObjectRecord.write(record_filename, list_of_part_hashes, list_of_object_names) }
         else
-          CachedObjectRecord.write(hash_record_name, list_of_part_hashes, object_names)
+          CachedObjectRecord.write(record_filename, list_of_part_hashes, list_of_object_names)
         end
       end
 
@@ -3939,11 +3939,11 @@ module Crystal
         elsif memory_buffer = @memory_buffer
           # Create the .bc file (for next compilations)
           delete_cached_part_files
-          bc_name = self.bc_name
+          bitcode_filename = bc_name
           if deferred && (checkpoint_writer = compiler.checkpoint_writer)
-            checkpoint_writer.write { write_bitcode_file(bc_name, memory_buffer) }
+            checkpoint_writer.write { write_bitcode_file(bitcode_filename, memory_buffer) }
           else
-            write_bitcode_file(bc_name, memory_buffer)
+            write_bitcode_file(bitcode_filename, memory_buffer)
           end
         else
           # --no-cache generates no bitcode: the objects written next do not
@@ -3953,9 +3953,9 @@ module Crystal
         end
       end
 
-      # Writes *memory_buffer* as the `.bc` file *bc_name*, then frees it.
-      private def write_bitcode_file(bc_name : String, memory_buffer : LLVM::MemoryBuffer) : Nil
-        File.write(bc_name, memory_buffer.to_slice)
+      # Writes *memory_buffer* as the `.bc` file *bitcode_filename*, then frees it.
+      private def write_bitcode_file(bitcode_filename : String, memory_buffer : LLVM::MemoryBuffer) : Nil
+        File.write(bitcode_filename, memory_buffer.to_slice)
       ensure
         memory_buffer.dispose
       end
@@ -4286,9 +4286,9 @@ module Crystal
         list_of_referenced_names = partition.list_of_referenced_names
         return unless bitcode_hash && list_of_referenced_names
 
-        record_name = partition.record_name
-        object_name = partition.object_name
-        write_record = -> { PartitionObjectRecord.write(record_name, bitcode_hash, list_of_referenced_names, list_of_exports, object_name) }
+        record_filename = partition.record_name
+        partition_object_name = partition.object_name
+        write_record = -> { PartitionObjectRecord.write(record_filename, bitcode_hash, list_of_referenced_names, list_of_exports, partition_object_name) }
         if checkpoint_writer = compiler.checkpoint_writer
           checkpoint_writer.write(&write_record)
         else
