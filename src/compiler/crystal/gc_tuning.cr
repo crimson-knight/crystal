@@ -12,6 +12,7 @@
     fun set_free_space_divisor = GC_set_free_space_divisor(value : Word)
     fun get_free_space_divisor = GC_get_free_space_divisor : Word
     fun set_min_bytes_allocd = GC_set_min_bytes_allocd(value : SizeT)
+    fun get_min_bytes_allocd = GC_get_min_bytes_allocd : SizeT
   end
 {% end %}
 
@@ -36,6 +37,9 @@ module Crystal
   #   when a stage ends.
   # * `CRYSTAL_GC_IR_FREE_SPACE_DIVISOR=N` sets the divisor for IR generation
   #   alone (see `with_ir_generation_divisor`).
+  # * `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED=N` sets how much type
+  #   inference allocates between two collections, at least (0: no floor; see
+  #   `with_front_end_floor`).
   module GCTuning
     FREE_SPACE_DIVISOR = 10_u64
 
@@ -134,6 +138,52 @@ module Crystal
 
         LibGC.set_free_space_divisor(LibGC::Word.new(divisor))
         @@tight_divisor = divisor if @@tight_heap_bytes > 0 && @@tight_divisor > divisor
+      {% end %}
+    end
+
+    # How much type inference allocates, at least, between two collections
+    # (see `with_front_end_floor`).
+    FRONT_END_MIN_BYTES_ALLOCATED = 512_000_000_u64
+
+    # The floor `with_front_end_floor` applies: *env_value* (the variable
+    # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED`) when it is a whole number,
+    # 0 meaning none; otherwise `FRONT_END_MIN_BYTES_ALLOCATED`. A memory
+    # budget (*has_memory_budget*) keeps the collector's own policy.
+    def self.front_end_min_bytes_allocated(env_value : String?, has_memory_budget : Bool) : UInt64
+      return 0_u64 if has_memory_budget
+
+      floor = env_value.try(&.to_u64?)
+      floor || FRONT_END_MIN_BYTES_ALLOCATED
+    end
+
+    # Runs the block, type inference, with a floor on how much it allocates
+    # between two collections, then gives the previous floor back.
+    #
+    # The compiler's divisor (`FREE_SPACE_DIVISOR`) is set for programs whose
+    # type inference keeps gigabytes. A small program collects every few tens
+    # of megabytes instead: the reference app (compiler_benchmark) keeps about
+    # 450 MB, allocates 1.8 GB during type inference and collected 59 times,
+    # and the collector took 42% of the front end's wall time (no collection
+    # at all: 1.98 s down to 1.14 s on m4-mini-02). The floor collects that
+    # program a handful of times. A program whose live data is above
+    # `FRONT_END_MIN_BYTES_ALLOCATED * FREE_SPACE_DIVISOR / 2` (about 2.5 GB)
+    # already collects less often than the floor and is unchanged.
+    #
+    # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED=0` gives the old behavior back.
+    def self.with_front_end_floor(&)
+      {% if flag?(:gc_none) || flag?(:wasm32) %}
+        yield
+      {% else %}
+        floor = front_end_min_bytes_allocated(ENV["CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED"]?, @@tight_heap_bytes > 0)
+        return yield if floor == 0
+
+        previous_floor = LibGC.get_min_bytes_allocd
+        LibGC.set_min_bytes_allocd(LibC::SizeT.new(floor))
+        begin
+          yield
+        ensure
+          LibGC.set_min_bytes_allocd(previous_floor)
+        end
       {% end %}
     end
 

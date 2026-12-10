@@ -704,7 +704,7 @@ module Crystal
           yield program
         else
           begin
-            node = program.semantic node, cleanup: !no_cleanup?
+            node = GCTuning.with_front_end_floor { program.semantic node, cleanup: !no_cleanup? }
           rescue ex : SkipMacroCodeCoverageException
             program.macro_expansion_error_hook.try &.call(ex.cause)
           end
