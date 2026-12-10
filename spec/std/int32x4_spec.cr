@@ -116,11 +116,11 @@ describe Int32x4 do
     end
   end
 
-  describe "#select" do
+  describe "#select_lanes" do
     it "takes if_true where the lane is nonzero, any bits set" do
       mask = Int32x4.new(-1, 0, 1, Int32::MIN)
-      lanes_of(mask.select(Int32x4.splat(10), Int32x4.splat(20))).should eq([10, 20, 10, 10])
-      selected = mask.select(Float32x4.splat(Float32::NAN), Float32x4.splat(-0.0_f32))
+      lanes_of(mask.select_lanes(Int32x4.splat(10), Int32x4.splat(20))).should eq([10, 20, 10, 10])
+      selected = mask.select_lanes(Float32x4.splat(Float32::NAN), Float32x4.splat(-0.0_f32))
       selected[0].nan?.should be_true
       selected[1].unsafe_as(UInt32).should eq(0x80000000_u32)
     end
@@ -133,11 +133,11 @@ describe Int32x4 do
         .should eq([0x12345678, -0x12345679, (0x12345678 & 0xffff) | (-0x12345679 & ~0xffff), (0x12345678 & Int32::MIN) | (-0x12345679 & Int32::MAX)])
     end
 
-    it "matches #select for comparison masks and keeps float bits" do
+    it "matches #select_lanes for comparison masks and keeps float bits" do
       values = Float32x4.new(Float32::NAN, -0.0_f32, Float32::INFINITY, Float32::MIN_SUBNORMAL)
       others = Float32x4.splat(1.0_f32)
       mask = Int32x4.new(-1, -1, 0, -1)
-      float_bits_of(mask.bit_select(values, others)).should eq(float_bits_of(mask.select(values, others)))
+      float_bits_of(mask.bit_select(values, others)).should eq(float_bits_of(mask.select_lanes(values, others)))
     end
   end
 
@@ -162,12 +162,12 @@ describe Int32x4 do
     end
   end
 
-  describe "#shuffle and #swizzle" do
+  describe "#shuffle_lanes and #swizzle" do
     a = Int32x4.new(0, 1, 2, 3)
     b = Int32x4.new(4, 5, 6, 7)
 
     it "pick lanes in the order given" do
-      lanes_of(a.shuffle(b, 4, 0, 7, 3)).should eq([4, 0, 7, 3])
+      lanes_of(a.shuffle_lanes(b, 4, 0, 7, 3)).should eq([4, 0, 7, 3])
       lanes_of(a.swizzle(0, 0, 3, 2)).should eq([0, 0, 3, 2])
     end
 

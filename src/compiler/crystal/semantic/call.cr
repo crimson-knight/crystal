@@ -103,6 +103,36 @@ class Crystal::Call
     ::raise "Zero target defs for #{self}"
   end
 
+  # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
+  # become the instruction's constant mask, so each one must be an integer
+  # literal inside the lanes the permutation picks from. Checked here, where the
+  # call's own arguments are known, so a type-only build refuses them too.
+  private def check_simd_lane_indices(matches : Array(Def)) : Nil
+    matches.each do |match|
+      body = match.body
+      next unless body.is_a?(Primitive) && body.name == "simd"
+
+      vector_type = match.owner
+      next unless vector_type.is_a?(SimdVectorType)
+
+      index_limit = case match.name
+                    when "shuffle_lanes" then 2 * vector_type.lane_count
+                    when "swizzle"       then vector_type.lane_count
+                    else                      next
+                    end
+      args.last(vector_type.lane_count).each do |index_arg|
+        unless index_arg.is_a?(NumberLiteral) && (index_arg.kind.signed_int? || index_arg.kind.unsigned_int?)
+          index_arg.raise "lane index must be an integer literal, such as 0 or 3"
+        end
+
+        index = index_arg.integer_value
+        unless 0 <= index < index_limit
+          index_arg.raise "lane index #{index} out of range (0...#{index_limit})"
+        end
+      end
+    end
+  end
+
   def recalculate
     obj = @obj
     obj_type = obj.type? if obj
@@ -189,6 +219,7 @@ class Crystal::Call
     return if @target_defs
 
     self.target_defs = matches
+    check_simd_lane_indices(matches) if matches
 
     if keeps_target_defs_bound?
       self.keeps_target_defs_bound = false

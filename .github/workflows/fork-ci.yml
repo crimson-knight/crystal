@@ -20,6 +20,10 @@ name: Fork CI
 #              specs, the build server, persisted inference, module segments,
 #              line patches, stable numbering, the macro run seed)
 #
+# A separate wasm32-simd job builds the SIMD vector type specs for wasm32-wasi
+# with and without simd128 and runs them under wasmtime (tools pinned by
+# version and sha256).
+#
 # Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
 # suite run by schedule or by hand instead; each of those workflow files says
@@ -233,6 +237,113 @@ jobs:
           "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
           # Standard input is empty, as on a runner without a terminal.
           "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec < /dev/null"
+
+  wasm32-simd:
+    # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
+    # code, so every pull request builds their standard library specs for
+    # wasm32-wasi twice, with --mattr=+simd128 and without it (the scalar
+    # fallback lowering), and runs both under wasmtime. The full wasm32 suite
+    # (wasm32.yml) still runs by hand.
+    name: "wasm32 SIMD specs (simd128 and scalar fallback)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+      WASMTIME_VERSION: 41.0.3
+      WASMTIME_SHA256: 797d0a4f790e79c33ccaf43bfe413f077fff951e3a35145afe7b5a8324f14644
+      WASI_SDK_VERSION: "34.0"
+      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+      BINARYEN_VERSION: "126"
+      BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
+      WASM_LIBS_VERSION: 0.0.3
+      WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen and the wasm32 libraries, verified by sha256
+        run: |
+          mkdir -p .ci/tools/bin .ci/wasm-libs "$RUNNER_TEMP/downloads"
+          cd "$RUNNER_TEMP/downloads"
+
+          curl -fsSL -o wasmtime.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          echo "${WASMTIME_SHA256}  wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf wasmtime.tar.xz
+          install -m 755 "wasmtime-v${WASMTIME_VERSION}-x86_64-linux/wasmtime" "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime"
+
+          curl -fsSL -o wasi-sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          echo "${WASI_SDK_SHA256}  wasi-sdk.tar.gz" | sha256sum -c -
+          tar -xzf wasi-sdk.tar.gz
+          mv "wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux" "$GITHUB_WORKSPACE/.ci/tools/wasi-sdk"
+          ln -s ../wasi-sdk/bin/wasm-ld "$GITHUB_WORKSPACE/.ci/tools/bin/wasm-ld"
+
+          curl -fsSL -o binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          for tool in wasm-opt wasm-merge wasm-dis; do
+            install -m 755 "binaryen-version_${BINARYEN_VERSION}/bin/$tool" "$GITHUB_WORKSPACE/.ci/tools/bin/$tool"
+          done
+
+          curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
+          echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
+          tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+          rm -rf "$RUNNER_TEMP/downloads"
+
+          "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH, the wasm32 libraries on
+          # CRYSTAL_LIBRARY_PATH and the downloaded wasm tools last on PATH.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/mnt/.ci/tools/bin \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && wasm-ld --version && wasm-opt --version'
+
+      - name: Build the compiler from this branch
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Build the SIMD specs for wasm32, with simd128 and without
+        run: |
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs bin/crystal build spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr -o .build/simd_specs_simd128.wasm $WASM32_FLAGS --mattr=+simd128"
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs bin/crystal build spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr -o .build/simd_specs_scalar.wasm $WASM32_FLAGS"
+
+      - name: Check that only the simd128 build holds vector instructions
+        run: |
+          simd128_count="$(.ci/tools/bin/wasm-dis .build/simd_specs_simd128.wasm | grep -c -E 'f32x4|i32x4|i8x16\.shuffle|v128\.' || true)"
+          scalar_count="$(.ci/tools/bin/wasm-dis .build/simd_specs_scalar.wasm | grep -c -E 'f32x4|i32x4|i8x16\.shuffle|v128\.' || true)"
+          echo "vector instructions: simd128 build $simd128_count, scalar build $scalar_count"
+          if [ "$simd128_count" -lt 100 ] || [ "$scalar_count" != 0 ]; then
+            echo "::error::expected vector instructions only in the simd128 build (simd128 $simd128_count, scalar $scalar_count)"
+            exit 1
+          fi
+
+      - name: Run the SIMD specs under wasmtime (simd128)
+        timeout-minutes: 5
+        run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_simd128.wasm < /dev/null
+
+      - name: Run the SIMD specs under wasmtime (scalar fallback)
+        timeout-minutes: 5
+        run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"

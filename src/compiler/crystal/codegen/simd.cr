@@ -4,7 +4,8 @@ require "./codegen"
 # types (`Float32x4`, `Int32x4`), each lowered to one LLVM vector instruction or
 # vector intrinsic. The method name selects the operation, as it does for
 # `:binary`. On a target without vector registers LLVM's legalizer splits each
-# instruction into scalar ones, so the result is the same everywhere.
+# instruction into scalar ones, so the result is the same everywhere, apart from
+# the sign and payload of a NaN, which IEEE 754 leaves open.
 class Crystal::CodeGenVisitor
   def codegen_primitive_simd(call, node, target_def, call_args)
     owner = target_def.owner
@@ -54,7 +55,7 @@ class Crystal::CodeGenVisitor
       codegen_simd_store(receiver, call_args[1], vector_type.element_type.bytes)
     when "store_aligned"
       codegen_simd_store(receiver, call_args[1], vector_type.bytes)
-    when "shuffle"
+    when "shuffle_lanes"
       codegen_simd_shuffle(call, target_def, vector_type, receiver, call_args[1], call_args[2..])
     when "swizzle"
       codegen_simd_shuffle(call, target_def, vector_type, receiver, receiver, call_args[1..])
@@ -73,15 +74,18 @@ class Crystal::CodeGenVisitor
          "lanes_greater_than", "lanes_greater_or_equal"
       codegen_simd_compare(target_def.name, float_lanes, receiver, call_args[1], llvm_type(target_def.type))
     when "min", "max"
-      intrinsic = float_lanes ? "llvm.#{target_def.name}imum" : "llvm.s#{target_def.name}"
-      codegen_simd_intrinsic(intrinsic, vector_type, [receiver, call_args[1]])
+      if float_lanes
+        codegen_simd_float_min_max(target_def.name, vector_type, receiver, call_args[1])
+      else
+        codegen_simd_intrinsic("llvm.s#{target_def.name}", vector_type, [receiver, call_args[1]])
+      end
     when "abs"
       codegen_simd_intrinsic("llvm.fabs", vector_type, [receiver])
     when "sqrt"
       codegen_simd_intrinsic("llvm.sqrt", vector_type, [receiver])
-    when "fused_multiply_add"
+    when "fma"
       codegen_simd_intrinsic("llvm.fma", vector_type, [receiver, call_args[1], call_args[2]])
-    when "select"
+    when "select_lanes"
       if_true = call_args[1]
       condition = builder.icmp LLVM::IntPredicate::NE, receiver, llvm_type(vector_type).null
       builder.select condition, if_true, call_args[2]
@@ -178,6 +182,40 @@ class Crystal::CodeGenVisitor
               builder.icmp predicate, left, right
             end
     builder.sext lanes, mask_type
+  end
+
+  # IEEE 754-2019 `minimum` / `maximum` of each pair of lanes: a NaN in either
+  # lane gives a NaN, and `-0.0` orders below `0.0`. LLVM 19 and later select
+  # `llvm.minimum` / `llvm.maximum` on every target the compiler builds for
+  # (`f32x4.min` on wasm32, `fmin` on aarch64); older x86 backends stop with
+  # "Cannot select: fminimum", so with those this builds the same results from
+  # compares and selects.
+  private def codegen_simd_float_min_max(name, vector_type, left, right)
+    {% if LibLLVM::IS_LT_190 %}
+      codegen_simd_portable_min_max(name, vector_type, left, right)
+    {% else %}
+      codegen_simd_intrinsic("llvm.#{name}imum", vector_type, [left, right])
+    {% end %}
+  end
+
+  # `minimum` / `maximum` without the intrinsic. Ordered lanes take the smaller
+  # (larger) value; equal lanes take the bitwise OR (AND) of both, which is the
+  # value itself, or `-0.0` (`0.0`) for a pair of opposite zeros; an unordered
+  # pair takes `left + right`, a NaN.
+  private def codegen_simd_portable_min_max(name, vector_type, left, right)
+    bits_type = llvm_context.int32.vector(vector_type.lane_count)
+    left_bits = builder.bit_cast left, bits_type
+    right_bits = builder.bit_cast right, bits_type
+    if name == "min"
+      ordered_pick = builder.select builder.fcmp(LLVM::RealPredicate::OLT, left, right), left, right
+      tie_bits = builder.or left_bits, right_bits
+    else
+      ordered_pick = builder.select builder.fcmp(LLVM::RealPredicate::OGT, left, right), left, right
+      tie_bits = builder.and left_bits, right_bits
+    end
+    tie = builder.bit_cast tie_bits, llvm_type(vector_type)
+    non_nan_pick = builder.select builder.fcmp(LLVM::RealPredicate::OEQ, left, right), tie, ordered_pick
+    builder.select builder.fcmp(LLVM::RealPredicate::UNO, left, right), builder.fadd(left, right), non_nan_pick
   end
 
   private def codegen_simd_intrinsic(name, vector_type, args)

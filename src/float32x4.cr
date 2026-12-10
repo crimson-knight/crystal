@@ -4,10 +4,14 @@
 # operation below is one vector instruction: `f32x4` operations on wasm32 built
 # with `--mattr=+simd128`, NEON on aarch64 and SSE on x86_64. On a target without
 # vector registers LLVM splits the instruction into four scalar ones, which give
-# the same results.
+# the same results, apart from the sign and payload of a NaN, which IEEE 754
+# leaves open (`#fma` is where they differ in practice).
 #
 # Every operation works lane by lane unless its documentation says otherwise,
-# and follows IEEE 754 binary32 arithmetic in each lane, as `Float32` does.
+# and follows IEEE 754 binary32 arithmetic in each lane, as `Float32` does, with
+# one exception: `#min` and `#max` are IEEE 754-2019 `minimum` and `maximum`,
+# which return NaN when either lane is NaN, while `Math.min` and `Math.max` on
+# two `Float32` values return the other value.
 #
 # ```
 # a = Float32x4.new(1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32)
@@ -16,7 +20,7 @@
 # ```
 #
 # Comparisons return an `Int32x4` mask (every bit set where the comparison
-# holds, none where it does not), which `Int32x4#select` and
+# holds, none where it does not), which `Int32x4#select_lanes` and
 # `Int32x4#bit_select` turn back into values.
 #
 # Data-oriented code keeps its fields as arrays of `Float32` and moves four
@@ -95,10 +99,10 @@ struct Float32x4
     high01 = row0.interleave_high(row1) # r0[2] r1[2] r0[3] r1[3]
     high23 = row2.interleave_high(row3) # r2[2] r3[2] r2[3] r3[3]
     {
-      low01.shuffle(low23, 0, 1, 4, 5),
-      low01.shuffle(low23, 2, 3, 6, 7),
-      high01.shuffle(high23, 0, 1, 4, 5),
-      high01.shuffle(high23, 2, 3, 6, 7),
+      low01.shuffle_lanes(low23, 0, 1, 4, 5),
+      low01.shuffle_lanes(low23, 2, 3, 6, 7),
+      high01.shuffle_lanes(high23, 0, 1, 4, 5),
+      high01.shuffle_lanes(high23, 2, 3, 6, 7),
     }
   end
 
@@ -204,26 +208,35 @@ struct Float32x4
 
   # Returns the smaller of each pair of lanes, as IEEE 754-2019 `minimum`
   # defines it: `-0.0` is smaller than `0.0`, and a NaN in either lane gives a
-  # NaN. This is `f32x4.min` on wasm32 and `fmin` on aarch64.
+  # NaN (unlike `Math.min`, which ignores a NaN). This is `f32x4.min` on wasm32
+  # and `fmin` on aarch64; it gives the same results with every LLVM version
+  # the compiler builds with.
   @[Primitive(:simd)]
   def min(other : Float32x4) : Float32x4
   end
 
   # Returns the larger of each pair of lanes, as IEEE 754-2019 `maximum`
   # defines it: `0.0` is larger than `-0.0`, and a NaN in either lane gives a
-  # NaN. This is `f32x4.max` on wasm32 and `fmax` on aarch64.
+  # NaN (unlike `Math.max`, which ignores a NaN). This is `f32x4.max` on wasm32
+  # and `fmax` on aarch64; it gives the same results with every LLVM version
+  # the compiler builds with.
   @[Primitive(:simd)]
   def max(other : Float32x4) : Float32x4
   end
 
-  # Returns `self * multiplier + addend` in each lane, rounded once.
+  # Returns `self * multiplier + addend` in each lane, rounded once, as
+  # `Math.fma` does for one value.
   #
   # Targets with a fused multiply-add instruction (aarch64, x86_64 with FMA)
   # use it; other targets (wasm32 among them) compute the same single-rounding
   # result through the C library's `fmaf`, which is much slower. Write
   # `self * multiplier + addend` when two roundings are acceptable.
+  #
+  # A NaN result may carry a different sign bit on different targets (aarch64's
+  # `fmla` and wasm32's `fmaf` disagree), as IEEE 754 allows; every other result
+  # is the same everywhere.
   @[Primitive(:simd)]
-  def fused_multiply_add(multiplier : Float32x4, addend : Float32x4) : Float32x4
+  def fma(multiplier : Float32x4, addend : Float32x4) : Float32x4
   end
 
   # Returns the mask of the lanes where `self == other` (false for a NaN).
@@ -257,20 +270,26 @@ struct Float32x4
   end
 
   # Returns four lanes picked from the lanes of `self` (indices 0 to 3) followed
-  # by those of *other* (indices 4 to 7). The indices must be integer literals;
-  # the compiler rejects any other argument.
+  # by those of *other* (indices 4 to 7). It is named `shuffle_lanes`, not
+  # `shuffle`, because `Array#shuffle` is a random permutation and this one is
+  # fixed.
+  #
+  # Each index must be an integer literal (such as `5`) from 0 to 7: the indices
+  # become the instruction's constant mask. A variable, a constant such as
+  # `LANE = 2` or an expression such as `1 &+ 1` is a compile error.
   #
   # ```
   # a = Float32x4.new(0, 1, 2, 3)
   # b = Float32x4.new(4, 5, 6, 7)
-  # a.shuffle(b, 0, 4, 1, 5) # => Float32x4(0.0, 4.0, 1.0, 5.0)
+  # a.shuffle_lanes(b, 0, 4, 1, 5) # => Float32x4(0.0, 4.0, 1.0, 5.0)
   # ```
   @[Primitive(:simd)]
-  def shuffle(other : Float32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
+  def shuffle_lanes(other : Float32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
   end
 
-  # Returns four lanes of `self` picked by the indices 0 to 3, which must be
-  # integer literals.
+  # Returns four lanes of `self` picked by the indices, each an integer literal
+  # from 0 to 3. A variable, a constant or an expression is a compile error, as
+  # for `#shuffle_lanes`.
   #
   # ```
   # Float32x4.new(0, 1, 2, 3).swizzle(3, 3, 0, 1) # => Float32x4(3.0, 3.0, 0.0, 1.0)
@@ -283,14 +302,14 @@ struct Float32x4
   # `self[0], other[0], self[1], other[1]`.
   @[AlwaysInline]
   def interleave_low(other : Float32x4) : Float32x4
-    shuffle(other, 0, 4, 1, 5)
+    shuffle_lanes(other, 0, 4, 1, 5)
   end
 
   # Returns lanes 2 and 3 of `self` and *other*, interleaved:
   # `self[2], other[2], self[3], other[3]`.
   @[AlwaysInline]
   def interleave_high(other : Float32x4) : Float32x4
-    shuffle(other, 2, 6, 3, 7)
+    shuffle_lanes(other, 2, 6, 3, 7)
   end
 
   # Returns the bits of each lane as an `Int32x4`, unchanged.
@@ -304,7 +323,11 @@ struct Float32x4
     lanes_equal(other).all_true?
   end
 
-  def hash(hasher)
+  # Mixes the four lanes, in order, into *hasher*. Lanes that compare equal with
+  # `#==` mix in the same way. *hasher* is a `Crystal::Hasher`; the parameter
+  # keeps no type restriction because it implements the unrestricted abstract
+  # `Object#hash(hasher)`.
+  def hash(hasher) : Crystal::Hasher
     LANE_COUNT.times { |lane| hasher = unsafe_fetch(lane).hash(hasher) }
     hasher
   end

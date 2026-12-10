@@ -160,7 +160,7 @@ describe Float32x4 do
     end
   end
 
-  describe "#fused_multiply_add" do
+  describe "#fma" do
     it "rounds once" do
       # 1 + 2^-23 squared is 1 + 2^-22 + 2^-46; the separate product rounds the
       # last term away, the fused one keeps it in the difference.
@@ -168,12 +168,12 @@ describe Float32x4 do
       product = x * x
       a = Float32x4.splat(runtime_value(x))
       c = Float32x4.splat(runtime_value(-product))
-      a.fused_multiply_add(a, c)[0].should eq(2.0_f32 ** -46)
+      a.fma(a, c)[0].should eq(2.0_f32 ** -46)
       (a * a + c)[0].should eq(0.0_f32)
     end
 
     it "propagates NaN and infinities" do
-      result = Float32x4.new(INF, 0.0_f32, NAN, 2.0_f32).fused_multiply_add(
+      result = Float32x4.new(INF, 0.0_f32, NAN, 2.0_f32).fma(
         Float32x4.new(0.0_f32, INF, 1.0_f32, 3.0_f32), Float32x4.new(1.0_f32, 1.0_f32, 1.0_f32, NEG_ZERO))
       result[0].nan?.should be_true
       result[1].nan?.should be_true
@@ -182,7 +182,7 @@ describe Float32x4 do
     end
 
     it "keeps the sign of an exact zero sum" do
-      result = Float32x4.splat(runtime_value(NEG_ZERO)).fused_multiply_add(Float32x4.splat(1.0_f32), Float32x4.splat(NEG_ZERO))
+      result = Float32x4.splat(runtime_value(NEG_ZERO)).fma(Float32x4.splat(1.0_f32), Float32x4.splat(NEG_ZERO))
       bits_of(result).should eq(bits_of([NEG_ZERO, NEG_ZERO, NEG_ZERO, NEG_ZERO]))
     end
   end
@@ -232,13 +232,13 @@ describe Float32x4 do
     end
   end
 
-  describe "#shuffle and #swizzle" do
+  describe "#shuffle_lanes and #swizzle" do
     a = Float32x4.new(0.0_f32, 1.0_f32, 2.0_f32, 3.0_f32)
     b = Float32x4.new(4.0_f32, 5.0_f32, 6.0_f32, 7.0_f32)
 
     it "pick lanes from both vectors in the order given" do
-      lanes_of(a.shuffle(b, 0, 4, 1, 5)).should eq([0.0_f32, 4.0_f32, 1.0_f32, 5.0_f32])
-      lanes_of(a.shuffle(b, 7, 6, 3, 0)).should eq([7.0_f32, 6.0_f32, 3.0_f32, 0.0_f32])
+      lanes_of(a.shuffle_lanes(b, 0, 4, 1, 5)).should eq([0.0_f32, 4.0_f32, 1.0_f32, 5.0_f32])
+      lanes_of(a.shuffle_lanes(b, 7, 6, 3, 0)).should eq([7.0_f32, 6.0_f32, 3.0_f32, 0.0_f32])
     end
 
     it "pick lanes of one vector, repeating them" do

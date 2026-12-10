@@ -286,12 +286,14 @@ class Crystal::Type
     when NilType
       false
     when SimdVectorType
-      # The C ABI lowering has no rule for vector arguments yet.
+      # No SIMD vector crosses the C boundary by value: the C ABI lowering has
+      # no rule for vector arguments. A pointer to one is fine (see below).
       false
     when PrimitiveType, NoReturnType, VoidType, TypeDefType, EnumType
       true
     when PointerInstanceType
-      self.element_type.allowed_in_lib?
+      element_type = self.element_type
+      element_type.is_a?(SimdVectorType) || element_type.allowed_in_lib?
     when TupleInstanceType
       self.tuple_types.all? &.allowed_in_lib?
     when NamedTupleInstanceType
@@ -306,6 +308,31 @@ class Crystal::Type
       self.element_type.allowed_in_lib?
     else
       self.extern?
+    end
+  end
+
+  # Returns the SIMD vector type this type would pass across the C boundary by
+  # value, if any: the type itself, a tuple member, or a proc argument or
+  # return type. A pointer passes only an address, so it returns `nil`.
+  def simd_vector_by_value : SimdVectorType?
+    case self
+    when SimdVectorType
+      self
+    when TupleInstanceType
+      self.tuple_types.each { |tuple_type| tuple_type.simd_vector_by_value.try { |vector| return vector } }
+      nil
+    when NamedTupleInstanceType
+      self.entries.each { |entry| entry.type.simd_vector_by_value.try { |vector| return vector } }
+      nil
+    when NilableProcType
+      self.proc_type.simd_vector_by_value
+    when ProcInstanceType
+      self.arg_types.each { |arg_type| arg_type.simd_vector_by_value.try { |vector| return vector } }
+      self.return_type.simd_vector_by_value
+    when StaticArrayInstanceType
+      self.element_type.simd_vector_by_value
+    else
+      nil
     end
   end
 

@@ -73,7 +73,7 @@ private SIMD_DECLARATIONS = <<-CRYSTAL
     end
 
     @[Primitive(:simd)]
-    def fused_multiply_add(multiplier : Float32x4, addend : Float32x4) : Float32x4
+    def fma(multiplier : Float32x4, addend : Float32x4) : Float32x4
     end
 
     @[Primitive(:simd)]
@@ -85,7 +85,7 @@ private SIMD_DECLARATIONS = <<-CRYSTAL
     end
 
     @[Primitive(:simd)]
-    def shuffle(other : Float32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
+    def shuffle_lanes(other : Float32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
     end
 
     @[Primitive(:simd)]
@@ -127,11 +127,19 @@ private SIMD_DECLARATIONS = <<-CRYSTAL
     end
 
     @[Primitive(:simd)]
-    def select(if_true : Float32x4, if_false : Float32x4) : Float32x4
+    def select_lanes(if_true : Float32x4, if_false : Float32x4) : Float32x4
     end
 
     @[Primitive(:simd)]
     def to_f32 : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def shuffle_lanes(other : Int32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def swizzle(index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Int32x4
     end
   end
   CRYSTAL
@@ -164,17 +172,37 @@ describe "Code gen: SIMD vector types" do
     end
   end
 
-  it "lowers min, max, abs, sqrt and fused multiply-add to vector intrinsics" do
+  it "lowers abs, sqrt, fma and integer min to vector intrinsics" do
     ir = simd_ir(<<-CRYSTAL)
       a = Float32x4.splat(2.0_f32)
-      b = a.min(a).max(a).abs.sqrt.fused_multiply_add(a, a)
+      b = a.abs.sqrt.fma(a, a)
       i = Int32x4.new(1, 2, 3, 4)
       j = i.min(i)
       CRYSTAL
-    ["@llvm.minimum.v4f32", "@llvm.maximum.v4f32", "@llvm.fabs.v4f32", "@llvm.sqrt.v4f32",
-     "@llvm.fma.v4f32", "@llvm.smin.v4i32"].each do |intrinsic|
+    ["@llvm.fabs.v4f32", "@llvm.sqrt.v4f32", "@llvm.fma.v4f32", "@llvm.smin.v4i32"].each do |intrinsic|
       ir.should contain(intrinsic)
     end
+  end
+
+  it "lowers float min and max to llvm.minimum/maximum from LLVM 19, and to compares and selects before it" do
+    ir = simd_ir(<<-CRYSTAL)
+      def limit(a : Float32x4, b : Float32x4)
+        a.min(b).max(b)
+      end
+
+      limit(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
+      CRYSTAL
+    {% if LibLLVM::IS_LT_190 %}
+      ir.should_not contain("@llvm.minimum")
+      ir.should_not contain("@llvm.maximum")
+      ["fcmp olt <4 x float>", "fcmp ogt <4 x float>", "fcmp oeq <4 x float>", "fcmp uno <4 x float>",
+       "or <4 x i32>", "and <4 x i32>"].each do |instruction|
+        ir.should contain(instruction)
+      end
+    {% else %}
+      ir.should contain("@llvm.minimum.v4f32")
+      ir.should contain("@llvm.maximum.v4f32")
+    {% end %}
   end
 
   it "lowers comparisons to a vector compare widened to a lane mask, and select to a vector select" do
@@ -183,7 +211,7 @@ describe "Code gen: SIMD vector types" do
         mask = a.lanes_less_than(b)
         other = a.lanes_not_equal(b)
         greater = i.lanes_greater_than(j)
-        mask.select(a, b)
+        mask.select_lanes(a, b)
       end
 
       compare(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32), Int32x4.new(1, 2, 3, 4), Int32x4.new(4, 3, 2, 1))
@@ -198,7 +226,7 @@ describe "Code gen: SIMD vector types" do
   it "lowers shuffles and swizzles to shufflevector with a constant mask" do
     ir = simd_ir(<<-CRYSTAL)
       def rearrange(a : Float32x4, b : Float32x4)
-        a.shuffle(b, 0, 4, 1, 5).swizzle(3, 2, 1, 0)
+        a.shuffle_lanes(b, 0, 4, 1, 5).swizzle(3, 2, 1, 0)
       end
 
       rearrange(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
@@ -248,7 +276,7 @@ describe "Code gen: SIMD vector types" do
     run(<<-CRYSTAL).to_i.should eq(3513)
       #{SIMD_DECLARATIONS}
       a = Int32x4.new(0, 1, 2, 3)
-      b = a.to_f32.shuffle(Float32x4.splat(5.0_f32), 2, 4, 1, 3)
+      b = a.to_f32.shuffle_lanes(Float32x4.splat(5.0_f32), 2, 4, 1, 3)
       (b.unsafe_fetch(0) * 1000 + b.unsafe_fetch(1) * 100 + b.unsafe_fetch(2) * 10 + b.unsafe_fetch(3) * 1 + 1000).to_i!
       CRYSTAL
   end
@@ -258,56 +286,143 @@ describe "Code gen: SIMD vector types" do
       #{SIMD_DECLARATIONS}
       a = Float32x4.new(1.0_f32, 5.0_f32, 3.0_f32, 7.0_f32)
       limit = Float32x4.splat(4.0_f32)
-      chosen = a.lanes_less_than(limit).select(Float32x4.splat(10.0_f32), Float32x4.splat(0.0_f32))
+      chosen = a.lanes_less_than(limit).select_lanes(Float32x4.splat(10.0_f32), Float32x4.splat(0.0_f32))
       chosen.unsafe_fetch(0) + chosen.unsafe_fetch(1) + chosen.unsafe_fetch(2) + chosen.unsafe_fetch(3) + 10.0_f32
       CRYSTAL
   end
 
-  it "rejects a lane index that is not an integer literal" do
-    expect_raises(Crystal::TypeException, "lane index must be an integer literal") do
-      codegen(<<-CRYSTAL)
+  describe "lane indices (checked during semantic analysis, so a type-only build refuses them too)" do
+    it "refuses a variable" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
         #{SIMD_DECLARATIONS}
         index = 1
         Float32x4.splat(1.0_f32).swizzle(0, index, 2, 3)
         CRYSTAL
     end
-  end
 
-  it "accepts lane index 7 in a shuffle and rejects 8" do
-    simd_ir(<<-CRYSTAL).should contain("<i32 7, i32 0, i32 0, i32 0>")
-      def last_lane(a : Float32x4, b : Float32x4)
-        a.shuffle(b, 7, 0, 0, 0)
-      end
+    it "refuses a constant" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
+        #{SIMD_DECLARATIONS}
+        LANE = 2
+        Float32x4.splat(1.0_f32).swizzle(LANE, 0, 0, 0)
+        CRYSTAL
+    end
 
-      last_lane(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
-      CRYSTAL
-    expect_raises(Crystal::TypeException, "lane index 8 out of range (0...8)") do
-      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).shuffle(Float32x4.splat(2.0_f32), 8, 0, 0, 0)")
+    it "refuses a constant expression" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3", inject_primitives: true
+        #{SIMD_DECLARATIONS}
+        Float32x4.splat(1.0_f32).shuffle_lanes(Float32x4.splat(2.0_f32), 1 &+ 1, 0, 0, 0)
+        CRYSTAL
+    end
+
+    it "refuses a parameter forwarded by a method" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
+        #{SIMD_DECLARATIONS}
+        def pick(vector : Float32x4, lane : Int32)
+          vector.swizzle(lane, lane, lane, lane)
+        end
+
+        pick(Float32x4.splat(1.0_f32), 0)
+        CRYSTAL
+    end
+
+    it "refuses a proc pointer, whose indices are not literals" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
+        #{SIMD_DECLARATIONS}
+        vector = Float32x4.splat(1.0_f32)
+        ->vector.swizzle(Int32, Int32, Int32, Int32)
+        CRYSTAL
+    end
+
+    it "accepts Float32x4#shuffle_lanes indices 0 and 7 and refuses -1 and 8" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 7, i32 0, i32 0, i32 0>")
+        def last_lane(a : Float32x4, b : Float32x4)
+          a.shuffle_lanes(b, 7, 0, 0, 0)
+        end
+
+        last_lane(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
+        CRYSTAL
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).shuffle_lanes(Float32x4.splat(2.0_f32), 8, 0, 0, 0)",
+        "lane index 8 out of range (0...8)"
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).shuffle_lanes(Float32x4.splat(2.0_f32), 0, 0, 0, -1)",
+        "lane index -1 out of range (0...8)"
+    end
+
+    it "accepts Float32x4#swizzle indices 0 and 3 and refuses -1 and 4" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 3, i32 0, i32 3, i32 0>")
+        def last_lane(a : Float32x4)
+          a.swizzle(3, 0, 3, 0)
+        end
+
+        last_lane(Float32x4.splat(1.0_f32))
+        CRYSTAL
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(4, 0, 0, 0)", "lane index 4 out of range (0...4)"
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(-1, 0, 0, 0)", "lane index -1 out of range (0...4)"
+    end
+
+    it "accepts Int32x4#shuffle_lanes indices 0 and 7 and refuses -1 and 8" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 0, i32 7, i32 0, i32 7>")
+        def mix(a : Int32x4, b : Int32x4)
+          a.shuffle_lanes(b, 0, 7, 0, 7)
+        end
+
+        mix(Int32x4.new(1, 2, 3, 4), Int32x4.new(5, 6, 7, 8))
+        CRYSTAL
+      assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).shuffle_lanes(Int32x4.new(1, 2, 3, 4), 8, 0, 0, 0)",
+        "lane index 8 out of range (0...8)"
+      assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).shuffle_lanes(Int32x4.new(1, 2, 3, 4), -1, 0, 0, 0)",
+        "lane index -1 out of range (0...8)"
+    end
+
+    it "accepts Int32x4#swizzle indices 0 and 3 and refuses -1 and 4" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 0, i32 3, i32 3, i32 0>")
+        def turn(a : Int32x4)
+          a.swizzle(0, 3, 3, 0)
+        end
+
+        turn(Int32x4.new(1, 2, 3, 4))
+        CRYSTAL
+      assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).swizzle(0, 0, 0, 4)", "lane index 4 out of range (0...4)"
+      assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).swizzle(0, -1, 0, 0)", "lane index -1 out of range (0...4)"
     end
   end
 
-  it "accepts lane index 3 in a swizzle and rejects 4 and -1" do
-    simd_ir(<<-CRYSTAL).should contain("<i32 3, i32 3, i32 3, i32 3>")
-      def last_lane(a : Float32x4)
-        a.swizzle(3, 3, 3, 3)
-      end
+  describe "lib declarations (no SIMD vector crosses the C boundary by value)" do
+    by_value_message = "Float32x4 cannot cross the C boundary by value"
 
-      last_lane(Float32x4.splat(1.0_f32))
-      CRYSTAL
-    expect_raises(Crystal::TypeException, "lane index 4 out of range (0...4)") do
-      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(4, 0, 0, 0)")
+    it "refuses a fun parameter" do
+      assert_error "lib LibProbe\n  fun probe(value : Float32x4) : Int32\nend", by_value_message
     end
-    expect_raises(Crystal::TypeException, "lane index -1 out of range (0...4)") do
-      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(-1, 0, 0, 0)")
-    end
-  end
 
-  it "refuses a vector type in a lib declaration, which has no C ABI lowering" do
-    assert_error <<-CRYSTAL, "allowed in lib declarations, not Float32x4"
-      lib LibProbe
-        fun probe_vector(value : Float32x4) : Float32x4
-      end
-      CRYSTAL
+    it "refuses a fun return type" do
+      assert_error "lib LibProbe\n  fun probe : Float32x4\nend", by_value_message
+    end
+
+    it "refuses a struct field" do
+      assert_error "lib LibProbe\n  struct Holder\n    value : Float32x4\n  end\nend", by_value_message
+    end
+
+    it "refuses a union field" do
+      assert_error "lib LibProbe\n  union Holder\n    value : Float32x4\n  end\nend", by_value_message
+    end
+
+    it "refuses a callback that takes or returns a vector" do
+      assert_error "lib LibProbe\n  fun probe(callback : Float32x4 -> Int32) : Int32\nend", by_value_message
+      assert_error "lib LibProbe\n  fun probe(callback : Int32 -> Float32x4) : Int32\nend", by_value_message
+    end
+
+    it "accepts a pointer to a vector as a parameter, a return type and a field" do
+      assert_no_errors <<-CRYSTAL
+        lib LibProbe
+          struct Holder
+            values : Float32x4*
+          end
+
+          fun probe(values : Float32x4*, count : Int32) : Float32x4*
+          fun probe_callback(callback : Float32x4* -> Int32) : Int32
+        end
+        CRYSTAL
+    end
   end
 
   it "gives the vector types the size and alignment of a 128-bit register" do
