@@ -1,0 +1,192 @@
+require "./codegen"
+
+# Code generation for the `:simd` primitive: the operations of the SIMD vector
+# types (`Float32x4`, `Int32x4`), each lowered to one LLVM vector instruction or
+# vector intrinsic. The method name selects the operation, as it does for
+# `:binary`. On a target without vector registers LLVM's legalizer splits each
+# instruction into scalar ones, so the result is the same everywhere.
+class Crystal::CodeGenVisitor
+  def codegen_primitive_simd(call, node, target_def, call_args)
+    owner = target_def.owner
+    if owner.is_a?(SimdVectorType)
+      codegen_simd_instance_method(call, target_def, owner, call_args)
+    elsif owner.is_a?(MetaclassType) && (vector_type = owner.instance_type).is_a?(SimdVectorType)
+      codegen_simd_class_method(call, target_def, vector_type, call_args)
+    else
+      raise "BUG: the :simd primitive is only for SIMD vector types, not #{owner}"
+    end
+  end
+
+  # Class methods: *call_args* may start with the metaclass, so the arguments
+  # proper are the last ones.
+  private def codegen_simd_class_method(call, target_def, vector_type, call_args)
+    llvm_vector_type = llvm_type(vector_type)
+    arguments = call_args.last(target_def.args.size)
+
+    case target_def.name
+    when "new"
+      vector = llvm_vector_type.undef
+      vector_type.lane_count.times do |lane|
+        vector = builder.insert_element(vector, arguments[lane], int32(lane))
+      end
+      vector
+    when "splat"
+      codegen_simd_splat(llvm_vector_type, vector_type, arguments[0])
+    when "load"
+      codegen_simd_load(llvm_vector_type, arguments[0], vector_type.element_type.bytes)
+    when "load_aligned"
+      codegen_simd_load(llvm_vector_type, arguments[0], vector_type.bytes)
+    when "from_bits"
+      builder.bit_cast arguments[0], llvm_vector_type
+    else
+      raise "BUG: unhandled SIMD class method #{vector_type}.#{target_def.name}"
+    end
+  end
+
+  private def codegen_simd_instance_method(call, target_def, vector_type, call_args)
+    float_lanes = vector_type.element_type.is_a?(FloatType)
+    receiver = call_args[0]
+
+    case target_def.name
+    when "unsafe_fetch"
+      builder.extract_element(receiver, call_args[1])
+    when "store"
+      codegen_simd_store(receiver, call_args[1], vector_type.element_type.bytes)
+    when "store_aligned"
+      codegen_simd_store(receiver, call_args[1], vector_type.bytes)
+    when "shuffle"
+      codegen_simd_shuffle(call, target_def, vector_type, receiver, call_args[1], call_args[2..])
+    when "swizzle"
+      codegen_simd_shuffle(call, target_def, vector_type, receiver, receiver, call_args[1..])
+    when "to_bits"
+      builder.bit_cast receiver, llvm_type(target_def.type)
+    when "to_f32"
+      builder.si2fp receiver, llvm_type(target_def.type)
+    when "-"
+      return builder.fneg(receiver) if call_args.size == 1
+      codegen_simd_binary(target_def.name, float_lanes, receiver, call_args[1])
+    when "~"
+      builder.not receiver
+    when "+", "*", "/", "&+", "&-", "&*", "&", "|", "^"
+      codegen_simd_binary(target_def.name, float_lanes, receiver, call_args[1])
+    when "lanes_equal", "lanes_not_equal", "lanes_less_than", "lanes_less_or_equal",
+         "lanes_greater_than", "lanes_greater_or_equal"
+      codegen_simd_compare(target_def.name, float_lanes, receiver, call_args[1], llvm_type(target_def.type))
+    when "min", "max"
+      intrinsic = float_lanes ? "llvm.#{target_def.name}imum" : "llvm.s#{target_def.name}"
+      codegen_simd_intrinsic(intrinsic, vector_type, [receiver, call_args[1]])
+    when "abs"
+      codegen_simd_intrinsic("llvm.fabs", vector_type, [receiver])
+    when "sqrt"
+      codegen_simd_intrinsic("llvm.sqrt", vector_type, [receiver])
+    when "fused_multiply_add"
+      codegen_simd_intrinsic("llvm.fma", vector_type, [receiver, call_args[1], call_args[2]])
+    when "select"
+      if_true = call_args[1]
+      condition = builder.icmp LLVM::IntPredicate::NE, receiver, llvm_type(vector_type).null
+      builder.select condition, if_true, call_args[2]
+    else
+      raise "BUG: unhandled SIMD method #{vector_type}##{target_def.name}"
+    end
+  end
+
+  private def codegen_simd_splat(llvm_vector_type, vector_type, scalar)
+    first_lane = builder.insert_element(llvm_vector_type.undef, scalar, int32(0))
+    lane_zero_mask = LLVM::Type.const_vector(Array.new(vector_type.lane_count) { int32(0) })
+    builder.shuffle_vector(first_lane, llvm_vector_type.undef, lane_zero_mask)
+  end
+
+  private def codegen_simd_load(llvm_vector_type, pointer, alignment)
+    value = builder.load(llvm_vector_type, pointer)
+    value.alignment = alignment
+    value
+  end
+
+  private def codegen_simd_store(vector, pointer, alignment)
+    builder.store(vector, pointer).alignment = alignment
+    llvm_nil
+  end
+
+  # Lane *n* of the result is lane *n* of the receiver followed by *right*
+  # (indices `0...lane_count` pick from the receiver, `lane_count...2 * lane_count`
+  # from *right*). Every index must be an integer literal, so the mask is known
+  # when the code is generated.
+  private def codegen_simd_shuffle(call, target_def, vector_type, left, right, index_args)
+    unless call
+      target_def.raise "#{target_def.name} needs integer literal lane indices, so it can only be called directly"
+    end
+
+    index_limit = target_def.name == "swizzle" ? vector_type.lane_count : 2 * vector_type.lane_count
+    first_index_arg = call.args.size - index_args.size
+    mask = index_args.map_with_index do |index_arg, position|
+      index_node = call.args[first_index_arg + position]
+      index_node.raise "lane index must be an integer literal" unless index_arg.constant?
+
+      index = index_arg.const_int_get_sext_value
+      unless 0 <= index < index_limit
+        index_node.raise "lane index #{index} out of range (0...#{index_limit})"
+      end
+      int32(index)
+    end
+    builder.shuffle_vector(left, right, LLVM::Type.const_vector(mask))
+  end
+
+  private def codegen_simd_binary(op, float_lanes, left, right)
+    if float_lanes
+      case op
+      when "+" then builder.fadd left, right
+      when "-" then builder.fsub left, right
+      when "*" then builder.fmul left, right
+      when "/" then builder.fdiv left, right
+      else          raise "BUG: unhandled float SIMD operator #{op}"
+      end
+    else
+      case op
+      when "&+" then builder.add left, right
+      when "&-" then builder.sub left, right
+      when "&*" then builder.mul left, right
+      when "&"  then builder.and left, right
+      when "|"  then builder.or left, right
+      when "^"  then builder.xor left, right
+      else           raise "BUG: unhandled integer SIMD operator #{op}"
+      end
+    end
+  end
+
+  # A lane-wise comparison, widened to a mask of the same lane width: every bit
+  # set where the comparison holds, none where it does not.
+  private def codegen_simd_compare(op, float_lanes, left, right, mask_type)
+    lanes = if float_lanes
+              predicate = case op
+                          when "lanes_equal"         then LLVM::RealPredicate::OEQ
+                          when "lanes_not_equal"     then LLVM::RealPredicate::UNE
+                          when "lanes_less_than"     then LLVM::RealPredicate::OLT
+                          when "lanes_less_or_equal" then LLVM::RealPredicate::OLE
+                          when "lanes_greater_than"  then LLVM::RealPredicate::OGT
+                          else                            LLVM::RealPredicate::OGE
+                          end
+              builder.fcmp predicate, left, right
+            else
+              predicate = case op
+                          when "lanes_equal"         then LLVM::IntPredicate::EQ
+                          when "lanes_not_equal"     then LLVM::IntPredicate::NE
+                          when "lanes_less_than"     then LLVM::IntPredicate::SLT
+                          when "lanes_less_or_equal" then LLVM::IntPredicate::SLE
+                          when "lanes_greater_than"  then LLVM::IntPredicate::SGT
+                          else                            LLVM::IntPredicate::SGE
+                          end
+              builder.icmp predicate, left, right
+            end
+    builder.sext lanes, mask_type
+  end
+
+  private def codegen_simd_intrinsic(name, vector_type, args)
+    llvm_vector_type = llvm_type(vector_type)
+    element_suffix = vector_type.element_type.is_a?(FloatType) ? "f" : "i"
+    full_name = "#{name}.v#{vector_type.lane_count}#{element_suffix}#{8 * vector_type.element_type.bytes}"
+    intrinsic = fetch_typed_fun(@llvm_mod, full_name) do
+      LLVM::Type.function(Array.new(args.size, llvm_vector_type), llvm_vector_type)
+    end
+    call intrinsic, args
+  end
+end

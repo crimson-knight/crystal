@@ -1475,6 +1475,18 @@ module Crystal
     end
   end
 
+  # A fixed-width SIMD vector: *lane_count* lanes of *element_type* held as one
+  # value, lowered to an LLVM vector (`Float32x4` is `<4 x float>`, `Int32x4` is
+  # `<4 x i32>`). Its operations are the `:simd` primitive.
+  class SimdVectorType < PrimitiveType
+    getter element_type : IntegerType | FloatType
+    getter lane_count : Int32
+
+    def initialize(program, namespace, name, superclass, @element_type : IntegerType | FloatType, @lane_count : Int32)
+      super(program, namespace, name, superclass, element_type.bytes * lane_count)
+    end
+  end
+
   class SymbolType < PrimitiveType
   end
 

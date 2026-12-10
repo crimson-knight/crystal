@@ -658,7 +658,7 @@ module Crystal
       private def describe_members(type : Type, hasher : Hasher, & : Type, Bool ->) : Bool
         yield_member = ->(member : Type) { }
         case type
-        when NilType, BoolType, CharType, IntegerType, FloatType, SymbolType, NoReturnType, VoidType, LibType
+        when NilType, BoolType, CharType, IntegerType, FloatType, SimdVectorType, SymbolType, NoReturnType, VoidType, LibType
           # The name says everything.
         when PointerInstanceType
           yield type.element_type, true

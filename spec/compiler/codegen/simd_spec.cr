@@ -1,0 +1,316 @@
+require "../../spec_helper"
+
+# The primitive methods these specs call, as `src/float32x4.cr` and
+# `src/int32x4.cr` declare them, so each spec runs without the prelude.
+private SIMD_DECLARATIONS = <<-CRYSTAL
+  struct Float32x4
+    @[Primitive(:simd)]
+    def self.new(lane0 : Float32, lane1 : Float32, lane2 : Float32, lane3 : Float32) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def self.splat(value : Float32) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def self.load(pointer : Pointer(Float32)) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def self.load_aligned(pointer : Pointer(Float32)) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def self.from_bits(bits : Int32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def store(pointer : Pointer(Float32)) : Nil
+    end
+
+    @[Primitive(:simd)]
+    def store_aligned(pointer : Pointer(Float32)) : Nil
+    end
+
+    @[Primitive(:simd)]
+    def unsafe_fetch(index : Int32) : Float32
+    end
+
+    @[Primitive(:simd)]
+    def +(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def -(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def *(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def /(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def - : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def abs : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def sqrt : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def min(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def max(other : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def fused_multiply_add(multiplier : Float32x4, addend : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def lanes_less_than(other : Float32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def lanes_not_equal(other : Float32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def shuffle(other : Float32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def swizzle(index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def to_bits : Int32x4
+    end
+  end
+
+  struct Int32x4
+    @[Primitive(:simd)]
+    def self.new(lane0 : Int32, lane1 : Int32, lane2 : Int32, lane3 : Int32) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def unsafe_fetch(index : Int32) : Int32
+    end
+
+    @[Primitive(:simd)]
+    def &+(other : Int32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def &(other : Int32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def ~ : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def min(other : Int32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def lanes_greater_than(other : Int32x4) : Int32x4
+    end
+
+    @[Primitive(:simd)]
+    def select(if_true : Float32x4, if_false : Float32x4) : Float32x4
+    end
+
+    @[Primitive(:simd)]
+    def to_f32 : Float32x4
+    end
+  end
+  CRYSTAL
+
+private def simd_ir(body : String) : String
+  codegen("#{SIMD_DECLARATIONS}\n#{body}").to_s
+end
+
+describe "Code gen: SIMD vector types" do
+  it "lowers Float32x4 to <4 x float> and Int32x4 to <4 x i32>" do
+    ir = simd_ir(<<-CRYSTAL)
+      a = Float32x4.splat(1.5_f32)
+      b = Int32x4.new(1, 2, 3, 4)
+      CRYSTAL
+    ir.should contain("<4 x float>")
+    ir.should contain("<4 x i32>")
+  end
+
+  it "lowers arithmetic to one vector instruction each" do
+    ir = simd_ir(<<-CRYSTAL)
+      a = Float32x4.splat(2.0_f32)
+      b = Float32x4.new(1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32)
+      c = -(a + b - a * b / a)
+      i = Int32x4.new(1, 2, 3, 4)
+      j = ~(i &+ i) & i
+      CRYSTAL
+    ["fadd <4 x float>", "fsub <4 x float>", "fmul <4 x float>", "fdiv <4 x float>", "fneg <4 x float>",
+     "add <4 x i32>", "and <4 x i32>", "xor <4 x i32>"].each do |instruction|
+      ir.should contain(instruction)
+    end
+  end
+
+  it "lowers min, max, abs, sqrt and fused multiply-add to vector intrinsics" do
+    ir = simd_ir(<<-CRYSTAL)
+      a = Float32x4.splat(2.0_f32)
+      b = a.min(a).max(a).abs.sqrt.fused_multiply_add(a, a)
+      i = Int32x4.new(1, 2, 3, 4)
+      j = i.min(i)
+      CRYSTAL
+    ["@llvm.minimum.v4f32", "@llvm.maximum.v4f32", "@llvm.fabs.v4f32", "@llvm.sqrt.v4f32",
+     "@llvm.fma.v4f32", "@llvm.smin.v4i32"].each do |intrinsic|
+      ir.should contain(intrinsic)
+    end
+  end
+
+  it "lowers comparisons to a vector compare widened to a lane mask, and select to a vector select" do
+    ir = simd_ir(<<-CRYSTAL)
+      def compare(a : Float32x4, b : Float32x4, i : Int32x4, j : Int32x4)
+        mask = a.lanes_less_than(b)
+        other = a.lanes_not_equal(b)
+        greater = i.lanes_greater_than(j)
+        mask.select(a, b)
+      end
+
+      compare(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32), Int32x4.new(1, 2, 3, 4), Int32x4.new(4, 3, 2, 1))
+      CRYSTAL
+    ir.should contain("fcmp olt <4 x float>")
+    ir.should contain("fcmp une <4 x float>")
+    ir.should contain("icmp sgt <4 x i32>")
+    ir.should contain("sext <4 x i1>")
+    ir.should contain("select <4 x i1>")
+  end
+
+  it "lowers shuffles and swizzles to shufflevector with a constant mask" do
+    ir = simd_ir(<<-CRYSTAL)
+      def rearrange(a : Float32x4, b : Float32x4)
+        a.shuffle(b, 0, 4, 1, 5).swizzle(3, 2, 1, 0)
+      end
+
+      rearrange(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
+      CRYSTAL
+    ir.should contain("<4 x i32> <i32 0, i32 4, i32 1, i32 5>")
+    ir.should contain("<4 x i32> <i32 3, i32 2, i32 1, i32 0>")
+  end
+
+  it "lowers loads and stores with the alignment each one promises" do
+    ir = simd_ir(<<-CRYSTAL)
+      data = uninitialized StaticArray(Float32, 8)
+      pointer = pointerof(data).as(Pointer(Float32))
+      a = Float32x4.load(pointer)
+      b = Float32x4.load_aligned(pointer)
+      a.store(pointer)
+      b.store_aligned(pointer)
+      CRYSTAL
+    ir.should match(/load <4 x float>, ptr %\S+, align 4/)
+    ir.should match(/load <4 x float>, ptr %\S+, align 16/)
+    ir.should match(/store <4 x float> %\S+, ptr %\S+, align 4/)
+    ir.should match(/store <4 x float> %\S+, ptr %\S+, align 16/)
+  end
+
+  it "lowers bit casts and integer conversion" do
+    ir = simd_ir(<<-CRYSTAL)
+      def convert(a : Float32x4, i : Int32x4)
+        back = Float32x4.from_bits(a.to_bits)
+        i.to_f32
+      end
+
+      convert(Float32x4.splat(2.0_f32), Int32x4.new(1, 2, 3, 4))
+      CRYSTAL
+    ir.should contain("bitcast <4 x float>")
+    ir.should contain("sitofp <4 x i32>")
+  end
+
+  it "runs vector arithmetic and lane reads" do
+    run(<<-CRYSTAL).to_f32.should eq(8.0_f32)
+      #{SIMD_DECLARATIONS}
+      a = Float32x4.new(1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32)
+      b = a.swizzle(3, 2, 1, 0) * Float32x4.splat(2.0_f32)
+      b.unsafe_fetch(0)
+      CRYSTAL
+  end
+
+  it "runs shuffles in lane order" do
+    run(<<-CRYSTAL).to_i.should eq(3513)
+      #{SIMD_DECLARATIONS}
+      a = Int32x4.new(0, 1, 2, 3)
+      b = a.to_f32.shuffle(Float32x4.splat(5.0_f32), 2, 4, 1, 3)
+      (b.unsafe_fetch(0) * 1000 + b.unsafe_fetch(1) * 100 + b.unsafe_fetch(2) * 10 + b.unsafe_fetch(3) * 1 + 1000).to_i!
+      CRYSTAL
+  end
+
+  it "runs a select on a comparison mask" do
+    run(<<-CRYSTAL).to_f32.should eq(30.0_f32)
+      #{SIMD_DECLARATIONS}
+      a = Float32x4.new(1.0_f32, 5.0_f32, 3.0_f32, 7.0_f32)
+      limit = Float32x4.splat(4.0_f32)
+      chosen = a.lanes_less_than(limit).select(Float32x4.splat(10.0_f32), Float32x4.splat(0.0_f32))
+      chosen.unsafe_fetch(0) + chosen.unsafe_fetch(1) + chosen.unsafe_fetch(2) + chosen.unsafe_fetch(3) + 10.0_f32
+      CRYSTAL
+  end
+
+  it "rejects a lane index that is not an integer literal" do
+    expect_raises(Crystal::TypeException, "lane index must be an integer literal") do
+      codegen(<<-CRYSTAL)
+        #{SIMD_DECLARATIONS}
+        index = 1
+        Float32x4.splat(1.0_f32).swizzle(0, index, 2, 3)
+        CRYSTAL
+    end
+  end
+
+  it "accepts lane index 7 in a shuffle and rejects 8" do
+    simd_ir(<<-CRYSTAL).should contain("<i32 7, i32 0, i32 0, i32 0>")
+      def last_lane(a : Float32x4, b : Float32x4)
+        a.shuffle(b, 7, 0, 0, 0)
+      end
+
+      last_lane(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
+      CRYSTAL
+    expect_raises(Crystal::TypeException, "lane index 8 out of range (0...8)") do
+      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).shuffle(Float32x4.splat(2.0_f32), 8, 0, 0, 0)")
+    end
+  end
+
+  it "accepts lane index 3 in a swizzle and rejects 4 and -1" do
+    simd_ir(<<-CRYSTAL).should contain("<i32 3, i32 3, i32 3, i32 3>")
+      def last_lane(a : Float32x4)
+        a.swizzle(3, 3, 3, 3)
+      end
+
+      last_lane(Float32x4.splat(1.0_f32))
+      CRYSTAL
+    expect_raises(Crystal::TypeException, "lane index 4 out of range (0...4)") do
+      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(4, 0, 0, 0)")
+    end
+    expect_raises(Crystal::TypeException, "lane index -1 out of range (0...4)") do
+      codegen("#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(-1, 0, 0, 0)")
+    end
+  end
+
+  it "refuses a vector type in a lib declaration, which has no C ABI lowering" do
+    assert_error <<-CRYSTAL, "allowed in lib declarations, not Float32x4"
+      lib LibProbe
+        fun probe_vector(value : Float32x4) : Float32x4
+      end
+      CRYSTAL
+  end
+
+  it "gives the vector types the size and alignment of a 128-bit register" do
+    run("#{SIMD_DECLARATIONS}\nsizeof(Float32x4) &+ alignof(Int32x4)").to_i.should eq(32)
+  end
+end

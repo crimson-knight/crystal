@@ -285,6 +285,9 @@ class Crystal::Type
     case self
     when NilType
       false
+    when SimdVectorType
+      # The C ABI lowering has no rule for vector arguments yet.
+      false
     when PrimitiveType, NoReturnType, VoidType, TypeDefType, EnumType
       true
     when PointerInstanceType

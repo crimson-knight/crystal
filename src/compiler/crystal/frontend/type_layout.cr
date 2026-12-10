@@ -162,6 +162,10 @@ module Crystal
       type.bytes == 4 ? Info.scalar(4, 4) : Info.scalar(8, 8)
     end
 
+    private def compute(type : SimdVectorType) : Info
+      Info.scalar(type.bytes, type.bytes) # <N x T>, aligned to its own size
+    end
+
     private def compute(type : SymbolType) : Info
       Info.scalar(4, 4) # i32
     end
