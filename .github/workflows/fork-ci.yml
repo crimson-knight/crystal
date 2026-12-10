@@ -97,11 +97,12 @@ env:
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
-  # Spec files of the groups that skip macOS with `{% skip_file %}`. Every
-  # other file of a group must run at least one example on every platform
-  # (scripts/check_spec_group_files_ran.sh), and a file listed here must run
-  # none on macOS.
-  SPEC_FILES_SKIPPED_ON_MACOS: >-
+  # Spec files of the incremental group that skip macOS with
+  # `{% skip_file %}` (the release group has none). Every other file of a
+  # group must run every example its spec binary lists, on every platform
+  # (scripts/check_spec_group_files_ran.sh); a file listed here must have no
+  # example on macOS and must be one of the group's files.
+  INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
     spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
 
 jobs:
@@ -288,10 +289,12 @@ jobs:
           "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
           # Standard input is empty, as on a runner without a terminal: the specs'
           # compilers, build servers and programs never read the terminal.
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null"
           "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null"
           # A run that stops registering examples part way still exits 0, so
-          # every spec file the group built must show up in the report.
-          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_report.xml "${list_of_spec_files[@]}"
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -674,6 +677,7 @@ jobs:
         timeout-minutes: 50
         env:
           SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
         run: |
           set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
           shopt -s nullglob
@@ -699,10 +703,12 @@ jobs:
           bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
           # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
           # the specs that run .build/crystal themselves.
+          .build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null
           CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null
           # A run that stops registering examples part way still exits 0, so
-          # every spec file the group built must show up in the report.
-          SPEC_FILES_SKIPPED_HERE="$SPEC_FILES_SKIPPED_ON_MACOS" scripts/check_spec_group_files_ran.sh .build/fork_spec_report.xml "${list_of_spec_files[@]}"
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
