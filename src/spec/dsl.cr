@@ -214,9 +214,19 @@ module Spec
 
     def execute_examples
       log_setup
-      maybe_randomize
-      run_filters
+      filter_then_randomize_examples
       root_context.run
+    end
+
+    # :nodoc:
+    #
+    # Filters first, then shuffles what is left. A split filter (`SPEC_SPLIT`)
+    # therefore slices the examples in the order the spec files define them,
+    # which is the same in every slice, and each slice then runs its own
+    # examples in random order when `--order` asks for it.
+    def filter_then_randomize_examples
+      run_filters
+      maybe_randomize
     end
 
     def execute_list_tags
