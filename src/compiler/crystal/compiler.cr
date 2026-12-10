@@ -562,8 +562,11 @@ module Crystal
     # file, the hash record, the partition records) run in the order of the
     # build, on its critical path, instead of on a fiber of their own that the
     # build joins before it lets go of the cache directory (see
-    # `CheckpointWriter`). `CRYSTAL_CHECKPOINTS_INLINE=1` asks for it; the
-    # cache files are the same either way.
+    # `CheckpointWriter`). It also has each release partition gather the
+    # names the other partitions use on its own, as before, instead of
+    # reading the names every partition uses from one set.
+    # `CRYSTAL_CHECKPOINTS_INLINE=1` asks for it; the objects and the cache
+    # files are the same either way.
     property? checkpoints_inline : Bool = ENV["CRYSTAL_CHECKPOINTS_INLINE"]? == "1"
 
     # The writer of the cache files of the build running now (see
