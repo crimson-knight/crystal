@@ -20,9 +20,13 @@
 #     sends all Linux jobs back to GitHub's runners without a change to this
 #     file)
 #
-# The Studio runner's job-started hook makes the same check before any step
-# runs, so a pull request that edits this script or the workflow still cannot
-# run there.
+# The Studio runner's job-started hook (in the runner image, out of a job's
+# reach) makes the same check as the job's first step. The runner runs that
+# hook with the condition always(), so its exit status alone would only mark
+# the job failed while later always() steps still ran; on a refusal the hook
+# therefore kills the job's Runner.Worker (SIGKILL), and no later step starts.
+# A pull request that edits this script or the workflow still cannot run code
+# there.
 #
 # Argument: ARCH, aarch64 or x86_64 (anything else exits 2).
 # Inputs, from the workflow's github and vars contexts:
