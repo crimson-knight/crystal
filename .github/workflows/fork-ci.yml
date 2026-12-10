@@ -543,37 +543,6 @@ jobs:
           "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
           "$RUNNER_TEMP/in-image" '.build/simd_std_spec --verbose < /dev/null'
 
-  macos-compiler-slices:
-    name: Choose whether the macOS compiler slices run
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
-    outputs:
-      decision: ${{ steps.choose.outputs.decision }}
-    steps:
-      - name: Download Crystal source with its history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # The decision compares the pull request's merge base with its head.
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Test the decision on fixture histories
-        run: scripts/test/choose_macos_compiler_slices_test.sh
-
-      - name: Decide for this event
-        id: choose
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          decision="$(scripts/choose_macos_compiler_slices.sh)"
-          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
-
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
     runs-on: macos-26
@@ -788,6 +757,37 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  macos-compiler-slices:
+    name: Choose whether the macOS compiler slices run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      decision: ${{ steps.choose.outputs.decision }}
+    steps:
+      - name: Download Crystal source with its history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The decision compares the pull request's merge base with its head.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Test the decision on fixture histories
+        run: scripts/test/choose_macos_compiler_slices_test.sh
+
+      - name: Decide for this event
+        id: choose
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          decision="$(scripts/choose_macos_compiler_slices.sh)"
+          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
 
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
