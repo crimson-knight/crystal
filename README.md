@@ -1,5 +1,16 @@
 # Crystal
 
+## crystal-alpha
+
+This repository is crystal-alpha, a compiler and standard library separately
+maintained from upstream Crystal since 2026-12-09. Programs that compile and
+run on Crystal 1.22.x compile and run the same on it. Upstream changes arrive
+only through a filed decision. [SEPARATION.md](SEPARATION.md) records the
+separation point, the compatibility promise, the AI-first direction, and how
+an upstream change is considered.
+
+The rest of this README is upstream Crystal's.
+
 [![Linux CI Build Status](https://github.com/crystal-lang/crystal/workflows/Linux%20CI/badge.svg)](https://github.com/crystal-lang/crystal/actions?query=workflow%3A%22Linux+CI%22+event%3Apush+branch%3Amaster)
 [![macOS CI Build Status](https://github.com/crystal-lang/crystal/workflows/macOS%20CI/badge.svg)](https://github.com/crystal-lang/crystal/actions?query=workflow%3A%22macOS+CI%22+event%3Apush+branch%3Amaster)
 [![AArch64 CI Build Status](https://github.com/crystal-lang/crystal/workflows/AArch64%20CI/badge.svg)](https://github.com/crystal-lang/crystal/actions?query=workflow%3A%22AArch64+CI%22+event%3Apush+branch%3Amaster)

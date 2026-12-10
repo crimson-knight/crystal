@@ -27,8 +27,9 @@ env:
 jobs:
   # Test against latest release and the earliest supported Crystal version for forward compatibility.
   #
-  # A more advanced test which runs against *each* supported version is available in `forward-compatibility.yml` and
-  # runs regularly on a nightly schedule.
+  # crystal-alpha bootstraps with one pinned compiler (Fork CI builds with it on
+  # every pull request); the matrix of older bootstrap versions was retired at
+  # the separation from upstream (SEPARATION.md).
   test:
     env:
       ARCH: ${{ matrix.arch }}
