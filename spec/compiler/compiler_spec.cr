@@ -180,13 +180,13 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
 end
 
 describe "Crystal::Compiler.wasm_debug_info_flag" do
-  it "keeps the wasm names and DWARF through Binaryen for a build with full debug information (-d)" do
+  it "keeps the wasm names and DWARF through Binaryen for every build with debug information" do
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Default).should eq("-g")
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::LineNumbers).should eq("-g")
     Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::All).should eq("-g")
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Variables).should eq("-g")
   end
 
-  it "adds nothing for line numbers only (the default) or no debug information" do
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Default).should be_nil
+  it "adds nothing for a build without debug information (--no-debug)" do
     Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::None).should be_nil
   end
 end

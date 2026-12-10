@@ -3077,12 +3077,14 @@ module Crystal
 
     # The Binaryen flag that keeps the module's name section and DWARF through
     # `wasm-opt` and `wasm-merge` (`-g`), or `nil`. wasm-ld writes the function
-    # names, and each Binaryen step drops them unless told to keep them, so a
-    # build with full debug information (`-d`/`--debug`) passes `-g` to every
-    # step: profilers such as V8's then name each wasm function. A default
-    # build (line numbers only) and `--no-debug` keep today's smaller module.
+    # names and the debug information the build asked for, and each Binaryen
+    # step drops them unless told to keep them. So every build with debug
+    # information (the default line numbers, or `-d`) passes `-g` to every
+    # step, as a native build keeps its symbols and DWARF: a profiler such as
+    # V8's then names each function of an optimized module. `--no-debug` gives
+    # the module without either.
     def self.wasm_debug_info_flag(debug : Debug) : String?
-      "-g" if debug.variables?
+      "-g" unless debug.none?
     end
 
     # Boehm GC's functions, which asyncify leaves uninstrumented in a build with

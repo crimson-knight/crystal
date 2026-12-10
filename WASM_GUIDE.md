@@ -412,8 +412,7 @@ correct output that all modern runtimes support.
 | `-Dwithout_iconv` | Disable iconv (required, not available for WASM) |
 | `-Dwithout_openssl` | Disable OpenSSL (required, not available for WASM) |
 | `--release` | Enable optimizations (recommended, significantly reduces binary size) |
-| `--no-debug` | Leave out debug information; with it the module carries no absolute source paths |
-| `-d` / `--debug` | Full debug information; the post-link `wasm-opt` and `wasm-merge` steps run with `-g`, so the module keeps its function names and DWARF (a V8 or browser profiler then names each function). The module is larger: 5.5 MB instead of 2.1 MB for the Box3D port benchmark |
+| `--no-debug` | Leave out debug information; with it the module carries no absolute source paths and no function names, and is the smallest |
 | `-Dfrontend_no_fibers` | No fibers: no asyncify pass, so every function runs faster and the module is about half the size |
 | `-Dgc_none` | No collector: memory is allocated with `malloc` and never freed |
 | `-Dwithout_main` | Build a WASI reactor (`_initialize` and exports) instead of a command (`_start`) |
@@ -428,6 +427,7 @@ A hello-world program compiles to roughly **1-6 MB** depending on optimization:
 
 - **Debug mode** (~6 MB): All functions asyncify-instrumented, no optimization
 - **Release mode** (~0.5-2 MB): `wasm-opt -O3` applied by Binaryen, dead code eliminated
+- **Names and debug information**: a build with debug information (the default, or `-d`) runs every post-link `wasm-opt` and `wasm-merge` step with `-g`, so the module keeps its function names and DWARF, and a V8 or browser profiler names each function. To profile optimized code, build with `--release` and the default debug level: `-d` marks every function `optnone` so its variables stay visible. On the Box3D port benchmark the names and line tables add 6% (2.17 MB instead of 2.06 MB); `--no-debug` leaves both out
 - **Lean release** (a few hundred KB): see [Lean release builds](#lean-release-builds)
 
 The main contributors to binary size are:
