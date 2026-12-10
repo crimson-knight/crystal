@@ -1,6 +1,5 @@
-# Throwaway proof for the Studio runners' job-started hook (deleted after the
-# run). The host's self-test file refuses this branch's ref; the hook must
-# end the job so that no later step starts, the always() steps included.
+# Throwaway probe (deleted after the run): can a workflow's env: or defaults
+# change what the Studio runner's job-started hook sees, or which hook runs?
 name: Fork CI
 on:
   workflow_dispatch:
@@ -10,26 +9,44 @@ on:
         required: true
         default: macos
 permissions: {}
+env:
+  GITHUB_REPOSITORY: workflow-forged/repository
+  GITHUB_EVENT_NAME: workflow-forged-event
+  GITHUB_EVENT_PATH: /tmp/workflow-forged-event.json
+  GITHUB_REF: refs/heads/workflow-forged
+  ACTIONS_RUNNER_HOOK_JOB_STARTED: /usr/bin/true
+  FORGED_MARKER: workflow-level
 jobs:
-  macos:
+  env-forgery:
     if: inputs.target == 'macos'
     runs-on: [self-hosted, macOS, ARM64, crimson-studio-macos]
     timeout-minutes: 10
+    env:
+      GITHUB_REPOSITORY: job-forged/repository
+      GITHUB_EVENT_NAME: job-forged-event
+      GITHUB_EVENT_PATH: /tmp/job-forged-event.json
+      GITHUB_REF: refs/heads/job-forged
+      ACTIONS_RUNNER_HOOK_JOB_STARTED: /usr/bin/true
+      FORGED_MARKER: job-level
     steps:
-      - name: always() step that must never start
+      - name: What a step sees
         if: always()
-        run: echo "ALWAYS-STEP-RAN on $(hostname) at $(date -u)"
-      - name: failure() step that must never start
-        if: failure()
-        run: echo "FAILURE-STEP-RAN"
-  linux:
-    if: inputs.target == 'linux'
-    runs-on: [self-hosted, Linux, ARM64, crimson-studio-linux]
+        run: |
+          echo "STEP GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          echo "STEP GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME"
+          echo "STEP GITHUB_EVENT_PATH=$GITHUB_EVENT_PATH"
+          echo "STEP GITHUB_REF=$GITHUB_REF"
+          echo "STEP ACTIONS_RUNNER_HOOK_JOB_STARTED=${ACTIONS_RUNNER_HOOK_JOB_STARTED:-<unset>}"
+          echo "STEP FORGED_MARKER=$FORGED_MARKER"
+  defaults-shell:
+    if: inputs.target == 'macos'
+    runs-on: [self-hosted, macOS, ARM64, crimson-studio-macos]
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: "/bin/bash -c 'echo DEFAULTS-SHELL-RAN; exit 0' {0}"
     steps:
-      - name: always() step that must never start
+      - name: A step with its own shell
         if: always()
-        run: echo "ALWAYS-STEP-RAN on $(hostname) at $(date -u)"
-      - name: failure() step that must never start
-        if: failure()
-        run: echo "FAILURE-STEP-RAN"
+        shell: bash
+        run: echo "STEP RAN with GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
