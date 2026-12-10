@@ -38,6 +38,12 @@ private def is_stable_sort(*, mutable, &block)
 end
 
 describe "Array" do
+  it "keeps the sign of -0.0 in .new(size, value) and #*" do
+    Array.new(4, -0.0_f32).map(&.sign_bit).should eq([-1, -1, -1, -1])
+    ([-0.0] * 3).map(&.sign_bit).should eq([-1, -1, -1])
+    Array.new(2, 0.0_f32).map(&.sign_bit).should eq([1, 1])
+  end
+
   describe "new" do
     it "creates with default value" do
       ary = Array.new(5, 3)

@@ -18,6 +18,22 @@ describe "Pointer" do
     end
   end
 
+  describe "malloc with a float value" do
+    it "keeps the sign of -0.0 (the zero that compares equal to 0.0 but is not all zero bits)" do
+      Pointer.malloc(3, -0.0_f32).to_slice(3).map(&.sign_bit).should eq(Slice[-1, -1, -1])
+      Pointer.malloc(3, -0.0_f64).to_slice(3).map(&.sign_bit).should eq(Slice[-1, -1, -1])
+    end
+
+    it "gives all zero bits for 0.0, the value one step inside" do
+      Pointer.malloc(3, 0.0_f32).to_slice(3).map(&.unsafe_as(UInt32)).should eq(Slice[0_u32, 0_u32, 0_u32])
+      Pointer.malloc(3, 0.0_f64).to_slice(3).map(&.unsafe_as(UInt64)).should eq(Slice[0_u64, 0_u64, 0_u64])
+    end
+
+    it "keeps the smallest denormal, the nonzero value next to zero" do
+      Pointer.malloc(2, Float32::MIN_SUBNORMAL).to_slice(2).should eq(Slice[Float32::MIN_SUBNORMAL, Float32::MIN_SUBNORMAL])
+    end
+  end
+
   it "does malloc with value from block" do
     p1 = Pointer.malloc(4) { |i| i }
     4.times do |i|
@@ -262,6 +278,21 @@ describe "Pointer" do
       ptr = slice.to_unsafe + 1
       ptr.fill(3, 7)
       slice.should eq Slice[0, 7, 7, 7, 4]
+    end
+
+    it "keeps the sign of -0.0" do
+      slice = Slice[1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32]
+      (slice.to_unsafe + 1).fill(2, -0.0_f32)
+      slice.map(&.unsafe_as(UInt32)).should eq(Slice[0x3f800000_u32, 0x80000000_u32, 0x80000000_u32, 0x3f800000_u32])
+      doubles = Slice[1.0, 1.0, 1.0]
+      doubles.to_unsafe.fill(3, -0.0)
+      doubles.map(&.sign_bit).should eq(Slice[-1, -1, -1])
+    end
+
+    it "clears for 0.0" do
+      slice = Slice[1.0_f32, 1.0_f32, 1.0_f32]
+      slice.to_unsafe.fill(3, 0.0_f32)
+      slice.map(&.unsafe_as(UInt32)).should eq(Slice[0_u32, 0_u32, 0_u32])
     end
 
     it "string" do
