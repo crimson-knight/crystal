@@ -880,12 +880,12 @@ module Crystal
               when InstanceVar
                 instance_var_ptr context.type.remove_typedef, node_exp.name, llvm_self_ptr
               when ClassVar
-                # Make sure the class var is initializer before taking a pointer of it
+                # A pointer reads the class var: initialize it once, behind its
+                # init flag (it is `pointer_read?`, see `initialize_class_var`),
+                # and point at the one global. Running the initializer here
+                # instead would reset the class var at every `pointerof`.
                 mark_ir_trace_unreplayable("pointerof a class variable")
-                if node_exp.var.initializer
-                  initialize_class_var(node_exp)
-                end
-                get_global class_var_global_name(node_exp.var), node_exp.type, node_exp.var
+                read_class_var_ptr(node_exp)
               when Global
                 node.raise "BUG: there should be no use of global variables other than $~ and $?"
               when Path

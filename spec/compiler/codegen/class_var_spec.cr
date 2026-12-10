@@ -340,6 +340,8 @@ describe "Codegen: class var" do
 
   it "gets pointerof class var complex constant" do
     run(<<-CRYSTAL).to_i.should eq(10)
+      require "prelude"
+
       z = Foo.foo
 
       class Foo
@@ -503,6 +505,184 @@ describe "Codegen: class var" do
 
       Foo.x
       CRYSTAL
+  end
+
+  describe "pointerof a class var" do
+    state_declarations = <<-CRYSTAL
+      require "prelude"
+
+      struct State
+        def initialize(@a : Int32)
+        end
+
+        def a : Int32
+          @a
+        end
+      end
+
+      IDENTITY = State.new(1)
+      CRYSTAL
+
+    it "keeps a write made through the pointer" do
+      run(<<-CRYSTAL).to_i.should eq(5)
+        #{state_declarations}
+        class Holder
+          @@value = IDENTITY
+
+          def self.pointer : Pointer(State)
+            pointerof(@@value)
+          end
+        end
+
+        Holder.pointer.value = State.new(5)
+        Holder.pointer.value.a
+        CRYSTAL
+    end
+
+    it "sees an assignment to the class var through the pointer" do
+      run(<<-CRYSTAL).to_i.should eq(7)
+        #{state_declarations}
+        class Holder
+          @@value = IDENTITY
+
+          def self.pointer : Pointer(State)
+            pointerof(@@value)
+          end
+
+          def self.value=(state : State)
+            @@value = state
+          end
+        end
+
+        Holder.pointer
+        Holder.value = State.new(7)
+        Holder.pointer.value.a
+        CRYSTAL
+    end
+
+    it "keeps a write made through a pointer taken before any plain read" do
+      run(<<-CRYSTAL).to_i.should eq(5)
+        #{state_declarations}
+        class Holder
+          def self.pointer : Pointer(State)
+            pointerof(@@value)
+          end
+        end
+
+        Holder.pointer.value = State.new(5)
+
+        class Holder
+          @@value = IDENTITY
+
+          def self.value : State
+            @@value
+          end
+        end
+
+        Holder.pointer
+        Holder.value.a
+        CRYSTAL
+    end
+
+    it "runs the initializer exactly once" do
+      run(<<-CRYSTAL).to_i.should eq(1)
+        #{state_declarations}
+        class Counter
+          @@count = 0
+
+          def self.bump : Int32
+            @@count &+= 1
+          end
+
+          def self.count : Int32
+            @@count
+          end
+        end
+
+        class Holder
+          def self.pointer : Pointer(State)
+            pointerof(@@value)
+          end
+
+          @@value = State.new(Counter.bump)
+        end
+
+        Holder.pointer
+        Holder.pointer
+        Counter.count
+        CRYSTAL
+    end
+
+    it "keeps a write made through the pointer for a class var initialized from a constant" do
+      run(<<-CRYSTAL).to_string.should eq("second")
+        require "prelude"
+
+        NAME = "first"
+
+        class Holder
+          @@name = NAME
+
+          def self.pointer : Pointer(String)
+            pointerof(@@name)
+          end
+        end
+
+        Holder.pointer.value = "second"
+        Holder.pointer.value
+        CRYSTAL
+    end
+
+    it "keeps a write made through the pointer for a class var without an initializer" do
+      run(<<-CRYSTAL).to_i.should eq(4)
+        require "prelude"
+
+        class Holder
+          @@value : Int32?
+
+          def self.pointer : Pointer(Int32?)
+            pointerof(@@value)
+          end
+
+          def self.value=(value : Int32?)
+            @@value = value
+          end
+        end
+
+        Holder.pointer.value = 3
+        Holder.value = 4
+        Holder.pointer.value || 0
+        CRYSTAL
+    end
+
+    it "runs the initializer once across threads under -Dpreview_mt" do
+      run(<<-CRYSTAL, flags: ["preview_mt"]).to_string.should eq("1 5")
+        #{state_declarations}
+        class Counter
+          @@count = Atomic(Int32).new(0)
+
+          def self.bump : Int32
+            @@count.add(1) &+ 1
+          end
+
+          def self.count : Int32
+            @@count.get
+          end
+        end
+
+        class Holder
+          @@value = State.new(Counter.bump)
+
+          def self.pointer : Pointer(State)
+            pointerof(@@value)
+          end
+        end
+
+        threads = Array.new(4) { Thread.new { Holder.pointer.value.a } }
+        threads.each(&.join)
+        Holder.pointer.value = State.new(5)
+        "\#{Counter.count} \#{Holder.pointer.value.a}"
+        CRYSTAL
+    end
   end
 
   it "doesn't crash with pointerof from another module" do

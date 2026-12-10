@@ -88,8 +88,11 @@ class Crystal::CodeGenVisitor
     init_func = check_main_fun(init_func.func.name, init_func) if init_func
 
     # For unsafe class var we just initialize them without
-    # using a flag to know if they were initialized
-    if class_var.uninitialized? || !init_func || !class_var.read?
+    # using a flag to know if they were initialized. The same goes for a class
+    # var nothing has read yet, unless the program takes a pointer to it: a
+    # pointer can be read before this declaration runs, from a function codegen
+    # visits later, so such a class var always has its flag.
+    if class_var.uninitialized? || !init_func || !(class_var.read? || class_var.pointer_read?)
       class_var.no_init_flag = true
 
       global = declare_class_var(class_var)

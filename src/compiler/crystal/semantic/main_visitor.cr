@@ -3053,7 +3053,9 @@ module Crystal
       when InstanceVar
         lookup_instance_var exp
       when ClassVar
-        visit_class_var exp
+        class_var = visit_class_var exp
+        class_var.pointer_read = true
+        class_var
       when Global
         node.raise "BUG: there should be no use of global variables other than $~ and $?"
       when Path
