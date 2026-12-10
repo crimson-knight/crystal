@@ -65,8 +65,8 @@ describe "crystal docs on macro-expanded code" do
         CRYSTAL
 
       token_byte = program.types["Header"].lookup_first_def("token_byte?", false)
-      token_byte.should_not be_nil
-      token_byte.not_nil!.doc.should eq("Returns true for a token byte.")
+      token_byte.should be_a(Def)
+      token_byte.as(Def).doc.should eq("Returns true for a token byte.")
     end
 
     it "documents a documented public constant" do
@@ -144,8 +144,8 @@ describe "crystal docs on macro-expanded code" do
         CRYSTAL
 
       name = program.types["Header"].lookup_first_def("name", false)
-      name.should_not be_nil
-      name.not_nil!.doc.should eq("The field name.")
+      name.should be_a(Def)
+      name.as(Def).doc.should eq("The field name.")
     end
   end
 
