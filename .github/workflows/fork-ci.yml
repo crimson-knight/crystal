@@ -262,9 +262,13 @@ jobs:
         # change what is installed: the list moves only when this file does.
         # The ghcr.io blob for a bottle is the bottle's sha256, the same value
         # the formula's bottle block in Homebrew/homebrew-core holds.
+        # The dependency check reads llvm@21's install receipt, which comes from
+        # the checked bottle, so no formula code from outside the pins is read.
         env:
+          # Homebrew never taps or updates homebrew/core here: auto-update is
+          # off, and the API mode stays on, because with the API off the first
+          # install clones homebrew/core at its moving HEAD.
           HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_FROM_API: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           HOMEBREW_NO_ENV_HINTS: 1
@@ -284,6 +288,8 @@ jobs:
           rm crystal.tar.gz
 
           echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
           while read -r formula pinned_version bottle_sha256; do
             bottle_version="${pinned_version%_0}"
             ghcr_repository="${formula//@//}"
@@ -305,10 +311,20 @@ jobs:
             fi
           done <<< "$HOMEBREW_BOTTLE_PINS"
 
-          # The pinned llvm@21 formula's dependencies are exactly the other
-          # formulae on the list.
-          list_of_dependencies="$(brew deps --installed llvm@21 | sort)"
+          # Homebrew read no homebrew/core clone: the step leaves the tap as
+          # the runner image had it.
+          core_tap_after="$([ -d "$core_tap_path" ] && echo present || echo absent)"
+          if [ "$core_tap_before" != "$core_tap_after" ]; then
+            echo "::error::homebrew/core tap was ${core_tap_before} before the installs and ${core_tap_after} after"
+            exit 1
+          fi
+
+          # The runtime dependencies recorded in the poured llvm@21 keg's
+          # receipt, which comes from the checked bottle, are exactly the
+          # other formulae on the list.
+          list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix llvm@21)/INSTALL_RECEIPT.json" | sort)"
           list_of_pinned_dependencies="$(grep -v '^llvm@21 ' <<< "$HOMEBREW_BOTTLE_PINS" | cut -d' ' -f1 | sort)"
+          echo "llvm@21 receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
           if [ "$list_of_dependencies" != "$list_of_pinned_dependencies" ]; then
             echo "::error::llvm@21 dependencies differ from the pinned list"
             diff <(echo "$list_of_pinned_dependencies") <(echo "$list_of_dependencies") || true
