@@ -56,8 +56,17 @@ private def build_release_program(directory, executable_name, shape = ReleaseBui
   compiler.checkpoints_inline = shape.checkpoints_inline
   compiler.incremental = shape.incremental
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
-  compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), File.join(directory, executable_name))
+  compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable_path(directory, executable_name))
   compiler
+end
+
+# Where the build named *label* writes its executable: a folder of its own,
+# so that every executable has the same name. The linker signs an executable
+# with its name, and two builds compared byte for byte must not differ there.
+private def executable_path(directory, label) : String
+  folder = File.join(directory, label)
+  Dir.mkdir_p(folder)
+  File.join(folder, "program")
 end
 
 # The name of the cache directory of `directory/program.cr`, under
@@ -110,8 +119,8 @@ describe "Compiler#straight_through?" do
       summary.partition_count.should eq(4)
       summary.reused_partition_count.should eq(0)
 
-      File.read(File.join(directory, "straight")).should eq(File.read(File.join(directory, "clean")))
-      Process.capture(File.join(directory, "straight")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
+      File.read(executable_path(directory, "straight")).should eq(File.read(executable_path(directory, "clean")))
+      Process.capture(executable_path(directory, "straight")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
     end
   end
 
@@ -126,7 +135,7 @@ describe "Compiler#straight_through?" do
       compiler.last_list_of_unit_summaries.none?(&.reused_previous_compilation?).should be_true
       compiler.last_list_of_unit_summaries.sum(&.reused_partition_count).should eq(0)
       cache_contents(directory).should eq(contents_before)
-      File.read(File.join(directory, "straight")).should eq(File.read(File.join(directory, "clean")))
+      File.read(executable_path(directory, "straight")).should eq(File.read(executable_path(directory, "clean")))
     end
   end
 
@@ -139,7 +148,7 @@ describe "Compiler#straight_through?" do
       compiler = build_release_program(directory, "incremental", ReleaseBuildShape.new(incremental: true))
       compiler.last_list_of_unit_summaries.none?(&.reused_previous_compilation?).should be_true
       compiler.last_list_of_unit_summaries.sum(&.reused_partition_count).should eq(0)
-      Process.capture(File.join(directory, "incremental")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
+      Process.capture(executable_path(directory, "incremental")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
     end
   end
 
@@ -153,8 +162,8 @@ describe "Compiler#straight_through?" do
         build_release_program(directory, "straight#{index}", shape.copy_with(straight_through: true))
         Dir.exists?(program_cache_directory(directory)).should be_false
 
-        File.read(File.join(directory, "straight#{index}")).should eq(File.read(File.join(directory, "clean#{index}")))
-        Process.capture(File.join(directory, "straight#{index}")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
+        File.read(executable_path(directory, "straight#{index}")).should eq(File.read(executable_path(directory, "clean#{index}")))
+        Process.capture(executable_path(directory, "straight#{index}")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
       end
       throwaway_directories_left.should be_empty
     end
@@ -170,7 +179,7 @@ describe "Compiler#straight_through?" do
       begin
         build_release_program(directory, "straight", ReleaseBuildShape.new(straight_through: true))
         Dir.children(cache_directory).should be_empty
-        Process.capture(File.join(directory, "straight")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
+        Process.capture(executable_path(directory, "straight")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
       ensure
         File.chmod(cache_directory, 0o755)
       end
@@ -199,14 +208,14 @@ describe "Compiler#checkpoints_inline?" do
       list_of_builds = {true, false}.map do |inline|
         FileUtils.rm_rf(program_cache_directory(directory))
         build_release_program(directory, "inline_#{inline}", ReleaseBuildShape.new(checkpoints_inline: inline))
-        Process.capture(File.join(directory, "inline_#{inline}")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
+        Process.capture(executable_path(directory, "inline_#{inline}")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
         cache_contents(directory)
       end
       list_of_builds[0].keys.count(&.ends_with?(Crystal::PartitionObjectRecord::FILE_EXTENSION)).should eq(4)
       list_of_builds[0].keys.count(&.ends_with?(".bc")).should eq(1)
       list_of_builds[0].keys.count(&.ends_with?(".hash")).should eq(1)
       list_of_builds[1].should eq(list_of_builds[0])
-      File.read(File.join(directory, "inline_false")).should eq(File.read(File.join(directory, "inline_true")))
+      File.read(executable_path(directory, "inline_false")).should eq(File.read(executable_path(directory, "inline_true")))
     end
   end
 
@@ -251,7 +260,7 @@ describe "Compiler#checkpoints_inline?" do
         message = expect_raises(File::Error) do
           build_release_program(directory, "inline_#{inline}", ReleaseBuildShape.new(checkpoints_inline: inline))
         end.message
-        File.exists?(File.join(directory, "inline_#{inline}")).should be_false
+        File.exists?(executable_path(directory, "inline_#{inline}")).should be_false
         Dir.children(cache_directory).none?(&.ends_with?(".hash")).should be_true
         message
       end
