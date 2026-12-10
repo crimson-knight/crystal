@@ -413,6 +413,7 @@ correct output that all modern runtimes support.
 | `-Dwithout_openssl` | Disable OpenSSL (required, not available for WASM) |
 | `--release` | Enable optimizations (recommended, significantly reduces binary size) |
 | `--no-debug` | Leave out debug information; with it the module carries no absolute source paths |
+| `-d` / `--debug` | Full debug information; the post-link `wasm-opt` and `wasm-merge` steps run with `-g`, so the module keeps its function names and DWARF (a V8 or browser profiler then names each function). The module is larger: 5.5 MB instead of 2.1 MB for the Box3D port benchmark |
 | `-Dfrontend_no_fibers` | No fibers: no asyncify pass, so every function runs faster and the module is about half the size |
 | `-Dgc_none` | No collector: memory is allocated with `malloc` and never freed |
 | `-Dwithout_main` | Build a WASI reactor (`_initialize` and exports) instead of a command (`_start`) |

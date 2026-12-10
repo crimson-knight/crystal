@@ -179,6 +179,18 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
   end
 end
 
+describe "Crystal::Compiler.wasm_debug_info_flag" do
+  it "keeps the wasm names and DWARF through Binaryen for a build with full debug information (-d)" do
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::All).should eq("-g")
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Variables).should eq("-g")
+  end
+
+  it "adds nothing for line numbers only (the default) or no debug information" do
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Default).should be_nil
+    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::None).should be_nil
+  end
+end
+
 describe "Crystal::Compiler target CPU" do
   it "generates code for the target's baseline CPU when no --mcpu is given" do
     {

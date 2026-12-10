@@ -3061,17 +3061,28 @@ module Crystal
     private def run_wasm_opt(output_filename : String, optimization_mode : OptimizationMode,
                              skip_fibers : Bool, needs_pointer_spills : Bool) : Nil
       quoted = Process.quote_posix(output_filename)
+      debug_info_flag = Compiler.wasm_debug_info_flag(debug)
 
       if pass_flags = Compiler.wasm_spill_and_asyncify_flags(skip_fibers, needs_pointer_spills, optimization_mode)
-        run_wasm_opt_pass(quoted, pass_flags, "spill-pointers and asyncify")
+        run_wasm_opt_pass(quoted, pass_flags, "spill-pointers and asyncify", debug_info_flag)
       end
-      run_wasm_merge(output_filename) unless skip_fibers
+      run_wasm_merge(output_filename, debug_info_flag) unless skip_fibers
 
-      run_wasm_opt_pass(quoted, "--translate-to-exnref", "translate-to-exnref")
+      run_wasm_opt_pass(quoted, "--translate-to-exnref", "translate-to-exnref", debug_info_flag)
 
       if level = Compiler.wasm_opt_level(optimization_mode)
-        run_wasm_opt_pass(quoted, level, "optimization")
+        run_wasm_opt_pass(quoted, level, "optimization", debug_info_flag)
       end
+    end
+
+    # The Binaryen flag that keeps the module's name section and DWARF through
+    # `wasm-opt` and `wasm-merge` (`-g`), or `nil`. wasm-ld writes the function
+    # names, and each Binaryen step drops them unless told to keep them, so a
+    # build with full debug information (`-d`/`--debug`) passes `-g` to every
+    # step: profilers such as V8's then name each wasm function. A default
+    # build (line numbers only) and `--no-debug` keep today's smaller module.
+    def self.wasm_debug_info_flag(debug : Debug) : String?
+      "-g" if debug.variables?
     end
 
     # Boehm GC's functions, which asyncify leaves uninstrumented in a build with
@@ -3152,7 +3163,7 @@ module Crystal
       "-#{optimization_mode}"
     end
 
-    private def run_wasm_merge(output_filename)
+    private def run_wasm_merge(output_filename, debug_info_flag : String?)
       helper_path = find_asyncify_helper
       unless helper_path
         raise CompilerError.new("asyncify_helper.wasm not found in CRYSTAL_PATH. " \
@@ -3168,7 +3179,7 @@ module Crystal
       #   - helper module (named "env" so main's crystal_* imports resolve)
       # Remaining unresolved imports stay as imports in the output.
       cmd = "#{wasm_merge} #{quoted_output} crystal_main #{quoted_helper} env" \
-            " -o #{quoted_output} --all-features"
+            " -o #{quoted_output} --all-features#{" #{debug_info_flag}" if debug_info_flag}"
       print_command(cmd, nil) if verbose?
       status = Process.run(cmd, shell: true, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
@@ -3186,9 +3197,9 @@ module Crystal
       nil
     end
 
-    private def run_wasm_opt_pass(quoted_filename, pass_flag, pass_name)
+    private def run_wasm_opt_pass(quoted_filename, pass_flag, pass_name, debug_info_flag : String?)
       wasm_opt = Process.quote_posix(wasm32_tool("wasm-opt"))
-      cmd = "#{wasm_opt} #{quoted_filename} -o #{quoted_filename} #{pass_flag} --all-features"
+      cmd = "#{wasm_opt} #{quoted_filename} -o #{quoted_filename} #{pass_flag} --all-features#{" #{debug_info_flag}" if debug_info_flag}"
       print_command(cmd, nil) if verbose?
       status = Process.run(cmd, shell: true, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
