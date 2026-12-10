@@ -8,6 +8,7 @@ require "./codegen"
 # the sign and payload of a NaN, which IEEE 754 leaves open.
 class Crystal::CodeGenVisitor
   def codegen_primitive_simd(call, node, target_def, call_args)
+    call_args = simd_arguments_in_declared_order(target_def, call_args)
     owner = target_def.owner
     if owner.is_a?(SimdVectorType)
       codegen_simd_instance_method(call, target_def, owner, call_args)
@@ -18,13 +19,29 @@ class Crystal::CodeGenVisitor
     end
   end
 
+  # A primitive called with named arguments out of order is reached through an
+  # expansion whose parameters follow the call's order (see
+  # `Def#expand_default_arguments`). The operations below read their arguments
+  # by declared position, so they are put back in that order by name. Anything
+  # before the arguments proper (the receiver, or a metaclass) stays in front.
+  private def simd_arguments_in_declared_order(target_def, call_args)
+    return call_args if target_def.name == target_def.original_name
+
+    given_names = target_def.args.map(&.external_name)
+    leading_count = call_args.size - given_names.size
+    in_declared_order = target_def.simd_declared_parameter_names.map do |declared_name|
+      call_args[leading_count + given_names.index!(declared_name)]
+    end
+    call_args[0, leading_count] + in_declared_order
+  end
+
   # Class methods: *call_args* may start with the metaclass, so the arguments
   # proper are the last ones.
   private def codegen_simd_class_method(call, target_def, vector_type, call_args)
     llvm_vector_type = llvm_type(vector_type)
     arguments = call_args.last(target_def.args.size)
 
-    case target_def.name
+    case target_def.original_name
     when "new"
       vector = llvm_vector_type.undef
       vector_type.lane_count.times do |lane|
@@ -40,7 +57,7 @@ class Crystal::CodeGenVisitor
     when "from_bits"
       builder.bit_cast arguments[0], llvm_vector_type
     else
-      raise "BUG: unhandled SIMD class method #{vector_type}.#{target_def.name}"
+      raise "BUG: unhandled SIMD class method #{vector_type}.#{target_def.original_name}"
     end
   end
 
@@ -48,7 +65,7 @@ class Crystal::CodeGenVisitor
     float_lanes = vector_type.element_type.is_a?(FloatType)
     receiver = call_args[0]
 
-    case target_def.name
+    case target_def.original_name
     when "unsafe_fetch"
       builder.extract_element(receiver, call_args[1])
     when "store"
@@ -65,19 +82,19 @@ class Crystal::CodeGenVisitor
       builder.si2fp receiver, llvm_type(target_def.type)
     when "-"
       return builder.fneg(receiver) if call_args.size == 1
-      codegen_simd_binary(target_def.name, float_lanes, receiver, call_args[1])
+      codegen_simd_binary(target_def.original_name, float_lanes, receiver, call_args[1])
     when "~"
       builder.not receiver
     when "+", "*", "/", "&+", "&-", "&*", "&", "|", "^"
-      codegen_simd_binary(target_def.name, float_lanes, receiver, call_args[1])
+      codegen_simd_binary(target_def.original_name, float_lanes, receiver, call_args[1])
     when "lanes_equal", "lanes_not_equal", "lanes_less_than", "lanes_less_or_equal",
          "lanes_greater_than", "lanes_greater_or_equal"
-      codegen_simd_compare(target_def.name, float_lanes, receiver, call_args[1], llvm_type(target_def.type))
+      codegen_simd_compare(target_def.original_name, float_lanes, receiver, call_args[1], llvm_type(target_def.type))
     when "min", "max"
       if float_lanes
-        codegen_simd_float_min_max(target_def.name, vector_type, receiver, call_args[1])
+        codegen_simd_float_min_max(target_def.original_name, vector_type, receiver, call_args[1])
       else
-        codegen_simd_intrinsic("llvm.s#{target_def.name}", vector_type, [receiver, call_args[1]])
+        codegen_simd_intrinsic("llvm.s#{target_def.original_name}", vector_type, [receiver, call_args[1]])
       end
     when "abs"
       codegen_simd_intrinsic("llvm.fabs", vector_type, [receiver])
@@ -90,7 +107,7 @@ class Crystal::CodeGenVisitor
       condition = builder.icmp LLVM::IntPredicate::NE, receiver, llvm_type(vector_type).null
       builder.select condition, if_true, call_args[2]
     else
-      raise "BUG: unhandled SIMD method #{vector_type}##{target_def.name}"
+      raise "BUG: unhandled SIMD method #{vector_type}##{target_def.original_name}"
     end
   end
 
@@ -117,18 +134,18 @@ class Crystal::CodeGenVisitor
   # when the code is generated.
   private def codegen_simd_shuffle(call, target_def, vector_type, left, right, index_args)
     unless call
-      target_def.raise "#{target_def.name} needs integer literal lane indices, so it can only be called directly"
+      target_def.raise "#{target_def.original_name} needs integer literal lane indices, so it can only be called directly"
     end
 
-    index_limit = target_def.name == "swizzle" ? vector_type.lane_count : 2 * vector_type.lane_count
-    first_index_arg = call.args.size - index_args.size
-    mask = index_args.map_with_index do |index_arg, position|
-      index_node = call.args[first_index_arg + position]
-      index_node.raise "lane index must be an integer literal" unless index_arg.constant?
+    # The semantic check (`Call#check_simd_lane_indices`) has already refused
+    # every index that is not a literal in range; these are its backstop.
+    index_limit = target_def.original_name == "swizzle" ? vector_type.lane_count : 2 * vector_type.lane_count
+    mask = index_args.map do |index_arg|
+      call.raise "lane index must be an integer literal" unless index_arg.constant?
 
       index = index_arg.const_int_get_sext_value
       unless 0 <= index < index_limit
-        index_node.raise "lane index #{index} out of range (0...#{index_limit})"
+        call.raise "lane index #{index} out of range (0...#{index_limit})"
       end
       int32(index)
     end

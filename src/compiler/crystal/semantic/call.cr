@@ -104,39 +104,12 @@ class Crystal::Call
   end
 
   # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
-  # may be passed by name, in any order. They move to their positions here,
-  # before the lookup, so the call reaches the primitive itself (not a
-  # named-argument wrapper, where each index would be a variable) and
-  # `check_simd_lane_indices` sees every index where the def declares it.
-  # A call whose names fit no permutation is left alone, so the lookup
-  # reports it as usual.
-  private def move_simd_lane_names_to_positions(receiver_type : Type?) : Nil
-    named_args = self.named_args
-    return unless named_args && receiver_type.is_a?(SimdVectorType)
-    return unless name.in?("shuffle_lanes", "swizzle")
-
-    receiver_type.lookup_defs(name).each do |candidate|
-      body = candidate.body
-      next unless body.is_a?(Primitive) && body.name == "simd"
-      next unless candidate.args.size == args.size + named_args.size
-
-      values_in_parameter_order = candidate.args[args.size..].map do |parameter|
-        named_arg = named_args.find(&.name.==(parameter.external_name))
-        break unless named_arg
-        named_arg.value
-      end
-      next unless values_in_parameter_order
-
-      args.concat(values_in_parameter_order)
-      self.named_args = nil
-      return
-    end
-  end
-
-  # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
   # become the instruction's constant mask, so each one must be an integer
   # literal inside the lanes the permutation picks from. Checked here, where the
-  # call's own arguments are known, so a type-only build refuses them too.
+  # call's own arguments are known, so a type-only build refuses them too. Each
+  # matched primitive is checked on its own (a union receiver matches one per
+  # vector type), and an index passed by name is found by its name, in any
+  # order. The call's arguments stay as written.
   private def check_simd_lane_indices(matches : Array(Def)) : Nil
     matches.each do |match|
       body = match.body
@@ -145,12 +118,18 @@ class Crystal::Call
       vector_type = match.owner
       next unless vector_type.is_a?(SimdVectorType)
 
-      index_limit = case match.name
+      index_limit = case match.original_name
                     when "shuffle_lanes" then 2 * vector_type.lane_count
                     when "swizzle"       then vector_type.lane_count
                     else                      next
                     end
-      args.last(vector_type.lane_count).each do |index_arg|
+
+      if spread = args.find { |arg| arg.is_a?(Splat) || arg.is_a?(DoubleSplat) }
+        spread.raise "lane index must be an integer literal, such as 0 or 3"
+      end
+
+      match.simd_declared_parameter_names.last(vector_type.lane_count).each do |index_name|
+        index_arg = argument_for_parameter(match, index_name)
         unless index_arg.is_a?(NumberLiteral) && (index_arg.kind.signed_int? || index_arg.kind.unsigned_int?)
           index_arg.raise "lane index must be an integer literal, such as 0 or 3"
         end
@@ -161,6 +140,16 @@ class Crystal::Call
         end
       end
     end
+  end
+
+  # The argument this call passes for *match*'s parameter named
+  # *external_name*: the positional argument at that parameter's position, or
+  # the named argument with that name.
+  private def argument_for_parameter(match : Def, external_name : String) : ASTNode
+    position = match.args.index!(&.external_name.==(external_name))
+    return args[position] if position < args.size
+
+    named_args.not_nil!.find!(&.name.==(external_name)).value
   end
 
   def recalculate
@@ -235,8 +224,6 @@ class Crystal::Call
     if block_arg = self.block_arg
       replace_block_arg_with_block(block_arg)
     end
-
-    move_simd_lane_names_to_positions(obj ? obj_type : scope)
 
     begin
       matches = lookup_matches

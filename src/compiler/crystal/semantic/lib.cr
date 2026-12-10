@@ -168,6 +168,9 @@ class Crystal::Call
           unless self_arg_type.nil_type? || self_arg_type.allowed_in_lib?
             implicit_call = Conversions.try_to_unsafe(self_arg.clone, parent_visitor) do |ex|
               if Conversions.to_unsafe_lookup_failed?(ex)
+                if vector_type = self_arg_type.simd_vector_by_value
+                  self_arg.raise vector_type.by_value_across_c_boundary_message
+                end
                 self_arg.raise "argument ##{i + 1} of '#{full_name(obj_type)}' is not a primitive type and no #{self_arg_type}#to_unsafe method found"
               else
                 self_arg.raise ex.message, ex
@@ -284,8 +287,11 @@ class Crystal::Type
   #
   # No SIMD vector crosses the C boundary by value, because the C ABI lowering
   # has no rule for vector arguments. Behind a pointer only an address crosses,
-  # so *vector_allowed* is `true` for everything a pointer points to: a
+  # so *vector_allowed* is `true` for the data a pointer points to: a
   # `Pointer(Float32x4)` or a `Pointer(StaticArray(Float32x4, 4))` is allowed.
+  # A callback is different: calling it passes its arguments and result by
+  # value, so its signature is checked with *vector_allowed* `false` even
+  # behind a pointer, and `(Float32x4 -> Int32)*` is refused.
   def allowed_in_lib?(vector_allowed : Bool = false) : Bool
     case self
     when NilType
@@ -303,9 +309,9 @@ class Crystal::Type
     when NilableType
       self.not_nil_type.allowed_in_lib?(vector_allowed)
     when NilableProcType
-      self.proc_type.allowed_in_lib?(vector_allowed)
+      self.proc_type.allowed_in_lib?
     when ProcInstanceType
-      self.arg_types.all?(&.allowed_in_lib?(vector_allowed)) && (self.return_type.allowed_in_lib?(vector_allowed) || self.return_type.nil_type?)
+      self.arg_types.all?(&.allowed_in_lib?) && (self.return_type.allowed_in_lib? || self.return_type.nil_type?)
     when StaticArrayInstanceType
       self.element_type.allowed_in_lib?(vector_allowed)
     else
@@ -314,12 +320,20 @@ class Crystal::Type
   end
 
   # Returns the SIMD vector type this type would pass across the C boundary by
-  # value, if any: the type itself, a tuple member, or a proc argument or
-  # return type. A pointer passes only an address, so it returns `nil`.
+  # value, if any: the type itself, a tuple, named tuple or union member, a
+  # static array element, or a proc argument or return type. A pointer to data
+  # passes only an address, so it returns `nil`; a pointer to a proc is looked
+  # into, because calling the proc passes its arguments by value.
   def simd_vector_by_value : SimdVectorType?
     case self
     when SimdVectorType
       self
+    when PointerInstanceType
+      element_type = self.element_type
+      element_type.simd_vector_by_value if element_type.is_a?(ProcInstanceType) || element_type.is_a?(NilableProcType)
+    when UnionType
+      self.union_types.each { |union_type| union_type.simd_vector_by_value.try { |vector| return vector } }
+      nil
     when TupleInstanceType
       self.tuple_types.each { |tuple_type| tuple_type.simd_vector_by_value.try { |vector| return vector } }
       nil

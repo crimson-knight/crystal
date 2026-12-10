@@ -462,6 +462,89 @@ describe "Code gen: SIMD vector types" do
         "lane index 9 out of range (0...4)"
     end
 
+    it "refuses a named expression" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3", inject_primitives: true
+        #{SIMD_DECLARATIONS}
+        Float32x4.splat(1.0_f32).swizzle(index0: 1 &+ 1, index1: 0, index2: 0, index3: 0)
+        CRYSTAL
+    end
+
+    it "refuses an Int32x4 named index out of range, out of order" do
+      assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).swizzle(index2: 4, index0: 0, index1: 0, index3: 0)",
+        "lane index 4 out of range (0...4)"
+    end
+
+    it "refuses a named index out of range on a union of vector types" do
+      assert_error <<-CRYSTAL, "lane index 9 out of range (0...4)"
+        #{SIMD_DECLARATIONS}
+        def either(flag : Bool)
+          flag ? Float32x4.splat(1.0_f32) : Int32x4.new(1, 2, 3, 4)
+        end
+
+        either(true).swizzle(index0: 9, index1: 0, index2: 0, index3: 0)
+        CRYSTAL
+    end
+
+    it "runs a swizzle with named indices out of order on a union of vector types" do
+      run(<<-CRYSTAL).to_f32.should eq(3210_f32)
+        #{SIMD_DECLARATIONS}
+        def either(flag : Bool)
+          flag ? Float32x4.new(0.0_f32, 1.0_f32, 2.0_f32, 3.0_f32) : Int32x4.new(0, 1, 2, 3)
+        end
+
+        lanes = either(true).swizzle(index3: 0, index0: 3, index1: 2, index2: 1)
+        if lanes.is_a?(Float32x4)
+          lanes.unsafe_fetch(0) * 1000.0_f32 + lanes.unsafe_fetch(1) * 100.0_f32 + lanes.unsafe_fetch(2) * 10.0_f32 + lanes.unsafe_fetch(3)
+        else
+          0.0_f32
+        end
+        CRYSTAL
+    end
+
+    it "leaves the named arguments of a call as written, for another swizzle reached when the receiver widens" do
+      run(<<-CRYSTAL).to_i.should eq(123)
+        #{SIMD_DECLARATIONS}
+        class Foo
+          def swizzle(index3 : Int32, index2 : Int32, index1 : Int32, index0 : Int32)
+            index0 &* 1000 &+ index1 &* 100 &+ index2 &* 10 &+ index3
+          end
+        end
+
+        receiver = Float32x4.splat(1.0_f32)
+        result = 0
+        round = 0
+        while round < 2
+          answer = receiver.swizzle(index3: 3, index2: 2, index1: 1, index0: 0)
+          result = answer if answer.is_a?(Int32)
+          receiver = Foo.new
+          round &+= 1
+        end
+        result
+        CRYSTAL
+    end
+
+    it "leaves the named arguments of a call as written, for a keyword-only swizzle reached when the receiver widens" do
+      run(<<-CRYSTAL).to_i.should eq(123)
+        #{SIMD_DECLARATIONS}
+        struct Vec
+          def swizzle(*, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32)
+            index0 &* 1000 &+ index1 &* 100 &+ index2 &* 10 &+ index3
+          end
+        end
+
+        receiver = Float32x4.splat(1.0_f32)
+        result = 0
+        round = 0
+        while round < 2
+          answer = receiver.swizzle(index0: 0, index1: 1, index2: 2, index3: 3)
+          result = answer if answer.is_a?(Int32)
+          receiver = Vec.new
+          round &+= 1
+        end
+        result
+        CRYSTAL
+    end
+
     it "refuses a shuffle_lanes named index out of range, out of order" do
       assert_error <<-CRYSTAL, "lane index 8 out of range (0...8)"
         #{SIMD_DECLARATIONS}
@@ -521,6 +604,30 @@ describe "Code gen: SIMD vector types" do
       assert_error "lib LibProbe\n  fun probe(values : {vector: Float32x4}) : Int32\nend", by_value_message
     end
 
+    it "refuses a nilable vector parameter" do
+      assert_error "lib LibProbe\n  fun probe(value : Float32x4?) : Int32\nend", by_value_message
+    end
+
+    it "refuses a vector passed to a variadic fun" do
+      assert_error <<-CRYSTAL, by_value_message
+        #{SIMD_DECLARATIONS}
+        lib LibProbe
+          fun probe(count : Int32, ...) : Int32
+        end
+
+        LibProbe.probe(1, Float32x4.splat(1.0_f32))
+        CRYSTAL
+    end
+
+    it "refuses a pointer to a callback that takes or returns a vector, since calling it passes the vector by value" do
+      assert_error "lib LibProbe\n  fun probe(callback : (Float32x4 -> Int32)*) : Int32\nend", by_value_message
+      assert_error "lib LibProbe\n  fun probe(callback : (Int32 -> Float32x4)*) : Int32\nend", by_value_message
+    end
+
+    it "accepts a pointer to a callback that takes a pointer to a vector" do
+      assert_no_errors "lib LibProbe\n  fun probe(callback : (Float32x4* -> Int32)*) : Int32\nend"
+    end
+
     it "refuses an extern struct field" do
       assert_error <<-CRYSTAL, by_value_message
         #{SIMD_DECLARATIONS}
@@ -573,6 +680,25 @@ describe "Code gen: SIMD vector types" do
 
       pick(true)
       CRYSTAL
+  end
+
+  it "keeps the integer payload and alignment of a union without a vector, on the LLVM the spec runs on" do
+    run("alignof(Int128 | Nil) &- alignof(Int128)").to_i.should eq(0)
+    run("alignof(Int64 | Float64 | Bool) &- alignof(Int64)").to_i.should eq(0)
+    ir = codegen(<<-CRYSTAL).to_s
+      def wide(flag : Bool) : Int128 | Nil
+        flag ? 1_i128 : nil
+      end
+
+      def mixed(choice : Int32) : Int64 | Float64 | Bool
+        choice == 0 ? 1_i64 : (choice == 1 ? 2.0 : true)
+      end
+
+      wide(true)
+      mixed(0)
+      CRYSTAL
+    ir.should match(/%"\(Int128 \| Nil\)" = type \{ i32, \[\d+ x i(64|128)\] \}/)
+    ir.should match(/%"\(Bool \| Float64 \| Int64\)" = type \{ i32, \[1 x i64\] \}/)
   end
 
   it "gives the vector types the size and alignment of a 128-bit register" do
