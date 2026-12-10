@@ -31,6 +31,19 @@ describe "Pointer" do
 
     it "keeps the smallest denormal, the nonzero value next to zero" do
       Pointer.malloc(2, Float32::MIN_SUBNORMAL).to_slice(2).should eq(Slice[Float32::MIN_SUBNORMAL, Float32::MIN_SUBNORMAL])
+      Pointer.malloc(2, Float64::MIN_SUBNORMAL).to_slice(2).map(&.unsafe_as(UInt64)).should eq(Slice[1_u64, 1_u64])
+    end
+
+    it "keeps the negative smallest denormal, the value next to -0.0" do
+      Pointer.malloc(2, -Float32::MIN_SUBNORMAL).to_slice(2).map(&.unsafe_as(UInt32)).should eq(Slice[0x80000001_u32, 0x80000001_u32])
+      Pointer.malloc(2, -Float64::MIN_SUBNORMAL).to_slice(2).map(&.unsafe_as(UInt64)).should eq(Slice[0x8000000000000001_u64, 0x8000000000000001_u64])
+    end
+
+    it "keeps a negative NaN with a payload bit for bit" do
+      nan32 = 0xffc00001_u32.unsafe_as(Float32)
+      Pointer.malloc(2, nan32).to_slice(2).map(&.unsafe_as(UInt32)).should eq(Slice[0xffc00001_u32, 0xffc00001_u32])
+      nan64 = 0xfff8000000000001_u64.unsafe_as(Float64)
+      Pointer.malloc(2, nan64).to_slice(2).map(&.unsafe_as(UInt64)).should eq(Slice[0xfff8000000000001_u64, 0xfff8000000000001_u64])
     end
   end
 
@@ -293,6 +306,26 @@ describe "Pointer" do
       slice = Slice[1.0_f32, 1.0_f32, 1.0_f32]
       slice.to_unsafe.fill(3, 0.0_f32)
       slice.map(&.unsafe_as(UInt32)).should eq(Slice[0_u32, 0_u32, 0_u32])
+    end
+
+    it "keeps the smallest denormals of either sign" do
+      slice = Slice[1.0_f32, 1.0_f32]
+      slice.to_unsafe.fill(2, Float32::MIN_SUBNORMAL)
+      slice.map(&.unsafe_as(UInt32)).should eq(Slice[1_u32, 1_u32])
+      slice.to_unsafe.fill(2, -Float32::MIN_SUBNORMAL)
+      slice.map(&.unsafe_as(UInt32)).should eq(Slice[0x80000001_u32, 0x80000001_u32])
+      doubles = Slice[1.0, 1.0]
+      doubles.to_unsafe.fill(2, -Float64::MIN_SUBNORMAL)
+      doubles.map(&.unsafe_as(UInt64)).should eq(Slice[0x8000000000000001_u64, 0x8000000000000001_u64])
+    end
+
+    it "keeps a negative NaN with a payload bit for bit" do
+      slice = Slice[1.0_f32, 1.0_f32]
+      slice.to_unsafe.fill(2, 0xffc00001_u32.unsafe_as(Float32))
+      slice.map(&.unsafe_as(UInt32)).should eq(Slice[0xffc00001_u32, 0xffc00001_u32])
+      doubles = Slice[1.0, 1.0]
+      doubles.to_unsafe.fill(2, 0xfff8000000000001_u64.unsafe_as(Float64))
+      doubles.map(&.unsafe_as(UInt64)).should eq(Slice[0xfff8000000000001_u64, 0xfff8000000000001_u64])
     end
 
     it "string" do
