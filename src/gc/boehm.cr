@@ -215,6 +215,7 @@ module GC
   def self.malloc(size : LibC::SizeT) : Void*
     Crystal.trace :gc, "malloc", size: size do
       ptr = LibGC.malloc(size)
+      {% if flag?(:alloc_sample) %} Crystal::AllocSample.allocated(size) {% end %}
       oom(size) if ptr.null? && size != 0
       ptr
     end
@@ -224,6 +225,7 @@ module GC
   def self.malloc_atomic(size : LibC::SizeT) : Void*
     Crystal.trace :gc, "malloc", size: size, atomic: 1 do
       ptr = LibGC.malloc_atomic(size)
+      {% if flag?(:alloc_sample) %} Crystal::AllocSample.allocated(size) {% end %}
       oom(size) if ptr.null? && size != 0
       ptr
     end
@@ -233,6 +235,7 @@ module GC
   def self.realloc(ptr : Void*, size : LibC::SizeT) : Void*
     Crystal.trace :gc, "realloc", size: size do
       new_ptr = LibGC.realloc(ptr, size)
+      {% if flag?(:alloc_sample) %} Crystal::AllocSample.allocated(size) {% end %}
       # `GC_realloc(ptr, 0)` legitimately returns NULL (free semantics), only
       # a NULL result for a non-zero size means out of memory
       oom(size) if new_ptr.null? && size != 0

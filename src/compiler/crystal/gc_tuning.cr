@@ -1,3 +1,5 @@
+require "./alloc_sample"
+
 {% if flag?(:darwin) %}
   # :nodoc:
   lib LibDarwinProcessUsage
@@ -206,6 +208,11 @@ module Crystal
         LibGC.set_free_space_divisor(LibGC::Word.new(divisor))
         self.collects_at_stages = ENV["CRYSTAL_GC_COLLECT_AT_STAGES"]? == "1"
         self.traces_stages = ENV["CRYSTAL_GC_TRACE"]? == "1"
+        {% if flag?(:alloc_sample) %}
+          if alloc_sample_path = ENV["CRYSTAL_ALLOC_SAMPLE"]?
+            AllocSample.start(alloc_sample_path)
+          end
+        {% end %}
       {% end %}
     end
 
@@ -239,6 +246,7 @@ module Crystal
     # peak so far, and the processor time used so far.
     def self.stage_finished(name : String?) : Nil
       {% unless flag?(:gc_none) || flag?(:wasm32) %}
+        {% if flag?(:alloc_sample) %} AllocSample.stage_finished(name || "?") {% end %}
         GC.collect if collects_at_stages?
         return unless traces_stages?
         stats = GC.prof_stats
