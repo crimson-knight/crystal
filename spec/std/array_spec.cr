@@ -39,6 +39,11 @@ end
 
 describe "Array" do
   describe "new" do
+    it "keeps the sign of -0.0 as the default value" do
+      Array.new(4, -0.0_f32).map(&.sign_bit).should eq([-1, -1, -1, -1])
+      Array.new(2, 0.0_f32).map(&.sign_bit).should eq([1, 1])
+    end
+
     it "creates with default value" do
       ary = Array.new(5, 3)
       ary.should eq([3, 3, 3, 3, 3])
@@ -166,6 +171,10 @@ describe "Array" do
     ([1] * 3).should eq([1, 1, 1])
     ([1, 2, 3] * 3).should eq([1, 2, 3, 1, 2, 3, 1, 2, 3])
     ([1, 2] * 10).should eq([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2])
+  end
+
+  it "keeps the sign of -0.0 in *" do
+    ([-0.0] * 3).map(&.sign_bit).should eq([-1, -1, -1])
   end
 
   describe "[]" do
@@ -744,6 +753,12 @@ describe "Array" do
   end
 
   describe "#fill" do
+    it "keeps the sign of -0.0" do
+      array = Array.new(3, 1.0_f32)
+      array.fill(-0.0_f32)
+      array.map(&.unsafe_as(UInt32)).should eq([0x80000000_u32, 0x80000000_u32, 0x80000000_u32])
+    end
+
     it "replaces values in a subrange" do
       a = [0, 1, 2, 3, 4]
       a.fill(7).should be(a)

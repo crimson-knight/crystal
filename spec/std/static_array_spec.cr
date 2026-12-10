@@ -91,6 +91,12 @@ describe "StaticArray" do
   end
 
   describe "#fill" do
+    it "keeps the sign of -0.0" do
+      array = StaticArray(Float32, 3).new(1.0_f32)
+      array.fill(-0.0_f32)
+      array.to_a.map(&.unsafe_as(UInt32)).should eq([0x80000000_u32, 0x80000000_u32, 0x80000000_u32])
+    end
+
     it "replaces values in a subrange" do
       a = StaticArray[0, 1, 2, 3, 4]
       a.fill(7)
