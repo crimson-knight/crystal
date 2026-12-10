@@ -624,6 +624,32 @@ describe "Code gen: SIMD vector types" do
       assert_error "lib LibProbe\n  fun probe(callback : (Int32 -> Float32x4)*) : Int32\nend", by_value_message
     end
 
+    it "refuses a pointer to a pointer to a callback that takes a vector" do
+      assert_error "lib LibProbe\n  fun probe(callback : (Float32x4 -> Int32)**) : Int32\nend", by_value_message
+      assert_error "lib LibProbe\n  fun probe(callback : (Float32x4 -> Int32)***) : Int32\nend", by_value_message
+    end
+
+    it "refuses a variadic argument whose to_unsafe returns a vector" do
+      assert_error <<-CRYSTAL, by_value_message
+        #{SIMD_DECLARATIONS}
+        struct Wrapper
+          def to_unsafe
+            Float32x4.splat(1.0_f32)
+          end
+        end
+
+        lib LibProbe
+          fun probe(count : Int32, ...) : Int32
+        end
+
+        LibProbe.probe(1, Wrapper.new)
+        CRYSTAL
+    end
+
+    it "accepts a pointer to a pointer to a vector" do
+      assert_no_errors "lib LibProbe\n  fun probe(values : Float32x4**) : Int32\nend"
+    end
+
     it "accepts a pointer to a callback that takes a pointer to a vector" do
       assert_no_errors "lib LibProbe\n  fun probe(callback : (Float32x4* -> Int32)*) : Int32\nend"
     end
