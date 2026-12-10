@@ -37,6 +37,11 @@ crystal-build - Compile a Crystal program
   lldb still find the debug information in the compiler cache. *crystal run*,
   *crystal spec*, *crystal eval*, *crystal play* and *crystal watch --run* run
   dsymutil by default.
+*--wasm-names*::
+  For a wasm32 target, keep the function names (the WebAssembly `name`
+  section) through Binaryen, so a profiler such as V8's names each function.
+  DWARF is stripped first, so the module is optimized as it is without the
+  option. Builds without it are unchanged.
 *--no-dsymutil*::
   On macOS, skip dsymutil after linking, also for optimized builds.
 *-D* _FLAG_, *--define* _FLAG_::

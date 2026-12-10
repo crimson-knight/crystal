@@ -505,6 +505,9 @@ class Crystal::Command
         opts.on("--no-dsymutil", "Skip dsymutil after linking on macOS") do
           compiler.dsymutil = false
         end
+        opts.on("--wasm-names", "Keep function names in a wasm32 module, for profiling") do
+          compiler.wasm_names = true
+        end
 
         opts.on("--frame-pointers auto|always|non-leaf", "Control the preservation of frame pointers") do |value|
           if frame_pointers = FramePointers.parse?(value)

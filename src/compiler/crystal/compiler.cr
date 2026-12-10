@@ -501,6 +501,12 @@ module Crystal
     # Whether to link statically
     property? static = false
 
+    # Whether a wasm32 build keeps its function names (the WebAssembly `name`
+    # section) through Binaryen, so a profiler such as V8's names each
+    # function. Set by `--wasm-names`; off by default, which leaves the module
+    # exactly as it is without the option. See `Compiler.wasm_name_section_flag`.
+    property? wasm_names = false
+
     # Whether to run `dsymutil` after linking on macOS. It writes the
     # `<output>.dwarf` file that exception backtraces read file and line
     # numbers from, and adds about 0.2 s to every build of a mid-size app.
@@ -1888,6 +1894,7 @@ module Crystal
         io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
+        io << "|wasm_names=" << wasm_names?
         io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
         LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
       end
@@ -3061,17 +3068,34 @@ module Crystal
     private def run_wasm_opt(output_filename : String, optimization_mode : OptimizationMode,
                              skip_fibers : Bool, needs_pointer_spills : Bool) : Nil
       quoted = Process.quote_posix(output_filename)
+      names_flag = Compiler.wasm_name_section_flag(wasm_names?)
+
+      # With DWARF in the module, Binaryen runs only the passes that keep it
+      # valid, so a module that keeps its names drops DWARF first and is
+      # optimized as a module without names is.
+      run_wasm_opt_pass(quoted, "--strip-dwarf", "strip-dwarf", names_flag) if names_flag
 
       if pass_flags = Compiler.wasm_spill_and_asyncify_flags(skip_fibers, needs_pointer_spills, optimization_mode)
-        run_wasm_opt_pass(quoted, pass_flags, "spill-pointers and asyncify")
+        run_wasm_opt_pass(quoted, pass_flags, "spill-pointers and asyncify", names_flag)
       end
-      run_wasm_merge(output_filename) unless skip_fibers
+      run_wasm_merge(output_filename, names_flag) unless skip_fibers
 
-      run_wasm_opt_pass(quoted, "--translate-to-exnref", "translate-to-exnref")
+      run_wasm_opt_pass(quoted, "--translate-to-exnref", "translate-to-exnref", names_flag)
 
       if level = Compiler.wasm_opt_level(optimization_mode)
-        run_wasm_opt_pass(quoted, level, "optimization")
+        run_wasm_opt_pass(quoted, level, "optimization", names_flag)
       end
+    end
+
+    # The Binaryen flag that keeps the module's `name` section through
+    # `wasm-opt` and `wasm-merge` (`-g`) for a build with `--wasm-names`, or
+    # `nil`. wasm-ld writes the function names, and each Binaryen step leaves
+    # them out of the module it writes unless it is given `-g`. DWARF passes
+    # through Binaryen either way; a build with `--wasm-names` strips it before
+    # the first step, so `-g` adds only the name section and every step
+    # optimizes as it does without names.
+    def self.wasm_name_section_flag(wasm_names : Bool) : String?
+      "-g" if wasm_names
     end
 
     # Boehm GC's functions, which asyncify leaves uninstrumented in a build with
@@ -3152,7 +3176,7 @@ module Crystal
       "-#{optimization_mode}"
     end
 
-    private def run_wasm_merge(output_filename)
+    private def run_wasm_merge(output_filename : String, names_flag : String?) : Nil
       helper_path = find_asyncify_helper
       unless helper_path
         raise CompilerError.new("asyncify_helper.wasm not found in CRYSTAL_PATH. " \
@@ -3168,7 +3192,7 @@ module Crystal
       #   - helper module (named "env" so main's crystal_* imports resolve)
       # Remaining unresolved imports stay as imports in the output.
       cmd = "#{wasm_merge} #{quoted_output} crystal_main #{quoted_helper} env" \
-            " -o #{quoted_output} --all-features"
+            " -o #{quoted_output} --all-features#{" #{names_flag}" if names_flag}"
       print_command(cmd, nil) if verbose?
       status = Process.run(cmd, shell: true, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
@@ -3186,9 +3210,9 @@ module Crystal
       nil
     end
 
-    private def run_wasm_opt_pass(quoted_filename, pass_flag, pass_name)
+    private def run_wasm_opt_pass(quoted_filename : String, pass_flag : String, pass_name : String, names_flag : String?) : Nil
       wasm_opt = Process.quote_posix(wasm32_tool("wasm-opt"))
-      cmd = "#{wasm_opt} #{quoted_filename} -o #{quoted_filename} #{pass_flag} --all-features"
+      cmd = "#{wasm_opt} #{quoted_filename} -o #{quoted_filename} #{pass_flag} --all-features#{" #{names_flag}" if names_flag}"
       print_command(cmd, nil) if verbose?
       status = Process.run(cmd, shell: true, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
       unless status.success?
