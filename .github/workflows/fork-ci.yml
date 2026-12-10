@@ -27,6 +27,14 @@ name: Fork CI
 # standard library specs, so the lowering used before LLVM 19 runs on every
 # pull request.
 #
+# The macOS jobs run on our own runner on the Mac Studio (labels self-hosted,
+# macOS, ARM64, crimson-studio-macos) for code from crimson-knight/crystal
+# itself, and on GitHub's macos-26 for everything else, pull requests from
+# outside forks included. The macos-runner job makes that choice with
+# scripts/choose_macos_runner.sh after testing it, and the repository variable
+# FORK_CI_MACOS_RUNNER=hosted sends every macOS job back to GitHub's runners.
+# The steps are the same on both runners.
+#
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
 # (SEPARATION.md): it fails a pull request that carries a commit of an
 # upstream Crystal branch or tag.
@@ -464,9 +472,41 @@ jobs:
           "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
           "$RUNNER_TEMP/in-image" '.build/simd_std_spec --verbose < /dev/null'
 
+  macos-runner:
+    name: Choose the macOS runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      runs-on: ${{ steps.choose.outputs.runs-on }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_macos_runner_test.sh
+
+      - name: Choose the runner for this event
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_MACOS_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          echo "runs-on=$(scripts/choose_macos_runner.sh)" >> "$GITHUB_OUTPUT"
+
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
-    runs-on: macos-26
+    needs: macos-runner
+    # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
+    runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
