@@ -5,16 +5,20 @@
 #
 #   our Mac Studio runner   ["self-hosted","Linux","ARM64","crimson-studio-linux"]
 #                           (x86_64: ["self-hosted","Linux","X64","crimson-studio-linux"])
-#     for code from crimson-knight/crystal itself: a push or a
+#     for code from crimson-knight/crystal itself (a push or a
 #     workflow_dispatch on crimson-knight/crystal, or a pull request whose
-#     head repository is crimson-knight/crystal. Each job runs in a new Linux
-#     VM (Apple's container tool) made from the same build image by digest;
-#     x86_64 runs under Rosetta.
+#     head repository is crimson-knight/crystal):
+#       aarch64  always, unless FORK_CI_LINUX_RUNNER is `hosted`
+#       x86_64   only while FORK_CI_LINUX_RUNNER is `studio`; the Studio runs
+#                x86_64 under Rosetta and has room for few slots, so x86_64
+#                stays on GitHub's x86_64 hardware by default
+#     Each job runs in a new Linux VM (Apple's container tool) made from the
+#     workflow's build image, by the same digest.
 #   GitHub's runner         "ubuntu-24.04-arm" (aarch64) or "ubuntu-24.04" (x86_64)
 #     for everything else, a pull request from an outside fork included, and
-#     for every event while the repository variable FORK_CI_LINUX_RUNNER is
-#     `hosted` (the switch that sends all Linux jobs back to GitHub's runners
-#     without a change to this file)
+#     for every event while FORK_CI_LINUX_RUNNER is `hosted` (the switch that
+#     sends all Linux jobs back to GitHub's runners without a change to this
+#     file)
 #
 # The Studio runner's job-started hook makes the same check before any step
 # runs, so a pull request that edits this script or the workflow still cannot
@@ -64,6 +68,9 @@ choose() {
 
 if [[ "${runner_setting}" == "hosted" ]]; then
   choose "${hosted_runner}" "FORK_CI_LINUX_RUNNER is hosted"
+fi
+if [[ "${arch}" == "x86_64" && "${runner_setting}" != "studio" ]]; then
+  choose "${hosted_runner}" "x86_64 runs on GitHub's runner unless FORK_CI_LINUX_RUNNER is studio"
 fi
 if [[ "${repository}" != "${own_repository}" ]]; then
   choose "${hosted_runner}" "repository '${repository}' is not ${own_repository}"

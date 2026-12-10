@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 #
 # Test for scripts/choose_linux_runner.sh. Each case gives the script one
-# architecture and the workflow context of one event, and checks the runner
-# it prints:
+# architecture, the workflow context of one event and the repository
+# variable FORK_CI_LINUX_RUNNER, and checks the runner it prints:
 #
-#   the Studio runner   a push, a workflow_dispatch, a pull request from a
-#                       branch of crimson-knight/crystal; for aarch64 and x86_64
-#   GitHub's runner     a pull request from an outside fork, from a fork whose
+#   the Studio runner   aarch64 (and x86_64 while the variable is `studio`):
+#                       a push, a workflow_dispatch, a pull request from a
+#                       branch of crimson-knight/crystal
+#   GitHub's runner     x86_64 while the variable is unset, empty, `hosted` or
+#                       anything but `studio`; and for both architectures a
+#                       pull request from an outside fork, from a fork whose
 #                       name differs by one character or by case, from a
 #                       deleted head repository; a pull_request_target, a
 #                       schedule or an unknown event; the workflow running in
-#                       another repository; any event while
-#                       FORK_CI_LINUX_RUNNER is `hosted`
+#                       another repository; any event while the variable is
+#                       `hosted`
 #   refused (exit 2)    an architecture other than aarch64 or x86_64
 #
 # Run it from anywhere: scripts/test/choose_linux_runner_test.sh
@@ -62,28 +65,43 @@ expect_refused() {
   fi
 }
 
-for arch in aarch64 x86_64; do
+# The own-code cases, for aarch64 with the variable unset and for both
+# architectures with the variable `studio`.
+for case_setting in "aarch64:" "aarch64:studio" "x86_64:studio"; do
+  arch="${case_setting%%:*}" setting="${case_setting#*:}"
   if [[ "${arch}" == aarch64 ]]; then studio="${studio_arm}" hosted="${hosted_arm}"; else studio="${studio_x64}" hosted="${hosted_x64}"; fi
+  label="${arch}, setting '${setting}'"
 
-  expect_runner "${studio}" "${arch}: a push to ${own}" "${arch}" "${own}" push "" ""
-  expect_runner "${studio}" "${arch}: a workflow_dispatch on ${own}" "${arch}" "${own}" workflow_dispatch "" ""
-  expect_runner "${studio}" "${arch}: a pull request from a branch of ${own}" "${arch}" "${own}" pull_request "${own}" ""
-  expect_runner "${studio}" "${arch}: a setting other than hosted changes nothing" "${arch}" "${own}" push "" "studio"
+  expect_runner "${studio}" "${label}: a push to ${own}" "${arch}" "${own}" push "" "${setting}"
+  expect_runner "${studio}" "${label}: a workflow_dispatch on ${own}" "${arch}" "${own}" workflow_dispatch "" "${setting}"
+  expect_runner "${studio}" "${label}: a pull request from a branch of ${own}" "${arch}" "${own}" pull_request "${own}" "${setting}"
 
-  expect_runner "${hosted}" "${arch}: a pull request from an outside fork" "${arch}" "${own}" pull_request "someone/crystal" ""
-  expect_runner "${hosted}" "${arch}: a pull request from a fork named one character longer" "${arch}" "${own}" pull_request "${own}x" ""
-  expect_runner "${hosted}" "${arch}: a pull request from a fork named one character shorter" "${arch}" "${own}" pull_request "${own%?}" ""
-  expect_runner "${hosted}" "${arch}: a pull request from a fork whose name differs in case" "${arch}" "${own}" pull_request "Crimson-Knight/crystal" ""
-  expect_runner "${hosted}" "${arch}: a pull request from crystal-lang/crystal" "${arch}" "${own}" pull_request "crystal-lang/crystal" ""
-  expect_runner "${hosted}" "${arch}: a pull request whose head repository was deleted" "${arch}" "${own}" pull_request "" ""
-  expect_runner "${hosted}" "${arch}: a pull_request_target, even naming ${own} as head" "${arch}" "${own}" pull_request_target "${own}" ""
-  expect_runner "${hosted}" "${arch}: a schedule" "${arch}" "${own}" schedule "" ""
-  expect_runner "${hosted}" "${arch}: an empty event name" "${arch}" "${own}" "" "" ""
-  expect_runner "${hosted}" "${arch}: a push to another repository (a fork running this workflow)" "${arch}" "someone/crystal" push "" ""
-  expect_runner "${hosted}" "${arch}: a pull request inside another repository" "${arch}" "someone/crystal" pull_request "someone/crystal" ""
-  expect_runner "${hosted}" "${arch}: a push while FORK_CI_LINUX_RUNNER is hosted" "${arch}" "${own}" push "" "hosted"
-  expect_runner "${hosted}" "${arch}: an own-branch pull request while FORK_CI_LINUX_RUNNER is hosted" "${arch}" "${own}" pull_request "${own}" "hosted"
+  expect_runner "${hosted}" "${label}: a pull request from an outside fork" "${arch}" "${own}" pull_request "someone/crystal" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request from a fork named one character longer" "${arch}" "${own}" pull_request "${own}x" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request from a fork named one character shorter" "${arch}" "${own}" pull_request "${own%?}" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request from a fork whose name differs in case" "${arch}" "${own}" pull_request "Crimson-Knight/crystal" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request from crystal-lang/crystal" "${arch}" "${own}" pull_request "crystal-lang/crystal" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request whose head repository was deleted" "${arch}" "${own}" pull_request "" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull_request_target, even naming ${own} as head" "${arch}" "${own}" pull_request_target "${own}" "${setting}"
+  expect_runner "${hosted}" "${label}: a schedule" "${arch}" "${own}" schedule "" "${setting}"
+  expect_runner "${hosted}" "${label}: an empty event name" "${arch}" "${own}" "" "" "${setting}"
+  expect_runner "${hosted}" "${label}: a push to another repository (a fork running this workflow)" "${arch}" "someone/crystal" push "" "${setting}"
+  expect_runner "${hosted}" "${label}: a pull request inside another repository" "${arch}" "someone/crystal" pull_request "someone/crystal" "${setting}"
 done
+
+# aarch64: a setting other than hosted or studio changes nothing.
+expect_runner "${studio_arm}" "aarch64: setting 'other' changes nothing" aarch64 "${own}" push "" "other"
+
+# x86_64 stays on GitHub's runner for own code unless the setting is exactly studio.
+for setting in "" "hosted" "other" "Studio" "studio " "studios"; do
+  expect_runner "${hosted_x64}" "x86_64, setting '${setting}': a push to ${own}" x86_64 "${own}" push "" "${setting}"
+  expect_runner "${hosted_x64}" "x86_64, setting '${setting}': a pull request from a branch of ${own}" x86_64 "${own}" pull_request "${own}" "${setting}"
+done
+
+# hosted sends aarch64 back to GitHub's runner too.
+expect_runner "${hosted_arm}" "aarch64: a push while FORK_CI_LINUX_RUNNER is hosted" aarch64 "${own}" push "" "hosted"
+expect_runner "${hosted_arm}" "aarch64: an own-branch pull request while FORK_CI_LINUX_RUNNER is hosted" aarch64 "${own}" pull_request "${own}" "hosted"
+expect_runner "${hosted_arm}" "aarch64: a workflow_dispatch while FORK_CI_LINUX_RUNNER is hosted" aarch64 "${own}" workflow_dispatch "" "hosted"
 
 expect_refused "an empty architecture" ""
 expect_refused "arm64 (the macOS spelling)" arm64

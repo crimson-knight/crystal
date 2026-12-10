@@ -199,15 +199,16 @@ jobs:
           mkdir -p .ci/home .ci/cache
           if [ -n "${FORK_CI_IN_BUILD_IMAGE:-}" ]; then
             # Our Mac Studio runner: the whole job runs in a Linux VM made from
-            # the build image (FORK_CI_IN_BUILD_IMAGE names it), with /mnt
-            # pointing at the checkout, so each command runs here directly,
-            # with the environment the docker command below gives it.
+            # the build image (FORK_CI_IN_BUILD_IMAGE names it). The checkout
+            # is /mnt itself (the runner's work folder links to it), as in
+            # the docker command below, so each command runs here directly
+            # with that command's environment and every path matches.
             if [ "$FORK_CI_IN_BUILD_IMAGE" != "$BUILD_IMAGE" ]; then
               echo "::error::this runner's VM is made from $FORK_CI_IN_BUILD_IMAGE, and this workflow wants $BUILD_IMAGE"
               exit 1
             fi
-            if [ "$(cd /mnt && pwd -P)" != "$(cd "$GITHUB_WORKSPACE" && pwd -P)" ]; then
-              echo "::error::/mnt is not the checkout ($GITHUB_WORKSPACE) on this runner"
+            if [ "$(cd "$GITHUB_WORKSPACE" && pwd -P)" != /mnt ]; then
+              echo "::error::the checkout ($GITHUB_WORKSPACE) is not /mnt on this runner"
               exit 1
             fi
             cat > "$RUNNER_TEMP/in-image" <<'EOF'
