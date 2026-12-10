@@ -1,5 +1,15 @@
 require "../../spec_helper"
 
+# Types the sources together, as `crystal build a.cr b.cr` does, and returns
+# the program.
+private def semantic_of_sources(*list_of_sources : {String, String}) : Program
+  compiler = Compiler.new
+  compiler.no_codegen = true
+  compiler.prelude = "empty"
+  sources = list_of_sources.map { |(filename, code)| Compiler::Source.new(filename, code) }.to_a
+  compiler.compile(sources, "output").program
+end
+
 describe "Semantic: macro" do
   it "types macro" do
     assert_type(<<-CRYSTAL) { int32 }
@@ -1479,6 +1489,61 @@ describe "Semantic: macro" do
       res.program.types.has_key?("B").should be_false
       res.program.types.has_key?("C").should be_true
       res.program.types.has_key?("D").should be_false
+    end
+
+    # The sources of `crystal build a.cr b.cr c.cr` share one list of
+    # expressions; a skip in one of them ends that source alone.
+    describe "with several sources given to the compiler" do
+      it "skips the rest of a middle source and keeps the sources after it" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "class B; end\n{% skip_file %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+          {"d.cr", "class D; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "B", "BAfterSkip", "C", "D")).should eq(["A", "B", "C", "D"])
+      end
+
+      it "skips the rest of the first source and keeps the others" do
+        program = semantic_of_sources(
+          {"a.cr", "{% skip_file %}\nclass AAfterSkip; end\n"},
+          {"b.cr", "class B; end\n"},
+        )
+
+        program.types.has_key?("AAfterSkip").should be_false
+        program.types.has_key?("B").should be_true
+      end
+
+      it "skips the rest of the last source" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "class B; end\n{% skip_file %}\nclass BAfterSkip; end\n"},
+        )
+
+        program.types.has_key?("A").should be_true
+        program.types.has_key?("B").should be_true
+        program.types.has_key?("BAfterSkip").should be_false
+      end
+
+      it "skips in every source that asks, each from its own skip on" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n{% skip_file %}\nclass AAfterSkip; end\n"},
+          {"b.cr", "{% if true %}\n  class B; end\n  {% skip_file %}\n  class BInsideSkip; end\n{% end %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "AAfterSkip", "B", "BInsideSkip", "BAfterSkip", "C")).should eq(["A", "B", "C"])
+      end
+
+      it "keeps every source when no skip is reached" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n{% skip_file if false %}\nclass AAfter; end\n"},
+          {"b.cr", "class B; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "AAfter", "B")).should eq(["A", "AAfter", "B"])
+      end
     end
   end
 
