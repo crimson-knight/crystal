@@ -265,7 +265,7 @@ jobs:
           LLVM_BOTTLE_SHA256: aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
           LLVM_DEPENDENCY_PINS: |-
             lz4 1.11.1_0 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d installed=1.11.1
-            xz 5.8.4_0 d291ad2277682238329b0e4d249e5e2c948c4b10cd64dba1963d897330ad88dd installed=5.8.4
+            xz 5.8.5_0 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a installed=5.8.5
             zstd 1.6.0_0 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4 installed=1.6.0
         run: |
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal"
