@@ -325,19 +325,15 @@ class Crystal::Type
   # Returns the SIMD vector type this type would pass across the C boundary by
   # value, if any: the type itself, a tuple, named tuple or union member, a
   # static array element, or a proc argument or return type. A pointer to data
-  # passes only an address, so it returns `nil`; a pointer to a proc is looked
+  # passes only an address, so a vector stored behind it is fine; a proc found
+  # through any number of pointers and the containers they point to is looked
   # into, because calling the proc passes its arguments by value.
   def simd_vector_by_value : SimdVectorType?
     case self
     when SimdVectorType
       self
     when PointerInstanceType
-      # Through any number of pointers, to the proc they lead to, if any.
-      pointee = self.element_type
-      while pointee.is_a?(PointerInstanceType)
-        pointee = pointee.element_type
-      end
-      pointee.simd_vector_by_value if pointee.is_a?(ProcInstanceType) || pointee.is_a?(NilableProcType)
+      self.element_type.simd_vector_in_pointed_to_callback
     when UnionType
       self.union_types.each { |union_type| union_type.simd_vector_by_value.try { |vector| return vector } }
       nil
@@ -354,6 +350,34 @@ class Crystal::Type
       self.return_type.simd_vector_by_value
     when StaticArrayInstanceType
       self.element_type.simd_vector_by_value
+    else
+      nil
+    end
+  end
+
+  # Returns the SIMD vector type that a proc stored in this type, the data a
+  # pointer points to, would pass by value when called, if any. Looks through
+  # pointers, tuples, named tuples, static arrays and unions for procs, and
+  # skips vectors stored as data, which cross the C boundary only by address:
+  # `Pointer({(Float32x4 -> Int32), Int32})` gives `Float32x4`, and
+  # `Pointer({Float32x4, Int32})` gives `nil`.
+  protected def simd_vector_in_pointed_to_callback : SimdVectorType?
+    case self
+    when ProcInstanceType, NilableProcType
+      simd_vector_by_value
+    when PointerInstanceType
+      self.element_type.simd_vector_in_pointed_to_callback
+    when UnionType
+      self.union_types.each { |union_type| union_type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when TupleInstanceType
+      self.tuple_types.each { |tuple_type| tuple_type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when NamedTupleInstanceType
+      self.entries.each { |entry| entry.type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when StaticArrayInstanceType
+      self.element_type.simd_vector_in_pointed_to_callback
     else
       nil
     end
