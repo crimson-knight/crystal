@@ -176,6 +176,23 @@ describe "ASTNode#to_s" do
   expect_to_s "enum A : B\nend"
   expect_to_s "# doc\ndef foo\nend", emit_doc: true
   expect_to_s "class Foo\n  # doc\n  def foo\n  end\nend", emit_doc: true
+  expect_to_s "# doc\nprivate FOO = 1", emit_doc: true
+  expect_to_s "# doc\n#\n# more doc\nprivate FOO = 1", emit_doc: true
+  expect_to_s "private FOO = 1", emit_doc: true
+  expect_to_s "# doc\nFOO = 1", emit_doc: true
+  expect_to_s "# doc\nprivate def foo\nend", emit_doc: true
+  expect_to_s "class Foo\n  # doc\n  private FOO = 1\nend", emit_doc: true
+  expect_to_s "class Foo\n  # doc\n  protected def foo\n  end\nend", emit_doc: true
+  expect_to_s "# doc\nprivate class Foo\n  # inner doc\n  private def foo\n  end\nend", emit_doc: true
+
+  it "writes the wrapped expression's doc before the visibility keyword" do
+    expression = Def.new("foo")
+    expression.doc = "doc"
+    node = VisibilityModifier.new(Visibility::Private, expression)
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("# doc\nprivate def foo\nend")
+  end
+
   expect_to_s "foo[x, y, a: 1, b: 2]"
   expect_to_s "foo[x, y, a: 1, b: 2] = z"
   expect_to_s %(@[Foo(1, 2, a: 1, b: 2)])
