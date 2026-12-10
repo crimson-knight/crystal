@@ -8,6 +8,7 @@ require "./c_allocator"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
 require "./codegen/link_record"
+require "./codegen/k1_probe"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
 {% if flag?(:msvc) %}
@@ -1161,7 +1162,7 @@ module Crystal
       end
 
       release_parts = release_parts_for(program, is_single_module, llvm_modules)
-      bc_flags_changed = bc_flags_changed? output_dir, release_parts
+      bc_flags_changed = K1Probe.time("bc_flags") { bc_flags_changed? output_dir, release_parts }
       target_triple = target_machine.triple
       list_of_line_patch_checks = @list_of_line_patch_checks = [] of LinePatch::Verification::Check
 
@@ -1346,7 +1347,7 @@ module Crystal
       return unless dsymutil
 
       @progress_tracker.stage("dsymutil") do
-        status = Process.run(dsymutil, ["--flat", filename])
+        status = K1Probe.time("dsymutil") { Process.run(dsymutil, ["--flat", filename]) }
         # Leave no partial companion behind.
         File.delete?("#{filename}.dwarf") unless status.success?
       end
@@ -3386,7 +3387,7 @@ module Crystal
         return if compiler.no_cache?
         return unless list_of_part_hashes = @list_of_part_hashes
 
-        CachedObjectRecord.write(hash_record_name, list_of_part_hashes, object_names)
+        K1Probe.time("module_hash_record_write") { CachedObjectRecord.write(hash_record_name, list_of_part_hashes, object_names) }
       end
 
       # The spill files of this unit's module parts that the cache has not
@@ -3461,8 +3462,8 @@ module Crystal
         # generated IR has none to make.
         return nil if spilled? || carries_cached_bitcode?
         @memory_buffer ||= begin
-          memory_buffer = llvm_mod.write_bitcode_to_memory_buffer
-          if part_hash = BitcodeHash.of_part(memory_buffer.to_slice)
+          memory_buffer = K1Probe.time("module_bitcode_serialize") { llvm_mod.write_bitcode_to_memory_buffer }
+          if part_hash = K1Probe.time("module_bitcode_hash") { BitcodeHash.of_part(memory_buffer.to_slice) }
             @list_of_part_hashes = [part_hash]
           end
           memory_buffer
@@ -3491,7 +3492,10 @@ module Crystal
       # interrupted while the `.o` file is being generated, leading to a
       # corrupted file that later would cause compilation issues. Moving a file
       # is an atomic operation so no corrupted `.o` file should be generated.
+      @k1_compile_started_at = Time.instant
+
       def compile(isolate_context = false)
+        @k1_compile_started_at = Time.instant
         if must_compile? && !patch_main_module_lines
           isolate_module_context if isolate_context
           update_bitcode_cache
@@ -3838,7 +3842,7 @@ module Crystal
       end
 
       private def update_bitcode_cache
-        delete_object_files
+        K1Probe.time("delete_object_files") { delete_object_files }
 
         if spilled?
           if compiler.no_cache?
@@ -3853,7 +3857,7 @@ module Crystal
           end
         elsif memory_buffer = @memory_buffer
           # Create the .bc file (for next compilations)
-          File.write(bc_name, memory_buffer.to_slice)
+          K1Probe.time("module_bc_file_write") { File.write(bc_name, memory_buffer.to_slice) }
           memory_buffer.dispose
           delete_cached_part_files
         else
@@ -3999,6 +4003,7 @@ module Crystal
         end
 
         simplification_started_at = Time.instant
+        K1Probe.add("unit_compile_to_simplify", (simplification_started_at - @k1_compile_started_at).total_seconds)
         target_machine = compiler.create_target_machine
         begin
           compiler.simplify_before_partitioning(llvm_mod, target_machine)
@@ -4068,6 +4073,7 @@ module Crystal
           plan.dispose
         end
 
+        K1Probe.add("partitions_teardown_after_last_done", (Time.instant - split_started_at).total_seconds - list_of_partitions.max_of(&.finished_seconds))
         if failure = list_of_partitions.compact_map(&.failure).first?
           raise failure
         end
@@ -4103,7 +4109,7 @@ module Crystal
       # from the same bitcode: then the names the record lists stand for the
       # ones its optimized module would use.
       private def prepare_partition(partition : ReleasePartition) : Nil
-        if record = PartitionObjectRecord.read?(partition.record_name)
+        if record = K1Probe.time("partition_record_read") { PartitionObjectRecord.read?(partition.record_name) }
           if record.describes?(partition.bitcode_hash, partition.object_name)
             partition.reusable_record = record
             partition.list_of_referenced_names = record.list_of_referenced_names
@@ -4112,7 +4118,7 @@ module Crystal
         end
         File.delete?(partition.record_name)
         optimize_partition(partition)
-        partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
+        partition.list_of_referenced_names = K1Probe.time("partition_name_set") { partition.llvm_mod.list_of_referenced_declaration_names }
       end
 
       # Keeps the earlier object of *partition* when the other partitions
@@ -4121,12 +4127,14 @@ module Crystal
       # use, and emits its object and its record.
       private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
         names_the_others_use = Set(String).new
+        K1Probe.time("partition_others_set") do
         list_of_partitions.each do |other_partition|
           next if other_partition.same?(partition)
           other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
         end
+        end
         llvm_module = partition.llvm_mod
-        list_of_exports = llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
+        list_of_exports = K1Probe.time("partition_exports") { llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) } }
 
         if (record = partition.reusable_record) && record.list_of_exports == list_of_exports
           partition.reused = true
@@ -4142,7 +4150,7 @@ module Crystal
         bitcode_hash = partition.bitcode_hash
         list_of_referenced_names = partition.list_of_referenced_names
         if bitcode_hash && list_of_referenced_names
-          PartitionObjectRecord.write(partition.record_name, bitcode_hash, list_of_referenced_names, list_of_exports, partition.object_name)
+          K1Probe.time("partition_record_write") { PartitionObjectRecord.write(partition.record_name, bitcode_hash, list_of_referenced_names, list_of_exports, partition.object_name) }
         end
       end
 
@@ -4188,7 +4196,7 @@ module Crystal
         # Parses the partition's *bitcode*, which it disposes of.
         def load(bitcode : LLVM::MemoryBuffer) : Nil
           @read_seconds = (Time.instant - @started_at).total_seconds
-          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
+          @bitcode_hash = K1Probe.time("partition_hash") { BitcodeHash.of_part(bitcode.to_slice) }
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
         end
