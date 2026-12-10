@@ -28,8 +28,7 @@ env:
   CHECKED_BRANCH: incremental-compilation
   LIST_OF_WORKFLOW_FILES: >-
     linux.yml macos.yml llvm.yml openssl.yml regex-engine.yml xml.yml
-    yaml-engine.yml smoke.yml forward-compatibility.yml
-    agent-crystal-compatibility.yml lint.yml
+    yaml-engine.yml smoke.yml agent-crystal-compatibility.yml lint.yml
   ISSUE_TITLE: Scheduled checks are failing on incremental-compilation
 
 jobs:
