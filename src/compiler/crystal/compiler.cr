@@ -4115,10 +4115,11 @@ module Crystal
           @partition_footprint_bytes, _ = GCTuning.footprint_bytes
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
+          names_the_partitions_use = ReferencedNameUnion.new
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
-            list_of_partitions.each { |partition| prepare_partition(partition) }
-            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
+            list_of_partitions.each { |partition| prepare_partition(partition, names_the_partitions_use) }
+            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions, names_the_partitions_use) }
           {% else %}
             # At most `@partition_worker_count` partitions are read and
             # optimized, or emitted, at the same time: each holds a slot of
@@ -4133,7 +4134,7 @@ module Crystal
                 slots.receive
                 begin
                   partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
-                  prepare_partition(partition)
+                  prepare_partition(partition, names_the_partitions_use)
                   prepared = true
                 rescue ex
                   partition.failure = ex
@@ -4144,7 +4145,7 @@ module Crystal
                 everyone_prepared.wait
                 slots.receive
                 begin
-                  finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
+                  finish_partition(partition, list_of_partitions, names_the_partitions_use) if prepared && list_of_partitions.none?(&.failure)
                 rescue ex
                   partition.failure = ex
                 ensure
@@ -4196,38 +4197,52 @@ module Crystal
       # from the same bitcode: then the names the record lists stand for the
       # ones its optimized module would use. A straight-through build reads
       # no record.
-      private def prepare_partition(partition : ReleasePartition) : Nil
+      # Either way the names go into *names_the_partitions_use*.
+      private def prepare_partition(partition : ReleasePartition, names_the_partitions_use : ReferencedNameUnion) : Nil
         unless compiler.straight_through?
           if record = PartitionObjectRecord.read?(partition.record_name)
             if record.describes?(partition.bitcode_hash, partition.object_name)
               partition.reusable_record = record
               partition.list_of_referenced_names = record.list_of_referenced_names
+              names_the_partitions_use.add(record.list_of_referenced_names)
               return
             end
           end
           File.delete?(partition.record_name)
         end
         optimize_partition(partition)
-        partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
+        list_of_referenced_names = partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
+        names_the_partitions_use.add(list_of_referenced_names)
       end
 
       # Keeps the earlier object of *partition* when the other partitions
       # use the same of its promotions as then; otherwise optimizes it (if
       # that is still to do), makes local the promotions the others do not
       # use, and emits its object and its record.
-      private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
-        names_the_others_use = Set(String).new
-        list_of_partitions.each do |other_partition|
-          next if other_partition.same?(partition)
-          other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
-        end
+      #
+      # A partition declares none of the names it defines, so the promotions
+      # the others use are the ones that any partition declares
+      # (*names_the_partitions_use*), and they are all the names the
+      # promotions are kept by. `Compiler#checkpoints_inline?` gathers the
+      # names of the other partitions for each partition instead, as before.
+      private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition),
+                                   names_the_partitions_use : ReferencedNameUnion) : Nil
         llvm_module = partition.llvm_mod
-        # The promotions of the partition, before `#drop_promotions_unused_by`
-        # forgets them. Its exports are the ones the others use.
         list_of_promotion_names = llvm_module.list_of_recorded_promotion_names
+        if compiler.checkpoints_inline?
+          names_the_others_use = Set(String).new
+          list_of_partitions.each do |other_partition|
+            next if other_partition.same?(partition)
+            other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
+          end
+          list_of_exports = PartitionObjectRecord.exports_of(list_of_promotion_names, names_the_others_use)
+          list_of_kept_names = names_the_others_use.to_a
+        else
+          list_of_exports = list_of_promotion_names.select { |name| names_the_partitions_use.includes?(name) }
+          list_of_kept_names = list_of_exports
+        end
 
         if record = partition.reusable_record
-          list_of_exports = PartitionObjectRecord.exports_of(list_of_promotion_names, names_the_others_use)
           if record.list_of_exports == list_of_exports
             partition.reused = true
             return
@@ -4237,17 +4252,32 @@ module Crystal
 
         optimize_partition(partition) unless partition.optimized?
         started_at = Time.instant
-        drop_promotions_unused_by(llvm_module, names_the_others_use.to_a)
+        drop_promotions_unused_by(llvm_module, list_of_kept_names)
         emit_object llvm_module, partition.object_name
         partition.emit_seconds = (Time.instant - started_at).total_seconds
-        write_partition_record(partition, list_of_promotion_names, names_the_others_use)
+        write_partition_record(partition, list_of_exports)
       end
 
-      # Leaves the record of the object *partition* just emitted, with the
-      # promotions of *list_of_promotion_names* that *names_the_others_use*
-      # names as its exports. The build's `CheckpointWriter` works them
-      # out and writes it. A straight-through build keeps no record.
-      private def write_partition_record(partition : ReleasePartition, list_of_promotion_names : Array(String), names_the_others_use : Set(String)) : Nil
+      # The declarations the partitions of a unit use, gathered from every
+      # thread as each partition is prepared, and read once every partition
+      # is.
+      private class ReferencedNameUnion
+        @names = Set(String).new
+        @lock = Sync::Mutex.new
+
+        def add(list_of_names : Array(String)) : Nil
+          @lock.synchronize { @names.concat(list_of_names) }
+        end
+
+        def includes?(name : String) : Bool
+          @names.includes?(name)
+        end
+      end
+
+      # Leaves the record of the object *partition* just emitted, with its
+      # exports *list_of_exports*. The build's `CheckpointWriter` writes it.
+      # A straight-through build keeps no record.
+      private def write_partition_record(partition : ReleasePartition, list_of_exports : Array(String)) : Nil
         return if compiler.straight_through?
         bitcode_hash = partition.bitcode_hash
         list_of_referenced_names = partition.list_of_referenced_names
@@ -4255,10 +4285,7 @@ module Crystal
 
         record_name = partition.record_name
         object_name = partition.object_name
-        write_record = -> do
-          list_of_exports = PartitionObjectRecord.exports_of(list_of_promotion_names, names_the_others_use)
-          PartitionObjectRecord.write(record_name, bitcode_hash, list_of_referenced_names, list_of_exports, object_name)
-        end
+        write_record = -> { PartitionObjectRecord.write(record_name, bitcode_hash, list_of_referenced_names, list_of_exports, object_name) }
         if checkpoint_writer = compiler.checkpoint_writer
           checkpoint_writer.write(&write_record)
         else
