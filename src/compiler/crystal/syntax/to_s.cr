@@ -61,7 +61,7 @@ module Crystal
       return if node.same?(@expression_documented_by_visibility_modifier)
 
       doc = node.doc
-      doc = node.exp.doc if node.is_a?(VisibilityModifier) && (doc.nil? || doc.empty?)
+      doc = doc_of_wrapped_expression(node) if node.is_a?(VisibilityModifier) && (doc.nil? || doc.empty?)
       return if doc.nil? || doc.empty?
 
       doc.each_line(chomp: true) do |line|
@@ -70,6 +70,17 @@ module Crystal
         newline
         append_indent
       end
+    end
+
+    # The doc comment of the expression *modifier* wraps, looking through
+    # nested visibility modifiers (`private private def foo`) to the first one
+    # that has a doc. A macro can copy a doc onto the generated expression alone.
+    private def doc_of_wrapped_expression(modifier : VisibilityModifier) : String?
+      expression = modifier.exp
+      doc = expression.doc
+      return doc if doc && !doc.empty?
+
+      doc_of_wrapped_expression(expression) if expression.is_a?(VisibilityModifier)
     end
 
     private def write_extra_newlines(first_node_location : Location?, second_node_location : Location?) : Nil
