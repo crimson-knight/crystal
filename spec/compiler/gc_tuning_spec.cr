@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../support/env"
 
 private DEFAULT_FLOOR = Crystal::GCTuning::FRONT_END_MIN_BYTES_ALLOCATED
 
