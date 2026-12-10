@@ -15,9 +15,9 @@ upstream change that enters this tree does so through a filed decision.
 | Our head at the separation (`incremental-compilation`) | `2254fe864f93f5ef7c5a15ca3db0d4042947f42d` | 2026-12-08 |
 
 - **Date of separation:** 2026-12-09.
-- **The merge base is the point the tooling uses.** Every upstream `master`
-  commit after `1447d239ffd7b0456fcc183731c5e684b6b074f7` is upstream's work
-  alone. [`scripts/upstream_separation.sh`](scripts/upstream_separation.sh)
+- **The merge base is the point the reference report uses.** Every upstream
+  `master` commit after `1447d239ffd7b0456fcc183731c5e684b6b074f7` is
+  upstream's work alone. [`scripts/upstream_separation.sh`](scripts/upstream_separation.sh)
   holds that commit for the scripts below.
 
 ## What stays compatible
@@ -62,11 +62,19 @@ gets a decision record.
 
 The pull request check `no-upstream-merge` in
 [`.github/workflows/fork-ci.yml`](.github/workflows/fork-ci.yml) fetches
-upstream `master` and fails a pull request whose commits include any upstream
-`master` commit made after the separation point. A ported change has a new
-commit id and passes. [`scripts/upstream_reference_report.sh`](scripts/upstream_reference_report.sh)
-lists upstream's commits since the separation point next to the decision
-recorded for each.
+every upstream branch and tag. It fails a pull request that adds any commit
+reachable from one of them, whether the merge came from upstream `master`, a
+release branch or a release tag. A ported change has a new commit id and
+passes.
+
+The check sees commit ids only. A squashed or rebased upstream change is a new
+commit to it, the same as a port, so it passes the check. The guard for that
+case is review: every pull request that brings an upstream change links its
+decision record, and the reviewer checks the change against it.
+
+[`scripts/upstream_reference_report.sh`](scripts/upstream_reference_report.sh)
+lists upstream's `master` commits since the separation point next to the
+decision recorded for each.
 
 ## License and attribution
 

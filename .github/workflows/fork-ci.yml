@@ -21,8 +21,8 @@ name: Fork CI
 #              line patches, stable numbering, the macro run seed)
 #
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
-# (SEPARATION.md): it fails a pull request that carries a commit of upstream
-# master made after the separation point.
+# (SEPARATION.md): it fails a pull request that carries a commit of an
+# upstream Crystal branch or tag.
 #
 # Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
@@ -83,10 +83,10 @@ env:
 jobs:
   no-upstream-merge:
     name: no-upstream-merge
-    # Fails when a commit in the pull request is also on crystal-lang/crystal
-    # master after the separation point (scripts/upstream_separation.sh). An
-    # upstream change we adopt arrives as a new commit of ours, with a record
-    # under doc/upstream-decisions/, and passes.
+    # Fails when a commit the pull request adds is also on an upstream Crystal
+    # branch or tag (master, release branches, release tags). An upstream
+    # change we adopt arrives as a new commit of ours, with a record under
+    # doc/upstream-decisions/, and passes. See SEPARATION.md.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -94,10 +94,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Download Crystal source with its history
+      - name: Download Crystal source with its full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The check refuses a shallow checkout.
           fetch-depth: 0
           # Commits and trees only; the check compares commit ids.
           filter: blob:none
@@ -105,16 +106,17 @@ jobs:
       - name: Test the check on fixture histories
         run: scripts/test/check_no_upstream_merge_test.sh
 
-      - name: Fetch upstream master
+      - name: Fetch upstream's branches and tags
         run: |
           source scripts/upstream_separation.sh
-          git fetch --no-tags --filter=blob:none "$UPSTREAM_REPOSITORY_URL" '+refs/heads/master:refs/remotes/upstream/master'
+          git fetch --no-tags --filter=blob:none "$UPSTREAM_REPOSITORY_URL" \
+            '+refs/heads/*:refs/upstream/heads/*' '+refs/tags/*:refs/upstream/tags/*'
 
       - name: Check the pull request's commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: scripts/check_no_upstream_merge.sh "$BASE_SHA..$HEAD_SHA" refs/remotes/upstream/master
+        run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"

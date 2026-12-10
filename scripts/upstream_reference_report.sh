@@ -12,8 +12,10 @@
 #
 #   scripts/upstream_reference_report.sh [--fetch] [UPSTREAM_REF]
 #
-#   --fetch       fetch upstream master into refs/remotes/upstream/master first
-#   UPSTREAM_REF  upstream master in this checkout (default upstream/master)
+#   --fetch       fetch upstream master into refs/upstream/heads/master first
+#   UPSTREAM_REF  upstream master in this checkout
+#                 (default refs/upstream/heads/master, where the
+#                 no-upstream-merge job fetches it)
 
 set -euo pipefail
 
@@ -58,11 +60,11 @@ main() {
     shift
   fi
   [[ $# -le 1 ]] || fail_with_usage_error "usage: scripts/upstream_reference_report.sh [--fetch] [UPSTREAM_REF]"
-  local upstream_ref="${1:-upstream/master}"
+  local upstream_ref="${1:-refs/upstream/heads/master}"
 
   cd "${REPO_ROOT}"
   if ((should_fetch)); then
-    git fetch --no-tags "${UPSTREAM_REPOSITORY_URL}" "+refs/heads/master:refs/remotes/upstream/master"
+    git fetch --no-tags "${UPSTREAM_REPOSITORY_URL}" "+refs/heads/master:refs/upstream/heads/master"
   fi
   git rev-parse --verify --quiet "${upstream_ref}^{commit}" >/dev/null ||
     fail_with_usage_error "missing ${upstream_ref}; run with --fetch"
