@@ -1,8 +1,10 @@
 require "../../../spec_helper"
 
-# The `record` macro exactly as the standard library defines it, so these
-# specs expand the same source `crystal docs` expands in a real project.
-private RECORD_MACRO = {{ read_file("#{__DIR__}/../../../../../src/macros.cr") }}
+# The `record` macro and the `getter` family exactly as the standard library
+# defines them, so these specs expand the same source `crystal docs` expands
+# in a real project.
+private RECORD_MACRO  = {{ read_file("#{__DIR__}/../../../../../src/macros.cr") }}
+private GETTER_MACROS = {{ read_file("#{__DIR__}/../../../../../src/object/properties.cr") }}
 
 # A macro that builds a class body from the block it is given.
 private CLASS_BUILDER_MACRO = <<-CRYSTAL
@@ -14,7 +16,7 @@ private CLASS_BUILDER_MACRO = <<-CRYSTAL
   CRYSTAL
 
 private def documented_program(code : String) : Program
-  top_level_semantic("#{RECORD_MACRO}\n#{CLASS_BUILDER_MACRO}\n#{code}", wants_doc: true).program
+  top_level_semantic("#{RECORD_MACRO}\n#{GETTER_MACROS}\n#{CLASS_BUILDER_MACRO}\n#{code}", wants_doc: true).program
 end
 
 private def constant(program : Program, owner : String, name : String) : Const

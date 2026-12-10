@@ -177,7 +177,7 @@ describe "ASTNode#to_s" do
   expect_to_s "# doc\ndef foo\nend", emit_doc: true
   expect_to_s "class Foo\n  # doc\n  def foo\n  end\nend", emit_doc: true
   expect_to_s "# doc\nprivate FOO = 1", emit_doc: true
-  expect_to_s "# doc\n#\n# more doc\nprivate FOO = 1", emit_doc: true
+  expect_to_s "# doc\n#\n# more doc\nprivate FOO = 1", "# doc\n# \n# more doc\nprivate FOO = 1", emit_doc: true
   expect_to_s "private FOO = 1", emit_doc: true
   expect_to_s "# doc\nFOO = 1", emit_doc: true
   expect_to_s "# doc\nprivate def foo\nend", emit_doc: true
