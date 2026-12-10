@@ -9,6 +9,7 @@
 #   an example run in no slice                        fail, naming it
 #   an example run in two slices                      fail, naming it
 #   slices that list different suites                 fail
+#   a suite of zero examples                          fail
 #   a slice whose report is missing                   report error
 #
 # Run it from anywhere: scripts/test/check_spec_shard_coverage_test.sh
@@ -90,7 +91,7 @@ write_report "${fixture_directory}/twins/0/all-examples.xml" "c_spec.cr:4:works"
 write_report "${fixture_directory}/twins/0/examples-run.xml" "c_spec.cr:4:works"
 write_report "${fixture_directory}/twins/1/all-examples.xml" "c_spec.cr:4:works" "c_spec.cr:4:works"
 write_report "${fixture_directory}/twins/1/examples-run.xml" "c_spec.cr:4:works"
-expect_check "two examples with the same name, each run once" 0 "every example ran exactly once" \
+expect_check "two examples with the same name, each run once" 0 "shared names: 1, covering 2 examples" \
   "${fixture_directory}/twins/0" "${fixture_directory}/twins/1"
 
 # One example runs in no slice.
@@ -116,6 +117,14 @@ write_report "${fixture_directory}/different/1/all-examples.xml" "a_spec.cr:3:ad
 write_report "${fixture_directory}/different/1/examples-run.xml" "b_spec.cr:9:formats"
 expect_check "slices that list different suites" 1 "lists a different suite" \
   "${fixture_directory}/different/0" "${fixture_directory}/different/1"
+
+# The spec binary registered no examples: every report is well formed and empty.
+write_report "${fixture_directory}/empty/0/all-examples.xml"
+write_report "${fixture_directory}/empty/0/examples-run.xml"
+write_report "${fixture_directory}/empty/1/all-examples.xml"
+write_report "${fixture_directory}/empty/1/examples-run.xml"
+expect_check "a suite of zero examples" 1 "the suite lists no examples" \
+  "${fixture_directory}/empty/0" "${fixture_directory}/empty/1"
 
 # The second slice left no report of what it ran (it timed out or crashed).
 write_report "${fixture_directory}/unfinished/0/all-examples.xml" "${list_of_suite_examples[@]}"

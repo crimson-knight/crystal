@@ -11,8 +11,9 @@
 #
 # An example is named by its file, line, class name and description. The
 # check fails when the slices' whole-suite lists differ from one another, when
-# an example of the suite ran in no slice, or when an example ran more times
-# than the suite holds it (in two slices, for instance).
+# an example of the suite ran in no slice, when an example ran more times
+# than the suite holds it (in two slices, for instance), or when the suite
+# lists no examples at all.
 #
 # Usage:
 #
@@ -100,7 +101,19 @@ run_count="$(wc -l <"${examples_run}" | tr -d ' ')"
 missing_count="$(wc -l <"${list_of_missing}" | tr -d ' ')"
 extra_count="$(wc -l <"${list_of_extra}" | tr -d ' ')"
 
+# Examples that share file, line, class name and description (made in a loop,
+# for instance) are told apart only by their count, so for them the check
+# proves the total number of runs, not which copy ran.
+shared_key_count="$(uniq -d "${all_examples}" | wc -l | tr -d ' ')"
+shared_example_count="$(uniq -D "${all_examples}" | wc -l | tr -d ' ')"
+
 echo "${label}: ${#list_of_slice_directories[@]} slices, ${suite_count} examples in the suite, ${run_count} runs, ${missing_count} examples run in no slice, ${extra_count} extra runs"
+echo "${label}: shared names: ${shared_key_count}, covering ${shared_example_count} examples (same file, line and description; checked by count only)"
+
+if [ "${suite_count}" = 0 ]; then
+  echo "::error::${label}: the suite lists no examples, so the slices proved nothing; the spec binary registered no examples"
+  exit 1
+fi
 
 if [ "${missing_count}" != 0 ]; then
   echo "::error::${label}: ${missing_count} examples ran in no slice"

@@ -78,6 +78,7 @@ module Spec
     # spec files define them, so the slices of one suite never overlap and
     # together hold every example, whatever order the examples run in later.
     def filter_by_split(split_filter : SplitFilter)
+      split_filter.check_bounds
       example_counter = SplitExampleCounter.new
       children.select!(&.filter_by_split(split_filter, example_counter))
     end

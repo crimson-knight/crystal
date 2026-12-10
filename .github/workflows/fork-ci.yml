@@ -688,7 +688,7 @@ jobs:
           # As on Linux: a random order within the slice, its seed printed first.
           spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
           echo "SPEC_SPLIT=$spec_split order=$spec_seed"
-          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
+          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' CRYSTAL_PATH=\"lib:\$PWD/src\" make compiler_spec order=$spec_seed"
           make .build/compiler_spec
           mkdir -p .ci/spec-coverage
           # The whole suite, listed without running it, for spec-slice-coverage.
@@ -735,7 +735,24 @@ jobs:
       - name: Check each platform's slices
         run: |
           check_status=0
-          for platform in linux-x86_64 linux-aarch64 macos-arm64; do
+          # The platforms whose slices must report, plus any other platform a
+          # slice reported from, so a platform added to the matrix is checked
+          # as soon as its slices upload their lists.
+          list_of_platforms=(linux-x86_64 linux-aarch64 macos-arm64)
+          shopt -s nullglob
+          for slice_directory in spec-coverage/spec-coverage-*-compiler-*of*; do
+            platform="${slice_directory#spec-coverage/spec-coverage-}"
+            platform="${platform%-compiler-*}"
+            case " ${list_of_platforms[*]} " in
+              *" $platform "*) ;;
+              *)
+                echo "::notice::slices reported from $platform, which is not in the required list; checking it too"
+                list_of_platforms+=("$platform")
+                ;;
+            esac
+          done
+          shopt -u nullglob
+          for platform in "${list_of_platforms[@]}"; do
             # The slice count comes from the matrix part names (compiler-NofM);
             # every slice 0 to M-1 must have left its lists.
             shopt -s nullglob
