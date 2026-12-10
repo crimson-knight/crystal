@@ -179,15 +179,23 @@ describe "Crystal::Compiler.wasm_spill_and_asyncify_flags" do
   end
 end
 
-describe "Crystal::Compiler.wasm_debug_info_flag" do
-  it "keeps the wasm names and DWARF through Binaryen for every build with debug information" do
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::Default).should eq("-g")
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::LineNumbers).should eq("-g")
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::All).should eq("-g")
+describe "Crystal::Compiler.wasm_name_section_flag" do
+  it "keeps the name section through Binaryen with --wasm-names" do
+    Crystal::Compiler.wasm_name_section_flag(true).should eq("-g")
   end
 
-  it "adds nothing for a build without debug information (--no-debug)" do
-    Crystal::Compiler.wasm_debug_info_flag(Crystal::Debug::None).should be_nil
+  it "adds nothing without --wasm-names" do
+    Crystal::Compiler.wasm_name_section_flag(false).should be_nil
+  end
+end
+
+describe "Crystal::Compiler#wasm_names?" do
+  it "is off by default, at every debug level" do
+    [Crystal::Debug::None, Crystal::Debug::LineNumbers, Crystal::Debug::Variables, Crystal::Debug::All].each do |debug|
+      compiler = Crystal::Compiler.new
+      compiler.debug = debug
+      compiler.wasm_names?.should be_false
+    end
   end
 end
 
