@@ -68,9 +68,11 @@ release branch or a release tag. A ported change has a new commit id and
 passes.
 
 The check sees commit ids only. A squashed or rebased upstream change is a new
-commit to it, the same as a port, so it passes the check. The guard for that
-case is review: every pull request that brings an upstream change links its
-decision record, and the reviewer checks the change against it.
+commit to it, the same as a port, so it passes the check. So does an upstream
+change that is not merged yet: its commits exist only on an upstream pull
+request or a contributor's fork, which the check does not fetch. The guard for
+these cases is review: every pull request that brings an upstream change links
+its decision record, and the reviewer checks the change against it.
 
 [`scripts/upstream_reference_report.sh`](scripts/upstream_reference_report.sh)
 lists upstream's `master` commits since the separation point next to the
