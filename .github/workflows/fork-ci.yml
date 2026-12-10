@@ -37,13 +37,17 @@ name: Fork CI
 # compares the slices' union with the whole list
 # (scripts/check_spec_shard_coverage.sh).
 #
-# The macOS compiler slices (macos-compiler) are the one group a pull request
-# may skip: the macos-compiler-slices job runs them only when the pull request
-# changes a compiler path (COMPILER_PATHS below), and spec-slice-coverage then
-# requires macOS slices exactly when they were to run. Every push to
-# incremental-compilation and every workflow_dispatch runs them, so each
-# merged change gets the full macOS run as it lands. Every other job runs on
-# every pull request.
+# macOS runs last, and only after Linux passes: every macOS job needs the
+# Linux jobs (linux, wasm32-simd, llvm15-simd), so a pull request that fails
+# on Linux spends no Apple hardware; its macOS jobs show as skipped and the
+# run is red from the Linux failure. The macOS compiler slices
+# (macos-compiler) also run on a pull request only when it changes native
+# bindings: the macos-compiler-slices job decides from NATIVE_BINDING_PATHS
+# below and from the C library declarations in the changed files, and
+# spec-slice-coverage requires macOS slices exactly when the decision is run
+# and Linux passed. Every push to incremental-compilation and every
+# workflow_dispatch runs the slices, so each merged change gets the full
+# macOS run as it lands.
 #
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
 # (SEPARATION.md): it fails a pull request that carries a commit of an
@@ -105,37 +109,55 @@ env:
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
-  # The compiler paths. A pull request that changes none of these files skips
-  # the macOS compiler slices (macos-compiler); everything else still runs,
-  # and the push of every merged change runs the macOS slices too. The list
-  # errs wide; scripts/choose_macos_compiler_slices.sh reads it (`*` within
-  # one path segment, `/**` everything under a directory):
-  #   - the compiler, its specs and what they load: src/compiler, src/llvm,
-  #     spec/compiler, spec/compiler_spec.cr, spec/spec_helper.cr,
-  #     spec/support, and the shards the compiler requires (lib/, shard.yml,
-  #     shard.lock)
-  #   - the standard library the compiler and its specs build on: every
-  #     top-level src/*.cr (src/prelude.cr and the files it requires, and the
-  #     ones spec programs require by name: big, log, uri, ini, strict,
-  #     primitives) and every src/ directory the prelude, the compiler or the
-  #     compiler spec suite requires on any platform. Left out: benchmark,
-  #     oauth, oauth2, uuid and xml, which none of them requires.
-  #   - the build and this workflow: Makefile, bin/, this file, and the
-  #     scripts it runs
-  COMPILER_PATHS: >-
-    src/compiler/** src/llvm/** spec/compiler/** spec/compiler_spec.cr
-    spec/spec_helper.cr spec/support/** lib/** shard.yml shard.lock
+  # The native bindings: code that differs by platform or talks to C or the
+  # operating system, where macOS can break while Linux passes. A pull
+  # request runs the macOS compiler slices only when it changes one of these
+  # files, or a src/ Crystal file that declares a C library (`@[Link` or
+  # `lib Name`; scripts/choose_macos_compiler_slices.sh finds those itself).
+  # Pure standard library and compiler semantic changes skip them; Linux
+  # runs every slice on every pull request, and the push runs macOS.
+  # `*` matches within one path segment, `/**` everything under a directory.
+  #   - C and OS bindings: LibC for every target, the system layer shared by
+  #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
+  #     and C++ extension, the event loops (kqueue on macOS), fiber context
+  #     switching, stack unwinding and Mach-O/DWARF reading, the collector,
+  #     and the OS calls in vendored Beryl (TLS fiber stack pages)
+  #   - the compiler's native side: targets, the C ABI, linking (link.cr and
+  #     the linker command in compiler.cr), the dynamic library loader, and
+  #     the files that call the OS (allocator, memory limits and census, GC
+  #     tuning, machine cores, codegen workers, the build server's fork and
+  #     socket, persisted inference, the file watchers), with their specs
+  #   - the build and CI: Makefile, bin/, this workflow and its scripts
+  NATIVE_BINDING_PATHS: >-
+    src/lib_c.cr src/lib_c/**
+    src/crystal/system.cr src/crystal/system/*.cr src/crystal/system/unix/**
+    src/llvm.cr src/llvm/**
+    src/crystal/event_loop.cr src/crystal/event_loop/**
+    src/fiber/context.cr src/fiber/context/**
+    src/exception/call_stack.cr src/exception/call_stack/** src/exception/lib_unwind.cr
+    src/crystal/dwarf.cr src/crystal/dwarf/**
+    src/gc.cr src/gc/**
+    src/crystal/vendor/beryl/tls/fiber_stack_pages.cr
 
-    src/*.cr
-    src/big/** src/channel/** src/char/** src/compress/** src/crypto/**
-    src/crystal/** src/csv/** src/digest/** src/dir/** src/ecr/**
-    src/exception/** src/fiber/** src/file/** src/float/** src/gc/**
-    src/html/** src/http/** src/indexable/** src/io/** src/json/**
-    src/lib_c/** src/lib_z/** src/log/** src/math/** src/mime/**
-    src/object/** src/openssl/** src/process/** src/random/** src/range/**
-    src/regex/** src/slice/** src/socket/** src/spec/** src/strict/**
-    src/string/** src/sync/** src/syscall/** src/system/** src/time/**
-    src/unicode/** src/uri/** src/yaml/**
+    src/compiler/crystal/codegen/target*.cr
+    src/compiler/crystal/codegen/abi.cr src/compiler/crystal/codegen/abi/**
+    src/compiler/crystal/codegen/link.cr src/compiler/crystal/codegen/link_record.cr
+    src/compiler/crystal/compiler.cr
+    src/compiler/crystal/loader.cr src/compiler/crystal/loader/unix.cr
+    src/compiler/crystal/c_allocator.cr src/compiler/crystal/gc_tuning.cr
+    src/compiler/crystal/machine_cores.cr src/compiler/crystal/memory_budget.cr
+    src/compiler/crystal/frontend/memory_limit.cr
+    src/compiler/crystal/semantic/memory_census.cr
+    src/compiler/crystal/semantic/inference_state_census.cr
+    src/compiler/crystal/codegen_worker.cr src/compiler/crystal/codegen_worker_pool.cr
+    src/compiler/crystal/codegen/peak_probe.cr
+    src/compiler/crystal/infer_reuse/** src/compiler/crystal/infer_persist/**
+    src/compiler/crystal/tools/watch/**
+    spec/compiler/codegen/target*_spec.cr spec/compiler/codegen/abi/**
+    spec/compiler/codegen/c_abi/** spec/compiler/codegen/library_path_spec.cr
+    spec/compiler/loader/** spec/compiler/infer_reuse/**
+    spec/compiler/c_allocator_spec.cr spec/compiler/machine_cores_spec.cr
+    spec/compiler/memory_budget_spec.cr
 
     Makefile bin/** .github/workflows/fork-ci.yml
     scripts/choose_macos_compiler_slices.sh scripts/choose_macos_runner.sh
@@ -545,6 +567,8 @@ jobs:
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
+    # Linux first: no Apple hardware for a change that fails on Linux.
+    needs: [linux, wasm32-simd, llvm15-simd]
     runs-on: macos-26
     timeout-minutes: 100
     strategy:
@@ -791,10 +815,11 @@ jobs:
 
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
-    # parts. A pull request that changes no compiler path (COMPILER_PATHS)
-    # skips them; macos-compiler-slices decides.
+    # parts. They run after Linux passes, and on a pull request only when it
+    # changes native bindings; macos-compiler-slices decides. With no status
+    # function in `if`, a failed or cancelled Linux job skips them.
     name: macOS arm64 compiler slices
-    needs: macos-compiler-slices
+    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices]
     if: needs.macos-compiler-slices.outputs.decision == 'run'
     runs-on: macos-26
     timeout-minutes: 100
@@ -814,7 +839,7 @@ jobs:
     # example of the compiler spec suite exactly once. It runs whatever the
     # slices' results, so a failing slice still has its coverage checked.
     name: "Compiler spec slices cover the suite"
-    needs: [linux, macos, macos-compiler-slices, macos-compiler]
+    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos, macos-compiler]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -838,7 +863,9 @@ jobs:
 
       - name: Check each platform's slices
         # macOS is required exactly when its compiler slices were to run
-        # (macos-compiler-slices); see scripts/check_spec_shard_platforms.sh.
+        # (macos-compiler-slices) and the Linux jobs they wait on passed; see
+        # scripts/check_spec_shard_platforms.sh.
         env:
           MACOS_COMPILER_SLICES: ${{ needs.macos-compiler-slices.outputs.decision }}
-        run: scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_COMPILER_SLICES"
+          LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
+        run: scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_COMPILER_SLICES" "$LINUX_JOBS"

@@ -16,13 +16,17 @@
 # the way the spec-slice-coverage job downloads them:
 #
 #   macOS slices skipped on purpose (decision skip), Linux complete   pass
-#   decision run, every platform complete                             pass
-#   decision run, macOS left no slices                                fail
+#   decision run, Linux passed, every platform complete               pass
+#   decision run, Linux passed, macOS left no slices                  fail
 #   decision run, macOS left 3 of its 4 slices                        fail
 #   decision skip, one Linux slice missing                            fail
 #   decision skip, macOS slices present and short of the suite        fail
 #   no decision (the decision job failed), Linux complete             fail
 #   decision `Skip` (one character off in case)                       fail
+#   decision run, Linux failed, macOS skipped after it                pass (the run is red from Linux)
+#   decision run, Linux failed, a Linux slice missing                 fail
+#   decision skip, Linux failed, Linux complete                       pass
+#   Linux result empty, or `Passed` (one character off in case)       fail
 #
 # Run it from anywhere: scripts/test/check_spec_shard_coverage_test.sh
 
@@ -152,12 +156,12 @@ print_indented() {
   while IFS= read -r line; do echo "    ${line}"; done <<<"$1"
 }
 
-# expect_platforms DESCRIPTION EXPECTED_STATUS EXPECTED_OUTPUT_TEXT COVERAGE_DIRECTORY DECISION
+# expect_platforms DESCRIPTION EXPECTED_STATUS EXPECTED_OUTPUT_TEXT COVERAGE_DIRECTORY DECISION LINUX_JOBS
 expect_platforms() {
   local description="$1" expected_status="$2" expected_text="$3"
   case_count=$((case_count + 1))
   local output status=0
-  output="$("${CHECK_PLATFORMS}" "$4" "$5" 2>&1)" || status=$?
+  output="$("${CHECK_PLATFORMS}" "$4" "$5" "$6" 2>&1)" || status=$?
   if [ "${status}" != "${expected_status}" ]; then
     echo "FAIL ${description}: exit status ${status}, expected ${expected_status}"
     print_indented "${output}"
@@ -194,39 +198,61 @@ write_linux_slices() {
 
 write_linux_slices "${fixture_directory}/platforms-skip"
 expect_platforms "macOS slices skipped on purpose, Linux complete" 0 "macos-arm64: compiler slices skipped on purpose" \
-  "${fixture_directory}/platforms-skip" skip
+  "${fixture_directory}/platforms-skip" skip passed
 
 write_linux_slices "${fixture_directory}/platforms-all"
 write_platform_slices "${fixture_directory}/platforms-all" macos-arm64 0 1 2 3
 expect_platforms "decision run, every platform complete" 0 "compiler specs, macos-arm64: every example ran exactly once" \
-  "${fixture_directory}/platforms-all" run
+  "${fixture_directory}/platforms-all" run passed
 
 write_linux_slices "${fixture_directory}/platforms-run-no-macos"
 expect_platforms "decision run, macOS left no slices" 1 "compiler specs, macos-arm64: no slice left its example lists" \
-  "${fixture_directory}/platforms-run-no-macos" run
+  "${fixture_directory}/platforms-run-no-macos" run passed
 
 write_linux_slices "${fixture_directory}/platforms-run-macos-short"
 write_platform_slices "${fixture_directory}/platforms-run-macos-short" macos-arm64 0 1 3
 expect_platforms "decision run, macOS left 3 of its 4 slices" 1 "spec-coverage-macos-arm64-compiler-2of4/all-examples.xml is missing or empty" \
-  "${fixture_directory}/platforms-run-macos-short" run
+  "${fixture_directory}/platforms-run-macos-short" run passed
 
 write_platform_slices "${fixture_directory}/platforms-skip-linux-short" linux-x86_64 0 1 2 3
 write_platform_slices "${fixture_directory}/platforms-skip-linux-short" linux-aarch64 0 1 2
 expect_platforms "decision skip, one Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-3of4/all-examples.xml is missing or empty" \
-  "${fixture_directory}/platforms-skip-linux-short" skip
+  "${fixture_directory}/platforms-skip-linux-short" skip passed
 
 write_linux_slices "${fixture_directory}/platforms-skip-macos-present"
 write_platform_slices "${fixture_directory}/platforms-skip-macos-present" macos-arm64 0 1
 expect_platforms "decision skip, macOS slices present and short of the suite" 1 "slices reported from macos-arm64" \
-  "${fixture_directory}/platforms-skip-macos-present" skip
+  "${fixture_directory}/platforms-skip-macos-present" skip passed
 
 write_linux_slices "${fixture_directory}/platforms-no-decision"
 expect_platforms "no decision (the decision job failed), Linux complete" 1 "the macOS compiler slice decision is '', not run or skip" \
-  "${fixture_directory}/platforms-no-decision" ""
+  "${fixture_directory}/platforms-no-decision" "" passed
 
 write_linux_slices "${fixture_directory}/platforms-skip-case"
 expect_platforms "decision Skip, one character off in case" 1 "the macOS compiler slice decision is 'Skip', not run or skip" \
-  "${fixture_directory}/platforms-skip-case" Skip
+  "${fixture_directory}/platforms-skip-case" Skip passed
+
+# Linux first: the macOS jobs wait for Linux, so a Linux failure skips them.
+write_linux_slices "${fixture_directory}/platforms-linux-failed"
+expect_platforms "decision run, Linux failed, macOS skipped after it" 0 "macos-arm64: not required, because the Linux jobs it waits on did not pass" \
+  "${fixture_directory}/platforms-linux-failed" run failed
+
+write_platform_slices "${fixture_directory}/platforms-linux-failed-short" linux-x86_64 0 1 2 3
+write_platform_slices "${fixture_directory}/platforms-linux-failed-short" linux-aarch64 0 2 3
+expect_platforms "decision run, Linux failed, a Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-1of4/all-examples.xml is missing or empty" \
+  "${fixture_directory}/platforms-linux-failed-short" run failed
+
+write_linux_slices "${fixture_directory}/platforms-skip-linux-failed"
+expect_platforms "decision skip, Linux failed, Linux complete" 0 "compiler slices skipped on purpose" \
+  "${fixture_directory}/platforms-skip-linux-failed" skip failed
+
+write_linux_slices "${fixture_directory}/platforms-linux-empty"
+expect_platforms "Linux result empty" 1 "the Linux jobs' result is '', not passed or failed" \
+  "${fixture_directory}/platforms-linux-empty" run ""
+
+write_linux_slices "${fixture_directory}/platforms-linux-case"
+expect_platforms "Linux result Passed, one character off in case" 1 "the Linux jobs' result is 'Passed', not passed or failed" \
+  "${fixture_directory}/platforms-linux-case" run Passed
 
 echo "${case_count} cases, ${failure_count} failures"
 [ "${failure_count}" = 0 ]

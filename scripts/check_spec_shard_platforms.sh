@@ -9,47 +9,66 @@
 # platforms checked are:
 #
 #   linux-x86_64, linux-aarch64   always
-#   macos-arm64                   when MACOS_COMPILER_SLICES is `run`; when it
-#                                 is `skip` (a pull request that changes no
-#                                 compiler path, so the macOS slices were
-#                                 skipped on purpose) macOS is not required
+#   macos-arm64                   when MACOS_COMPILER_SLICES is `run` and
+#                                 LINUX_JOBS is `passed`. It is not required
+#                                 when the decision is `skip` (a pull request
+#                                 that changes no native binding), nor when
+#                                 the Linux jobs failed: the macOS jobs wait
+#                                 for Linux, so they were skipped, and the run
+#                                 is already red from the Linux failure
 #   any other platform            whose slices left lists, so a platform added
 #                                 to the matrix is checked as soon as its
 #                                 slices upload them
 #
-# A required platform whose slices left no lists, or that is missing one slice
+# A checked platform whose slices left no lists, or that is missing one slice
 # from 0 to M-1, fails the check. MACOS_COMPILER_SLICES is the output of
-# scripts/choose_macos_compiler_slices.sh; any value other than `run` or
-# `skip` (empty, because the decision job failed) fails the check.
+# scripts/choose_macos_compiler_slices.sh and must be `run` or `skip` (empty
+# means the decision job failed); LINUX_JOBS must be `passed` or `failed`.
+# Any other value fails the check.
 #
 # Usage:
 #
-#   scripts/check_spec_shard_platforms.sh COVERAGE_DIRECTORY MACOS_COMPILER_SLICES
+#   scripts/check_spec_shard_platforms.sh COVERAGE_DIRECTORY MACOS_COMPILER_SLICES LINUX_JOBS
 #
 # Exit status: 0 when every checked platform's slices ran every example
 # exactly once, 1 otherwise.
 
 set -euo pipefail
 
-if [ "$#" != 2 ]; then
-  echo "usage: $0 COVERAGE_DIRECTORY MACOS_COMPILER_SLICES" >&2
+if [ "$#" != 3 ]; then
+  echo "usage: $0 COVERAGE_DIRECTORY MACOS_COMPILER_SLICES LINUX_JOBS" >&2
   exit 1
 fi
 
 readonly coverage_directory="$1"
 readonly macos_compiler_slices="$2"
+readonly linux_jobs="$3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 
-list_of_platforms=(linux-x86_64 linux-aarch64)
 case "${macos_compiler_slices}" in
-  run) list_of_platforms+=(macos-arm64) ;;
-  skip) echo "macos-arm64: compiler slices skipped on purpose (no compiler path changed); not required" ;;
+  run | skip) ;;
   *)
     echo "::error::the macOS compiler slice decision is '${macos_compiler_slices}', not run or skip; the decision job did not finish"
     exit 1
     ;;
 esac
+case "${linux_jobs}" in
+  passed | failed) ;;
+  *)
+    echo "::error::the Linux jobs' result is '${linux_jobs}', not passed or failed"
+    exit 1
+    ;;
+esac
+
+list_of_platforms=(linux-x86_64 linux-aarch64)
+if [ "${macos_compiler_slices}" = skip ]; then
+  echo "macos-arm64: compiler slices skipped on purpose (no native binding changed); not required"
+elif [ "${linux_jobs}" = failed ]; then
+  echo "macos-arm64: not required, because the Linux jobs it waits on did not pass (the run fails on Linux)"
+else
+  list_of_platforms+=(macos-arm64)
+fi
 
 check_status=0
 shopt -s nullglob

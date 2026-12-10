@@ -2,20 +2,28 @@
 #
 # Test for scripts/choose_macos_compiler_slices.sh. It builds a fixture git
 # history, makes one pull request branch per case, and checks the decision the
-# script prints for it, with the compiler path list read from fork-ci.yml:
+# script prints for it, with the native binding list read from fork-ci.yml:
 #
-#   run    one compiler file changed; a file renamed into src/compiler; a file
-#          renamed out of src/compiler; a compiler file deleted; the workflow
-#          changed; src/prelude.cr changed; the edges just inside the list
-#          (spec/compiler_spec.cr, a top-level src/*.cr, a deep src/crystal
-#          file, lib/, scripts/test/); a push, a workflow_dispatch, a
-#          pull_request_target, a schedule, an empty event name
-#   skip   a standard library change outside the list (src/xml and its
-#          specs); a docs-only change; an empty change; the edges just
-#          outside the list (spec/compiler-cli, spec/supportx, another
-#          workflow file, fork-ci.yml under another name); a docs-only pull
-#          request whose base branch changed the compiler after the branch
-#          point (the diff starts at the merge base)
+#   run    LibC for Darwin; the unix system layer and the shared system files;
+#          LLVM's C++ extension; the event loop; fiber context switching; the
+#          compiler's target, ABI, linker and loader code; an OS-calling
+#          compiler file; a native spec; a file renamed into src/lib_c; a
+#          file renamed out of src/lib_c; a LibC file deleted; a std file that
+#          declares a C library (`lib Name`, `@[Link(...)]`, indented in a
+#          macro branch); a file whose C library declaration is removed; a
+#          new binding file; the Makefile, bin/, the workflow, its scripts;
+#          a push, a workflow_dispatch, a pull_request_target, a schedule, an
+#          empty event name
+#   skip   a pure std change (src/string.cr and its spec); src/pointer.cr
+#          (#153); a compiler semantic change; compiler codegen outside the
+#          native files (codegen.cr); spec/compiler outside the native specs;
+#          a docs-only change; an empty change; the Windows and WASI system
+#          code, even where it declares a C library; a std file that only
+#          calls LibC, or mentions `lib` in other words; a spec file that
+#          declares a C library; codegen/targets/ (a directory, not a
+#          target*.cr file); a docs-only pull request whose base branch
+#          changed LibC after the branch point (the diff starts at the merge
+#          base)
 #   error  a pull request without a base or head commit, a head commit the
 #          history lacks, an empty path list, a pattern the script cannot read
 #
@@ -29,20 +37,20 @@ readonly SCRIPT_DIR REPO_ROOT
 readonly CHOOSE="${REPO_ROOT}/scripts/choose_macos_compiler_slices.sh"
 readonly WORKFLOW="${REPO_ROOT}/.github/workflows/fork-ci.yml"
 
-# The COMPILER_PATHS block of the workflow's env: the lines after its key that
-# are blank or indented deeper than the key.
-workflow_compiler_paths="$(awk '
-  /^  COMPILER_PATHS: >-$/ { reading = 1; next }
+# The NATIVE_BINDING_PATHS block of the workflow's env: the lines after its
+# key that are blank or indented deeper than the key.
+workflow_native_binding_paths="$(awk '
+  /^  NATIVE_BINDING_PATHS: >-$/ { reading = 1; next }
   reading && /^ {0,2}[^ ]/ { exit }
   reading { print }
 ' "${WORKFLOW}")"
-readonly workflow_compiler_paths
-pattern_count="$(wc -w <<<"${workflow_compiler_paths}" | tr -d ' ')"
-if [[ "${pattern_count}" -lt 40 ]]; then
-  echo "FAIL reading COMPILER_PATHS from ${WORKFLOW}: ${pattern_count} patterns"
+readonly workflow_native_binding_paths
+pattern_count="$(wc -w <<<"${workflow_native_binding_paths}" | tr -d ' ')"
+if [[ "${pattern_count}" -lt 30 ]]; then
+  echo "FAIL reading NATIVE_BINDING_PATHS from ${WORKFLOW}: ${pattern_count} patterns"
   exit 1
 fi
-echo "COMPILER_PATHS from fork-ci.yml: ${pattern_count} patterns"
+echo "NATIVE_BINDING_PATHS from fork-ci.yml: ${pattern_count} patterns"
 
 fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/choose-macos-compiler-slices-test.XXXXXX")"
 readonly fixture_directory
@@ -61,12 +69,15 @@ write_file() {
 }
 
 git -c core.hooksPath=/dev/null init -q -b main "${repository}"
-for path in src/prelude.cr src/pointer.cr src/compiler/crystal/program.cr \
-  src/compiler/crystal/semantic.cr src/xml/node.cr spec/std/xml/node_spec.cr \
+for path in src/prelude.cr src/pointer.cr src/string.cr spec/std/string_spec.cr \
+  src/lib_c/aarch64-darwin/c/stdlib.cr src/compiler/crystal/program.cr \
+  src/compiler/crystal/semantic/main_visitor.cr src/compiler/crystal/codegen/codegen.cr \
   doc/guide.md README.md tools/helper.cr .github/workflows/fork-ci.yml \
   .github/workflows/linux.yml; do
   write_file "${path}"
 done
+mkdir -p "${repository}/src/big"
+printf 'lib LibGMP\n  fun init = __gmpz_init\nend\n' >"${repository}/src/big/lib_gmp.cr"
 fixture_git add -A
 fixture_git commit -q -m base
 base_sha="$(fixture_git rev-parse HEAD)"
@@ -74,16 +85,16 @@ base_sha="$(fixture_git rev-parse HEAD)"
 failure_count=0
 case_count=0
 
-# expect_decision EXPECTED DESCRIPTION EVENT_NAME BASE_SHA HEAD_SHA [COMPILER_PATHS]
+# expect_decision EXPECTED DESCRIPTION EVENT_NAME BASE_SHA HEAD_SHA [NATIVE_BINDING_PATHS]
 #
 # EXPECTED is run, skip, or error (exit status 2 and nothing on stdout).
 expect_decision() {
   local expected="$1" description="$2" output status=0
-  local paths="${workflow_compiler_paths}"
+  local paths="${workflow_native_binding_paths}"
   if [[ "$#" -ge 6 ]]; then paths="$6"; fi
   case_count=$((case_count + 1))
   output="$(cd "${repository}" && EVENT_NAME="$3" BASE_SHA="$4" HEAD_SHA="$5" \
-    COMPILER_PATHS="${paths}" "${CHOOSE}" 2>/dev/null)" || status=$?
+    NATIVE_BINDING_PATHS="${paths}" "${CHOOSE}" 2>/dev/null)" || status=$?
   if [[ "${expected}" == error ]]; then
     if [[ "${status}" == 2 && -z "${output}" ]]; then
       echo "ok   ${description}: refused"
@@ -126,41 +137,68 @@ expect_pull_request() {
   expect_decision "${expected}" "${description}" pull_request "${base_sha}" "${head_sha}"
 }
 
-# Pull requests that change compiler paths.
-expect_pull_request run "one compiler file" change src/compiler/crystal/program.cr
-expect_pull_request run "a file renamed into src/compiler" git mv tools/helper.cr src/compiler/crystal/helper.cr
-expect_pull_request run "a compiler file renamed out of src/compiler" git mv src/compiler/crystal/semantic.cr tools/semantic.cr
-expect_pull_request run "a compiler file deleted" git rm -q src/compiler/crystal/semantic.cr
-expect_pull_request run "the workflow" change .github/workflows/fork-ci.yml
-expect_pull_request run "src/prelude.cr" change src/prelude.cr
-expect_pull_request run "a prelude file (src/pointer.cr) with its std spec" change src/pointer.cr spec/std/pointer_spec.cr
-expect_pull_request run "a docs change with one compiler file" change doc/guide.md src/compiler/crystal/program.cr
-expect_pull_request run "spec/compiler_spec.cr (edge of spec/compiler/**)" change spec/compiler_spec.cr
-expect_pull_request run "a new top-level std file, src/xmlish.cr (src/*.cr)" change src/xmlish.cr
-expect_pull_request run "a deep file under src/crystal" change src/crystal/system/unix/event_loop/io.cr
-expect_pull_request run "a vendored shard under lib/" change lib/markd/src/markd.cr
-expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
+# put_file PATH TEXT: writes TEXT (printf format) as the whole file.
+put_file() {
+  mkdir -p "$(dirname "$1")"
+  # shellcheck disable=SC2059 # TEXT is a printf format on purpose.
+  printf "$2" >"$1"
+}
+
+# Pull requests that change native bindings.
+expect_pull_request run "LibC for Darwin" change src/lib_c/aarch64-darwin/c/stdlib.cr
+expect_pull_request run "the unix system layer" change src/crystal/system/unix/file.cr
+expect_pull_request run "a shared system file (src/crystal/system/*.cr)" change src/crystal/system/file.cr
+expect_pull_request run "LLVM's C++ extension" change src/llvm/ext/llvm_ext.cc
+expect_pull_request run "the kqueue event loop" change src/crystal/event_loop/kqueue.cr
+expect_pull_request run "fiber context switching on aarch64" change src/fiber/context/aarch64-generic.cr
+expect_pull_request run "the compiler's target code" change src/compiler/crystal/codegen/target.cr
+expect_pull_request run "the C ABI for aarch64" change src/compiler/crystal/codegen/abi/aarch64.cr
+expect_pull_request run "the linker invocation (link.cr)" change src/compiler/crystal/codegen/link.cr
+expect_pull_request run "the linker command (compiler.cr)" change src/compiler/crystal/compiler.cr
+expect_pull_request run "the unix library loader" change src/compiler/crystal/loader/unix.cr
+expect_pull_request run "the build server's fork and socket" change src/compiler/crystal/infer_reuse/server.cr
+expect_pull_request run "a native spec (the C ABI specs)" change spec/compiler/codegen/c_abi/c_abi_spec.cr
+expect_pull_request run "a file renamed into src/lib_c" git mv tools/helper.cr src/lib_c/aarch64-darwin/c/helper.cr
+expect_pull_request run "a LibC file renamed out of src/lib_c" git mv src/lib_c/aarch64-darwin/c/stdlib.cr tools/stdlib.cr
+expect_pull_request run "a LibC file deleted" git rm -q src/lib_c/aarch64-darwin/c/stdlib.cr
+expect_pull_request run "a std file that declares a C library (lib_gmp.cr)" change src/big/lib_gmp.cr
+expect_pull_request run "a C library declaration removed" put_file src/big/lib_gmp.cr '# gone\n'
+expect_pull_request run "a new file with an @[Link] annotation" put_file src/zlibish/lib.cr '@[Link("z")]\nlib LibZish\nend\n'
+expect_pull_request run "a lib declaration indented in a macro branch" put_file src/process/where.cr '{%% if flag?(:darwin) %%}\n  lib LibC\n    fun where : Int32\n  end\n{%% end %%}\n'
+expect_pull_request run "a lib declaration with a trailing comment" put_file src/term.cr 'lib LibTerm # the terminal\nend\n'
 expect_pull_request run "the Makefile" change Makefile
+expect_pull_request run "bin/crystal" change bin/crystal
+expect_pull_request run "the workflow" change .github/workflows/fork-ci.yml
+expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
 
 # Pull requests that change none.
-expect_pull_request skip "a std-only change outside the list (src/xml)" change src/xml/node.cr spec/std/xml/node_spec.cr
+expect_pull_request skip "a pure std change (src/string.cr and its spec)" change src/string.cr spec/std/string_spec.cr
+expect_pull_request skip "src/pointer.cr (#153)" change src/pointer.cr
+expect_pull_request skip "src/prelude.cr" change src/prelude.cr
+expect_pull_request skip "a compiler semantic change" change src/compiler/crystal/semantic/main_visitor.cr
+expect_pull_request skip "compiler codegen outside the native files (codegen.cr)" change src/compiler/crystal/codegen/codegen.cr
+expect_pull_request skip "codegen/targets/ (a directory, not codegen/target*.cr)" change src/compiler/crystal/codegen/targets/x.cr
+expect_pull_request skip "spec/compiler outside the native specs" change spec/compiler/semantic/def_spec.cr
 expect_pull_request skip "a docs-only change" change doc/guide.md README.md
 expect_pull_request skip "an empty change" true
-expect_pull_request skip "spec/compiler-cli (just outside spec/compiler/**)" change spec/compiler-cli/crystal-build_spec.cr
-expect_pull_request skip "spec/supportx (just outside spec/support/**)" change spec/supportx/helper.cr
+expect_pull_request skip "the Windows system code" change src/crystal/system/win32/file.cr
+expect_pull_request skip "Windows code that declares a C library" put_file src/crystal/system/win32/wmain.cr 'lib LibCrystalMain\nend\n'
+expect_pull_request skip "WASI code that declares a C library" put_file src/crystal/system/wasi/lib_wasi.cr 'lib LibWasi\nend\n'
+expect_pull_request skip "a std file that only calls LibC" put_file src/slice2.cr 'LibC.memcpy(a, b, n)\n'
+expect_pull_request skip "a std file that says lib in other words" put_file src/notes.cr '# lib LibFoo is in a comment\nx = "lib"\nlibrary LibFoo\n'
+expect_pull_request skip "a spec file that declares a C library" put_file spec/std/lib_spec.cr 'lib LibSpecOnly\nend\n'
 expect_pull_request skip "another workflow file" change .github/workflows/linux.yml
 expect_pull_request skip "fork-ci.yml under another name" change .github/workflows/fork-ci.yml.orig
-expect_pull_request skip "a file in a directory named like a pattern's prefix (src/compilers)" change src/compilers/x.cr
 
-# A docs-only pull request whose base branch changed the compiler after the
-# branch point: the diff starts at the merge base, so the base's own compiler
-# change does not count.
+# A docs-only pull request whose base branch changed LibC after the branch
+# point: the diff starts at the merge base, so the base's own change does not
+# count.
 docs_head_sha="$(pull_request late-base change doc/guide.md)"
 fixture_git checkout -q -b moved-base "${base_sha}"
-write_file src/compiler/crystal/program.cr
+write_file src/lib_c/aarch64-darwin/c/stdlib.cr
 fixture_git commit -q -am "base moves on"
 moved_base_sha="$(fixture_git rev-parse HEAD)"
-expect_decision skip "a docs-only pull request after the base changed the compiler" \
+expect_decision skip "a docs-only pull request after the base changed LibC" \
   pull_request "${moved_base_sha}" "${docs_head_sha}"
 
 # Events other than a pull request run every slice, without comparing commits.
