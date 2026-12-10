@@ -73,8 +73,30 @@ module Spec
     end
 
     # :nodoc:
+    #
+    # Keeps the examples of one slice. Examples are counted in the order the
+    # spec files define them, so the slices of one suite never overlap and
+    # together hold every example, whatever order the examples run in later.
     def filter_by_split(split_filter : SplitFilter)
-      children.select!(&.filter_by_split(split_filter))
+      split_filter.check_bounds
+      example_counter = SplitExampleCounter.new
+      children.select!(&.filter_by_split(split_filter, example_counter))
+    end
+  end
+
+  # :nodoc:
+  #
+  # Counts the examples one split filter run has seen. Each run starts its own
+  # count, so the slice an example falls in depends only on its place in the
+  # spec files.
+  class SplitExampleCounter
+    @count = 0
+
+    # Returns the index of the next example and counts it.
+    def next_example_index : Int32
+      index = @count
+      @count += 1
+      index
     end
   end
 
@@ -170,8 +192,8 @@ module Spec
     #
     # Filters a context and its children by the given split filter
     # Returns `true` if the context matches the filter, `false` otherwise.
-    def filter_by_split(split_filter : SplitFilter) : Bool
-      children.select!(&.filter_by_split(split_filter))
+    def filter_by_split(split_filter : SplitFilter, example_counter : SplitExampleCounter) : Bool
+      children.select!(&.filter_by_split(split_filter, example_counter))
       !children.empty?
     end
   end
@@ -224,15 +246,12 @@ module Spec
       !matches_tags?(anti_tags)
     end
 
-    @@example_counter = -1
-
     # :nodoc:
     #
-    # Returns `true` if the example is matches the given split filter,
-    # `false` otherwise.`
-    def filter_by_split(split_filter : SplitFilter) : Bool
-      @@example_counter += 1
-      @@example_counter % split_filter.quotient == split_filter.remainder
+    # Returns `true` if the example matches the given split filter,
+    # `false` otherwise.
+    def filter_by_split(split_filter : SplitFilter, example_counter : SplitExampleCounter) : Bool
+      example_counter.next_example_index % split_filter.quotient == split_filter.remainder
     end
   end
 end

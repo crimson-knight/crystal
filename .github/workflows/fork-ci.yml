@@ -13,7 +13,11 @@ name: Fork CI
 #              Linux the format check and the docs build
 #   compiler-NofM  the whole compiler spec suite (make compiler_spec: every
 #              file under spec/compiler), one of M slices per job, chosen with
-#              SPEC_SPLIT so the slices run side by side
+#              SPEC_SPLIT so the slices run side by side. The examples are
+#              sliced in the order the spec files define them, so the slices
+#              together run each example exactly once; each slice then runs
+#              its own examples in a random order whose seed the job prints
+#              before the run, with the command that reproduces the slice
 #   release    the release pipeline specs (partitions, islands, release units,
 #              main-function parts, machine cores)
 #   incremental  the incremental compilation specs (the `crystal build` CLI
@@ -26,6 +30,12 @@ name: Fork CI
 # LLVM 15 (pinned by version and sha256) and runs the SIMD codegen and
 # standard library specs, so the lowering used before LLVM 19 runs on every
 # pull request.
+#
+# The spec-slice-coverage job proves the compiler-NofM slices of each
+# platform ran every example of the suite exactly once: each slice lists the
+# whole suite (--dry-run) and the examples it ran (JUnit reports), and the job
+# compares the slices' union with the whole list
+# (scripts/check_spec_shard_coverage.sh).
 #
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
 # (SEPARATION.md): it fails a pull request that carries a commit of an
@@ -291,10 +301,27 @@ jobs:
         run: |
           slice="${PART#compiler-}"
           spec_split="${slice%of*}%${slice#*of}"
-          echo "SPEC_SPLIT=$spec_split"
+          # The slice's examples run in a random order; the seed is printed
+          # before the run so a failure reproduces exactly.
+          spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
+          echo "SPEC_SPLIT=$spec_split order=$spec_seed"
+          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
           "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
+          mkdir -p .ci/spec-coverage
+          # The whole suite, listed without running it, for spec-slice-coverage.
+          "$RUNNER_TEMP/in-image" '.build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null'
           # Standard input is empty, as on a runner without a terminal.
-          "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec < /dev/null"
+          "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed junit_output=.ci/spec-coverage/examples-run.xml < /dev/null"
+
+      - name: Keep the slice's example lists for spec-slice-coverage
+        if: always() && startsWith(matrix.part, 'compiler-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-coverage-linux-${{ matrix.arch }}-${{ matrix.part }}
+          path: .ci/spec-coverage/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
   wasm32-simd:
     # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
@@ -685,6 +712,89 @@ jobs:
         run: |
           slice="${PART#compiler-}"
           spec_split="${slice%of*}%${slice#*of}"
-          echo "SPEC_SPLIT=$spec_split"
+          # As on Linux: a random order within the slice, its seed printed first.
+          spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
+          echo "SPEC_SPLIT=$spec_split order=$spec_seed"
+          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' CRYSTAL_PATH=\"lib:\$PWD/src\" make compiler_spec order=$spec_seed"
           make .build/compiler_spec
-          SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec < /dev/null
+          mkdir -p .ci/spec-coverage
+          # The whole suite, listed without running it, for spec-slice-coverage.
+          CRYSTAL_PATH="lib:$PWD/src" .build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null
+          SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec order="$spec_seed" junit_output=.ci/spec-coverage/examples-run.xml < /dev/null
+
+      - name: Keep the slice's example lists for spec-slice-coverage
+        if: always() && startsWith(matrix.part, 'compiler-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-coverage-macos-arm64-${{ matrix.part }}
+          path: .ci/spec-coverage/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  spec-slice-coverage:
+    # Proves that the compiler-NofM slices of each platform together ran every
+    # example of the compiler spec suite exactly once. It runs whatever the
+    # slices' results, so a failing slice still has its coverage checked.
+    name: "Compiler spec slices cover the suite"
+    needs: [linux, macos]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the check on fixture reports
+        run: scripts/test/check_spec_shard_coverage_test.sh
+
+      - name: Download the slices' example lists
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: spec-coverage-*
+          path: spec-coverage
+
+      - name: Check each platform's slices
+        run: |
+          check_status=0
+          # The platforms whose slices must report, plus any other platform a
+          # slice reported from, so a platform added to the matrix is checked
+          # as soon as its slices upload their lists.
+          list_of_platforms=(linux-x86_64 linux-aarch64 macos-arm64)
+          shopt -s nullglob
+          for slice_directory in spec-coverage/spec-coverage-*-compiler-*of*; do
+            platform="${slice_directory#spec-coverage/spec-coverage-}"
+            platform="${platform%-compiler-*}"
+            case " ${list_of_platforms[*]} " in
+              *" $platform "*) ;;
+              *)
+                echo "::notice::slices reported from $platform, which is not in the required list; checking it too"
+                list_of_platforms+=("$platform")
+                ;;
+            esac
+          done
+          shopt -u nullglob
+          for platform in "${list_of_platforms[@]}"; do
+            # The slice count comes from the matrix part names (compiler-NofM);
+            # every slice 0 to M-1 must have left its lists.
+            shopt -s nullglob
+            list_of_slice_directories=(spec-coverage/spec-coverage-"$platform"-compiler-*of*)
+            shopt -u nullglob
+            if [ "${#list_of_slice_directories[@]}" = 0 ]; then
+              echo "::error::compiler specs, $platform: no slice left its example lists"
+              check_status=1
+              continue
+            fi
+            slice_total="${list_of_slice_directories[0]##*of}"
+            list_of_expected_directories=()
+            for ((slice_index = 0; slice_index < slice_total; slice_index++)); do
+              list_of_expected_directories+=("spec-coverage/spec-coverage-$platform-compiler-${slice_index}of${slice_total}")
+            done
+            scripts/check_spec_shard_coverage.sh "compiler specs, $platform" "${list_of_expected_directories[@]}" || check_status=1
+          done
+          exit "$check_status"
