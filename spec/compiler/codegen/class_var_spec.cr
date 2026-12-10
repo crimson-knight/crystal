@@ -654,7 +654,7 @@ describe "Codegen: class var" do
         CRYSTAL
     end
 
-    it "runs the initializer once across threads under -Dpreview_mt" do
+    it "runs the initializer once when several threads take the first pointer at the same time, under -Dpreview_mt" do
       run(<<-CRYSTAL, flags: ["preview_mt"]).to_string.should eq("1 5")
         #{state_declarations}
         class Counter
@@ -670,14 +670,19 @@ describe "Codegen: class var" do
         end
 
         class Holder
-          @@value = State.new(Counter.bump)
-
           def self.pointer : Pointer(State)
             pointerof(@@value)
           end
         end
 
+        # The threads take the first pointers before the declaration below
+        # runs, so they race to start the initialization.
         threads = Array.new(4) { Thread.new { Holder.pointer.value.a } }
+
+        class Holder
+          @@value = State.new(Counter.bump)
+        end
+
         threads.each(&.join)
         Holder.pointer.value = State.new(5)
         "\#{Counter.count} \#{Holder.pointer.value.a}"

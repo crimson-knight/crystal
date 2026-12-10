@@ -1159,13 +1159,6 @@ module Crystal
     # not when reading it.
     property? no_init_flag = false
 
-    # Does the program take a pointer to this class var (`pointerof(@@x)`)?
-    # Set during semantic analysis, so before codegen visits any function: a
-    # pointer can read and write the class var from anywhere, so it is always
-    # initialized once behind its init flag, whatever order codegen visits the
-    # functions in (see `CodeGenVisitor#initialize_class_var`).
-    property? pointer_read = false
-
     enum Kind
       Class
       Instance
