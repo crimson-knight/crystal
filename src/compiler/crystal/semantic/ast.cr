@@ -183,6 +183,52 @@ module Crystal
     # Is this a `new` method that was expanded from an initialize?
     property? new = false
 
+    # Set when semantic analysis released this def's body (see
+    # `Program#release_semantic_only_data`), with what `#argument_assigns`
+    # read from the body before.
+    rare_property body_released : Bool?
+    rare_property released_argument_assigns : Array({String, String})?
+
+    # The assignments of a body that only assigns arguments to instance vars,
+    # like the one `def initialize(@x, @y)` gets, as {instance var, argument}
+    # names in order; nil when the body does anything else or is gone. Code
+    # generation reads it after semantic analysis has released the body (see
+    # `CodeGenVisitor#static_class_var_initializer`).
+    def argument_assigns : Array({String, String})?
+      return released_argument_assigns if body_released
+
+      Def.argument_assigns(body, args)
+    end
+
+    # Replaces the body with a `Nop`, keeping `#argument_assigns` for an
+    # `initialize`.
+    def release_body(body_was_read : Bool) : Nil
+      self.released_argument_assigns = Def.argument_assigns(body, args) if body_was_read && name == "initialize"
+      self.body_released = true
+      self.body = Nop.new
+    end
+
+    protected def self.argument_assigns(body : ASTNode, args : Array(Arg)) : Array({String, String})?
+      expressions = body.is_a?(Expressions) ? body.expressions : [body]
+      assigns = [] of {String, String}
+      expressions.each do |exp|
+        case exp
+        when Nop, NilLiteral
+          next
+        when Assign
+          target = exp.target
+          value = exp.value
+          return nil unless target.is_a?(InstanceVar) && value.is_a?(Var)
+          return nil unless args.any? { |arg| arg.name == value.name }
+
+          assigns << {target.name, value.name}
+        else
+          return nil
+        end
+      end
+      assigns
+    end
+
     # Name of the original def if this def has been expanded (default arguments)
     rare_property explicit_original_name : String?
 

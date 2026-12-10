@@ -67,12 +67,12 @@ module Crystal
             next if untyped_def.is_a?(External)
             # A body out of memory is let go without parsing it again.
             if untyped_def.lazy_body?
-              untyped_def.body = Nop.new
+              untyped_def.release_body(body_was_read: false)
               on_release.call
               next
             end
             next if untyped_def.body.is_a?(Primitive) || untyped_def.body.is_a?(Nop)
-            untyped_def.body = Nop.new
+            untyped_def.release_body(body_was_read: true)
             on_release.call
           end
         end

@@ -685,6 +685,164 @@ describe "Codegen: class var" do
     end
   end
 
+  describe "a class var initialized with a struct built from literals" do
+    struct_declarations = <<-CRYSTAL
+      struct Vec2
+        def initialize(@x : Float32, @y : Float32)
+        end
+
+        def x : Float32
+          @x
+        end
+
+        def y : Float32
+          @y
+        end
+
+        ZERO = Vec2.new(0.0_f32, 0.0_f32)
+        UNIT = Vec2.new(1.0_f32, 2.0_f32)
+      end
+
+      struct State
+        @position : Vec2 = Vec2::ZERO
+        @flags : UInt32 = 3_u32
+        @spin : Vec2 = Vec2::ZERO
+
+        def initialize
+        end
+
+        def initialize(@position : Vec2, @flags : UInt32)
+        end
+
+        def position : Vec2
+          @position
+        end
+
+        def flags : UInt32
+          @flags
+        end
+
+        def spin : Vec2
+          @spin
+        end
+      end
+      CRYSTAL
+
+    it "is the global's static initializer, with no init function or flag" do
+      ir = codegen(<<-CRYSTAL, single_module: true).to_s
+        #{struct_declarations}
+        class Holder
+          @@unit = Vec2::UNIT
+          @@pair = Vec2.new(3.0_f32, 4.0_f32)
+
+          def self.unit_pointer : Pointer(Vec2)
+            pointerof(@@unit)
+          end
+
+          def self.pair : Vec2
+            @@pair
+          end
+        end
+
+        Holder.unit_pointer.value.y
+        Holder.pair.x
+        CRYSTAL
+
+      ir.should contain(%(@"Holder::unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+      ir.should contain(%(@"Holder::pair" = internal global %Vec2 { float 3.000000e+00, float 4.000000e+00 }))
+      ir.should_not contain(%(Holder::unit:init))
+      ir.should_not contain(%(Holder::pair:init))
+      ir.should_not contain(%(Holder::unit:read))
+    end
+
+    it "is static data for a nested struct with instance var initializers, and for the argless new" do
+      ir = codegen(<<-CRYSTAL, single_module: true).to_s
+        #{struct_declarations}
+        class Holder
+          @@state = State.new(Vec2::UNIT, 7_u32)
+          @@blank = State.new
+
+          def self.state : State
+            @@state
+          end
+
+          def self.blank : State
+            @@blank
+          end
+        end
+
+        Holder.state.flags &+ Holder.blank.flags
+        CRYSTAL
+
+      ir.should_not contain(%(Holder::state:init))
+      ir.should_not contain(%(Holder::blank:init))
+      ir.should match(/@"Holder::state" = internal global %State \{ .*i32 7.*\}/)
+      ir.should match(/@"Holder::blank" = internal global %State \{ .*i32 3.*\}/)
+    end
+
+    it "keeps the init function when initialize runs other code" do
+      ir = codegen(<<-CRYSTAL, single_module: true).to_s
+        struct Counted
+          def initialize(@x : Int32)
+            @y = @x &+ 1
+          end
+
+          def y : Int32
+            @y
+          end
+        end
+
+        class Holder
+          @@counted = Counted.new(1)
+
+          def self.counted : Counted
+            @@counted
+          end
+        end
+
+        Holder.counted.y
+        CRYSTAL
+
+      ir.should contain(%(define internal void @"~Holder::counted:init"))
+    end
+
+    it "reads the literal values, and keeps writes through a pointer and assignments" do
+      run(<<-CRYSTAL).to_string.should eq("1.0 2.0 7 3 0.0|9.0 7|5.0")
+        require "prelude"
+
+        #{struct_declarations}
+        class Holder
+          @@unit = Vec2::UNIT
+          @@state = State.new(Vec2::UNIT, 7_u32)
+          @@blank = State.new
+
+          def self.unit_pointer : Pointer(Vec2)
+            pointerof(@@unit)
+          end
+
+          def self.unit=(unit : Vec2)
+            @@unit = unit
+          end
+
+          def self.state : State
+            @@state
+          end
+
+          def self.blank : State
+            @@blank
+          end
+        end
+
+        state = Holder.state
+        first = "\#{Holder.unit_pointer.value.x} \#{state.position.y} \#{state.flags} \#{Holder.blank.flags} \#{Holder.blank.spin.x}"
+        Holder.unit_pointer.value = Vec2.new(9.0_f32, 0.0_f32)
+        second = "\#{Holder.unit_pointer.value.x} \#{Holder.state.flags}"
+        Holder.unit = Vec2.new(5.0_f32, 0.0_f32)
+        "\#{first}|\#{second}|\#{Holder.unit_pointer.value.x}"
+        CRYSTAL
+    end
+  end
+
   it "doesn't crash with pointerof from another module" do
     run(<<-CRYSTAL).to_i.should eq(1)
       require "prelude"

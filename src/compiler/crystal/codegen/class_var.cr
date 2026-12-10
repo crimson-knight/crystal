@@ -120,6 +120,15 @@ class Crystal::CodeGenVisitor
     return nil if class_var.simple_initializer?
     type = class_var.type
     node = initializer.node
+
+    # A struct built only from literals is static data, like a primitive or
+    # enum constant below (see `static_class_var_initializer`).
+    if static_value = static_class_var_initializer(class_var, node)
+      global = declare_class_var(class_var)
+      global.initializer = static_value
+      class_var.simple_initializer = true
+      return nil
+    end
     init_function_name = "~#{class_var_global_initialized_name(class_var)}"
 
     typed_fun?(@main_mod, init_function_name) || begin
