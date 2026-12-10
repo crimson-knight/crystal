@@ -22,7 +22,10 @@ name: Fork CI
 #
 # A separate wasm32-simd job builds the SIMD vector type specs for wasm32-wasi
 # with and without simd128 and runs them under wasmtime (tools pinned by
-# version and sha256).
+# version and sha256). A separate llvm15-simd job builds the compiler against
+# LLVM 15 (pinned by version and sha256) and runs the SIMD codegen and
+# standard library specs, so the lowering used before LLVM 19 runs on every
+# pull request.
 #
 # Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
@@ -344,6 +347,80 @@ jobs:
       - name: Run the SIMD specs under wasmtime (scalar fallback)
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
+
+  llvm15-simd:
+    # Before LLVM 19 the SIMD float min and max lower to compares and selects
+    # (llvm.minimum/maximum crash the x86 backend there), so every pull request
+    # builds the compiler against LLVM 15 and runs the SIMD codegen specs and
+    # the Float32x4/Int32x4 standard library specs with it. LLVM 15.0.6 is the
+    # last LLVM 15 release with an x86_64 Linux build; it links statically.
+    name: "LLVM 15 SIMD specs (lowering before LLVM 19)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+      LLVM_VERSION: 15.0.6
+      LLVM_SHA256: 38bc7f5563642e73e69ac5626724e206d6d539fbef653541b34cae0ba9c3f036
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download LLVM 15, verified by sha256
+        run: |
+          mkdir -p .ci/llvm15 "$RUNNER_TEMP/downloads"
+          cd "$RUNNER_TEMP/downloads"
+          curl -fsSL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/clang+llvm-${LLVM_VERSION}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
+          # Only what building against LLVM needs: llvm-config, the static
+          # libraries and the headers.
+          tar -xJf llvm.tar.xz -C "$GITHUB_WORKSPACE/.ci/llvm15" --strip-components=1 --wildcards \
+            '*/bin/llvm-config' '*/lib/libLLVM*.a' '*/include/llvm/*' '*/include/llvm-c/*'
+          rm -rf "$RUNNER_TEMP/downloads"
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH and LLVM 15 as the LLVM to build
+          # against.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e LLVM_CONFIG=/mnt/.ci/llvm15/bin/llvm-config \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && "$LLVM_CONFIG" --version'
+
+      - name: Build the compiler from this branch against LLVM 15
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          version="$("$RUNNER_TEMP/in-image" 'bin/crystal --version')"
+          echo "$version"
+          if ! grep -q "LLVM: ${LLVM_VERSION}" <<< "$version"; then
+            echo "::error::expected a compiler built against LLVM ${LLVM_VERSION}"
+            exit 1
+          fi
+
+      - name: Run the SIMD codegen specs
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -Dwithout_interpreter -o .build/simd_codegen_spec spec/compiler/codegen/simd_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/simd_codegen_spec --verbose < /dev/null'
+
+      - name: Run the Float32x4 and Int32x4 standard library specs
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/simd_std_spec --verbose < /dev/null'
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
