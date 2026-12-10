@@ -811,6 +811,163 @@ describe "Codegen: class var" do
       ir.should contain(%(define internal void @"~Holder::counted:init"))
     end
 
+    it "is static data for a struct whose initialize a macro wrote, which is parsed again after its body is let go" do
+      with_tempfile("static_class_var_lazy_initialize") do |directory|
+        Dir.mkdir_p(directory)
+        compiler = create_spec_compiler
+        compiler.prelude = "empty"
+        compiler.stdout = IO::Memory.new
+        compiler.cross_compile = true
+        compiler.single_module = true
+        compiler.emit_targets = Crystal::Compiler::EmitTarget::LLVM_IR
+        source = Crystal::Compiler::Source.new("file0.cr", <<-CRYSTAL)
+          require "primitives"
+
+          {% begin %}
+            struct Vec2
+              def initialize(@x : Float32, @y : Float32)
+              end
+
+              def y : Float32
+                @y
+              end
+            end
+          {% end %}
+
+          class Holder
+            @@unit = Vec2.new(1.0_f32, 2.0_f32)
+
+            def self.unit : Vec2
+              @@unit
+            end
+          end
+
+          Holder.unit.y
+          CRYSTAL
+        compiler.compile(source, File.join(directory, "program"))
+
+        ir = Dir.glob(File.join(directory, "*.ll")).join { |path| File.read(path) }
+        ir.should contain(%(@"Holder::unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+        ir.should_not contain(%(Holder::unit:init))
+      end
+    end
+
+    it "runs an initialize that an included module brings, and keeps the init function" do
+      run(<<-CRYSTAL).to_string.should eq("ran 42")
+        require "prelude"
+
+        module Loud
+          def initialize
+            @ran = true
+            @x = 42
+          end
+        end
+
+        struct S
+          include Loud
+          @x : Int32 = 1
+          @ran : Bool = false
+
+          def x : Int32
+            @x
+          end
+
+          def ran? : Bool
+            @ran
+          end
+        end
+
+        class Holder
+          @@v = S.new
+
+          def self.v : S
+            @@v
+          end
+        end
+
+        "\#{Holder.v.ran? ? "ran" : "skipped"} \#{Holder.v.x}"
+        CRYSTAL
+    end
+
+    {
+      "an overridden self.new" => <<-CRYSTAL,
+        struct Refused
+          def initialize(@x : Int32)
+          end
+
+          def self.new(x : Int32) : Refused
+            instance = Refused.allocate
+            instance.initialize(x &+ 1)
+            instance
+          end
+        end
+        CRYSTAL
+      "an initialize with a default argument" => <<-CRYSTAL,
+        struct Refused
+          def initialize(@x : Int32, @y : Int32 = Refused.default)
+          end
+
+          def self.default : Int32
+            7
+          end
+        end
+        CRYSTAL
+      "a union-typed instance var" => <<-CRYSTAL,
+        struct Refused
+          def initialize(@x : Int32 | Float64)
+          end
+        end
+        CRYSTAL
+      "an initialize from a macro included hook" => <<-CRYSTAL,
+        module Hooked
+          macro included
+            def initialize(x : Int32)
+              @x = x &* 2
+            end
+          end
+        end
+
+        struct Refused
+          include Hooked
+          @x : Int32 = 0
+        end
+        CRYSTAL
+      "an abstract parent struct" => <<-CRYSTAL,
+        abstract struct Base
+        end
+
+        struct Refused < Base
+          def initialize(@x : Int32)
+          end
+        end
+        CRYSTAL
+      "a generic struct" => <<-CRYSTAL,
+        struct Refused(T)
+          def initialize(@x : T)
+          end
+        end
+        CRYSTAL
+    }.each do |description, declaration|
+      it "keeps the init function for #{description}" do
+        constructor = description == "a generic struct" ? "Refused(Int32).new(1)" : "Refused.new(1)"
+        ir = codegen(<<-CRYSTAL, single_module: true).to_s
+          #{declaration}
+
+          class Holder
+            @@refused = #{constructor}
+
+            def self.refused
+              @@refused
+            end
+          end
+
+          Holder.refused
+          CRYSTAL
+
+        ir.should contain(%(define internal void @"~Holder::refused:init"))
+      end
+    end
+
     it "reads the literal values, and keeps writes through a pointer and assignments" do
       run(<<-CRYSTAL).to_string.should eq("1.0 2.0 7 3 0.0|9.0 7|5.0")
         require "prelude"

@@ -1590,9 +1590,6 @@ class Crystal::Call
     end
 
     typed_def = untyped_def.clone
-    # The typed def of a `new` the compiler generated is one too (`Def#clone`
-    # leaves semantic flags out).
-    typed_def.new = untyped_def.new?
     typed_def.share_signature_nodes_with(untyped_def)
     typed_def.owner = owner
     typed_def.original_owner = untyped_def.owner

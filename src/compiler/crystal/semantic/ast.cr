@@ -200,10 +200,11 @@ module Crystal
       Def.argument_assigns(body, args)
     end
 
-    # Replaces the body with a `Nop`, keeping `#argument_assigns` for an
-    # `initialize`.
-    def release_body(body_was_read : Bool) : Nil
-      self.released_argument_assigns = Def.argument_assigns(body, args) if body_was_read && name == "initialize"
+    # Replaces the body with a `Nop`. With *keep_argument_assigns* (a struct's
+    # def), an `initialize` keeps its `#argument_assigns`; reading them parses
+    # a lazy body again.
+    def release_body(keep_argument_assigns : Bool) : Nil
+      self.released_argument_assigns = Def.argument_assigns(body, args) if keep_argument_assigns && name == "initialize"
       self.body_released = true
       self.body = Nop.new
     end

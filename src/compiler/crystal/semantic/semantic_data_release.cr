@@ -65,17 +65,17 @@ module Crystal
           list.each do |def_with_metadata|
             untyped_def = def_with_metadata.def
             next if untyped_def.is_a?(External)
-            # A body out of memory is let go without parsing it again.
+            # A body out of memory is let go without parsing it again, except
+            # the `initialize` of a struct: it is parsed again for its
+            # `Def#argument_assigns`, which code generation reads (see
+            # `CodeGenVisitor#static_class_var_value`); it is small.
             if untyped_def.lazy_body?
-              # The `initialize` of a struct is parsed again for its
-              # `Def#argument_assigns`, which code generation reads (see
-              # `CodeGenVisitor#static_class_var_initializer`); it is small.
-              untyped_def.release_body(body_was_read: type.struct? && untyped_def.name == "initialize")
+              untyped_def.release_body(keep_argument_assigns: type.struct?)
               on_release.call
               next
             end
             next if untyped_def.body.is_a?(Primitive) || untyped_def.body.is_a?(Nop)
-            untyped_def.release_body(body_was_read: true)
+            untyped_def.release_body(keep_argument_assigns: type.struct?)
             on_release.call
           end
         end

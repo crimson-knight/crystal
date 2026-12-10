@@ -31,9 +31,26 @@ class Crystal::CodeGenVisitor
   # How deep a struct can nest inside another before giving up.
   STATIC_STRUCT_MAX_DEPTH = 16
 
+  # The static value of every class var asked about so far, or nil, by the
+  # class var's object id (see `#static_class_var_value`).
+  @static_class_var_values = {} of UInt64 => LLVM::Value?
+
+  # The static LLVM value of *class_var*'s initializer, or nil when it must
+  # run as code. Decided once per class var from the program alone, whatever
+  # order codegen visits functions in, so the IR-skip trace can record it
+  # (see `#ir_class_var_state`). Generates into the main module.
+  def static_class_var_value(class_var : MetaTypeVar) : LLVM::Value?
+    key = class_var.object_id
+    return @static_class_var_values[key] if @static_class_var_values.has_key?(key)
+
+    initializer = class_var.initializer
+    value = static_class_var_initializer(class_var, initializer.node) if initializer && !class_var.uninitialized?
+    @static_class_var_values[key] = value
+  end
+
   # The static LLVM value of *node*, the initializer of *class_var*, or nil
-  # when the initializer must run as code. Generates into the main module.
-  def static_class_var_initializer(class_var : MetaTypeVar, node : ASTNode) : LLVM::Value?
+  # when the initializer must run as code.
+  private def static_class_var_initializer(class_var : MetaTypeVar, node : ASTNode) : LLVM::Value?
     type = class_var.type
     return nil unless type.is_a?(NonGenericClassType) && type.struct?
     return nil unless node.type? == type
@@ -84,7 +101,8 @@ class Crystal::CodeGenVisitor
   #
   # The `initialize` is read from the type's own defs, as written: the typed
   # defs of a function codegen has finished may have released their bodies
-  # (see `ReleasedBody`).
+  # (see `ReleasedBody`). An `initialize` from any ancestor, an included
+  # module among them, disqualifies the type: `new` could call it.
   private def static_struct_new_value(call : Call, depth : Int32) : LLVM::Value?
     return nil unless call.name == "new"
     return nil if call.named_args || call.block || call.block_arg
@@ -94,15 +112,20 @@ class Crystal::CodeGenVisitor
     return nil if type.abstract? || type.extern_union? || type.has_def?("finalize")
     # A parent struct could bring an `initialize` or instance vars of its own.
     return nil unless type.superclass == @program.struct
+    return nil if type.ancestors.any?(&.has_def_without_parents?("initialize"))
 
-    new_def = call.target_defs.try { |defs| defs.size == 1 ? defs.first : nil }
-    return nil unless new_def && new_def.new?
+    list_of_target_defs = call.target_defs
+    return nil unless list_of_target_defs && list_of_target_defs.size == 1
+
+    new_def = list_of_target_defs.first
+    return nil unless new_def.new?
     return nil unless new_def.args.size == call.args.size
 
     ivar_values = static_instance_var_initializers(type, depth)
     return nil unless ivar_values
 
-    list_of_initialize_defs = type.defs.try &.[]?("initialize")
+    defs_by_name = type.defs
+    list_of_initialize_defs = defs_by_name ? defs_by_name["initialize"]? : nil
     if list_of_initialize_defs.nil? || list_of_initialize_defs.empty?
       # The argless `new`: allocate and run the instance var initializers.
       return nil unless call.args.empty?
