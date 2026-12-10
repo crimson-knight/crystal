@@ -143,6 +143,13 @@ module Crystal
       di_builder.create_basic_type(type.to_s, 8u64 * type.bytes, 8u64 * type.bytes, LLVM::DwarfTypeEncoding::Float)
     end
 
+    def create_debug_type(type : SimdVectorType, original_type : Type)
+      element_debug_type = get_debug_type(type.element_type)
+      return unless element_debug_type
+      subrange = di_builder.get_or_create_array_subrange(0, type.lane_count)
+      di_builder.create_array_type(8u64 * type.bytes, 8u64 * type.bytes, element_debug_type, [subrange])
+    end
+
     def create_debug_type(type : BoolType, original_type : Type)
       di_builder.create_basic_type(type.to_s, 8, 8, LLVM::DwarfTypeEncoding::Boolean)
     end

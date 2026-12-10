@@ -41,6 +41,13 @@ module Crystal
 
         value_size = {(max_size + (max_alignment - 1)) // max_alignment, 1_u64}.max
         llvm_value_type = @llvm_context.int(max_alignment * 8).array(value_size)
+        if align_of(llvm_value_type) < max_alignment
+          # Before LLVM 18, i128 is only 8-aligned on x86_64, so a union with
+          # a SIMD vector (16-aligned) would get an 8-aligned slot while the
+          # vector's loads and stores promise 16. A vector of 64-bit integers
+          # of the same size has the vector alignment on every LLVM version.
+          llvm_value_type = @llvm_context.int64.vector(max_alignment // 8).array(value_size)
+        end
 
         [@llvm_context.int32, llvm_value_type]
       end

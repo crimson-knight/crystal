@@ -1475,6 +1475,24 @@ module Crystal
     end
   end
 
+  # A fixed-width SIMD vector: *lane_count* lanes of *element_type* held as one
+  # value, lowered to an LLVM vector (`Float32x4` is `<4 x float>`, `Int32x4` is
+  # `<4 x i32>`). Its operations are the `:simd` primitive.
+  class SimdVectorType < PrimitiveType
+    getter element_type : IntegerType | FloatType
+    getter lane_count : Int32
+
+    def initialize(program, namespace, name, superclass, @element_type : IntegerType | FloatType, @lane_count : Int32)
+      super(program, namespace, name, superclass, element_type.bytes * lane_count)
+    end
+
+    # The error for a declaration that would pass this vector across the C
+    # boundary by value (see `Type#allowed_in_lib?`).
+    def by_value_across_c_boundary_message : String
+      "#{self} cannot cross the C boundary by value: no SIMD vector type may be a parameter or return type of a lib fun or an exported fun, a lib struct or union field, an extern struct field, a lib typedef or variable, or a callback argument or return type, because the C ABI lowering has no rule for vector values. Pass a Pointer(#{self}) instead."
+    end
+  end
+
   class SymbolType < PrimitiveType
   end
 

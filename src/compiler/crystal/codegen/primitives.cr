@@ -21,6 +21,8 @@ class Crystal::CodeGenVisitor
     @last = case node.name
             when "binary"
               codegen_primitive_binary node, target_def, call_args
+            when "simd"
+              codegen_primitive_simd call, node, target_def, call_args
             when "convert"
               codegen_primitive_convert node, target_def, call_args, checked: true
             when "unchecked_convert"

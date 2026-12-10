@@ -129,6 +129,10 @@ module Crystal
       type.bytes == 4 ? @llvm_context.float : @llvm_context.double
     end
 
+    private def create_llvm_type(type : SimdVectorType, wants_size)
+      llvm_type(type.element_type, wants_size).vector(type.lane_count)
+    end
+
     private def create_llvm_type(type : SymbolType, wants_size)
       @llvm_context.int32
     end

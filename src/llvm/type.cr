@@ -177,6 +177,11 @@ struct LLVM::Type
     Value.new LibLLVM.const_real_of_string_and_size(self, string, string.bytesize)
   end
 
+  # A constant vector of *values*, which must all be constants of one scalar type.
+  def self.const_vector(values : Array(LLVM::Value)) : Value
+    Value.new LibLLVM.const_vector(values.to_unsafe.as(LibLLVM::ValueRef*), values.size)
+  end
+
   def const_array(values : Array(LLVM::Value)) : Value
     Value.new LibLLVM.const_array(self, (values.to_unsafe.as(LibLLVM::ValueRef*)), values.size)
   end

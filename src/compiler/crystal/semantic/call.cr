@@ -103,6 +103,55 @@ class Crystal::Call
     ::raise "Zero target defs for #{self}"
   end
 
+  # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
+  # become the instruction's constant mask, so each one must be an integer
+  # literal inside the lanes the permutation picks from. Checked here, where the
+  # call's own arguments are known, so a type-only build refuses them too. Each
+  # matched primitive is checked on its own (a union receiver matches one per
+  # vector type), and an index passed by name is found by its name, in any
+  # order. The call's arguments stay as written.
+  private def check_simd_lane_indices(matches : Array(Def)) : Nil
+    matches.each do |match|
+      body = match.body
+      next unless body.is_a?(Primitive) && body.name == "simd"
+
+      vector_type = match.owner
+      next unless vector_type.is_a?(SimdVectorType)
+
+      index_limit = case match.original_name
+                    when "shuffle_lanes" then 2 * vector_type.lane_count
+                    when "swizzle"       then vector_type.lane_count
+                    else                      next
+                    end
+
+      if spread = args.find { |arg| arg.is_a?(Splat) || arg.is_a?(DoubleSplat) }
+        spread.raise "lane index must be an integer literal, such as 0 or 3"
+      end
+
+      match.simd_declared_parameter_names.last(vector_type.lane_count).each do |index_name|
+        index_arg = argument_for_parameter(match, index_name)
+        unless index_arg.is_a?(NumberLiteral) && (index_arg.kind.signed_int? || index_arg.kind.unsigned_int?)
+          index_arg.raise "lane index must be an integer literal, such as 0 or 3"
+        end
+
+        index = index_arg.integer_value
+        unless 0 <= index < index_limit
+          index_arg.raise "lane index #{index} out of range (0...#{index_limit})"
+        end
+      end
+    end
+  end
+
+  # The argument this call passes for *match*'s parameter named
+  # *external_name*: the positional argument at that parameter's position, or
+  # the named argument with that name.
+  private def argument_for_parameter(match : Def, external_name : String) : ASTNode
+    position = match.args.index!(&.external_name.==(external_name))
+    return args[position] if position < args.size
+
+    named_args.not_nil!.find!(&.name.==(external_name)).value
+  end
+
   def recalculate
     obj = @obj
     obj_type = obj.type? if obj
@@ -189,6 +238,7 @@ class Crystal::Call
     return if @target_defs
 
     self.target_defs = matches
+    check_simd_lane_indices(matches) if matches
 
     if keeps_target_defs_bound?
       self.keeps_target_defs_bound = false
