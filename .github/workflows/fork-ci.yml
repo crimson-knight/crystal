@@ -523,8 +523,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the bootstrap compiler and LLVM, verified by sha256
+      - name: Install the bootstrap compiler, LLVM and OpenSSL, verified by sha256
         # Crystal 1.20.0-1 and Homebrew's llvm@21 are what the tap builds with.
+        # openssl@3 (with its ca-certificates) and pkgconf are what the
+        # standard library specs link against: Crystal's OpenSSL bindings ask
+        # pkg-config for the library's version, and openssl@3 is keg-only, so
+        # PKG_CONFIG_PATH points at its keg.
         # Each Homebrew bottle below is downloaded from GHCR by its pinned
         # sha256, checked against that sha256, and poured from the file, in the
         # order listed (dependencies first). The runner image's own formula
@@ -532,8 +536,9 @@ jobs:
         # change what is installed: the list moves only when this file does.
         # The ghcr.io blob for a bottle is the bottle's sha256, the same value
         # the formula's bottle block in Homebrew/homebrew-core holds.
-        # The dependency check reads llvm@21's install receipt, which comes from
-        # the checked bottle, so no formula code from outside the pins is read.
+        # The dependency check reads each poured keg's install receipt, which
+        # comes from the checked bottle, so no formula code from outside the
+        # pins is read.
         env:
           # Homebrew never taps or updates homebrew/core here: auto-update is
           # off, and the API mode stays on, because with the API off the first
@@ -542,12 +547,16 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           HOMEBREW_NO_ENV_HINTS: 1
-          # name, version_revision, arm64_tahoe bottle sha256
+          # name, version_revision, bottle tag (arm64_tahoe, or all for a
+          # bottle that serves every platform), bottle sha256
           HOMEBREW_BOTTLE_PINS: |-
-            lz4 1.11.1_0 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d
-            xz 5.8.5_0 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a
-            zstd 1.6.0_0 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
-            llvm@21 21.1.8_1 aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+            lz4 1.11.1_0 arm64_tahoe 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d
+            xz 5.8.5_0 arm64_tahoe 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a
+            zstd 1.6.0_0 arm64_tahoe 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
+            llvm@21 21.1.8_1 arm64_tahoe aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+            ca-certificates 2026-12-03_0 all e1aab6afe1de59785c1f8ae904b26146abab439ff21954bc3bca35002c5b2eac
+            openssl@3 3.5.10_0 arm64_tahoe 1fed5d2f0cda8d96635396c25ef1e277ec4c8adac3f452d1b0d0eea460280e8b
+            pkgconf 3.0.11_0 arm64_tahoe 84d9b76f2382bca438590bb86a0e1d464147ec70d0bc9a20c25b665c29535aa3
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/bottles"
@@ -560,10 +569,10 @@ jobs:
           echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
           core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
           core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
-          while read -r formula pinned_version bottle_sha256; do
+          while read -r formula pinned_version bottle_tag bottle_sha256; do
             bottle_version="${pinned_version%_0}"
             ghcr_repository="${formula//@//}"
-            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.arm64_tahoe.bottle.tar.gz"
+            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
             curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
               "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
             echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
@@ -589,21 +598,27 @@ jobs:
             exit 1
           fi
 
-          # The runtime dependencies recorded in the poured llvm@21 keg's
-          # receipt, which comes from the checked bottle, are exactly the
-          # other formulae on the list.
-          list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix llvm@21)/INSTALL_RECEIPT.json" | sort)"
-          list_of_pinned_dependencies="$(grep -v '^llvm@21 ' <<< "$HOMEBREW_BOTTLE_PINS" | cut -d' ' -f1 | sort)"
-          echo "llvm@21 receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
-          if [ "$list_of_dependencies" != "$list_of_pinned_dependencies" ]; then
-            echo "::error::llvm@21 dependencies differ from the pinned list"
-            diff <(echo "$list_of_pinned_dependencies") <(echo "$list_of_dependencies") || true
-            exit 1
-          fi
+          # Every runtime dependency recorded in a poured keg's receipt, which
+          # comes from the checked bottle, is on the pinned list, so every
+          # library a keg loads was poured from a checked file too.
+          list_of_pinned_formulae="$(cut -d' ' -f1 <<< "$HOMEBREW_BOTTLE_PINS" | sort)"
+          while read -r formula _; do
+            list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix "$formula")/INSTALL_RECEIPT.json" | sort)"
+            echo "$formula receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
+            list_of_unpinned_dependencies="$(comm -23 <(echo "$list_of_dependencies" | grep .) <(echo "$list_of_pinned_formulae") || true)"
+            if [ -n "$list_of_unpinned_dependencies" ]; then
+              echo "::error::$formula depends on formulae that are not pinned: ${list_of_unpinned_dependencies//$'\n'/ }"
+              exit 1
+            fi
+          done <<< "$HOMEBREW_BOTTLE_PINS"
 
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
-          echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "$GITHUB_ENV"
-          echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
+          {
+            echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config"
+            echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib"
+            echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" pkg-config --modversion libssl
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
       - name: Build the compiler from this branch
