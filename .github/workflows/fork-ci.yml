@@ -1,0 +1,35 @@
+# Throwaway proof for the Studio runners' job-started hook (deleted after the
+# run). The host's self-test file refuses this branch's ref; the hook must
+# end the job so that no later step starts, the always() steps included.
+name: Fork CI
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: macos or linux
+        required: true
+        default: macos
+permissions: {}
+jobs:
+  macos:
+    if: inputs.target == 'macos'
+    runs-on: [self-hosted, macOS, ARM64, crimson-studio-macos]
+    timeout-minutes: 10
+    steps:
+      - name: always() step that must never start
+        if: always()
+        run: echo "ALWAYS-STEP-RAN on $(hostname) at $(date -u)"
+      - name: failure() step that must never start
+        if: failure()
+        run: echo "FAILURE-STEP-RAN"
+  linux:
+    if: inputs.target == 'linux'
+    runs-on: [self-hosted, Linux, ARM64, crimson-studio-linux]
+    timeout-minutes: 10
+    steps:
+      - name: always() step that must never start
+        if: always()
+        run: echo "ALWAYS-STEP-RAN on $(hostname) at $(date -u)"
+      - name: failure() step that must never start
+        if: failure()
+        run: echo "FAILURE-STEP-RAN"
