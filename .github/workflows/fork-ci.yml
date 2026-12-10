@@ -377,9 +377,10 @@ jobs:
           curl -fsSL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/clang+llvm-${LLVM_VERSION}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
           echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
           # Only what building against LLVM needs: llvm-config, the static
-          # libraries and the headers.
+          # LLVM and Polly libraries (llvm-config --libs names Polly) and the
+          # headers.
           tar -xJf llvm.tar.xz -C "$GITHUB_WORKSPACE/.ci/llvm15" --strip-components=1 --wildcards \
-            '*/bin/llvm-config' '*/lib/libLLVM*.a' '*/include/llvm/*' '*/include/llvm-c/*'
+            '*/bin/llvm-config' '*/lib/libLLVM*.a' '*/lib/libPolly*.a' '*/include/llvm/*' '*/include/llvm-c/*'
           rm -rf "$RUNNER_TEMP/downloads"
 
       - name: Prepare the build image
