@@ -880,10 +880,10 @@ module Crystal
               when InstanceVar
                 instance_var_ptr context.type.remove_typedef, node_exp.name, llvm_self_ptr
               when ClassVar
-                # A pointer reads the class var: initialize it once, behind its
-                # init flag (it is `pointer_read?`, see `initialize_class_var`),
-                # and point at the one global. Running the initializer here
-                # instead would reset the class var at every `pointerof`.
+                # A pointer reads the class var: initialize it the way a read
+                # does (once, behind its init flag when it has one) and point
+                # at the one global. Running the initializer here instead
+                # would reset the class var at every `pointerof`.
                 mark_ir_trace_unreplayable("pointerof a class variable")
                 read_class_var_ptr(node_exp)
               when Global

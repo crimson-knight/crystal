@@ -1319,7 +1319,6 @@ module Crystal
         mix(class_var.uninitialized?)
         mix(class_var.initializer.nil?)
         mix(class_var.simple_initializer?)
-        mix(class_var.pointer_read?)
         @class_vars << class_var unless @class_vars.any?(&.same?(class_var))
         false
       end
