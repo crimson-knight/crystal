@@ -191,17 +191,28 @@ end
     return LibUnwind::ReasonCode::CONTINUE_UNWIND
   end
 
-  # :nodoc:
-  #
-  # Never inlined: inlining it into a `begin`/`rescue` turns the
-  # `llvm.wasm.throw` call into an `invoke`, which LLVM before 21 does not
-  # accept, and LLVM 20 then crashes on x86_64 hosts (SIGFPE) at -O1 and above.
-  @[Raises]
-  @[NoInline]
-  fun __crystal_raise(unwind_ex : LibUnwind::Exception*) : NoReturn
-    # Use WASM throw instruction via LLVM intrinsic
-    LibIntrinsics.wasm_throw(0, unwind_ex.as(Void*))
-  end
+  {% if compare_versions(Crystal::LLVM_VERSION, "21.0.0") < 0 %}
+    # :nodoc:
+    #
+    # Never inlined with LLVM before 21: inlining it into a `begin`/`rescue`
+    # turns the `llvm.wasm.throw` call into an `invoke`, which the LLVM 20
+    # verifier rejects; with the verifier off, LLVM 20 crashes (SIGFPE on
+    # x86_64 hosts) at -O1 and above. LLVM 21 accepts the `invoke`, so its
+    # output keeps the inlined call.
+    @[Raises]
+    @[NoInline]
+    fun __crystal_raise(unwind_ex : LibUnwind::Exception*) : NoReturn
+      # Use WASM throw instruction via LLVM intrinsic
+      LibIntrinsics.wasm_throw(0, unwind_ex.as(Void*))
+    end
+  {% else %}
+    # :nodoc:
+    @[Raises]
+    fun __crystal_raise(unwind_ex : LibUnwind::Exception*) : NoReturn
+      # Use WASM throw instruction via LLVM intrinsic
+      LibIntrinsics.wasm_throw(0, unwind_ex.as(Void*))
+    end
+  {% end %}
 
   # :nodoc:
   fun __crystal_get_exception(unwind_ex : LibUnwind::Exception*) : UInt64

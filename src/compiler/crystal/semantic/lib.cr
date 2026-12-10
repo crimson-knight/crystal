@@ -181,6 +181,9 @@ class Crystal::Call
               if implicit_call_type.allowed_in_lib?
                 self.args[i] = implicit_call
               else
+                if vector_type = implicit_call_type.simd_vector_by_value
+                  self_arg.raise vector_type.by_value_across_c_boundary_message
+                end
                 self_arg.raise "converted #{self_arg_type} invoking to_unsafe, but #{implicit_call_type} is not a primitive type"
               end
             else
@@ -329,8 +332,12 @@ class Crystal::Type
     when SimdVectorType
       self
     when PointerInstanceType
-      element_type = self.element_type
-      element_type.simd_vector_by_value if element_type.is_a?(ProcInstanceType) || element_type.is_a?(NilableProcType)
+      # Through any number of pointers, to the proc they lead to, if any.
+      pointee = self.element_type
+      while pointee.is_a?(PointerInstanceType)
+        pointee = pointee.element_type
+      end
+      pointee.simd_vector_by_value if pointee.is_a?(ProcInstanceType) || pointee.is_a?(NilableProcType)
     when UnionType
       self.union_types.each { |union_type| union_type.simd_vector_by_value.try { |vector| return vector } }
       nil

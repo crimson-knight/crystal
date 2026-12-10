@@ -390,7 +390,7 @@ jobs:
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
 
-      - name: Run the wasm32 build specs (wasm-ld, Binaryen, --wasm-names)
+      - name: Run the wasm32 build specs (wasm-ld, Binaryen)
         timeout-minutes: 30
         run: |
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_build_spec spec/compiler-cli/crystal-build-wasm32_spec.cr'
