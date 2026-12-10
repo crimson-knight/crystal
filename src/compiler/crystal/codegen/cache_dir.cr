@@ -68,6 +68,25 @@ module Crystal
       compute_dir
     end
 
+    # Points the cache at a new, empty directory under the system's
+    # temporary directory while the block runs, then deletes that directory
+    # with everything in it and points the cache back. A build that keeps
+    # nothing for a later build (`Compiler#straight_through?`) writes its
+    # object files, macro run programs and locks there, so it reads and
+    # writes no file of the real cache directory.
+    def with_throwaway_directory(& : String -> _)
+      previous_dir = @dir
+      throwaway_dir = File.join(Dir.tempdir, "crystal-straight-through-#{Process.pid}-#{Random::Secure.hex(6)}")
+      Dir.mkdir_p(throwaway_dir)
+      @dir = throwaway_dir
+      begin
+        yield throwaway_dir
+      ensure
+        @dir = previous_dir
+        FileUtils.rm_rf(throwaway_dir)
+      end
+    end
+
     private def compute_dir
       dir = @dir
       return dir if dir

@@ -716,6 +716,9 @@ class Crystal::Command
         opts.on("--no-cache", "Disable all compilation caching (force full rebuild)") do
           compiler.no_cache = true
         end
+        opts.on("--straight-through", "Build once for CI: read and write no cache file and skip the work that serves only a later build (also CRYSTAL_STRAIGHT_THROUGH=1)") do
+          compiler.straight_through = true
+        end
       end
 
       opts.on("--stdin-filename ", "Source file name to be read from STDIN") do |stdin_filename|
@@ -783,6 +786,12 @@ class Crystal::Command
       memory_budget.apply(compiler)
     end
 
+    # CRYSTAL_STRAIGHT_THROUGH=1 asks for `--straight-through`, unless the
+    # command line asks for an incremental build.
+    if !no_codegen && !compiler.incremental? && ENV["CRYSTAL_STRAIGHT_THROUGH"]? == "1"
+      compiler.straight_through = true
+    end
+
     # CRYSTAL_NO_CACHE env var (command-line flags take precedence)
     if !compiler.incremental? && !compiler.no_cache?
       if ENV["CRYSTAL_NO_CACHE"]? == "1"
@@ -800,6 +809,10 @@ class Crystal::Command
     abort! "number of resident modules cannot be lower than 0", :USAGE_ERROR if compiler.resident_modules < 0
     abort! "megabytes of resident IR cannot be lower than 0", :USAGE_ERROR if compiler.resident_ir_megabytes < 0
     abort! "instructions per module segment cannot be lower than 0", :USAGE_ERROR if compiler.module_segment_instructions < 0
+
+    if compiler.straight_through? && compiler.incremental?
+      raise CompilerError.new("--straight-through and --incremental are mutually exclusive", :USAGE_ERROR)
+    end
 
     if compiler.no_cache? && compiler.incremental?
       raise CompilerError.new("--no-cache and --incremental are mutually exclusive", :USAGE_ERROR)

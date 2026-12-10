@@ -36,6 +36,13 @@ module Crystal
     def initialize(@bitcode_hash, @list_of_referenced_names, @list_of_exports, @object_stamp)
     end
 
+    # The exports of a partition: the promotions of *list_of_promotion_names*
+    # that *names_the_others_use* (the declarations the other partitions use)
+    # names, in the partition's order of promotions.
+    def self.exports_of(list_of_promotion_names : Array(String), names_the_others_use : Set(String)) : Array(String)
+      list_of_promotion_names.select { |name| names_the_others_use.includes?(name) }
+    end
+
     # The record in the file named *filename*, or `nil` when there is none
     # that can be read.
     def self.read?(filename : String) : PartitionObjectRecord?
