@@ -87,6 +87,12 @@ env:
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
+  # Spec files of the groups that skip macOS with `{% skip_file %}`. Every
+  # other file of a group must run at least one example on every platform
+  # (scripts/check_spec_group_files_ran.sh), and a file listed here must run
+  # none on macOS.
+  SPEC_FILES_SKIPPED_ON_MACOS: >-
+    spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
 
 jobs:
   no-upstream-merge:
@@ -238,6 +244,10 @@ jobs:
         # amber-lsp builds src/docs_main.cr for its standard library lookup.
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 45
@@ -268,7 +278,10 @@ jobs:
           "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
           # Standard input is empty, as on a runner without a terminal: the specs'
           # compilers, build servers and programs never read the terminal.
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose < /dev/null"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null"
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must show up in the report.
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -625,6 +638,10 @@ jobs:
             exit 1
           fi
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 50
@@ -655,7 +672,10 @@ jobs:
           bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
           # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
           # the specs that run .build/crystal themselves.
-          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose < /dev/null
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must show up in the report.
+          SPEC_FILES_SKIPPED_HERE="$SPEC_FILES_SKIPPED_ON_MACOS" scripts/check_spec_group_files_ran.sh .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
