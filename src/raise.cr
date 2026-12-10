@@ -192,7 +192,12 @@ end
   end
 
   # :nodoc:
+  #
+  # Never inlined: inlining it into a `begin`/`rescue` turns the
+  # `llvm.wasm.throw` call into an `invoke`, which LLVM before 21 does not
+  # accept, and LLVM 20 then crashes on x86_64 hosts (SIGFPE) at -O1 and above.
   @[Raises]
+  @[NoInline]
   fun __crystal_raise(unwind_ex : LibUnwind::Exception*) : NoReturn
     # Use WASM throw instruction via LLVM intrinsic
     LibIntrinsics.wasm_throw(0, unwind_ex.as(Void*))
