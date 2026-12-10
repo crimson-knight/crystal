@@ -629,6 +629,35 @@ describe "Code gen: SIMD vector types" do
       assert_error "lib LibProbe\n  fun probe(callback : (Float32x4 -> Int32)***) : Int32\nend", by_value_message
     end
 
+    it "refuses a pointer to a static array or a tuple holding a callback that takes a vector" do
+      assert_error "lib LibProbe\n  fun probe(callback : Pointer(StaticArray(Proc(Float32x4, Int32), 2))) : Int32\nend", by_value_message
+      assert_error "lib LibProbe\n  fun probe(callback : Pointer({Proc(Float32x4, Int32), Int32})) : Int32\nend", by_value_message
+    end
+
+    it "keeps the generic message for a pointer to a callback without vectors" do
+      assert_error "lib LibProbe\n  fun probe(callback : (String -> Int32)**) : Int32\nend",
+        "only primitive types, pointers, structs, unions, enums and tuples are allowed in lib declarations"
+    end
+
+    it "keeps the generic message for a variadic argument whose to_unsafe returns a class" do
+      assert_error <<-CRYSTAL, "converted Wrapper invoking to_unsafe, but Holder is not a primitive type"
+        class Holder
+        end
+
+        struct Wrapper
+          def to_unsafe
+            Holder.new
+          end
+        end
+
+        lib LibProbe
+          fun probe(count : Int32, ...) : Int32
+        end
+
+        LibProbe.probe(1, Wrapper.new)
+        CRYSTAL
+    end
+
     it "refuses a variadic argument whose to_unsafe returns a vector" do
       assert_error <<-CRYSTAL, by_value_message
         #{SIMD_DECLARATIONS}
