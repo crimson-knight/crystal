@@ -136,9 +136,44 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
+  linux-runner:
+    name: Choose the Linux runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      aarch64: ${{ steps.choose.outputs.aarch64 }}
+      x86_64: ${{ steps.choose.outputs.x86_64 }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_linux_runner_test.sh
+
+      - name: Choose the runners for this event
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_LINUX_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          echo "aarch64=$(scripts/choose_linux_runner.sh aarch64)" >> "$GITHUB_OUTPUT"
+          echo "x86_64=$(scripts/choose_linux_runner.sh x86_64)" >> "$GITHUB_OUTPUT"
+
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    needs: linux-runner
+    # Our Mac Studio runner (a new Linux VM per job) or GitHub's
+    # ubuntu-24.04-arm / ubuntu-24.04; see linux-runner.
+    runs-on: ${{ fromJSON(matrix.arch == 'aarch64' && needs.linux-runner.outputs.aarch64 || needs.linux-runner.outputs.x86_64) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -161,9 +196,28 @@ jobs:
 
       - name: Prepare the build image
         run: |
-          docker pull "$BUILD_IMAGE"
           mkdir -p .ci/home .ci/cache
-          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          if [ -n "${FORK_CI_IN_BUILD_IMAGE:-}" ]; then
+            # Our Mac Studio runner: the whole job runs in a Linux VM made from
+            # the build image (FORK_CI_IN_BUILD_IMAGE names it), with /mnt
+            # pointing at the checkout, so each command runs here directly,
+            # with the environment the docker command below gives it.
+            if [ "$FORK_CI_IN_BUILD_IMAGE" != "$BUILD_IMAGE" ]; then
+              echo "::error::this runner's VM is made from $FORK_CI_IN_BUILD_IMAGE, and this workflow wants $BUILD_IMAGE"
+              exit 1
+            fi
+            if [ "$(cd /mnt && pwd -P)" != "$(cd "$GITHUB_WORKSPACE" && pwd -P)" ]; then
+              echo "::error::/mnt is not the checkout ($GITHUB_WORKSPACE) on this runner"
+              exit 1
+            fi
+            cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          cd /mnt && HOME=/mnt/.ci/home CRYSTAL_CACHE_DIR=/mnt/.ci/cache CRYSTAL_PATH=lib:/mnt/src \
+            TZ=America/New_York exec /bin/sh -c "$1"
+          EOF
+          else
+            docker pull "$BUILD_IMAGE"
+            cat > "$RUNNER_TEMP/in-image" <<'EOF'
           #!/bin/sh
           # Runs one shell command in the build image, in the checkout, with the
           # standard library on CRYSTAL_PATH as bin/crystal gives it. An init
@@ -178,6 +232,7 @@ jobs:
             --security-opt seccomp=unconfined \
             "$BUILD_IMAGE" /bin/sh -c "$1"
           EOF
+          fi
           chmod +x "$RUNNER_TEMP/in-image"
           "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
 
