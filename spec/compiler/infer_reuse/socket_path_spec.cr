@@ -23,12 +23,39 @@ describe "Crystal::InferReuse.socket_path_in" do
     "#{folder}/#{socket_name}".bytesize.should eq(limit + 1)
     Crystal::InferReuse.socket_path_in(socket_name, folder).should eq("/tmp/#{socket_name}")
   end
+
+  it "puts the socket in /tmp for an empty folder" do
+    Crystal::InferReuse.socket_path_in(socket_name, "").should eq("/tmp/#{socket_name}")
+  end
+
+  it "puts the socket in /tmp for a relative folder" do
+    Crystal::InferReuse.socket_path_in(socket_name, "tmp").should eq("/tmp/#{socket_name}")
+    Crystal::InferReuse.socket_path_in(socket_name, "./tmp").should eq("/tmp/#{socket_name}")
+  end
 end
 
 describe "Crystal::InferReuse.socket_path" do
   it "follows TMPDIR" do
     with_env("TMPDIR": "/private/var/folders/xy/T/") do
       Crystal::InferReuse.socket_path(%w(--incremental app.cr)).should match(%r{\A/private/var/folders/xy/T/crystal-infer-[0-9a-f]{20}\.sock\z})
+    end
+  end
+
+  it "uses /tmp when TMPDIR is empty" do
+    with_env("TMPDIR": "") do
+      Crystal::InferReuse.socket_path(%w(--incremental app.cr)).should match(%r{\A/tmp/crystal-infer-[0-9a-f]{20}\.sock\z})
+    end
+  end
+
+  it "uses /tmp when TMPDIR is /" do
+    with_env("TMPDIR": "/") do
+      Crystal::InferReuse.socket_path(%w(--incremental app.cr)).should match(%r{\A/tmp/crystal-infer-[0-9a-f]{20}\.sock\z})
+    end
+  end
+
+  it "uses /tmp when TMPDIR is relative" do
+    with_env("TMPDIR": "tmp") do
+      Crystal::InferReuse.socket_path(%w(--incremental app.cr)).should match(%r{\A/tmp/crystal-infer-[0-9a-f]{20}\.sock\z})
     end
   end
 

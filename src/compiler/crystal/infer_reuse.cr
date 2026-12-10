@@ -86,8 +86,9 @@ module Crystal::InferReuse
   # a folder only its user can open, so another user cannot put a socket of
   # their own at the path and receive the client's build request (which
   # carries the client's environment), and a sandboxed build that may write
-  # only in its own `TMPDIR` can run the server. When that path is longer than
-  # a Unix socket address holds, the socket goes in /tmp instead.
+  # only in its own `TMPDIR` can run the server. When `TMPDIR` is not an
+  # absolute folder (unset, empty, `/` or relative), or the path is longer
+  # than a Unix socket address holds, the socket goes in /tmp instead.
   def self.socket_path(argv : Array(String)) : String
     executable = ::Process.executable_path || "crystal"
     info = File.info?(executable)
@@ -103,11 +104,14 @@ module Crystal::InferReuse
     socket_path_in("crystal-infer-#{digest[0, 20]}.sock", Dir.tempdir)
   end
 
-  # *socket_name* in *temporary_folder* when that path fits in a Unix socket
-  # address (`Socket::UNIXAddress::MAX_PATH_SIZE` bytes), else in /tmp.
+  # *socket_name* in *temporary_folder* when that folder is an absolute path
+  # (not `/` itself, which `Dir.tempdir` gives as "") and the socket's path
+  # fits in a Unix socket address (`Socket::UNIXAddress::MAX_PATH_SIZE`
+  # bytes), else in /tmp. A relative path would put the socket in whatever
+  # folder the build runs in.
   def self.socket_path_in(socket_name : String, temporary_folder : String) : String
     path_in_temporary_folder = File.join(temporary_folder, socket_name)
-    if path_in_temporary_folder.bytesize <= Socket::UNIXAddress::MAX_PATH_SIZE
+    if temporary_folder.starts_with?('/') && path_in_temporary_folder.bytesize <= Socket::UNIXAddress::MAX_PATH_SIZE
       path_in_temporary_folder
     else
       File.join("/tmp", socket_name)
