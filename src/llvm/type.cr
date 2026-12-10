@@ -182,6 +182,11 @@ struct LLVM::Type
     Value.new LibLLVM.const_vector(values.to_unsafe.as(LibLLVM::ValueRef*), values.size)
   end
 
+  # A constant of this named struct type with *values*, one constant per element.
+  def const_named_struct(values : Array(LLVM::Value)) : Value
+    Value.new LibLLVM.const_named_struct(self, (values.to_unsafe.as(LibLLVM::ValueRef*)), values.size)
+  end
+
   def const_array(values : Array(LLVM::Value)) : Value
     Value.new LibLLVM.const_array(self, (values.to_unsafe.as(LibLLVM::ValueRef*)), values.size)
   end
