@@ -128,6 +128,26 @@ declares_c_library() {
   return 1
 }
 
+# The src/ Crystal files the list does not name, whose contents decide. In a
+# partial clone (filter: blob:none) one `git diff --patch` fetches both sides'
+# blobs in a single batch, instead of one fetch per file below.
+list_of_unlisted_crystal_files=()
+while IFS= read -r changed_file; do
+  case "${changed_file}" in
+    src/crystal/system/win32/* | src/crystal/system/wasi/*) continue ;;
+    src/*.cr) ;;
+    *) continue ;;
+  esac
+  for regex in "${list_of_regexes[@]}"; do
+    [[ "${changed_file}" =~ ${regex} ]] && continue 2
+  done
+  list_of_unlisted_crystal_files+=("${changed_file}")
+done <<<"${list_of_changed_files}"
+if [[ "${#list_of_unlisted_crystal_files[@]}" != 0 ]]; then
+  git diff --no-renames --patch "${merge_base}" "${head_sha}" -- "${list_of_unlisted_crystal_files[@]}" >/dev/null ||
+    refuse "git cannot read the changed files between ${merge_base} and ${head_sha}"
+fi
+
 changed_count=0
 list_of_matches=()
 while IFS= read -r changed_file; do

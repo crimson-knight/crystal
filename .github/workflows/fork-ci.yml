@@ -125,8 +125,9 @@ env:
   #   - the compiler's native side: targets, the C ABI, linking (link.cr and
   #     the linker command in compiler.cr), the dynamic library loader, and
   #     the files that call the OS (allocator, memory limits and census, GC
-  #     tuning, machine cores, codegen workers, the build server's fork and
-  #     socket, persisted inference, the file watchers), with their specs
+  #     tuning, machine cores, codegen workers, the build server's fork,
+  #     client and socket, persisted inference's off-heap memory, the file
+  #     watchers), with their specs
   #   - the build and CI: Makefile, bin/, this workflow and its scripts
   NATIVE_BINDING_PATHS: >-
     src/lib_c.cr src/lib_c/**
@@ -151,11 +152,14 @@ env:
     src/compiler/crystal/semantic/inference_state_census.cr
     src/compiler/crystal/codegen_worker.cr src/compiler/crystal/codegen_worker_pool.cr
     src/compiler/crystal/codegen/peak_probe.cr
-    src/compiler/crystal/infer_reuse/** src/compiler/crystal/infer_persist/**
+    src/compiler/crystal/infer_reuse/client.cr src/compiler/crystal/infer_reuse/server.cr
+    src/compiler/crystal/infer_reuse/forking.cr
+    src/compiler/crystal/infer_persist/byte_streams.cr src/compiler/crystal/infer_persist/session.cr
+    src/compiler/crystal/infer_persist/snapshot_reader.cr
     src/compiler/crystal/tools/watch/**
     spec/compiler/codegen/target*_spec.cr spec/compiler/codegen/abi/**
     spec/compiler/codegen/c_abi/** spec/compiler/codegen/library_path_spec.cr
-    spec/compiler/loader/** spec/compiler/infer_reuse/**
+    spec/compiler/loader/** spec/compiler/infer_reuse/forking_spec.cr
     spec/compiler/c_allocator_spec.cr spec/compiler/machine_cores_spec.cr
     spec/compiler/memory_budget_spec.cr
 
