@@ -46,6 +46,10 @@ end
 
 describe "Slice" do
   describe ".new" do
+    it "keeps the sign of -0.0 as the fill value" do
+      Slice.new(3, -0.0_f32).map(&.unsafe_as(UInt32)).should eq(Slice[0x80000000_u32, 0x80000000_u32, 0x80000000_u32])
+    end
+
     describe "initializes with default value" do
       it "integer" do
         Slice(Int32).new(3, 0).should eq Slice[0, 0, 0]
@@ -196,6 +200,12 @@ describe "Slice" do
   end
 
   describe "#fill" do
+    it "keeps the sign of -0.0" do
+      slice = Slice[1.0, 1.0, 1.0]
+      slice.fill(-0.0)
+      slice.map(&.unsafe_as(UInt64)).should eq(Slice[0x8000000000000000_u64, 0x8000000000000000_u64, 0x8000000000000000_u64])
+    end
+
     it "replaces values in a subrange" do
       slice = Slice[0, 1, 2, 3, 4]
       slice.fill(7)
