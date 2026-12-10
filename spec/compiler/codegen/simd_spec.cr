@@ -562,6 +562,19 @@ describe "Code gen: SIMD vector types" do
     end
   end
 
+  it "gives a union holding a vector the vector's 16-byte alignment, on every LLVM version" do
+    # Before LLVM 18, i128 is 8-aligned on x86_64, so a union payload of i128
+    # would put the vector's 16-byte loads and stores in an 8-aligned slot.
+    run("#{SIMD_DECLARATIONS}\nalignof(Float32x4 | Nil) &+ alignof(Int32x4 | Int32)").to_i.should eq(32)
+    simd_ir(<<-CRYSTAL).should match(/alloca %"\(Float32x4 \| Nil\)", align 16/)
+      def pick(flag : Bool) : Float32x4 | Nil
+        flag ? Float32x4.splat(1.0_f32) : nil
+      end
+
+      pick(true)
+      CRYSTAL
+  end
+
   it "gives the vector types the size and alignment of a 128-bit register" do
     run("#{SIMD_DECLARATIONS}\nsizeof(Float32x4) &+ alignof(Int32x4)").to_i.should eq(32)
   end
