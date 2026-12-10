@@ -245,6 +245,8 @@ struct Int32x4
   # Each index must be an integer literal (such as `5`) from 0 to 7: the indices
   # become the instruction's constant mask. A variable, a constant such as
   # `LANE = 2` or an expression such as `1 &+ 1` is a compile error.
+  # The indices may be passed by name (`index0:` to `index3:`), in any order,
+  # and the same rule holds for each one.
   @[Primitive(:simd)]
   def shuffle_lanes(other : Int32x4, index0 : Int32, index1 : Int32, index2 : Int32, index3 : Int32) : Int32x4
   end

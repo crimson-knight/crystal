@@ -612,7 +612,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   def check_allowed_in_lib(node, type = node.type.instance_type)
     unless type.allowed_in_lib?
       if vector_type = type.simd_vector_by_value
-        node.raise "#{vector_type} cannot cross the C boundary by value: no SIMD vector type may be a lib fun parameter or return type, a lib struct or union field, or a callback argument or return type, because the C ABI lowering has no rule for vector values. Pass a Pointer(#{vector_type}) instead."
+        node.raise vector_type.by_value_across_c_boundary_message
       end
 
       msg = String.build do |msg|

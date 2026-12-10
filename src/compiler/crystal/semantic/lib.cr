@@ -281,31 +281,33 @@ end
 class Crystal::Type
   # Returns `true` if this type can be used in a lib declaration:
   # in a fun, struct/union member, or typedef.
-  def allowed_in_lib?
+  #
+  # No SIMD vector crosses the C boundary by value, because the C ABI lowering
+  # has no rule for vector arguments. Behind a pointer only an address crosses,
+  # so *vector_allowed* is `true` for everything a pointer points to: a
+  # `Pointer(Float32x4)` or a `Pointer(StaticArray(Float32x4, 4))` is allowed.
+  def allowed_in_lib?(vector_allowed : Bool = false) : Bool
     case self
     when NilType
       false
     when SimdVectorType
-      # No SIMD vector crosses the C boundary by value: the C ABI lowering has
-      # no rule for vector arguments. A pointer to one is fine (see below).
-      false
+      vector_allowed
     when PrimitiveType, NoReturnType, VoidType, TypeDefType, EnumType
       true
     when PointerInstanceType
-      element_type = self.element_type
-      element_type.is_a?(SimdVectorType) || element_type.allowed_in_lib?
+      self.element_type.allowed_in_lib?(vector_allowed: true)
     when TupleInstanceType
-      self.tuple_types.all? &.allowed_in_lib?
+      self.tuple_types.all? &.allowed_in_lib?(vector_allowed)
     when NamedTupleInstanceType
-      self.entries.all? &.type.allowed_in_lib?
+      self.entries.all? &.type.allowed_in_lib?(vector_allowed)
     when NilableType
-      self.not_nil_type.allowed_in_lib?
+      self.not_nil_type.allowed_in_lib?(vector_allowed)
     when NilableProcType
-      self.proc_type.allowed_in_lib?
+      self.proc_type.allowed_in_lib?(vector_allowed)
     when ProcInstanceType
-      self.arg_types.all?(&.allowed_in_lib?) && (self.return_type.allowed_in_lib? || self.return_type.nil_type?)
+      self.arg_types.all?(&.allowed_in_lib?(vector_allowed)) && (self.return_type.allowed_in_lib?(vector_allowed) || self.return_type.nil_type?)
     when StaticArrayInstanceType
-      self.element_type.allowed_in_lib?
+      self.element_type.allowed_in_lib?(vector_allowed)
     else
       self.extern?
     end

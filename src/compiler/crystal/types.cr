@@ -1485,6 +1485,12 @@ module Crystal
     def initialize(program, namespace, name, superclass, @element_type : IntegerType | FloatType, @lane_count : Int32)
       super(program, namespace, name, superclass, element_type.bytes * lane_count)
     end
+
+    # The error for a declaration that would pass this vector across the C
+    # boundary by value (see `Type#allowed_in_lib?`).
+    def by_value_across_c_boundary_message : String
+      "#{self} cannot cross the C boundary by value: no SIMD vector type may be a parameter or return type of a lib fun or an exported fun, a lib struct or union field, an extern struct field, a lib typedef or variable, or a callback argument or return type, because the C ABI lowering has no rule for vector values. Pass a Pointer(#{self}) instead."
+    end
   end
 
   class SymbolType < PrimitiveType

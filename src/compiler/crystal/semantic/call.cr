@@ -104,6 +104,36 @@ class Crystal::Call
   end
 
   # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
+  # may be passed by name, in any order. They move to their positions here,
+  # before the lookup, so the call reaches the primitive itself (not a
+  # named-argument wrapper, where each index would be a variable) and
+  # `check_simd_lane_indices` sees every index where the def declares it.
+  # A call whose names fit no permutation is left alone, so the lookup
+  # reports it as usual.
+  private def move_simd_lane_names_to_positions(receiver_type : Type?) : Nil
+    named_args = self.named_args
+    return unless named_args && receiver_type.is_a?(SimdVectorType)
+    return unless name.in?("shuffle_lanes", "swizzle")
+
+    receiver_type.lookup_defs(name).each do |candidate|
+      body = candidate.body
+      next unless body.is_a?(Primitive) && body.name == "simd"
+      next unless candidate.args.size == args.size + named_args.size
+
+      values_in_parameter_order = candidate.args[args.size..].map do |parameter|
+        named_arg = named_args.find(&.name.==(parameter.external_name))
+        break unless named_arg
+        named_arg.value
+      end
+      next unless values_in_parameter_order
+
+      args.concat(values_in_parameter_order)
+      self.named_args = nil
+      return
+    end
+  end
+
+  # The lane indices of a SIMD lane permutation (`shuffle_lanes`, `swizzle`)
   # become the instruction's constant mask, so each one must be an integer
   # literal inside the lanes the permutation picks from. Checked here, where the
   # call's own arguments are known, so a type-only build refuses them too.
@@ -205,6 +235,8 @@ class Crystal::Call
     if block_arg = self.block_arg
       replace_block_arg_with_block(block_arg)
     end
+
+    move_simd_lane_names_to_positions(obj ? obj_type : scope)
 
     begin
       matches = lookup_matches

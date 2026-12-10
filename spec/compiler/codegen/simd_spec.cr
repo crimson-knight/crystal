@@ -385,6 +385,90 @@ describe "Code gen: SIMD vector types" do
       assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).swizzle(0, 0, 0, 4)", "lane index 4 out of range (0...4)"
       assert_error "#{SIMD_DECLARATIONS}\nInt32x4.new(1, 2, 3, 4).swizzle(0, -1, 0, 0)", "lane index -1 out of range (0...4)"
     end
+
+    it "accepts indices passed by name, in order" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 3, i32 0, i32 3, i32 0>")
+        def turn(a : Float32x4)
+          a.swizzle(index0: 3, index1: 0, index2: 3, index3: 0)
+        end
+
+        turn(Float32x4.splat(1.0_f32))
+        CRYSTAL
+    end
+
+    it "accepts indices passed by name, out of order" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 3, i32 0, i32 3, i32 0>")
+        def turn(a : Float32x4)
+          a.swizzle(index3: 0, index1: 0, index0: 3, index2: 3)
+        end
+
+        turn(Float32x4.splat(1.0_f32))
+        CRYSTAL
+    end
+
+    it "accepts shuffle_lanes with positional and named indices mixed" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 7, i32 1, i32 2, i32 4>")
+        def mix(a : Float32x4, b : Float32x4)
+          a.shuffle_lanes(b, 7, 1, 2, index3: 4)
+        end
+
+        mix(Float32x4.splat(1.0_f32), Float32x4.splat(2.0_f32))
+        CRYSTAL
+    end
+
+    it "accepts shuffle_lanes with every argument named, out of order" do
+      simd_ir(<<-CRYSTAL).should contain("<i32 7, i32 1, i32 2, i32 4>")
+        def mix(a : Int32x4, b : Int32x4)
+          a.shuffle_lanes(index2: 2, other: b, index0: 7, index3: 4, index1: 1)
+        end
+
+        mix(Int32x4.new(1, 2, 3, 4), Int32x4.new(5, 6, 7, 8))
+        CRYSTAL
+    end
+
+    it "runs a swizzle with indices passed by name, out of order" do
+      run(<<-CRYSTAL).to_f32.should eq(3012_f32)
+        #{SIMD_DECLARATIONS}
+        lanes = Float32x4.new(0.0_f32, 1.0_f32, 2.0_f32, 3.0_f32).swizzle(index3: 2, index1: 0, index0: 3, index2: 1)
+        lanes.unsafe_fetch(0) * 1000.0_f32 + lanes.unsafe_fetch(1) * 100.0_f32 + lanes.unsafe_fetch(2) * 10.0_f32 + lanes.unsafe_fetch(3)
+        CRYSTAL
+    end
+
+    it "refuses a named index out of range, with every index named" do
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(index0: 8, index1: 0, index2: 0, index3: 0)",
+        "lane index 8 out of range (0...4)"
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(index0: 4, index1: 0, index2: 0, index3: 0)",
+        "lane index 4 out of range (0...4)"
+    end
+
+    it "refuses a named constant" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
+        #{SIMD_DECLARATIONS}
+        LANE = 2
+        Float32x4.splat(1.0_f32).swizzle(index0: LANE, index1: 0, index2: 0, index3: 0)
+        CRYSTAL
+    end
+
+    it "refuses a named variable passed out of order" do
+      assert_error <<-CRYSTAL, "lane index must be an integer literal, such as 0 or 3"
+        #{SIMD_DECLARATIONS}
+        index = 1
+        Float32x4.splat(1.0_f32).swizzle(index3: 0, index2: 0, index1: index, index0: 0)
+        CRYSTAL
+    end
+
+    it "refuses a named index out of range after positional ones" do
+      assert_error "#{SIMD_DECLARATIONS}\nFloat32x4.splat(1.0_f32).swizzle(0, 1, 2, index3: 9)",
+        "lane index 9 out of range (0...4)"
+    end
+
+    it "refuses a shuffle_lanes named index out of range, out of order" do
+      assert_error <<-CRYSTAL, "lane index 8 out of range (0...8)"
+        #{SIMD_DECLARATIONS}
+        vector = Float32x4.splat(1.0_f32)
+        vector.shuffle_lanes(vector, index3: 0, index0: 8, index1: 0, index2: 0)
+        CRYSTAL
+    end
   end
 
   describe "lib declarations (no SIMD vector crosses the C boundary by value)" do
@@ -409,6 +493,59 @@ describe "Code gen: SIMD vector types" do
     it "refuses a callback that takes or returns a vector" do
       assert_error "lib LibProbe\n  fun probe(callback : Float32x4 -> Int32) : Int32\nend", by_value_message
       assert_error "lib LibProbe\n  fun probe(callback : Int32 -> Float32x4) : Int32\nend", by_value_message
+    end
+
+    it "refuses a typedef" do
+      assert_error "lib LibProbe\n  type Vector = Float32x4\nend", by_value_message
+    end
+
+    it "refuses an external variable" do
+      assert_error "lib LibProbe\n  $vector : Float32x4\nend", by_value_message
+    end
+
+    it "refuses a fun parameter through an alias" do
+      assert_error "lib LibProbe\n  alias Vector = Float32x4\n  fun probe(value : Vector) : Int32\nend", by_value_message
+    end
+
+    it "refuses an exported fun parameter and return type" do
+      assert_error "fun probe(value : Float32x4) : Int32\n  0\nend", by_value_message
+      assert_error "#{SIMD_DECLARATIONS}\nfun probe : Float32x4\n  Float32x4.splat(1.0_f32)\nend", by_value_message
+    end
+
+    it "refuses a StaticArray of vectors by value" do
+      assert_error "lib LibProbe\n  fun probe(values : StaticArray(Float32x4, 4)) : Int32\nend", by_value_message
+    end
+
+    it "refuses a Tuple and a NamedTuple holding a vector" do
+      assert_error "lib LibProbe\n  fun probe(values : {Float32x4, Int32}) : Int32\nend", by_value_message
+      assert_error "lib LibProbe\n  fun probe(values : {vector: Float32x4}) : Int32\nend", by_value_message
+    end
+
+    it "refuses an extern struct field" do
+      assert_error <<-CRYSTAL, by_value_message
+        #{SIMD_DECLARATIONS}
+        @[Extern]
+        struct Holder
+          @value = Float32x4.splat(0.0_f32)
+        end
+
+        Holder.new
+        CRYSTAL
+    end
+
+    it "accepts any pointer, which passes only an address" do
+      assert_no_errors <<-CRYSTAL
+        lib LibProbe
+          fun probe(values : StaticArray(Float32x4, 4)*, pair : {Float32x4, Int32}*, named : Pointer({vector: Float32x4})) : Int32
+          fun probe_tuple(values : {Float32x4*, Int32}) : Int32
+        end
+
+        @[Extern]
+        struct Holder
+          def initialize(@values : StaticArray(Float32x4, 4)*)
+          end
+        end
+        CRYSTAL
     end
 
     it "accepts a pointer to a vector as a parameter, a return type and a field" do

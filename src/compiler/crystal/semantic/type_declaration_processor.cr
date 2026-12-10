@@ -187,6 +187,9 @@ struct Crystal::TypeDeclarationProcessor
     remove_error owner, name
 
     if owner.extern? && !type.allowed_in_lib?
+      if vector_type = type.simd_vector_by_value
+        raise TypeException.new(vector_type.by_value_across_c_boundary_message, location.not_nil!)
+      end
       raise TypeException.new("only primitive types, pointers, structs, unions, enums and tuples are allowed in extern struct declarations, not #{type}", location.not_nil!)
     end
 
