@@ -198,3 +198,47 @@ describe "Compiler#straight_through?" do
     compiler.no_cache?.should be_true
   end
 end
+
+describe "Crystal::ThrowawayDirectories.delete_stale" do
+  it "deletes only a stale directory of the owner, and leaves links, files, newer directories and other owners' directories" do
+    with_tempfile("throwaway_sweep") do |tempdir|
+      Dir.mkdir_p(tempdir)
+      outside = File.join(tempdir, "outside")
+      Dir.mkdir(outside)
+      File.write(File.join(outside, "kept.txt"), "kept")
+
+      stale = File.join(tempdir, "crystal-straight-through-1-aaaaaaaaaaaa")
+      Dir.mkdir(stale, 0o700)
+      Dir.mkdir(File.join(stale, "nested"))
+      File.write(File.join(stale, "nested", "left.o"), "object")
+      # A link inside the tree is deleted as a link; what it points at stays.
+      File.symlink(outside, File.join(stale, "nested", "link_to_outside"))
+
+      recent = File.join(tempdir, "crystal-straight-through-2-bbbbbbbbbbbb")
+      Dir.mkdir(recent, 0o700)
+      link = File.join(tempdir, "crystal-straight-through-3-cccccccccccc")
+      File.symlink(outside, link)
+      plain_file = File.join(tempdir, "crystal-straight-through-4-dddddddddddd")
+      File.write(plain_file, "not a directory")
+
+      a_day_and_an_hour_ago = Time.utc - 25.hours
+      File.touch(File.join(stale, "nested"), a_day_and_an_hour_ago)
+      File.touch(stale, a_day_and_an_hour_ago)
+      File.touch(recent, Time.utc - 23.hours)
+      File.touch(plain_file, a_day_and_an_hour_ago)
+
+      owner_id = File.info(stale).owner_id
+
+      # Another owner's stale directory is left.
+      Crystal::ThrowawayDirectories.delete_stale(tempdir, "#{owner_id}9")
+      Dir.exists?(stale).should be_true
+
+      Crystal::ThrowawayDirectories.delete_stale(tempdir, owner_id)
+      Dir.exists?(stale).should be_false
+      Dir.exists?(recent).should be_true
+      File.symlink?(link).should be_true
+      File.file?(plain_file).should be_true
+      File.read(File.join(outside, "kept.txt")).should eq("kept")
+    end
+  end
+end

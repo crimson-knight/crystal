@@ -110,7 +110,7 @@ describe "`crystal build --straight-through`" do
   end
 
   {% unless flag?(:win32) %}
-    {Signal::TERM, Signal::INT}.each do |signal|
+    {Signal::TERM, Signal::INT, Signal::HUP}.each do |signal|
       it "leaves no throwaway directory when SIG#{signal} stops the build, and ends as the signal does" do
         with_tempfile("straight-through-#{signal}") do |directory|
           process = Process.new(crystal, ["build", "--release", "--straight-through", "-o", File.join(directory, "program"), fixture_path("multi-type.cr")],
@@ -130,6 +130,28 @@ describe "`crystal build --straight-through`" do
           status.exit_signal?.should eq(signal)
           throwaway_directories_left_in(directory).should be_empty
         end
+      end
+    end
+  {% end %}
+
+  {% unless flag?(:win32) %}
+    it "goes on after a SIGHUP when it was started with SIGHUP ignored, as under nohup" do
+      with_tempfile("straight-through-nohup") do |directory|
+        executable = File.join(directory, "program")
+        # `exec` keeps the ignored signal for the compiler.
+        process = Process.new("/bin/sh", ["-c", %(trap "" HUP; exec "$0" "$@"), crystal, "build", "--release", "--straight-through", "-o", executable, fixture_path("multi-type.cr")],
+          env: environment_in(directory), output: Process::Redirect::Close, error: Process::Redirect::Close)
+
+        deadline = Time.instant + 60.seconds
+        while throwaway_directories_left_in(directory).empty? && Time.instant < deadline
+          sleep 10.milliseconds
+        end
+        throwaway_directories_left_in(directory).should_not be_empty
+
+        process.signal(Signal::HUP)
+        process.wait.should be_success
+        File.exists?(executable).should be_true
+        throwaway_directories_left_in(directory).should be_empty
       end
     end
   {% end %}
@@ -203,6 +225,42 @@ describe "`crystal watch --straight-through`" do
         env: environment_in(directory))
         .should(be_failure(1))
         .error.should(contain("crystal watch rebuilds the same program on every change"))
+    end
+  end
+end
+
+describe "`crystal run --straight-through`" do
+  it "runs the program, and leaves no throwaway directory and no object file in the cache" do
+    with_tempfile("straight-through-run") do |directory|
+      Process.capture_result(crystal, "run", "--straight-through", fixture_path("hello-world.cr"),
+        env: environment_in(directory))
+        .should(be_success)
+        .output.should(eq("hello world\n"))
+      throwaway_directories_left_in(directory).should be_empty
+      Dir.glob(File.join(directory, "cache", "**", "*.o")).should be_empty
+    end
+  end
+end
+
+describe "`crystal eval --straight-through`" do
+  it "runs the source with --straight-through and with CRYSTAL_STRAIGHT_THROUGH=1, and leaves no throwaway directory" do
+    with_tempfile("straight-through-eval") do |directory|
+      Process.capture_result(crystal, "eval", "--straight-through", "puts 6 * 7", env: environment_in(directory))
+        .should(be_success)
+        .output.should(eq("42\n"))
+      Process.capture_result(crystal, "eval", "puts 6 * 7", env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "1"))
+        .should(be_success)
+        .output.should(eq("42\n"))
+      throwaway_directories_left_in(directory).should be_empty
+      Dir.glob(File.join(directory, "cache", "**", "*.o")).should be_empty
+    end
+  end
+
+  it "refuses a CRYSTAL_STRAIGHT_THROUGH value other than 1, 0 or empty" do
+    with_tempfile("straight-through-eval-bad-value") do |directory|
+      Process.capture_result(crystal, "eval", "puts 6 * 7", env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "true"))
+        .should(be_failure(1))
+        .error.should(contain(%(CRYSTAL_STRAIGHT_THROUGH must be 1, 0 or empty, got "true")))
     end
   end
 end
