@@ -209,17 +209,20 @@ describe StringPool do
     end
   end
 
-  it "adds no allocations on hits or on grow reprobe" do
+  it "stays within allocation budget on hits and on grow reprobe" do
     # Pre-allocate keys and pools outside the measured windows.
     seed_keys = Array(String).new(6) { |i| "k#{i}" }
     grow_key = "abcd"
+    post_grow_keys = seed_keys + [grow_key]
 
     # Warm up hasher, GC stats, and StringPool grow path once.
     warmup = StringPool.new(initial_capacity: 8)
     seed_keys.each { |k| warmup.get(k) }
     warmup.get(grow_key)
 
-    # Hits at the exact grow boundary (@size == 6 for capacity 8) and after grow must not allocate.
+    # Hits at the exact grow boundary (@size == 6 for capacity 8) must stay
+    # below 1 byte/lookup in aggregate GC.stats.total_bytes (which includes
+    # Boehm thread-local refill batches).
     boundary_pool = StringPool.new(initial_capacity: 8)
     seed_keys.each { |k| boundary_pool.get(k) }
     before_hits = GC.stats.total_bytes
@@ -235,6 +238,22 @@ describe StringPool do
     # 36,000 lookups; even one 16-byte allocation per lookup would exceed 576,000 bytes.
     (GC.stats.total_bytes - before_hits).should be < 32_768
     sink.should_not eq(0)
+
+    # Trigger grow (8 -> 16) and verify post-growth hits also stay within budget.
+    boundary_pool.get(grow_key)
+    before_post_grow_hits = GC.stats.total_bytes
+    post_grow_sink = 0
+    3_000.times do
+      post_grow_keys.each do |k|
+        post_grow_sink &+= boundary_pool.get(k).bytesize
+        if hit = boundary_pool.get?(k)
+          post_grow_sink &+= hit.bytesize
+        end
+      end
+    end
+    # 42,000 lookups; even one 16-byte allocation per lookup would exceed 672,000 bytes.
+    (GC.stats.total_bytes - before_post_grow_hits).should be < 32_768
+    post_grow_sink.should_not eq(0)
 
     # Compare 10,000 growing inserts (rehash + reprobe + String.new) against
     # 10,000 direct rehash + String.new baselines. Using N = 10,000 keeps
