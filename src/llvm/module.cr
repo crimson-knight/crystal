@@ -175,8 +175,10 @@ class LLVM::Module
   # local variables, or *wider_import_instruction_limit* for a call that
   # passes a constant number), followed *import_depth* levels deep with the
   # limits scaled by *import_limit_decay* at each level, and
-  # `available_externally` copies of the constants it reads, so inlining
-  # across the parts is kept. A copy of at most
+  # `available_externally` copies of the constants it reads (excluding large
+  # constant tables whose initializers reference more than 32 distinct
+  # globals, which stay external declarations outside their home part), so
+  # inlining across the parts is kept. A copy of at most
   # *local_import_instruction_limit* instructions that the part only calls
   # directly is `internal`, as the function is in the whole module, and the
   # part needs no exported definition of it; other copies are

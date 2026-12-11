@@ -1261,19 +1261,28 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
       home_of_value[&variable] = 1 + (name_hash % (parts - 1));
     }
   }
+  SmallVector<const GlobalVariable *, 16> unresolved_chain;
+  SmallPtrSet<const GlobalVariable *, 16> visited_in_chain;
   for (GlobalVariable *child : deferred_child_variables) {
-    SmallPtrSet<const GlobalVariable *, 8> chain;
+    if (home_of_value.contains(child))
+      continue;
+    unresolved_chain.clear();
+    visited_in_chain.clear();
     const GlobalVariable *current = child;
     unsigned assigned_part = 0;
-    while (current && chain.insert(current).second) {
+    while (current) {
       auto entry = home_of_value.find(current);
       if (entry != home_of_value.end()) {
         assigned_part = entry->second;
         break;
       }
+      if (!visited_in_chain.insert(current).second)
+        break;
+      unresolved_chain.push_back(current);
       current = sole_parent_variable.lookup(current);
     }
-    home_of_value[child] = assigned_part;
+    for (const GlobalVariable *node : unresolved_chain)
+      home_of_value[node] = assigned_part;
   }
 
   // The size by which a copy is chosen: what is likely to remain of the

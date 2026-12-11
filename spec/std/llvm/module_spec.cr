@@ -186,6 +186,69 @@ private def constant_table_ir(entry_count : Int32) : String
     LLVM
 end
 
+private def three_part_shared_globals_ir(*, include_extra_global : Bool = false) : String
+  extra_decl = include_extra_global ? "@extra_shared_zero = global i32 33\n" : ""
+  extra_load = include_extra_global ? "  %extra = load i32, ptr @extra_shared_zero\n  %with_extra = add i32 %sum, %extra\n" : ""
+  ret_value = include_extra_global ? "%with_extra" : "%sum"
+
+  <<-LLVM
+    #{extra_decl}@shared_gamma = global i32 11
+    @shared_alpha = global i32 22
+    @chain_leaf = private global i32 7
+    @chain_mid = private global ptr @chain_leaf
+    @chain_root = private global ptr @chain_mid
+
+    define i32 @aaa_root(ptr %slot) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 1
+      %c2 = mul i32 %c1, 3
+      %c3 = sub i32 %c2, 7
+      %c4 = xor i32 %c3, 11
+      %c5 = add i32 %c4, 13
+      %c6 = mul i32 %c5, 17
+      %g = load i32, ptr @shared_gamma
+      %a = load i32, ptr @shared_alpha
+      %t = add i32 %c6, %g
+      %sum = add i32 %t, %a
+    #{extra_load}  ret i32 #{ret_value}
+    }
+
+    define i32 @mmm_root(ptr %slot) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 2
+      %c2 = mul i32 %c1, 5
+      %c3 = sub i32 %c2, 9
+      %c4 = xor i32 %c3, 13
+      %c5 = add i32 %c4, 15
+      %c6 = mul i32 %c5, 19
+      %g = load i32, ptr @shared_gamma
+      %a = load i32, ptr @shared_alpha
+      %t = add i32 %c6, %g
+      %sum = add i32 %t, %a
+    #{extra_load}  ret i32 #{ret_value}
+    }
+
+    define i32 @zzz_root(ptr %slot) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 4
+      %c2 = mul i32 %c1, 7
+      %c3 = sub i32 %c2, 11
+      %c4 = xor i32 %c3, 17
+      %c5 = add i32 %c4, 19
+      %c6 = mul i32 %c5, 23
+      %g = load i32, ptr @shared_gamma
+      %a = load i32, ptr @shared_alpha
+      %mid = load ptr, ptr @chain_root
+      %leaf = load ptr, ptr %mid
+      %leaf_val = load i32, ptr %leaf
+      %t1 = add i32 %c6, %g
+      %t2 = add i32 %t1, %a
+      %sum = add i32 %t2, %leaf_val
+    #{extra_load}  ret i32 #{ret_value}
+    }
+    LLVM
+end
+
 describe LLVM::Module do
   describe "#plan_partitions" do
     it "copies a small callee of another partition as a local function, together with its private helper" do
@@ -295,6 +358,53 @@ describe LLVM::Module do
       end
     end
 
+    it "distributes shared globals across non-zero partitions by deterministic name hash, keeps placement stable across unrelated edits, and resolves reverse-ordered sole-parent chains" do
+      # Across 3 partitions (parts 0, 1, 2), FNV-1a places `@shared_gamma` in
+      # part 1 and `@shared_alpha` in part 2 (neither in part 0). Adding an
+      # unrelated shared global ahead of them leaves both home parts unchanged.
+      [false, true].each do |include_extra_global|
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, three_part_shared_globals_ir(include_extra_global: include_extra_global))
+        plan = mod.plan_partitions(3, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the 3-part module was not split" unless plan
+        begin
+          list_of_part_texts = Array.new(3) do |index|
+            part_ctx = LLVM::Context.new
+            plan.load_part(index, part_ctx)[0].to_s
+          end
+          part0, part1, part2 = list_of_part_texts
+
+          part0.should contain("define i32 @aaa_root(")
+          part1.should contain("define i32 @mmm_root(")
+          part2.should contain("define i32 @zzz_root(")
+
+          part0.should contain("@shared_gamma = external global i32")
+          part0.should contain("@shared_alpha = external global i32")
+
+          part1.should contain("@shared_gamma = global i32 11")
+          part1.should contain("@shared_alpha = external global i32")
+
+          part2.should contain("@shared_gamma = external global i32")
+          part2.should contain("@shared_alpha = global i32 22")
+
+          # Reverse-ordered sole-parent chain `@chain_leaf -> @chain_mid -> @chain_root`
+          # resolves to `@chain_root`'s home (part 2) without leaking into parts 0 or 1.
+          part0.should_not contain("@chain_leaf")
+          part0.should_not contain("@chain_mid")
+          part0.should_not contain("@chain_root")
+          part1.should_not contain("@chain_leaf")
+          part1.should_not contain("@chain_mid")
+          part1.should_not contain("@chain_root")
+          part2.should contain("@chain_leaf = private global i32 7")
+          part2.should contain("@chain_mid = private global ptr @chain_leaf")
+          part2.should contain("@chain_root = private global ptr @chain_mid")
+        ensure
+          plan.dispose
+        end
+      end
+    end
+
     it "materializes each partition directly via #load_part with the exact IR and BLAKE3 hash of #part_bitcode, and rejects invalid indices or disposed plans" do
       context = LLVM::Context.new
       mod = parse_ir_module(context, PARTITIONED_IR)
@@ -302,6 +412,7 @@ describe LLVM::Module do
         local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
       fail "the module was not split" unless plan
       begin
+        # Accepted at smallest valid index (0) and largest valid index (1).
         2.times do |index|
           direct_ctx = LLVM::Context.new
           parsed_ctx = LLVM::Context.new
@@ -322,14 +433,17 @@ describe LLVM::Module do
         end
 
         invalid_ctx = LLVM::Context.new
-        expect_raises(ArgumentError) { plan.load_part(-1, invalid_ctx) }
-        expect_raises(Exception, /no such release partition/) { plan.load_part(2, invalid_ctx) }
+        expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.part_bitcode(-1) }
+        expect_raises(Exception, "BUG: failed to read release partition 2: no such release partition") { plan.part_bitcode(2) }
+        expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.load_part(-1, invalid_ctx) }
+        expect_raises(Exception, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2, invalid_ctx) }
       ensure
         plan.dispose
       end
 
       disposed_ctx = LLVM::Context.new
-      expect_raises(Exception, /disposed/) { plan.load_part(0, disposed_ctx) }
+      expect_raises(Exception, "BUG: release partition plan was disposed") { plan.part_bitcode(0) }
+      expect_raises(Exception, "BUG: release partition plan was disposed") { plan.load_part(0, disposed_ctx) }
     end
   end
 end

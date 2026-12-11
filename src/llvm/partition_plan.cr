@@ -12,6 +12,9 @@ class LLVM::PartitionPlan
   # LLVM context of its own, which loads only the bodies of the part's
   # functions: several threads can read parts at the same time. The caller
   # owns the buffer and disposes of it.
+  #
+  # Raises `ArgumentError` when *index* is negative, and raises when the plan
+  # has been disposed or *index* is out of range.
   def part_bitcode(index : Int32) : MemoryBuffer
     raise "BUG: release partition plan was disposed" if @disposed
     raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
