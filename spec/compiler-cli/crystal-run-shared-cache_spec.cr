@@ -189,13 +189,20 @@ describe "`crystal run` stopped by a signal while it links" do
             Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should_not be_empty
 
             Process.signal(signal, compiler.pid)
-            status = compiler.wait
+            # The shell that started the linker still holds the compiler's
+            # output, so the compiler must have ended before the linker is
+            # stopped and the output is read to its end.
+            deadline = Time.instant + 60.seconds
+            until compiler.terminated? || Time.instant > deadline
+              sleep 50.milliseconds
+            end
           ensure
             if File.exists?(linker_pid_file) && (linker_pid = File.read(linker_pid_file).strip.to_i64?)
               Process.signal(Signal::KILL, linker_pid) rescue nil
             end
             compiler.terminate(graceful: false) unless compiler.terminated?
           end
+          status = compiler.wait
 
           status.success?.should be_false
           Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should be_empty

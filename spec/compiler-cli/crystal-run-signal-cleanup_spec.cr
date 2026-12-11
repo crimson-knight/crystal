@@ -73,6 +73,20 @@ private class SignaledRun
     @status ||= @process.wait
   end
 
+  # Waits until a signal has ended the compiler, then releases the linker
+  # and returns how the compiler ended. The shell that started the linker
+  # holds the compiler's output until the linker ends, so the release comes
+  # after the compiler has ended and before its output is read to the end.
+  def status_after_signal : Process::Status
+    deadline = Time.instant + 60.seconds
+    until @process.terminated? || Time.instant > deadline
+      sleep 50.milliseconds
+    end
+    @process.terminated?.should be_true
+    release
+    status
+  end
+
   # Releases the linker and the program, stops the compiler when it still
   # runs, and reaps it, so nothing outlives the example.
   def stop : Nil
@@ -154,7 +168,7 @@ describe "`crystal run` stopped by a signal while it links" do
           run.wait_for("linked")
           run.list_of_reserved_names.should_not be_empty
           run.signal(Signal::TERM)
-          run.status.exit_signal?.should eq(Signal::TERM)
+          run.status_after_signal.exit_signal?.should eq(Signal::TERM)
         ensure
           run.stop
         end
@@ -171,7 +185,7 @@ describe "`crystal run` stopped by a signal while it links" do
           run.wait_for("linked")
           run.list_of_reserved_names.should_not be_empty
           run.signal(Signal::HUP)
-          run.status.exit_signal?.should eq(Signal::HUP)
+          run.status_after_signal.exit_signal?.should eq(Signal::HUP)
         ensure
           run.stop
         end
@@ -190,7 +204,7 @@ describe "`crystal run` stopped by a signal while it links" do
             run.list_of_reserved_names.should_not be_empty
             run.list_of_throwaway_directories.should_not be_empty
             run.signal(signal)
-            run.status.exit_signal?.should eq(signal)
+            run.status_after_signal.exit_signal?.should eq(signal)
           ensure
             run.stop
           end
