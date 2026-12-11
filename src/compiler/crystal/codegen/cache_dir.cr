@@ -1,3 +1,5 @@
+require "./throwaway_directories"
+
 module Crystal
   # Manages cache files in the ".crystal" directory.
   #
@@ -66,6 +68,26 @@ module Crystal
     # Returns the cache directory.
     def dir
       compute_dir
+    end
+
+    # Points the cache at a new, empty directory under the system's
+    # temporary directory while the block runs, then deletes that directory
+    # with everything in it and points the cache back. A build that keeps
+    # nothing for a later build (`Compiler#straight_through?`) writes its
+    # object files, macro run programs and locks there, so it reads and
+    # writes no file of the real cache directory. `ThrowawayDirectories`
+    # also deletes the directory when the process exits or is stopped inside
+    # the block.
+    def with_throwaway_directory(& : String -> _)
+      previous_dir = @dir
+      throwaway_dir = ThrowawayDirectories.create
+      @dir = throwaway_dir
+      begin
+        yield throwaway_dir
+      ensure
+        @dir = previous_dir
+        ThrowawayDirectories.delete(throwaway_dir)
+      end
     end
 
     private def compute_dir

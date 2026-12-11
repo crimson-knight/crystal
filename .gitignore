@@ -39,3 +39,4 @@ devenv.local.yaml
 
 # pre-commit
 .pre-commit-config.yaml
+/.wasm32-tools/

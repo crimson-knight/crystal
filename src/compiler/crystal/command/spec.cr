@@ -39,6 +39,7 @@ class Crystal::Command
     end
 
     compiler.link_flags = link_flags.join(' ') unless link_flags.empty?
+    apply_straight_through_setting(compiler)
 
     # The specs run right away: keep file and line numbers in their backtraces.
     compiler.dsymutil = true if compiler.dsymutil.nil?
@@ -99,7 +100,7 @@ class Crystal::Command
     end
     sources = [Compiler::Source.new(source_filename, source)]
 
-    output_filename = Crystal.temp_executable "spec"
+    output_filename = reserve_temp_executable "spec"
 
     ENV["CRYSTAL_SPEC_COMPILER_BIN"] ||= if crystal_exec_path = ENV["CRYSTAL_EXEC_PATH"]?
                                            File.join(crystal_exec_path, "crystal")
@@ -109,6 +110,6 @@ class Crystal::Command
 
     compiler.compile sources, output_filename
     report_warnings
-    execute output_filename, options, compiler, error_on_exit: warnings_fail_on_exit?
+    execute output_filename, options, error_on_exit: warnings_fail_on_exit?
   end
 end

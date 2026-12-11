@@ -81,11 +81,17 @@ struct Crystal::System::Process
   end
 
   def self.prepare_args(command : String, args : Enumerable(String)?, shell : Bool) : NoReturn
-    raise NotImplementedError.new("Process.new: process spawning is not available in the WASM sandbox. WASI does not support process management.")
+    # Stops the build of a program that starts a process (`Process.run`,
+    # `.new`, `.exec` and backticks all start here), at compile time, so the
+    # boundary is heard before anything runs (WASM.md lists every boundary).
+    {% raise "wasm32-wasi cannot start processes: Process.run, Process.new, Process.exec and backticks do not work on this target (WASM.md, Processes and signals)." %}
   end
 
   def self.prepare_args(args : Enumerable(String)) : NoReturn
-    raise NotImplementedError.new("Process.new: process spawning is not available in the WASM sandbox. WASI does not support process management.")
+    # Stops the build of a program that starts a process (`Process.run`,
+    # `.new`, `.exec` and backticks all start here), at compile time, so the
+    # boundary is heard before anything runs (WASM.md lists every boundary).
+    {% raise "wasm32-wasi cannot start processes: Process.run, Process.new, Process.exec and backticks do not work on this target (WASM.md, Processes and signals)." %}
   end
 
   def self.spawn(prepared_args, shell, env, clear_env, input, output, error, chdir, &)

@@ -1,5 +1,10 @@
 # Crystal WebAssembly (WASM) Target
 
+> [!IMPORTANT]
+> [WASM.md](WASM.md) is the tested map of what works on wasm32: every row has a
+> proof that `spec/compiler-cli/wasm32-boundary_spec.cr` runs again. Where this
+> file and WASM.md differ, WASM.md is right.
+
 Crystal can compile to the `wasm32-wasi` target, producing WebAssembly modules
 that run in WASI-compatible runtimes (wasmtime, wasmer) or in web browsers with
 a WASI shim.

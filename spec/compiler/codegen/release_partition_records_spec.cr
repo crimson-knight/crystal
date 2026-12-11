@@ -45,7 +45,8 @@ private LIST_OF_EDITS = {
 # returns the compiler. Every executable is
 # written as `<label>/program`: the linker signs an executable with its file
 # name, and executables compared byte for byte must not differ there.
-private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false, incremental = false) : Crystal::Compiler
+private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false, incremental = false,
+                                      configure : (Crystal::Compiler -> Nil)? = nil) : Crystal::Compiler
   program = File.join(directory, "program.cr")
   File.write(program, source)
   Dir.mkdir_p(File.join(directory, label))
@@ -58,6 +59,7 @@ private def build_partitioned_program(directory, label, source = PARTITION_RECOR
   compiler.debug = Crystal::Debug::None
   compiler.release_module_bitcode = module_bitcode
   compiler.incremental = incremental
+  configure.try &.call(compiler)
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, source), executable_of(directory, label))
   compiler
@@ -84,6 +86,10 @@ private def whole_module_cache_files(directory) : Array(String)
   {"_main.o3.bc", "_main.o3.hash"}.select { |name| File.exists?(File.join(program_cache_directory(directory), name)) }.to_a
 end
 
+private def cache_files_ending_with(directory, extension) : Array(String)
+  Dir.children(program_cache_directory(directory)).select(&.ends_with?(extension))
+end
+
 private def partition_record_count(directory) : Int32
   Dir.children(program_cache_directory(directory)).count(&.ends_with?(Crystal::PartitionObjectRecord::FILE_EXTENSION))
 end
@@ -93,11 +99,81 @@ private def unit_with_partitions(compiler) : Crystal::Compiler::ObjectStage::Uni
 end
 
 describe "Compiler#release_module_bitcode?" do
-  it "is off unless CRYSTAL_RELEASE_MODULE_BC=1, and is part of the build identity" do
+  it "is on for CRYSTAL_RELEASE_MODULE_BC=1 only, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+    {"", "0", "true", "yes", " 1"}.each do |value|
+      with_env("CRYSTAL_RELEASE_MODULE_BC": value) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+    end
     with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.release_module_bitcode?.should be_true }
+
     identity = with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.build_shape_identity }
-    with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.build_shape_identity.should_not eq(identity) }
+    with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.build_shape_identity.should eq(identity) }
+  end
+
+  it "keeps only partition records at two release units, the fewest that split, and keeps both on an unchanged rebuild" do
+    with_tempfile("release_partition_records_two_units") do |directory|
+      Dir.mkdir_p(directory)
+      two_units = ->(compiler : Crystal::Compiler) { compiler.release_units = 2; nil }
+      FileUtils.rm_rf(program_cache_directory(directory))
+      first = build_partitioned_program(directory, "first", configure: two_units)
+      whole_module_cache_files(directory).should be_empty
+      partition_record_count(directory).should eq(2)
+      unit_with_partitions(first).reused_partition_count.should eq(0)
+
+      unchanged = build_partitioned_program(directory, "unchanged", configure: two_units)
+      unit_with_partitions(unchanged).reused_partition_count.should eq(2)
+      whole_module_cache_files(directory).should be_empty
+      Process.capture(executable_of(directory, "unchanged")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
+  end
+
+  it "keeps the whole-module cache of a release unit that is not split into partitions, which keeps an unchanged unit" do
+    {
+      "one release unit"        => ->(compiler : Crystal::Compiler) { compiler.release_units = 1; nil },
+      "--no-release-partitions" => ->(compiler : Crystal::Compiler) { compiler.release_partitions = false; nil },
+    }.each do |shape_name, configure|
+      with_tempfile("release_partition_records_whole_#{shape_name.gsub(/\W+/, "_")}") do |directory|
+        Dir.mkdir_p(directory)
+        FileUtils.rm_rf(program_cache_directory(directory))
+        first = build_partitioned_program(directory, "first", configure: configure)
+        cache_files_ending_with(directory, ".bc").should_not be_empty
+        cache_files_ending_with(directory, ".hash").should_not be_empty
+        first.last_list_of_unit_summaries.find! { |unit| unit.original_name == "_main" }.reused_previous_compilation?.should be_false
+
+        unchanged = build_partitioned_program(directory, "unchanged", configure: configure)
+        unchanged.last_list_of_unit_summaries.find! { |unit| unit.original_name == "_main" }.reused_previous_compilation?.should be_true
+        Process.capture(executable_of(directory, "unchanged")).should eq(PARTITION_RECORDS_OUTPUT)
+      end
+    end
+  end
+
+  it "skips the link of an --incremental build whose edit kept every partition" do
+    with_tempfile("release_partition_records_incremental_link") do |directory|
+      Dir.mkdir_p(directory)
+      # A comment reworded on its own line moves no line and changes no code.
+      source = PARTITION_RECORDS_PROGRAM.sub("LOOKUP = ", "# The lookup table.\nLOOKUP = ")
+      reworded_source = source.sub("# The lookup table.", "# The table the program looks names up in.")
+      reworded_source.should_not eq(source)
+
+      FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "incremental", source, incremental: true)
+      # The first build that reaches code generation after a clean
+      # --incremental build renumbers what the clean build numbered fresh and
+      # rebuilds most partitions; the build after it is the steady state.
+      settling_source = source.sub("# The lookup table.", "# The table of lookups.")
+      build_partitioned_program(directory, "incremental", settling_source, incremental: true)
+      executable_info = File.info(executable_of(directory, "incremental"))
+      object_times = partition_object_modification_times(directory)
+
+      reworded = build_partitioned_program(directory, "incremental", reworded_source, incremental: true)
+      reworded.compilation_skipped?.should be_false
+      unit_with_partitions(reworded).reused_partition_count.should eq(4)
+      reworded.link_skipped?.should be_true
+      whole_module_cache_files(directory).should be_empty
+      partition_object_modification_times(directory).should eq(object_times)
+      File.info(executable_of(directory, "incremental")).modification_time.should eq(executable_info.modification_time)
+      Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
   end
 
   it "keeps only the partition records of a partitioned release unit, and every partition of an unchanged program" do
@@ -166,6 +242,8 @@ describe "Compiler#release_module_bitcode?" do
       reused_partition_count = unit_with_partitions(commented).reused_partition_count
       reused_partition_count.should be > 0
       reused_partition_count.should be < 4
+      # A rebuilt partition is a new object, so the program is linked again.
+      commented.link_skipped?.should be_false
       {% if flag?(:darwin) %}
         partition_objects(directory).should eq(clean_objects)
         File.read(executable_of(directory, "incremental")).should eq(File.read(executable_of(directory, "clean")))
