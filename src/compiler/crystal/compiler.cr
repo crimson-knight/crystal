@@ -1918,6 +1918,7 @@ module Crystal
     LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES = {
       "CRYSTAL_PATH", "CRYSTAL_LIBRARY_PATH", "CC",
       "CRYSTAL_SHARE_OWNER_SHAPES", "CRYSTAL_SHARE_BLOCK_INSTANCES",
+      "CRYSTAL_RELEASE_MODULE_BC",
     }
 
     # Only an incremental build can skip the linker, so only it keeps the
@@ -2255,6 +2256,25 @@ module Crystal
       end
       prepare_line_patch(session, program, sources, output_dir)
       session
+    end
+
+    # Whether a release unit split into partitions (see
+    # `#release_partitions?`) also writes the bitcode of its whole unoptimized
+    # module (`<unit>.bc`) and its hash record (`<unit>.hash`). Without them
+    # its partition records (`PartitionObjectRecord`) are its only cache: a
+    # later build optimizes and splits the module again and keeps the object
+    # of every partition whose bitcode and exports did not change. The whole
+    # module is then never written as bitcode, which takes a quarter of a
+    # second on the critical path of every release build of a mid-size app.
+    # `CRYSTAL_RELEASE_MODULE_BC=1` writes them, as before; it is part of the
+    # build identity, which reads it when the build starts, so this does too
+    # unless the setter gave a value.
+    setter release_module_bitcode : Bool? = nil
+
+    # :ditto:
+    def release_module_bitcode? : Bool
+      release_module_bitcode = @release_module_bitcode
+      release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
     end
 
     # Whether an incremental build keeps the objects of modules whose lines
@@ -3757,6 +3777,9 @@ module Crystal
         return true if compiler.no_cache?
 
         return must_compile_spilled? if spilled?
+        # Its partitions decide which of its objects are kept (see
+        # `#keeps_partition_records_only?`).
+        return true if keeps_partition_records_only?
 
         memory_buffer = generate_bitcode
 
@@ -3857,8 +3880,10 @@ module Crystal
           memory_buffer.dispose
           delete_cached_part_files
         else
-          # --no-cache generates no bitcode: the objects written next do not
-          # come from the cached .bc file, so it must not match them later.
+          # --no-cache, and a unit whose partition records are its only cache
+          # (`#keeps_partition_records_only?`), generate no bitcode: the
+          # objects written next do not come from the cached .bc file, so it
+          # must not match them later.
           File.delete?(bc_name)
           delete_cached_part_files
         end
@@ -4436,6 +4461,15 @@ module Crystal
       # Whether this unit splits off an island module before it is optimized.
       private def splits_off_island? : Bool
         compiler.release_islands_for?(@part_count)
+      end
+
+      # Whether the partition records of this unit are the only cache of its
+      # objects: it writes no `.bc` file and no hash record, and nothing
+      # serializes or hashes its whole module (see
+      # `Compiler#release_module_bitcode?`). Its old `.bc` file and hash
+      # record, if a build left them, are deleted before it is compiled.
+      private def keeps_partition_records_only? : Bool
+        partitions_before_optimizing? && !compiler.release_module_bitcode?
       end
 
       # Whether this unit is split into partitions before it is optimized

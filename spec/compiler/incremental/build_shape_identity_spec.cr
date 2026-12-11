@@ -120,6 +120,8 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
   shape_changing("--release-units 8 to 4", RELEASE, RELEASE.and("--release --release-units 4", ->(compiler : Crystal::Compiler) { compiler.release_units = 4; nil })),
   shape_changing("--release-units 8 to 1", RELEASE, RELEASE.and("--release --release-units 1", ->(compiler : Crystal::Compiler) { compiler.release_units = 1; nil })),
   shape_changing("--no-release-partitions", RELEASE, RELEASE_WITHOUT_PARTITIONS),
+  shape_changing("CRYSTAL_RELEASE_MODULE_BC=1", RELEASE,
+    RELEASE.copy_with(name: "--release with CRYSTAL_RELEASE_MODULE_BC=1", environment: {"CRYSTAL_RELEASE_MODULE_BC" => "1"})),
   shape_changing("--no-release-islands", RELEASE_WITHOUT_PARTITIONS,
     RELEASE_WITHOUT_PARTITIONS.and("--release --no-release-partitions --no-release-islands", ->(compiler : Crystal::Compiler) { compiler.release_islands = false; nil })),
   shape_changing("--mcpu", DEFAULT, configured("--mcpu #{OTHER_CPU}") { |compiler| compiler.mcpu = OTHER_CPU; nil }),
