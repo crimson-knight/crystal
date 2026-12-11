@@ -76,6 +76,59 @@ module Crystal::DWARF
       end
     end
 
+    # Resolves any `DW_FORM_indirect` wrappers and returns the concrete FORM.
+    def resolve_form(form : UInt32) : UInt32
+      while form == DW_FORM_indirect
+        form = @reader.read_uleb128
+      end
+      form
+    end
+
+    # Reads a `DW_FORM_addr` attribute value without boxing into `Value`.
+    def read_addr_attribute : LibC::SizeT
+      if address_size == 4
+        LibC::SizeT.new(@reader.read_u32)
+      else
+        LibC::SizeT.new(@reader.read_u64)
+      end
+    end
+
+    # Reads a section offset (`DW_FORM_strp`, `DW_FORM_line_strp`, `DW_FORM_sec_offset`)
+    # without boxing into `Value`.
+    def read_section_offset : UInt64
+      @dwarf64 ? @reader.read_u64 : @reader.read_u32.to_u64
+    end
+
+    # Reads a `DW_FORM_string` attribute value without boxing into `Value`.
+    def read_string_bytes : Bytes
+      @reader.read_string
+    end
+
+    # Reads an unsigned integer attribute value (data, index, or section offset)
+    # for the resolved *form* without boxing into `Value`.
+    def read_uint64_attribute(form : UInt32) : UInt64
+      case form
+      when DW_FORM_addrx, DW_FORM_strx, DW_FORM_udata, DW_FORM_GNU_addr_index, DW_FORM_GNU_str_index
+        @reader.read_uleb128.to_u64
+      when DW_FORM_addrx1, DW_FORM_data1, DW_FORM_strx1
+        @reader.read_u8.to_u64
+      when DW_FORM_addrx2, DW_FORM_data2, DW_FORM_strx2
+        @reader.read_u16.to_u64
+      when DW_FORM_addrx3, DW_FORM_strx3
+        @reader.read_u24.to_u64
+      when DW_FORM_addrx4, DW_FORM_data4, DW_FORM_strx4
+        @reader.read_u32.to_u64
+      when DW_FORM_data8
+        @reader.read_u64
+      when DW_FORM_data16
+        @reader.read_u128.to_u64
+      when DW_FORM_sec_offset, DW_FORM_strp, DW_FORM_line_strp
+        read_section_offset
+      else
+        raise Error.new("Unknown FORM value=#{form}")
+      end
+    end
+
     # Skips the current attribute's value as per the associated `Abbrev` FORM.
     def skip_attribute_value(form : UInt32) : Nil
       case form
