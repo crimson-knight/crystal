@@ -61,6 +61,17 @@ export class MemoryFileSystem {
     return node;
   }
 
+  readFileBytes(path) {
+    const node = this.nodes.get(MemoryFileSystem.normalize(path));
+    if (!node || node.type !== "file") return null;
+    return node.data.subarray(0, node.size);
+  }
+
+  readFileText(path) {
+    const bytes = this.readFileBytes(path);
+    return bytes ? new TextDecoder().decode(bytes) : null;
+  }
+
   // Loads a bundle: { "files": { "/abs/path": "utf-8 text", ... } }.
   loadBundle(bundle) {
     const encoder = new TextEncoder();
@@ -401,5 +412,24 @@ export class WasiHost {
       if (error instanceof ProcessExit) return error.code;
       throw error;
     }
+  }
+
+  // Instantiates and initializes a WASI reactor module (`-Dwithout_main`),
+  // returning helpers to snapshot and restore WebAssembly linear memory across
+  // incremental edits.
+  async instantiateReactor(module) {
+    const instance = await WebAssembly.instantiate(module, this.imports);
+    this.memory = instance.exports.memory;
+    instance.exports._initialize();
+    return {
+      instance,
+      snapshotMemory: () => new Uint8Array(this.memory.buffer).slice(),
+      restoreMemory: (snapshot) => {
+        const currentPages = this.memory.buffer.byteLength >>> 16;
+        const neededPages = snapshot.byteLength >>> 16;
+        if (neededPages > currentPages) this.memory.grow(neededPages - currentPages);
+        new Uint8Array(this.memory.buffer, 0, snapshot.byteLength).set(snapshot);
+      },
+    };
   }
 }

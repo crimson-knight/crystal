@@ -59,6 +59,7 @@ require "./crystal/frontend/type_layout"
 require "./crystal/frontend/patches"
 require "./crystal/frontend/target_profile"
 require "./crystal/frontend/memory_limit"
+require "./crystal/frontend/ast_depth"
 
 Log.setup_from_env(default_level: :warn, default_sources: "crystal.*")
 
@@ -76,45 +77,10 @@ module Crystal
     # right after parse, so such input degrades to a clean SyntaxException
     # instead of an uncatchable VM call-stack trap. Frontend-only: this file is
     # never compiled into the native compiler, so native builds are unaffected.
-    MAX_AST_DEPTH = 128
+    MAX_AST_DEPTH = FrontendAstDepth::MAX_AST_DEPTH
 
-    # One-level child collector: `visit` returns false so `accept` never
-    # descends past the immediate children. This lets check_ast_depth below
-    # enumerate a node's direct children WITHOUT the native recursion an
-    # ordinary Visitor/`accept` walk would incur (which is exactly what would
-    # trap on a deep AST).
-    private class ChildCollector < Visitor
-      getter children = [] of ASTNode
-
-      def visit(node : ASTNode)
-        @children << node
-        false
-      end
-    end
-
-    # Iterative (explicit-stack) max-depth check. Raises SyntaxException — the
-    # same exception the parser raises for "syntax nesting too deep", caught by
-    # `run`'s `rescue Crystal::CodeError` and emitted as an exit-1 diagnostic —
-    # if any node is nested deeper than MAX_AST_DEPTH. Never recurses natively,
-    # so it cannot itself trap on the very input it guards against. Bails at the
-    # first over-deep node (does not walk the whole tree).
     def self.check_ast_depth(root : ASTNode, filename : String) : Nil
-      stack = [{root, 1}]
-      until stack.empty?
-        node, depth = stack.pop
-        if depth > MAX_AST_DEPTH
-          loc = node.location
-          raise SyntaxException.new(
-            "syntax nesting too deep (exceeds #{MAX_AST_DEPTH})",
-            loc.try(&.line_number) || 1,
-            loc.try(&.column_number) || 1,
-            loc.try(&.filename).try(&.to_s) || filename,
-          )
-        end
-        collector = ChildCollector.new
-        node.accept_children(collector)
-        collector.children.each { |child| stack.push({child, depth + 1}) }
-      end
+      FrontendAstDepth.check(root, filename)
     end
 
     def self.run(args = ARGV) : Nil

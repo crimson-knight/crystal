@@ -23,7 +23,9 @@ mounts = mounts.reject do |arg|
 end
 abort "usage: build_bundle.rb <out.json> <mount>=<dir> ..." if out.nil? || mounts.empty?
 
-SKIPPED_DIRECTORIES = %w[compiler spec .git .build node_modules].freeze
+SKIPPED_DIRECTORIES = %w[compiler spec samples benchmarks docs .git .build node_modules .amber .minecart tmp].freeze
+BUNDLED_EXTENSIONS = %w[.cr .ecr .js .css .json .yml].freeze
+BUNDLED_FILENAMES = %w[shard.yml].freeze
 
 files = {}
 mounts.each do |pair|
@@ -38,10 +40,13 @@ mounts.each do |pair|
       Find.prune if path != directory && SKIPPED_DIRECTORIES.include?(File.basename(path))
       next
     end
-    next unless path.end_with?(".cr")
+    base = File.basename(path)
+    ext = File.extname(path)
+    next unless BUNDLED_EXTENSIONS.include?(ext) || BUNDLED_FILENAMES.include?(base)
 
     relative = path.delete_prefix(directory + "/")
-    files[File.join(mount, relative)] = File.read(path, encoding: "UTF-8")
+    target_path = mount == "/" ? "/#{relative}" : File.join(mount, relative)
+    files[target_path] = File.read(path, encoding: "UTF-8")
   end
 end
 
