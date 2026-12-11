@@ -162,8 +162,11 @@ describe "`crystal build --straight-through`" do
       temporary_directory = File.join(directory, "tmp")
       stale = File.join(temporary_directory, "crystal-straight-through-1-000000000000")
       recent = File.join(temporary_directory, "crystal-straight-through-2-000000000000")
+      # As a build creates them: closed to everyone but the owner, in a
+      # temporary directory no one else may write to.
+      File.chmod(temporary_directory, 0o700)
       {stale, recent}.each do |path|
-        Dir.mkdir_p(path)
+        Dir.mkdir(path, 0o700)
         File.write(File.join(path, "left.o"), "object")
       end
       File.touch(stale, Time.utc - 25.hours)
