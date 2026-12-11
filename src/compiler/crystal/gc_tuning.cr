@@ -48,8 +48,10 @@ module Crystal
     class_property ir_generation_divisor : UInt64?
 
     # The heap size from which the collector runs with `@@tight_divisor`
-    # (0: never; see `#tighten_above`).
-    @@tight_heap_bytes = 0_u64
+    # (0: never; see `#tighten_above`). A memory budget sets it; specs set it
+    # directly.
+    # :nodoc:
+    class_property tight_heap_bytes : UInt64 = 0_u64
     @@tight_divisor = FREE_SPACE_DIVISOR
 
     # Makes the collector collect with *divisor* (more often) once its heap
@@ -145,37 +147,55 @@ module Crystal
     # (see `with_front_end_floor`).
     FRONT_END_MIN_BYTES_ALLOCATED = 256_000_000_u64
 
-    # The floor `with_front_end_floor` applies: *env_value* (the variable
-    # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED`) when it is a whole number,
-    # 0 meaning none; otherwise `FRONT_END_MIN_BYTES_ALLOCATED`. A memory
-    # budget (*has_memory_budget*) keeps the collector's own policy.
-    def self.front_end_min_bytes_allocated(env_value : String?, has_memory_budget : Bool) : UInt64
-      return 0_u64 if has_memory_budget
+    # The variable that sets the floor `with_front_end_floor` applies.
+    FRONT_END_MIN_BYTES_ALLOCATED_ENV = "CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED"
 
-      floor = env_value.try(&.to_u64?)
-      floor || FRONT_END_MIN_BYTES_ALLOCATED
+    # The floor `with_front_end_floor` applies: *env_value* (the value of
+    # `FRONT_END_MIN_BYTES_ALLOCATED_ENV`) when it is set, 0 meaning none;
+    # `FRONT_END_MIN_BYTES_ALLOCATED` when it is unset or empty. A memory
+    # budget (*has_memory_budget*) keeps the collector's own policy.
+    #
+    # Raises `Crystal::Error` naming the variable and the value when the value
+    # is not a whole number of bytes from 0 to `LibC::SizeT::MAX`, as
+    # `MemoryBudget.parse` refuses a bad budget.
+    def self.front_end_min_bytes_allocated(env_value : String?, has_memory_budget : Bool) : UInt64
+      floor = FRONT_END_MIN_BYTES_ALLOCATED
+      if env_value && !env_value.empty?
+        parsed_floor = env_value.to_u64?
+        unless parsed_floor && parsed_floor <= LibC::SizeT::MAX
+          raise Error.new("Invalid #{FRONT_END_MIN_BYTES_ALLOCATED_ENV}: #{env_value.inspect} (a whole number of bytes from 0 to #{LibC::SizeT::MAX})")
+        end
+        floor = parsed_floor
+      end
+      has_memory_budget ? 0_u64 : floor
     end
 
     # Runs the block, type inference, with a floor on how much it allocates
-    # between two collections, then gives the previous floor back.
+    # between two collections, then gives the previous floor back, and
+    # returns the block's value.
     #
     # The compiler's divisor (`FREE_SPACE_DIVISOR`) is set for programs whose
     # type inference keeps gigabytes. A small program collects every few tens
     # of megabytes instead: the reference app (compiler_benchmark) keeps about
     # 450 MB, allocates 1.8 GB during type inference and collected 59 times,
     # and the collector took 42% of the front end's wall time (no collection
-    # at all: 1.98 s down to 1.14 s on m4-mini-02). With the floor it collects
-    # 9 times, for 140 to 270 MB more peak memory (512 MB: 6 times, 680 MB
-    # more). A program whose live data is above
-    # `FRONT_END_MIN_BYTES_ALLOCATED * FREE_SPACE_DIVISOR / 2` (about 1.3 GB)
-    # already collects less often than the floor and is unchanged.
+    # at all: 1.97 s down to 1.14 s on m4-mini-02). With the floor it collects
+    # 9 times, for about 270 MB more peak memory during type inference (498 to
+    # 765 MB; 512 MB: 6 times, 680 MB more). A program whose live data is
+    # above `FRONT_END_MIN_BYTES_ALLOCATED * FREE_SPACE_DIVISOR / 2` (about
+    # 1.3 GB) already collects less often than the floor and is unchanged.
+    #
+    # Giving the previous floor back does not reset the allowance the
+    # collector worked out after its last collection (see
+    # `collect_if_collected_since`): the code that runs next, IR generation,
+    # may allocate up to the floor (256 MB) before its first collection.
     #
     # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED=0` gives the old behavior back.
-    def self.with_front_end_floor(&)
+    def self.with_front_end_floor(& : -> T) : T forall T
       {% if flag?(:gc_none) || flag?(:wasm32) %}
         yield
       {% else %}
-        floor = front_end_min_bytes_allocated(ENV["CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED"]?, @@tight_heap_bytes > 0)
+        floor = front_end_min_bytes_allocated(ENV[FRONT_END_MIN_BYTES_ALLOCATED_ENV]?, tight_heap_bytes > 0)
         return yield if floor == 0
 
         previous_floor = LibGC.get_min_bytes_allocd

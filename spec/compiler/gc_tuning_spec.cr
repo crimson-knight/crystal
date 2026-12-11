@@ -3,6 +3,11 @@ require "../support/env"
 
 private DEFAULT_FLOOR = Crystal::GCTuning::FRONT_END_MIN_BYTES_ALLOCATED
 
+# The message `front_end_min_bytes_allocated` refuses *value* with.
+private def refusal_of(value : String) : String
+  "Invalid CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED: #{value.inspect} (a whole number of bytes from 0 to #{LibC::SizeT::MAX})"
+end
+
 describe Crystal::GCTuning do
   describe ".front_end_min_bytes_allocated" do
     it "uses the default floor when the variable is unset or empty" do
@@ -15,21 +20,43 @@ describe Crystal::GCTuning do
       Crystal::GCTuning.front_end_min_bytes_allocated("1", false).should eq(1_u64)
     end
 
-    it "takes the largest UInt64 and refuses one more" do
-      Crystal::GCTuning.front_end_min_bytes_allocated(UInt64::MAX.to_s, false).should eq(UInt64::MAX)
-      Crystal::GCTuning.front_end_min_bytes_allocated("18446744073709551616", false).should eq(DEFAULT_FLOOR)
+    it "takes the largest size the collector holds and refuses one more" do
+      largest = LibC::SizeT::MAX.to_s
+      one_more = (LibC::SizeT::MAX.to_u128 + 1).to_s
+      Crystal::GCTuning.front_end_min_bytes_allocated(largest, false).should eq(LibC::SizeT::MAX)
+      expect_raises(Crystal::Error, refusal_of(one_more)) do
+        Crystal::GCTuning.front_end_min_bytes_allocated(one_more, false)
+      end
     end
 
-    it "uses the default floor for values that are not whole numbers" do
-      Crystal::GCTuning.front_end_min_bytes_allocated("-1", false).should eq(DEFAULT_FLOOR)
-      Crystal::GCTuning.front_end_min_bytes_allocated("512M", false).should eq(DEFAULT_FLOOR)
-      Crystal::GCTuning.front_end_min_bytes_allocated("1.5", false).should eq(DEFAULT_FLOOR)
+    it "refuses -1, naming the variable and the value" do
+      expect_raises(Crystal::Error, refusal_of("-1")) do
+        Crystal::GCTuning.front_end_min_bytes_allocated("-1", false)
+      end
     end
 
-    it "applies no floor under a memory budget, whatever the variable says" do
+    it "refuses a size with a unit (512M)" do
+      expect_raises(Crystal::Error, refusal_of("512M")) do
+        Crystal::GCTuning.front_end_min_bytes_allocated("512M", false)
+      end
+    end
+
+    it "refuses a fraction (1.5)" do
+      expect_raises(Crystal::Error, refusal_of("1.5")) do
+        Crystal::GCTuning.front_end_min_bytes_allocated("1.5", false)
+      end
+    end
+
+    it "applies no floor under a memory budget, whatever valid value the variable holds" do
       Crystal::GCTuning.front_end_min_bytes_allocated(nil, true).should eq(0_u64)
       Crystal::GCTuning.front_end_min_bytes_allocated("1", true).should eq(0_u64)
-      Crystal::GCTuning.front_end_min_bytes_allocated(UInt64::MAX.to_s, true).should eq(0_u64)
+      Crystal::GCTuning.front_end_min_bytes_allocated(LibC::SizeT::MAX.to_s, true).should eq(0_u64)
+    end
+
+    it "refuses a bad value under a memory budget too" do
+      expect_raises(Crystal::Error, refusal_of("512M")) do
+        Crystal::GCTuning.front_end_min_bytes_allocated("512M", true)
+      end
     end
   end
 
@@ -44,13 +71,18 @@ describe Crystal::GCTuning do
         LibGC.get_min_bytes_allocd.should eq(previous_floor)
       end
 
-      it "gives the previous floor back when the block raises" do
+      it "sets the floor, then gives the previous one back when the block raises" do
         previous_floor = LibGC.get_min_bytes_allocd
+        floor_inside = 0_u64
         with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
           expect_raises(Exception, "inference failed") do
-            Crystal::GCTuning.with_front_end_floor { raise "inference failed" }
+            Crystal::GCTuning.with_front_end_floor do
+              floor_inside = LibGC.get_min_bytes_allocd.to_u64
+              raise "inference failed"
+            end
           end
         end
+        floor_inside.should eq(123_456_789)
         LibGC.get_min_bytes_allocd.should eq(previous_floor)
       end
 
@@ -59,6 +91,20 @@ describe Crystal::GCTuning do
         with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "0") do
           floor_inside = Crystal::GCTuning.with_front_end_floor { LibGC.get_min_bytes_allocd }
           floor_inside.should eq(previous_floor)
+        end
+      end
+
+      it "leaves the floor alone while a memory budget is applied" do
+        previous_floor = LibGC.get_min_bytes_allocd
+        previous_tight_heap_bytes = Crystal::GCTuning.tight_heap_bytes
+        Crystal::GCTuning.tight_heap_bytes = 1_000_000_000_u64
+        begin
+          with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
+            floor_inside = Crystal::GCTuning.with_front_end_floor { LibGC.get_min_bytes_allocd }
+            floor_inside.should eq(previous_floor)
+          end
+        ensure
+          Crystal::GCTuning.tight_heap_bytes = previous_tight_heap_bytes
         end
       end
 
