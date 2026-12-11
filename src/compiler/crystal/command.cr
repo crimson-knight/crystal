@@ -716,6 +716,9 @@ class Crystal::Command
         opts.on("--no-cache", "Disable all compilation caching (force full rebuild)") do
           compiler.no_cache = true
         end
+        opts.on("--straight-through", "Build once for CI: read and write no cache file and skip the work that serves only a later build (also CRYSTAL_STRAIGHT_THROUGH=1)") do
+          compiler.straight_through = true
+        end
       end
 
       opts.on("--stdin-filename ", "Source file name to be read from STDIN") do |stdin_filename|
@@ -783,6 +786,8 @@ class Crystal::Command
       memory_budget.apply(compiler)
     end
 
+    apply_straight_through_setting(compiler, codegen: !no_codegen)
+
     # CRYSTAL_NO_CACHE env var (command-line flags take precedence)
     if !compiler.incremental? && !compiler.no_cache?
       if ENV["CRYSTAL_NO_CACHE"]? == "1"
@@ -827,7 +832,38 @@ class Crystal::Command
     abort! exc, :CODE_ERROR
   end
 
+  # Reads `CRYSTAL_STRAIGHT_THROUGH`: `1` asks for `--straight-through`; unset,
+  # empty or `0` leaves the build as the command line has it; anything else is
+  # refused. A straight-through build and an incremental build are refused
+  # together, from the option or from the variable. *codegen* is false for a
+  # command that generates no code, where the variable is only checked.
+  private def apply_straight_through_setting(compiler : Compiler, *, codegen : Bool = true) : Nil
+    case value = ENV["CRYSTAL_STRAIGHT_THROUGH"]?
+    when nil, "", "0"
+      # Off, unless the command line asks for it.
+    when "1"
+      if codegen
+        if compiler.incremental?
+          raise CompilerError.new("CRYSTAL_STRAIGHT_THROUGH=1 and --incremental are mutually exclusive", :USAGE_ERROR)
+        end
+        compiler.straight_through = true
+      end
+    else
+      raise CompilerError.new("CRYSTAL_STRAIGHT_THROUGH must be 1, 0 or empty, got #{value.inspect}", :USAGE_ERROR)
+    end
+
+    if compiler.straight_through? && compiler.incremental?
+      raise CompilerError.new("--straight-through and --incremental are mutually exclusive", :USAGE_ERROR)
+    end
+    if compiler.straight_through? && compiler.emit_targets.llvm_bc?
+      raise CompilerError.new("--emit llvm-bc and --straight-through are mutually exclusive: the bitcode is copied from the cache, which a straight-through build does not write", :USAGE_ERROR)
+    end
+  end
+
   private def setup_simple_compiler_options(compiler, opts)
+    opts.on("--straight-through", "Build once for CI: read and write no cache file and skip the work that serves only a later build (also CRYSTAL_STRAIGHT_THROUGH=1)") do
+      compiler.straight_through = true
+    end
     opts.on("-d", "--debug", "Add full symbolic debug info") do
       compiler.debug = Crystal::Debug::All
     end

@@ -47,6 +47,13 @@ class Crystal::Command
 
     compiler.link_flags = link_flags.join(' ') unless link_flags.empty?
 
+    # A straight-through build keeps nothing for the next build, and this
+    # command builds the same program again on every change.
+    apply_straight_through_setting(compiler)
+    if compiler.straight_through?
+      raise CompilerError.new("crystal watch rebuilds the same program on every change, which --straight-through and CRYSTAL_STRAIGHT_THROUGH=1 are not for: use them with build, run, spec or eval", :USAGE_ERROR)
+    end
+
     # After parsing, `options` contains remaining unrecognized arguments.
     # Separate filenames (ending in .cr or existing files) from run arguments.
     filenames = [] of String
