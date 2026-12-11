@@ -380,14 +380,29 @@ class Crystal::Command
   # Reserves the path of the executable that `run`, `spec` and `eval` link
   # and run (see `TempExecutable`), after deleting the ones stopped
   # compilers left behind. The executable and its debug files are deleted
-  # when the compiler exits, also when it exits early with an error;
-  # `#execute` deletes them as soon as the program ends.
+  # when the compiler exits, also when it exits early with an error or is
+  # stopped by SIGINT or SIGTERM while it compiles, links or runs
+  # `dsymutil`; `#execute` deletes them as soon as the program ends.
   private def reserve_temp_executable(basename : String) : String
     cache_directory = CacheDir.instance.dir
     TempExecutable.delete_stale(cache_directory)
     output_filename = TempExecutable.reserve(basename, cache_directory)
     at_exit { TempExecutable.delete(output_filename) }
+    {% unless flag?(:win32) || flag?(:wasm32) %}
+      {Signal::INT, Signal::TERM}.each do |signal|
+        signal.trap { delete_temp_executable_and_stop(output_filename, signal) }
+      end
+    {% end %}
     output_filename
+  end
+
+  # Deletes the executable at *output_filename* with its debug files, then
+  # ends the compiler with *signal*, as the signal alone would have.
+  private def delete_temp_executable_and_stop(output_filename : String, signal : Signal) : NoReturn
+    TempExecutable.delete(output_filename)
+    signal.reset
+    Process.signal(signal, Process.pid)
+    exit 128 + signal.value
   end
 
   private def execute(output_filename, run_args, *, error_on_exit = false)
@@ -399,6 +414,15 @@ class Crystal::Command
             # Ignore the signal so we don't exit the running process
             # (the running process can still handle this signal)
             Process.ignore_interrupts!
+          {% end %}
+          {% unless flag?(:win32) || flag?(:wasm32) %}
+            # SIGTERM stops the program first; the executable and its debug
+            # files are deleted once it has ended.
+            Signal::TERM.trap do
+              process.signal(Signal::TERM)
+            rescue RuntimeError
+              # The program has already ended.
+            end
           {% end %}
         end
       end

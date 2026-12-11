@@ -158,3 +158,49 @@ describe "`crystal spec` with a cache directory another run shares" do
     end
   {% end %}
 end
+
+describe "`crystal run` stopped by a signal while it links" do
+  {% unless flag?(:win32) %}
+    {Signal::INT, Signal::TERM}.each do |signal|
+      it "leaves no executable in the cache directory after #{signal}" do
+        with_tempfile("signal-while-linking-#{signal.value}") do |work_directory|
+          cache_directory = File.join(work_directory, "cache")
+          Dir.mkdir_p(cache_directory)
+          linked = File.join(work_directory, "linked")
+          linker_pid_file = File.join(work_directory, "linker.pid")
+          # The linker links, then stays until the spec stops it. It lets go
+          # of the compiler's output, so the compiler's output ends with it.
+          linker = write_linker_wrapper(File.join(work_directory, "cc"), <<-SH)
+            echo $$ > #{Process.quote_posix(linker_pid_file)}
+            touch #{Process.quote_posix(linked)}
+            exec sleep 300 < /dev/null > /dev/null 2>&1
+            SH
+
+          output = IO::Memory.new
+          compiler = Process.new(crystal, ["run", "--prelude=empty", fixture_path("empty-hello-world.cr")],
+            env: {"CRYSTAL_CACHE_DIR" => cache_directory, "CC" => linker},
+            input: Process::Redirect::Close, output: output, error: output)
+          begin
+            deadline = Time.instant + 300.seconds
+            until File.exists?(linked) || Time.instant > deadline || compiler.terminated?
+              sleep 100.milliseconds
+            end
+            File.exists?(linked).should be_true
+            Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should_not be_empty
+
+            Process.signal(signal, compiler.pid)
+            status = compiler.wait
+          ensure
+            if File.exists?(linker_pid_file) && (linker_pid = File.read(linker_pid_file).strip.to_i64?)
+              Process.signal(Signal::KILL, linker_pid) rescue nil
+            end
+            compiler.terminate(graceful: false) unless compiler.terminated?
+          end
+
+          status.success?.should be_false
+          Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should be_empty
+        end
+      end
+    end
+  {% end %}
+end

@@ -21,6 +21,12 @@ private def pid_of_exited_process : Int64
   process.pid
 end
 
+# The path in *cache_directory* of an executable that the compiler with
+# process id *pid* reserved.
+private def stale_name_in(cache_directory : String, pid : Int) : String
+  File.join(cache_directory, "crystal-run-spec-pid#{pid}-abcd1234#{Crystal::TempExecutable::SUFFIX}")
+end
+
 describe Crystal::TempExecutable do
   describe ".reserve" do
     it "creates an empty file named after the program, the process id and a random part" do
@@ -28,7 +34,7 @@ describe Crystal::TempExecutable do
         path = Crystal::TempExecutable.reserve("spec", cache_directory)
 
         File.dirname(path).should eq(cache_directory)
-        File.basename(path).should start_with("crystal-run-spec-#{Process.pid}-")
+        File.basename(path).should start_with("crystal-run-spec-pid#{Process.pid}-")
         File.basename(path).should end_with(Crystal::TempExecutable::SUFFIX)
         File.basename(path).should match(Crystal::TempExecutable::RESERVED_NAME)
         File.size(path).should eq(0)
@@ -73,8 +79,24 @@ describe Crystal::TempExecutable do
     end
   end
 
+  describe ".reserve with an empty program name" do
+    it "reserves a name the sweep recognizes" do
+      with_cache_directory("reserve-empty-name") do |cache_directory|
+        path = Crystal::TempExecutable.reserve("", cache_directory)
+
+        File.basename(path).should start_with("crystal-run--pid#{Process.pid}-")
+        File.basename(path).should match(Crystal::TempExecutable::RESERVED_NAME)
+        File.exists?(path).should be_true
+      end
+    end
+  end
+
   describe ".name_within_limit" do
     limit = Crystal::TempExecutable::NAME_BYTE_LIMIT
+
+    it "keeps an empty name empty" do
+      Crystal::TempExecutable.name_within_limit("").should eq("")
+    end
 
     it "keeps a name of exactly the limit" do
       Crystal::TempExecutable.name_within_limit("a" * limit).should eq("a" * limit)
@@ -123,12 +145,11 @@ describe Crystal::TempExecutable do
   describe ".delete_stale" do
     it "deletes the files of an exited compiler once they are older than STALE_AGE" do
       with_cache_directory("stale-old") do |cache_directory|
-        path = File.join(cache_directory, "crystal-run-spec-#{pid_of_exited_process}-abcd1234#{Crystal::TempExecutable::SUFFIX}")
-        File.write(path, "")
-        File.write("#{path}.dwarf", "")
+        path = stale_name_in(cache_directory, pid_of_exited_process)
+        list_of_paths = Crystal::TempExecutable.list_of_companion_paths(path)
+        list_of_paths.each { |companion_path| File.write(companion_path, "") }
         old_time = Time.utc - Crystal::TempExecutable::STALE_AGE - 1.minute
-        File.touch(path, old_time)
-        File.touch("#{path}.dwarf", old_time)
+        list_of_paths.each { |companion_path| File.touch(companion_path, old_time) }
 
         Crystal::TempExecutable.delete_stale(cache_directory)
 
@@ -136,13 +157,25 @@ describe Crystal::TempExecutable do
       end
     end
 
-    it "keeps the files of an exited compiler that are younger than STALE_AGE" do
-      with_cache_directory("stale-young") do |cache_directory|
-        path = File.join(cache_directory, "crystal-run-spec-#{pid_of_exited_process}-abcd1234#{Crystal::TempExecutable::SUFFIX}")
+    it "deletes the files of an exited compiler at exactly STALE_AGE" do
+      with_cache_directory("stale-edge") do |cache_directory|
+        path = stale_name_in(cache_directory, pid_of_exited_process)
         File.write(path, "")
-        File.touch(path, Time.utc - Crystal::TempExecutable::STALE_AGE + 1.minute)
+        modification_time = File.info(path).modification_time
 
-        Crystal::TempExecutable.delete_stale(cache_directory)
+        Crystal::TempExecutable.delete_stale(cache_directory, now: modification_time + Crystal::TempExecutable::STALE_AGE)
+
+        File.exists?(path).should be_false
+      end
+    end
+
+    it "keeps the files of an exited compiler one second short of STALE_AGE" do
+      with_cache_directory("stale-young") do |cache_directory|
+        path = stale_name_in(cache_directory, pid_of_exited_process)
+        File.write(path, "")
+        modification_time = File.info(path).modification_time
+
+        Crystal::TempExecutable.delete_stale(cache_directory, now: modification_time + Crystal::TempExecutable::STALE_AGE - 1.second)
 
         File.exists?(path).should be_true
       end
@@ -159,9 +192,32 @@ describe Crystal::TempExecutable do
       end
     end
 
+    it "keeps files whose process id does not fit a process id" do
+      with_cache_directory("stale-pid-overflow") do |cache_directory|
+        # 99999999999 wraps around to 1215752191 in 32 bits.
+        path = stale_name_in(cache_directory, 99999999999_i64)
+        File.write(path, "")
+        File.touch(path, Time.utc - Crystal::TempExecutable::STALE_AGE - 1.day)
+
+        Crystal::TempExecutable.delete_stale(cache_directory)
+
+        File.exists?(path).should be_true
+      end
+    end
+
     it "keeps files whose names it did not give" do
       with_cache_directory("stale-unrelated") do |cache_directory|
-        list_of_names = ["crystal-run-spec.tmp", "executable-link-0.lock", "crystal-run-spec-12-short.tmp"]
+        exited_pid = pid_of_exited_process
+        list_of_names = [
+          "crystal-run-spec.tmp",
+          "executable-link-0.lock",
+          "crystal-run-spec-pid12-short.tmp",
+          # The playground's name for session 5, tag 12345678.
+          "crystal-run-play-5-12345678.tmp",
+          "crystal-run-x-#{exited_pid}-abcd1234#{Crystal::TempExecutable::SUFFIX}",
+          "crystal-run-x-pid#{exited_pid}-abcd1234#{Crystal::TempExecutable::SUFFIX}foo",
+          "crystal-run-x-pid#{exited_pid}-abcd1234#{Crystal::TempExecutable::SUFFIX}.dwarf.old",
+        ]
         list_of_names.each do |name|
           path = File.join(cache_directory, name)
           File.write(path, "")
@@ -172,6 +228,17 @@ describe Crystal::TempExecutable do
 
         Dir.children(cache_directory).sort.should eq(list_of_names.sort)
       end
+    end
+  end
+
+  describe "RESERVED_NAME" do
+    it "matches the executable and each companion file, the Windows `.pdb` included" do
+      path = "crystal-run-spec-pid42-abcd1234#{Crystal::TempExecutable::SUFFIX}"
+
+      Crystal::TempExecutable.list_of_companion_paths(path).each do |companion_path|
+        companion_path.should match(Crystal::TempExecutable::RESERVED_NAME)
+      end
+      "#{path.rchop(".exe")}.pdb".should match(Crystal::TempExecutable::RESERVED_NAME)
     end
   end
 end

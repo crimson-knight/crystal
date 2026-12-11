@@ -22,18 +22,30 @@ module Crystal
     # backtraces.
     STALE_AGE = 24.hours
 
+    # The start of every name `.reserve` gives.
     PREFIX = "crystal-run-"
+
+    # The end of every executable name `.reserve` gives, `.exe` included on
+    # Windows.
     SUFFIX = {{ flag?(:win32) ? ".tmp.exe" : ".tmp" }}
 
-    # The names `.reserve` gives, and the names of their companion files.
-    # The capture is the process id of the compiler that reserved it.
-    RESERVED_NAME = /\A#{PREFIX}.*-(\d+)-[a-z0-9]{8}#{Regex.escape(SUFFIX)}/
+    # The endings of the files named after a reserved executable, the
+    # executable's own `SUFFIX` first (see `.list_of_companion_paths`).
+    LIST_OF_RESERVED_ENDINGS = list_of_companion_paths(SUFFIX)
+
+    # The names `.reserve` gives and the names of their companion files, and
+    # no others: `crystal-run-<name>-pid<process id>-<8 random characters>`
+    # followed by one of `LIST_OF_RESERVED_ENDINGS`. The capture is the
+    # process id of the compiler that reserved it. The playground's names
+    # (`crystal-run-play-<session>-<tag>.tmp`) carry no `pid`, so they never
+    # match.
+    RESERVED_NAME = /\A#{PREFIX}.*-pid(\d+)-[a-z0-9]{8}(?:#{LIST_OF_RESERVED_ENDINGS.join('|') { |ending| Regex.escape(ending) }})\z/
 
     # Creates an empty file with a name of its own in *dir* for the
     # executable of the program *basename*, and returns its path. The linker
     # replaces the file. *random* picks the random part of the name.
     def self.reserve(basename : String, dir : String, random : ::Random? = nil) : String
-      prefix = "#{PREFIX}#{name_within_limit(basename)}-#{Process.pid}-"
+      prefix = "#{PREFIX}#{name_within_limit(basename)}-pid#{Process.pid}-"
       handle, path, _ = Crystal::System::File.mktemp(prefix, SUFFIX, dir, random)
       IO::FileDescriptor.new(handle: handle).close
       path
