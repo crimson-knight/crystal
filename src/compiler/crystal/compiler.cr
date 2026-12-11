@@ -4108,8 +4108,8 @@ module Crystal
       # Runs *block*, the work of one release partition, and marks it done in
       # *workers*.
       #
-      # The block runs on a thread of its own (see
-      # `ReleasePartitionThreadPool`), which is ready at once. A partition spends seconds in LLVM
+      # The block runs on a thread of its own, which is ready at once (see
+      # `ReleasePartitionThreadPool`). A partition spends seconds in LLVM
       # calls that never yield, so as fibers of the default context the
       # partitions would wait in the local queue of a busy thread until the
       # context's monitor wakes another thread for them, two more every
@@ -4124,7 +4124,7 @@ module Crystal
         {% if Fiber.has_constant?(:ExecutionContext) %}
           unless ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1"
             workers.add
-            ReleasePartitionThreadPool.run(@part_count) do
+            ReleasePartitionThreadPool.run do
               block.call
             ensure
               workers.done
@@ -4209,52 +4209,57 @@ module Crystal
         partition.optimize_seconds = (Time.instant - started_at).total_seconds
       end
 
-      # One partition of a unit split by `#compile_partitions_to_objects`:
-      # its bitcode, parsed into an LLVM context of its own so that it can be
-      # optimized and emitted on any thread, and what the exchange of names
-      # with the other partitions needs.
       {% if Fiber.has_constant?(:ExecutionContext) %}
         # The threads that run release partitions, each in an isolated
         # execution context of its own, kept for the life of the process.
         #
-        # Every partition of a unit is started at once and keeps its thread
-        # until it is done (it waits there for a slot and for the others'
-        # names), so there are always at least as many threads as the unit
-        # has partitions. The threads are kept, not started for each build:
-        # an isolated context that waits creates an event loop (a kqueue or
-        # an epoll file descriptor) that is never closed, so a process that
-        # builds many programs (the compiler specs) would run out of file
-        # descriptors.
+        # A partition keeps its thread until it is done (it waits there for a
+        # slot and for the other partitions' names), so the pool always has a
+        # thread for every partition that is queued or running. The threads
+        # are kept rather than started for each build: an isolated context
+        # that waits creates an event loop (a kqueue or an epoll file
+        # descriptor) that is never closed, so a process that builds many
+        # programs (the compiler specs) would run out of file descriptors.
         private module ReleasePartitionThreadPool
           @@mutex = Mutex.new
           @@thread_count = 0
+          @@outstanding_job_count = 0
           @@list_of_jobs = Channel(Proc(Nil)).new
 
-          # Runs *job* on a thread of the pool, with at least
-          # *minimum_thread_count* threads in the pool.
-          def self.run(minimum_thread_count : Int32, &job : ->) : Nil
+          # Runs *job* on a thread of the pool, starting a thread when every
+          # thread already has a job.
+          def self.run(&job : ->) : Nil
             @@mutex.synchronize do
-              while @@thread_count < minimum_thread_count
+              @@outstanding_job_count += 1
+              while @@thread_count < @@outstanding_job_count
                 @@thread_count += 1
-                Fiber::ExecutionContext::Isolated.new("release partition thread #{@@thread_count}") do
-                  while next_job = @@list_of_jobs.receive?
-                    begin
-                      next_job.call
-                    rescue ex
-                      # As for an unhandled exception in a fiber: report it,
-                      # and keep the thread for the next partition.
-                      ex.inspect_with_backtrace(STDERR)
-                      STDERR.flush
-                    end
-                  end
-                end
+                Fiber::ExecutionContext::Isolated.new("release partition thread #{@@thread_count}") { run_jobs }
               end
             end
             @@list_of_jobs.send(job)
           end
+
+          private def self.run_jobs : Nil
+            while job = @@list_of_jobs.receive?
+              begin
+                job.call
+              rescue ex
+                # As for an unhandled exception in a fiber: report it, and
+                # keep the thread for the next partition.
+                ex.inspect_with_backtrace(STDERR)
+                STDERR.flush
+              ensure
+                @@mutex.synchronize { @@outstanding_job_count -= 1 }
+              end
+            end
+          end
         end
       {% end %}
 
+      # One partition of a unit split by `#compile_partitions_to_objects`:
+      # its bitcode, parsed into an LLVM context of its own so that it can be
+      # optimized and emitted on any thread, and what the exchange of names
+      # with the other partitions needs.
       private class ReleasePartition
         getter index : Int32
         getter object_name : String
