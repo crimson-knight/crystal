@@ -108,8 +108,8 @@ module Crystal
     end
 
     # Deletes the open directories when the process exits, and when a
-    # signal stops it (see `SignalCleanup`, which also keeps a signal the
-    # process was started with ignored ignored).
+    # signal stops it (see `SignalCleanup`; a signal the process was started
+    # with ignored stays ignored).
     private def self.install_handlers : Nil
       @@handlers_installed = true
       at_exit { delete_all }

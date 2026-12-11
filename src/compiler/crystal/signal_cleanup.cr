@@ -1,3 +1,5 @@
+require "sync/mutex"
+
 module Crystal
   # The cleanups that run when `SIGINT`, `SIGTERM` or `SIGHUP` stops the
   # compiler: deleting the throwaway directories of straight-through builds
@@ -18,6 +20,9 @@ module Crystal
     # so this list holds a few entries at most.
     @@list_of_cleanups = [] of ->
     @@lock = Sync::Mutex.new
+    # Held while cleanups run: a second signal that arrives meanwhile waits
+    # until they have finished before it ends the process.
+    @@run_lock = Sync::Mutex.new
     @@handlers_installed = false
 
     # Runs *cleanup* when one of `LIST_OF_SIGNALS` stops the process.
@@ -28,16 +33,20 @@ module Crystal
       end
     end
 
-    # Runs every registered cleanup, each at most once.
+    # Runs every registered cleanup, each at most once. A cleanup that
+    # raises `File::Error` does not keep the others from running. A call
+    # made while another call runs cleanups returns once those have
+    # finished.
     def self.run_cleanups : Nil
-      list_of_cleanups = @@lock.synchronize do
-        @@list_of_cleanups.dup.tap { @@list_of_cleanups.clear }
-      end
-      list_of_cleanups.each do |cleanup|
-        cleanup.call
-      rescue File::Error
-        # The cleanup could not delete everything; the signal still ends
-        # the process.
+      @@run_lock.synchronize do
+        list_of_cleanups = @@lock.synchronize do
+          @@list_of_cleanups.dup.tap { @@list_of_cleanups.clear }
+        end
+        list_of_cleanups.each do |cleanup|
+          cleanup.call
+        rescue File::Error
+          # The cleanup could not delete everything; the others still run.
+        end
       end
     end
 
@@ -60,6 +69,7 @@ module Crystal
 
         signal.trap do |received|
           run_cleanups
+        ensure
           received.reset
           Process.signal(received, Process.pid)
           Process.exit(128 + received.value)

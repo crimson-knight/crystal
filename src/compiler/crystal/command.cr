@@ -403,12 +403,15 @@ class Crystal::Command
             Process.ignore_interrupts!
           {% end %}
           {% unless flag?(:win32) || flag?(:wasm32) %}
-            # SIGTERM stops the program first; the executable and its debug
-            # files are deleted once it has ended. A compiler started with
-            # SIGTERM ignored keeps ignoring it.
-            unless SignalCleanup.ignored?(Signal::TERM)
-              Signal::TERM.trap do
-                process.signal(Signal::TERM)
+            # SIGTERM and SIGHUP go on to the program; the executable and
+            # its debug files are deleted once it has ended, so a program
+            # that survives the signal keeps them. A signal the compiler
+            # was started with ignored stays ignored.
+            {Signal::TERM, Signal::HUP}.each do |signal|
+              next if SignalCleanup.ignored?(signal)
+
+              signal.trap do |received|
+                process.signal(received)
               rescue RuntimeError
                 # The program has already ended.
               end
