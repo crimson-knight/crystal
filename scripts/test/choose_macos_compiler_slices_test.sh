@@ -25,7 +25,11 @@
 #          `has_flag?("linux")`); `flag? :darwin` without parentheses; a
 #          `flag?(` call split across lines; a `skip_file` that keeps macOS
 #          (`|| flag?(:darwin)`, `flag?(:aarch64) && !flag?(:win32)`); a
-#          Linux-only `skip_file` removed; `#0` and `#{...}` beside code;
+#          Linux-only `skip_file` removed; a `skip_file` condition that is
+#          not a plain list of `flag?` terms (`unless ! flag?(:win32)`,
+#          `unless !(... && ...)`, `== false`, a ternary, `if ! flag?(:darwin)`,
+#          `if !(flag?(:darwin))`); native code after a string that holds
+#          ` # `; a byte that is not UTF-8; `#0` and `#{...}` beside code;
 #          the Makefile, bin/, the workflow, its scripts;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
@@ -234,6 +238,15 @@ expect_pull_request run "a flag?( call split across lines" put_file src/flag_spl
 expect_pull_request run "a skip_file that keeps macOS (|| flag?(:darwin))" put_file src/crystal/arc4.cr '{%% skip_file unless flag?(:bsd) || flag?(:darwin) %%}\nfun arc4 : Int32\n  0\nend\n'
 expect_pull_request run "a skip_file that keeps macOS arm64 (aarch64 && !win32)" put_file src/crystal/ctx.cr '{%% skip_file unless flag?(:aarch64) && !flag?(:win32) %%}\nasm("mov x0, x1")\n'
 expect_pull_request run "a Linux-only skip_file removed" put_file src/syscall/aarch64-linux.cr 'asm("svc #0")\n'
+expect_pull_request run "skip_file unless ! flag?(:win32)" put_file src/crystal/sf1.cr '{%% skip_file unless ! flag?(:win32) %%}\nasm("nop")\n'
+expect_pull_request run "skip_file unless !(... && ...)" put_file src/crystal/sf2.cr '{%% skip_file unless !(flag?(:linux) && flag?(:x86_64)) %%}\nasm("nop")\n'
+expect_pull_request run "skip_file unless flag?(:linux) == false" put_file src/crystal/sf3.cr '{%% skip_file unless flag?(:linux) == false %%}\nasm("nop")\n'
+expect_pull_request run "skip_file unless a ternary" put_file src/crystal/sf4.cr '{%% skip_file unless flag?(:linux) ? false : true %%}\nasm("nop")\n'
+expect_pull_request run "skip_file if ! flag?(:darwin)" put_file src/crystal/sf5.cr '{%% skip_file if ! flag?(:darwin) %%}\nasm("nop")\n'
+expect_pull_request run "skip_file if !(flag?(:darwin))" put_file src/crystal/sf6.cr '{%% skip_file if !(flag?(:darwin)) %%}\nasm("nop")\n'
+expect_pull_request run "asm( after a string that holds ' # '" put_file src/crystal/hash_in_string.cr 'x = "a # b"; asm("nop")\n'
+expect_pull_request run "a Darwin branch after a string that holds ' # '" put_file src/crystal/puts_hash.cr 'LibC.puts(" # "); {%% if flag?(:darwin) %%}\n{%% end %%}\n'
+expect_pull_request run "a byte that is not UTF-8 before a Darwin branch" put_file src/crystal/bytes.cr 'X = "\377" # one byte\n{%% if flag?(:darwin) %%}\n{%% end %%}\n'
 expect_pull_request run "#0 and #{...} beside code stay" put_file src/crystal/interp.cr 'x = "#{y}" # note\nasm("mov x18, #0")\n'
 expect_pull_request run "the Makefile" change Makefile
 expect_pull_request run "bin/crystal" change bin/crystal
