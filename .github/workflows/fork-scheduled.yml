@@ -1,39 +1,66 @@
 name: Fork scheduled checks
 
 # crystal-alpha fork. A scheduled run fires only from the default branch's
-# copy of a workflow, and the fork's work lives on incremental-compilation.
-# This file is the one schedule: every night it starts the workflows that
-# pull requests no longer run (upstream's platform and library matrices), as
-# they are on incremental-compilation, and a few hours later it reads their
-# results and opens or updates one issue that lists the failing ones. When
-# they all pass again it says so on that issue and closes it.
+# copy of a workflow; the default branch is incremental-compilation, where the
+# fork's work lives. This file is the one schedule: every night it starts the
+# workflows that pull requests no longer run (upstream's platform and library
+# matrices), as they are on incremental-compilation, and a few hours later it
+# reads their results and opens or updates one issue that lists the failing
+# ones. When they all pass again it says so on that issue and closes it.
 #
-# By hand: gh workflow run fork-scheduled.yml -f step=start   (or step=report)
+# Linux first, as in Fork CI: the Linux workflows start at 06:10 UTC. At 08:10
+# the workflows that use macOS runners start only when every Linux workflow of
+# the night passed; otherwise they are held back, and the report says so.
+#
+# Runners: each workflow is started with `gh workflow run`, so its run is a
+# workflow_dispatch on crimson-knight/crystal, the same event a person starting
+# it by hand makes. The started files name GitHub's runners. The runner
+# choosers of fork-ci.yml (scripts/choose_macos_runner.sh and
+# scripts/choose_linux_runner.sh) and the Studio runners' job-started hooks
+# treat a workflow_dispatch on this repository as the repository's own code and
+# a `schedule` event as any other event, so a nightly start of fork-ci.yml, if
+# one is added, goes through this file and `gh workflow run` as well, never
+# through a `schedule:` block in fork-ci.yml.
+#
+# Only workflows that pull requests and pushes never run are on these lists:
+# each file's only trigger is workflow_dispatch. Fork CI runs on every pull
+# request and every push to incremental-compilation, so it is not here.
+# Windows, MinGW, BSD and wasm32 stay by hand.
+#
+# By hand: gh workflow run fork-scheduled.yml -f step=start
+#          (or step=start-macos, or step=report)
 
 on:
   schedule:
-    - cron: '10 6 * * *'  # start the checks
+    - cron: '10 6 * * *'  # start the Linux checks
+    - cron: '10 8 * * *'  # start the macOS checks when the Linux checks passed
     - cron: '10 11 * * *' # report their results
   workflow_dispatch:
     inputs:
       step:
-        description: start the checks, or report their results
+        description: start the Linux checks, start the macOS checks, or report the results
         type: choice
-        options: [start, report]
+        options: [start, start-macos, report]
         default: start
 
 permissions: {}
 
 env:
   CHECKED_BRANCH: incremental-compilation
-  LIST_OF_WORKFLOW_FILES: >-
-    linux.yml macos.yml llvm.yml openssl.yml regex-engine.yml xml.yml
-    yaml-engine.yml smoke.yml agent-crystal-compatibility.yml lint.yml
+  # Workflows whose jobs run on Linux runners only.
+  LIST_OF_LINUX_WORKFLOW_FILES: >-
+    linux.yml llvm.yml openssl.yml regex-engine.yml xml.yml yaml-engine.yml
+    smoke.yml lint.yml
+  # Workflows with at least one job on a macOS runner.
+  LIST_OF_MACOS_WORKFLOW_FILES: >-
+    macos.yml agent-crystal-compatibility.yml
+  # A run counts as tonight's when it started this many hours ago or less.
+  TONIGHTS_RUN_MAX_AGE_HOURS: 6
   ISSUE_TITLE: Scheduled checks are failing on incremental-compilation
 
 jobs:
   start:
-    name: Start the checks on incremental-compilation
+    name: Start the Linux checks on incremental-compilation
     if: github.event.schedule == '10 6 * * *' || (github.event_name == 'workflow_dispatch' && inputs.step == 'start')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -42,10 +69,67 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Start each workflow as it is on the branch
+      - name: Start each Linux workflow as it is on the branch
         run: |
           status=0
-          for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+          for workflow_file in $LIST_OF_LINUX_WORKFLOW_FILES; do
+            workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
+            if [ "$workflow_state" = disabled_manually ]; then
+              echo "::notice::$workflow_file was disabled by hand; it stays off"
+              continue
+            fi
+            # GitHub switches a workflow off after 60 days without activity.
+            if [ "$workflow_state" = disabled_inactivity ]; then
+              gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"
+            fi
+            if gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$CHECKED_BRANCH"; then
+              echo "started $workflow_file"
+            else
+              echo "::error::could not start $workflow_file on $CHECKED_BRANCH"
+              status=1
+            fi
+          done
+          exit $status
+
+  start-macos:
+    name: Start the macOS checks when the Linux checks passed
+    if: github.event.schedule == '10 8 * * *' || (github.event_name == 'workflow_dispatch' && inputs.step == 'start-macos')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read tonight's Linux results and start each macOS workflow as it is on the branch
+        run: |
+          list_of_linux_problems=""
+          for workflow_file in $LIST_OF_LINUX_WORKFLOW_FILES; do
+            workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
+            [ "$workflow_state" = disabled_manually ] && continue
+            run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
+              --json status,conclusion,createdAt --jq '.[0] | "\(.status) \(.conclusion) \(.createdAt)"' || true)"
+            if [ -z "$run_facts" ] || [ "$run_facts" = "null null null" ]; then
+              list_of_linux_problems="$list_of_linux_problems $workflow_file(never ran)"
+              continue
+            fi
+            read -r run_status run_conclusion run_created_at <<< "$run_facts"
+            age_hours=$(( ( $(date -u +%s) - $(date -u -d "$run_created_at" +%s) ) / 3600 ))
+            if [ "$age_hours" -gt "$TONIGHTS_RUN_MAX_AGE_HOURS" ]; then
+              list_of_linux_problems="$list_of_linux_problems $workflow_file(no run since $run_created_at)"
+            elif [ "$run_status" != completed ]; then
+              list_of_linux_problems="$list_of_linux_problems $workflow_file(still $run_status)"
+            elif [ "$run_conclusion" != success ]; then
+              list_of_linux_problems="$list_of_linux_problems $workflow_file($run_conclusion)"
+            fi
+          done
+          if [ -n "$list_of_linux_problems" ]; then
+            echo "::warning::the macOS checks are held back; these Linux checks did not pass tonight:$list_of_linux_problems"
+            exit 0
+          fi
+
+          status=0
+          for workflow_file in $LIST_OF_MACOS_WORKFLOW_FILES; do
             workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
             if [ "$workflow_state" = disabled_manually ]; then
               echo "::notice::$workflow_file was disabled by hand; it stays off"
@@ -79,7 +163,10 @@ jobs:
         run: |
           list_of_failing_rows=""
           list_of_all_rows=""
-          for workflow_file in $LIST_OF_WORKFLOW_FILES; do
+          linux_checks_failed=false
+          for workflow_file in $LIST_OF_LINUX_WORKFLOW_FILES $LIST_OF_MACOS_WORKFLOW_FILES; do
+            is_macos_workflow=false
+            case " $LIST_OF_MACOS_WORKFLOW_FILES " in *" $workflow_file "*) is_macos_workflow=true ;; esac
             workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
             if [ "$workflow_state" = disabled_manually ]; then
               list_of_all_rows="$list_of_all_rows| $workflow_file | disabled by hand | | | |"$'\n'
@@ -88,12 +175,23 @@ jobs:
             run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
               --json status,conclusion,url,createdAt,headSha --jq '.[0] | "\(.status) \(.conclusion) \(.url) \(.createdAt) \(.headSha[0:12])"' || true)"
             if [ -z "$run_facts" ] || [ "$run_facts" = "null null null null null" ]; then
-              row="| $workflow_file | never ran | | | |"
+              if [ "$is_macos_workflow" = true ] && [ "$linux_checks_failed" = true ]; then
+                row="| $workflow_file | held back: the Linux checks did not all pass | | | |"
+              else
+                row="| $workflow_file | never ran | | | |"
+                [ "$is_macos_workflow" = true ] || linux_checks_failed=true
+              fi
               list_of_failing_rows="$list_of_failing_rows$row"$'\n'
             else
               read -r run_status run_conclusion run_url run_created_at run_commit <<< "$run_facts"
               age_hours=$(( ( $(date -u +%s) - $(date -u -d "$run_created_at" +%s) ) / 3600 ))
-              if [ "$run_status" != completed ]; then
+              if [ "$is_macos_workflow" = true ] && [ "$age_hours" -gt "$TONIGHTS_RUN_MAX_AGE_HOURS" ]; then
+                if [ "$linux_checks_failed" = true ]; then
+                  result="held back: the Linux checks did not all pass (last run: $run_conclusion)"
+                else
+                  result="not started tonight; see the start-macos job (last run: $run_conclusion)"
+                fi
+              elif [ "$run_status" != completed ]; then
                 result="still $run_status"
               elif [ "$age_hours" -ge 30 ]; then
                 result="no run since $run_created_at (last: $run_conclusion)"
@@ -101,7 +199,10 @@ jobs:
                 result="$run_conclusion"
               fi
               row="| $workflow_file | $result | $run_commit | $run_created_at | $run_url |"
-              [ "$result" = success ] || list_of_failing_rows="$list_of_failing_rows$row"$'\n'
+              if [ "$result" != success ]; then
+                list_of_failing_rows="$list_of_failing_rows$row"$'\n'
+                [ "$is_macos_workflow" = true ] || linux_checks_failed=true
+              fi
             fi
             list_of_all_rows="$list_of_all_rows$row"$'\n'
           done
