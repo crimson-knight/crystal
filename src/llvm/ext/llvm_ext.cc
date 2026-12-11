@@ -1,3 +1,6 @@
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
@@ -1315,8 +1318,12 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
 
   // The module is written once; each part reads only its own functions'
   // bodies from it (see `LLVMExtPartitionPlanPartBitcode`).
+  auto s1_write_started = std::chrono::steady_clock::now();
   raw_svector_ostream stream(plan->bitcode);
   WriteBitcodeToFile(module, stream);
+  if (getenv("CRYSTAL_S1_TIMERS"))
+    fprintf(stderr, "S1 plan_bitcode_write_seconds=%.4f\n",
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - s1_write_started).count());
   return reinterpret_cast<LLVMExtPartitionPlanRef>(plan);
 #else
   return nullptr;

@@ -2993,8 +2993,10 @@ module Crystal
     # `RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`).
     protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
       {% unless LibLLVM::IS_LT_130 %}
+        pipeline = ENV["CRYSTAL_S1_PRESPLIT"]? || RELEASE_PARTITION_SIMPLIFICATION_PIPELINE
+        return if pipeline == "none"
         LLVM::PassBuilderOptions.new do |options|
-          LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
+          LLVM.run_passes(llvm_mod, pipeline, target_machine, options)
         end
       {% end %}
     end
@@ -4046,7 +4048,11 @@ module Crystal
           @partition_bitcode_bytesize = plan.bitcode_bytesize
           @partition_footprint_bytes, _ = GCTuning.footprint_bytes
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
-          release_partitioned_module
+          s1_late_free = ENV["CRYSTAL_S1_LATE_FREE"]? == "1"
+          s1_timers = ENV["CRYSTAL_S1_TIMERS"]? == "1"
+          s1_free_started = Time.instant
+          release_partitioned_module unless s1_late_free
+          STDERR.puts "S1 free_seconds=#{(Time.instant - s1_free_started).total_seconds.round(4)} at=#{(s1_free_started - split_started_at).total_seconds.round(4)} late=#{s1_late_free}" if s1_timers
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
@@ -4064,9 +4070,16 @@ module Crystal
                 prepared = false
                 slots.receive
                 begin
-                  partition.load(plan.part_bitcode(partition.index))
+                  s1_got_slot = Time.instant
+                  s1_part_bitcode = plan.part_bitcode(partition.index)
+                  s1_extracted = Time.instant
+                  partition.load(s1_part_bitcode)
+                  s1_loaded = Time.instant
                   prepare_partition(partition)
                   prepared = true
+                  if s1_timers
+                    STDERR.puts "S1 part=#{partition.index} slot_at=#{(s1_got_slot - split_started_at).total_seconds.round(4)} extract=#{(s1_extracted - s1_got_slot).total_seconds.round(4)} load=#{(s1_loaded - s1_extracted).total_seconds.round(4)} prepared_at=#{(Time.instant - split_started_at).total_seconds.round(4)} optimize=#{partition.optimize_seconds.round(4)}"
+                  end
                 rescue ex
                   partition.failure = ex
                 ensure
@@ -4075,8 +4088,20 @@ module Crystal
                 end
                 everyone_prepared.wait
                 slots.receive
+                s1_released = Time.instant
                 begin
+                  s1_exporters = [] of ReleasePartition
+                  if s1_timers
+                    promotions = (partition.llvm_mod?.try(&.list_of_recorded_promotion_names) || [] of String).to_set
+                    s1_exporters = list_of_partitions.reject(&.same?(partition)).select do |other|
+                      other_names = other.list_of_referenced_names || [] of String
+                      other_names.any? { |name| promotions.includes?(name) }
+                    end
+                  end
                   finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
+                  if s1_timers
+                    STDERR.puts "S1 part=#{partition.index} released_at=#{(s1_released - split_started_at).total_seconds.round(4)} done_at=#{(Time.instant - split_started_at).total_seconds.round(4)} emit=#{partition.emit_seconds.round(4)} users_of_exports=#{s1_exporters.map(&.index).join(",")}"
+                  end
                 rescue ex
                   partition.failure = ex
                 ensure
@@ -4085,6 +4110,11 @@ module Crystal
                   slots.send(nil)
                 end
               end
+            end
+            if s1_late_free
+              s1_free_started = Time.instant
+              release_partitioned_module
+              STDERR.puts "S1 late_free_seconds=#{(Time.instant - s1_free_started).total_seconds.round(4)} at=#{(s1_free_started - split_started_at).total_seconds.round(4)}" if s1_timers
             end
             workers.wait
           {% end %}
@@ -4220,6 +4250,10 @@ module Crystal
 
         def llvm_mod : LLVM::Module
           @llvm_mod || raise "BUG: release partition #{@index} was not loaded"
+        end
+
+        def llvm_mod? : LLVM::Module?
+          @llvm_mod
         end
 
         def dispose : Nil
