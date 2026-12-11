@@ -140,6 +140,11 @@ describe "Compiler#release_module_bitcode?" do
 
       FileUtils.rm_rf(program_cache_directory(directory))
       build_partitioned_program(directory, "incremental", source, incremental: true)
+      # The first build that reaches code generation after a clean
+      # --incremental build renumbers what the clean build numbered fresh and
+      # rebuilds most partitions; the build after it is the steady state.
+      settling_source = source.sub("# The lookup table.", "# The table of lookups.")
+      build_partitioned_program(directory, "incremental", settling_source, incremental: true)
       executable_info = File.info(executable_of(directory, "incremental"))
       object_times = partition_object_modification_times(directory)
 
