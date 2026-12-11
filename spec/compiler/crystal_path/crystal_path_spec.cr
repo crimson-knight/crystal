@@ -13,8 +13,8 @@ private def assert_finds(search, results, relative_to = nil, path = File.expand_
   end
 end
 
-private def assert_doesnt_find(search, relative_to = nil, path = File.expand_path(compiler_datapath("crystal_path")), expected_relative_to = nil, file = __FILE__, line = __LINE__)
-  it "doesn't finds #{search.inspect}", file, line do
+private def assert_doesnt_find(search, relative_to = nil, path = File.expand_path(compiler_datapath("crystal_path")), expected_relative_to = nil, description = "doesn't finds #{search.inspect}", file = __FILE__, line = __LINE__)
+  it description, file, line do
     Dir.cd(File.expand_path(compiler_datapath("crystal_path"))) do
       crystal_path = Crystal::CrystalPath.new([path])
       error = expect_raises Crystal::CrystalPath::NotFoundError do
@@ -98,7 +98,9 @@ describe Crystal::CrystalPath do
   assert_doesnt_find "test_folder/file_three.cr"
   assert_doesnt_find "test_folder/*", relative_to: Path[__DIR__, "test_files", "file_one.cr"].to_s, expected_relative_to: Path[__DIR__, "test_files"].to_s
   assert_doesnt_find "test_files/missing_file.cr"
-  assert_doesnt_find __FILE__[1..-1], path: ":"
+  # The description leaves out the path, which holds the checkout folder, so
+  # the example has the same name wherever the suite is checked out.
+  assert_doesnt_find __FILE__[1..-1], path: ":", description: "doesn't find this spec file's absolute path without its leading slash"
 
   # Don't find in CRYSTAL_PATH if the path is relative (#4742)
   assert_doesnt_find "./crystal_path_spec", relative_to: Path["test_files", "file_one.cr"].to_s, expected_relative_to: Path["test_files"].to_s

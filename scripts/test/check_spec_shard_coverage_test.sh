@@ -12,6 +12,8 @@
 #   slices checked out at different roots, same suite pass
 #   different roots, a different file inside          fail
 #   a file outside the checkout root                  kept absolute
+#   a description quoting the root, different roots   pass
+#   the same, naming a different file after the root  fail
 #   a slice with no checkout-root, or a bad one       report error
 #   a suite of zero examples                          fail
 #   a slice whose report is missing                   report error
@@ -179,6 +181,30 @@ write_report "${fixture_directory}/outside/1/all-examples.xml" "a_spec.cr:3:adds
 write_report "${fixture_directory}/outside/1/examples-run.xml" "/opt/shared/d_spec.cr:5:loads"
 expect_check "a file outside the checkout root is kept absolute" 1 "not run: /Volumes/ghw4/runner/_work/crystal/crystalx/e_spec.cr:1 e_spec runs" \
   "${fixture_directory}/outside/0" "${fixture_directory}/outside/1"
+checkout_root="/src"
+
+# A description quotes the spec file's own path, with and without its leading
+# slash (as crystal_path_spec's "doesn't finds" example did): different roots,
+# the same suite.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name/0/all-examples.xml" "a_spec.cr:3:finds /Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name/0/examples-run.xml" "a_spec.cr:3:finds /Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name/1/all-examples.xml" "a_spec.cr:3:finds /Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name/1/examples-run.xml" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr"
+expect_check "a description that quotes the checkout root, different roots" 0 "every example ran exactly once" \
+  "${fixture_directory}/root-in-name/0" "${fixture_directory}/root-in-name/1"
+
+# The same, but one slice's description names another file after the root:
+# still a different suite.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name-differs/0/all-examples.xml" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name-differs/0/examples-run.xml" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name-differs/1/all-examples.xml" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/b_spec.cr"
+write_report "${fixture_directory}/root-in-name-differs/1/examples-run.xml"
+expect_check "a description that quotes the root, then a different file" 1 "lists a different suite" \
+  "${fixture_directory}/root-in-name-differs/0" "${fixture_directory}/root-in-name-differs/1"
 checkout_root="/src"
 
 # A slice that recorded no checkout root, and one that recorded a relative path.
