@@ -9,7 +9,7 @@
 //
 // Only the 22 functions the frontend imports are implemented.
 
-const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOTDIR: 54, NOTEMPTY: 55 };
+const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
 const FILETYPE = { UNKNOWN: 0, CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 4 };
 const OFLAGS = { CREAT: 1, DIRECTORY: 2, EXCL: 4, TRUNC: 8 };
 const FDFLAGS_APPEND = 1;
@@ -122,7 +122,11 @@ export class WasiHost {
 
   view() { return new DataView(this.memory.buffer); }
   bytes() { return new Uint8Array(this.memory.buffer); }
-  string(ptr, len) { return this.decoder.decode(this.bytes().subarray(ptr, ptr + len)); }
+  string(ptr, len) {
+    ptr >>>= 0;
+    len >>>= 0;
+    return this.decoder.decode(this.bytes().subarray(ptr, ptr + len));
+  }
 
   resolve(dirFd, ptr, len) {
     const dir = this.fds.get(dirFd);
@@ -132,6 +136,7 @@ export class WasiHost {
   }
 
   writeFilestat(ptr, node) {
+    ptr >>>= 0;
     const view = this.view();
     view.setBigUint64(ptr, 0n, true);
     view.setBigUint64(ptr + 8, BigInt(node.ino), true);
@@ -145,6 +150,8 @@ export class WasiHost {
 
   // Copies the string list (args or environ) into guest memory.
   writeStrings(list, pointersPtr, bufferPtr) {
+    pointersPtr >>>= 0;
+    bufferPtr >>>= 0;
     const view = this.view();
     let offset = bufferPtr;
     list.forEach((item, index) => {
@@ -157,6 +164,8 @@ export class WasiHost {
   }
 
   writeSizes(list, countPtr, sizePtr) {
+    countPtr >>>= 0;
+    sizePtr >>>= 0;
     const view = this.view();
     view.setUint32(countPtr, list.length, true);
     view.setUint32(sizePtr, list.reduce((sum, item) => sum + this.encoder.encode(item).length + 1, 0), true);
@@ -164,11 +173,13 @@ export class WasiHost {
   }
 
   readIovs(iovs, count, handler) {
+    iovs >>>= 0;
+    count >>>= 0;
     const view = this.view();
     let total = 0;
     for (let index = 0; index < count; index++) {
-      const ptr = view.getUint32(iovs + index * 8, true);
-      const len = view.getUint32(iovs + index * 8 + 4, true);
+      const ptr = view.getUint32(iovs + index * 8, true) >>> 0;
+      const len = view.getUint32(iovs + index * 8 + 4, true) >>> 0;
       const done = handler(ptr, len);
       total += done;
       if (done < len) break;
@@ -210,6 +221,7 @@ export class WasiHost {
       environ_sizes_get: (count, size) => host.writeSizes(host.env, count, size),
 
       clock_time_get(id, _precision, timePtr) {
+        timePtr >>>= 0;
         const nanoseconds = id === 0
           ? BigInt(Date.now()) * 1000000n
           : BigInt(Math.round(performance.now() * 1e6));
@@ -218,6 +230,8 @@ export class WasiHost {
       },
 
       random_get(ptr, len) {
+        ptr >>>= 0;
+        len >>>= 0;
         const target = host.bytes().subarray(ptr, ptr + len);
         for (let offset = 0; offset < len; offset += 65536) {
           crypto.getRandomValues(target.subarray(offset, Math.min(offset + 65536, len)));
@@ -230,6 +244,10 @@ export class WasiHost {
       // Every subscription fires at once: the frontend is single threaded and
       // only polls to sleep, which a type check never needs to do.
       poll_oneoff(inPtr, outPtr, count, eventsPtr) {
+        inPtr >>>= 0;
+        outPtr >>>= 0;
+        count >>>= 0;
+        eventsPtr >>>= 0;
         const view = host.view();
         for (let index = 0; index < count; index++) {
           const sub = inPtr + index * 48;
@@ -243,6 +261,7 @@ export class WasiHost {
       },
 
       fd_write(fd, iovs, count, writtenPtr) {
+        writtenPtr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         const total = host.readIovs(iovs, count, (ptr, len) => {
@@ -260,6 +279,7 @@ export class WasiHost {
       },
 
       fd_read(fd, iovs, count, readPtr) {
+        readPtr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         if (entry.kind === "stdin") { host.view().setUint32(readPtr, 0, true); return ERRNO.SUCCESS; }
@@ -271,6 +291,7 @@ export class WasiHost {
       },
 
       fd_pread(fd, iovs, count, offset, readPtr) {
+        readPtr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         if (entry.kind !== "file") return ERRNO.ISDIR;
@@ -279,6 +300,7 @@ export class WasiHost {
       },
 
       fd_seek(fd, offset, whence, newOffsetPtr) {
+        newOffsetPtr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry || entry.kind !== "file") return ERRNO.BADF;
         const base = whence === 0 ? 0 : whence === 1 ? entry.pos : entry.node.size;
@@ -296,6 +318,7 @@ export class WasiHost {
       },
 
       fd_fdstat_get(fd, ptr) {
+        ptr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         const view = host.view();
@@ -311,6 +334,7 @@ export class WasiHost {
       fd_fdstat_set_flags: () => ERRNO.SUCCESS,
 
       fd_filestat_get(fd, ptr) {
+        ptr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         if (entry.kind === "file" || entry.kind === "dir") {
@@ -323,6 +347,7 @@ export class WasiHost {
       },
 
       fd_prestat_get(fd, ptr) {
+        ptr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry || !entry.preopen) return ERRNO.BADF;
         host.view().setUint8(ptr, 0);
@@ -331,6 +356,8 @@ export class WasiHost {
       },
 
       fd_prestat_dir_name(fd, ptr, len) {
+        ptr >>>= 0;
+        len >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry || !entry.preopen) return ERRNO.BADF;
         host.bytes().set(host.encoder.encode(entry.preopen).subarray(0, len), ptr);
@@ -338,6 +365,9 @@ export class WasiHost {
       },
 
       fd_readdir(fd, buf, bufLen, cookie, usedPtr) {
+        buf >>>= 0;
+        bufLen >>>= 0;
+        usedPtr >>>= 0;
         const entry = host.fds.get(fd);
         if (!entry || entry.kind !== "dir") return ERRNO.BADF;
         const view = host.view();
@@ -382,6 +412,39 @@ export class WasiHost {
         return ERRNO.SUCCESS;
       },
 
+      path_unlink_file(fd, pathPtr, pathLen) {
+        const path = host.resolve(fd, pathPtr, pathLen);
+        if (path === null) return ERRNO.BADF;
+        const node = host.fs.nodes.get(path);
+        if (!node) return ERRNO.NOENT;
+        if (node.type === "dir") return ERRNO.ISDIR;
+        host.fs.nodes.delete(path);
+        return ERRNO.SUCCESS;
+      },
+
+      path_remove_directory(fd, pathPtr, pathLen) {
+        const path = host.resolve(fd, pathPtr, pathLen);
+        if (path === null) return ERRNO.BADF;
+        const node = host.fs.nodes.get(path);
+        if (!node) return ERRNO.NOENT;
+        if (node.type !== "dir") return ERRNO.NOTDIR;
+        if (host.fs.children(path).length > 0) return ERRNO.NOTEMPTY;
+        host.fs.nodes.delete(path);
+        return ERRNO.SUCCESS;
+      },
+
+      path_rename(oldFd, oldPathPtr, oldPathLen, newFd, newPathPtr, newPathLen) {
+        const oldPath = host.resolve(oldFd, oldPathPtr, oldPathLen);
+        const newPath = host.resolve(newFd, newPathPtr, newPathLen);
+        if (oldPath === null || newPath === null) return ERRNO.BADF;
+        const node = host.fs.nodes.get(oldPath);
+        if (!node) return ERRNO.NOENT;
+        if (!host.fs.nodes.has(MemoryFileSystem.parent(newPath))) return ERRNO.NOENT;
+        host.fs.nodes.delete(oldPath);
+        host.fs.nodes.set(newPath, node);
+        return ERRNO.SUCCESS;
+      },
+
       path_open(fd, _dirflags, pathPtr, pathLen, oflags, _rightsBase, _rightsInheriting, fdflags, fdPtr) {
         const path = host.resolve(fd, pathPtr, pathLen);
         if (path === null) return ERRNO.BADF;
@@ -398,14 +461,23 @@ export class WasiHost {
         host.fds.set(newFd, node.type === "dir"
           ? { kind: "dir", path }
           : { kind: "file", path, node, pos: 0, append: (fdflags & FDFLAGS_APPEND) !== 0 });
-        host.view().setUint32(fdPtr, newFd, true);
+        host.view().setUint32(fdPtr >>> 0, newFd, true);
         return ERRNO.SUCCESS;
       },
     };
   }
 
+  fillMissingImports(module) {
+    for (const entry of WebAssembly.Module.imports(module)) {
+      if (entry.module === "wasi_snapshot_preview1" && !(entry.name in this.imports.wasi_snapshot_preview1)) {
+        this.imports.wasi_snapshot_preview1[entry.name] = () => ERRNO.NOSYS;
+      }
+    }
+  }
+
   // Instantiates and runs a WASI command module; returns its exit code.
   async run(module) {
+    this.fillMissingImports(module);
     const instance = await WebAssembly.instantiate(module, this.imports);
     this.memory = instance.exports.memory;
     try {
@@ -421,6 +493,7 @@ export class WasiHost {
   // returning helpers to snapshot and restore WebAssembly linear memory across
   // incremental edits.
   async instantiateReactor(module) {
+    this.fillMissingImports(module);
     const instance = await WebAssembly.instantiate(module, this.imports);
     this.memory = instance.exports.memory;
     instance.exports._initialize();

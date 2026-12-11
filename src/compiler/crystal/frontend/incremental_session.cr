@@ -233,6 +233,13 @@ module Crystal
       if loaded_profile = profile
         loaded_profile.apply(program)
       end
+      program.warnings.exclude_lib_path = true
+      program.crystal_path.entries.each do |entry|
+        expanded_entry_dir = File.expand_path(entry)
+        if File.basename(expanded_entry_dir) == "lib"
+          program.warnings.exclude_path(expanded_entry_dir)
+        end
+      end
       program.define_crystal_constants
 
       source_record = InferReuse::SourceRecord.new

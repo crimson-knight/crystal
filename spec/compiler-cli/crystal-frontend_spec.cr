@@ -1,11 +1,26 @@
 require "./spec_helper"
 
+private def host_compiler_info : {String, String}
+  version_output = capture_result_within([crystal, "--version"]).output
+  target = version_output[/Default target:\s*(\S+)/, 1]? || "aarch64-apple-darwin"
+  llvm_version = version_output[/LLVM:\s*(\S+)/, 1]? || "21.1.8"
+  {target, llvm_version}
+end
+
 private def build_native_frontend(output_path : String) : Nil
+  stdlib_src = File.expand_path("src")
+  target, llvm_version = host_compiler_info
+  env = {
+    "CRYSTAL_PATH"                => stdlib_src,
+    "CRYSTAL_CONFIG_TARGET"       => target,
+    "CRYSTAL_CONFIG_LLVM_VERSION" => llvm_version,
+    "CRYSTAL_CONFIG_PATH"         => stdlib_src,
+  }
   result = capture_result_within([
     crystal, "build", "src/compiler/frontend_main.cr",
     "-o", output_path,
     "-Dwithout_llvm",
-  ])
+  ], env: env)
   result.should be_success
 end
 
@@ -114,10 +129,12 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
   end
 
   it "type-checks both frontend_main.cr and frontend_reactor.cr for wasm32-wasi with zero warnings" do
+    _, llvm_version = host_compiler_info
     env = {
-      "CRYSTAL_PATH"          => File.expand_path("src"),
-      "CRYSTAL_CONFIG_TARGET" => "wasm32-unknown-wasi",
-      "CRYSTAL_CONFIG_PATH"   => "/stdlib",
+      "CRYSTAL_PATH"                => File.expand_path("src"),
+      "CRYSTAL_CONFIG_TARGET"       => "wasm32-unknown-wasi",
+      "CRYSTAL_CONFIG_LLVM_VERSION" => llvm_version,
+      "CRYSTAL_CONFIG_PATH"         => "/stdlib",
     }
 
     main_check = capture_result_within([

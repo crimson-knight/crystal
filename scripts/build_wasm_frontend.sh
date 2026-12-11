@@ -12,6 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 mkdir -p .build
+export CRYSTAL_CACHE_DIR="${CRYSTAL_CACHE_DIR:-$ROOT/.build/crystal-cache}"
+mkdir -p "$CRYSTAL_CACHE_DIR"
 
 export WASM32_TOOLS_DIR="${WASM32_TOOLS_DIR:-$ROOT/.wasm32-tools}"
 scripts/wasm32-tools.sh

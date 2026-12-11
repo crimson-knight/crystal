@@ -94,6 +94,7 @@ module Crystal
       profile_path = nil
       memory_limit = nil
       record_profile_path = nil
+      excluded_warning_paths = [] of String
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: crystal-frontend [options] file.cr\n\nOptions:"
@@ -104,6 +105,7 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
+        opts.on("--exclude-warnings PATH", "Exclude warnings from path (default: lib)") { |path| excluded_warning_paths << path }
         opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit = bytes.to_u64 }
         opts.on("--stats", "Print elapsed time of each phase") { stats = true }
         opts.on("--version", "Show version") do
@@ -138,7 +140,7 @@ module Crystal
       target ||= profile.try(&.target)
 
       begin
-        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path)
+        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path, excluded_warning_paths)
       rescue ex : Crystal::CodeError
         ex.color = color
         if error_format == "json"
@@ -158,7 +160,7 @@ module Crystal
       end
     end
 
-    def self.analyze(filename, source_code, target, prelude, error_format, color, stats, defines = [] of String, profile : FrontendTargetProfile? = nil, record_profile_path : String? = nil) : Nil
+    def self.analyze(filename, source_code, target, prelude, error_format, color, stats, defines = [] of String, profile : FrontendTargetProfile? = nil, record_profile_path : String? = nil, excluded_warning_paths : Array(String) = [] of String) : Nil
       progress_tracker = ProgressTracker.new
       progress_tracker.stats = stats
 
@@ -171,6 +173,18 @@ module Crystal
       program.user_flags.concat(defines)
       program.flags.concat(defines)
       profile.try &.apply(program)
+      if excluded_warning_paths.empty?
+        program.warnings.exclude_lib_path = true
+        program.crystal_path.entries.each do |entry|
+          expanded_entry = File.expand_path(entry)
+          if File.basename(expanded_entry) == "lib"
+            program.warnings.exclude_path(expanded_entry)
+          end
+        end
+      else
+        program.warnings.exclude_lib_path = false
+        excluded_warning_paths.each { |path| program.warnings.exclude_path(path) }
+      end
       # Crystal::VERSION and its peers (Crystal 1.22 defines them once the
       # target and the flags are known, not when the program is made).
       program.define_crystal_constants

@@ -24,8 +24,8 @@ end
 abort "usage: build_bundle.rb <out.json> <mount>=<dir> ..." if out.nil? || mounts.empty?
 
 SKIPPED_DIRECTORIES = %w[compiler spec samples examples benchmarks docs .git .build node_modules .amber .minecart tmp].freeze
-BUNDLED_EXTENSIONS = %w[.cr .ecr .js .css .json .yml].freeze
-BUNDLED_FILENAMES = %w[shard.yml].freeze
+BUNDLED_EXTENSIONS = %w[.cr .ecr .html .js .css .json .yml .pem .dat].freeze
+BUNDLED_FILENAMES = %w[shard.yml VERSION SOURCE_DATE_EPOCH].freeze
 
 files = {}
 dirs = []
@@ -55,6 +55,27 @@ mounts.each do |pair|
     relative = path.delete_prefix(directory + "/")
     target_path = mount == "/" ? "/#{relative}" : File.join(mount, relative)
     files[target_path] = File.read(path, encoding: "UTF-8")
+  end
+
+  # When mounting the Crystal standard library, keep `compiler/crystal/syntax`
+  # and its four lightweight support files so `crystal/syntax_highlighter`
+  # (required by Amber V2's exception page) resolves in-browser.
+  if File.file?(File.join(directory, "prelude.cr"))
+    %w[syntax.cr error.cr exception.cr util.cr warnings.cr].each do |helper|
+      src_file = File.join(directory, "compiler", "crystal", helper)
+      next unless File.file?(src_file)
+      guest = mount == "/" ? "/compiler/crystal/#{helper}" : File.join(mount, "compiler", "crystal", helper)
+      files[guest] = File.read(src_file, encoding: "UTF-8")
+    end
+    syntax_dir = File.join(directory, "compiler", "crystal", "syntax")
+    if File.directory?(syntax_dir)
+      guest_syntax_dir = mount == "/" ? "/compiler/crystal/syntax" : File.join(mount, "compiler", "crystal", "syntax")
+      dirs << guest_syntax_dir unless dirs.include?(guest_syntax_dir)
+      Dir.children(syntax_dir).sort.each do |entry|
+        next unless entry.end_with?(".cr")
+        files[File.join(guest_syntax_dir, entry)] = File.read(File.join(syntax_dir, entry), encoding: "UTF-8")
+      end
+    end
   end
 end
 
