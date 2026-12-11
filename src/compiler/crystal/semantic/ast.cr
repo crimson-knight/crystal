@@ -1356,6 +1356,15 @@ module Crystal
     property output_ptrofs : Array(PointerOf)?
   end
 
+  class Expressions
+    # Whether these are the program's top-level expressions, the prelude
+    # followed by the sources given to the compiler (`crystal build a.cr
+    # b.cr`). A `skip_file` in one of those sources ends that source alone
+    # (see `TopLevelVisitor#visit(Expressions)`); in any other `Expressions`
+    # it ends the rest of the list.
+    property? holds_the_sources_given_to_the_compiler = false
+  end
+
   # Fictitious node that means "all these nodes come from this file"
   class FileNode < ASTNode
     property node : ASTNode

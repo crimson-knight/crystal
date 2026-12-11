@@ -80,6 +80,9 @@ module Crystal::InferReuse
   # The socket of the server for this compiler executable, working directory,
   # argument list and cache directory. A different compiler, or a different
   # build of the same compiler, gets a server of its own.
+  #
+  # The socket, and the server's `.log` and `.pid` files beside it, go in this
+  # user's private folder for the build server (`PrivateFolder`).
   def self.socket_path(argv : Array(String)) : String
     executable = ::Process.executable_path || "crystal"
     info = File.info?(executable)
@@ -92,8 +95,7 @@ module Crystal::InferReuse
       argv.each { |argument| io << argument << '\0' }
     end
     digest = Crystal::Digest::SHA1.hexdigest(key)
-    # Unix socket paths are limited to about 100 bytes: keep it in /tmp.
-    "/tmp/crystal-infer-#{digest[0, 20]}.sock"
+    PrivateFolder.socket_path_in(Dir.tempdir, LibC.getuid, "#{digest[0, 20]}.sock")
   end
 
   # The part of a build's environment type inference reads outside macros:

@@ -478,11 +478,15 @@ class Crystal::EventLoop::Wasi < Crystal::EventLoop
   end
 
   def socket(family : ::Socket::Family, type : ::Socket::Type, protocol : ::Socket::Protocol, blocking : Bool?) : {::Socket::Handle, Bool}
-    raise NotImplementedError.new("Crystal::EventLoop::Wasi#socket: socket operations are not available in WASI Preview 1. Networking support will be added when Crystal targets WASI Preview 2.")
+    # Stops the build of a program that calls this, at compile time, so the
+    # boundary is heard before anything runs (WASM.md lists every boundary).
+    {% raise "wasm32-wasi has no sockets: WASI preview 1 cannot open a connection or resolve a name, so TCPSocket, TCPServer, UDPSocket, UNIXSocket, Socket::Addrinfo and HTTP::Client do not work on this target. Have the host fetch the data and pass it in through an imported fun (WASM.md, Networking)." %}
   end
 
   def socketpair(type : ::Socket::Type, protocol : ::Socket::Protocol) : Tuple({::Socket::Handle, ::Socket::Handle}, Bool)
-    raise NotImplementedError.new("Crystal::EventLoop::Wasi#socketpair: socket operations are not available in WASI Preview 1. Networking support will be added when Crystal targets WASI Preview 2.")
+    # Stops the build of a program that calls this, at compile time, so the
+    # boundary is heard before anything runs (WASM.md lists every boundary).
+    {% raise "wasm32-wasi has no sockets: WASI preview 1 cannot open a connection or resolve a name, so TCPSocket, TCPServer, UDPSocket, UNIXSocket, Socket::Addrinfo and HTTP::Client do not work on this target. Have the host fetch the data and pass it in through an imported fun (WASM.md, Networking)." %}
   end
 
   # NOTE: Socket evented I/O methods below also depend on Fiber.suspend

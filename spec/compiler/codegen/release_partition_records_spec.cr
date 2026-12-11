@@ -45,7 +45,8 @@ private LIST_OF_EDITS = {
 # returns the compiler. Every executable is
 # written as `<label>/program`: the linker signs an executable with its file
 # name, and executables compared byte for byte must not differ there.
-private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false, incremental = false) : Crystal::Compiler
+private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false, incremental = false,
+                                      configure : (Crystal::Compiler -> Nil)? = nil) : Crystal::Compiler
   program = File.join(directory, "program.cr")
   File.write(program, source)
   Dir.mkdir_p(File.join(directory, label))
@@ -58,6 +59,7 @@ private def build_partitioned_program(directory, label, source = PARTITION_RECOR
   compiler.debug = Crystal::Debug::None
   compiler.release_module_bitcode = module_bitcode
   compiler.incremental = incremental
+  configure.try &.call(compiler)
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, source), executable_of(directory, label))
   compiler
@@ -84,6 +86,10 @@ private def whole_module_cache_files(directory) : Array(String)
   {"_main.o3.bc", "_main.o3.hash"}.select { |name| File.exists?(File.join(program_cache_directory(directory), name)) }.to_a
 end
 
+private def cache_files_ending_with(directory, extension) : Array(String)
+  Dir.children(program_cache_directory(directory)).select(&.ends_with?(extension))
+end
+
 private def partition_record_count(directory) : Int32
   Dir.children(program_cache_directory(directory)).count(&.ends_with?(Crystal::PartitionObjectRecord::FILE_EXTENSION))
 end
@@ -93,11 +99,81 @@ private def unit_with_partitions(compiler) : Crystal::Compiler::ObjectStage::Uni
 end
 
 describe "Compiler#release_module_bitcode?" do
-  it "is off unless CRYSTAL_RELEASE_MODULE_BC=1, and is part of the build identity" do
+  it "is on for CRYSTAL_RELEASE_MODULE_BC=1 only, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+    {"", "0", "true", "yes", " 1"}.each do |value|
+      with_env("CRYSTAL_RELEASE_MODULE_BC": value) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+    end
     with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.release_module_bitcode?.should be_true }
+
     identity = with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.build_shape_identity }
-    with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.build_shape_identity.should_not eq(identity) }
+    with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.build_shape_identity.should eq(identity) }
+  end
+
+  it "keeps only partition records at two release units, the fewest that split, and keeps both on an unchanged rebuild" do
+    with_tempfile("release_partition_records_two_units") do |directory|
+      Dir.mkdir_p(directory)
+      two_units = ->(compiler : Crystal::Compiler) { compiler.release_units = 2; nil }
+      FileUtils.rm_rf(program_cache_directory(directory))
+      first = build_partitioned_program(directory, "first", configure: two_units)
+      whole_module_cache_files(directory).should be_empty
+      partition_record_count(directory).should eq(2)
+      unit_with_partitions(first).reused_partition_count.should eq(0)
+
+      unchanged = build_partitioned_program(directory, "unchanged", configure: two_units)
+      unit_with_partitions(unchanged).reused_partition_count.should eq(2)
+      whole_module_cache_files(directory).should be_empty
+      Process.capture(executable_of(directory, "unchanged")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
+  end
+
+  it "keeps the whole-module cache of a release unit that is not split into partitions, which keeps an unchanged unit" do
+    {
+      "one release unit"        => ->(compiler : Crystal::Compiler) { compiler.release_units = 1; nil },
+      "--no-release-partitions" => ->(compiler : Crystal::Compiler) { compiler.release_partitions = false; nil },
+    }.each do |shape_name, configure|
+      with_tempfile("release_partition_records_whole_#{shape_name.gsub(/\W+/, "_")}") do |directory|
+        Dir.mkdir_p(directory)
+        FileUtils.rm_rf(program_cache_directory(directory))
+        first = build_partitioned_program(directory, "first", configure: configure)
+        cache_files_ending_with(directory, ".bc").should_not be_empty
+        cache_files_ending_with(directory, ".hash").should_not be_empty
+        first.last_list_of_unit_summaries.find! { |unit| unit.original_name == "_main" }.reused_previous_compilation?.should be_false
+
+        unchanged = build_partitioned_program(directory, "unchanged", configure: configure)
+        unchanged.last_list_of_unit_summaries.find! { |unit| unit.original_name == "_main" }.reused_previous_compilation?.should be_true
+        Process.capture(executable_of(directory, "unchanged")).should eq(PARTITION_RECORDS_OUTPUT)
+      end
+    end
+  end
+
+  it "skips the link of an --incremental build whose edit kept every partition" do
+    with_tempfile("release_partition_records_incremental_link") do |directory|
+      Dir.mkdir_p(directory)
+      # A comment reworded on its own line moves no line and changes no code.
+      source = PARTITION_RECORDS_PROGRAM.sub("LOOKUP = ", "# The lookup table.\nLOOKUP = ")
+      reworded_source = source.sub("# The lookup table.", "# The table the program looks names up in.")
+      reworded_source.should_not eq(source)
+
+      FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "incremental", source, incremental: true)
+      # The first build that reaches code generation after a clean
+      # --incremental build renumbers what the clean build numbered fresh and
+      # rebuilds most partitions; the build after it is the steady state.
+      settling_source = source.sub("# The lookup table.", "# The table of lookups.")
+      build_partitioned_program(directory, "incremental", settling_source, incremental: true)
+      executable_info = File.info(executable_of(directory, "incremental"))
+      object_times = partition_object_modification_times(directory)
+
+      reworded = build_partitioned_program(directory, "incremental", reworded_source, incremental: true)
+      reworded.compilation_skipped?.should be_false
+      unit_with_partitions(reworded).reused_partition_count.should eq(4)
+      reworded.link_skipped?.should be_true
+      whole_module_cache_files(directory).should be_empty
+      partition_object_modification_times(directory).should eq(object_times)
+      File.info(executable_of(directory, "incremental")).modification_time.should eq(executable_info.modification_time)
+      Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
   end
 
   it "keeps only the partition records of a partitioned release unit, and every partition of an unchanged program" do
@@ -166,6 +242,8 @@ describe "Compiler#release_module_bitcode?" do
       reused_partition_count = unit_with_partitions(commented).reused_partition_count
       reused_partition_count.should be > 0
       reused_partition_count.should be < 4
+      # A rebuilt partition is a new object, so the program is linked again.
+      commented.link_skipped?.should be_false
       {% if flag?(:darwin) %}
         partition_objects(directory).should eq(clean_objects)
         File.read(executable_of(directory, "incremental")).should eq(File.read(executable_of(directory, "clean")))
@@ -203,21 +281,386 @@ describe "Compiler#release_module_bitcode?" do
   end
 end
 
+private def build_partitioned_program_with(directory, label, source = PARTITION_RECORDS_PROGRAM, *,
+                                           release_units = 4, n_threads = 8, release_partition_workers : Int32? = nil,
+                                           release_partition_fibers : Bool? = nil,
+                                           & : Crystal::Compiler ->) : Crystal::Compiler
+  program = File.join(directory, "program.cr")
+  File.write(program, source)
+  Dir.mkdir_p(File.join(directory, label))
+
+  compiler = Crystal::Compiler.new
+  compiler.release!
+  compiler.release_units = release_units
+  compiler.release_islands = false
+  compiler.n_threads = n_threads
+  compiler.release_partition_workers = release_partition_workers
+  compiler.release_partition_fibers = release_partition_fibers
+  compiler.debug = Crystal::Debug::None
+  yield compiler
+  ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+  compiler.compile(Crystal::Compiler::Source.new(program, source), executable_of(directory, label))
+  compiler
+end
+
+describe "Compiler#release_partition_fibers?" do
+  it "is on for CRYSTAL_RELEASE_PARTITION_FIBERS=1 only, honors the setter, and leaves the build identity as it is" do
+    with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
+    {"", "0", "true", "yes", " 1"}.each do |value|
+      with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": value) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
+    end
+    with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { Crystal::Compiler.new.release_partition_fibers?.should be_true }
+
+    with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") do
+      compiler = Crystal::Compiler.new
+      compiler.release_partition_fibers = false
+      compiler.release_partition_fibers?.should be_false
+      compiler.release_partition_fibers = nil
+      compiler.release_partition_fibers?.should be_true
+    end
+    with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) do
+      compiler = Crystal::Compiler.new
+      compiler.release_partition_fibers = true
+      compiler.release_partition_fibers?.should be_true
+      compiler.release_partition_fibers = nil
+      compiler.release_partition_fibers?.should be_false
+    end
+
+    identity = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.build_shape_identity }
+    with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { Crystal::Compiler.new.build_shape_identity.should eq(identity) }
+    compiler = Crystal::Compiler.new
+    compiler.release_partition_fibers = true
+    compiler.build_shape_identity.should eq(identity)
+  end
+end
+
 describe "Compiler release partition workers" do
   it "builds the same objects and executable on threads of their own as on fibers of the default context (CRYSTAL_RELEASE_PARTITION_FIBERS=1)" do
     with_tempfile("release_partition_workers_threads") do |directory|
       Dir.mkdir_p(directory)
-      FileUtils.rm_rf(program_cache_directory(directory))
-      threads = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { build_partitioned_program(directory, "threads") }
-      unit_with_partitions(threads).partition_count.should eq(4)
-      threads_objects = partition_objects(directory)
+      {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
+        threads_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
+        fibers_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
+        begin
+          FileUtils.rm_rf(program_cache_directory(directory))
+          threads = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) do
+            build_partitioned_program_with(directory, "threads") do |compiler|
+              compiler.release_partition_thread_pool = threads_pool
+            end
+          end
+          unit_with_partitions(threads).partition_count.should eq(4)
+          threads_pool.thread_count.should eq(4)
+          threads_pool.outstanding_job_count.should eq(0)
+          threads_objects = partition_objects(directory)
+          threads_times = partition_object_modification_times(directory)
 
-      FileUtils.rm_rf(program_cache_directory(directory))
-      fibers = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { build_partitioned_program(directory, "fibers") }
-      unit_with_partitions(fibers).partition_count.should eq(4)
-      partition_objects(directory).should eq(threads_objects)
-      File.read(executable_of(directory, "fibers")).should eq(File.read(executable_of(directory, "threads")))
-      Process.capture(executable_of(directory, "threads")).should eq(PARTITION_RECORDS_OUTPUT)
+          # Flipping to fibers keeps every partition record and object on an unchanged build.
+          reused_on_fibers = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") do
+            build_partitioned_program_with(directory, "fibers_reused") do |compiler|
+              compiler.release_partition_thread_pool = fibers_pool
+            end
+          end
+          unit_with_partitions(reused_on_fibers).reused_partition_count.should eq(4)
+          partition_object_modification_times(directory).should eq(threads_times)
+          fibers_pool.thread_count.should eq(0)
+
+          FileUtils.rm_rf(program_cache_directory(directory))
+          fibers = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") do
+            build_partitioned_program_with(directory, "fibers") do |compiler|
+              compiler.release_partition_thread_pool = fibers_pool
+            end
+          end
+          unit_with_partitions(fibers).partition_count.should eq(4)
+          fibers_pool.thread_count.should eq(0)
+          partition_objects(directory).should eq(threads_objects)
+          File.read(executable_of(directory, "fibers")).should eq(File.read(executable_of(directory, "threads")))
+          Process.capture(executable_of(directory, "threads")).should eq(PARTITION_RECORDS_OUTPUT)
+        ensure
+          threads_pool.close
+          fibers_pool.close
+        end
+      {% else %}
+        FileUtils.rm_rf(program_cache_directory(directory))
+        threads = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { build_partitioned_program(directory, "threads") }
+        unit_with_partitions(threads).partition_count.should eq(4)
+        threads_objects = partition_objects(directory)
+
+        FileUtils.rm_rf(program_cache_directory(directory))
+        fibers = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { build_partitioned_program(directory, "fibers") }
+        unit_with_partitions(fibers).partition_count.should eq(4)
+        partition_objects(directory).should eq(threads_objects)
+        File.read(executable_of(directory, "fibers")).should eq(File.read(executable_of(directory, "threads")))
+        Process.capture(executable_of(directory, "threads")).should eq(PARTITION_RECORDS_OUTPUT)
+      {% end %}
     end
   end
+
+  {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
+    describe Crystal::Compiler::ReleasePartitionThreadPool do
+      it "rejects caps below 1 and enforces one under the cap, at the cap, and one over the cap" do
+        expect_raises(ArgumentError, "at least 1") { Crystal::Compiler::ReleasePartitionThreadPool.new(0) }
+        expect_raises(ArgumentError, "at least 1") { Crystal::Compiler::ReleasePartitionThreadPool.new(-1) }
+
+        # Smallest valid cap: 1.
+        small_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
+        begin
+          started = Channel(Bool).new(1)
+          release = Channel(Nil).new(1)
+          workers = WaitGroup.new
+          small_pool.run(workers) do
+            started.send(Fiber::ExecutionContext.current.is_a?(Fiber::ExecutionContext::Isolated))
+            release.receive
+          end
+          started.receive.should be_true
+          small_pool.thread_count.should eq(1)
+          small_pool.outstanding_job_count.should eq(1)
+
+          expect_raises(Crystal::Compiler::ReleasePartitionThreadPool::CapacityExceededError, "cap of 1") do
+            small_pool.run(workers) { }
+          end
+          small_pool.thread_count.should eq(1)
+          small_pool.outstanding_job_count.should eq(1)
+
+          release.send(nil)
+          workers.wait
+          small_pool.outstanding_job_count.should eq(0)
+        ensure
+          small_pool.close
+        end
+
+        # Cap of 3: one under (2), at the cap (3), and one over (4, refused).
+        pool = Crystal::Compiler::ReleasePartitionThreadPool.new(3)
+        begin
+          # One under the cap: 2 concurrent jobs.
+          started = Channel(Bool).new(3)
+          release = Channel(Nil).new(3)
+          workers = WaitGroup.new
+          2.times do
+            pool.run(workers) do
+              started.send(Fiber::ExecutionContext.current.is_a?(Fiber::ExecutionContext::Isolated))
+              release.receive
+            end
+          end
+          2.times { started.receive.should be_true }
+          pool.thread_count.should eq(2)
+          pool.outstanding_job_count.should eq(2)
+          2.times { release.send(nil) }
+          workers.wait
+          pool.outstanding_job_count.should eq(0)
+          pool.thread_count.should eq(2)
+
+          # At the cap (3 concurrent jobs) and one over (4th refused).
+          workers = WaitGroup.new
+          3.times do
+            pool.run(workers) do
+              started.send(Fiber::ExecutionContext.current.is_a?(Fiber::ExecutionContext::Isolated))
+              release.receive
+            end
+          end
+          3.times { started.receive.should be_true }
+          pool.thread_count.should eq(3)
+          pool.outstanding_job_count.should eq(3)
+
+          expect_raises(Crystal::Compiler::ReleasePartitionThreadPool::CapacityExceededError, "cap of 3") do
+            pool.run(workers) { }
+          end
+          pool.thread_count.should eq(3)
+          pool.outstanding_job_count.should eq(3)
+
+          3.times { release.send(nil) }
+          workers.wait
+          pool.outstanding_job_count.should eq(0)
+          pool.thread_count.should eq(3)
+
+          # Pool remains usable and reuses an idle thread after a refusal.
+          ran = Channel(Bool).new(1)
+          followup = WaitGroup.new
+          pool.run(followup) { ran.send(true) }
+          ran.receive.should be_true
+          followup.wait
+          pool.thread_count.should eq(3)
+          pool.outstanding_job_count.should eq(0)
+        ensure
+          pool.close
+        end
+      end
+
+      it "sizes threads by --threads and @partition_worker_count, reuses them across builds, keeps extra threads idle, and honors the pool cap" do
+        with_tempfile("release_partition_pool_sizing") do |directory|
+          Dir.mkdir_p(directory)
+          pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
+          workers_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4)
+          capped_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(2)
+          begin
+            # Smallest partitioned count (2): starts 2 threads and reuses them on a second build.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            two_first = build_partitioned_program_with(directory, "two_first", release_units: 2, n_threads: 8, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            unit_with_partitions(two_first).partition_count.should eq(2)
+            unit_with_partitions(two_first).partition_worker_count.should eq(2)
+            pool.thread_count.should eq(2)
+            pool.outstanding_job_count.should eq(0)
+            Process.capture(executable_of(directory, "two_first")).should eq(PARTITION_RECORDS_OUTPUT)
+
+            FileUtils.rm_rf(program_cache_directory(directory))
+            build_partitioned_program_with(directory, "two_second", release_units: 2, n_threads: 8, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            pool.thread_count.should eq(2)
+            pool.outstanding_job_count.should eq(0)
+
+            # Four partitions with --threads 2: stays at 2 threads, never 4.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            four_on_two = build_partitioned_program_with(directory, "four_on_two", release_units: 4, n_threads: 2, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            unit_with_partitions(four_on_two).partition_count.should eq(4)
+            unit_with_partitions(four_on_two).partition_worker_count.should eq(2)
+            pool.thread_count.should eq(2)
+            objects_on_two = partition_objects(directory)
+            Process.capture(executable_of(directory, "four_on_two")).should eq(PARTITION_RECORDS_OUTPUT)
+
+            # Four partitions with --threads 8: grows pool from 2 to 4 and matches objects.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            four_on_eight = build_partitioned_program_with(directory, "four_on_eight", release_units: 4, n_threads: 8, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            unit_with_partitions(four_on_eight).partition_worker_count.should eq(4)
+            pool.thread_count.should eq(4)
+            partition_objects(directory).should eq(objects_on_two)
+
+            # A later build needing fewer threads reuses 2 while the extra 2 sit idle.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            later_two = build_partitioned_program_with(directory, "later_two", release_units: 4, n_threads: 2, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            unit_with_partitions(later_two).partition_worker_count.should eq(2)
+            pool.thread_count.should eq(4)
+            pool.outstanding_job_count.should eq(0)
+
+            # --release-partition-workers also sizes the pool.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            explicit_workers = build_partitioned_program_with(directory, "explicit_workers", release_units: 4, n_threads: 8, release_partition_workers: 2, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = workers_pool
+            end
+            unit_with_partitions(explicit_workers).partition_worker_count.should eq(2)
+            workers_pool.thread_count.should eq(2)
+            workers_pool.outstanding_job_count.should eq(0)
+
+            # A pool cap smaller than @partition_worker_count clamps the build's workers to the cap.
+            FileUtils.rm_rf(program_cache_directory(directory))
+            capped = build_partitioned_program_with(directory, "capped", release_units: 4, n_threads: 8, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = capped_pool
+            end
+            unit_with_partitions(capped).partition_worker_count.should eq(2)
+            capped_pool.thread_count.should eq(2)
+            capped_pool.outstanding_job_count.should eq(0)
+            partition_objects(directory).should eq(objects_on_two)
+
+            # The shared process-wide pool reuses threads across two builds in one process.
+            shared_pool = Crystal::Compiler::ReleasePartitionThreadPool.shared
+            FileUtils.rm_rf(program_cache_directory(directory))
+            build_partitioned_program_with(directory, "shared_first", release_units: 4, n_threads: 4, release_partition_fibers: false) { }
+            shared_count_after_first = shared_pool.thread_count
+            shared_count_after_first.should be >= 4
+            shared_count_after_first.should be <= Crystal::Compiler::ReleasePartitionThreadPool::MAXIMUM_THREAD_COUNT
+
+            FileUtils.rm_rf(program_cache_directory(directory))
+            build_partitioned_program_with(directory, "shared_second", release_units: 4, n_threads: 4, release_partition_fibers: false) { }
+            shared_pool.thread_count.should eq(shared_count_after_first)
+            shared_pool.outstanding_job_count.should eq(0)
+          ensure
+            pool.close
+            workers_pool.close
+            capped_pool.close
+          end
+        end
+      end
+
+      it "does not inflate counters or wedge live workers when thread creation raises partway through a wave" do
+        # Pool level: 2 threads start, 3rd raises.
+        started_threads = 0
+        unit_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4) do |name, body|
+          started_threads += 1
+          raise RuntimeError.new("simulated thread creation failure") if started_threads >= 3
+          Fiber::ExecutionContext::Isolated.new(name, &body)
+          nil
+        end
+        begin
+          started = Channel(Nil).new(2)
+          release = Channel(Nil).new(2)
+          workers = WaitGroup.new
+          2.times do
+            unit_pool.run(workers) do
+              started.send(nil)
+              release.receive
+            end
+          end
+          2.times { started.receive }
+          unit_pool.thread_count.should eq(2)
+          unit_pool.outstanding_job_count.should eq(2)
+
+          expect_raises(RuntimeError, "simulated thread creation failure") do
+            unit_pool.run(workers) { }
+          end
+          unit_pool.thread_count.should eq(2)
+          unit_pool.outstanding_job_count.should eq(2)
+
+          2.times { release.send(nil) }
+          workers.wait
+          unit_pool.thread_count.should eq(2)
+          unit_pool.outstanding_job_count.should eq(0)
+
+          # Surviving 2 threads still accept and finish jobs without wedging.
+          followup = WaitGroup.new
+          completed = Channel(Int32).new(2)
+          2.times do |index|
+            unit_pool.run(followup) { completed.send(index) }
+          end
+          followup.wait
+          [completed.receive, completed.receive].sort.should eq([0, 1])
+          unit_pool.thread_count.should eq(2)
+          unit_pool.outstanding_job_count.should eq(0)
+        ensure
+          unit_pool.close
+        end
+
+        # Compiler level: starting the 3rd worker of a 4-partition build raises;
+        # already-started Wave 1 workers drain cleanly before plan/partition
+        # disposal, and a subsequent 2-thread build reuses the 2 surviving threads.
+        with_tempfile("release_partition_pool_partial_start_failure") do |directory|
+          Dir.mkdir_p(directory)
+          compiler_starts = 0
+          compiler_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4) do |name, body|
+            compiler_starts += 1
+            raise RuntimeError.new("simulated partition thread failure") if compiler_starts >= 3
+            Fiber::ExecutionContext::Isolated.new(name, &body)
+            nil
+          end
+          begin
+            FileUtils.rm_rf(program_cache_directory(directory))
+            expect_raises(RuntimeError, "simulated partition thread failure") do
+              build_partitioned_program_with(directory, "failed", release_units: 4, n_threads: 4, release_partition_fibers: false) do |compiler|
+                compiler.release_partition_thread_pool = compiler_pool
+              end
+            end
+            compiler_pool.thread_count.should eq(2)
+            compiler_pool.outstanding_job_count.should eq(0)
+
+            FileUtils.rm_rf(program_cache_directory(directory))
+            recovered = build_partitioned_program_with(directory, "recovered", release_units: 4, n_threads: 2, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = compiler_pool
+            end
+            unit_with_partitions(recovered).partition_worker_count.should eq(2)
+            compiler_pool.thread_count.should eq(2)
+            compiler_pool.outstanding_job_count.should eq(0)
+            Process.capture(executable_of(directory, "recovered")).should eq(PARTITION_RECORDS_OUTPUT)
+          ensure
+            compiler_pool.close
+          end
+        end
+      end
+    end
+  {% end %}
 end
