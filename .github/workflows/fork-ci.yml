@@ -305,6 +305,9 @@ jobs:
           echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
           "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
           mkdir -p .ci/spec-coverage
+          # The checkout as the spec binary sees it in the build image, so
+          # spec-slice-coverage compares the slices' files relative to it.
+          echo /mnt > .ci/spec-coverage/checkout-root
           # The whole suite, listed without running it, for spec-slice-coverage.
           "$RUNNER_TEMP/in-image" '.build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null'
           # Standard input is empty, as on a runner without a terminal.
@@ -755,6 +758,9 @@ jobs:
           echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' CRYSTAL_PATH=\"lib:\$PWD/src\" make compiler_spec order=$spec_seed"
           make .build/compiler_spec
           mkdir -p .ci/spec-coverage
+          # Each Studio slot checks out in its own folder, so spec-slice-coverage
+          # compares the slices' files relative to this checkout.
+          pwd -P > .ci/spec-coverage/checkout-root
           # The whole suite, listed without running it, for spec-slice-coverage.
           CRYSTAL_PATH="lib:$PWD/src" .build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null
           SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec order="$spec_seed" junit_output=.ci/spec-coverage/examples-run.xml < /dev/null

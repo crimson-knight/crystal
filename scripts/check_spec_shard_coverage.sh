@@ -8,8 +8,15 @@
 #
 #   all-examples.xml   the whole suite, listed with --dry-run and no SPEC_SPLIT
 #   examples-run.xml   the examples the slice really ran (--junit_output)
+#   checkout-root      one line: the absolute path of the checkout as the
+#                      spec binary saw it (/mnt in the Linux build image, the
+#                      job's working folder on macOS)
 #
-# An example is named by its file, line, class name and description. The
+# An example is named by its file, line, class name and description. The file
+# is made relative to the slice's checkout root first, so slices checked out
+# at different paths (each Mac Studio runner slot has its own folder) compare
+# equal when they ran the same suite; a file outside the checkout root keeps
+# its absolute path. The
 # check fails when the slices' whole-suite lists differ from one another, when
 # an example of the suite ran in no slice, when an example ran more times
 # than the suite holds it (in two slices, for instance), or when the suite
@@ -41,20 +48,24 @@ work_directory="$(mktemp -d "${TMPDIR:-/tmp}/spec-shard-coverage.XXXXXX")"
 readonly work_directory
 trap 'rm -rf "${work_directory}"' EXIT
 
-# extract_examples REPORT OUTPUT
+# extract_examples REPORT CHECKOUT_ROOT OUTPUT
 #
 # Writes one line per <testcase> of REPORT to OUTPUT, sorted, as
-# "file:line classname description". The JUnit formatter writes each testcase
+# "file:line classname description", with file relative to CHECKOUT_ROOT. The JUnit formatter writes each testcase
 # on one line and escapes control characters in descriptions, so a line count
 # that differs from the testcase count means the report is malformed.
 extract_examples() {
-  local report="$1" output="$2"
+  local report="$1" checkout_root="$2" output="$3"
   if [ ! -s "${report}" ]; then
     echo "::error::${label}: report ${report} is missing or empty; its slice did not finish" >&2
     exit 2
   fi
   sed -n 's/^ *<testcase file="\([^"]*\)" classname="\([^"]*\)" name="\([^"]*\)" line="\([0-9]*\)".*/\1:\4 \2 \3/p' \
-    "${report}" | LC_ALL=C sort >"${output}"
+    "${report}" |
+    awk -v prefix="${checkout_root%/}/" '
+      index($0, prefix) == 1 { print substr($0, length(prefix) + 1); next }
+      { print }
+    ' | LC_ALL=C sort >"${output}"
   local testcase_count line_count
   testcase_count="$(grep -c '<testcase ' "${report}" || true)"
   line_count="$(wc -l <"${output}" | tr -d ' ')"
@@ -62,6 +73,24 @@ extract_examples() {
     echo "::error::${label}: ${report} has ${testcase_count} testcases but ${line_count} could be read" >&2
     exit 2
   fi
+}
+
+# read_checkout_root SLICE_DIRECTORY
+#
+# Prints the slice's checkout root: one absolute path, the only line of its
+# checkout-root file.
+read_checkout_root() {
+  local root_file="$1/checkout-root" checkout_root
+  if [ ! -s "${root_file}" ]; then
+    echo "::error::${label}: ${root_file} is missing or empty; its slice did not record where it was checked out" >&2
+    exit 2
+  fi
+  checkout_root="$(cat "${root_file}")"
+  if [ "$(wc -l <"${root_file}" | tr -d ' ')" -gt 1 ] || [[ "${checkout_root}" != /* ]] || [ "${checkout_root}" = / ]; then
+    echo "::error::${label}: ${root_file} holds '${checkout_root}', not one absolute path below /" >&2
+    exit 2
+  fi
+  echo "${checkout_root}"
 }
 
 readonly all_examples="${work_directory}/all-examples"
@@ -73,8 +102,9 @@ for slice_directory in "${list_of_slice_directories[@]}"; do
   slice_number=$((slice_number + 1))
   slice_all_examples="${work_directory}/slice-${slice_number}-all-examples"
   slice_examples_run="${work_directory}/slice-${slice_number}-examples-run"
-  extract_examples "${slice_directory}/all-examples.xml" "${slice_all_examples}"
-  extract_examples "${slice_directory}/examples-run.xml" "${slice_examples_run}"
+  slice_checkout_root="$(read_checkout_root "${slice_directory}")"
+  extract_examples "${slice_directory}/all-examples.xml" "${slice_checkout_root}" "${slice_all_examples}"
+  extract_examples "${slice_directory}/examples-run.xml" "${slice_checkout_root}" "${slice_examples_run}"
   echo "${label}: ${slice_directory} ran $(wc -l <"${slice_examples_run}" | tr -d ' ') examples"
 
   if [ "${slice_number}" = 1 ]; then
