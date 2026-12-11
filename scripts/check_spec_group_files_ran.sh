@@ -11,14 +11,14 @@
 # JUnit reports of the same binary, the `--dry-run` list and the run, and
 # requires, for every spec file the group was built from:
 #
-# - at least one example in the list, and the same number run, pending
-#   examples not counted as run unless their file is allowed to have them;
+# - at least one example in the list, and the same number run, a pending
+#   example not counted as run unless it is allowed to be pending;
 # - none at all for a file that skips this platform on purpose
 #   (`{% skip_file %}`), and every such file to be one of the group's files.
 #
 # Usage:
 #
-#   SPEC_FILES_SKIPPED_HERE="..." SPEC_FILES_ALLOWED_PENDING="..." \
+#   SPEC_FILES_SKIPPED_HERE="..." SPEC_EXAMPLES_ALLOWED_PENDING="..." \
 #     scripts/check_spec_group_files_ran.sh LISTED_REPORT RUN_REPORT SPEC_FILE...
 #
 #   LISTED_REPORT              the report of `--dry-run --junit_output`
@@ -27,9 +27,10 @@
 #                              build was given it (relative to the checkout)
 #   SPEC_FILES_SKIPPED_HERE    the group's spec files that skip this platform,
 #                              separated by spaces (may be empty)
-#   SPEC_FILES_ALLOWED_PENDING the group's spec files whose pending examples
-#                              count as run, separated by spaces (may be
-#                              empty)
+#   SPEC_EXAMPLES_ALLOWED_PENDING
+#                              the examples that may be pending here (a tool
+#                              the runner lacks), as SPEC_FILE:LINE of their
+#                              `it`, separated by spaces (may be empty)
 #
 # Exit status: 0 when every spec file ran as expected, 1 when one did not (or
 # a list names a file outside the group), 2 when a report is missing or holds
@@ -46,11 +47,11 @@ readonly listed_report="$1" run_report="$2"
 shift 2
 readonly list_of_group_files=("$@")
 readonly list_of_skipped_files=" ${SPEC_FILES_SKIPPED_HERE:-} "
-readonly list_of_files_allowed_pending=" ${SPEC_FILES_ALLOWED_PENDING:-} "
 
-# examples_of REPORT prints one line per example of REPORT: its file, a tab,
-# and "pending" or "ran". The JUnit formatter writes each <testcase> on one
-# line, and a pending one's <skipped/> on the line after it.
+# examples_of REPORT prints one line per example of REPORT: its file, its
+# line and "pending" or "ran", separated by tabs. The JUnit formatter writes
+# each <testcase> on one line, and a pending one's <skipped/> on the line
+# after it.
 examples_of() {
   local report="$1"
   if [ ! -f "${report}" ]; then
@@ -59,12 +60,15 @@ examples_of() {
   fi
   local list_of_examples
   list_of_examples="$(awk '
-    function flush() { if (file != "") print file "\t" state; file = "" }
+    function flush() { if (file != "") print file "\t" line "\t" state; file = "" }
     /<testcase file="/ {
       flush()
       file = $0
       sub(/.*<testcase file="/, "", file)
       sub(/".*/, "", file)
+      line = $0
+      sub(/.* line="/, "", line)
+      sub(/".*/, "", line)
       state = "ran"
       next
     }
@@ -85,10 +89,14 @@ readonly run_examples
 
 # count_examples_of SPEC_FILE EXAMPLES [STATE] prints how many of EXAMPLES come
 # from SPEC_FILE (their path is SPEC_FILE or ends in /SPEC_FILE), only those
-# in STATE when it is given.
+# in STATE when it is given. STATE "allowed" counts the pending examples that
+# SPEC_EXAMPLES_ALLOWED_PENDING names.
 count_examples_of() {
-  awk -F '\t' -v spec_file="$1" -v state="${3:-}" '
-    ($1 == spec_file || substr($1, length($1) - length(spec_file)) == "/" spec_file) && (state == "" || $2 == state) { count++ }
+  awk -F '\t' -v spec_file="$1" -v state="${3:-}" -v allowed=" ${SPEC_EXAMPLES_ALLOWED_PENDING:-} " '
+    ($1 == spec_file || substr($1, length($1) - length(spec_file)) == "/" spec_file) {
+      if (state == "" || $3 == state) count++
+      else if (state == "allowed" && $3 == "pending" && index(allowed, " " spec_file ":" $2 " ") > 0) count++
+    }
     END { print count + 0 }
   ' <<<"$2"
 }
@@ -109,9 +117,8 @@ for spec_file in "${list_of_group_files[@]}"; do
   listed_count="$(count_examples_of "${spec_file}" "${listed_examples}")"
   ran_count="$(count_examples_of "${spec_file}" "${run_examples}" ran)"
   pending_count="$(count_examples_of "${spec_file}" "${run_examples}" pending)"
-  case "${list_of_files_allowed_pending}" in
-    *" ${spec_file} "*) ran_count=$((ran_count + pending_count)) ;;
-  esac
+  allowed_pending_count="$(count_examples_of "${spec_file}" "${run_examples}" allowed)"
+  ran_count=$((ran_count + allowed_pending_count))
   case "${list_of_skipped_files}" in
     *" ${spec_file} "*)
       if [ "${listed_count}" != 0 ] || [ "${ran_count}" != 0 ] || [ "${pending_count}" != 0 ]; then

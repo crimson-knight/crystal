@@ -11,7 +11,8 @@
 #   the only examples are of a file with a longer name        fail
 #   a file ran one example fewer than listed                  fail, with both counts
 #   a file's example is pending                               fail
-#   a file's example is pending, and its file is allowed      pass
+#   a file's example is pending, and it is allowed            pass
+#   a file's example is pending, another one is allowed       fail
 #   a file that skips this platform has none                  pass
 #   a file that skips this platform has one                   fail, naming the file
 #   the skip list names a file outside the group              fail, naming the file
@@ -67,7 +68,7 @@ expect_check() {
   shift 5
   case_count=$((case_count + 1))
   local output status=0
-  output="$(SPEC_FILES_SKIPPED_HERE="${skipped_files}" SPEC_FILES_ALLOWED_PENDING="${allowed_pending}" "${CHECK}" "$@" 2>&1)" || status=$?
+  output="$(SPEC_FILES_SKIPPED_HERE="${skipped_files}" SPEC_EXAMPLES_ALLOWED_PENDING="${allowed_pending}" "${CHECK}" "$@" 2>&1)" || status=$?
   if [ "${status}" != "${expected_status}" ]; then
     echo "FAIL: ${description}: exit status ${status}, expected ${expected_status}"
     echo "${output}" | sed 's/^/    /'
@@ -109,7 +110,10 @@ run_pending="$(write_report run-pending "${a}" "pending:${a}" "${b}")"
 expect_check 1 "a file's example is pending" "spec/a_spec.cr: 1 of its 2 examples ran (1 pending)" "" "" \
   "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
 
-expect_check 0 "a file's example is pending, and its file is allowed" "spec/a_spec.cr: 2 of 2 examples ran" "" "spec/a_spec.cr" \
+expect_check 0 "a file's example is pending, and it is allowed" "spec/a_spec.cr: 2 of 2 examples ran" "" "spec/a_spec.cr:2" \
+  "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
+
+expect_check 1 "a file's example is pending, another one is allowed" "spec/a_spec.cr: 1 of its 2 examples ran (1 pending)" "" "spec/a_spec.cr:1 spec/sub/b_spec.cr:2" \
   "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
 
 expect_check 0 "a file that skips this platform has none" "spec/linux_only_spec.cr: skips this platform" "spec/linux_only_spec.cr" "" \
