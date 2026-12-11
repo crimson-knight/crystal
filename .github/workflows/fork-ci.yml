@@ -31,6 +31,16 @@ name: Fork CI
 # standard library specs, so the lowering used before LLVM 19 runs on every
 # pull request.
 #
+# The macOS jobs run on our own runner on the Mac Studio (labels self-hosted,
+# macOS, ARM64, crimson-studio-macos) for code from crimson-knight/crystal
+# itself, and on GitHub's macos-26 for everything else, pull requests from
+# outside forks included. The macos-runner job makes that choice with
+# scripts/choose_macos_runner.sh after testing it, and the repository variable
+# FORK_CI_MACOS_RUNNER=hosted sends every macOS job back to GitHub's runners.
+# The steps are the same on both runners. When the Studio is down, set that
+# variable and rerun the run's failed and cancelled jobs, macos-runner
+# included (the script's header says more).
+#
 # The spec-slice-coverage job proves the compiler-NofM slices of each
 # platform ran every example of the suite exactly once: each slice lists the
 # whole suite (--dry-run) and the examples it ran (JUnit reports), and the job
@@ -43,8 +53,8 @@ name: Fork CI
 # run is red from the Linux failure. The macOS compiler slices
 # (macos-compiler) also run on a pull request only when it changes native
 # bindings: the macos-compiler-slices job decides from NATIVE_BINDING_PATHS
-# below and from the changed files' C library declarations and platform
-# branches, and spec-slice-coverage requires macOS slices exactly when the
+# below and from the changed files' C library declarations and operating
+# system branches, and spec-slice-coverage requires macOS slices exactly when the
 # decision is run and Linux passed. Every push to incremental-compilation
 # and every workflow_dispatch runs the slices, so each merged change gets the
 # full macOS run as it lands.
@@ -109,13 +119,27 @@ env:
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
+  # Spec files of the incremental group that skip macOS with
+  # `{% skip_file %}` (the release group has none). Every other file of a
+  # group must run every example its spec binary lists, on every platform
+  # (scripts/check_spec_group_files_ran.sh); a file listed here must have no
+  # example on macOS and must be one of the group's files.
+  INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
+    spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
+  # Examples of the release group that may be pending in the Linux build
+  # image, one per line as "SPEC_FILE: FULL NAME" (the name the JUnit report
+  # gives): the image has no mold, so the release_units order example for
+  # mold is pending there. Its lld and bfd siblings, which share its line,
+  # must still run.
+  RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
+    spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
   # The native bindings: code that differs by platform or talks to C or the
   # operating system, where macOS can break while Linux passes. A pull
   # request runs the macOS compiler slices only when it changes one of these
-  # files, or a src/ Crystal file that declares a C library or a C-ABI entry
-  # point (`lib`, `@[Link`, `@[CallConvention`, `fun`, `asm(`) or branches on
-  # a platform macOS shares (`flag?(:darwin)`, :macos, :apple, :bsd, :unix,
-  # `has_flag?("darwin")`, `.macos?`, `.apple?`);
+  # files, or a src/ Crystal file macOS arm64 compiles that declares a C
+  # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
+  # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`);
   # scripts/choose_macos_compiler_slices.sh finds those itself.
   # Pure standard library and compiler semantic changes skip them; Linux
   # runs every slice on every pull request, and the push runs macOS.
@@ -325,11 +349,16 @@ jobs:
         # amber-lsp builds src/docs_main.cr for its standard library lookup.
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 45
         env:
           SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ matrix.part == 'release' && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
         run: |
           set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
           shopt -s nullglob
@@ -355,7 +384,12 @@ jobs:
           "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
           # Standard input is empty, as on a runner without a terminal: the specs'
           # compilers, build servers and programs never read the terminal.
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose < /dev/null"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null"
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -372,6 +406,9 @@ jobs:
           echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
           "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
           mkdir -p .ci/spec-coverage
+          # The checkout as the spec binary sees it in the build image, so
+          # spec-slice-coverage compares the slices' files relative to it.
+          echo /mnt > .ci/spec-coverage/checkout-root
           # The whole suite, listed without running it, for spec-slice-coverage.
           "$RUNNER_TEMP/in-image" '.build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null'
           # Standard input is empty, as on a runner without a terminal.
@@ -584,11 +621,42 @@ jobs:
           "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
           "$RUNNER_TEMP/in-image" '.build/simd_std_spec --verbose < /dev/null'
 
+  macos-runner:
+    name: Choose the macOS runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      runs-on: ${{ steps.choose.outputs.runs-on }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_macos_runner_test.sh
+
+      - name: Choose the runner for this event
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_MACOS_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          echo "runs-on=$(scripts/choose_macos_runner.sh)" >> "$GITHUB_OUTPUT"
+
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
     # Linux first: no Apple hardware for a change that fails on Linux.
-    needs: [linux, wasm32-simd, llvm15-simd]
-    runs-on: macos-26
+    needs: [linux, wasm32-simd, llvm15-simd, macos-runner]
+    # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
+    runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -606,8 +674,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the bootstrap compiler and LLVM, verified by sha256
+      - name: Install the bootstrap compiler, LLVM and OpenSSL, verified by sha256
         # Crystal 1.20.0-1 and Homebrew's llvm@21 are what the tap builds with.
+        # openssl@3 (with its ca-certificates) and pkgconf are what the
+        # standard library specs link against: Crystal's OpenSSL bindings ask
+        # pkg-config for the library's version, and openssl@3 is keg-only, so
+        # PKG_CONFIG_PATH points at its keg.
         # Each Homebrew bottle below is downloaded from GHCR by its pinned
         # sha256, checked against that sha256, and poured from the file, in the
         # order listed (dependencies first). The runner image's own formula
@@ -615,8 +687,9 @@ jobs:
         # change what is installed: the list moves only when this file does.
         # The ghcr.io blob for a bottle is the bottle's sha256, the same value
         # the formula's bottle block in Homebrew/homebrew-core holds.
-        # The dependency check reads llvm@21's install receipt, which comes from
-        # the checked bottle, so no formula code from outside the pins is read.
+        # The dependency check reads each poured keg's install receipt, which
+        # comes from the checked bottle, so no formula code from outside the
+        # pins is read.
         env:
           # Homebrew never taps or updates homebrew/core here: auto-update is
           # off, and the API mode stays on, because with the API off the first
@@ -625,12 +698,16 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           HOMEBREW_NO_ENV_HINTS: 1
-          # name, version_revision, arm64_tahoe bottle sha256
+          # name, version_revision, bottle tag (arm64_tahoe, or all for a
+          # bottle that serves every platform), bottle sha256
           HOMEBREW_BOTTLE_PINS: |-
-            lz4 1.11.1_0 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d
-            xz 5.8.5_0 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a
-            zstd 1.6.0_0 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
-            llvm@21 21.1.8_1 aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+            lz4 1.11.1_0 arm64_tahoe 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d
+            xz 5.8.5_0 arm64_tahoe 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a
+            zstd 1.6.0_0 arm64_tahoe 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
+            llvm@21 21.1.8_1 arm64_tahoe aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+            ca-certificates 2026-12-03_0 all e1aab6afe1de59785c1f8ae904b26146abab439ff21954bc3bca35002c5b2eac
+            openssl@3 3.5.10_0 arm64_tahoe 1fed5d2f0cda8d96635396c25ef1e277ec4c8adac3f452d1b0d0eea460280e8b
+            pkgconf 3.0.11_0 arm64_tahoe 84d9b76f2382bca438590bb86a0e1d464147ec70d0bc9a20c25b665c29535aa3
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/bottles"
@@ -643,10 +720,10 @@ jobs:
           echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
           core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
           core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
-          while read -r formula pinned_version bottle_sha256; do
+          while read -r formula pinned_version bottle_tag bottle_sha256; do
             bottle_version="${pinned_version%_0}"
             ghcr_repository="${formula//@//}"
-            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.arm64_tahoe.bottle.tar.gz"
+            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
             curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
               "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
             echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
@@ -672,21 +749,27 @@ jobs:
             exit 1
           fi
 
-          # The runtime dependencies recorded in the poured llvm@21 keg's
-          # receipt, which comes from the checked bottle, are exactly the
-          # other formulae on the list.
-          list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix llvm@21)/INSTALL_RECEIPT.json" | sort)"
-          list_of_pinned_dependencies="$(grep -v '^llvm@21 ' <<< "$HOMEBREW_BOTTLE_PINS" | cut -d' ' -f1 | sort)"
-          echo "llvm@21 receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
-          if [ "$list_of_dependencies" != "$list_of_pinned_dependencies" ]; then
-            echo "::error::llvm@21 dependencies differ from the pinned list"
-            diff <(echo "$list_of_pinned_dependencies") <(echo "$list_of_dependencies") || true
-            exit 1
-          fi
+          # Every runtime dependency recorded in a poured keg's receipt, which
+          # comes from the checked bottle, is on the pinned list, so every
+          # library a keg loads was poured from a checked file too.
+          list_of_pinned_formulae="$(cut -d' ' -f1 <<< "$HOMEBREW_BOTTLE_PINS" | sort)"
+          while read -r formula _; do
+            list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix "$formula")/INSTALL_RECEIPT.json" | sort)"
+            echo "$formula receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
+            list_of_unpinned_dependencies="$(comm -23 <(echo "$list_of_dependencies" | grep .) <(echo "$list_of_pinned_formulae") || true)"
+            if [ -n "$list_of_unpinned_dependencies" ]; then
+              echo "::error::$formula depends on formulae that are not pinned: ${list_of_unpinned_dependencies//$'\n'/ }"
+              exit 1
+            fi
+          done <<< "$HOMEBREW_BOTTLE_PINS"
 
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
-          echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "$GITHUB_ENV"
-          echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
+          {
+            echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config"
+            echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib"
+            echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" pkg-config --modversion libssl
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
       - name: Build the compiler from this branch
@@ -741,11 +824,16 @@ jobs:
             exit 1
           fi
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 50
         env:
           SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
         run: |
           set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
           shopt -s nullglob
@@ -771,7 +859,12 @@ jobs:
           bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
           # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
           # the specs that run .build/crystal themselves.
-          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose < /dev/null
+          .build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -787,6 +880,9 @@ jobs:
           echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' CRYSTAL_PATH=\"lib:\$PWD/src\" make compiler_spec order=$spec_seed"
           make .build/compiler_spec
           mkdir -p .ci/spec-coverage
+          # Each Studio slot checks out in its own folder, so spec-slice-coverage
+          # compares the slices' files relative to this checkout.
+          pwd -P > .ci/spec-coverage/checkout-root
           # The whole suite, listed without running it, for spec-slice-coverage.
           CRYSTAL_PATH="lib:$PWD/src" .build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null
           SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec order="$spec_seed" junit_output=.ci/spec-coverage/examples-run.xml < /dev/null
@@ -838,9 +934,10 @@ jobs:
     # changes native bindings; macos-compiler-slices decides. With no status
     # function in `if`, a failed or cancelled Linux job skips them.
     name: macOS arm64 compiler slices
-    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices]
+    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos-runner]
     if: needs.macos-compiler-slices.outputs.decision == 'run'
-    runs-on: macos-26
+    # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
+    runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false

@@ -14,20 +14,30 @@
 #
 #   - it matches a pattern of NATIVE_BINDING_PATHS, the workflow's documented
 #     list; or
-#   - it is a Crystal file under src/ (outside the Windows and WASI system
-#     code) that, at the merge base or at the head, either:
-#       - has a line, outside a comment, that declares a C library or a
-#         C-ABI entry point: a `lib Name` or `lib {{...}}` line (a one-line
-#         lib included), an `@[Link` or `@[CallConvention` annotation, a
-#         `fun` definition, or inline `asm(`; or
-#       - has a line, outside a comment, that branches on a platform macOS
-#         shares: `flag?(:darwin)`, `flag?(:macos)`, `flag?(:apple)`,
-#         `flag?(:bsd)` or `flag?(:unix)` in a macro, the compiler's
-#         `has_flag?("darwin")` and the like, or a target's `.macos?`,
-#         `.apple?` or `.darwin?`.
+#   - it is a Crystal file under src/ that macOS arm64 compiles, and, at the
+#     merge base or at the head, its code (comments left out, trailing ones
+#     included) either:
+#       - declares a C library or a C-ABI entry point: a `lib Name` or
+#         `lib {{...}}` line (a one-line lib included), an `@[Link` or
+#         `@[CallConvention` annotation, a `fun` definition, or inline
+#         `asm(`; or
+#       - branches on an operating system: `flag?` or `has_flag?` naming
+#         darwin, macos, apple, ios, bsd, unix, linux, win32, windows, wasi,
+#         wasm32, gnu, musl, android, freebsd, openbsd, netbsd, dragonfly or
+#         solaris, with or without parentheses and across lines, or a
+#         target's `.macos?`, `.apple?` or `.darwin?`. A branch on any
+#         operating system counts, because macOS runs the `else` of
+#         `flag?(:linux)` and the body of `unless flag?(:win32)`.
 #     The whole file counts, not only the changed lines, because an edit
 #     inside a platform branch rarely touches the line that opens it. This
 #     catches the binding files the list does not name, a new one included.
+#
+#     macOS arm64 does not compile the Windows and WASI system code, a file
+#     named for an x86 architecture (`x86_64*`, `i386*`, such as Beryl's
+#     x86-64 assembly), or a revision whose first line of code is a
+#     `skip_file` that leaves out macOS (`skip_file unless flag?(:linux)`,
+#     with `&&` and no `||`; `skip_file if flag?(:darwin)`, with no `&&`).
+#     Those revisions do not count.
 #
 # Only the macOS compiler slices follow this decision. Every Linux job, the
 # Linux compiler slices included, runs on every event, and every merged change
@@ -67,11 +77,22 @@ native_binding_paths="${NATIVE_BINDING_PATHS:-}"
 # literal (the compiler printing code) is not inline assembly.
 readonly declaration_regex='^[[:space:]]*(private[[:space:]]+)?lib[[:space:]]+(\{\{|[A-Z])|@\[(Link|CallConvention)([^A-Za-z0-9_]|$)|^[[:space:]]*fun[[:space:]]|(^|[^A-Za-z0-9_"])asm[[:space:]]*\('
 
-# A line that branches on a platform macOS shares: a macro's
-# flag?(:darwin) (or :macos, :apple, :bsd, :unix, as a symbol or a string),
-# the compiler's has_flag?("darwin") and the like, or a target's .macos?,
-# .apple? or .darwin?.
-readonly platform_branch_regex='flag\?\([[:space:]]*(:|")(darwin|macos|apple|bsd|unix)"?[[:space:]]*\)|\.(macos|apple|darwin)\?'
+# Code that branches on an operating system: a macro's flag?(:linux) (any
+# operating system's flag, as a symbol or a string, with or without
+# parentheses), the compiler's has_flag?("darwin") and the like, or a
+# target's .macos?, .apple? or .darwin?. It is matched against the code with
+# its lines joined, so a call split across lines counts.
+readonly operating_system_flags='darwin|macos|apple|ios|bsd|unix|linux|win32|windows|wasi|wasm32|gnu|musl|android|freebsd|openbsd|netbsd|dragonfly|solaris'
+readonly platform_branch_regex="flag\\?[[:space:]]*\\(?[[:space:]]*(:|\")(${operating_system_flags})\"?([^A-Za-z0-9_]|\$)|\\.(macos|apple|darwin)\\?"
+
+# A first line of code that leaves macOS arm64 out of the file:
+# `{% skip_file unless CONDITION %}` where CONDITION, joined by `&&` alone,
+# requires a flag macOS arm64 lacks, or `{% skip_file if CONDITION %}` where
+# CONDITION, joined by `||` alone, names a flag macOS arm64 has.
+readonly skip_file_unless_regex='^\{%-?[[:space:]]*skip_file[[:space:]]+unless[[:space:]]+(.*[^-])-?%\}'
+readonly skip_file_if_regex='^\{%-?[[:space:]]*skip_file[[:space:]]+if[[:space:]]+(.*[^-])-?%\}'
+readonly flag_macos_arm64_lacks='(^|[^!])flag\?[[:space:]]*\(?[[:space:]]*:(linux|win32|windows|wasi|wasm32|gnu|musl|android|freebsd|openbsd|netbsd|dragonfly|solaris|x86_64|i386|arm|armhf)([^A-Za-z0-9_]|$)'
+readonly flag_macos_arm64_has='(^|[^!])flag\?[[:space:]]*\(?[[:space:]]*:(darwin|macos|apple|unix|aarch64)([^A-Za-z0-9_]|$)'
 
 decide() {
   local decision="$1" reason="$2"
@@ -133,23 +154,52 @@ merge_base="$(git merge-base "${base_sha}" "${head_sha}")" ||
 list_of_changed_files="$(git diff --no-renames --name-only "${merge_base}" "${head_sha}")" ||
   refuse "git cannot compare ${merge_base} and ${head_sha}"
 
+# code_of TEXT: TEXT without its comments: comment lines are dropped, and a
+# trailing comment (` # ` after code) is cut off. A `#` with no space before
+# and after it, as in `#{...}` or `"mov x18, #0"`, stays.
+code_of() {
+  grep -vE '^[[:space:]]*#' <<<"$1" | sed -E 's/[[:space:]]+#([[:space:]].*)?$//' || true
+}
+
+# skips_macos_arm64 CODE: true when CODE's first line is a skip_file that
+# leaves macOS arm64 out of the file.
+skips_macos_arm64() {
+  local first_line condition
+  first_line="$(grep -m 1 -vE '^[[:space:]]*$' <<<"$1" || true)"
+  if [[ "${first_line}" =~ ${skip_file_unless_regex} ]]; then
+    condition="${BASH_REMATCH[1]}"
+    [[ "${condition}" != *'||'* && "${condition}" =~ ${flag_macos_arm64_lacks} ]]
+  elif [[ "${first_line}" =~ ${skip_file_if_regex} ]]; then
+    condition="${BASH_REMATCH[1]}"
+    [[ "${condition}" != *'&&'* && "${condition}" =~ ${flag_macos_arm64_has} ]]
+  else
+    return 1
+  fi
+}
+
 # native_content FILE: prints why FILE counts and returns true when FILE, at
-# the merge base or at the head, has a line outside a comment that declares a
-# C library or a C-ABI entry point, or that branches on a platform macOS
-# shares.
+# the merge base or at the head, is code macOS arm64 compiles that declares a
+# C library or a C-ABI entry point, or that branches on an operating system.
+# A revision without the file is passed over; a file git lists but cannot
+# read refuses (exit 2), so the decision fails instead of skipping.
 native_content() {
-  local changed_file="$1" revision contents
+  local changed_file="$1" revision listing contents
   for revision in "${merge_base}" "${head_sha}"; do
-    git cat-file -e "${revision}:${changed_file}" 2>/dev/null || continue
+    listing="$(git ls-tree -r --name-only "${revision}" -- "${changed_file}")" ||
+      refuse "git cannot list ${changed_file} at ${revision}"
+    [[ -n "${listing}" ]] || continue
     contents="$(git show "${revision}:${changed_file}")" ||
       refuse "git cannot read ${changed_file} at ${revision}"
-    contents="$(grep -vE '^[[:space:]]*#' <<<"${contents}" || true)"
+    contents="$(code_of "${contents}")"
+    if skips_macos_arm64 "${contents}"; then
+      continue
+    fi
     if grep -qE "${declaration_regex}" <<<"${contents}"; then
       echo "declares a C library or a C-ABI entry point"
       return 0
     fi
-    if grep -qE "${platform_branch_regex}" <<<"${contents}"; then
-      echo "branches on a platform macOS shares"
+    if tr '\n' ' ' <<<"${contents}" | grep -qE "${platform_branch_regex}"; then
+      echo "branches on an operating system"
       return 0
     fi
   done
@@ -162,7 +212,7 @@ native_content() {
 list_of_unlisted_crystal_files=()
 while IFS= read -r changed_file; do
   case "${changed_file}" in
-    src/crystal/system/win32/* | src/crystal/system/wasi/*) continue ;;
+    src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
     src/*.cr) ;;
     *) continue ;;
   esac
@@ -188,7 +238,7 @@ while IFS= read -r changed_file; do
     fi
   done
   case "${changed_file}" in
-    src/crystal/system/win32/* | src/crystal/system/wasi/*) continue ;;
+    src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
     src/*.cr)
       # native_content runs in a subshell, so its refusal (exit 2) is
       # passed on here rather than read as "not native".
