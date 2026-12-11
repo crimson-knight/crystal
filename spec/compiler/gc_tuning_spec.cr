@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "../support/env"
+require "../support/gc_tuning_state"
 
 private DEFAULT_FLOOR = Crystal::GCTuning::FRONT_END_MIN_BYTES_ALLOCATED
 
@@ -62,6 +63,10 @@ describe Crystal::GCTuning do
 
   {% unless flag?(:gc_none) || flag?(:wasm32) %}
     describe ".with_front_end_floor" do
+      around_each do |example|
+        with_gc_tuning_state_restored { example.run }
+      end
+
       it "sets the floor inside the block and gives the previous one back" do
         previous_floor = LibGC.get_min_bytes_allocd
         with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
