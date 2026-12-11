@@ -318,7 +318,7 @@ jobs:
     # (wasm32.yml) still runs by hand.
     name: "wasm32 SIMD specs (simd128 and scalar fallback)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
       WASMTIME_VERSION: 41.0.3
@@ -422,6 +422,15 @@ jobs:
         run: |
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_build_spec spec/compiler-cli/crystal-build-wasm32_spec.cr'
           "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_build_spec --verbose < /dev/null'
+
+      # WASM.md's map of the wasm32 boundary, row by row, under wasmtime. The
+      # build image has no browser, so the browser half of the spec is
+      # pending here; it runs wherever Chrome is installed.
+      - name: Prove WASM.md, the wasm32 boundary map
+        timeout-minutes: 30
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_boundary_spec spec/compiler-cli/wasm32-boundary_spec.cr'
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_boundary_spec --verbose < /dev/null'
 
   llvm15-simd:
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
