@@ -284,13 +284,36 @@ module Crystal::Mica::Deflate
     # The fixed literal/length table (RFC 1951, section 3.2.6): symbols 0
     # to 143 have 8 bits, 144 to 255 have 9, 256 to 279 have 7 and 280 to
     # 287 have 8. Symbols 286 and 287 decode as invalid.
+    private FIXED_LITERAL_LENGTH_BITS_TABLE = Slice(UInt8).literal(
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8,
+      7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8
+    )
+
+    private FIXED_DISTANCE_BITS_TABLE = Slice(UInt8).literal(
+      5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8,
+      5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8
+    )
+
     FIXED_LITERAL_LENGTH = begin
-      lengths = StaticArray(UInt8, 288).new(0_u8)
-      288.times do |symbol|
-        lengths[symbol] = symbol < 144 ? 8_u8 : symbol < 256 ? 9_u8 : symbol < 280 ? 7_u8 : 8_u8
-      end
       table = Slice(UInt32).new(LITERAL_LENGTH_ENTRIES, INVALID)
-      build(table.to_unsafe, table.size, lengths.to_unsafe, 288, LITERAL_LENGTH_ROOT, Alphabet::LiteralLength)
+      build(table.to_unsafe, table.size, FIXED_LITERAL_LENGTH_BITS_TABLE.to_unsafe, 288, LITERAL_LENGTH_ROOT,
+        Alphabet::LiteralLength)
       table
     end
     # The bits that index `FIXED_LITERAL_LENGTH` (its longest codeword).
@@ -299,9 +322,8 @@ module Crystal::Mica::Deflate
     # The fixed distance table: 32 codes of 5 bits; 30 and 31 decode as
     # invalid.
     FIXED_DISTANCE = begin
-      lengths = StaticArray(UInt8, 32).new(5_u8)
       table = Slice(UInt32).new(DISTANCE_ENTRIES, INVALID)
-      build(table.to_unsafe, table.size, lengths.to_unsafe, 32, DISTANCE_ROOT, Alphabet::Distance)
+      build(table.to_unsafe, table.size, FIXED_DISTANCE_BITS_TABLE.to_unsafe, 32, DISTANCE_ROOT, Alphabet::Distance)
       table
     end
     # The bits that index `FIXED_DISTANCE`.
