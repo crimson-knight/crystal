@@ -54,6 +54,10 @@ module Wasm32BoundaryProof
   # The words a host column of WASM.md may hold.
   LIST_OF_VERDICTS = %w[works partly no]
 
+  # The fewest live fibers a module must hold before `spawn` runs out of
+  # linear memory, for WASM.md's "Many live fibers" row to stay true.
+  MANY_FIBERS_FLOOR = 500
+
   # The folder the probe modules are built into, once per spec run.
   BUILD_DIRECTORY = File.join(Dir.tempdir, "wasm32-boundary-#{Process.pid}")
 
@@ -76,10 +80,12 @@ module Wasm32BoundaryProof
     File.read_lines(MAP_PATH).each_with_index(1) do |line, line_number|
       cells = table_cells(line)
       next unless cells.size == 5
-      if proof = cells[4].match(/^`([a-z0-9_]+\.[a-z0-9_]+)`$/).try(&.[1])
-        next if proof.starts_with?("size.")
-        list_of_rows << MapRow.new(proof, {"wasmtime" => cells[1], "browser" => cells[2]}, line_number)
-      end
+      next unless LIST_OF_VERDICTS.includes?(cells[1])
+      proof_match = cells[4].match(/^`([a-z0-9_]+\.[a-z0-9_]+)`$/)
+      raise "WASM.md:#{line_number} gives a verdict but no proof: #{line}" unless proof_match
+      proof = proof_match[1]
+      next if proof.starts_with?("size.")
+      list_of_rows << MapRow.new(proof, {"wasmtime" => cells[1], "browser" => cells[2]}, line_number)
     end
     list_of_rows
   end
@@ -90,8 +96,8 @@ module Wasm32BoundaryProof
     File.read_lines(MAP_PATH).each_with_index(1) do |line, line_number|
       cells = table_cells(line)
       next unless cells.size == 5
-      if proof = cells[4].match(/^`(size\.[a-z0-9_]+)`$/).try(&.[1])
-        list_of_rows << SizeRow.new(proof, cells[0].delete('`').split, cells[3].delete(",").to_i, line_number)
+      if proof_match = cells[4].match(/^`(size\.[a-z0-9_]+)`$/)
+        list_of_rows << SizeRow.new(proof_match[1], cells[0].delete('`').split, cells[3].delete(",").to_i, line_number)
       end
     end
     list_of_rows
@@ -188,7 +194,8 @@ module Wasm32BoundaryProof
       chrome_process.wait
       server.close
     end
-    ProbeRun.new(text, text[/^exit (\d+)$/m, 1]?.try(&.to_i))
+    exit_text = text[/^exit (\d+)$/m, 1]?
+    ProbeRun.new(text, exit_text ? exit_text.to_i : nil)
   end
 
   private def self.unused_port : Int32
@@ -256,7 +263,10 @@ module Wasm32BoundaryProof
       run.output.includes?("main continued") ? "works" : "no"
     when "many_fibers"
       return "works" if run.output.includes?("held every fiber")
-      run.output.includes?("stopped at") ? "partly" : "ended without a message: #{run.output}"
+      if stopped_count = run.output[/^stopped at (\d+): RuntimeError: Cannot allocate new fiber stack/m, 1]?
+        return "partly" if stopped_count.to_i >= MANY_FIBERS_FLOOR
+      end
+      "ended in another way: #{run.output}"
     else
       "no crash rule for #{name}"
     end
@@ -264,7 +274,8 @@ module Wasm32BoundaryProof
 
   # The flags a guard program asks for in a `# flags: ...` line.
   private def self.extra_flags_of(source : String) : Array(String)
-    header_value(source, "flags").try(&.split) || [] of String
+    flags_text = header_value(source, "flags")
+    flags_text ? flags_text.split : [] of String
   end
 
   # How the compile-time error of a guard program begins: its `# error: ...`
@@ -304,6 +315,17 @@ describe "WASM.md, the map of the wasm32-wasi boundary" do
       end
     end
     list_of_rows.map(&.proof).tally.select { |_, count| count > 1 }.keys.should be_empty
+  end
+
+  it "has a headline whose counts match its map rows" do
+    headline = File.read(Wasm32BoundaryProof::MAP_PATH)
+      .match(/of (\d+) measured rows, (\d+) work on both hosts, (\d+) work partly or on one host only, and (\d+) are not supported/)
+    fail "WASM.md has no headline with its row counts" unless headline
+    list_of_verdict_pairs = list_of_rows.map { |row| {row.verdict_by_host["wasmtime"], row.verdict_by_host["browser"]} }
+    working_count = list_of_verdict_pairs.count({"works", "works"})
+    unsupported_count = list_of_verdict_pairs.count({"no", "no"})
+    {headline[1].to_i, headline[2].to_i, headline[3].to_i, headline[4].to_i}.should eq(
+      {list_of_rows.size, working_count, list_of_rows.size - working_count - unsupported_count, unsupported_count})
   end
 
   {"wasmtime", "browser"}.each do |host|

@@ -7,7 +7,7 @@
 #   Binaryen 126 (wasm-opt, wasm-merge)   the post-link step of every build
 #   wasmtime 41.0.3                       runs WASI modules outside a browser
 #   lbguilherme/wasm-libs 0.0.3           wasi-libc, libgc, libpcre2 for wasm32
-#   wasi-sdk 34.0 (bin/lld as wasm-ld, and lib/)   the linker, when no lld 21 is installed
+#   wasi-sdk 34.0 (bin/lld as wasm-ld, and lib/)   the linker (LLD 23.1)
 #
 # The tools go to $WASM32_TOOLS_DIR when it is set (a cache shared by several
 # checkouts), else to .wasm32-tools/ in this checkout.
@@ -41,7 +41,8 @@ case "$(uname -s)-$(uname -m)" in
     binaryen_sha256=4013cbcee8928abca015884e3f89d01804f6e1d9f40a4ea01dcdd0aba3e609f5
     wasmtime_asset=wasmtime-v41.0.3-aarch64-linux.tar.xz
     wasmtime_sha256=1dd1f69089eeefc3826f38463f8375d6ff2e59684a2a85b44a6622516d0a5677
-    wasi_sdk_asset=
+    wasi_sdk_asset=wasi-sdk-34.0-arm64-linux.tar.gz
+    wasi_sdk_sha256=f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
     ;;
   *)
     echo "scripts/wasm32-tools.sh supports macOS arm64 and Linux x86_64 and aarch64" >&2
@@ -50,16 +51,9 @@ case "$(uname -s)-$(uname -m)" in
 esac
 wasm_libs_sha256=cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
 
-# The folder that holds wasm-ld: an installed lld 21, else the one fetched
-# from wasi-sdk.
+# The folder that holds wasm-ld, the pinned one from wasi-sdk.
 wasm_ld_dir() {
-  local candidate
-  for candidate in /opt/homebrew/opt/lld@21/bin /opt/homebrew/opt/lld/bin /usr/lib/llvm-21/bin "$tools/wasm-ld"; do
-    if [ -x "$candidate/wasm-ld" ]; then
-      echo "$candidate"
-      return
-    fi
-  done
+  echo "$tools/wasm-ld"
 }
 
 if [ "${1:-}" = "--env" ]; then
@@ -108,14 +102,8 @@ fetch wasmtime-release "https://github.com/bytecodealliance/wasmtime/releases/do
 ln -sfn "wasmtime-release/${wasmtime_asset%.tar.xz}" "$tools/wasmtime"
 fetch wasm-libs "https://github.com/lbguilherme/wasm-libs/releases/download/0.0.3/wasm32-wasi-libs.tar.gz" "$wasm_libs_sha256" -xzf
 
-if [ -z "$(wasm_ld_dir)" ] && [ -n "$wasi_sdk_asset" ]; then
-  wasi_sdk_folder="${wasi_sdk_asset%.tar.gz}"
-  fetch wasi-sdk-lld "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$wasi_sdk_asset" "$wasi_sdk_sha256" -xzf "$wasi_sdk_folder/bin/lld" "$wasi_sdk_folder/lib"
-  mkdir -p "$tools/wasm-ld"
-  ln -sfn "../wasi-sdk-lld/$wasi_sdk_folder/bin/lld" "$tools/wasm-ld/wasm-ld"
-fi
-if [ -z "$(wasm_ld_dir)" ]; then
-  echo "wasm-ld was not found: install lld 21 (brew install lld@21, or apt install lld-21)" >&2
-  exit 1
-fi
+wasi_sdk_folder="${wasi_sdk_asset%.tar.gz}"
+fetch wasi-sdk-lld "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$wasi_sdk_asset" "$wasi_sdk_sha256" -xzf "$wasi_sdk_folder/bin/lld" "$wasi_sdk_folder/lib"
+mkdir -p "$tools/wasm-ld"
+ln -sfn "../wasi-sdk-lld/$wasi_sdk_folder/bin/lld" "$tools/wasm-ld/wasm-ld"
 echo "wasm32 tools are ready in $tools"

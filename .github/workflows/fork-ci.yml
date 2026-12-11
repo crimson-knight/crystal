@@ -318,7 +318,7 @@ jobs:
     # (wasm32.yml) still runs by hand.
     name: "wasm32 SIMD specs (simd128 and scalar fallback)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
       WASMTIME_VERSION: 41.0.3

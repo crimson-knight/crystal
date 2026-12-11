@@ -813,11 +813,6 @@ module Crystal
       program.flags << "debug" unless debug.none?
       program.flags << "static" if static?
       program.flags << "shared" if shared?
-      # WASI has no threads, so a wasm32-wasi program always runs every fiber
-      # on the one thread: without this flag the standard library chooses
-      # execution contexts, which the WASI event loop cannot host, and a plain
-      # `--target wasm32-wasi` build does not compile (WASM.md, Build).
-      program.flags << "without_mt" if codegen_target.wasi?
       program.user_flags.concat @flags
       program.flags.concat @flags
       program.define_crystal_constants

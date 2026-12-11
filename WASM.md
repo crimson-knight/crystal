@@ -15,7 +15,7 @@ headless Google Chrome 159.0.8154.58, on a Mac Studio (macOS, arm64).
 
 ## At a glance
 
-By area: 2 work, 7 work partly, 2 are not supported.
+By area: 2 work, 6 work partly, 2 are not supported, and 1 (size and startup) is a measurement.
 
 | Area | Verdict | What decides it |
 |---|---|---|
@@ -65,7 +65,12 @@ wasmtime run -W exceptions=y --dir ./data::/data app.wasm
   fork's own: an in-memory file system with `/` preopened, stdout and stderr to
   callbacks, the clock, `random_get` and `poll_oneoff`.
   `spec/compiler-cli/fixtures/wasm32-boundary/browser/runner.js` shows how a
-  page hosts a module with it.
+  page hosts a module with it. The shim lacks some WASI imports
+  (`path_rename`, `path_unlink_file` and others), and a module that calls
+  `File.rename` or `File.delete` imports them, so with the shim alone
+  `WebAssembly.instantiate` fails with a `LinkError`. `runner.js` answers each
+  missing import with `ENOSYS` (52), which is what the browser verdicts
+  below measure: the call raises at run time and the rest of the module runs.
 
 ## Build
 

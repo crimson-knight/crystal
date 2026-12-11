@@ -74,8 +74,12 @@ class DevtoolsPage
       loop do
         reply = send_command(socket, list_of_replies, "Runtime.evaluate",
           {"expression" => FINISHED_TEXT_EXPRESSION, "returnByValue" => true} of String => String | Bool, deadline)
-        if text = reply.result.try(&.result).try(&.value)
-          return text
+        if evaluation = reply.result
+          if remote_object = evaluation.result
+            if text = remote_object.value
+              return text
+            end
+          end
         end
         raise Error.new("#{url} did not finish within #{@limit.total_seconds.to_i} seconds") if Time.instant > deadline
         sleep 250.milliseconds
