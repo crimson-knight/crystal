@@ -81,14 +81,8 @@ module Crystal::InferReuse
   # argument list and cache directory. A different compiler, or a different
   # build of the same compiler, gets a server of its own.
   #
-  # The socket, and the server's `.log` and `.pid` files beside it, go in the
-  # user's temporary folder (`Dir.tempdir`, from `TMPDIR`). On macOS that is
-  # a folder only its user can open, so another user cannot put a socket of
-  # their own at the path and receive the client's build request (which
-  # carries the client's environment), and a sandboxed build that may write
-  # only in its own `TMPDIR` can run the server. When `TMPDIR` is not an
-  # absolute folder (unset, empty, `/` or relative), or the path is longer
-  # than a Unix socket address holds, the socket goes in /tmp instead.
+  # The socket, and the server's `.log` and `.pid` files beside it, go in this
+  # user's private folder for the build server (`PrivateFolder`).
   def self.socket_path(argv : Array(String)) : String
     executable = ::Process.executable_path || "crystal"
     info = File.info?(executable)
@@ -101,21 +95,7 @@ module Crystal::InferReuse
       argv.each { |argument| io << argument << '\0' }
     end
     digest = Crystal::Digest::SHA1.hexdigest(key)
-    socket_path_in("crystal-infer-#{digest[0, 20]}.sock", Dir.tempdir)
-  end
-
-  # *socket_name* in *temporary_folder* when that folder is an absolute path
-  # (not `/` itself, which `Dir.tempdir` gives as "") and the socket's path
-  # fits in a Unix socket address (`Socket::UNIXAddress::MAX_PATH_SIZE`
-  # bytes), else in /tmp. A relative path would put the socket in whatever
-  # folder the build runs in.
-  def self.socket_path_in(socket_name : String, temporary_folder : String) : String
-    path_in_temporary_folder = File.join(temporary_folder, socket_name)
-    if temporary_folder.starts_with?('/') && path_in_temporary_folder.bytesize <= Socket::UNIXAddress::MAX_PATH_SIZE
-      path_in_temporary_folder
-    else
-      File.join("/tmp", socket_name)
-    end
+    PrivateFolder.socket_path_in(Dir.tempdir, LibC.getuid, "#{digest[0, 20]}.sock")
   end
 
   # The part of a build's environment type inference reads outside macros:

@@ -26,7 +26,7 @@ private def with_scratch_folder(&)
   end
 end
 
-private def mode_of(path : String) : Int32
+private def mode_of(path : String) : Int16
   File.info(path, follow_symlinks: false).permissions.value & 0o777
 end
 
