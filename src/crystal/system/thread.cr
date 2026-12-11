@@ -196,6 +196,11 @@ class Thread
 
   # Creates and starts a new system thread.
   def initialize(@name : String? = nil, &@func : Thread ->)
+    {% if flag?(:wasi) %}
+      # Stops the build of a program that starts a thread, at compile time,
+      # with the reason (WASM.md lists every boundary of the target).
+      {% raise "wasm32-wasi has no threads: Thread.new cannot start one on this target. Use spawn and channels instead; fibers work on wasm32 (WASM.md, Threads)." %}
+    {% end %}
     @system_handle = uninitialized Crystal::System::Thread::Handle
     init_semaphore
     init_handle

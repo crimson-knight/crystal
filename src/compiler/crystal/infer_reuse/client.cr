@@ -2,12 +2,28 @@ module Crystal::InferReuse
   # `crystal build` as a client of the build server: it hands the build to
   # the server for its socket (starting one when there is none), prints what
   # the build prints and exits with the build's exit code.
+  #
+  # It returns instead, with a one-line warning, so that the build runs in
+  # this process without the server, when the server's folder is not a
+  # private folder of this user (`PrivateFolder.prepare`) or the process at
+  # the socket runs as another user.
   module Client
     SERVER_START_TIMEOUT = 30.seconds
 
-    def self.run(argv : Array(String)) : NoReturn
+    def self.run(argv : Array(String)) : Nil
       socket_path = InferReuse.socket_path(argv)
+      folder = File.dirname(socket_path)
+      uid = LibC.getuid
+      if problem = PrivateFolder.prepare(folder, uid)
+        STDERR.puts "Warning: building without the build server: #{folder} is not a private folder of this user (#{problem})"
+        return
+      end
       socket = connect(socket_path) || start_server_and_connect(socket_path)
+      unless PrivateFolder.same_user?(PrivateFolder.peer_uid(socket), uid)
+        socket.close
+        STDERR.puts "Warning: building without the build server: the process at #{socket_path} does not run as this user"
+        return
+      end
 
       request = BuildRequest.new(argv, Dir.current, ENV.to_h)
       socket.puts request.to_json

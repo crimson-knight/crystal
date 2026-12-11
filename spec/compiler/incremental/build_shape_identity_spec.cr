@@ -159,12 +159,15 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
 
 # Settings in the identity that no row above builds: `--static` cannot link
 # on macOS, and `--dsymutil` changes the `.dwarf` companion, not the
-# executable (it has an example of its own below). Each still has to change
+# executable (it has an example of its own below). `--straight-through`
+# cannot be combined with `--incremental` (its own examples are in
+# spec/compiler/codegen/straight_through_spec.cr). Each still has to change
 # the identity.
 private LIST_OF_SETTINGS_CHECKED_IN_THE_IDENTITY_ONLY = [
   shape_changing("--static", DEFAULT, configured("--static") { |compiler| compiler.static = true; nil }),
   shape_changing("--dsymutil", DEBUG_WITHOUT_DSYMUTIL, DEBUG_WITH_DSYMUTIL),
   shape_changing("--wasm-names", DEFAULT, configured("--wasm-names") { |compiler| compiler.wasm_names = true; nil }),
+  shape_changing("--straight-through", DEFAULT, configured("--straight-through") { |compiler| compiler.straight_through = true; nil }),
 ]
 
 # No prelude: every row builds it several times. The functions of `Ledger`

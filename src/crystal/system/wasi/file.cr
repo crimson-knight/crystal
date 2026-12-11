@@ -25,7 +25,6 @@ module Crystal::System::File
     raise NotImplementedError.new "Crystal::System::File.utime: setting file timestamps is not available in the WASM sandbox."
   end
 
-  def self.delete(path : String, *, raise_on_missing : Bool) : Bool
-    raise NotImplementedError.new "Crystal::System::File.delete: file deletion is not available in the WASM sandbox. Use WASI-compatible file operations through preopened directories."
-  end
+  # `File.delete` is the unix one (`unlink`), which wasi-libc resolves
+  # against the preopened directories like every other path.
 end
