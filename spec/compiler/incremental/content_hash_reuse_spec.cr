@@ -1,0 +1,433 @@
+require "../../spec_helper"
+require "../../support/env"
+
+private EMPTY_HELLO_WORLD_FIXTURE = File.read(
+  File.join(__DIR__, "..", "..", "compiler-cli", "fixtures", "empty-hello-world.cr")
+)
+
+private END_BYTE_PROGRAM_SOURCE = <<-CRYSTAL
+  require "primitives"
+  require "./value"
+
+  lib LibC
+    fun printf(format : UInt8*, ...) : Int32
+  end
+
+  class String
+    def to_unsafe : UInt8*
+      pointerof(@c)
+    end
+  end
+
+  fun main(argc : Int32, argv : UInt8**) : Int32
+    LibC.printf("%d\\n", VALUE)
+    0
+  end
+  CRYSTAL
+
+private MACRO_READ_PROGRAM_SOURCE = <<-CRYSTAL
+  require "primitives"
+
+  lib LibC
+    fun puts(str : UInt8*) : Int32
+  end
+
+  class String
+    def to_unsafe : UInt8*
+      pointerof(@c)
+    end
+  end
+
+  TEXT = {{ read_file("message.txt") }}
+
+  fun main(argc : Int32, argv : UInt8**) : Int32
+    LibC.puts(TEXT)
+    0
+  end
+  CRYSTAL
+
+private def build_incremental(program : String, executable : String, *, release : Bool = false,
+                              prelude : String = "empty") : Crystal::Compiler
+  compiler = Crystal::Compiler.new
+  compiler.incremental = true
+  compiler.debug = Crystal::Debug::None
+  compiler.n_threads = 2
+  compiler.prelude = prelude
+  compiler.release! if release
+  ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+  compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
+  compiler
+end
+
+# Writes *content* to *filename* and restores its original nanosecond
+# modification time (and access time), asserting the mtime matches.
+private def write_preserving_mtime(filename : String, content : String | Bytes) : Nil
+  info_before = File.info(filename)
+  File.write(filename, content)
+  File.utime(info_before.modification_time, info_before.modification_time, filename)
+  File.info(filename).modification_time.should eq(info_before.modification_time)
+end
+
+private def run_git(directory : String, args : Array(String)) : String
+  output = IO::Memory.new
+  error = IO::Memory.new
+  status = Process.run("git", args, chdir: directory, output: output, error: error)
+  unless status.success?
+    fail "git #{args.join(" ")} failed (#{status.exit_code}): #{error}"
+  end
+  output.to_s
+end
+
+describe "Compiler with --incremental: content-hash reuse" do
+  it "rebuilds on Astra's same-size edit with restored nanosecond mtime (default and release)" do
+    [false, true].each do |release|
+      with_tempfile("content_hash_astra_#{release}") do |directory|
+        Dir.mkdir_p(directory)
+        program = File.join(directory, "test.cr")
+        executable = File.join(directory, "app")
+        File.write(program, EMPTY_HELLO_WORLD_FIXTURE)
+
+        first = build_incremental(program, executable, release: release)
+        first.compilation_skipped?.should be_false
+        Process.capture(executable).should eq("hello world\n")
+
+        # Sanity: unchanged build skips.
+        second = build_incremental(program, executable, release: release)
+        second.compilation_skipped?.should be_true
+        Process.capture(executable).should eq("hello world\n")
+
+        # Same-size edit ("hello world" -> "HELLO WORLD") with nanosecond mtime restored.
+        edited = EMPTY_HELLO_WORLD_FIXTURE.sub("hello world", "HELLO WORLD")
+        edited.bytesize.should eq(EMPTY_HELLO_WORLD_FIXTURE.bytesize)
+        write_preserving_mtime(program, edited)
+        File.size(program).should eq(EMPTY_HELLO_WORLD_FIXTURE.bytesize)
+
+        third = build_incremental(program, executable, release: release)
+        third.compilation_skipped?.should be_false
+        Process.capture(executable).should eq("HELLO WORLD\n")
+      end
+    end
+  end
+
+  it "rebuilds on a one-byte change at the very end of a file with restored nanosecond mtime" do
+    ["1", "0"].each do |parallel_parse|
+      with_env("CRYSTAL_PARALLEL_PARSE": parallel_parse) do
+        with_tempfile("content_hash_end_byte_p#{parallel_parse}") do |directory|
+          Dir.mkdir_p(directory)
+          program = File.join(directory, "main.cr")
+          value_file = File.join(directory, "value.cr")
+          executable = File.join(directory, "app")
+          File.write(program, END_BYTE_PROGRAM_SOURCE)
+          # No trailing newline: the final byte of the file IS the integer literal.
+          initial_value = "VALUE = 1"
+          updated_value = "VALUE = 2"
+          File.write(value_file, initial_value)
+
+          build_incremental(program, executable).compilation_skipped?.should be_false
+          Process.capture(executable).should eq("1\n")
+
+          updated_value.bytesize.should eq(initial_value.bytesize)
+          updated_value[0...-1].should eq(initial_value[0...-1])
+          updated_value.byte_at(-1).should_not eq(initial_value.byte_at(-1))
+          write_preserving_mtime(value_file, updated_value)
+
+          rebuild = build_incremental(program, executable)
+          rebuild.compilation_skipped?.should be_false
+          Process.capture(executable).should eq("2\n")
+        end
+      end
+    end
+  end
+
+  it "reuses an unchanged file whose mtime was touched forward or backward" do
+    ["1", "0"].each do |parallel_parse|
+      with_env("CRYSTAL_PARALLEL_PARSE": parallel_parse) do
+        with_tempfile("content_hash_touched_mtime_p#{parallel_parse}") do |directory|
+          Dir.mkdir_p(directory)
+          program = File.join(directory, "main.cr")
+          value_file = File.join(directory, "value.cr")
+          executable = File.join(directory, "app")
+          File.write(program, END_BYTE_PROGRAM_SOURCE)
+          File.write(value_file, "VALUE = 7")
+
+          build_incremental(program, executable).compilation_skipped?.should be_false
+          Process.capture(executable).should eq("7\n")
+
+          # Touch dependency forward in time without changing bytes.
+          File.touch(value_file, Time.utc + 10.seconds)
+          build_incremental(program, executable).compilation_skipped?.should be_true
+          Process.capture(executable).should eq("7\n")
+
+          # Touch entry file backward in time without changing bytes.
+          File.touch(program, Time.utc - 1.day)
+          build_incremental(program, executable).compilation_skipped?.should be_true
+          Process.capture(executable).should eq("7\n")
+        end
+      end
+    end
+  end
+
+  it "rebuilds after a git checkout of an older revision" do
+    with_tempfile("content_hash_git_checkout") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "test.cr")
+      executable = File.join(directory, "app")
+
+      run_git(directory, ["init", "-q"])
+      run_git(directory, ["config", "user.email", "spec@example.com"])
+      run_git(directory, ["config", "user.name", "Spec"])
+
+      v1_source = EMPTY_HELLO_WORLD_FIXTURE.sub("hello world", "revision 01")
+      v2_source = EMPTY_HELLO_WORLD_FIXTURE.sub("hello world", "revision 02")
+      v2_source.bytesize.should eq(v1_source.bytesize)
+
+      File.write(program, v1_source)
+      run_git(directory, ["add", "test.cr"])
+      run_git(directory, ["commit", "-q", "-m", "v1"])
+      v1_sha = run_git(directory, ["rev-parse", "HEAD"]).strip
+
+      File.write(program, v2_source)
+      run_git(directory, ["add", "test.cr"])
+      run_git(directory, ["commit", "-q", "-m", "v2"])
+      v2_sha = run_git(directory, ["rev-parse", "HEAD"]).strip
+
+      # Build at v2.
+      build_incremental(program, executable).compilation_skipped?.should be_false
+      Process.capture(executable).should eq("revision 02\n")
+      v2_mtime = File.info(program).modification_time
+
+      # Checkout older revision v1 (even if mtime matches v2).
+      run_git(directory, ["checkout", "-q", v1_sha])
+      File.utime(v2_mtime, v2_mtime, program)
+      rebuild_v1 = build_incremental(program, executable)
+      rebuild_v1.compilation_skipped?.should be_false
+      Process.capture(executable).should eq("revision 01\n")
+
+      # Checkout back to v2 without touching mtime.
+      run_git(directory, ["checkout", "-q", v2_sha])
+      rebuild_v2 = build_incremental(program, executable)
+      rebuild_v2.compilation_skipped?.should be_false
+      Process.capture(executable).should eq("revision 02\n")
+    end
+  end
+
+  it "refuses a legacy cache record with an empty or untagged content_hash even when mtime and size match" do
+    with_tempfile("content_hash_legacy_cache") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "test.cr")
+      executable = File.join(directory, "app")
+      File.write(program, EMPTY_HELLO_WORLD_FIXTURE)
+
+      build_incremental(program, executable).compilation_skipped?.should be_false
+      cache_file = File.join(Crystal::CacheDir.instance.directory_for(program), Crystal::IncrementalCache::CACHE_FILENAME)
+      original_json = File.read(cache_file)
+      original_data = Crystal::IncrementalCacheData.from_json(original_json)
+      entry_hash = original_data.file_fingerprints[program].content_hash
+      entry_hash.should_not be_empty
+
+      # Case 1: empty content_hash (what incremental-9 cold builds wrote).
+      File.write(cache_file, original_json.sub(entry_hash, ""))
+      build_incremental(program, executable).compilation_skipped?.should be_false
+
+      # Case 2: legacy untagged 32-char MD5 hex.
+      fresh_json = File.read(cache_file)
+      File.write(cache_file, fresh_json.sub(entry_hash, "d41d8cd98f00b204e9800998ecf8427e"))
+      build_incremental(program, executable).compilation_skipped?.should be_false
+
+      # Case 3: single-character mutation in content_hash.
+      fresh_json = File.read(cache_file)
+      mutated_last = entry_hash[-1] == '0' ? '1' : '0'
+      mutated_hash = entry_hash[0...-1] + mutated_last
+      File.write(cache_file, fresh_json.sub(entry_hash, mutated_hash))
+      build_incremental(program, executable).compilation_skipped?.should be_false
+
+      # Restored valid cache reuses cleanly.
+      build_incremental(program, executable).compilation_skipped?.should be_true
+    end
+  end
+
+  it "rebuilds when a macro read_file input changes with restored mtime and reuses when only touched" do
+    with_tempfile("content_hash_macro_read_file") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "main.cr")
+      message = File.join(directory, "message.txt")
+      executable = File.join(directory, "app")
+      File.write(program, MACRO_READ_PROGRAM_SOURCE)
+      File.write(message, "hello world")
+
+      Dir.cd(directory) do
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("hello world\n")
+
+        # Touch only -> reused.
+        File.touch(message, Time.utc + 10.seconds)
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("hello world\n")
+
+        # Same-size edit with restored mtime -> rebuilt.
+        write_preserving_mtime(message, "HELLO WORLD")
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("HELLO WORLD\n")
+      end
+    end
+  end
+end
+
+describe "Crystal::IncrementalCache boundary checks" do
+  it "accepts at exact content/size edges and refuses one step outside" do
+    with_tempfile("content_hash_boundaries") do |directory|
+      Dir.mkdir_p(directory)
+
+      # Empty file (0 bytes): accepted unchanged/touched, refused at 1 byte.
+      empty_file = File.join(directory, "empty.cr")
+      File.write(empty_file, "")
+      empty_fp = Crystal::IncrementalCache.fingerprint(empty_file)
+      empty_fp.byte_size.should eq(0)
+      empty_fp.content_hash.should_not be_empty
+      fps = {empty_file => empty_fp}
+
+      File.touch(empty_file, Time.utc + 5.seconds)
+      Crystal::IncrementalCache.any_file_changed?(fps).should be_false
+
+      write_preserving_mtime(empty_file, "\n")
+      Crystal::IncrementalCache.any_file_changed?(fps).should be_true
+
+      # 1-byte file: accepted unchanged/touched, refused on 1-byte flip with restored mtime.
+      one_byte_file = File.join(directory, "one.cr")
+      File.write(one_byte_file, "a")
+      one_fp = Crystal::IncrementalCache.fingerprint(one_byte_file)
+      one_fps = {one_byte_file => one_fp}
+
+      File.touch(one_byte_file, Time.utc + 5.seconds)
+      Crystal::IncrementalCache.any_file_changed?(one_fps).should be_false
+
+      write_preserving_mtime(one_byte_file, "b")
+      Crystal::IncrementalCache.any_file_changed?(one_fps).should be_true
+
+      # First-byte and last-byte edits, plus size +/- 1 byte, all with restored mtime.
+      sample = File.join(directory, "sample.cr")
+      original_text = "abcdef"
+      File.write(sample, original_text)
+      sample_fp = Crystal::IncrementalCache.fingerprint(sample)
+      sample_fps = {sample => sample_fp}
+
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_false
+
+      # First byte (index 0) changed.
+      write_preserving_mtime(sample, "Xbcdef")
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_true
+
+      # Last byte (index size - 1) changed.
+      write_preserving_mtime(sample, "abcdeX")
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_true
+
+      # Size - 1 byte with restored mtime.
+      write_preserving_mtime(sample, "abcde")
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_true
+
+      # Size + 1 byte with restored mtime.
+      write_preserving_mtime(sample, "abcdefg")
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_true
+
+      # Restoring exact content with touched mtime is accepted again.
+      File.write(sample, original_text)
+      File.touch(sample, Time.utc + 15.seconds)
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_false
+
+      # Missing file is refused.
+      File.delete(sample)
+      Crystal::IncrementalCache.any_file_changed?(sample_fps).should be_true
+    end
+  end
+
+  it "detects single-byte edits across the streaming buffer boundary (64 KiB)" do
+    with_tempfile("content_hash_chunk_boundaries") do |directory|
+      Dir.mkdir_p(directory)
+      buf_size = Crystal::IncrementalCache::HASH_BUFFER_SIZE
+
+      [buf_size, buf_size + 1].each do |size|
+        path = File.join(directory, "chunk_#{size}.cr")
+        bytes = Bytes.new(size, 'a'.ord.to_u8)
+        File.write(path, bytes)
+        fp = Crystal::IncrementalCache.fingerprint(path)
+        fps = {path => fp}
+
+        # Unchanged with touched mtime -> accepted.
+        File.touch(path, Time.utc + 5.seconds)
+        Crystal::IncrementalCache.any_file_changed?(fps).should be_false
+
+        # Flip byte at index 0, last byte of first chunk (buf_size - 1), and final byte (size - 1).
+        [0, buf_size - 1, size - 1].uniq.each do |offset|
+          mutated = bytes.dup
+          mutated[offset] = 'b'.ord.to_u8
+          write_preserving_mtime(path, mutated)
+          Crystal::IncrementalCache.any_file_changed?(fps).should be_true
+        end
+      end
+    end
+  end
+
+  it "checks every file across the parallel hashing threshold (threshold - 1, threshold, threshold + 8)" do
+    with_tempfile("content_hash_parallel_threshold") do |directory|
+      Dir.mkdir_p(directory)
+      threshold = Crystal::IncrementalCache::PARALLEL_HASH_THRESHOLD
+
+      [threshold - 1, threshold, threshold + 8].each do |count|
+        subdir = File.join(directory, "n_#{count}")
+        Dir.mkdir_p(subdir)
+        fps = {} of String => Crystal::FileFingerprint
+        paths = Array.new(count) do |i|
+          path = File.join(subdir, "file_#{i}.cr")
+          File.write(path, "# file #{i} content\n")
+          fps[path] = Crystal::IncrementalCache.fingerprint(path)
+          path
+        end
+
+        # Unchanged with several touched mtimes -> accepted.
+        File.touch(paths.first, Time.utc + 5.seconds)
+        File.touch(paths.last, Time.utc - 5.seconds)
+        Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_false
+
+        # Same-size 1-byte edit in the last file with restored mtime -> refused.
+        last_path = paths.last
+        original = File.read(last_path)
+        edited = original.sub("content", "Content")
+        edited.bytesize.should eq(original.bytesize)
+        write_preserving_mtime(last_path, edited)
+        Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_true
+      end
+    end
+  end
+
+  it "decides IncrementalCache.changed_files by content hash rather than mtime" do
+    with_tempfile("content_hash_changed_files") do |directory|
+      Dir.mkdir_p(directory)
+      touched = File.join(directory, "touched.cr")
+      edited = File.join(directory, "edited.cr")
+      removed = File.join(directory, "removed.cr")
+      added = File.join(directory, "added.cr")
+
+      File.write(touched, "VALUE_T = 1\n")
+      File.write(edited, "VALUE_E = 1\n")
+      File.write(removed, "VALUE_R = 1\n")
+
+      fps = {
+        touched => Crystal::IncrementalCache.fingerprint(touched),
+        edited  => Crystal::IncrementalCache.fingerprint(edited),
+        removed => Crystal::IncrementalCache.fingerprint(removed),
+      }
+      old_data = Crystal::IncrementalCacheData.new("1.0", "host", [] of String, "empty", fps)
+
+      # Touch `touched`, same-size edit with restored mtime on `edited`, add `added`, omit `removed`.
+      File.touch(touched, Time.utc + 10.seconds)
+      write_preserving_mtime(edited, "VALUE_E = 2\n")
+      File.write(added, "VALUE_A = 1\n")
+
+      changed = Crystal::IncrementalCache.changed_files(old_data, Set{touched, edited, added})
+      changed.includes?(touched).should be_false
+      changed.includes?(edited).should be_true
+      changed.includes?(added).should be_true
+      changed.includes?(removed).should be_true
+    end
+  end
+end

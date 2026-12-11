@@ -1,4 +1,9 @@
 require "json"
+require "llvm"
+require "crystal/digest/sha256"
+{% unless flag?(:without_mt) %}
+  require "wait_group"
+{% end %}
 require "./syntax/ast"
 require "./syntax/visitor"
 
@@ -124,6 +129,12 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter macro_program_runs : Array(Program::MacroProgramRun)? = nil
     @[JSON::Field(emit_null: false)]
+    getter macro_input_fingerprints : Hash(String, FileFingerprint)? = nil
+    @[JSON::Field(emit_null: false)]
+    getter macro_read_files : Hash(String, String?)? = nil
+    @[JSON::Field(emit_null: false)]
+    getter macro_file_checks : Hash(String, Bool)? = nil
+    @[JSON::Field(emit_null: false)]
     getter working_directory : String? = nil
     @[JSON::Field(emit_null: false)]
     getter sources_checked_at_unix_ms : Int64? = nil
@@ -144,7 +155,10 @@ module Crystal
                    @macro_program_runs : Array(Program::MacroProgramRun)? = nil,
                    @working_directory : String? = nil,
                    @sources_checked_at_unix_ms : Int64? = nil,
-                   @build_shape_identity : String? = nil)
+                   @build_shape_identity : String? = nil,
+                   @macro_input_fingerprints : Hash(String, FileFingerprint)? = nil,
+                   @macro_read_files : Hash(String, String?)? = nil,
+                   @macro_file_checks : Hash(String, Bool)? = nil)
     end
   end
 
@@ -157,6 +171,57 @@ module Crystal
     # The name the cache is written under while the build that produced it
     # is still linking in another process (see `Compiler::ObjectStage`).
     PENDING_CACHE_FILENAME = "incremental_cache.pending.json"
+
+    # Buffer size for streaming file hashes without per-file heap allocations.
+    HASH_BUFFER_SIZE = 65_536
+
+    # Minimum number of files to hash before fanning out across worker fibers.
+    PARALLEL_HASH_THRESHOLD = 32
+
+    # Computes the content hash of *bytes*, tagged with the algorithm name so
+    # records from older cache formats (empty string or untagged MD5) never
+    # match and trigger a clean rebuild.
+    def self.content_hash(bytes : Bytes) : String
+      {% if LibLLVM::IS_LT_150 %}
+        "sha256:#{Crystal::Digest::SHA256.hexdigest(bytes)}"
+      {% else %}
+        "blake3:#{LLVM::Blake3.hexdigest(bytes)}"
+      {% end %}
+    end
+
+    # :ditto:
+    def self.content_hash(content : String) : String
+      content_hash(content.to_slice)
+    end
+
+    # Streams *filename* through the content hash using *buffer* so verifying
+    # many files allocates no per-file content strings.
+    def self.hash_file(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : String
+      hash_file_with_size(filename, buffer)[0]
+    end
+
+    private def self.hash_file_with_size(filename : String, buffer : Bytes) : {String, Int64}
+      File.open(filename, "rb") do |file|
+        total_bytes = 0_i64
+        digest = {% if LibLLVM::IS_LT_150 %}
+                   hasher = Crystal::Digest::SHA256.new
+                   while (bytes_read = file.read(buffer)) > 0
+                     total_bytes += bytes_read
+                     hasher.update(buffer[0, bytes_read])
+                   end
+                   "sha256:#{hasher.final.hexstring}"
+                 {% else %}
+                   hasher = LLVM::Blake3.new
+                   while (bytes_read = file.read(buffer)) > 0
+                     total_bytes += bytes_read
+                     hasher.update(buffer[0, bytes_read])
+                   end
+                   "blake3:#{hasher.hexfinal}"
+                 {% end %}
+
+        {digest, total_bytes}
+      end
+    end
 
     # Load cache data from disk. Returns nil if missing, corrupt, or
     # version/target/flags mismatch.
@@ -188,52 +253,172 @@ module Crystal
       # Best effort -- don't fail compilation if cache can't be written
     end
 
-    # Compute a fingerprint for a single file using stat info and MD5 hash.
-    def self.fingerprint(filename : String) : FileFingerprint
-      info = File.info(filename)
-      content = File.read(filename)
-      content_hash = Crystal::Digest::MD5.hexdigest(content)
+    # Computes a fingerprint for *filename* using stat info and a content hash,
+    # reading the file once and recording the exact byte count hashed.
+    def self.fingerprint(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : FileFingerprint
+      File.open(filename, "rb") do |file|
+        info = file.info
+        total_bytes = 0_i64
+        digest = {% if LibLLVM::IS_LT_150 %}
+                   hasher = Crystal::Digest::SHA256.new
+                   while (bytes_read = file.read(buffer)) > 0
+                     total_bytes += bytes_read
+                     hasher.update(buffer[0, bytes_read])
+                   end
+                   "sha256:#{hasher.final.hexstring}"
+                 {% else %}
+                   hasher = LLVM::Blake3.new
+                   while (bytes_read = file.read(buffer)) > 0
+                     total_bytes += bytes_read
+                     hasher.update(buffer[0, bytes_read])
+                   end
+                   "blake3:#{hasher.hexfinal}"
+                 {% end %}
 
-      FileFingerprint.new(
-        filename: filename,
-        mtime_epoch: info.modification_time.to_unix_ms,
-        content_hash: content_hash,
-        byte_size: info.size,
-      )
+        FileFingerprint.new(
+          filename: filename,
+          mtime_epoch: info.modification_time.to_unix_ms,
+          content_hash: digest,
+          byte_size: total_bytes,
+        )
+      end
     end
 
-    # Fast fingerprint using only stat info (mtime + size). Skips reading
-    # file content and computing MD5 hash. Used on cold builds where no
-    # prior fingerprint exists to compare against.
-    def self.fingerprint_fast(filename : String) : FileFingerprint
-      info = File.info(filename)
-      FileFingerprint.new(
-        filename: filename,
-        mtime_epoch: info.modification_time.to_unix_ms,
-        content_hash: "",
-        byte_size: info.size,
-      )
+    # Checks whether any file in *fingerprints* differs from its recorded
+    # content hash.
+    #
+    # *precomputed_digests* holds `{content_hash, byte_size}` pairs already
+    # read during the current compilation; those are verified directly without
+    # re-reading from disk.
+    #
+    # For remaining files, a stat pass rejects missing files, non-regular
+    # files, missing recorded hashes, and byte-size mismatches immediately,
+    # and orders mtime-changed files first so edited builds fail fast. Reuse
+    # (`false`) is returned only after the content hash of every file matches.
+    def self.any_file_changed?(
+      fingerprints : Hash(String, FileFingerprint),
+      precomputed_digests : Hash(String, {String, Int64})? = nil,
+      n_threads : Int32 = 1,
+    ) : Bool
+      return true if fingerprints.empty?
+
+      stat_changed = [] of FileFingerprint
+      stat_unchanged = [] of FileFingerprint
+
+      fingerprints.each_value do |fp|
+        return true if fp.content_hash.empty?
+
+        if precomputed_digests && (digest_entry = precomputed_digests[fp.filename]?)
+          actual_hash, actual_size = digest_entry
+          return true if actual_size != fp.byte_size || actual_hash != fp.content_hash
+          next
+        end
+
+        begin
+          info = File.info(fp.filename)
+          return true unless info.file?
+          return true if info.size != fp.byte_size
+
+          if info.modification_time.to_unix_ms != fp.mtime_epoch
+            stat_changed << fp
+          else
+            stat_unchanged << fp
+          end
+        rescue IO::Error
+          return true
+        end
+      end
+
+      # Check stat-changed files first so a real same-size edit fails fast
+      # after hashing only the modified file(s).
+      unless stat_changed.empty?
+        return true if any_content_hash_mismatch?(stat_changed, n_threads)
+      end
+
+      # Verify every remaining file's content hash before allowing reuse.
+      unless stat_unchanged.empty?
+        return true if any_content_hash_mismatch?(stat_unchanged, n_threads)
+      end
+
+      false
     end
 
-    # Compare old fingerprints against a current set of files.
+    private def self.file_content_matches?(fp : FileFingerprint, buffer : Bytes) : Bool
+      return false if fp.content_hash.empty?
+
+      actual_hash, total_bytes = hash_file_with_size(fp.filename, buffer)
+      total_bytes == fp.byte_size && actual_hash == fp.content_hash
+    rescue IO::Error
+      false
+    end
+
+    private def self.any_content_hash_mismatch?(list_of_fingerprints : Array(FileFingerprint), n_threads : Int32) : Bool
+      {% unless flag?(:without_mt) %}
+        worker_count = {n_threads, list_of_fingerprints.size}.min
+        if worker_count > 1 && list_of_fingerprints.size >= PARALLEL_HASH_THRESHOLD
+          mismatch = Atomic(Int32).new(0)
+          next_index = Atomic(Int32).new(0)
+          count = list_of_fingerprints.size
+          wg = WaitGroup.new
+
+          worker_count.times do
+            wg.spawn do
+              buffer = Bytes.new(HASH_BUFFER_SIZE)
+              loop do
+                break if mismatch.get(:relaxed) != 0
+                index = next_index.add(1, :relaxed)
+                break if index >= count
+
+                unless file_content_matches?(list_of_fingerprints[index], buffer)
+                  mismatch.set(1, :relaxed)
+                  break
+                end
+              end
+            end
+          end
+
+          wg.wait
+          return mismatch.get(:acquire) != 0
+        end
+      {% end %}
+
+      buffer = Bytes.new(HASH_BUFFER_SIZE)
+      list_of_fingerprints.each do |fp|
+        return true unless file_content_matches?(fp, buffer)
+      end
+      false
+    end
+
+    # Compare old fingerprints against a current set of files by content hash.
     # Returns the set of filenames that have changed (new, modified, or removed).
-    def self.changed_files(old_data : IncrementalCacheData, current_files : Set(String)) : Set(String)
+    def self.changed_files(
+      old_data : IncrementalCacheData,
+      current_files : Set(String),
+      precomputed_digests : Hash(String, {String, Int64})? = nil,
+    ) : Set(String)
       changed = Set(String).new
+      buffer = Bytes.new(HASH_BUFFER_SIZE)
 
       # Check for new or modified files
       current_files.each do |filename|
         old_fp = old_data.file_fingerprints[filename]?
 
-        if old_fp.nil?
-          # New file not in previous cache
+        if old_fp.nil? || old_fp.content_hash.empty?
           changed.add(filename)
           next
         end
 
-        # Quick check: stat-based (mtime + size) before expensive hash
+        if precomputed_digests && (digest_entry = precomputed_digests[filename]?)
+          actual_hash, actual_size = digest_entry
+          if actual_size != old_fp.byte_size || actual_hash != old_fp.content_hash
+            changed.add(filename)
+          end
+          next
+        end
+
         begin
           info = File.info(filename)
-          if info.modification_time.to_unix_ms != old_fp.mtime_epoch || info.size != old_fp.byte_size
+          if !info.file? || info.size != old_fp.byte_size || !file_content_matches?(old_fp, buffer)
             changed.add(filename)
           end
         rescue IO::Error

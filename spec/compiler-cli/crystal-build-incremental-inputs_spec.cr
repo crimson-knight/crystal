@@ -78,6 +78,23 @@ describe "`crystal build --incremental` without a build server" do
       result.should be_success
       result.output.should_not contain(NO_CHANGES_LINE)
       printed.should eq("goodbye\n")
+
+      # Touching the input file without changing its content reuses the build.
+      greeting_path = File.join(project_dir, "data/greeting.txt")
+      File.touch(greeting_path, Time.utc + 10.seconds)
+      result, printed = project.build
+      result.should be_success
+      result.output.should contain(NO_CHANGES_LINE)
+      printed.should eq("goodbye\n")
+
+      # Same-size edit with restored nanosecond mtime rebuilds.
+      mtime_before = File.info(greeting_path).modification_time
+      project.write("data/greeting.txt", "GOODBYE\n")
+      File.utime(mtime_before, mtime_before, greeting_path)
+      result, printed = project.build
+      result.should be_success
+      result.output.should_not contain(NO_CHANGES_LINE)
+      printed.should eq("GOODBYE\n")
     end
   end
 end

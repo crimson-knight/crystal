@@ -314,6 +314,7 @@ module Crystal
 
         exists = File.exists?(filename)
         @program.infer_reuse_record.try &.add_file_check(filename, exists)
+        @program.compiler.try &.record_macro_file_check(filename, exists)
         @last = BoolLiteral.new(exists)
       end
     end
@@ -326,9 +327,11 @@ module Crystal
         begin
           content = File.read(filename)
           @program.infer_reuse_record.try &.add_file_read(filename, content)
+          @program.compiler.try &.record_macro_read_file(filename, content)
           @last = StringLiteral.new(content)
         rescue ex
           @program.infer_reuse_record.try &.add_file_read(filename, nil)
+          @program.compiler.try &.record_macro_read_file(filename, nil)
           node.raise ex.to_s unless nilable
           @last = NilLiteral.new
         end
