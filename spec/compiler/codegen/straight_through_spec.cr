@@ -203,8 +203,10 @@ describe "Crystal::ThrowawayDirectories.delete_stale" do
   it "deletes only a stale directory of the owner, and leaves links, files, newer directories and other owners' directories" do
     with_tempfile("throwaway_sweep") do |tempdir|
       Dir.mkdir_p(tempdir)
+      # What the prefixed link points at: a stale, closed directory of the
+      # owner, so a sweep that followed the link would delete through it.
       outside = File.join(tempdir, "outside")
-      Dir.mkdir(outside)
+      Dir.mkdir(outside, 0o700)
       File.write(File.join(outside, "kept.txt"), "kept")
 
       stale = File.join(tempdir, "crystal-straight-through-1-aaaaaaaaaaaa")
@@ -220,12 +222,19 @@ describe "Crystal::ThrowawayDirectories.delete_stale" do
       File.symlink(outside, link)
       plain_file = File.join(tempdir, "crystal-straight-through-4-dddddddddddd")
       File.write(plain_file, "not a directory")
+      opened_up = File.join(tempdir, "crystal-straight-through-5-eeeeeeeeeeee")
+      Dir.mkdir(opened_up)
+      File.chmod(opened_up, 0o777)
 
       a_day_and_an_hour_ago = Time.utc - 25.hours
       File.touch(File.join(stale, "nested"), a_day_and_an_hour_ago)
       File.touch(stale, a_day_and_an_hour_ago)
       File.touch(recent, Time.utc - 23.hours)
       File.touch(plain_file, a_day_and_an_hour_ago)
+      File.touch(opened_up, a_day_and_an_hour_ago)
+      # Through the link: the target and, as `stat` sees it, the link.
+      File.touch(link, a_day_and_an_hour_ago)
+      File.touch(outside, a_day_and_an_hour_ago)
 
       owner_id = File.info(stale).owner_id
 
@@ -238,7 +247,28 @@ describe "Crystal::ThrowawayDirectories.delete_stale" do
       Dir.exists?(recent).should be_true
       File.symlink?(link).should be_true
       File.file?(plain_file).should be_true
+      Dir.exists?(opened_up).should be_true
       File.read(File.join(outside, "kept.txt")).should eq("kept")
+    end
+  end
+
+  it "deletes nothing in a temporary directory others may write to without the sticky bit" do
+    with_tempfile("throwaway_sweep_open_tempdir") do |tempdir|
+      Dir.mkdir_p(tempdir)
+      stale = File.join(tempdir, "crystal-straight-through-1-aaaaaaaaaaaa")
+      Dir.mkdir(stale, 0o700)
+      File.touch(stale, Time.utc - 25.hours)
+      owner_id = File.info(stale).owner_id
+
+      File.chmod(tempdir, 0o777)
+      Crystal::ThrowawayDirectories.delete_stale(tempdir, owner_id)
+      Dir.exists?(stale).should be_true
+
+      File.chmod(tempdir, 0o1777)
+      Crystal::ThrowawayDirectories.delete_stale(tempdir, owner_id)
+      Dir.exists?(stale).should be_false
+    ensure
+      File.chmod(tempdir, 0o700) if tempdir && Dir.exists?(tempdir)
     end
   end
 end

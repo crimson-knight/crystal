@@ -22,16 +22,25 @@ module Crystal
     @@handlers_installed = false
 
     # Creates a new directory, deletes the stale directories of the same
-    # owner, and returns the new directory's path.
+    # owner, and returns the new directory's path. The directory is listed
+    # and the handlers are in place before it is created, so an exit or a
+    # signal from then on deletes it.
     def self.create : String
       tempdir = Dir.tempdir
       directory = File.join(tempdir, "#{PREFIX}#{Process.pid}-#{Random::Secure.hex(6)}")
-      Dir.mkdir(directory, 0o700)
-      delete_stale(tempdir, File.info(directory).owner_id)
       @@lock.synchronize do
-        @@list_of_open_directories << directory
         install_handlers unless @@handlers_installed
+        @@list_of_open_directories << directory
       end
+
+      begin
+        Dir.mkdir(directory, 0o700)
+      rescue error : File::Error
+        @@lock.synchronize { @@list_of_open_directories.delete(directory) }
+        raise error
+      end
+
+      delete_stale(tempdir, File.info(directory).owner_id)
       directory
     end
 
@@ -51,9 +60,16 @@ module Crystal
 
     # Deletes the throwaway directories in *tempdir* that *owner_id* created
     # and last changed more than `STALE_AFTER` ago. An entry is deleted only
-    # when it is a directory itself (not a link to one) owned by *owner_id*;
-    # links, files and the directories of other users are left.
+    # when it is a directory itself (not a link to one), owned by *owner_id*
+    # and closed to everyone else (no group or other permission bits), as a
+    # throwaway directory is created; links, files, opened-up directories and
+    # the directories of other users are left. Nothing is deleted when
+    # *tempdir* is writable by group or others without the sticky bit, where
+    # another user could swap an entry for a link during the walk.
     def self.delete_stale(tempdir : String, owner_id : String) : Nil
+      tempdir_info = File.info(tempdir)
+      return if tempdir_info.permissions.value & 0o022 != 0 && !tempdir_info.flags.sticky?
+
       stale_before = Time.utc - STALE_AFTER
       Dir.children(tempdir).each do |child|
         next unless child.starts_with?(PREFIX)
@@ -61,6 +77,7 @@ module Crystal
         path = File.join(tempdir, child)
         directory_info = File.info?(path, follow_symlinks: false)
         next unless directory_info && directory_info.directory? && directory_info.owner_id == owner_id
+        next unless directory_info.permissions.value & 0o077 == 0
         next unless directory_info.modification_time < stale_before
 
         delete_tree(path, owner_id)
