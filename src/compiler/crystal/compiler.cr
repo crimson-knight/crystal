@@ -4050,7 +4050,7 @@ module Crystal
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
         plan = llvm_mod.plan_partitions(@part_count,
-          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+          cluster_share: ENV["CRYSTAL_R1_CLUSTER_SHARE"]?.try(&.to_f?) || Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
           import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
           import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
           local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
