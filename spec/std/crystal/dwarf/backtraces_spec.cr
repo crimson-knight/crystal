@@ -195,5 +195,60 @@ describe Crystal::DWARF::Backtraces do
       backtraces.lookup_function_name(0x402f).should eq("dwarf5_fn".to_slice)
       backtraces.lookup_function_name(0x4030).should be_nil
     end
+
+    {% if flag?(:bits64) %}
+      it "resolves a subprogram with a DW_FORM_udata high_pc offset above UInt32::MAX" do
+        abbrev_io = IO::Memory.new
+        write_abbrev_entry(abbrev_io, 1_u32, Crystal::DWARF::DW_TAG_subprogram.to_u32, false, [
+          {Crystal::DWARF::DW_AT_low_pc.to_u32, Crystal::DWARF::DW_FORM_addr},
+          {Crystal::DWARF::DW_AT_high_pc.to_u32, Crystal::DWARF::DW_FORM_udata},
+          {Crystal::DWARF::DW_AT_name.to_u32, Crystal::DWARF::DW_FORM_string},
+        ])
+        write_uleb128(abbrev_io, 0_u32)
+
+        body_io = IO::Memory.new
+        write_uleb128(body_io, 1_u32)
+        write_addr(body_io, LibC::SizeT.new(0x1000))
+        # ULEB128 encoding of UInt32::MAX + 1 (0x1_0000_0000)
+        body_io.write(Bytes[0x80, 0x80, 0x80, 0x80, 0x10])
+        body_io.write("wide_udata_fn\0".to_slice)
+
+        backtraces = Crystal::DWARF::Backtraces.new
+        backtraces.debug_abbrev = abbrev_io.to_slice
+        backtraces.debug_info = write_dwarf4_cu(body_io.to_slice)
+        backtraces.build_caches
+
+        wide_end = 0x1000_u64 + UInt32::MAX.to_u64 + 1_u64
+        backtraces.lookup_function_name(0x0fff_u64).should be_nil
+        backtraces.lookup_function_name(0x1000_u64).should eq("wide_udata_fn".to_slice)
+        backtraces.lookup_function_name(wide_end - 1_u64).should eq("wide_udata_fn".to_slice)
+        backtraces.lookup_function_name(wide_end).should be_nil
+      end
+    {% end %}
+  end
+
+  describe "Crystal::DWARF::Info#read_uint64_attribute" do
+    it "decodes UInt32::MAX, UInt32::MAX + 1, and UInt64::MAX without truncation and rejects overflow/truncation" do
+      valid = IO::Memory.new
+      valid.write(Bytes[0xff, 0xff, 0xff, 0xff, 0x0f])                               # UInt32::MAX
+      valid.write(Bytes[0x80, 0x80, 0x80, 0x80, 0x10])                               # UInt32::MAX + 1
+      valid.write(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]) # UInt64::MAX
+
+      info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, valid.to_slice, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata).should eq(UInt32::MAX.to_u64)
+      info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata).should eq(UInt32::MAX.to_u64 + 1_u64)
+      info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata).should eq(UInt64::MAX)
+
+      overflow_bytes = Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]
+      overflow_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, overflow_bytes, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(OverflowError, "ULEB128 value overflows UInt64") do
+        overflow_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata)
+      end
+
+      truncated_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError) do
+        truncated_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata)
+      end
+    end
   end
 end

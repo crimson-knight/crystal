@@ -109,7 +109,7 @@ module Crystal::DWARF
     def read_uint64_attribute(form : UInt32) : UInt64
       case form
       when DW_FORM_addrx, DW_FORM_strx, DW_FORM_udata, DW_FORM_GNU_addr_index, DW_FORM_GNU_str_index
-        @reader.read_uleb128.to_u64
+        @reader.read_uleb128_u64
       when DW_FORM_addrx1, DW_FORM_data1, DW_FORM_strx1
         @reader.read_u8.to_u64
       when DW_FORM_addrx2, DW_FORM_data2, DW_FORM_strx2

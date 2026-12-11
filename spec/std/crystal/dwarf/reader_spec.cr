@@ -359,4 +359,46 @@ describe Crystal::DWARF::Reader do
       reader.eof?.should be_true
     end
   end
+
+  describe "#read_uleb128_u64" do
+    it "reads values at UInt32 and UInt64 boundaries" do
+      # 0
+      reader = Crystal::DWARF::Reader.new(Bytes[0x00])
+      reader.read_uleb128_u64.should eq(0_u64)
+      reader.eof?.should be_true
+
+      # UInt32::MAX (0xffff_ffff)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0x0f])
+      reader.read_uleb128_u64.should eq(UInt32::MAX.to_u64)
+      reader.eof?.should be_true
+
+      # UInt32::MAX + 1 (0x1_0000_0000)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x10])
+      reader.read_uleb128_u64.should eq(UInt32::MAX.to_u64 + 1_u64)
+      reader.eof?.should be_true
+
+      # UInt64::MAX (0xffff_ffff_ffff_ffff)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+      reader.read_uleb128_u64.should eq(UInt64::MAX)
+      reader.eof?.should be_true
+    end
+
+    it "raises OverflowError on values above UInt64::MAX or overlong encodings" do
+      # UInt64::MAX + 1 (2^64)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+      expect_raises(OverflowError, "ULEB128 value overflows UInt64") { reader.read_uleb128_u64 }
+
+      # 11-byte overlong encoding
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+      expect_raises(OverflowError, "ULEB128 value overflows UInt64") { reader.read_uleb128_u64 }
+    end
+
+    it "raises IO::EOFError on truncated encodings" do
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80])
+      expect_raises(IO::EOFError) { reader.read_uleb128_u64 }
+
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+      expect_raises(IO::EOFError) { reader.read_uleb128_u64 }
+    end
+  end
 end

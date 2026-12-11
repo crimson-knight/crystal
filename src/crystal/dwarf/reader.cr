@@ -102,6 +102,26 @@ struct Crystal::DWARF::Reader
     result
   end
 
+  # Reads an unsigned LEB128 integer into a `UInt64`, raising `OverflowError`
+  # if the encoded value exceeds `UInt64::MAX` or uses more than 10 bytes.
+  def read_uleb128_u64 : UInt64
+    result = 0_u64
+    shift = 0
+
+    while true
+      byte = read_u8
+      payload = (byte & 0x7f_u8).to_u64
+      if shift > 63 || (shift == 63 && payload > 1_u64)
+        raise OverflowError.new("ULEB128 value overflows UInt64")
+      end
+      result |= payload << shift
+      break if byte.bit(7) == 0
+      shift += 7
+    end
+
+    result
+  end
+
   def read_sleb128 : Int32
     result = 0_i32
     shift = 0
