@@ -196,6 +196,8 @@ describe "`crystal run` stopped by a signal while it links" do
             until compiler.terminated? || Time.instant > deadline
               sleep 50.milliseconds
             end
+            # The signal ended the compiler, not the stop below.
+            compiler.terminated?.should be_true
           ensure
             if File.exists?(linker_pid_file) && (linker_pid = File.read(linker_pid_file).strip.to_i64?)
               Process.signal(Signal::KILL, linker_pid) rescue nil
@@ -204,7 +206,7 @@ describe "`crystal run` stopped by a signal while it links" do
           end
           status = compiler.wait
 
-          status.success?.should be_false
+          status.exit_signal?.should eq(signal)
           Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should be_empty
         end
       end

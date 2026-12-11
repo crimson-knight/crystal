@@ -114,7 +114,7 @@ end
 
 # Writes a program that leaves `program-started`, then waits for `release`
 # and prints "program finished". SIGTERM or SIGHUP makes it leave
-# `program-got-<signal>` and exit 0.
+# `program-got-<signal>` and go on waiting.
 private def write_waiting_program(work_directory : String) : String
   Dir.mkdir_p(work_directory)
   path = File.join(work_directory, "program.cr")
@@ -123,7 +123,6 @@ private def write_waiting_program(work_directory : String) : String
     {Signal::TERM, Signal::HUP}.each do |signal|
       signal.trap do |received|
         File.write(File.join(marker_directory, "program-got-\#{received}"), "")
-        exit 0
       end
     end
     File.write(File.join(marker_directory, "program-started"), "")
@@ -220,19 +219,32 @@ end
 describe "`crystal run` sent a signal while the program runs" do
   {% unless flag?(:win32) %}
     {Signal::TERM, Signal::HUP}.each do |signal|
-      it "passes #{signal} on to the program, then deletes its executable" do
+      it "passes #{signal} on to the program, keeps its executable while it runs, then deletes it" do
         with_tempfile("forwarded-#{signal}") do |work_directory|
           run = SignaledRun.new(work_directory, program_path: write_waiting_program(work_directory))
           begin
             run.wait_for("program-started")
-            run.list_of_reserved_names.should_not be_empty
+            list_of_names_while_running = run.list_of_reserved_names
+            list_of_names_while_running.should_not be_empty
+            {% if flag?(:darwin) %}
+              list_of_names_while_running.any?(&.ends_with?(".dwarf")).should be_true
+            {% end %}
             run.signal(signal)
+            run.wait_for("program-got-#{signal}")
+
+            # The program survived the signal, so it keeps its executable
+            # and debug files until it ends.
+            sleep 500.milliseconds
+            run.process.terminated?.should be_false
+            run.list_of_reserved_names.sort.should eq(list_of_names_while_running.sort)
+
+            run.release
             run.status.success?.should be_true
           ensure
             run.stop
           end
 
-          File.exists?(run.marker_path("program-got-#{signal}")).should be_true
+          run.output.to_s.should contain("program finished")
           run.list_of_reserved_names.should be_empty
         end
       end
