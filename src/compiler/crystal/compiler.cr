@@ -4051,7 +4051,7 @@ module Crystal
           s1_late_free = ENV["CRYSTAL_S1_LATE_FREE"]? == "1"
           s1_timers = ENV["CRYSTAL_S1_TIMERS"]? == "1"
           s1_free_started = Time.instant
-          release_partitioned_module unless s1_late_free
+          release_partitioned_module unless s1_late_free || ENV["CRYSTAL_S1_NO_FREE"]? == "1"
           STDERR.puts "S1 free_seconds=#{(Time.instant - s1_free_started).total_seconds.round(4)} at=#{(s1_free_started - split_started_at).total_seconds.round(4)} late=#{s1_late_free}" if s1_timers
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
@@ -4086,7 +4086,7 @@ module Crystal
                   slots.send(nil)
                   everyone_prepared.done
                 end
-                everyone_prepared.wait
+                everyone_prepared.wait unless ENV["CRYSTAL_S1_NO_BARRIER"]? == "1"
                 slots.receive
                 s1_released = Time.instant
                 begin
@@ -4176,9 +4176,14 @@ module Crystal
       # use, and emits its object and its record.
       private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
         names_the_others_use = Set(String).new
-        list_of_partitions.each do |other_partition|
-          next if other_partition.same?(partition)
-          other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
+        if ENV["CRYSTAL_S1_NO_BARRIER"]? == "1"
+          # Probe upper bound: keep every promotion exported, so nothing waits for the others.
+          names_the_others_use.concat(partition.llvm_mod.list_of_recorded_promotion_names)
+        else
+          list_of_partitions.each do |other_partition|
+            next if other_partition.same?(partition)
+            other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
+          end
         end
         llvm_module = partition.llvm_mod
         list_of_exports = llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
