@@ -36,7 +36,7 @@ private PARTITION_RECORDS_OUTPUT = "5\n2\n[\"rescued\", 4, \"rescued\", 8]\n"
 private LIST_OF_EDITS = {
   "a body"          => ->(source : String) { source.sub("@@count += 1", "@@count += 1\n    @@count += 0") },
   "an added method" => ->(source : String) { source.sub("  def self.count\n", "  def self.added : Int32\n    @@count * 3\n  end\n\n  def self.count\n").sub("puts Counter.count,", "puts Counter.count, Counter.added,") },
-  "a signature"     => ->(source : String) { source.sub("def risky(number)", "def risky(number : Int32) : Int32") },
+  "a signature"     => ->(source : String) { source.sub("def risky(number)\n    raise ArgumentError.new(\"bad \#{number}\") if number.odd?\n    number * 2", "def risky(number, factor = 3)\n    raise ArgumentError.new(\"bad \#{number}\") if number.odd?\n    number * factor") },
 }
 
 # Builds `directory/program.cr` from *source* with `--release` in four
