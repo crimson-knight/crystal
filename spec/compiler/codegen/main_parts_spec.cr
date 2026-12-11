@@ -336,12 +336,12 @@ describe "Code gen: top-level code in parts" do
 
     with_env("CRYSTAL_MAIN_PART_NODES", part_nodes.to_s) do
       with_env("CRYSTAL_MAIN_PARTS", nil) do
-        below_result = semantic(build_threshold_source.call(1))
+        below_result = semantic(build_threshold_source.call(1), inject_primitives: true)
         scan_block_nodes.call(below_result.node).should eq(threshold - 1)
         below_mod = below_result.program.codegen(below_result.node, single_module: true)[""].mod
         collect_part_names.call(below_mod).should be_empty
 
-        at_result = semantic(build_threshold_source.call(2))
+        at_result = semantic(build_threshold_source.call(2), inject_primitives: true)
         scan_block_nodes.call(at_result.node).should eq(threshold)
         at_mod = at_result.program.codegen(at_result.node, single_module: true)[""].mod
         at_parts = collect_part_names.call(at_mod)
@@ -358,7 +358,7 @@ describe "Code gen: top-level code in parts" do
       end
 
       with_env("CRYSTAL_MAIN_PARTS", "0") do
-        disabled_result = semantic(build_threshold_source.call(2))
+        disabled_result = semantic(build_threshold_source.call(2), inject_primitives: true)
         disabled_mod = disabled_result.program.codegen(disabled_result.node, single_module: true)[""].mod
         collect_part_names.call(disabled_mod).should be_empty
       end
@@ -366,7 +366,7 @@ describe "Code gen: top-level code in parts" do
   end
 
   it "tracks address-taken locals in MainParts::Scan for pointerof and out" do
-    pointerof_node = Crystal::Parser.parse("pointerof(a.@field)")
+    pointerof_node = Crystal::Parser.parse("a = nil; pointerof(a.@field)")
     pointerof_scan = Crystal::CodeGenVisitor::MainParts::Scan.new
     pointerof_node.accept pointerof_scan
     pointerof_scan.address_taken_var_names.should eq(Set{"a"})
@@ -385,7 +385,7 @@ describe "Code gen: top-level code in parts" do
         sum = 0_i64
         i = 0
         while i < len
-          sum ^= ptr[i]
+          sum &+= ptr[i]
           i &+= 1
         end
         sum
@@ -395,7 +395,7 @@ describe "Code gen: top-level code in parts" do
       def clobber_stack(depth : Int32) : Int64
         scratch = StaticArray(Int64, 256).new { |i| 0x5a5a5a5a5a5a5a5a_i64 ^ depth ^ i }
         value = touch_buffer(scratch.to_unsafe, 256)
-        depth > 0 ? clobber_stack(depth - 1) ^ value : value
+        depth > 0 ? clobber_stack(depth - 1) &+ value : value
       end
 
       def run(&)
