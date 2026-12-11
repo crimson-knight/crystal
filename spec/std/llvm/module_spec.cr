@@ -131,6 +131,61 @@ ensure
   ir_file.try(&.delete)
 end
 
+private def constant_table_ir(entry_count : Int32) : String
+  entries = String.build do |io|
+    entry_count.times do |i|
+      io << "@entry_" << i << " = private constant i32 " << i << "\n"
+    end
+  end
+  elements = Array.new(entry_count) { |i| "ptr @entry_#{i}" }.join(", ")
+
+  <<-LLVM
+    #{entries}
+    @const_table = private constant [#{entry_count} x ptr] [#{elements}]
+    @shared_counter = private global i32 0
+    @pinned_used = private global i32 1
+    @llvm.used = appending global [1 x ptr] [ptr @pinned_used], section "llvm.metadata"
+
+    define i32 @aaa_root(ptr %slot, i64 %index) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 1
+      %c2 = mul i32 %c1, 3
+      %c3 = sub i32 %c2, 7
+      %c4 = xor i32 %c3, 11
+      %c5 = add i32 %c4, 13
+      %c6 = mul i32 %c5, 17
+      %c7 = sub i32 %c6, 19
+      %c8 = xor i32 %c7, 23
+      %elem_ptr = getelementptr inbounds [#{entry_count} x ptr], ptr @const_table, i64 0, i64 %index
+      %entry_ptr = load ptr, ptr %elem_ptr
+      %entry_val = load i32, ptr %entry_ptr
+      %count = load i32, ptr @shared_counter
+      %sum = add i32 %c8, %entry_val
+      %out = add i32 %sum, %count
+      ret i32 %out
+    }
+
+    define i32 @zzz_root(ptr %slot, i64 %index) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 2
+      %c2 = mul i32 %c1, 5
+      %c3 = sub i32 %c2, 9
+      %c4 = xor i32 %c3, 13
+      %c5 = add i32 %c4, 15
+      %c6 = mul i32 %c5, 19
+      %c7 = sub i32 %c6, 21
+      %c8 = xor i32 %c7, 25
+      %elem_ptr = getelementptr inbounds [#{entry_count} x ptr], ptr @const_table, i64 0, i64 %index
+      %entry_ptr = load ptr, ptr %elem_ptr
+      %entry_val = load i32, ptr %entry_ptr
+      %count = load i32, ptr @shared_counter
+      %sum = add i32 %c8, %entry_val
+      %out = add i32 %sum, %count
+      ret i32 %out
+    }
+    LLVM
+end
+
 describe LLVM::Module do
   describe "#plan_partitions" do
     it "copies a small callee of another partition as a local function, together with its private helper" do
@@ -189,6 +244,92 @@ describe LLVM::Module do
       ensure
         plan.dispose
       end
+    end
+
+    it "copies constant tables up to 32 distinct global references, skips larger tables, keeps their sole-parent children with them, and balances shared globals off part 0" do
+      # Exact edge (32 distinct global references): copied as available_externally.
+      edge_context = LLVM::Context.new
+      edge_mod = parse_ir_module(edge_context, constant_table_ir(32))
+      edge_plan = edge_mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the 32-entry module was not split" unless edge_plan
+      begin
+        first_ctx = LLVM::Context.new
+        second_ctx = LLVM::Context.new
+        first_part = edge_plan.load_part(0, first_ctx)[0].to_s
+        second_part = edge_plan.load_part(1, second_ctx)[0].to_s
+
+        first_part.should contain("available_externally hidden constant [32 x ptr]")
+        first_part.should contain("@llvm.used = appending global")
+        first_part.should contain("external hidden global i32")
+        second_part.should contain("hidden constant [32 x ptr]")
+        second_part.should contain("hidden global i32 0")
+        second_part.should_not contain("@llvm.used =")
+      ensure
+        edge_plan.dispose
+      end
+
+      # One step outside (33 distinct global references): left as external
+      # declaration in part 0; home and sole-parent children stay in part 1.
+      large_context = LLVM::Context.new
+      large_mod = parse_ir_module(large_context, constant_table_ir(33))
+      large_plan = large_mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the 33-entry module was not split" unless large_plan
+      begin
+        first_ctx = LLVM::Context.new
+        second_ctx = LLVM::Context.new
+        first_part = large_plan.load_part(0, first_ctx)[0].to_s
+        second_part = large_plan.load_part(1, second_ctx)[0].to_s
+
+        first_part.should contain("external hidden constant [33 x ptr]")
+        first_part.should_not contain("available_externally hidden constant [33 x ptr]")
+        first_part.should_not contain("@entry_0")
+        first_part.should contain("@llvm.used = appending global")
+        second_part.should contain("hidden constant [33 x ptr]")
+        second_part.should contain("@entry_0 = private constant i32 0")
+        second_part.should contain("@entry_32 = private constant i32 32")
+        second_part.should_not contain("@llvm.used =")
+      ensure
+        large_plan.dispose
+      end
+    end
+
+    it "materializes each partition directly via #load_part with the exact IR and BLAKE3 hash of #part_bitcode, and rejects invalid indices or disposed plans" do
+      context = LLVM::Context.new
+      mod = parse_ir_module(context, PARTITIONED_IR)
+      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the module was not split" unless plan
+      begin
+        2.times do |index|
+          direct_ctx = LLVM::Context.new
+          parsed_ctx = LLVM::Context.new
+          direct_mod, direct_hash = plan.load_part(index, direct_ctx)
+
+          bitcode = plan.part_bitcode(index)
+          expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
+          parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
+          bitcode.dispose
+
+          direct_hash.should eq(expected_hash)
+          direct_mod.to_s.should eq(parsed_mod.to_s)
+
+          unhashed_ctx = LLVM::Context.new
+          unhashed_mod, unhashed_digest = plan.load_part(index, unhashed_ctx, hashes: false)
+          unhashed_digest.should be_nil
+          unhashed_mod.to_s.should eq(parsed_mod.to_s)
+        end
+
+        invalid_ctx = LLVM::Context.new
+        expect_raises(ArgumentError) { plan.load_part(-1, invalid_ctx) }
+        expect_raises(Exception, /no such release partition/) { plan.load_part(2, invalid_ctx) }
+      ensure
+        plan.dispose
+      end
+
+      disposed_ctx = LLVM::Context.new
+      expect_raises(Exception, /disposed/) { plan.load_part(0, disposed_ctx) }
     end
   end
 end

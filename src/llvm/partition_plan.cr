@@ -1,6 +1,8 @@
 # A module split into parts by `LLVM::Module#plan_partitions`: the promoted
 # module's bitcode, written once, and what each part keeps of it.
 class LLVM::PartitionPlan
+  private BLAKE3_DIGEST_BYTESIZE = 32
+
   @disposed = false
 
   def initialize(@unwrap : LibLLVMExt::PartitionPlanRef)
@@ -11,13 +13,37 @@ class LLVM::PartitionPlan
   # functions: several threads can read parts at the same time. The caller
   # owns the buffer and disposes of it.
   def part_bitcode(index : Int32) : MemoryBuffer
-    buffer = LibLLVMExt.partition_plan_part_bitcode(self, index, out error_message)
+    raise "BUG: release partition plan was disposed" if @disposed
+    raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
+
+    buffer = LibLLVMExt.partition_plan_part_bitcode(self, index.to_u32, out error_message)
     if buffer.null?
       message = error_message ? String.new(error_message) : "unknown error"
       LibLLVM.dispose_message(error_message) if error_message
       raise "BUG: failed to read release partition #{index}: #{message}"
     end
     MemoryBuffer.new(buffer)
+  end
+
+  # Materializes the part at *index* directly into *context* without an extra
+  # bitcode round-trip. When *hashes* is true, returns the module together with
+  # the 64-character lowercase hexadecimal BLAKE3 digest of its unoptimized
+  # bitcode (matching `Crystal::BitcodeHash.of_part` on `#part_bitcode`); when
+  # *hashes* is false, skips serializing and hashing the part's bitcode and
+  # returns `nil` for the digest.
+  def load_part(index : Int32, context : Context, *, hashes : Bool = true) : {Module, String?}
+    raise "BUG: release partition plan was disposed" if @disposed
+    raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
+
+    digest = uninitialized UInt8[BLAKE3_DIGEST_BYTESIZE]
+    hash_ptr = hashes ? digest.to_unsafe : Pointer(UInt8).null
+    module_ref = LibLLVMExt.partition_plan_part_module(self, index.to_u32, context, hash_ptr, out error_message)
+    if module_ref.null?
+      message = error_message ? String.new(error_message) : "unknown error"
+      LibLLVM.dispose_message(error_message) if error_message
+      raise "BUG: failed to read release partition #{index}: #{message}"
+    end
+    {Module.new(module_ref, context), hashes ? digest.to_slice.hexstring : nil}
   end
 
   # The size of the promoted module's bitcode, which the parts read from:

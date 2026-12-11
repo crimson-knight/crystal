@@ -9,6 +9,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <llvm/MC/MCAsmInfo.h>
 #include <llvm/Support/CodeGen.h>
@@ -18,6 +19,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #if LLVM_VERSION_MAJOR >= 17
+#include <llvm/Support/BLAKE3.h>
 #include <llvm/TargetParser/Triple.h>
 #else
 #include <llvm/ADT/Triple.h>
@@ -150,6 +152,36 @@ void LLVMExtForEachGlobalIn(const Constant *constant,
       LLVMExtForEachGlobalIn(operand_constant, visited, callback);
 }
 
+// Returns true when `constant` refers to more than `limit` distinct global
+// values (short-circuiting as soon as the limit is exceeded). Used to keep
+// giant constant lookup tables such as the type-id-to-class-name table from
+// being copied as `available_externally` (along with thousands of referenced
+// string literals) into every release partition.
+bool LLVMExtConstantExceedsGlobalRefLimit(const Constant *constant,
+                                          SmallPtrSetImpl<const Constant *> &visited,
+                                          unsigned &count, unsigned limit) {
+  if (!visited.insert(constant).second)
+    return false;
+  if (isa<GlobalValue>(constant))
+    return ++count > limit;
+  for (const Use &operand : constant->operands())
+    if (auto *operand_constant = dyn_cast<Constant>(operand.get()))
+      if (LLVMExtConstantExceedsGlobalRefLimit(operand_constant, visited, count, limit))
+        return true;
+  return false;
+}
+
+// Deterministic 64-bit FNV-1a hash of a symbol name for edit-stable placement
+// of shared global variables across release partitions.
+uint64_t LLVMExtHashGlobalName(StringRef name) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char byte : name) {
+    hash ^= byte;
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
 // Calls `callback` with every global value that the body of `function`
 // refers to (its instructions' operands and its personality function).
 template <typename Callback>
@@ -235,6 +267,128 @@ struct PartitionPlan {
   // Per part, the local definitions of its own that were promoted.
   std::vector<std::vector<std::string>> list_of_promotion_names;
 };
+
+// Materializes part `index` of `plan` directly into `context`, reading only the
+// bodies of the part's home and imported functions from `plan.bitcode`.
+Expected<std::unique_ptr<Module>> LLVMExtMaterializePartitionModule(const PartitionPlan &plan,
+                                                                    unsigned index,
+                                                                    LLVMContext &context) {
+  if (index >= plan.list_of_function_roles.size())
+    return createStringError(inconvertibleErrorCode(), "no such release partition");
+
+  Expected<std::unique_ptr<Module>> module_or_error = getLazyBitcodeModule(
+      MemoryBufferRef(StringRef(plan.bitcode.data(), plan.bitcode.size()), "crystal-release-partitions"),
+      context, /* ShouldLazyLoadMetadata */ true);
+  if (!module_or_error)
+    return module_or_error.takeError();
+  Module &module = **module_or_error;
+
+  const auto &function_roles = plan.list_of_function_roles[index];
+  const auto &variable_roles = plan.list_of_variable_roles[index];
+  if (module.size() != function_roles.size() || module.global_size() != variable_roles.size())
+    return createStringError(inconvertibleErrorCode(),
+                             "release partition bitcode lists other values than its plan");
+
+  unsigned position = 0;
+  for (Function &function : module) {
+    uint8_t role = function_roles[position++];
+    if (function.isDeclaration())
+      continue;
+    if (role == PartitionPlan::Drop) {
+      function.deleteBody();
+      function.setComdat(nullptr);
+    } else if (Error error = function.materialize()) {
+      return std::move(error);
+    }
+  }
+  position = 0;
+  for (GlobalVariable &variable : module.globals()) {
+    uint8_t role = variable_roles[position++];
+    if (variable.isDeclaration())
+      continue;
+    if (role == PartitionPlan::Drop) {
+      variable.setInitializer(nullptr);
+      variable.setLinkage(GlobalValue::ExternalLinkage);
+      variable.setComdat(nullptr);
+    } else if (role == PartitionPlan::Import) {
+      variable.setLinkage(GlobalValue::AvailableExternallyLinkage);
+    }
+  }
+  // Aliases and ifuncs live in part 0; the other parts declare what they
+  // name (an alias cannot refer to another object).
+  if (index != 0) {
+    auto replace_by_declaration = [&](GlobalValue &value) {
+      GlobalValue *declaration;
+      if (auto *function_type = dyn_cast<FunctionType>(value.getValueType()))
+        declaration = Function::Create(function_type, GlobalValue::ExternalLinkage,
+                                       value.getAddressSpace(), "", &module);
+      else
+        declaration = new GlobalVariable(module, value.getValueType(), false,
+                                         GlobalValue::ExternalLinkage, nullptr, "", nullptr,
+                                         value.getThreadLocalMode(), value.getAddressSpace());
+      declaration->takeName(&value);
+      value.replaceAllUsesWith(declaration);
+    };
+    for (GlobalAlias &alias : make_early_inc_range(module.aliases())) {
+      replace_by_declaration(alias);
+      alias.eraseFromParent();
+    }
+    for (GlobalIFunc &ifunc : make_early_inc_range(module.ifuncs())) {
+      replace_by_declaration(ifunc);
+      ifunc.eraseFromParent();
+    }
+  }
+  if (Error error = module.materializeAll())
+    return std::move(error);
+
+  auto is_only_called_directly = [](const Function &function) {
+    return llvm::all_of(function.uses(), [](const Use &use) {
+      auto *call = dyn_cast<CallBase>(use.getUser());
+      return call && call->isCallee(&use);
+    });
+  };
+  position = 0;
+  for (Function &function : module) {
+    uint8_t role = function_roles[position++];
+    if (role == PartitionPlan::ImportLocally) {
+      // The plan found only direct calls to it in this part, and exports
+      // no definition of it for this part.
+      function.removeDeadConstantUsers();
+      if (!is_only_called_directly(function))
+        return createStringError(inconvertibleErrorCode(),
+                                 "a local copy in a release partition is used other than by calls");
+      function.setLinkage(GlobalValue::InternalLinkage);
+      function.setVisibility(GlobalValue::DefaultVisibility);
+      function.setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    } else if (role == PartitionPlan::Import) {
+      function.setLinkage(GlobalValue::AvailableExternallyLinkage);
+    }
+  }
+
+  for (Function &function : make_early_inc_range(module)) {
+    if (function.isDeclaration()) {
+      function.removeDeadConstantUsers();
+      if (function.use_empty())
+        function.eraseFromParent();
+    }
+  }
+  for (GlobalVariable &variable : make_early_inc_range(module.globals())) {
+    if (variable.isDeclaration()) {
+      variable.removeDeadConstantUsers();
+      if (variable.use_empty())
+        variable.eraseFromParent();
+    }
+  }
+
+  SmallVector<GlobalValue *, 0> list_of_promotions;
+  for (const std::string &name : plan.list_of_promotion_names[index])
+    if (GlobalValue *value = module.getNamedValue(name))
+      list_of_promotions.push_back(value);
+  LLVMExtRecordPromotions(module, list_of_promotions);
+  module.setModuleIdentifier("crystal-release-partition");
+
+  return std::move(*module_or_error);
+}
 #endif
 
 } // namespace
@@ -821,15 +975,22 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // or are always inlined; followed `import_depth` levels deep, the limits
 // scaled by `import_limit_decay` at each level, and only together with the
 // private helpers they call (see below); and `available_externally` copies
-// of the constant global variables its code reads. A copy of at most
-// `local_import_instruction_limit` instructions that the part only calls
+// of the small constant global variables its code reads (skipping large
+// constant tables that reference more than 32 globals, so every partition
+// does not duplicate thousands of class-name or symbol strings). A copy of at
+// most `local_import_instruction_limit` instructions that the part only calls
 // directly is `internal` (see `LLVMExtPartitionPlanPartBitcode`) and is not
 // promoted for that part; other copies are `available_externally`. A global
-// variable lives in the one part whose functions use it, or in part 0 when
-// several do (or another variable's initializer names it). Functions that cannot move
-// (in a comdat, named by an alias, unnamed) and aliases and ifuncs stay in
-// part 0. Every function and variable keeps exactly one exported
-// definition, in its home part.
+// variable used by one part's functions alone lives in that part; a variable
+// referenced only by a single other global variable's initializer lives with
+// its parent; a large constant table lives in the highest-index part that
+// uses it (or the last part); and other shared non-aliased variables are
+// spread deterministically by name across the parts that use them (preferring
+// parts other than part 0, which holds pinned functions, aliases, and
+// ifuncs). Functions that cannot move (in a comdat, named by an alias,
+// unnamed), unnamed globals, and aliases and ifuncs stay in part 0. Every
+// function and variable keeps exactly one exported definition, in its home
+// part.
 //
 // Every definition that one part refers to in another is promoted the way
 // `LLVMExtSplitModuleToBitcode` promotes local definitions, and each part
@@ -985,13 +1146,36 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
     return entry == home_of_value.end() ? 0 : entry->second;
   };
 
-  // A global variable lives with the one part whose functions use it.
-  // Constant expressions are looked through to the instruction that uses
-  // them; a variable named in another variable's initializer (or an alias or
-  // ifunc) stays in part 0.
+  // Constant global variables whose initializers reference more than this many
+  // other globals (for example `__crystal_type_id_to_class_name_map` or
+  // `:symbol_table`) are left as external declarations in non-home parts
+  // rather than copied as `available_externally` with all their targets.
+  constexpr unsigned max_imported_constant_global_refs = 32;
+  SmallPtrSet<const GlobalVariable *, 32> large_constant_variables;
   SmallPtrSet<const Constant *, 32> visited;
-  DenseMap<const GlobalVariable *, unsigned> using_part_of_variable;
-  SmallPtrSet<const GlobalVariable *, 32> shared_variables;
+  for (const GlobalVariable &variable : module.globals()) {
+    if (!variable.hasInitializer() || !variable.isConstant())
+      continue;
+    visited.clear();
+    unsigned ref_count = 0;
+    if (LLVMExtConstantExceedsGlobalRefLimit(variable.getInitializer(), visited,
+                                             ref_count, max_imported_constant_global_refs))
+      large_constant_variables.insert(&variable);
+  }
+
+  // Place each global variable in a home part without overloading part 0:
+  // - Variables pinned by aliases/ifuncs or unnamed stay in part 0.
+  // - Variables used only by one part's functions (and not by initializers)
+  //   live in that part.
+  // - Variables not used directly by any function and referenced by only one
+  //   parent variable's initializer follow that parent, avoiding promotions
+  //   for entries of large constant tables.
+  // - Large constant tables live in the last part that uses them (or the last
+  //   part overall), keeping them off part 0.
+  // - Other shared named variables are placed deterministically by name among
+  //   the parts that use them (excluding part 0 when another part also uses
+  //   them, or across parts 1..parts-1 when unused directly by functions).
+  DenseMap<const GlobalVariable *, SmallVector<unsigned, 4>> using_parts_of_variable;
   for (unsigned part = 0; part < parts; ++part) {
     visited.clear();
     for (Function *function : members_of_part[part]) {
@@ -999,30 +1183,97 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
         auto *variable = dyn_cast<GlobalVariable>(value);
         if (!variable || variable->isDeclaration())
           return;
-        auto [entry, inserted] = using_part_of_variable.try_emplace(variable, part);
-        if (!inserted && entry->second != part)
-          shared_variables.insert(variable);
+        auto &list_of_parts = using_parts_of_variable[variable];
+        if (list_of_parts.empty() || list_of_parts.back() != part)
+          list_of_parts.push_back(part);
       });
     }
   }
-  visited.clear();
-  auto note_named_by_initializer = [&](GlobalValue *value) {
-    if (auto *variable = dyn_cast<GlobalVariable>(value))
-      shared_variables.insert(variable);
-  };
-  for (const GlobalVariable &variable : module.globals())
-    if (variable.hasInitializer())
-      LLVMExtForEachGlobalIn(variable.getInitializer(), visited, note_named_by_initializer);
-  for (const GlobalAlias &alias : module.aliases())
-    LLVMExtForEachGlobalIn(alias.getAliasee(), visited, note_named_by_initializer);
-  for (const GlobalIFunc &ifunc : module.ifuncs())
-    LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_named_by_initializer);
-  for (GlobalVariable &variable : module.globals()) {
-    if (variable.isDeclaration() || variable.hasComdat() || shared_variables.contains(&variable))
+  SmallPtrSet<const GlobalVariable *, 32> named_by_initializer;
+  DenseMap<const GlobalVariable *, const GlobalVariable *> sole_parent_variable;
+  SmallPtrSet<const GlobalVariable *, 32> multi_parent_variables;
+  for (const GlobalVariable &variable : module.globals()) {
+    if (!variable.hasInitializer())
       continue;
-    auto entry = using_part_of_variable.find(&variable);
-    if (entry != using_part_of_variable.end())
-      home_of_value[&variable] = entry->second;
+    visited.clear();
+    LLVMExtForEachGlobalIn(variable.getInitializer(), visited, [&](GlobalValue *value) {
+      if (auto *child = dyn_cast<GlobalVariable>(value)) {
+        named_by_initializer.insert(child);
+        auto [entry, inserted] = sole_parent_variable.try_emplace(child, &variable);
+        if (!inserted && entry->second != &variable)
+          multi_parent_variables.insert(child);
+      }
+    });
+  }
+  SmallPtrSet<const GlobalVariable *, 32> pinned_variables;
+  auto note_pinned_variable = [&](GlobalValue *value) {
+    if (auto *variable = dyn_cast<GlobalVariable>(value))
+      pinned_variables.insert(variable);
+  };
+  visited.clear();
+  for (const GlobalAlias &alias : module.aliases())
+    LLVMExtForEachGlobalIn(alias.getAliasee(), visited, note_pinned_variable);
+  for (const GlobalIFunc &ifunc : module.ifuncs())
+    LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_pinned_variable);
+
+  std::vector<GlobalVariable *> deferred_child_variables;
+  for (GlobalVariable &variable : module.globals()) {
+    if (variable.isDeclaration() || variable.hasComdat())
+      continue;
+    if (pinned_variables.contains(&variable) || aliased_objects.contains(&variable) ||
+        variable.hasAppendingLinkage() || variable.hasAvailableExternallyLinkage() ||
+        !variable.hasName()) {
+      home_of_value[&variable] = 0;
+      continue;
+    }
+    auto using_entry = using_parts_of_variable.find(&variable);
+    bool used_by_function = using_entry != using_parts_of_variable.end();
+    bool is_named_by_initializer = named_by_initializer.contains(&variable);
+    if (used_by_function && using_entry->second.size() == 1 && !is_named_by_initializer) {
+      home_of_value[&variable] = using_entry->second.front();
+      continue;
+    }
+    if (!used_by_function && is_named_by_initializer && !multi_parent_variables.contains(&variable)) {
+      const GlobalVariable *parent_variable = sole_parent_variable.lookup(&variable);
+      if (parent_variable && parent_variable != &variable) {
+        deferred_child_variables.push_back(&variable);
+        continue;
+      }
+    }
+    if (large_constant_variables.contains(&variable)) {
+      unsigned target_part =
+          (used_by_function && using_entry->second.back() > 0) ? using_entry->second.back() : (parts - 1);
+      home_of_value[&variable] = target_part;
+      continue;
+    }
+    uint64_t name_hash = LLVMExtHashGlobalName(variable.getName());
+    if (used_by_function) {
+      const auto &list_of_parts = using_entry->second;
+      if (list_of_parts.size() == 1) {
+        home_of_value[&variable] = list_of_parts.front();
+      } else if (list_of_parts.front() == 0) {
+        // Prefer non-zero using parts so part 0 does not accumulate shared globals.
+        home_of_value[&variable] = list_of_parts[1 + (name_hash % (list_of_parts.size() - 1))];
+      } else {
+        home_of_value[&variable] = list_of_parts[name_hash % list_of_parts.size()];
+      }
+    } else {
+      home_of_value[&variable] = 1 + (name_hash % (parts - 1));
+    }
+  }
+  for (GlobalVariable *child : deferred_child_variables) {
+    SmallPtrSet<const GlobalVariable *, 8> chain;
+    const GlobalVariable *current = child;
+    unsigned assigned_part = 0;
+    while (current && chain.insert(current).second) {
+      auto entry = home_of_value.find(current);
+      if (entry != home_of_value.end()) {
+        assigned_part = entry->second;
+        break;
+      }
+      current = sole_parent_variable.lookup(current);
+    }
+    home_of_value[child] = assigned_part;
   }
 
   // The size by which a copy is chosen: what is likely to remain of the
@@ -1200,7 +1451,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
         continue;
       if (home_of(variable) != part) {
         if (!variable->isConstant() || variable->hasAvailableExternallyLinkage() ||
-            variable->hasComdat() || variable->isThreadLocal())
+            variable->hasComdat() || variable->isThreadLocal() ||
+            large_constant_variables.contains(variable))
           continue;
         imported_constants.insert(variable);
       }
@@ -1314,7 +1566,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   }
 
   // The module is written once; each part reads only its own functions'
-  // bodies from it (see `LLVMExtPartitionPlanPartBitcode`).
+  // bodies from it (see `LLVMExtPartitionPlanPartModule` and
+  // `LLVMExtPartitionPlanPartBitcode`).
+  plan->bitcode.reserve(std::max<size_t>(65536, total_instructions * 24));
   raw_svector_ostream stream(plan->bitcode);
   WriteBitcodeToFile(module, stream);
   return reinterpret_cast<LLVMExtPartitionPlanRef>(plan);
@@ -1344,121 +1598,59 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
 #if LLVM_VERSION_MAJOR >= 17
   const PartitionPlan &plan = *reinterpret_cast<const PartitionPlan *>(P);
   *error_message = nullptr;
-  auto fail = [&](Error error) -> LLVMMemoryBufferRef {
-    *error_message = strdup(toString(std::move(error)).c_str());
-    return nullptr;
-  };
-  if (index >= plan.list_of_function_roles.size())
-    return fail(createStringError(inconvertibleErrorCode(), "no such release partition"));
-
   LLVMContext context;
-  Expected<std::unique_ptr<Module>> module_or_error = getLazyBitcodeModule(
-      MemoryBufferRef(StringRef(plan.bitcode.data(), plan.bitcode.size()), "crystal-release-partitions"),
-      context, /* ShouldLazyLoadMetadata */ true);
-  if (!module_or_error)
-    return fail(module_or_error.takeError());
-  Module &module = **module_or_error;
-
-  const auto &function_roles = plan.list_of_function_roles[index];
-  const auto &variable_roles = plan.list_of_variable_roles[index];
-  if (module.size() != function_roles.size() || module.global_size() != variable_roles.size())
-    return fail(createStringError(inconvertibleErrorCode(),
-                                  "release partition bitcode lists other values than its plan"));
-
-  unsigned position = 0;
-  for (Function &function : module) {
-    uint8_t role = function_roles[position++];
-    if (function.isDeclaration())
-      continue;
-    if (role == PartitionPlan::Drop) {
-      function.deleteBody();
-      function.setComdat(nullptr);
-    } else if (Error error = function.materialize()) {
-      return fail(std::move(error));
-    }
+  Expected<std::unique_ptr<Module>> module_or_error =
+      LLVMExtMaterializePartitionModule(plan, index, context);
+  if (!module_or_error) {
+    *error_message = strdup(toString(module_or_error.takeError()).c_str());
+    return nullptr;
   }
-  position = 0;
-  for (GlobalVariable &variable : module.globals()) {
-    uint8_t role = variable_roles[position++];
-    if (variable.isDeclaration())
-      continue;
-    if (role == PartitionPlan::Drop) {
-      variable.setInitializer(nullptr);
-      variable.setLinkage(GlobalValue::ExternalLinkage);
-      variable.setComdat(nullptr);
-    } else if (role == PartitionPlan::Import) {
-      variable.setLinkage(GlobalValue::AvailableExternallyLinkage);
-    }
-  }
-  // Aliases and ifuncs live in part 0; the other parts declare what they
-  // name (an alias cannot refer to another object).
-  if (index != 0) {
-    auto replace_by_declaration = [&](GlobalValue &value) {
-      GlobalValue *declaration;
-      if (auto *function_type = dyn_cast<FunctionType>(value.getValueType()))
-        declaration = Function::Create(function_type, GlobalValue::ExternalLinkage,
-                                       value.getAddressSpace(), "", &module);
-      else
-        declaration = new GlobalVariable(module, value.getValueType(), false,
-                                         GlobalValue::ExternalLinkage, nullptr, "", nullptr,
-                                         value.getThreadLocalMode(), value.getAddressSpace());
-      declaration->takeName(&value);
-      value.replaceAllUsesWith(declaration);
-    };
-    for (GlobalAlias &alias : make_early_inc_range(module.aliases())) {
-      replace_by_declaration(alias);
-      alias.eraseFromParent();
-    }
-    for (GlobalIFunc &ifunc : make_early_inc_range(module.ifuncs())) {
-      replace_by_declaration(ifunc);
-      ifunc.eraseFromParent();
-    }
-  }
-  if (Error error = module.materializeAll())
-    return fail(std::move(error));
-
-  auto is_only_called_directly = [](const Function &function) {
-    return llvm::all_of(function.uses(), [](const Use &use) {
-      auto *call = dyn_cast<CallBase>(use.getUser());
-      return call && call->isCallee(&use);
-    });
-  };
-  position = 0;
-  for (Function &function : module) {
-    uint8_t role = function_roles[position++];
-    if (role == PartitionPlan::ImportLocally) {
-      // The plan found only direct calls to it in this part, and exports
-      // no definition of it for this part.
-      if (!is_only_called_directly(function))
-        return fail(createStringError(inconvertibleErrorCode(),
-                                      "a local copy in a release partition is used other than by calls"));
-      function.setLinkage(GlobalValue::InternalLinkage);
-      function.setVisibility(GlobalValue::DefaultVisibility);
-      function.setDLLStorageClass(GlobalValue::DefaultStorageClass);
-    } else if (role == PartitionPlan::Import) {
-      function.setLinkage(GlobalValue::AvailableExternallyLinkage);
-    }
-  }
-
-  for (Function &function : make_early_inc_range(module))
-    if (function.isDeclaration() && function.use_empty())
-      function.eraseFromParent();
-  for (GlobalVariable &variable : make_early_inc_range(module.globals()))
-    if (variable.isDeclaration() && variable.use_empty())
-      variable.eraseFromParent();
-
-  SmallVector<GlobalValue *, 0> list_of_promotions;
-  for (const std::string &name : plan.list_of_promotion_names[index])
-    if (GlobalValue *value = module.getNamedValue(name))
-      list_of_promotions.push_back(value);
-  LLVMExtRecordPromotions(module, list_of_promotions);
 
   SmallString<0> bitcode;
+  bitcode.reserve(plan.bitcode.size() / plan.list_of_function_roles.size() + 65536);
   raw_svector_ostream stream(bitcode);
-  WriteBitcodeToFile(module, stream);
+  WriteBitcodeToFile(**module_or_error, stream);
   auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
                                                "crystal-release-partition");
   return wrap(buffer.release());
+#else
+  *error_message = strdup("release partitions need LLVM 17 or later");
+  return nullptr;
+#endif
+}
+
+// Materializes part `index` of a plan directly into caller-owned context `C`,
+// avoiding an extra bitcode round-trip through `MemoryBuffer` and
+// `LLVMParseBitcodeInContext2`. When `bitcode_hash_out` is non-null, writes
+// the 32-byte BLAKE3 digest of the part's serialized bitcode (identical to
+// `BitcodeHash.of_part` on `LLVMExtPartitionPlanPartBitcode`).
+//
+// Returns null and sets `*error_message` (to be freed with
+// `LLVMDisposeMessage`) on failure.
+LLVMModuleRef LLVMExtPartitionPlanPartModule(LLVMExtPartitionPlanRef P, unsigned index,
+                                             LLVMContextRef C, uint8_t *bitcode_hash_out,
+                                             char **error_message) {
+#if LLVM_VERSION_MAJOR >= 17
+  const PartitionPlan &plan = *reinterpret_cast<const PartitionPlan *>(P);
+  *error_message = nullptr;
+  Expected<std::unique_ptr<Module>> module_or_error =
+      LLVMExtMaterializePartitionModule(plan, index, *unwrap(C));
+  if (!module_or_error) {
+    *error_message = strdup(toString(module_or_error.takeError()).c_str());
+    return nullptr;
+  }
+
+  if (bitcode_hash_out) {
+    SmallString<0> bitcode;
+    bitcode.reserve(plan.bitcode.size() / plan.list_of_function_roles.size() + 65536);
+    raw_svector_ostream stream(bitcode);
+    WriteBitcodeToFile(**module_or_error, stream);
+    auto digest = BLAKE3::hash<32>(
+        ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bitcode.data()), bitcode.size()));
+    std::memcpy(bitcode_hash_out, digest.data(), digest.size());
+  }
+
+  return wrap(module_or_error->release());
 #else
   *error_message = strdup("release partitions need LLVM 17 or later");
   return nullptr;
