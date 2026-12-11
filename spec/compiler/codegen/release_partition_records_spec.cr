@@ -41,10 +41,11 @@ private LIST_OF_EDITS = {
 
 # Builds `directory/program.cr` from *source* with `--release` in four
 # partitions and no debug information, writing the whole-module bitcode when
-# *module_bitcode* says so, and returns the compiler. Every executable is
+# *module_bitcode* says so, incrementally when *incremental* says so, and
+# returns the compiler. Every executable is
 # written as `<label>/program`: the linker signs an executable with its file
 # name, and executables compared byte for byte must not differ there.
-private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false) : Crystal::Compiler
+private def build_partitioned_program(directory, label, source = PARTITION_RECORDS_PROGRAM, *, module_bitcode = false, incremental = false) : Crystal::Compiler
   program = File.join(directory, "program.cr")
   File.write(program, source)
   Dir.mkdir_p(File.join(directory, label))
@@ -56,6 +57,7 @@ private def build_partitioned_program(directory, label, source = PARTITION_RECOR
   compiler.n_threads = 8
   compiler.debug = Crystal::Debug::None
   compiler.release_module_bitcode = module_bitcode
+  compiler.incremental = incremental
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, source), executable_of(directory, label))
   compiler
@@ -138,6 +140,27 @@ describe "Compiler#release_module_bitcode?" do
       whole_module_cache_files(directory).should be_empty
       unit_with_partitions(records_again).reused_partition_count.should eq(4)
       partition_objects(directory).should eq(records_objects)
+    end
+  end
+
+  it "keeps the whole-module cache of an --incremental build, which keeps the unit and the executable after a comment edit" do
+    with_tempfile("release_partition_records_incremental") do |directory|
+      Dir.mkdir_p(directory)
+      FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "incremental", incremental: true)
+      whole_module_cache_files(directory).should eq(["_main.o3.bc", "_main.o3.hash"])
+      first_times = partition_object_modification_times(directory)
+
+      # A comment at the end of a line: the bitcode of the module stays as it was.
+      commented_source = PARTITION_RECORDS_PROGRAM.sub("5.times { Counter.bump }", "5.times { Counter.bump } # bumped five times")
+      commented_source.should_not eq(PARTITION_RECORDS_PROGRAM)
+      commented = build_partitioned_program(directory, "incremental", commented_source, incremental: true)
+      commented.compilation_skipped?.should be_false
+      unit_with_partitions(commented).reused_previous_compilation?.should be_true
+      commented.link_skipped?.should be_true
+      whole_module_cache_files(directory).should eq(["_main.o3.bc", "_main.o3.hash"])
+      partition_object_modification_times(directory).should eq(first_times)
+      Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
     end
   end
 

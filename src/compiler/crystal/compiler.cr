@@ -2259,8 +2259,9 @@ module Crystal
     end
 
     # Whether a release unit split into partitions (see
-    # `#release_partitions?`) also writes the bitcode of its whole unoptimized
-    # module (`<unit>.bc`) and its hash record (`<unit>.hash`). Without them
+    # `#release_partitions?`) in a build without `--incremental` also writes
+    # the bitcode of its whole unoptimized module (`<unit>.bc`) and its hash
+    # record (`<unit>.hash`); an `--incremental` build always does. Without them
     # its partition records (`PartitionObjectRecord`) are its only cache: a
     # later build optimizes and splits the module again and keeps the object
     # of every partition whose bitcode and exports did not change. The whole
@@ -4466,10 +4467,13 @@ module Crystal
       # Whether the partition records of this unit are the only cache of its
       # objects: it writes no `.bc` file and no hash record, and nothing
       # serializes or hashes its whole module (see
-      # `Compiler#release_module_bitcode?`). Its old `.bc` file and hash
+      # `Compiler#release_module_bitcode?`). Only plain builds: an
+      # `--incremental` build keeps both, so a change that leaves the
+      # module's bitcode as it was (a comment, for example) keeps the whole
+      # unit and skips the link. Its old `.bc` file and hash
       # record, if a build left them, are deleted before it is compiled.
       private def keeps_partition_records_only? : Bool
-        partitions_before_optimizing? && !compiler.release_module_bitcode?
+        partitions_before_optimizing? && !compiler.incremental? && !compiler.release_module_bitcode?
       end
 
       # Whether this unit is split into partitions before it is optimized
