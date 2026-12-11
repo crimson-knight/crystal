@@ -202,3 +202,22 @@ describe "Compiler#release_module_bitcode?" do
     end
   end
 end
+
+describe "Compiler release partition workers" do
+  it "builds the same objects and executable on threads of their own as on fibers of the default context (CRYSTAL_RELEASE_PARTITION_FIBERS=1)" do
+    with_tempfile("release_partition_workers_threads") do |directory|
+      Dir.mkdir_p(directory)
+      FileUtils.rm_rf(program_cache_directory(directory))
+      threads = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { build_partitioned_program(directory, "threads") }
+      unit_with_partitions(threads).partition_count.should eq(4)
+      threads_objects = partition_objects(directory)
+
+      FileUtils.rm_rf(program_cache_directory(directory))
+      fibers = with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { build_partitioned_program(directory, "fibers") }
+      unit_with_partitions(fibers).partition_count.should eq(4)
+      partition_objects(directory).should eq(threads_objects)
+      File.read(executable_of(directory, "fibers")).should eq(File.read(executable_of(directory, "threads")))
+      Process.capture(executable_of(directory, "threads")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
+  end
+end
