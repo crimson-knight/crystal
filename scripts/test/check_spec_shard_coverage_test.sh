@@ -9,8 +9,30 @@
 #   an example run in no slice                        fail, naming it
 #   an example run in two slices                      fail, naming it
 #   slices that list different suites                 fail
+#   slices checked out at different roots, same suite pass
+#   different roots, a different file inside          fail
+#   a file outside the checkout root                  kept absolute
+#   a description quoting the root, different roots   pass
+#   the same, naming a different file after the root  fail
+#   a slice with no checkout-root, or a bad one       report error
 #   a suite of zero examples                          fail
 #   a slice whose report is missing                   report error
+#
+# and scripts/check_spec_shard_platforms.sh on coverage directories laid out
+# the way the spec-slice-coverage job downloads them:
+#
+#   macOS slices skipped on purpose (decision skip), Linux complete   pass
+#   decision run, Linux passed, every platform complete               pass
+#   decision run, Linux passed, macOS left no slices                  fail
+#   decision run, macOS left 3 of its 4 slices                        fail
+#   decision skip, one Linux slice missing                            fail
+#   decision skip, macOS slices present and short of the suite        fail
+#   no decision (the decision job failed), Linux complete             fail
+#   decision `Skip` (one character off in case)                       fail
+#   decision run, Linux failed, macOS skipped after it                pass (the run is red from Linux)
+#   decision run, Linux failed, a Linux slice missing                 fail
+#   decision skip, Linux failed, Linux complete                       pass
+#   Linux result empty, or `Passed` (one character off in case)       fail
 #
 # Run it from anywhere: scripts/test/check_spec_shard_coverage_test.sh
 
@@ -20,6 +42,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly SCRIPT_DIR REPO_ROOT
 readonly CHECK="${REPO_ROOT}/scripts/check_spec_shard_coverage.sh"
+readonly CHECK_PLATFORMS="${REPO_ROOT}/scripts/check_spec_shard_platforms.sh"
 
 fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/spec-shard-coverage-test.XXXXXX")"
 readonly fixture_directory
@@ -31,11 +54,16 @@ case_count=0
 # write_report PATH EXAMPLE...
 #
 # Each EXAMPLE is "file:line:description"; the report holds one testcase per
-# example, in the spec runner's JUnit layout.
+# example, in the spec runner's JUnit layout, with each file under the
+# checkout root ${checkout_root} (a file starting with / is written as it is).
+# The report's directory gets a checkout-root file naming that root, as the
+# CI slices write it.
+checkout_root="/src"
 write_report() {
   local path="$1"
   shift
   mkdir -p "$(dirname "${path}")"
+  echo "${checkout_root}" >"$(dirname "${path}")/checkout-root"
   {
     echo '<?xml version="1.0"?>'
     echo "<testsuite tests=\"$#\" skipped=\"0\" errors=\"0\" failures=\"0\" time=\"0.1\" timestamp=\"2026-12-10T00:00:00Z\" hostname=\"fixture\">"
@@ -45,7 +73,8 @@ write_report() {
       line="${example#*:}"
       line="${line%%:*}"
       description="${example#*:*:}"
-      echo "  <testcase file=\"/src/${file}\" classname=\"${file%.cr}\" name=\"${description}\" line=\"${line}\" time=\"0.01\"/>"
+      if [[ "${file}" != /* ]]; then file="${checkout_root}/${file}"; fi
+      echo "  <testcase file=\"${file}\" classname=\"$(basename "${file%.cr}")\" name=\"${description}\" line=\"${line}\" time=\"0.01\"/>"
     done
     echo '</testsuite>'
   } >"${path}"
@@ -99,7 +128,7 @@ write_report "${fixture_directory}/missing/0/all-examples.xml" "${list_of_suite_
 write_report "${fixture_directory}/missing/0/examples-run.xml" "a_spec.cr:3:adds"
 write_report "${fixture_directory}/missing/1/all-examples.xml" "${list_of_suite_examples[@]}"
 write_report "${fixture_directory}/missing/1/examples-run.xml" "b_spec.cr:9:formats" "b_spec.cr:2:parses &quot;quoted&quot; text"
-expect_check "an example run in no slice" 1 "not run: /src/a_spec.cr:7 a_spec subtracts" \
+expect_check "an example run in no slice" 1 "not run: a_spec.cr:7 a_spec subtracts" \
   "${fixture_directory}/missing/0" "${fixture_directory}/missing/1"
 
 # One example runs in both slices.
@@ -107,7 +136,7 @@ write_report "${fixture_directory}/twice/0/all-examples.xml" "${list_of_suite_ex
 write_report "${fixture_directory}/twice/0/examples-run.xml" "a_spec.cr:3:adds" "a_spec.cr:7:subtracts" "b_spec.cr:9:formats"
 write_report "${fixture_directory}/twice/1/all-examples.xml" "${list_of_suite_examples[@]}"
 write_report "${fixture_directory}/twice/1/examples-run.xml" "b_spec.cr:9:formats" "b_spec.cr:2:parses &quot;quoted&quot; text"
-expect_check "an example run in two slices" 1 "extra run: /src/b_spec.cr:9 b_spec formats" \
+expect_check "an example run in two slices" 1 "extra run: b_spec.cr:9 b_spec formats" \
   "${fixture_directory}/twice/0" "${fixture_directory}/twice/1"
 
 # The slices list different suites, as when they built different spec binaries.
@@ -117,6 +146,81 @@ write_report "${fixture_directory}/different/1/all-examples.xml" "a_spec.cr:3:ad
 write_report "${fixture_directory}/different/1/examples-run.xml" "b_spec.cr:9:formats"
 expect_check "slices that list different suites" 1 "lists a different suite" \
   "${fixture_directory}/different/0" "${fixture_directory}/different/1"
+
+# The same suite, checked out at a different root by each slice (each Mac
+# Studio runner slot has its own folder); one root ends in a slash.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/roots/0/all-examples.xml" "${list_of_suite_examples[@]}"
+write_report "${fixture_directory}/roots/0/examples-run.xml" "a_spec.cr:7:subtracts" "a_spec.cr:3:adds"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/roots/1/all-examples.xml" "${list_of_suite_examples[@]}"
+write_report "${fixture_directory}/roots/1/examples-run.xml" "b_spec.cr:9:formats" "b_spec.cr:2:parses &quot;quoted&quot; text"
+echo "/Volumes/ghw2/runner/_work/crystal/crystal/" >"${fixture_directory}/roots/1/checkout-root"
+expect_check "slices checked out at different roots, same suite" 0 "every example ran exactly once" \
+  "${fixture_directory}/roots/0" "${fixture_directory}/roots/1"
+
+# Different roots, and the second slice's suite has one file renamed: still a
+# different suite.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/roots-differ/0/all-examples.xml" "${list_of_suite_examples[@]}"
+write_report "${fixture_directory}/roots-differ/0/examples-run.xml" "a_spec.cr:7:subtracts" "a_spec.cr:3:adds"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/roots-differ/1/all-examples.xml" "a_spec.cr:3:adds" "a_spec.cr:7:subtracts" "b_spec.cr:2:parses &quot;quoted&quot; text" "c_spec.cr:9:formats"
+write_report "${fixture_directory}/roots-differ/1/examples-run.xml" "c_spec.cr:9:formats" "b_spec.cr:2:parses &quot;quoted&quot; text"
+expect_check "different roots, a different file inside" 1 "lists a different suite" \
+  "${fixture_directory}/roots-differ/0" "${fixture_directory}/roots-differ/1"
+
+# A file outside the checkout root keeps its absolute path, so the same file
+# outside two different roots is still one example, and one step outside a
+# root (a sibling folder sharing its name as a prefix) is not stripped.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/outside/0/all-examples.xml" "a_spec.cr:3:adds" "/opt/shared/d_spec.cr:5:loads" "/Volumes/ghw4/runner/_work/crystal/crystalx/e_spec.cr:1:runs"
+write_report "${fixture_directory}/outside/0/examples-run.xml" "a_spec.cr:3:adds"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/outside/1/all-examples.xml" "a_spec.cr:3:adds" "/opt/shared/d_spec.cr:5:loads" "/Volumes/ghw4/runner/_work/crystal/crystalx/e_spec.cr:1:runs"
+write_report "${fixture_directory}/outside/1/examples-run.xml" "/opt/shared/d_spec.cr:5:loads"
+expect_check "a file outside the checkout root is kept absolute" 1 "not run: /Volumes/ghw4/runner/_work/crystal/crystalx/e_spec.cr:1 e_spec runs" \
+  "${fixture_directory}/outside/0" "${fixture_directory}/outside/1"
+checkout_root="/src"
+
+# A description quotes the spec file's own path, with and without its leading
+# slash (as crystal_path_spec's "doesn't finds" example did): different roots,
+# the same suite.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name/0/all-examples.xml" "a_spec.cr:3:finds /Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name/0/examples-run.xml" "a_spec.cr:3:finds /Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name/1/all-examples.xml" "a_spec.cr:3:finds /Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name/1/examples-run.xml" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/a_spec.cr"
+expect_check "a description that quotes the checkout root, different roots" 0 "every example ran exactly once" \
+  "${fixture_directory}/root-in-name/0" "${fixture_directory}/root-in-name/1"
+
+# The same, but one slice's description names another file after the root:
+# still a different suite.
+checkout_root="/Volumes/ghw4/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name-differs/0/all-examples.xml" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+write_report "${fixture_directory}/root-in-name-differs/0/examples-run.xml" "a_spec.cr:7:skips Volumes/ghw4/runner/_work/crystal/crystal/a_spec.cr"
+checkout_root="/Volumes/ghw2/runner/_work/crystal/crystal"
+write_report "${fixture_directory}/root-in-name-differs/1/all-examples.xml" "a_spec.cr:7:skips Volumes/ghw2/runner/_work/crystal/crystal/b_spec.cr"
+write_report "${fixture_directory}/root-in-name-differs/1/examples-run.xml"
+expect_check "a description that quotes the root, then a different file" 1 "lists a different suite" \
+  "${fixture_directory}/root-in-name-differs/0" "${fixture_directory}/root-in-name-differs/1"
+checkout_root="/src"
+
+# A slice that recorded no checkout root, and one that recorded a relative path.
+write_report "${fixture_directory}/no-root/0/all-examples.xml" "${list_of_suite_examples[@]}"
+write_report "${fixture_directory}/no-root/0/examples-run.xml" "a_spec.cr:3:adds" "a_spec.cr:7:subtracts"
+write_report "${fixture_directory}/no-root/1/all-examples.xml" "${list_of_suite_examples[@]}"
+write_report "${fixture_directory}/no-root/1/examples-run.xml" "b_spec.cr:9:formats" "b_spec.cr:2:parses &quot;quoted&quot; text"
+rm "${fixture_directory}/no-root/1/checkout-root"
+expect_check "a slice with no checkout-root" 2 "did not record where it was checked out" \
+  "${fixture_directory}/no-root/0" "${fixture_directory}/no-root/1"
+echo "src" >"${fixture_directory}/no-root/1/checkout-root"
+expect_check "a slice whose checkout-root is a relative path" 2 "not one absolute path below /" \
+  "${fixture_directory}/no-root/0" "${fixture_directory}/no-root/1"
+echo "/" >"${fixture_directory}/no-root/1/checkout-root"
+expect_check "a slice whose checkout-root is /" 2 "not one absolute path below /" \
+  "${fixture_directory}/no-root/0" "${fixture_directory}/no-root/1"
 
 # The spec binary registered no examples: every report is well formed and empty.
 write_report "${fixture_directory}/empty/0/all-examples.xml"
@@ -132,6 +236,110 @@ write_report "${fixture_directory}/unfinished/0/examples-run.xml" "a_spec.cr:3:a
 write_report "${fixture_directory}/unfinished/1/all-examples.xml" "${list_of_suite_examples[@]}"
 expect_check "a slice whose report is missing" 2 "is missing or empty" \
   "${fixture_directory}/unfinished/0" "${fixture_directory}/unfinished/1"
+
+# print_indented TEXT: TEXT with each line indented, for a failing case.
+print_indented() {
+  local line
+  while IFS= read -r line; do echo "    ${line}"; done <<<"$1"
+}
+
+# expect_platforms DESCRIPTION EXPECTED_STATUS EXPECTED_OUTPUT_TEXT COVERAGE_DIRECTORY DECISION LINUX_JOBS
+expect_platforms() {
+  local description="$1" expected_status="$2" expected_text="$3"
+  case_count=$((case_count + 1))
+  local output status=0
+  output="$("${CHECK_PLATFORMS}" "$4" "$5" "$6" 2>&1)" || status=$?
+  if [ "${status}" != "${expected_status}" ]; then
+    echo "FAIL ${description}: exit status ${status}, expected ${expected_status}"
+    print_indented "${output}"
+    failure_count=$((failure_count + 1))
+  elif ! grep -qF -- "${expected_text}" <<<"${output}"; then
+    echo "FAIL ${description}: output lacks '${expected_text}'"
+    print_indented "${output}"
+    failure_count=$((failure_count + 1))
+  else
+    echo "ok   ${description}"
+  fi
+}
+
+# write_platform_slices COVERAGE_DIRECTORY PLATFORM SLICE_INDEX...
+#
+# Writes the lists of four slices (compiler-Nof4) of one platform, for the
+# slice indexes given; together the four slices run the suite exactly once.
+write_platform_slices() {
+  local coverage_directory="$1" platform="$2"
+  shift 2
+  local slice_index slice_directory
+  for slice_index in "$@"; do
+    slice_directory="${coverage_directory}/spec-coverage-${platform}-compiler-${slice_index}of4"
+    write_report "${slice_directory}/all-examples.xml" "${list_of_suite_examples[@]}"
+    write_report "${slice_directory}/examples-run.xml" "${list_of_suite_examples[${slice_index}]}"
+  done
+}
+
+# write_linux_slices COVERAGE_DIRECTORY: both Linux platforms, every slice.
+write_linux_slices() {
+  write_platform_slices "$1" linux-x86_64 0 1 2 3
+  write_platform_slices "$1" linux-aarch64 0 1 2 3
+}
+
+write_linux_slices "${fixture_directory}/platforms-skip"
+expect_platforms "macOS slices skipped on purpose, Linux complete" 0 "macos-arm64: compiler slices skipped on purpose" \
+  "${fixture_directory}/platforms-skip" skip passed
+
+write_linux_slices "${fixture_directory}/platforms-all"
+write_platform_slices "${fixture_directory}/platforms-all" macos-arm64 0 1 2 3
+expect_platforms "decision run, every platform complete" 0 "compiler specs, macos-arm64: every example ran exactly once" \
+  "${fixture_directory}/platforms-all" run passed
+
+write_linux_slices "${fixture_directory}/platforms-run-no-macos"
+expect_platforms "decision run, macOS left no slices" 1 "compiler specs, macos-arm64: no slice left its example lists" \
+  "${fixture_directory}/platforms-run-no-macos" run passed
+
+write_linux_slices "${fixture_directory}/platforms-run-macos-short"
+write_platform_slices "${fixture_directory}/platforms-run-macos-short" macos-arm64 0 1 3
+expect_platforms "decision run, macOS left 3 of its 4 slices" 1 "spec-coverage-macos-arm64-compiler-2of4/all-examples.xml is missing or empty" \
+  "${fixture_directory}/platforms-run-macos-short" run passed
+
+write_platform_slices "${fixture_directory}/platforms-skip-linux-short" linux-x86_64 0 1 2 3
+write_platform_slices "${fixture_directory}/platforms-skip-linux-short" linux-aarch64 0 1 2
+expect_platforms "decision skip, one Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-3of4/all-examples.xml is missing or empty" \
+  "${fixture_directory}/platforms-skip-linux-short" skip passed
+
+write_linux_slices "${fixture_directory}/platforms-skip-macos-present"
+write_platform_slices "${fixture_directory}/platforms-skip-macos-present" macos-arm64 0 1
+expect_platforms "decision skip, macOS slices present and short of the suite" 1 "slices reported from macos-arm64" \
+  "${fixture_directory}/platforms-skip-macos-present" skip passed
+
+write_linux_slices "${fixture_directory}/platforms-no-decision"
+expect_platforms "no decision (the decision job failed), Linux complete" 1 "the macOS compiler slice decision is '', not run or skip" \
+  "${fixture_directory}/platforms-no-decision" "" passed
+
+write_linux_slices "${fixture_directory}/platforms-skip-case"
+expect_platforms "decision Skip, one character off in case" 1 "the macOS compiler slice decision is 'Skip', not run or skip" \
+  "${fixture_directory}/platforms-skip-case" Skip passed
+
+# Linux first: the macOS jobs wait for Linux, so a Linux failure skips them.
+write_linux_slices "${fixture_directory}/platforms-linux-failed"
+expect_platforms "decision run, Linux failed, macOS skipped after it" 0 "macos-arm64: not required, because the Linux jobs it waits on did not pass" \
+  "${fixture_directory}/platforms-linux-failed" run failed
+
+write_platform_slices "${fixture_directory}/platforms-linux-failed-short" linux-x86_64 0 1 2 3
+write_platform_slices "${fixture_directory}/platforms-linux-failed-short" linux-aarch64 0 2 3
+expect_platforms "decision run, Linux failed, a Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-1of4/all-examples.xml is missing or empty" \
+  "${fixture_directory}/platforms-linux-failed-short" run failed
+
+write_linux_slices "${fixture_directory}/platforms-skip-linux-failed"
+expect_platforms "decision skip, Linux failed, Linux complete" 0 "compiler slices skipped on purpose" \
+  "${fixture_directory}/platforms-skip-linux-failed" skip failed
+
+write_linux_slices "${fixture_directory}/platforms-linux-empty"
+expect_platforms "Linux result empty" 1 "the Linux jobs' result is '', not passed or failed" \
+  "${fixture_directory}/platforms-linux-empty" run ""
+
+write_linux_slices "${fixture_directory}/platforms-linux-case"
+expect_platforms "Linux result Passed, one character off in case" 1 "the Linux jobs' result is 'Passed', not passed or failed" \
+  "${fixture_directory}/platforms-linux-case" run Passed
 
 echo "${case_count} cases, ${failure_count} failures"
 [ "${failure_count}" = 0 ]

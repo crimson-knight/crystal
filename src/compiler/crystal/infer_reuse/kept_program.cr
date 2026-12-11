@@ -46,7 +46,7 @@ module Crystal::InferReuse
           exit exit_code unless exit_code == 0
 
           hand_over(status_writer)
-          File.write("#{socket_path}.pid", "#{::Process.pid}\n")
+          PrivateFolder.write_pid_file(socket_path)
           walk_owner_shapes(kept)
           kept, status_writer = Server.new(listener, socket_path).serve(kept)
           # A build child that re-typed an edit: generate code again.

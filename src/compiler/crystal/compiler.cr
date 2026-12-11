@@ -537,7 +537,27 @@ module Crystal
 
     # If `true`, cache files are never read during compilation (forces recompile of
     # every module), but are still written. Mutually exclusive with `--incremental`.
-    property? no_cache = false
+    # A straight-through build (`#straight_through?`) is always one.
+    setter no_cache = false
+
+    # :ditto:
+    def no_cache? : Bool
+      @no_cache || @straight_through
+    end
+
+    # Whether this is a straight-through build (`--straight-through`, or
+    # `CRYSTAL_STRAIGHT_THROUGH=1`): a clean build that does none of the work
+    # that serves only a later build. It reads no cache file, hashes no
+    # bitcode, writes no bitcode file and no cache record, and keeps its
+    # object files in a throwaway directory that is deleted once the
+    # executable is linked (see `CacheDir#with_throwaway_directory`), so the
+    # cache directory is left as it was. It still splits a release build into
+    # partitions and keeps the thread limit, and it builds the same objects
+    # and executable as a clean build. Meant for CI, where nothing builds the
+    # program again. Mutually exclusive with `--incremental`. (`run`, `spec`
+    # and `eval` still write the executable they run into the cache directory,
+    # and delete it after running it.)
+    property? straight_through = false
 
     # Cached incremental data for the current compilation, loaded once.
     # Nil when incremental is disabled, no_cache is set, or no prior cache exists.
@@ -627,6 +647,14 @@ module Crystal
     #
     # Yields a `Program` instance before compiling.
     def compile_configure_program(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
+      return compile_with_cache(source, output_filename) { |program| yield program } unless straight_through?
+
+      CacheDir.instance.with_throwaway_directory do
+        compile_with_cache(source, output_filename) { |program| yield program }
+      end
+    end
+
+    private def compile_with_cache(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
       source = [source] unless source.is_a?(Array)
       program = new_program(source)
       yield program
@@ -704,7 +732,7 @@ module Crystal
           yield program
         else
           begin
-            node = program.semantic node, cleanup: !no_cleanup?
+            node = GCTuning.with_front_end_floor { program.semantic node, cleanup: !no_cleanup? }
           rescue ex : SkipMacroCodeCoverageException
             program.macro_expansion_error_hook.try &.call(ex.cause)
           end
@@ -871,8 +899,13 @@ module Crystal
           end
         end
 
-        # And normalize
-        program.normalize(nodes)
+        # And normalize. The normalizer flattens the sources into the
+        # prelude's list, so the list is marked for `skip_file`.
+        normalized_nodes = program.normalize(nodes)
+        if normalized_nodes.is_a?(Expressions)
+          normalized_nodes.holds_the_sources_given_to_the_compiler = true
+        end
+        normalized_nodes
       end
     end
 
@@ -1161,7 +1194,9 @@ module Crystal
       end
 
       release_parts = release_parts_for(program, is_single_module, llvm_modules)
-      bc_flags_changed = bc_flags_changed? output_dir, release_parts
+      # A straight-through build keeps no object for a later build, so it
+      # leaves no flags behind either.
+      bc_flags_changed = straight_through? || bc_flags_changed?(output_dir, release_parts)
       target_triple = target_machine.triple
       list_of_line_patch_checks = @list_of_line_patch_checks = [] of LinePatch::Verification::Check
 
@@ -1711,7 +1746,9 @@ module Crystal
           finish_ir_skip_session(output_dir, units)
           @last_manifest_seconds = (Time.instant - manifest_started_at).total_seconds
           unless list_of_jobs.empty?
-            if object_stage_handoff?
+            # The process the object stage is handed to would outlive the
+            # throwaway directory of a straight-through build.
+            if object_stage_handoff? && !straight_through?
               hand_off_object_stage(program, units, list_of_jobs, n_threads, worker_executable,
                 output_filename, output_dir, object_names, stage_started_at, build_lock)
             end
@@ -1755,7 +1792,10 @@ module Crystal
       # link record says so (see `LinkRecord`). Without it, an executable
       # left by other settings, by another state of the program or by
       # anything else at the output path would be kept.
-      all_reused = @incremental && !@no_cache && units.all? { |unit| unit.reused_previous_compilation? && !unit.patched_lines? }
+      # A unit compiled through its partitions that kept the object of every
+      # partition counts as reused: its objects are the ones the last link
+      # read, and the link record still checks each object's stamp.
+      all_reused = @incremental && !@no_cache && units.all? { |unit| (unit.reused_previous_compilation? || unit.kept_every_partition?) && !unit.patched_lines? }
       link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
@@ -1894,7 +1934,7 @@ module Crystal
         io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
-        io << "|wasm_names=" << wasm_names?
+        io << "|wasm_names=" << wasm_names? << "|straight_through=" << straight_through?
         io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
         LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
       end
@@ -2255,6 +2295,26 @@ module Crystal
       end
       prepare_line_patch(session, program, sources, output_dir)
       session
+    end
+
+    # Whether a release unit split into partitions (see
+    # `#release_partitions?`) also writes the bitcode of its whole unoptimized
+    # module (`<unit>.bc`) and its hash record (`<unit>.hash`). Without them
+    # its partition records (`PartitionObjectRecord`) are its only cache: a
+    # later build optimizes and splits the module again and keeps the object
+    # of every partition whose bitcode and exports did not change. The whole
+    # module is then never written as bitcode, which takes a quarter of a
+    # second on the critical path of every release build of a mid-size app.
+    # `CRYSTAL_RELEASE_MODULE_BC=1` writes them, as before. Either way the
+    # objects are the same, so it is not part of the build identity: a build
+    # after the switch keeps every partition. Read when asked, unless the
+    # setter gave a value.
+    setter release_module_bitcode : Bool? = nil
+
+    # :ditto:
+    def release_module_bitcode? : Bool
+      release_module_bitcode = @release_module_bitcode
+      release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
     end
 
     # Whether an incremental build keeps the objects of modules whose lines
@@ -3494,7 +3554,9 @@ module Crystal
       def compile(isolate_context = false)
         if must_compile? && !patch_main_module_lines
           isolate_module_context if isolate_context
-          update_bitcode_cache
+          # A straight-through build starts from a throwaway directory and
+          # leaves nothing in it for a later build.
+          update_bitcode_cache unless compiler.straight_through?
           compile_to_object
           write_hash_record
         else
@@ -3757,6 +3819,9 @@ module Crystal
         return true if compiler.no_cache?
 
         return must_compile_spilled? if spilled?
+        # Its partitions decide which of its objects are kept (see
+        # `#keeps_partition_records_only?`).
+        return true if keeps_partition_records_only?
 
         memory_buffer = generate_bitcode
 
@@ -3857,8 +3922,10 @@ module Crystal
           memory_buffer.dispose
           delete_cached_part_files
         else
-          # --no-cache generates no bitcode: the objects written next do not
-          # come from the cached .bc file, so it must not match them later.
+          # --no-cache, and a unit whose partition records are its only cache
+          # (`#keeps_partition_records_only?`), generate no bitcode: the
+          # objects written next do not come from the cached .bc file, so it
+          # must not match them later.
           File.delete?(bc_name)
           delete_cached_part_files
         end
@@ -4023,7 +4090,7 @@ module Crystal
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
-            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index)) }
+            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
@@ -4039,7 +4106,7 @@ module Crystal
                 prepared = false
                 slots.receive
                 begin
-                  partition.load(plan.part_bitcode(partition.index))
+                  partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
                   prepare_partition(partition)
                   prepared = true
                 rescue ex
@@ -4091,6 +4158,13 @@ module Crystal
       # How many partitions of the last compilation of this unit kept the
       # object of an earlier build (see `#compile_partitions_to_objects`).
       getter reused_partition_count = 0
+
+      # Whether this unit was compiled through its partitions and every one
+      # of them kept the object of the build before, so no object changed.
+      def kept_every_partition? : Bool
+        @compiled_partitions && @reused_partition_count == @part_count
+      end
+
       @compiled_partitions = false
       @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
@@ -4101,16 +4175,19 @@ module Crystal
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the
-      # ones its optimized module would use.
+      # ones its optimized module would use. A straight-through build reads
+      # no record.
       private def prepare_partition(partition : ReleasePartition) : Nil
-        if record = PartitionObjectRecord.read?(partition.record_name)
-          if record.describes?(partition.bitcode_hash, partition.object_name)
-            partition.reusable_record = record
-            partition.list_of_referenced_names = record.list_of_referenced_names
-            return
+        unless compiler.straight_through?
+          if record = PartitionObjectRecord.read?(partition.record_name)
+            if record.describes?(partition.bitcode_hash, partition.object_name)
+              partition.reusable_record = record
+              partition.list_of_referenced_names = record.list_of_referenced_names
+              return
+            end
           end
+          File.delete?(partition.record_name)
         end
-        File.delete?(partition.record_name)
         optimize_partition(partition)
         partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
       end
@@ -4126,14 +4203,16 @@ module Crystal
           other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
         end
         llvm_module = partition.llvm_mod
-        list_of_exports = llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
+        # The exports are kept in the partition's record, which a
+        # straight-through build does not write.
+        list_of_exports = compiler.straight_through? ? nil : llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
 
         if (record = partition.reusable_record) && record.list_of_exports == list_of_exports
           partition.reused = true
           return
         end
 
-        File.delete?(partition.record_name)
+        File.delete?(partition.record_name) unless compiler.straight_through?
         optimize_partition(partition) unless partition.optimized?
         started_at = Time.instant
         drop_promotions_unused_by(llvm_module, names_the_others_use.to_a)
@@ -4141,7 +4220,7 @@ module Crystal
         partition.emit_seconds = (Time.instant - started_at).total_seconds
         bitcode_hash = partition.bitcode_hash
         list_of_referenced_names = partition.list_of_referenced_names
-        if bitcode_hash && list_of_referenced_names
+        if bitcode_hash && list_of_referenced_names && list_of_exports
           PartitionObjectRecord.write(partition.record_name, bitcode_hash, list_of_referenced_names, list_of_exports, partition.object_name)
         end
       end
@@ -4185,10 +4264,12 @@ module Crystal
         def initialize(@index : Int32, @object_name : String, @record_name : String)
         end
 
-        # Parses the partition's *bitcode*, which it disposes of.
-        def load(bitcode : LLVM::MemoryBuffer) : Nil
+        # Parses the partition's *bitcode*, which it disposes of, after
+        # taking its hash when the build *hashes* (a straight-through build
+        # keeps no record, so it needs no hash).
+        def load(bitcode : LLVM::MemoryBuffer, *, hashes : Bool) : Nil
           @read_seconds = (Time.instant - @started_at).total_seconds
-          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice)
+          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice) if hashes
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
         end
@@ -4436,6 +4517,15 @@ module Crystal
       # Whether this unit splits off an island module before it is optimized.
       private def splits_off_island? : Bool
         compiler.release_islands_for?(@part_count)
+      end
+
+      # Whether the partition records of this unit are the only cache of its
+      # objects: it writes no `.bc` file and no hash record, and nothing
+      # serializes or hashes its whole module (see
+      # `Compiler#release_module_bitcode?`). Its old `.bc` file and hash
+      # record, if a build left them, are deleted before it is compiled.
+      private def keeps_partition_records_only? : Bool
+        partitions_before_optimizing? && !compiler.release_module_bitcode?
       end
 
       # Whether this unit is split into partitions before it is optimized

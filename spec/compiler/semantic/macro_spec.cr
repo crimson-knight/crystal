@@ -1,5 +1,38 @@
 require "../../spec_helper"
 
+# Types the sources together, as `crystal build a.cr b.cr` does, and returns
+# the program.
+private def semantic_of_sources(*list_of_sources : {String, String}) : Program
+  compiler = Compiler.new
+  compiler.no_codegen = true
+  compiler.prelude = "empty"
+  sources = list_of_sources.map { |(filename, code)| Compiler::Source.new(filename, code) }.to_a
+  compiler.compile(sources, "output").program
+end
+
+# Builds the program's top-level list as the compiler does for the sources
+# given to it (marked, the sources flattened into one list), lets the block
+# change the list, and runs the top-level pass over it.
+private def top_level_of_sources_given_to_the_compiler(*list_of_sources : {String, String}, &) : Program
+  program = Program.new
+  list_of_expressions = [] of ASTNode
+  list_of_sources.each do |(filename, code)|
+    parser = Parser.new(code)
+    parser.filename = filename
+    parsed = parser.parse
+    if parsed.is_a?(Expressions)
+      list_of_expressions.concat(parsed.expressions)
+    else
+      list_of_expressions << parsed
+    end
+  end
+  yield list_of_expressions
+  node = Expressions.new(list_of_expressions)
+  node.holds_the_sources_given_to_the_compiler = true
+  node.accept TopLevelVisitor.new(program)
+  program
+end
+
 describe "Semantic: macro" do
   it "types macro" do
     assert_type(<<-CRYSTAL) { int32 }
@@ -1479,6 +1512,124 @@ describe "Semantic: macro" do
       res.program.types.has_key?("B").should be_false
       res.program.types.has_key?("C").should be_true
       res.program.types.has_key?("D").should be_false
+    end
+
+    # The sources of `crystal build a.cr b.cr c.cr` share one list of
+    # expressions; a skip in one of them ends that source alone.
+    describe "with several sources given to the compiler" do
+      it "skips the rest of a middle source and keeps the sources after it" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "class B; end\n{% skip_file %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+          {"d.cr", "class D; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "B", "BAfterSkip", "C", "D")).should eq(["A", "B", "C", "D"])
+      end
+
+      it "skips the rest of the first source and keeps the others" do
+        program = semantic_of_sources(
+          {"a.cr", "{% skip_file %}\nclass AAfterSkip; end\n"},
+          {"b.cr", "class B; end\n"},
+        )
+
+        program.types.has_key?("AAfterSkip").should be_false
+        program.types.has_key?("B").should be_true
+      end
+
+      it "skips the rest of the last source" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "class B; end\n{% skip_file %}\nclass BAfterSkip; end\n"},
+        )
+
+        program.types.has_key?("A").should be_true
+        program.types.has_key?("B").should be_true
+        program.types.has_key?("BAfterSkip").should be_false
+      end
+
+      it "skips in every source that asks, each from its own skip on" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n{% skip_file %}\nclass AAfterSkip; end\n"},
+          {"b.cr", "{% if true %}\n  class B; end\n  {% skip_file %}\n  class BInsideSkip; end\n{% end %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "AAfterSkip", "B", "BInsideSkip", "BAfterSkip", "C")).should eq(["A", "B", "C"])
+      end
+
+      it "keeps every source when no skip is reached" do
+        program = semantic_of_sources(
+          {"a.cr", "class A; end\n{% skip_file if false %}\nclass AAfter; end\n"},
+          {"b.cr", "class B; end\n"},
+        )
+
+        program.types.keys.select(&.in?("A", "AAfter", "B")).should eq(["A", "AAfter", "B"])
+      end
+
+      it "ends a source at its skip even when the skipping expression has no location" do
+        program = top_level_of_sources_given_to_the_compiler(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "{% skip_file %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+        ) do |list_of_expressions|
+          list_of_expressions.find!(&.is_a?(MacroExpression)).location = nil
+        end
+
+        # Without a location the source cannot be told apart from the next
+        # one, so the skip ends the whole list, as it does anywhere else.
+        program.types.keys.select(&.in?("A", "BAfterSkip", "C")).should eq(["A"])
+      end
+
+      it "skips an expression with no location after the skip with the source before it" do
+        program = top_level_of_sources_given_to_the_compiler(
+          {"a.cr", "class A; end\n"},
+          {"b.cr", "{% skip_file %}\nclass BAfterSkip; end\n"},
+          {"c.cr", "class C; end\n"},
+        ) do |list_of_expressions|
+          list_of_expressions.find! { |expression| expression.is_a?(ClassDef) && expression.name.names == ["BAfterSkip"] }.location = nil
+        end
+
+        program.types.keys.select(&.in?("A", "BAfterSkip", "C")).should eq(["A", "C"])
+      end
+    end
+
+    # A macro expansion holds the macro's own expressions next to the ones
+    # pasted from the caller, each with its own file; a skip in it still ends
+    # the rest of the expansion, wherever the expressions after it come from.
+    describe "inside a macro expansion that mixes files" do
+      it "skips the pasted block body and the macro's expressions after a skip of the macro" do
+        result = semantic(<<-CRYSTAL)
+          macro skip_then_paste(&block)
+            \\{% skip_file %}
+            {{block.body}}
+            class AfterPaste; end
+          end
+
+          skip_then_paste do
+            class Pasted; end
+          end
+          CRYSTAL
+
+        result.program.types.has_key?("Pasted").should be_false
+        result.program.types.has_key?("AfterPaste").should be_false
+      end
+
+      it "skips the macro's expressions after a skip pasted from the block" do
+        result = semantic(<<-CRYSTAL)
+          macro paste_then_define(&block)
+            {{block.body}}
+            class AfterBody; end
+          end
+
+          paste_then_define do
+            {% skip_file %}
+          end
+          CRYSTAL
+
+        result.program.types.has_key?("AfterBody").should be_false
+      end
     end
   end
 

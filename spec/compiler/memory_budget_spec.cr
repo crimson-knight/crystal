@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "../support/gc_tuning_state"
 
 # Writes each `path => text` of *files* under *root*.
 private def write_cgroup_files(root : String, files : Hash(String, String)) : Nil
@@ -13,6 +14,10 @@ private GIBIBYTE = 1024_i64 ** 3
 private PHYSICAL = 16_i64 * GIBIBYTE
 
 describe Crystal::MemoryBudget do
+  around_each do |example|
+    with_gc_tuning_state_restored { example.run }
+  end
+
   it "reads sizes in gigabytes, megabytes and plain megabytes" do
     Crystal::MemoryBudget.parse("4G").bytes.should eq(4_i64 * 1024 ** 3)
     Crystal::MemoryBudget.parse("4096M").bytes.should eq(4_i64 * 1024 ** 3)
