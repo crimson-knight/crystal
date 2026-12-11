@@ -237,9 +237,52 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
+  linux-runner:
+    name: Choose the Linux runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      aarch64: ${{ steps.choose.outputs.aarch64 }}
+      x86_64: ${{ steps.choose.outputs.x86_64 }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_linux_runner_test.sh
+
+      - name: Test the runner output publisher
+        run: scripts/test/publish_linux_runners_test.sh
+
+      - name: Test the Studio Linux environment check
+        run: scripts/test/check_studio_linux_env_test.sh
+
+      - name: Test the Linux build-image preparation
+        run: scripts/test/prepare_linux_build_image_test.sh
+
+      - name: Choose the runners for this event
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_LINUX_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          scripts/publish_linux_runners.sh
+
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    needs: linux-runner
+    # Our Mac Studio runner (a new Linux VM per job) or GitHub's
+    # ubuntu-24.04-arm / ubuntu-24.04; see linux-runner.
+    runs-on: ${{ fromJSON(needs.linux-runner.outputs[matrix.arch]) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -261,25 +304,11 @@ jobs:
           persist-credentials: false
 
       - name: Prepare the build image
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          docker pull "$BUILD_IMAGE"
           mkdir -p .ci/home .ci/cache
-          cat > "$RUNNER_TEMP/in-image" <<'EOF'
-          #!/bin/sh
-          # Runs one shell command in the build image, in the checkout, with the
-          # standard library on CRYSTAL_PATH as bin/crystal gives it. An init
-          # process reaps the processes the build server leaves behind, as on a
-          # host. Seccomp is off because the default profile blocks io_uring.
-          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
-            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
-            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
-            -e CRYSTAL_PATH=lib:/mnt/src \
-            -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
-            --security-opt seccomp=unconfined \
-            "$BUILD_IMAGE" /bin/sh -c "$1"
-          EOF
-          chmod +x "$RUNNER_TEMP/in-image"
+          scripts/prepare_linux_build_image.sh "$BUILD_IMAGE" /mnt
           "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
 
       - name: Build the compiler from this branch
