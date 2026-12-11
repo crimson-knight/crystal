@@ -554,7 +554,9 @@ module Crystal
     # cache directory is left as it was. It still splits a release build into
     # partitions and keeps the thread limit, and it builds the same objects
     # and executable as a clean build. Meant for CI, where nothing builds the
-    # program again. Mutually exclusive with `--incremental`.
+    # program again. Mutually exclusive with `--incremental`. (`run`, `spec`
+    # and `eval` still write the executable they run into the cache directory,
+    # and delete it after running it.)
     property? straight_through = false
 
     # Cached incremental data for the current compilation, loaded once.

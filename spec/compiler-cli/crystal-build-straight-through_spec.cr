@@ -1,0 +1,208 @@
+require "./spec_helper"
+
+# A straight-through build (`--straight-through`, `CRYSTAL_STRAIGHT_THROUGH=1`)
+# through the command line. Every command runs with a cache directory and a
+# temporary directory of its own under *directory*, so a spec can see what
+# the build left in either.
+private def environment_in(directory : String, **variables) : Hash(String, String?)
+  temporary_directory = File.join(directory, "tmp")
+  Dir.mkdir_p(temporary_directory)
+  environment = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache"), "TMPDIR" => temporary_directory} of String => String?
+  variables.each { |name, value| environment[name.to_s] = value }
+  environment
+end
+
+# The throwaway directories of straight-through builds left in the temporary
+# directory of *directory*.
+private def throwaway_directories_left_in(directory : String) : Array(String)
+  Dir.children(File.join(directory, "tmp")).select(&.starts_with?("crystal-straight-through-")).sort!
+end
+
+private def cache_entries_in(directory : String) : Array(String)
+  cache_directory = File.join(directory, "cache")
+  Dir.exists?(cache_directory) ? Dir.children(cache_directory) : [] of String
+end
+
+describe "`crystal build --straight-through`" do
+  it "builds the program, and leaves no cache entry and no throwaway directory" do
+    with_tempfile("straight-through-option") do |directory|
+      executable = File.join(directory, "hello")
+      Process.capture_result(crystal, "build", "--straight-through", "-o", executable, fixture_path("hello-world.cr"),
+        env: environment_in(directory)).should(be_success)
+
+      Process.capture(executable).should eq("hello world\n")
+      cache_entries_in(directory).should be_empty
+      throwaway_directories_left_in(directory).should be_empty
+    end
+  end
+
+  it "takes CRYSTAL_STRAIGHT_THROUGH=1, and builds as usual with it empty or 0" do
+    with_tempfile("straight-through-variable") do |directory|
+      executable = File.join(directory, "hello")
+      Process.capture_result(crystal, "build", "-o", executable, fixture_path("hello-world.cr"),
+        env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "1")).should(be_success)
+      Process.capture(executable).should eq("hello world\n")
+      cache_entries_in(directory).should be_empty
+      throwaway_directories_left_in(directory).should be_empty
+
+      {"", "0"}.each do |value|
+        Process.capture_result(crystal, "build", "-o", executable, fixture_path("hello-world.cr"),
+          env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: value)).should(be_success)
+        cache_entries_in(directory).should_not be_empty
+        FileUtils.rm_rf(File.join(directory, "cache"))
+      end
+    end
+  end
+
+  it "refuses a CRYSTAL_STRAIGHT_THROUGH value other than 1, 0 or empty" do
+    with_tempfile("straight-through-bad-value") do |directory|
+      {"yes", "true", "2", " 1"}.each do |value|
+        Process.capture_result(crystal, "build", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
+          env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: value))
+          .should(be_failure(1))
+          .error.should(contain("CRYSTAL_STRAIGHT_THROUGH must be 1, 0 or empty, got #{value.inspect}"))
+      end
+      cache_entries_in(directory).should be_empty
+    end
+  end
+
+  it "refuses --incremental with --straight-through, and with CRYSTAL_STRAIGHT_THROUGH=1" do
+    with_tempfile("straight-through-incremental") do |directory|
+      Process.capture_result(crystal, "build", "--straight-through", "--incremental", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
+        env: environment_in(directory))
+        .should(be_failure(1))
+        .error.should(contain("--straight-through and --incremental are mutually exclusive"))
+
+      Process.capture_result(crystal, "build", "--incremental", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
+        env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "1"))
+        .should(be_failure(1))
+        .error.should(contain("CRYSTAL_STRAIGHT_THROUGH=1 and --incremental are mutually exclusive"))
+    end
+  end
+
+  it "refuses --emit llvm-bc, which copies the bitcode from the cache" do
+    with_tempfile("straight-through-emit") do |directory|
+      Process.capture_result(crystal, "build", "--straight-through", "--emit", "llvm-bc", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
+        env: environment_in(directory))
+        .should(be_failure(1))
+        .error.should(contain("--emit llvm-bc and --straight-through are mutually exclusive"))
+    end
+  end
+
+  it "leaves no throwaway directory after a syntax error, a type error or a link failure" do
+    with_tempfile("straight-through-failures") do |directory|
+      Dir.mkdir_p(directory)
+      syntax_error = File.join(directory, "syntax_error.cr")
+      File.write(syntax_error, "def broken(\n")
+
+      {
+        {syntax_error, [] of String},
+        {fixture_path("semantic-error.cr"), [] of String},
+        {fixture_path("hello-world.cr"), ["--link-flags", "-lcrystal_straight_through_missing_library"]},
+      }.each do |(program, list_of_extra_arguments)|
+        result = Process.capture_result([crystal, "build", "--straight-through"] + list_of_extra_arguments + ["-o", File.join(directory, "program"), program],
+          env: environment_in(directory))
+        result.status.success?.should be_false
+        throwaway_directories_left_in(directory).should be_empty
+      end
+      cache_entries_in(directory).should be_empty
+    end
+  end
+
+  {% unless flag?(:win32) %}
+    {Signal::TERM, Signal::INT}.each do |signal|
+      it "leaves no throwaway directory when SIG#{signal} stops the build, and ends as the signal does" do
+        with_tempfile("straight-through-#{signal}") do |directory|
+          process = Process.new(crystal, ["build", "--release", "--straight-through", "-o", File.join(directory, "program"), fixture_path("multi-type.cr")],
+            env: environment_in(directory), output: Process::Redirect::Close, error: Process::Redirect::Close)
+
+          # The directory is created before the source is parsed; the release
+          # build runs for seconds after that.
+          deadline = Time.instant + 60.seconds
+          while throwaway_directories_left_in(directory).empty? && Time.instant < deadline
+            sleep 10.milliseconds
+          end
+          throwaway_directories_left_in(directory).should_not be_empty
+
+          process.signal(signal)
+          status = process.wait
+          status.signal_exit?.should be_true
+          status.exit_signal?.should eq(signal)
+          throwaway_directories_left_in(directory).should be_empty
+        end
+      end
+    end
+  {% end %}
+
+  it "deletes throwaway directories older than a day when it starts, and keeps newer ones" do
+    with_tempfile("straight-through-stale") do |directory|
+      environment = environment_in(directory)
+      temporary_directory = File.join(directory, "tmp")
+      stale = File.join(temporary_directory, "crystal-straight-through-1-000000000000")
+      recent = File.join(temporary_directory, "crystal-straight-through-2-000000000000")
+      {stale, recent}.each do |path|
+        Dir.mkdir_p(path)
+        File.write(File.join(path, "left.o"), "object")
+      end
+      File.touch(stale, Time.utc - 25.hours)
+      File.touch(recent, Time.utc - 23.hours)
+
+      Process.capture_result(crystal, "build", "--straight-through", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
+        env: environment).should(be_success)
+      throwaway_directories_left_in(directory).should eq([File.basename(recent)])
+    end
+  end
+
+  it "creates the throwaway directory readable by its owner only" do
+    with_tempfile("straight-through-mode") do |directory|
+      process = Process.new(crystal, ["build", "--release", "--straight-through", "-o", File.join(directory, "program"), fixture_path("multi-type.cr")],
+        env: environment_in(directory), output: Process::Redirect::Close, error: Process::Redirect::Close)
+      deadline = Time.instant + 60.seconds
+      while throwaway_directories_left_in(directory).empty? && Time.instant < deadline
+        sleep 10.milliseconds
+      end
+      list_of_names = throwaway_directories_left_in(directory)
+      list_of_names.should_not be_empty
+      File.info(File.join(directory, "tmp", list_of_names.first)).permissions.value.should eq(0o700)
+      process.wait.should be_success
+      throwaway_directories_left_in(directory).should be_empty
+    end
+  end
+end
+
+describe "`crystal spec --straight-through`" do
+  it "runs the specs with --straight-through and with CRYSTAL_STRAIGHT_THROUGH=1, and leaves no cache entry for the build" do
+    with_tempfile("straight-through-spec") do |directory|
+      Process.capture_result(crystal, "spec", "--straight-through", fixture_path("hello-world_spec.cr"),
+        env: environment_in(directory)).should(be_success)
+      Process.capture_result(crystal, "spec", fixture_path("hello-world_spec.cr"),
+        env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "1")).should(be_success)
+      throwaway_directories_left_in(directory).should be_empty
+
+      # The executable that `crystal spec` runs is written to the cache
+      # directory, as with `crystal run`; no object file, bitcode file or
+      # cache record is.
+      Dir.glob(File.join(directory, "cache", "**", "*")).select { |path| path.ends_with?(".o") || path.ends_with?(".bc") || path.ends_with?(".hash") || path.ends_with?(".partition") }.should be_empty
+    end
+  end
+
+  it "refuses a CRYSTAL_STRAIGHT_THROUGH value other than 1, 0 or empty" do
+    with_tempfile("straight-through-spec-bad-value") do |directory|
+      Process.capture_result(crystal, "spec", fixture_path("hello-world_spec.cr"),
+        env: environment_in(directory, CRYSTAL_STRAIGHT_THROUGH: "yes"))
+        .should(be_failure(1))
+        .error.should(contain(%(CRYSTAL_STRAIGHT_THROUGH must be 1, 0 or empty, got "yes")))
+    end
+  end
+end
+
+describe "`crystal watch --straight-through`" do
+  it "is refused, because the command builds the same program again on every change" do
+    with_tempfile("straight-through-watch") do |directory|
+      Process.capture_result(crystal, "watch", "--straight-through", fixture_path("hello-world.cr"),
+        env: environment_in(directory))
+        .should(be_failure(1))
+        .error.should(contain("crystal watch rebuilds the same program on every change"))
+    end
+  end
+end

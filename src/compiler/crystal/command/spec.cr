@@ -39,6 +39,7 @@ class Crystal::Command
     end
 
     compiler.link_flags = link_flags.join(' ') unless link_flags.empty?
+    apply_straight_through_setting(compiler)
 
     # The specs run right away: keep file and line numbers in their backtraces.
     compiler.dsymutil = true if compiler.dsymutil.nil?
