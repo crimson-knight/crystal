@@ -4054,13 +4054,14 @@ module Crystal
           {% else %}
             # At most `@partition_worker_count` partitions are read and
             # optimized, or emitted, at the same time: each holds a slot of
-            # *slots* while it does.
+            # *slots* while it does. Each partition runs on a thread of its
+            # own (see `#start_partition_worker`).
             slots = Channel(Nil).new(@partition_worker_count)
             @partition_worker_count.times { slots.send(nil) }
             everyone_prepared = WaitGroup.new(@part_count)
             workers = WaitGroup.new
             list_of_partitions.each do |partition|
-              workers.spawn do
+              start_partition_worker(workers, partition.index) do
                 prepared = false
                 slots.receive
                 begin
@@ -4102,6 +4103,36 @@ module Crystal
           ObjectStage::PartitionTiming.new(read_seconds: partition.read_seconds, optimize_seconds: partition.optimize_seconds,
             emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
+      end
+
+      # Runs *block*, the work of release partition *index*, and marks it
+      # done in *workers*.
+      #
+      # The block runs on a thread of its own (an isolated execution
+      # context), which starts at once. A partition spends seconds in LLVM
+      # calls that never yield, so as fibers of the default context the
+      # partitions would wait in the local queue of a busy thread until the
+      # context's monitor wakes another thread for them, two more every
+      # 100 ms: on an 8-core build the last partition started about 0.4 s
+      # after the first, and after the exchange of names the last one went
+      # on emitting about 0.4 s after the first. The threads change only
+      # when each partition runs, never what it produces.
+      #
+      # `CRYSTAL_RELEASE_PARTITION_FIBERS=1` runs the partitions as fibers
+      # of the default context, as before.
+      private def start_partition_worker(workers : WaitGroup, index : Int32, &block : ->) : Nil
+        {% if Fiber.has_constant?(:ExecutionContext) %}
+          unless ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1"
+            workers.add
+            Fiber::ExecutionContext::Isolated.new("release partition #{index}") do
+              block.call
+            ensure
+              workers.done
+            end
+            return
+          end
+        {% end %}
+        workers.spawn(&block)
       end
 
       # Frees the unit's module once it is split into partitions, which hold
