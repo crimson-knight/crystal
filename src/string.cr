@@ -1826,6 +1826,11 @@ class String
 
   # :nodoc:
   def self.encode(slice, from, to, io, invalid)
+    {% if flag?(:without_iconv) %}
+      # Without this the build stops at "undefined constant Crystal::Iconv",
+      # which names neither the call nor the flag.
+      {% raise "String#encode and String.new(bytes, encoding) have no encoding engine under -Dwithout_iconv. Build without -Dwithout_iconv: the default engine (Mica) is written in Crystal and links no C library, on wasm32 too." %}
+    {% end %}
     {% if flag?(:without_iconv) || flag?(:use_libiconv) || flag?(:use_iconv) %}
       IO::EncodingOptions.check_invalid(invalid)
 

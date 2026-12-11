@@ -1,7 +1,12 @@
 require "../spec_helper"
 require "./spec_helper"
+require "../support/gc_tuning_state"
 
 describe "Compiler" do
+  around_each do |example|
+    with_gc_tuning_state_restored { example.run }
+  end
+
   it "has a valid version" do
     SemanticVersion.parse(Crystal::Config.version)
   end
