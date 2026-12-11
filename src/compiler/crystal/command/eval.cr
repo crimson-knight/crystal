@@ -28,9 +28,9 @@ class Crystal::Command
     # The program runs right away: keep file and line numbers in its backtraces.
     compiler.dsymutil = true if compiler.dsymutil.nil?
 
-    output_filename = Crystal.temp_executable "eval"
+    output_filename = reserve_temp_executable "eval"
 
     compiler.compile sources, output_filename
-    execute output_filename, program_args, compiler
+    execute output_filename, program_args
   end
 end
