@@ -105,10 +105,12 @@ env:
   INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
     spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
   # Examples of the release group that may be pending in the Linux build
-  # image, as SPEC_FILE:LINE of their `it`: the image has no mold, so the
-  # release_units order example for mold is pending there.
-  RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: >-
-    spec/compiler/codegen/release_units_spec.cr:458
+  # image, one per line as "SPEC_FILE: FULL NAME" (the name the JUnit report
+  # gives): the image has no mold, so the release_units order example for
+  # mold is pending there. Its lld and bfd siblings, which share its line,
+  # must still run.
+  RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
+    spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
 
 jobs:
   no-upstream-merge:

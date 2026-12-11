@@ -29,8 +29,14 @@
 #                              separated by spaces (may be empty)
 #   SPEC_EXAMPLES_ALLOWED_PENDING
 #                              the examples that may be pending here (a tool
-#                              the runner lacks), as SPEC_FILE:LINE of their
-#                              `it`, separated by spaces (may be empty)
+#                              the runner lacks), one per line, each as
+#                              "SPEC_FILE: FULL NAME", the full name as the
+#                              JUnit report gives it (the describe and it
+#                              texts joined by spaces); may be empty. An
+#                              example is named, not given by line: the spec
+#                              runner reports the line a macro block starts
+#                              on for every `it` inside it, so several
+#                              examples can share one line.
 #
 # Exit status: 0 when every spec file ran as expected, 1 when one did not (or
 # a list names a file outside the group), 2 when a report is missing or holds
@@ -49,9 +55,9 @@ readonly list_of_group_files=("$@")
 readonly list_of_skipped_files=" ${SPEC_FILES_SKIPPED_HERE:-} "
 
 # examples_of REPORT prints one line per example of REPORT: its file, its
-# line and "pending" or "ran", separated by tabs. The JUnit formatter writes
-# each <testcase> on one line, and a pending one's <skipped/> on the line
-# after it.
+# full name and "pending" or "ran", separated by tabs. The JUnit formatter
+# writes each <testcase> on one line, its attributes HTML-escaped, and a
+# pending one's <skipped/> on the line after it.
 examples_of() {
   local report="$1"
   if [ ! -f "${report}" ]; then
@@ -60,15 +66,25 @@ examples_of() {
   fi
   local list_of_examples
   list_of_examples="$(awk '
-    function flush() { if (file != "") print file "\t" line "\t" state; file = "" }
+    function flush() { if (file != "") print file "\t" name "\t" state; file = "" }
+    function unescape(text) {
+      gsub(/&quot;/, "\"", text)
+      gsub(/&#39;/, "\047", text)
+      gsub(/&lt;/, "<", text)
+      gsub(/&gt;/, ">", text)
+      gsub(/&amp;/, "\\&", text)
+      return text
+    }
     /<testcase file="/ {
       flush()
       file = $0
       sub(/.*<testcase file="/, "", file)
       sub(/".*/, "", file)
-      line = $0
-      sub(/.* line="/, "", line)
-      sub(/".*/, "", line)
+      file = unescape(file)
+      name = $0
+      sub(/.*" name="/, "", name)
+      sub(/" line=".*/, "", name)
+      name = unescape(name)
       state = "ran"
       next
     }
@@ -92,10 +108,19 @@ readonly run_examples
 # in STATE when it is given. STATE "allowed" counts the pending examples that
 # SPEC_EXAMPLES_ALLOWED_PENDING names.
 count_examples_of() {
-  awk -F '\t' -v spec_file="$1" -v state="${3:-}" -v allowed=" ${SPEC_EXAMPLES_ALLOWED_PENDING:-} " '
+  awk -F '\t' -v spec_file="$1" -v state="${3:-}" '
+    BEGIN {
+      allowed_count = split(ENVIRON["SPEC_EXAMPLES_ALLOWED_PENDING"], list_of_allowed, "\n")
+      for (i = 1; i <= allowed_count; i++) {
+        entry = list_of_allowed[i]
+        sub(/^[ \t]+/, "", entry)
+        sub(/[ \t]+$/, "", entry)
+        if (entry != "") is_allowed[entry] = 1
+      }
+    }
     ($1 == spec_file || substr($1, length($1) - length(spec_file)) == "/" spec_file) {
       if (state == "" || $3 == state) count++
-      else if (state == "allowed" && $3 == "pending" && index(allowed, " " spec_file ":" $2 " ") > 0) count++
+      else if (state == "allowed" && $3 == "pending" && ((spec_file ": " $2) in is_allowed)) count++
     }
     END { print count + 0 }
   ' <<<"$2"

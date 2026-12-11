@@ -13,6 +13,13 @@
 #   a file's example is pending                               fail
 #   a file's example is pending, and it is allowed            pass
 #   a file's example is pending, another one is allowed       fail
+#   real reports of an `it` looped inside a macro block (three
+#   examples on one line), the mold one pending:
+#     its name allowed                                        pass
+#     nothing allowed                                         fail
+#     all three pending, only the mold one allowed            fail
+#   a pending example whose name the report HTML-escapes,
+#     allowed by its plain name                               pass
 #   a file that skips this platform has none                  pass
 #   a file that skips this platform has one                   fail, naming the file
 #   the skip list names a file outside the group              fail, naming the file
@@ -110,10 +117,11 @@ run_pending="$(write_report run-pending "${a}" "pending:${a}" "${b}")"
 expect_check 1 "a file's example is pending" "spec/a_spec.cr: 1 of its 2 examples ran (1 pending)" "" "" \
   "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
 
-expect_check 0 "a file's example is pending, and it is allowed" "spec/a_spec.cr: 2 of 2 examples ran" "" "spec/a_spec.cr:2" \
+expect_check 0 "a file's example is pending, and it is allowed" "spec/a_spec.cr: 2 of 2 examples ran" "" "spec/a_spec.cr: a pending example" \
   "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
 
-expect_check 1 "a file's example is pending, another one is allowed" "spec/a_spec.cr: 1 of its 2 examples ran (1 pending)" "" "spec/a_spec.cr:1 spec/sub/b_spec.cr:2" \
+expect_check 1 "a file's example is pending, another one is allowed" "spec/a_spec.cr: 1 of its 2 examples ran (1 pending)" "" "spec/a_spec.cr: an example
+spec/sub/b_spec.cr: a pending example" \
   "${listed}" "${run_pending}" spec/a_spec.cr spec/sub/b_spec.cr
 
 expect_check 0 "a file that skips this platform has none" "spec/linux_only_spec.cr: skips this platform" "spec/linux_only_spec.cr" "" \
@@ -126,6 +134,35 @@ expect_check 1 "a file that skips this platform has one" "spec/linux_only_spec.c
 
 expect_check 1 "the skip list names a file outside the group" "spec/renamed_spec.cr is listed as skipping this platform but is not one of the group's spec files" "spec/renamed_spec.cr" "" \
   "${listed}" "${run}" spec/a_spec.cr spec/sub/b_spec.cr
+
+# Reports the spec runner wrote for fixtures/spec_group_files_ran/linker_loop_spec.cr.txt
+# (built and run as linker_loop_spec.cr: once as is, once with
+# LINKERS_MISSING=1, once with --dry-run), with the checkout's path replaced
+# by /runner/work/crystal. Every example of the loop reports line 9, where the
+# macro block starts.
+readonly real_reports="${SCRIPT_DIR}/fixtures/spec_group_files_ran"
+readonly mold_allowed="spec/linker_loop_spec.cr: linker order lays out the functions when mold links"
+
+expect_check 0 "real reports, the mold example pending and allowed by name" "spec/linker_loop_spec.cr: 4 of 4 examples ran" "" "${mold_allowed}" \
+  "${real_reports}/listed.xml" "${real_reports}/run.xml" spec/linker_loop_spec.cr
+
+expect_check 1 "real reports, the mold example pending and nothing allowed" "spec/linker_loop_spec.cr: 3 of its 4 examples ran (1 pending)" "" "" \
+  "${real_reports}/listed.xml" "${real_reports}/run.xml" spec/linker_loop_spec.cr
+
+expect_check 1 "real reports, all three linker examples pending, only mold allowed" "spec/linker_loop_spec.cr: 2 of its 4 examples ran (3 pending)" "" "${mold_allowed}" \
+  "${real_reports}/listed.xml" "${real_reports}/run_all_pending.xml" spec/linker_loop_spec.cr
+
+escaped="${fixture_directory}/escaped.xml"
+{
+  echo '<?xml version="1.0"?>'
+  echo '<testsuite tests="1" skipped="1" errors="0" failures="0" time="0" timestamp="2026-12-10T00:00:00" hostname="fixture">'
+  echo "  <testcase file=\"${a}\" classname=\"fixture\" name=\"the macro&#39;s &quot;run&quot; &lt;&amp;&gt; example\" line=\"1\">"
+  echo '    <skipped/>'
+  echo '  </testcase>'
+  echo '</testsuite>'
+} >"${escaped}"
+expect_check 0 "an HTML-escaped name allowed by its plain name" "spec/a_spec.cr: 1 of 1 examples ran" "" "spec/a_spec.cr: the macro's \"run\" <&> example" \
+  "${escaped}" "${escaped}" spec/a_spec.cr
 
 expect_check 2 "no run report" "wrote no JUnit report" "" "" \
   "${listed}" "${fixture_directory}/missing.xml" spec/a_spec.cr
