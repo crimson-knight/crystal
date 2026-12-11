@@ -144,7 +144,7 @@ describe "Compiler" do
       emitted.codegen_target = macos_target
       emitted.release!
       emitted.straight_through = true
-      emitted.emit_targets = Crystal::Compiler::EmitTarget::Obj
+      emitted.emit_targets = Crystal::Compiler::EmitTarget::OBJ
       emitted.debug.should eq(Crystal::Debug::Default)
 
       # Non-macOS targets embed DWARF directly in the executable (ELF), so DWARF stays.
