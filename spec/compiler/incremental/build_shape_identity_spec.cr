@@ -143,6 +143,9 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
   shape_changing("CC", DEFAULT, with_environment("CC", {"CC" => "cc"})),
   shape_neutral("--threads", DEFAULT, configured("--threads 1") { |compiler| compiler.n_threads = 1; nil }),
   shape_neutral("--threads with --release", RELEASE, RELEASE.and("--release --threads 1", ->(compiler : Crystal::Compiler) { compiler.n_threads = 1; nil })),
+  # The whole-module cache of a partitioned release unit changes no object.
+  shape_neutral("CRYSTAL_RELEASE_MODULE_BC=1", RELEASE,
+    RELEASE.copy_with(name: "--release with CRYSTAL_RELEASE_MODULE_BC=1", environment: {"CRYSTAL_RELEASE_MODULE_BC" => "1"})),
   shape_neutral("--release-partition-workers", RELEASE, RELEASE.and("--release --release-partition-workers 1", ->(compiler : Crystal::Compiler) { compiler.release_partition_workers = 1; nil })),
   shape_neutral("--memory-budget", DEFAULT, configured("--memory-budget 2G") { |compiler| compiler.memory_budget = Crystal::MemoryBudget.parse("2G"); nil }),
   shape_neutral("--object-memory-budget", DEFAULT, configured("--object-memory-budget 64") { |compiler| compiler.codegen_worker_memory_budget_bytes = 64_i64 * 1024 * 1024; nil }),

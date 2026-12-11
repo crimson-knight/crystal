@@ -24,7 +24,9 @@ module Crystal
   # `.hash` record (`CachedObjectRecord`), which the reuse check has already
   # read: a build interrupted after it rewrote an object, within the
   # timestamp granularity of the file system, leaves stamps that still match
-  # and a `.hash` record that does not.
+  # and a `.hash` record that does not. A release unit split into partitions
+  # writes no `.hash` record (see `Compiler#release_module_bitcode?`), so for
+  # its objects the stamps alone decide.
   #
   # The link, everything that changes the executable after it, and the
   # writing of this record happen under a lock on the output path
