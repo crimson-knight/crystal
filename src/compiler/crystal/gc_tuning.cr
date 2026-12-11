@@ -143,7 +143,7 @@ module Crystal
 
     # How much type inference allocates, at least, between two collections
     # (see `with_front_end_floor`).
-    FRONT_END_MIN_BYTES_ALLOCATED = 512_000_000_u64
+    FRONT_END_MIN_BYTES_ALLOCATED = 256_000_000_u64
 
     # The floor `with_front_end_floor` applies: *env_value* (the variable
     # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED`) when it is a whole number,
@@ -164,9 +164,10 @@ module Crystal
     # of megabytes instead: the reference app (compiler_benchmark) keeps about
     # 450 MB, allocates 1.8 GB during type inference and collected 59 times,
     # and the collector took 42% of the front end's wall time (no collection
-    # at all: 1.98 s down to 1.14 s on m4-mini-02). The floor collects that
-    # program a handful of times. A program whose live data is above
-    # `FRONT_END_MIN_BYTES_ALLOCATED * FREE_SPACE_DIVISOR / 2` (about 2.5 GB)
+    # at all: 1.98 s down to 1.14 s on m4-mini-02). With the floor it collects
+    # 9 times, for 140 to 270 MB more peak memory (512 MB: 6 times, 680 MB
+    # more). A program whose live data is above
+    # `FRONT_END_MIN_BYTES_ALLOCATED * FREE_SPACE_DIVISOR / 2` (about 1.3 GB)
     # already collects less often than the floor and is unchanged.
     #
     # `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED=0` gives the old behavior back.
