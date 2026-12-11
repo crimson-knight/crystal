@@ -292,6 +292,100 @@ describe "Code generation: stable numbering" do
       after.program.evaluate(after.node, Int32).should eq(10111 + 4 + 2)
       after.program.llvm_id.id_ranges(after.program.types["Animal"]).size.should eq(2)
     end
+
+    it "keeps metaclass_id_limit and id_limit identical to a clean build across kept ids, lazy types, and added or removed classes" do
+      code = "#{ANIMALS}\nmodule Extra\nend\n"
+      before_program, before = type_ids_of(code, {} of String => Int32)
+      initial_id_limit = before.id_limit
+      initial_metaclass_id_limit = before.metaclass_id_limit
+
+      # Every key of id_to_metaclass fits below metaclass_id_limit, and the
+      # table does not reserve trailing slots for metaclasses.
+      max_metaclass_key = before.id_to_metaclass.each_key.max
+      initial_metaclass_id_limit.should eq(max_metaclass_key + 1)
+      initial_metaclass_id_limit.should be < initial_id_limit
+
+      # Non-Object types numbered lazily during codegen grow id_limit,
+      # leaving metaclass_id_limit untouched.
+      before.type_id(before_program.types["Extra"])
+      before.type_id(before_program)
+      final_id_limit = before.id_limit
+      final_id_limit.should be > initial_id_limit
+      before.metaclass_id_limit.should eq(initial_metaclass_id_limit)
+
+      # A rebuild seeded with those kept ids starts with the same limits as
+      # the clean build, not inflated by the lazy ids from the end of build 0.
+      kept_type_ids = before.type_ids_in_use_by_stable_key
+      rebuild_program, rebuild = type_ids_of(code, kept_type_ids)
+      rebuild.id_limit.should eq(initial_id_limit)
+      rebuild.metaclass_id_limit.should eq(initial_metaclass_id_limit)
+
+      rebuild.type_id(rebuild_program.types["Extra"])
+      rebuild.type_id(rebuild_program)
+      rebuild.id_limit.should eq(final_id_limit)
+      rebuild.metaclass_id_limit.should eq(initial_metaclass_id_limit)
+
+      # Adding a class after kept lazy ids extends metaclass_id_limit to
+      # cover the new class id.
+      added_code = "#{ANIMALS_WITH_A_NEW_CLASS}\nmodule Extra\nend\n"
+      added_program, added = type_ids_of(added_code, kept_type_ids)
+      puppy_id = added.type_id(added_program.types["Puppy"])
+      puppy_id.should be > kept_type_ids.each_value.max
+      added.metaclass_id_limit.should eq(puppy_id + 1)
+      added.id_to_metaclass.each_key.all? { |id| id >= 0 && id < added.metaclass_id_limit }.should be_true
+
+      # Removing that class returns both limits to the clean build's values.
+      _, restored = type_ids_of(code, added.type_ids_in_use_by_stable_key)
+      restored.metaclass_id_limit.should eq(initial_metaclass_id_limit)
+      restored.id_limit.should eq(initial_id_limit)
+    end
+
+    it "maps virtual objects to their metaclass after a new class is numbered past kept lazy ids" do
+      numbering = Crystal::StableNumbering.new
+      before_classes = <<-CRYSTAL
+        class Animal
+          def self.tag
+            0
+          end
+        end
+
+        class Dog < Animal
+          def self.tag
+            1
+          end
+        end
+
+        class Bird < Animal
+          def self.tag
+            2
+          end
+        end
+
+        module Extra
+        end
+        CRYSTAL
+      before = semantic(<<-CRYSTAL, inject_primitives: true)
+        #{before_classes}
+        (Dog.new || Bird.new).class.tag
+        Extra.crystal_type_id
+        CRYSTAL
+      before.program.stable_numbering = numbering
+      before.program.codegen(before.node, single_module: true)
+      numbering.type_ids_by_stable_key = before.program.llvm_id.type_ids_in_use_by_stable_key
+
+      after = semantic(<<-CRYSTAL, inject_primitives: true)
+        #{before_classes}
+        class Puppy < Dog
+          def self.tag
+            3
+          end
+        end
+
+        (Puppy.new || Dog.new || Bird.new).class.tag &+ (Dog.new || Puppy.new || Bird.new).class.tag &* 10 &+ (Bird.new || Puppy.new || Dog.new).class.tag &* 100
+        CRYSTAL
+      after.program.stable_numbering = numbering
+      after.program.evaluate(after.node, Int32).should eq(213)
+    end
   end
 
   describe "functions shared by owners of one shape" do
