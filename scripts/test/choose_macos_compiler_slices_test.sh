@@ -7,11 +7,20 @@
 #   run    LibC for Darwin; the unix system layer and the shared system files;
 #          LLVM's C++ extension; the event loop; fiber context switching; the
 #          compiler's target, ABI, linker and loader code; an OS-calling
-#          compiler file; a native spec; a file renamed into src/lib_c; a
-#          file renamed out of src/lib_c; a LibC file deleted; a std file that
-#          declares a C library (`lib Name`, `@[Link(...)]`, indented in a
-#          macro branch); a file whose C library declaration is removed; a
-#          new binding file; the Makefile, bin/, the workflow, its scripts;
+#          compiler file; the target triple (config.cr and its spec), the
+#          platform flags (semantic/flags.cr), dsymutil (object_stage.cr); a
+#          native spec; a file renamed into src/lib_c; a file renamed out of
+#          src/lib_c; a LibC file deleted; a std file that declares a C
+#          library (`lib Name`, `@[Link(...)]`, indented in a macro branch, a
+#          one-line lib, `private lib`, `lib {{...}}` from a macro, `@[Link`
+#          after other text on its line); a C-ABI `fun` definition, with or
+#          without `@[CallConvention]`; inline `asm(`; a file whose C library
+#          declaration is removed; a new binding file; an edit anywhere in a
+#          file that branches on `flag?(:darwin)`, :macos, :apple, :bsd or
+#          :unix (symbol or string), `has_flag?("darwin")`, `.macos?`,
+#          `.apple?` or `.darwin?` (the codegen sites in fun.cr and
+#          main_parts.cr, command.cr's macro branch); a file whose platform
+#          branch is removed; the Makefile, bin/, the workflow, its scripts;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
 #   skip   a pure std change (src/string.cr and its spec); src/pointer.cr
@@ -19,7 +28,11 @@
 #          native files (codegen.cr); spec/compiler outside the native specs;
 #          a docs-only change; an empty change; the Windows and WASI system
 #          code, even where it declares a C library; a std file that only
-#          calls LibC, or mentions `lib` in other words; a spec file that
+#          calls LibC, or mentions `lib` in other words; a std file that
+#          branches only on Linux or Windows, or mentions macOS in other words
+#          (`.macos_version`, a comment, `fun_name`); a doc comment that
+#          shows `@[Link(...)]` or `flag?(:darwin)`; the compiler printing
+#          `"asm("` as text; a spec file that
 #          declares a C library; codegen/targets/ (a directory, not a
 #          target*.cr file); a docs-only pull request whose base branch
 #          changed LibC after the branch point (the diff starts at the merge
@@ -78,6 +91,14 @@ for path in src/prelude.cr src/pointer.cr src/string.cr spec/std/string_spec.cr 
 done
 mkdir -p "${repository}/src/big"
 printf 'lib LibGMP\n  fun init = __gmpz_init\nend\n' >"${repository}/src/big/lib_gmp.cr"
+# Files whose platform branch is not on the lines a pull request changes.
+mkdir -p "${repository}/src/math" "${repository}/src/compiler/crystal/codegen"
+printf 'module Math\n  {%% if flag?(:darwin) %%}\n    SYMBOL = "_cos"\n  {%% else %%}\n    SYMBOL = "cos"\n  {%% end %%}\nend\n' \
+  >"${repository}/src/math/math.cr"
+printf 'if @program.has_flag?("windows")\n  a\nelsif @program.has_flag?("darwin") || @program.has_flag?("solaris")\n  b\nend\n' \
+  >"${repository}/src/compiler/crystal/codegen/main_parts.cr"
+printf '{%% if flag?(:darwin) %%}\n  LINKER = "ld64"\n{%% end %%}\n' >"${repository}/src/compiler/crystal/command.cr"
+printf 'if target.macos?\n  version = sdk_version\nend\n' >"${repository}/src/compiler/crystal/target_triple.cr"
 fixture_git add -A
 fixture_git commit -q -m base
 base_sha="$(fixture_git rev-parse HEAD)"
@@ -166,6 +187,31 @@ expect_pull_request run "a C library declaration removed" put_file src/big/lib_g
 expect_pull_request run "a new file with an @[Link] annotation" put_file src/zlibish/lib.cr '@[Link("z")]\nlib LibZish\nend\n'
 expect_pull_request run "a lib declaration indented in a macro branch" put_file src/process/where.cr '{%% if flag?(:darwin) %%}\n  lib LibC\n    fun where : Int32\n  end\n{%% end %%}\n'
 expect_pull_request run "a lib declaration with a trailing comment" put_file src/term.cr 'lib LibTerm # the terminal\nend\n'
+expect_pull_request run "the target triple (config.cr)" change src/compiler/crystal/config.cr
+expect_pull_request run "the target triple's spec (config_spec.cr)" change spec/compiler/config_spec.cr
+expect_pull_request run "the platform flags (semantic/flags.cr)" change src/compiler/crystal/semantic/flags.cr
+expect_pull_request run "dsymutil after the link (object_stage.cr)" change src/compiler/crystal/object_stage.cr
+expect_pull_request run "a one-line lib" put_file src/oneline.cr 'lib LibFoo; fun f : Int32; end\n'
+expect_pull_request run "a private lib" put_file src/private_lib.cr 'private lib LibHidden\nend\n'
+expect_pull_request run "a lib a macro generates (lib {{...}})" put_file src/macro_lib.cr '{%% for name in %%w(LibA) %%}\n  lib {{name.id}}\n  end\n{%% end %%}\n'
+expect_pull_request run "@[Link] after {% begin %} on one line" put_file src/begin_link.cr '{%% begin %%}@[Link("foo")] lib {{"LibFoo".id}}; fun f : Int32; end{%% end %%}\n'
+expect_pull_request run "a top-level C-ABI fun definition" put_file src/crystal/thing.cr 'fun __crystal_thing(x : Int32) : Int32\n  x\nend\n'
+expect_pull_request run "a fun with @[CallConvention]" put_file src/crystal/stdcall.cr '@[CallConvention("X86_StdCall")]\nfun __crystal_stdcall(x : Int32) : Int32\n  x\nend\n'
+expect_pull_request run "an @[CallConvention] annotation on its own" put_file src/crystal/conv.cr '@[CallConvention("X86_StdCall")]\n'
+expect_pull_request run "inline assembly (asm()" put_file src/crystal/limbs.cr 'def clear\n  asm("mov x18, #0" ::: "x18" : "volatile")\nend\n'
+expect_pull_request run "an edit inside a Darwin macro branch (math.cr)" change src/math/math.cr
+expect_pull_request run "a Darwin macro branch removed" put_file src/math/math.cr 'module Math\n  SYMBOL = "cos"\nend\n'
+expect_pull_request run "flag?(:macos)" put_file src/flag_macos.cr '{%% if flag?(:macos) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "flag?(:apple)" put_file src/flag_apple.cr '{%% if flag?(:apple) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "flag?(:bsd)" put_file src/flag_bsd.cr '{%% if flag?(:bsd) || flag?(:linux) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "flag?(:unix)" put_file src/flag_unix.cr '{%% unless flag?(:unix) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "flag?(\"darwin\") as a string" put_file src/flag_string.cr '{%% if flag?("darwin") %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "has_flag?(\"darwin\") in codegen (fun.cr)" put_file src/compiler/crystal/codegen/fun.cr 'unless @program.has_flag?("darwin") && name.starts_with?("__crystal_personality")\n  a\nend\n'
+expect_pull_request run "an edit beside has_flag?(\"darwin\") (main_parts.cr)" change src/compiler/crystal/codegen/main_parts.cr
+expect_pull_request run "an edit beside command.cr's Darwin macro branch" change src/compiler/crystal/command.cr
+expect_pull_request run "an edit beside target.macos?" change src/compiler/crystal/target_triple.cr
+expect_pull_request run "target.apple?" put_file src/compiler/crystal/apple.cr 'flags.add "apple" if target.apple?\n'
+expect_pull_request run "target.darwin?" put_file src/compiler/crystal/darwin.cr 'return if target.darwin?\n'
 expect_pull_request run "the Makefile" change Makefile
 expect_pull_request run "bin/crystal" change bin/crystal
 expect_pull_request run "the workflow" change .github/workflows/fork-ci.yml
@@ -186,7 +232,13 @@ expect_pull_request skip "Windows code that declares a C library" put_file src/c
 expect_pull_request skip "WASI code that declares a C library" put_file src/crystal/system/wasi/lib_wasi.cr 'lib LibWasi\nend\n'
 expect_pull_request skip "a std file that only calls LibC" put_file src/slice2.cr 'LibC.memcpy(a, b, n)\n'
 expect_pull_request skip "a std file that says lib in other words" put_file src/notes.cr '# lib LibFoo is in a comment\nx = "lib"\nlibrary LibFoo\n'
+expect_pull_request skip "a std file that branches only on Linux or Windows" put_file src/flag_linux.cr '{%% if flag?(:linux) %%}\n  X = 1\n{%% elsif flag?(:win32) %%}\n  X = 2\n{%% end %%}\n'
+expect_pull_request skip "a std file that mentions macOS in other words" put_file src/macos_words.cr '# macOS and darwin? are fine here\nv = target.macos_version\nfun_name = "f"\n'
+# shellcheck disable=SC2016 # the backticks are file text, not an expansion.
+expect_pull_request skip "a doc comment that shows @[Link(...)] and flag?(:darwin)" put_file src/link_docs.cr '# `@[Link("pcre")]` looks up a shared library.\n  # {%% if flag?(:darwin) %%} in a comment\n'
+expect_pull_request skip "the compiler printing asm( as text" put_file src/compiler/crystal/syntax/printer.cr '@str << "asm("\n'
 expect_pull_request skip "a spec file that declares a C library" put_file spec/std/lib_spec.cr 'lib LibSpecOnly\nend\n'
+expect_pull_request skip "a spec file that branches on Darwin" put_file spec/std/darwin_spec.cr '{%% if flag?(:darwin) %%}\n  X = 1\n{%% end %%}\n'
 expect_pull_request skip "another workflow file" change .github/workflows/linux.yml
 expect_pull_request skip "fork-ci.yml under another name" change .github/workflows/fork-ci.yml.orig
 

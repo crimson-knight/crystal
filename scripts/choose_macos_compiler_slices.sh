@@ -15,9 +15,19 @@
 #   - it matches a pattern of NATIVE_BINDING_PATHS, the workflow's documented
 #     list; or
 #   - it is a Crystal file under src/ (outside the Windows and WASI system
-#     code) that declares a C library, with an `@[Link` annotation or a
-#     `lib Name` line, at the merge base or at the head. This catches the
-#     binding files the list does not name, a new one included.
+#     code) that, at the merge base or at the head, either:
+#       - has a line, outside a comment, that declares a C library or a
+#         C-ABI entry point: a `lib Name` or `lib {{...}}` line (a one-line
+#         lib included), an `@[Link` or `@[CallConvention` annotation, a
+#         `fun` definition, or inline `asm(`; or
+#       - has a line, outside a comment, that branches on a platform macOS
+#         shares: `flag?(:darwin)`, `flag?(:macos)`, `flag?(:apple)`,
+#         `flag?(:bsd)` or `flag?(:unix)` in a macro, the compiler's
+#         `has_flag?("darwin")` and the like, or a target's `.macos?`,
+#         `.apple?` or `.darwin?`.
+#     The whole file counts, not only the changed lines, because an edit
+#     inside a platform branch rarely touches the line that opens it. This
+#     catches the binding files the list does not name, a new one included.
 #
 # Only the macOS compiler slices follow this decision. Every Linux job, the
 # Linux compiler slices included, runs on every event, and every merged change
@@ -50,8 +60,18 @@ base_sha="${BASE_SHA:-}"
 head_sha="${HEAD_SHA:-}"
 native_binding_paths="${NATIVE_BINDING_PATHS:-}"
 
-# A line that declares a C library: an @[Link] annotation or `lib LibName`.
-readonly declaration_regex='^[[:space:]]*(@\[Link[[:space:](\]]|lib [A-Z][A-Za-z0-9_]*[[:space:]]*(#.*)?$)'
+# A line that declares a C library or a C-ABI entry point: `lib LibName` or
+# `lib {{name}}` (a one-line lib included), an @[Link] or @[CallConvention]
+# annotation anywhere on the line, a `fun` definition, or inline assembly.
+# Comment lines are left out before matching, and `"asm(` inside a string
+# literal (the compiler printing code) is not inline assembly.
+readonly declaration_regex='^[[:space:]]*(private[[:space:]]+)?lib[[:space:]]+(\{\{|[A-Z])|@\[(Link|CallConvention)([^A-Za-z0-9_]|$)|^[[:space:]]*fun[[:space:]]|(^|[^A-Za-z0-9_"])asm[[:space:]]*\('
+
+# A line that branches on a platform macOS shares: a macro's
+# flag?(:darwin) (or :macos, :apple, :bsd, :unix, as a symbol or a string),
+# the compiler's has_flag?("darwin") and the like, or a target's .macos?,
+# .apple? or .darwin?.
+readonly platform_branch_regex='flag\?\([[:space:]]*(:|")(darwin|macos|apple|bsd|unix)"?[[:space:]]*\)|\.(macos|apple|darwin)\?'
 
 decide() {
   local decision="$1" reason="$2"
@@ -113,15 +133,23 @@ merge_base="$(git merge-base "${base_sha}" "${head_sha}")" ||
 list_of_changed_files="$(git diff --no-renames --name-only "${merge_base}" "${head_sha}")" ||
   refuse "git cannot compare ${merge_base} and ${head_sha}"
 
-# declares_c_library FILE: true when FILE, at the merge base or at the head,
-# has a line that declares a C library.
-declares_c_library() {
+# native_content FILE: prints why FILE counts and returns true when FILE, at
+# the merge base or at the head, has a line outside a comment that declares a
+# C library or a C-ABI entry point, or that branches on a platform macOS
+# shares.
+native_content() {
   local changed_file="$1" revision contents
   for revision in "${merge_base}" "${head_sha}"; do
     git cat-file -e "${revision}:${changed_file}" 2>/dev/null || continue
     contents="$(git show "${revision}:${changed_file}")" ||
       refuse "git cannot read ${changed_file} at ${revision}"
+    contents="$(grep -vE '^[[:space:]]*#' <<<"${contents}" || true)"
     if grep -qE "${declaration_regex}" <<<"${contents}"; then
+      echo "declares a C library or a C-ABI entry point"
+      return 0
+    fi
+    if grep -qE "${platform_branch_regex}" <<<"${contents}"; then
+      echo "branches on a platform macOS shares"
       return 0
     fi
   done
@@ -162,9 +190,15 @@ while IFS= read -r changed_file; do
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/*) continue ;;
     src/*.cr)
-      if declares_c_library "${changed_file}"; then
-        list_of_matches+=("${changed_file} (declares a C library)")
-      fi
+      # native_content runs in a subshell, so its refusal (exit 2) is
+      # passed on here rather than read as "not native".
+      content_status=0
+      reason="$(native_content "${changed_file}")" || content_status=$?
+      case "${content_status}" in
+        0) list_of_matches+=("${changed_file} (${reason})") ;;
+        1) ;;
+        *) exit 2 ;;
+      esac
       ;;
   esac
 done <<<"${list_of_changed_files}"
