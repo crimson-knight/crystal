@@ -378,7 +378,7 @@ describe "Code gen: top-level code in parts" do
   end
 
   it "preserves address-taken and value-type locals across outlined parts in both compilation modes" do
-    filler = Array.new(16) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
     source = <<-CRYSTAL
       @[NoInline]
       def touch_buffer(ptr : Int64*, len : Int32) : Int64
@@ -417,7 +417,7 @@ describe "Code gen: top-level code in parts" do
       end
       CRYSTAL
 
-    expected = "#{0x1122334455667788_i64},101,202,303,404,136,true\n"
+    expected = "#{0x1122334455667788_i64},101,202,303,404,300,true\n"
 
     [false, true].each do |single_module|
       with_tempfile("main_parts_address_taken_#{single_module}") do |directory|
