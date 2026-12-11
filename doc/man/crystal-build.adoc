@@ -37,7 +37,11 @@ crystal-build - Compile a Crystal program
   without file and line numbers, while tools such as lldb still find the debug
   information in the compiler cache. *crystal run*, *crystal spec*, *crystal
   eval*, *crystal play* and *crystal watch --run* run dsymutil by default. Has
-  no effect on non-macOS hosts or targets, or with *--cross-compile*.
+  no effect on non-macOS hosts or targets, or with *--cross-compile*. On macOS,
+  a *--straight-through* build without *--dsymutil* (and without explicit
+  *-d*/*--debug*, *--cross-compile*, or *--emit*) also skips emitting DWARF
+  debug info (*Debug::None*), because its throwaway object directory is deleted
+  after linking and Mach-O `ld` does not embed `__DWARF` in the executable.
 *--wasm-names*::
   For a wasm32 target, keep the function names (the WebAssembly `name`
   section) through Binaryen, so a profiler such as V8's names each function.

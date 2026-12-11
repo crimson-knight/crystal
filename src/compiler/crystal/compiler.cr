@@ -82,9 +82,29 @@ module Crystal
     # Controls generation of frame pointers.
     property frame_pointers = FramePointers::Auto
 
-    # If `true`, the executable will be generated with debug code
-    # that can be understood by `gdb` and `lldb`.
-    property debug = Debug::Default
+    # The debug info level to emit. When not set explicitly through `#debug=`,
+    # a macOS `--straight-through` build without `--dsymutil` (and without
+    # `--cross-compile` or `--emit`) defaults to `Debug::None`, because Mach-O
+    # `ld` does not copy `__DWARF` into the linked executable and
+    # `--straight-through` deletes its throwaway `.o` directory after linking.
+    # Every other build defaults to `Debug::Default`.
+    @debug : Debug? = nil
+
+    def debug=(debug : Debug) : Debug
+      @debug = debug
+    end
+
+    def debug : Debug
+      if explicit = @debug
+        return explicit
+      end
+
+      if @codegen_target.macos? && straight_through? && !dsymutil? && !@cross_compile && @emit_targets.none?
+        Debug::None
+      else
+        Debug::Default
+      end
+    end
 
     # If `true`, `.ll` files will be generated in the default cache
     # directory for each generated LLVM module.

@@ -2,7 +2,9 @@ require "./spec_helper"
 
 private def list_of_stats_stage_names(output : String) : Array(String)
   output.split(/[\r\n]/).compact_map do |line|
-    line.match(/^([A-Za-z][^:\[]*): +\d\d:\d\d:\d\d\.\d+ \(/).try(&.[1])
+    if match = line.match(/^([A-Za-z][^:\[]*): +\d\d:\d\d:\d\d\.\d+ \(/)
+      match[1]
+    end
   end
 end
 
@@ -79,6 +81,77 @@ describe "`crystal build` dsymutil behavior" do
         list_of_stats_stage_names(build.output).should_not contain("dsymutil")
         File.exists?("linux-hello.dwarf").should be_false
       end
+    end
+  end
+
+  it "uses Debug::None for macOS --straight-through builds without --dsymutil, while keeping DWARF for default release and opt-in combinations" do
+    with_tempfile("dsymutil-straight-through-debug") do |directory|
+      Dir.mkdir_p(directory)
+      source_path = File.join(directory, "debug_flag.cr")
+      File.write(source_path, <<-CRYSTAL)
+        lib LibC
+          fun puts(str : UInt8*) : Int32
+          fun exit(code : Int32) : NoReturn
+        end
+
+        s = {% if flag?(:debug) %}"debug=true"{% else %}"debug=false"{% end %}
+        LibC.puts(pointerof(s.@c))
+        LibC.exit(0)
+        CRYSTAL
+
+      cache_dir = File.join(directory, "cache")
+      tmp_dir = File.join(directory, "tmp")
+      Dir.mkdir_p(tmp_dir)
+      env = {"CRYSTAL_CACHE_DIR" => cache_dir, "TMPDIR" => tmp_dir}
+
+      # 1. Default release keeps DWARF debug info and skips dsymutil.
+      default_bin = File.join(directory, "default_release")
+      default_build = Process.capture_result(crystal, "build", "--release", "--prelude=empty", "--stats",
+        "-o", default_bin, source_path, env: env).should(be_success)
+      list_of_stats_stage_names(default_build.output).should_not contain("dsymutil")
+      File.exists?("#{default_bin}.dwarf").should be_false
+      Process.capture_result(default_bin).should(be_success).output.strip.should(eq("debug=true"))
+
+      # 2. --straight-through without --dsymutil drops DWARF on macOS, keeps it on non-macOS.
+      st_bin = File.join(directory, "straight_through")
+      st_build = Process.capture_result(crystal, "build", "--release", "--straight-through", "--prelude=empty", "--stats",
+        "-o", st_bin, source_path, env: env).should(be_success)
+      list_of_stats_stage_names(st_build.output).should_not contain("dsymutil")
+      File.exists?("#{st_bin}.dwarf").should be_false
+      {% if flag?(:darwin) %}
+        Process.capture_result(st_bin).should(be_success).output.strip.should(eq("debug=false"))
+      {% else %}
+        Process.capture_result(st_bin).should(be_success).output.strip.should(eq("debug=true"))
+      {% end %}
+
+      # 3. --straight-through with --dsymutil keeps DWARF and runs dsymutil on macOS.
+      st_dsym_bin = File.join(directory, "straight_through_dsym")
+      st_dsym_build = Process.capture_result(crystal, "build", "--release", "--straight-through", "--dsymutil", "--prelude=empty", "--stats",
+        "-o", st_dsym_bin, source_path, env: env).should(be_success)
+      Process.capture_result(st_dsym_bin).should(be_success).output.strip.should(eq("debug=true"))
+      {% if flag?(:darwin) %}
+        list_of_stats_stage_names(st_dsym_build.output).should contain("dsymutil")
+        File.exists?("#{st_dsym_bin}.dwarf").should be_true
+      {% else %}
+        list_of_stats_stage_names(st_dsym_build.output).should_not contain("dsymutil")
+        File.exists?("#{st_dsym_bin}.dwarf").should be_false
+      {% end %}
+
+      # 4. --straight-through with explicit --debug keeps DWARF without running dsymutil.
+      st_debug_bin = File.join(directory, "straight_through_debug")
+      st_debug_build = Process.capture_result(crystal, "build", "--release", "--straight-through", "--debug", "--prelude=empty", "--stats",
+        "-o", st_debug_bin, source_path, env: env).should(be_success)
+      list_of_stats_stage_names(st_debug_build.output).should_not contain("dsymutil")
+      File.exists?("#{st_debug_bin}.dwarf").should be_false
+      Process.capture_result(st_debug_bin).should(be_success).output.strip.should(eq("debug=true"))
+
+      # 5. --straight-through with --no-debug --dsymutil drops DWARF and skips dsymutil.
+      st_nodebug_dsym_bin = File.join(directory, "straight_through_nodebug_dsym")
+      st_nodebug_dsym_build = Process.capture_result(crystal, "build", "--release", "--straight-through", "--no-debug", "--dsymutil", "--prelude=empty", "--stats",
+        "-o", st_nodebug_dsym_bin, source_path, env: env).should(be_success)
+      list_of_stats_stage_names(st_nodebug_dsym_build.output).should_not contain("dsymutil")
+      File.exists?("#{st_nodebug_dsym_bin}.dwarf").should be_false
+      Process.capture_result(st_nodebug_dsym_bin).should(be_success).output.strip.should(eq("debug=false"))
     end
   end
 end
