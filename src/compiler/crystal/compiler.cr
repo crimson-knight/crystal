@@ -1278,11 +1278,13 @@ module Crystal
         return 1 unless LLVM.multithreaded?
       {% end %}
 
-      # Release partitions are optimized and emitted by fibers that share the
-      # threads, so their number is not cut to `n_threads` (the default
-      # count only picks 8 over 16 below 16 threads, see `#release_units`):
-      # with more partitions than threads, a thread that finishes early (on
-      # a performance core) takes the next one.
+      # Release partitions queue onto at most `@partition_worker_count` pool
+      # threads (at most `n_threads` unless `--release-partition-workers`
+      # overrides it, and capped by `ReleasePartitionThreadPool`), so their
+      # number is not cut to `n_threads` (the default count only picks 8 over
+      # 16 below 16 threads, see `#release_units`): with more partitions than
+      # workers, a thread that finishes early (on a performance core) takes
+      # the next one.
       return release_units.clamp(1..) if @release_partitions && @optimization_mode.o3?
 
       release_units.clamp(1..@n_threads.clamp(1..))
@@ -2316,6 +2318,189 @@ module Crystal
       release_module_bitcode = @release_module_bitcode
       release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
     end
+
+    # Whether the partitions of a release build run as fibers of the default
+    # execution context instead of on isolated threads of
+    # `ReleasePartitionThreadPool`.
+    #
+    # By default (`false`), each partition worker runs on an isolated thread so
+    # it does not wait on the default scheduler's thread ramp during long LLVM
+    # calls. `CRYSTAL_RELEASE_PARTITION_FIBERS=1` restores the fibers. Either
+    # way the objects and executable are the same, so this setting is not part
+    # of `#build_shape_identity`. Read when asked, unless the setter gave a
+    # value.
+    setter release_partition_fibers : Bool? = nil
+
+    # :ditto:
+    def release_partition_fibers? : Bool
+      release_partition_fibers = @release_partition_fibers
+      release_partition_fibers.nil? ? ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1" : release_partition_fibers
+    end
+
+    {% unless flag?(:without_mt) %}
+      {% if Fiber.has_constant?(:ExecutionContext) %}
+        # :nodoc:
+        #
+        # A bounded pool of isolated execution contexts that runs release
+        # partition workers, kept for the life of the process.
+        #
+        # Threads are started on demand up to `#maximum_thread_count` and
+        # reused across waves and across builds in one process: an isolated
+        # context that waits allocates an event-loop descriptor (kqueue/epoll)
+        # that is not closed when it exits, so creating new contexts per build
+        # exhausts file descriptors in processes that compile many programs
+        # (such as the compiler specs).
+        #
+        # A request that would exceed `#maximum_thread_count` concurrent jobs
+        # is refused with `CapacityExceededError` rather than growing the pool
+        # past its cap. When a build needs fewer workers than the threads
+        # already started, the extra threads sit idle waiting on the job
+        # channel.
+        class ReleasePartitionThreadPool
+          # Raised when a request would exceed the pool's thread cap.
+          class CapacityExceededError < Crystal::Error
+          end
+
+          # Hard upper bound on the number of isolated OS threads the shared
+          # process-wide pool may keep alive.
+          MAXIMUM_THREAD_COUNT = 64
+
+          @@shared : ReleasePartitionThreadPool?
+          @@shared_lock = Sync::Mutex.new
+
+          # Returns the process-wide pool shared by compilers unless a caller
+          # supplies a pool of its own.
+          def self.shared : self
+            @@shared_lock.synchronize do
+              @@shared ||= new(MAXIMUM_THREAD_COUNT)
+            end
+          end
+
+          # The maximum number of isolated worker threads this pool may create
+          # and the maximum number of concurrent jobs it will accept.
+          getter maximum_thread_count : Int32
+
+          @mutex = Sync::Mutex.new
+          @thread_count = 0
+          @outstanding_job_count = 0
+          @closed = false
+          @list_of_jobs : Channel({Proc(Nil), WaitGroup?})
+          @thread_starter : Proc(String, Proc(Nil), Nil)
+
+          private DEFAULT_THREAD_STARTER = ->(name : String, body : Proc(Nil)) do
+            Fiber::ExecutionContext::Isolated.new(name, &body)
+            nil
+          end
+
+          # Creates a pool capped at *maximum_thread_count* worker threads,
+          # invoking *thread_starter* to start each new thread.
+          def initialize(@maximum_thread_count : Int32 = MAXIMUM_THREAD_COUNT,
+                         @thread_starter : Proc(String, Proc(Nil), Nil) = DEFAULT_THREAD_STARTER)
+            if @maximum_thread_count < 1
+              raise ArgumentError.new("Release partition thread pool cap must be at least 1, got #{@maximum_thread_count}")
+            end
+            @list_of_jobs = Channel({Proc(Nil), WaitGroup?}).new(@maximum_thread_count)
+          end
+
+          # Creates a pool capped at *maximum_thread_count* worker threads,
+          # invoking the block to start each new thread.
+          def self.new(maximum_thread_count : Int32 = MAXIMUM_THREAD_COUNT,
+                       &thread_starter : String, Proc(Nil) -> Nil) : self
+            new(maximum_thread_count, thread_starter)
+          end
+
+          # Returns the number of live worker threads currently in the pool.
+          def thread_count : Int32
+            @mutex.synchronize { @thread_count }
+          end
+
+          # Returns the number of jobs currently queued or running in the pool.
+          def outstanding_job_count : Int32
+            @mutex.synchronize { @outstanding_job_count }
+          end
+
+          # Runs *job* on a thread of the pool, starting a new thread only when
+          # every existing thread already has a job and `#thread_count` is
+          # below `#maximum_thread_count`.
+          #
+          # Raises `CapacityExceededError` if `#maximum_thread_count` jobs are
+          # already queued or running, without starting another thread.
+          #
+          # When *workers* is given, increments it before dispatch and
+          # decrements it after `@outstanding_job_count` has been released (or
+          # rolls it back if dispatch raises), so a caller waiting on *workers*
+          # observes the freed slot immediately.
+          def run(workers : WaitGroup? = nil, &job : ->) : Nil
+            workers.add if workers
+            begin
+              @mutex.synchronize do
+                raise Channel::ClosedError.new if @closed
+                if @outstanding_job_count >= @maximum_thread_count
+                  raise CapacityExceededError.new("Release partition thread pool reached its cap of #{@maximum_thread_count} threads")
+                end
+
+                next_outstanding = @outstanding_job_count + 1
+                if @thread_count < next_outstanding
+                  @thread_starter.call("release partition thread #{@thread_count + 1}", ->run_jobs)
+                  @thread_count += 1
+                end
+                @list_of_jobs.send({job, workers})
+                @outstanding_job_count = next_outstanding
+              end
+            rescue ex
+              workers.done if workers
+              raise ex
+            end
+          end
+
+          # Closes the job channel so idle worker threads exit once any
+          # already-queued jobs finish. Intended for isolated test pools; the
+          # shared process-wide pool stays open for the life of the process.
+          def close : Nil
+            @mutex.synchronize do
+              return if @closed
+              @closed = true
+              @list_of_jobs.close
+            end
+          end
+
+          private def run_jobs : Nil
+            while entry = @list_of_jobs.receive?
+              job, workers = entry
+              begin
+                job.call
+              rescue ex
+                # As for an unhandled exception in a fiber: report it, and
+                # keep the thread for the next partition.
+                begin
+                  ex.inspect_with_backtrace(STDERR)
+                  STDERR.flush
+                rescue IO::Error
+                  # Ignore reporting failures (such as a closed STDERR) so the
+                  # worker thread stays alive for future jobs.
+                end
+              ensure
+                begin
+                  @mutex.synchronize { @outstanding_job_count -= 1 }
+                ensure
+                  workers.done if workers
+                end
+              end
+            end
+          ensure
+            @mutex.synchronize { @thread_count -= 1 }
+          end
+        end
+
+        # :nodoc:
+        setter release_partition_thread_pool : ReleasePartitionThreadPool? = nil
+
+        # :nodoc:
+        def release_partition_thread_pool : ReleasePartitionThreadPool
+          @release_partition_thread_pool || ReleasePartitionThreadPool.shared
+        end
+      {% end %}
+    {% end %}
 
     # Whether an incremental build keeps the objects of modules whose lines
     # only moved, with patched debug info (see `LinePatch`).
@@ -4094,42 +4279,30 @@ module Crystal
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
-            # At most `@partition_worker_count` partitions are read and
-            # optimized, or emitted, at the same time: each holds a slot of
-            # *slots* while it does. Each partition runs on a thread of its
-            # own (see `#start_partition_worker`).
-            slots = Channel(Nil).new(@partition_worker_count)
-            @partition_worker_count.times { slots.send(nil) }
-            everyone_prepared = WaitGroup.new(@part_count)
-            workers = WaitGroup.new
-            list_of_partitions.each do |partition|
-              start_partition_worker(workers) do
-                prepared = false
-                slots.receive
+            use_fibers = compiler.release_partition_fibers?
+            {% if Fiber.has_constant?(:ExecutionContext) %}
+              unless use_fibers
+                @partition_worker_count = @partition_worker_count.clamp(1..compiler.release_partition_thread_pool.maximum_thread_count)
+              end
+            {% end %}
+            # Run in two waves of at most `@partition_worker_count` workers so
+            # pool threads never wait on each other: Wave 1 loads and optimizes
+            # every partition, the main fiber waits for Wave 1 to finish, and
+            # Wave 2 drops unused promotions and emits each object.
+            run_partition_wave(list_of_partitions, @partition_worker_count, use_fibers) do |partition|
+              partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
+              prepare_partition(partition)
+            end
+            if list_of_partitions.none?(&.failure)
+              run_partition_wave(list_of_partitions, @partition_worker_count, use_fibers) do |partition|
                 begin
-                  partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
-                  prepare_partition(partition)
-                  prepared = true
-                rescue ex
-                  partition.failure = ex
-                ensure
-                  slots.send(nil)
-                  everyone_prepared.done
-                end
-                everyone_prepared.wait
-                slots.receive
-                begin
-                  finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
-                rescue ex
-                  partition.failure = ex
+                  finish_partition(partition, list_of_partitions)
                 ensure
                   partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
                   partition.dispose
-                  slots.send(nil)
                 end
               end
             end
-            workers.wait
           {% end %}
         ensure
           list_of_partitions.each(&.dispose)
@@ -4147,35 +4320,59 @@ module Crystal
         end
       end
 
-      # Runs *block*, the work of one release partition, and marks it done in
-      # *workers*.
-      #
-      # The block runs on a thread of its own, which is ready at once (see
-      # `ReleasePartitionThreadPool`). A partition spends seconds in LLVM
-      # calls that never yield, so as fibers of the default context the
-      # partitions would wait in the local queue of a busy thread until the
-      # context's monitor wakes another thread for them, two more every
-      # 100 ms: on an 8-core build the last partition started about 0.4 s
-      # after the first, and after the exchange of names the last one went
-      # on emitting about 0.4 s after the first. The threads change only
-      # when each partition runs, never what it produces.
-      #
-      # `CRYSTAL_RELEASE_PARTITION_FIBERS=1` runs the partitions as fibers
-      # of the default context, as before.
-      private def start_partition_worker(workers : WaitGroup, &block : ->) : Nil
-        {% if Fiber.has_constant?(:ExecutionContext) %}
-          unless ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1"
-            workers.add
-            ReleasePartitionThreadPool.run do
-              block.call
-            ensure
-              workers.done
+      {% unless flag?(:without_mt) %}
+        # Runs *block* across every partition in *list_of_partitions* using at
+        # most *worker_count* concurrent workers, waiting for every started
+        # worker to finish even if starting a later worker raises.
+        private def run_partition_wave(list_of_partitions : Array(ReleasePartition), worker_count : Int32,
+                                       use_fibers : Bool, &block : ReleasePartition -> Nil) : Nil
+          pending_partitions = Channel(ReleasePartition).new(list_of_partitions.size)
+          list_of_partitions.each { |partition| pending_partitions.send(partition) }
+          pending_partitions.close
+
+          workers = WaitGroup.new
+          begin
+            worker_count.times do
+              start_partition_worker(workers, use_fibers) do
+                while partition = pending_partitions.receive?
+                  begin
+                    block.call(partition)
+                  rescue ex
+                    partition.failure = ex
+                  end
+                end
+              end
             end
-            return
+          rescue ex
+            # Drain any unstarted partitions so already-started workers finish
+            # their current partition and exit instead of starting more work.
+            while pending_partitions.receive?
+            end
+            raise ex
+          ensure
+            workers.wait
           end
-        {% end %}
-        workers.spawn(&block)
-      end
+        end
+
+        # Runs *block*, one worker of a release partition wave, and marks it
+        # done in *workers*.
+        #
+        # Unless *use_fibers* is true (see `Compiler#release_partition_fibers?`)
+        # or `Fiber::ExecutionContext` is unavailable, the worker runs on an
+        # isolated thread of `ReleasePartitionThreadPool` so it starts at once
+        # instead of waiting on the default execution context's 100 ms thread
+        # ramp during long LLVM calls. The threads change only when each
+        # partition runs, never what it produces.
+        private def start_partition_worker(workers : WaitGroup, use_fibers : Bool, &block : ->) : Nil
+          {% if Fiber.has_constant?(:ExecutionContext) %}
+            unless use_fibers
+              compiler.release_partition_thread_pool.run(workers, &block)
+              return
+            end
+          {% end %}
+          workers.spawn(&block)
+        end
+      {% end %}
 
       # Frees the unit's module once it is split into partitions, which hold
       # the whole program from then on, unless `--ll` prints it afterwards.
@@ -4262,53 +4459,6 @@ module Crystal
         partition.optimized = true
         partition.optimize_seconds = (Time.instant - started_at).total_seconds
       end
-
-      {% if Fiber.has_constant?(:ExecutionContext) %}
-        # The threads that run release partitions, each in an isolated
-        # execution context of its own, kept for the life of the process.
-        #
-        # A partition keeps its thread until it is done (it waits there for a
-        # slot and for the other partitions' names), so the pool always has a
-        # thread for every partition that is queued or running. The threads
-        # are kept rather than started for each build: an isolated context
-        # that waits creates an event loop (a kqueue or an epoll file
-        # descriptor) that is never closed, so a process that builds many
-        # programs (the compiler specs) would run out of file descriptors.
-        private module ReleasePartitionThreadPool
-          @@mutex = Mutex.new
-          @@thread_count = 0
-          @@outstanding_job_count = 0
-          @@list_of_jobs = Channel(Proc(Nil)).new
-
-          # Runs *job* on a thread of the pool, starting a thread when every
-          # thread already has a job.
-          def self.run(&job : ->) : Nil
-            @@mutex.synchronize do
-              @@outstanding_job_count += 1
-              while @@thread_count < @@outstanding_job_count
-                @@thread_count += 1
-                Fiber::ExecutionContext::Isolated.new("release partition thread #{@@thread_count}") { run_jobs }
-              end
-            end
-            @@list_of_jobs.send(job)
-          end
-
-          private def self.run_jobs : Nil
-            while job = @@list_of_jobs.receive?
-              begin
-                job.call
-              rescue ex
-                # As for an unhandled exception in a fiber: report it, and
-                # keep the thread for the next partition.
-                ex.inspect_with_backtrace(STDERR)
-                STDERR.flush
-              ensure
-                @@mutex.synchronize { @@outstanding_job_count -= 1 }
-              end
-            end
-          end
-        end
-      {% end %}
 
       # One partition of a unit split by `#compile_partitions_to_objects`:
       # its bitcode, parsed into an LLVM context of its own so that it can be
