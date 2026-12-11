@@ -1755,7 +1755,10 @@ module Crystal
       # link record says so (see `LinkRecord`). Without it, an executable
       # left by other settings, by another state of the program or by
       # anything else at the output path would be kept.
-      all_reused = @incremental && !@no_cache && units.all? { |unit| unit.reused_previous_compilation? && !unit.patched_lines? }
+      # A unit compiled through its partitions that kept the object of every
+      # partition counts as reused: its objects are the ones the last link
+      # read, and the link record still checks each object's stamp.
+      all_reused = @incremental && !@no_cache && units.all? { |unit| (unit.reused_previous_compilation? || unit.kept_every_partition?) && !unit.patched_lines? }
       link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
@@ -1918,7 +1921,6 @@ module Crystal
     LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES = {
       "CRYSTAL_PATH", "CRYSTAL_LIBRARY_PATH", "CC",
       "CRYSTAL_SHARE_OWNER_SHAPES", "CRYSTAL_SHARE_BLOCK_INSTANCES",
-      "CRYSTAL_RELEASE_MODULE_BC",
     }
 
     # Only an incremental build can skip the linker, so only it keeps the
@@ -2266,9 +2268,10 @@ module Crystal
     # of every partition whose bitcode and exports did not change. The whole
     # module is then never written as bitcode, which takes a quarter of a
     # second on the critical path of every release build of a mid-size app.
-    # `CRYSTAL_RELEASE_MODULE_BC=1` writes them, as before; it is part of the
-    # build identity, which reads it when the build starts, so this does too
-    # unless the setter gave a value.
+    # `CRYSTAL_RELEASE_MODULE_BC=1` writes them, as before. Either way the
+    # objects are the same, so it is not part of the build identity: a build
+    # after the switch keeps every partition. Read when asked, unless the
+    # setter gave a value.
     setter release_module_bitcode : Bool? = nil
 
     # :ditto:
@@ -4116,6 +4119,13 @@ module Crystal
       # How many partitions of the last compilation of this unit kept the
       # object of an earlier build (see `#compile_partitions_to_objects`).
       getter reused_partition_count = 0
+
+      # Whether this unit was compiled through its partitions and every one
+      # of them kept the object of the build before, so no object changed.
+      def kept_every_partition? : Bool
+        @compiled_partitions && @reused_partition_count == @part_count
+      end
+
       @compiled_partitions = false
       @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
