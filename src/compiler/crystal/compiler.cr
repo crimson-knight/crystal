@@ -623,11 +623,27 @@ module Crystal
       compile_configure_program(source, output_filename) { }
     end
 
+    # PROBE (card R1, not for merge): LLVM command-line options from
+    # `CRYSTAL_R1_LLVM_ARGS` (split on spaces), parsed once per process.
+    @@r1_probe_llvm_args_parsed = false
+
+    def self.parse_r1_probe_llvm_args : Nil
+      return if @@r1_probe_llvm_args_parsed
+      @@r1_probe_llvm_args_parsed = true
+      text = ENV["CRYSTAL_R1_LLVM_ARGS"]?
+      return if text.nil? || text.blank?
+
+      args = ["crystal"] + text.split
+      STDERR.puts "R1 LLVM args: #{args[1..].join(' ')}"
+      LLVM.parse_command_line_options(args)
+    end
+
     # :ditto:
     #
     # Yields a `Program` instance before compiling.
     def compile_configure_program(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
       source = [source] unless source.is_a?(Array)
+      Compiler.parse_r1_probe_llvm_args
       program = new_program(source)
       yield program
 
