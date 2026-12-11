@@ -37,7 +37,9 @@ name: Fork CI
 # outside forks included. The macos-runner job makes that choice with
 # scripts/choose_macos_runner.sh after testing it, and the repository variable
 # FORK_CI_MACOS_RUNNER=hosted sends every macOS job back to GitHub's runners.
-# The steps are the same on both runners.
+# The steps are the same on both runners. When the Studio is down, set that
+# variable and rerun the run's failed and cancelled jobs, macos-runner
+# included (the script's header says more).
 #
 # The spec-slice-coverage job proves the compiler-NofM slices of each
 # platform ran every example of the suite exactly once: each slice lists the

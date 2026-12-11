@@ -9,8 +9,11 @@
 #                       name differs by one character or by case, from a
 #                       deleted head repository; a pull_request_target, a
 #                       schedule or an unknown event; the workflow running in
-#                       another repository; any event while
-#                       FORK_CI_MACOS_RUNNER is `hosted`
+#                       another repository, including names one character
+#                       longer, shorter or in another case than
+#                       crimson-knight/crystal; any event while
+#                       FORK_CI_MACOS_RUNNER is `hosted` (in any case, with
+#                       surrounding spaces) or any value other than `studio`
 #
 # Run it from anywhere: scripts/test/choose_macos_runner_test.sh
 
@@ -48,7 +51,8 @@ expect_runner() {
 expect_runner "${studio}" "a push to ${own}" "${own}" push "" ""
 expect_runner "${studio}" "a workflow_dispatch on ${own}" "${own}" workflow_dispatch "" ""
 expect_runner "${studio}" "a pull request from a branch of ${own}" "${own}" pull_request "${own}" ""
-expect_runner "${studio}" "a setting other than hosted changes nothing" "${own}" push "" "studio"
+expect_runner "${studio}" "FORK_CI_MACOS_RUNNER studio keeps the Studio" "${own}" push "" "studio"
+expect_runner "${studio}" "FORK_CI_MACOS_RUNNER Studio with spaces keeps the Studio" "${own}" push "" " Studio "
 
 expect_runner "${hosted}" "a pull request from an outside fork" "${own}" pull_request "someone/crystal" ""
 expect_runner "${hosted}" "a pull request from a fork named one character longer" "${own}" pull_request "${own}x" ""
@@ -63,6 +67,16 @@ expect_runner "${hosted}" "a push to another repository (a fork running this wor
 expect_runner "${hosted}" "a pull request inside another repository" "someone/crystal" pull_request "someone/crystal" ""
 expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is hosted" "${own}" push "" "hosted"
 expect_runner "${hosted}" "an own-branch pull request while FORK_CI_MACOS_RUNNER is hosted" "${own}" pull_request "${own}" "hosted"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is Hosted" "${own}" push "" "Hosted"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is 'hosted '" "${own}" push "" "hosted "
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is an unknown value" "${own}" push "" "github"
+
+for event_name in push workflow_dispatch; do
+  expect_runner "${hosted}" "a ${event_name} on a repository named one character longer" "${own}x" "${event_name}" "" ""
+  expect_runner "${hosted}" "a ${event_name} on a repository named one character shorter" "${own%?}" "${event_name}" "" ""
+  expect_runner "${hosted}" "a ${event_name} on a repository whose name differs in case" "Crimson-Knight/crystal" "${event_name}" "" ""
+done
+expect_runner "${hosted}" "a pull request from a ${own} head, inside another repository" "someone/crystal" pull_request "${own}" ""
 
 echo "${case_count} cases, ${failure_count} failed"
 if [[ "${failure_count}" != 0 ]]; then
