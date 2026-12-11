@@ -4051,10 +4051,10 @@ module Crystal
         list_of_partitions.each(&.started_at = split_started_at)
         plan = llvm_mod.plan_partitions(@part_count,
           cluster_share: ENV["CRYSTAL_R1_CLUSTER_SHARE"]?.try(&.to_f?) || Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
-          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
+          import_instruction_limit: ENV["CRYSTAL_R1_IMPORT_LIMIT"]?.try(&.to_i?) || Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
           import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
-          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
-          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
+          local_import_instruction_limit: ENV["CRYSTAL_R1_IMPORT_LIMIT"]?.try(&.to_i?) || Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
+          wider_import_instruction_limit: ENV["CRYSTAL_R1_WIDER_IMPORT_LIMIT"]?.try(&.to_i?) || Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
           import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
         raise_unsplittable_module unless plan
         begin
