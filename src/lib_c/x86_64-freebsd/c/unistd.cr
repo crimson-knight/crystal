@@ -31,6 +31,7 @@ lib LibC
   fun ftruncate(x0 : Int, x1 : OffT) : Int
   fun getcwd(x0 : Char*, x1 : SizeT) : Char*
   fun gethostname(x0 : Char*, x1 : SizeT) : Int
+  fun getpeereid(socket : Int, euid : UidT*, egid : GidT*) : Int
   fun getpgid(pid : PidT) : Int
   fun getpid : PidT
   fun getppid : PidT

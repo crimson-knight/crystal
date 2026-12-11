@@ -25,24 +25,56 @@ module Crystal::InferReuse
     end
 
     # `crystal internal-infer-server <socket>`: detaches from the client and
-    # serves until it is idle for `idle_time`.
+    # serves until it is idle for `idle_time`. The socket's folder must be a
+    # private folder of this user (`PrivateFolder`).
     def self.main(socket_path : String) : NoReturn
+      folder = File.dirname(socket_path)
+      if problem = PrivateFolder.prepare(folder, LibC.getuid)
+        STDERR.puts "Error: the build server cannot use #{folder}: #{problem}"
+        exit 1
+      end
       detach(socket_path)
       File.delete?(socket_path)
-      listener = UNIXServer.new(socket_path)
-      File.write("#{socket_path}.pid", "#{::Process.pid}\n")
+      listener = bind(socket_path)
+      PrivateFolder.write_pid_file(socket_path)
       new(listener, socket_path).serve(nil)
       exit 0
     end
 
+    # Binds the server's socket at *socket_path* with mode 0600. The umask
+    # keeps other users out from the moment the socket exists; the mode is
+    # then set exactly, since a new socket's mode differs between systems
+    # (0777 on macOS, before the umask).
+    def self.bind(socket_path : String) : UNIXServer
+      old_mask = LibC.umask(0o077)
+      begin
+        listener = UNIXServer.new(socket_path)
+      ensure
+        LibC.umask(old_mask)
+      end
+      File.chmod(socket_path, 0o600)
+      listener
+    end
+
+    # The next connection on *listener* from a process that runs as *uid*.
+    # A connection from a process of another user is closed unanswered.
+    # Returns `nil` when *listener* is closed.
+    def self.accept_client_of_user(listener : UNIXServer, uid : LibC::UidT) : UNIXSocket?
+      while client = listener.accept?
+        return client if PrivateFolder.same_user?(PrivateFolder.peer_uid(client), uid)
+        client.close
+      end
+      nil
+    end
+
     # Forks once more so the server is not a child of the client, starts a new
-    # session, and sends its output to `<socket>.log`.
+    # session, and sends its output to `<socket>.log` (a new file, mode 0600).
     private def self.detach(socket_path : String) : Nil
       if InferReuse.fork_process
         exit 0
       end
       LibC.setsid
-      log = File.open("#{socket_path}.log", "a")
+      log = PrivateFolder.create_file("#{socket_path}.log", append: true)
       STDIN.reopen(File.open(File::NULL))
       STDOUT.reopen(log)
       STDERR.reopen(log)
@@ -59,7 +91,7 @@ module Crystal::InferReuse
       watch_idle_time
       loop do
         @@idle_since = Time.instant
-        client = @listener.accept? || exit(0)
+        client = Server.accept_client_of_user(@listener, LibC.getuid) || exit(0)
         @@idle_since = nil
         result = serve_one(client, kept)
         return result if result
@@ -79,6 +111,7 @@ module Crystal::InferReuse
           if idle_since && Time.instant - idle_since > idle_time
             File.delete?(@socket_path)
             File.delete?("#{@socket_path}.pid")
+            File.delete?("#{@socket_path}.log")
             exit 0
           end
         end
