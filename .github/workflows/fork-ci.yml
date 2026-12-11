@@ -423,6 +423,15 @@ jobs:
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_build_spec spec/compiler-cli/crystal-build-wasm32_spec.cr'
           "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_build_spec --verbose < /dev/null'
 
+      # WASM.md's map of the wasm32 boundary, row by row, under wasmtime. The
+      # build image has no browser, so the browser half of the spec is
+      # pending here; it runs wherever Chrome is installed.
+      - name: Prove WASM.md, the wasm32 boundary map
+        timeout-minutes: 30
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_boundary_spec spec/compiler-cli/wasm32-boundary_spec.cr'
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_boundary_spec --verbose < /dev/null'
+
   llvm15-simd:
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
     # (llvm.minimum/maximum crash the x86 backend there), so every pull request
