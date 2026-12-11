@@ -34,7 +34,6 @@ private STRAIGHT_THROUGH_PROGRAM_OUTPUT = "5\n2\n[\"rescued\", 4, \"rescued\", 8
 # The settings of one release build of `directory/program.cr`.
 private record ReleaseBuildShape,
   straight_through : Bool = false,
-  checkpoints_inline : Bool = false,
   incremental : Bool = false,
   release_units : Int32 = 4,
   thread_limit : Int32 = 8
@@ -53,7 +52,6 @@ private def build_release_program(directory, executable_name, shape = ReleaseBui
   compiler.n_threads = shape.thread_limit
   compiler.debug = Crystal::Debug::None
   compiler.straight_through = shape.straight_through
-  compiler.checkpoints_inline = shape.checkpoints_inline
   compiler.incremental = shape.incremental
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable_path(directory, executable_name))
@@ -198,73 +196,5 @@ describe "Compiler#straight_through?" do
     compiler.no_cache?.should be_false
     compiler.straight_through = true
     compiler.no_cache?.should be_true
-  end
-end
-
-describe "Compiler#checkpoints_inline?" do
-  it "leaves the same cache files as the cache writes off the critical path" do
-    with_tempfile("checkpoints_same_cache_files") do |directory|
-      Dir.mkdir_p(directory)
-      list_of_builds = {true, false}.map do |inline|
-        FileUtils.rm_rf(program_cache_directory(directory))
-        build_release_program(directory, "inline_#{inline}", ReleaseBuildShape.new(checkpoints_inline: inline))
-        Process.capture(executable_path(directory, "inline_#{inline}")).should eq(STRAIGHT_THROUGH_PROGRAM_OUTPUT)
-        cache_contents(directory)
-      end
-      list_of_builds[0].keys.count(&.ends_with?(Crystal::PartitionObjectRecord::FILE_EXTENSION)).should eq(4)
-      list_of_builds[0].keys.count(&.ends_with?(".bc")).should eq(1)
-      list_of_builds[0].keys.count(&.ends_with?(".hash")).should eq(1)
-      list_of_builds[1].should eq(list_of_builds[0])
-      File.read(executable_path(directory, "inline_false")).should eq(File.read(executable_path(directory, "inline_true")))
-    end
-  end
-
-  it "keeps every partition of an unchanged program after cache writes off the critical path" do
-    with_tempfile("checkpoints_reused") do |directory|
-      Dir.mkdir_p(directory)
-      FileUtils.rm_rf(program_cache_directory(directory))
-      build_release_program(directory, "first")
-      compiler = build_release_program(directory, "second")
-      compiler.last_list_of_unit_summaries.all?(&.reused_previous_compilation?).should be_true
-    end
-  end
-
-  it "reports the error of the inline cache writes when the cache directory cannot be written" do
-    with_tempfile("checkpoints_read_only_cache") do |directory|
-      Dir.mkdir_p(directory)
-      cache_directory = program_cache_directory(directory)
-      list_of_messages = {true, false}.map do |inline|
-        FileUtils.rm_rf(cache_directory)
-        Dir.mkdir_p(cache_directory)
-        File.chmod(cache_directory, 0o555)
-        begin
-          expect_raises(File::Error) do
-            build_release_program(directory, "inline_#{inline}", ReleaseBuildShape.new(checkpoints_inline: inline))
-          end.message
-        ensure
-          File.chmod(cache_directory, 0o755)
-        end
-      end
-      list_of_messages[1].should eq(list_of_messages[0])
-    end
-  end
-
-  it "reports the error of the inline write of the bitcode file, and links no executable" do
-    with_tempfile("checkpoints_bitcode_file_fails") do |directory|
-      Dir.mkdir_p(directory)
-      cache_directory = program_cache_directory(directory)
-      list_of_messages = {true, false}.map do |inline|
-        FileUtils.rm_rf(cache_directory)
-        # A directory stands where the bitcode file is written.
-        Dir.mkdir_p(File.join(cache_directory, "_main.o3.bc"))
-        message = expect_raises(File::Error) do
-          build_release_program(directory, "inline_#{inline}", ReleaseBuildShape.new(checkpoints_inline: inline))
-        end.message
-        File.exists?(executable_path(directory, "inline_#{inline}")).should be_false
-        Dir.children(cache_directory).none?(&.ends_with?(".hash")).should be_true
-        message
-      end
-      list_of_messages[1].should eq(list_of_messages[0])
-    end
   end
 end
