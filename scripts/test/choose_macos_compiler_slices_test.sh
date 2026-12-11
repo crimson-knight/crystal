@@ -20,7 +20,13 @@
 #          :unix (symbol or string), `has_flag?("darwin")`, `.macos?`,
 #          `.apple?` or `.darwin?` (the codegen sites in fun.cr and
 #          main_parts.cr, command.cr's macro branch); a file whose platform
-#          branch is removed; the Makefile, bin/, the workflow, its scripts;
+#          branch is removed; a branch on any other operating system (an edit
+#          in the `else` of `flag?(:linux)`, `unless flag?(:win32)`,
+#          `has_flag?("linux")`); `flag? :darwin` without parentheses; a
+#          `flag?(` call split across lines; a `skip_file` that keeps macOS
+#          (`|| flag?(:darwin)`, `flag?(:aarch64) && !flag?(:win32)`); a
+#          Linux-only `skip_file` removed; `#0` and `#{...}` beside code;
+#          the Makefile, bin/, the workflow, its scripts;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
 #   skip   a pure std change (src/string.cr and its spec); src/pointer.cr
@@ -29,16 +35,20 @@
 #          a docs-only change; an empty change; the Windows and WASI system
 #          code, even where it declares a C library; a std file that only
 #          calls LibC, or mentions `lib` in other words; a std file that
-#          branches only on Linux or Windows, or mentions macOS in other words
-#          (`.macos_version`, a comment, `fun_name`); a doc comment that
-#          shows `@[Link(...)]` or `flag?(:darwin)`; the compiler printing
-#          `"asm("` as text; a spec file that
+#          mentions macOS in other words (`.macos_version`, a comment,
+#          `fun_name`); a doc comment that shows `@[Link(...)]` or
+#          `flag?(:darwin)`; a trailing comment that does; the compiler
+#          printing `"asm("` as text; files macOS arm64 never compiles: a
+#          Linux-only `skip_file` syscall file with `asm(`, an edit beside
+#          one, a `skip_file if flag?(:darwin)` file, x86-64 assembly
+#          (`x86_64_*.cr`, `i386-*.cr`); a spec file that
 #          declares a C library; codegen/targets/ (a directory, not a
 #          target*.cr file); a docs-only pull request whose base branch
 #          changed LibC after the branch point (the diff starts at the merge
 #          base)
 #   error  a pull request without a base or head commit, a head commit the
-#          history lacks, an empty path list, a pattern the script cannot read
+#          history lacks, an empty path list, a pattern the script cannot
+#          read, a changed file whose contents git cannot read
 #
 # Run it from anywhere: scripts/test/choose_macos_compiler_slices_test.sh
 
@@ -98,6 +108,9 @@ printf 'module Math\n  {%% if flag?(:darwin) %%}\n    SYMBOL = "_cos"\n  {%% els
 printf 'if @program.has_flag?("windows")\n  a\nelsif @program.has_flag?("darwin") || @program.has_flag?("solaris")\n  b\nend\n' \
   >"${repository}/src/compiler/crystal/codegen/main_parts.cr"
 printf '{%% if flag?(:darwin) %%}\n  LINKER = "ld64"\n{%% end %%}\n' >"${repository}/src/compiler/crystal/command.cr"
+mkdir -p "${repository}/src/crystal" "${repository}/src/syscall"
+printf 'X = 0\n{%% if flag?(:linux) %%}\n  Y = "epoll"\n{%% else %%}\n  Y = "kqueue"\n{%% end %%}\n' >"${repository}/src/crystal/poller.cr"
+printf '{%% skip_file unless flag?(:linux) && flag?(:aarch64) %%}\n\nasm("svc #0")\n' >"${repository}/src/syscall/aarch64-linux.cr"
 printf 'if target.macos?\n  version = sdk_version\nend\n' >"${repository}/src/compiler/crystal/target_triple.cr"
 fixture_git add -A
 fixture_git commit -q -m base
@@ -212,6 +225,16 @@ expect_pull_request run "an edit beside command.cr's Darwin macro branch" change
 expect_pull_request run "an edit beside target.macos?" change src/compiler/crystal/target_triple.cr
 expect_pull_request run "target.apple?" put_file src/compiler/crystal/apple.cr 'flags.add "apple" if target.apple?\n'
 expect_pull_request run "target.darwin?" put_file src/compiler/crystal/darwin.cr 'return if target.darwin?\n'
+expect_pull_request run "an edit in the else of flag?(:linux)" change src/crystal/poller.cr
+expect_pull_request run "unless flag?(:win32)" put_file src/flag_win32.cr '{%% unless flag?(:win32) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "has_flag?(\"linux\") in the compiler" put_file src/compiler/crystal/linux.cr 'return if @program.has_flag?("linux")\n'
+expect_pull_request run "a std file that branches only on Linux or Windows" put_file src/flag_linux.cr '{%% if flag?(:linux) %%}\n  X = 1\n{%% elsif flag?(:win32) %%}\n  X = 2\n{%% end %%}\n'
+expect_pull_request run "flag? :darwin without parentheses" put_file src/flag_bare.cr '{%% if flag? :darwin %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "a flag?( call split across lines" put_file src/flag_split.cr '{%% if flag?(\n     :darwin) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "a skip_file that keeps macOS (|| flag?(:darwin))" put_file src/crystal/arc4.cr '{%% skip_file unless flag?(:bsd) || flag?(:darwin) %%}\nfun arc4 : Int32\n  0\nend\n'
+expect_pull_request run "a skip_file that keeps macOS arm64 (aarch64 && !win32)" put_file src/crystal/ctx.cr '{%% skip_file unless flag?(:aarch64) && !flag?(:win32) %%}\nasm("mov x0, x1")\n'
+expect_pull_request run "a Linux-only skip_file removed" put_file src/syscall/aarch64-linux.cr 'asm("svc #0")\n'
+expect_pull_request run "#0 and #{...} beside code stay" put_file src/crystal/interp.cr 'x = "#{y}" # note\nasm("mov x18, #0")\n'
 expect_pull_request run "the Makefile" change Makefile
 expect_pull_request run "bin/crystal" change bin/crystal
 expect_pull_request run "the workflow" change .github/workflows/fork-ci.yml
@@ -232,7 +255,12 @@ expect_pull_request skip "Windows code that declares a C library" put_file src/c
 expect_pull_request skip "WASI code that declares a C library" put_file src/crystal/system/wasi/lib_wasi.cr 'lib LibWasi\nend\n'
 expect_pull_request skip "a std file that only calls LibC" put_file src/slice2.cr 'LibC.memcpy(a, b, n)\n'
 expect_pull_request skip "a std file that says lib in other words" put_file src/notes.cr '# lib LibFoo is in a comment\nx = "lib"\nlibrary LibFoo\n'
-expect_pull_request skip "a std file that branches only on Linux or Windows" put_file src/flag_linux.cr '{%% if flag?(:linux) %%}\n  X = 1\n{%% elsif flag?(:win32) %%}\n  X = 2\n{%% end %%}\n'
+expect_pull_request skip "a trailing comment that mentions flag?(:darwin)" put_file src/trailing.cr 'x = 2 # see flag?(:darwin)\ny = 3 # lib LibFoo, @[Link("z")], asm(\n'
+expect_pull_request skip "a Linux-only skip_file syscall file with asm(" put_file src/syscall/x86_64-linux.cr '{%% skip_file unless flag?(:linux) && flag?(:x86_64) %%}\nasm("syscall")\n{%% if flag?(:darwin) %%}{%% end %%}\n'
+expect_pull_request skip "an edit beside a Linux-only skip_file" change src/syscall/aarch64-linux.cr
+expect_pull_request skip "a skip_file if flag?(:darwin) file" put_file src/crystal/not_mac.cr '# leaves macOS out\n{%% skip_file if flag?(:darwin) || flag?(:unix) %%}\nfun f : Int32\n  0\nend\n'
+expect_pull_request skip "x86-64 assembly (x86_64_*.cr)" put_file src/crystal/vendor/beryl/crypto/x86_64_hash_instructions.cr 'macro sha\n  asm("sha256rnds2 %%xmm0, %%xmm1")\nend\n'
+expect_pull_request skip "i386 assembly (i386-*.cr)" put_file src/crystal/i386-thing.cr 'asm("int 0x80")\n'
 expect_pull_request skip "a std file that mentions macOS in other words" put_file src/macos_words.cr '# macOS and darwin? are fine here\nv = target.macos_version\nfun_name = "f"\n'
 # shellcheck disable=SC2016 # the backticks are file text, not an expansion.
 expect_pull_request skip "a doc comment that shows @[Link(...)] and flag?(:darwin)" put_file src/link_docs.cr '# `@[Link("pcre")]` looks up a shared library.\n  # {%% if flag?(:darwin) %%} in a comment\n'
@@ -267,6 +295,14 @@ expect_decision error "a head commit the history lacks" pull_request "${base_sha
 expect_decision error "an empty path list" pull_request "${base_sha}" "${docs_head_sha}" ""
 expect_decision error "a pattern with a '**' inside it" pull_request "${base_sha}" "${docs_head_sha}" "src/**/x.cr"
 expect_decision error "a pattern with a character the script does not read" pull_request "${base_sha}" "${docs_head_sha}" "src/[a]*.cr"
+
+# A changed file whose blob git cannot read (deleted from the object store)
+# refuses instead of reading as an absent file.
+unreadable_head_sha="$(pull_request unreadable put_file src/unreadable.cr "X = $RANDOM\\n")"
+unreadable_blob="$(fixture_git rev-parse "${unreadable_head_sha}:src/unreadable.cr")"
+rm -f "${repository}/.git/objects/${unreadable_blob:0:2}/${unreadable_blob:2}"
+expect_decision error "a changed file whose contents git cannot read" \
+  pull_request "${base_sha}" "${unreadable_head_sha}"
 
 echo "${case_count} cases, ${failure_count} failed"
 if [[ "${failure_count}" != 0 ]]; then

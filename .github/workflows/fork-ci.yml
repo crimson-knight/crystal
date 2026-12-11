@@ -53,8 +53,8 @@ name: Fork CI
 # run is red from the Linux failure. The macOS compiler slices
 # (macos-compiler) also run on a pull request only when it changes native
 # bindings: the macos-compiler-slices job decides from NATIVE_BINDING_PATHS
-# below and from the changed files' C library declarations and platform
-# branches, and spec-slice-coverage requires macOS slices exactly when the
+# below and from the changed files' C library declarations and operating
+# system branches, and spec-slice-coverage requires macOS slices exactly when the
 # decision is run and Linux passed. Every push to incremental-compilation
 # and every workflow_dispatch runs the slices, so each merged change gets the
 # full macOS run as it lands.
@@ -122,10 +122,10 @@ env:
   # The native bindings: code that differs by platform or talks to C or the
   # operating system, where macOS can break while Linux passes. A pull
   # request runs the macOS compiler slices only when it changes one of these
-  # files, or a src/ Crystal file that declares a C library or a C-ABI entry
-  # point (`lib`, `@[Link`, `@[CallConvention`, `fun`, `asm(`) or branches on
-  # a platform macOS shares (`flag?(:darwin)`, :macos, :apple, :bsd, :unix,
-  # `has_flag?("darwin")`, `.macos?`, `.apple?`);
+  # files, or a src/ Crystal file macOS arm64 compiles that declares a C
+  # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
+  # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`);
   # scripts/choose_macos_compiler_slices.sh finds those itself.
   # Pure standard library and compiler semantic changes skip them; Linux
   # runs every slice on every pull request, and the push runs macOS.
