@@ -1,0 +1,16 @@
+require "spec"
+
+# The shape of release_units_spec.cr's linker examples: one `it` in a loop,
+# inside a macro block, with the mold example pending.
+describe "linker order" do
+  it "runs alone" do
+  end
+
+  {% if true %}
+    { {"lld", true}, {"mold", false}, {"bfd", true} }.each do |linker_name, installed|
+      it "lays out the functions when #{linker_name} links" do
+        pending! "#{linker_name} is not installed" unless installed && !ENV["LINKERS_MISSING"]?
+      end
+    end
+  {% end %}
+end
