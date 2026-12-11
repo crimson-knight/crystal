@@ -110,6 +110,23 @@ describe "Compiler#release_module_bitcode?" do
     with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.build_shape_identity.should eq(identity) }
   end
 
+  it "keeps only partition records at two release units, the fewest that split, and keeps both on an unchanged rebuild" do
+    with_tempfile("release_partition_records_two_units") do |directory|
+      Dir.mkdir_p(directory)
+      two_units = ->(compiler : Crystal::Compiler) { compiler.release_units = 2; nil }
+      FileUtils.rm_rf(program_cache_directory(directory))
+      first = build_partitioned_program(directory, "first", configure: two_units)
+      whole_module_cache_files(directory).should be_empty
+      partition_record_count(directory).should eq(2)
+      unit_with_partitions(first).reused_partition_count.should eq(0)
+
+      unchanged = build_partitioned_program(directory, "unchanged", configure: two_units)
+      unit_with_partitions(unchanged).reused_partition_count.should eq(2)
+      whole_module_cache_files(directory).should be_empty
+      Process.capture(executable_of(directory, "unchanged")).should eq(PARTITION_RECORDS_OUTPUT)
+    end
+  end
+
   it "keeps the whole-module cache of a release unit that is not split into partitions, which keeps an unchanged unit" do
     {
       "one release unit"        => ->(compiler : Crystal::Compiler) { compiler.release_units = 1; nil },
@@ -225,6 +242,8 @@ describe "Compiler#release_module_bitcode?" do
       reused_partition_count = unit_with_partitions(commented).reused_partition_count
       reused_partition_count.should be > 0
       reused_partition_count.should be < 4
+      # A rebuilt partition is a new object, so the program is linked again.
+      commented.link_skipped?.should be_false
       {% if flag?(:darwin) %}
         partition_objects(directory).should eq(clean_objects)
         File.read(executable_of(directory, "incremental")).should eq(File.read(executable_of(directory, "clean")))
