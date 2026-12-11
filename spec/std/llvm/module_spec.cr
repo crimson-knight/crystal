@@ -249,6 +249,42 @@ private def three_part_shared_globals_ir(*, include_extra_global : Bool = false)
     LLVM
 end
 
+private COMDAT_CHAIN_IR = <<-LLVM
+  $group = comdat any
+  @leaf = private global i32 7
+  @member = linkonce_odr global ptr @leaf, comdat($group)
+  @outer = global ptr @member
+  @peer = linkonce_odr global i32 1, comdat($group)
+
+  define i32 @aaa_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %c1 = add i32 %value, 1
+    %c2 = mul i32 %c1, 3
+    %c3 = sub i32 %c2, 7
+    %c4 = xor i32 %c3, 11
+    %c5 = add i32 %c4, 13
+    %c6 = mul i32 %c5, 17
+    %p = load i32, ptr @peer
+    %sum = add i32 %c6, %p
+    ret i32 %sum
+  }
+
+  define i32 @zzz_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %c1 = add i32 %value, 2
+    %c2 = mul i32 %c1, 5
+    %c3 = sub i32 %c2, 9
+    %c4 = xor i32 %c3, 13
+    %c5 = add i32 %c4, 15
+    %c6 = mul i32 %c5, 19
+    %member_ptr = load ptr, ptr @outer
+    %leaf_ptr = load ptr, ptr %member_ptr
+    %leaf_val = load i32, ptr %leaf_ptr
+    %sum = add i32 %c6, %leaf_val
+    ret i32 %sum
+  }
+  LLVM
+
 describe LLVM::Module do
   describe "#plan_partitions" do
     it "copies a small callee of another partition as a local function, together with its private helper" do
@@ -402,6 +438,34 @@ describe LLVM::Module do
         ensure
           plan.dispose
         end
+      end
+    end
+
+    it "keeps a COMDAT global, its group peer, and its sole-parent child in part 0 when referenced by a non-zero parent" do
+      context = LLVM::Context.new
+      mod = parse_ir_module(context, COMDAT_CHAIN_IR)
+      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      fail "the COMDAT chain module was not split" unless plan
+      begin
+        first_ctx = LLVM::Context.new
+        second_ctx = LLVM::Context.new
+        first_part = plan.load_part(0, first_ctx)[0].to_s
+        second_part = plan.load_part(1, second_ctx)[0].to_s
+
+        first_part.should contain("define i32 @aaa_root(")
+        first_part.should contain("@leaf = private global i32 7")
+        first_part.should contain("@member = linkonce_odr global ptr @leaf, comdat($group)")
+        first_part.should contain("@peer = linkonce_odr global i32 1, comdat($group)")
+
+        second_part.should contain("define i32 @zzz_root(")
+        second_part.should contain("@outer = global ptr @member")
+        second_part.should contain("@member = external global ptr")
+        second_part.should_not contain("@member = linkonce_odr")
+        second_part.should_not contain("@leaf")
+        second_part.should_not contain("@peer")
+      ensure
+        plan.dispose
       end
     end
 

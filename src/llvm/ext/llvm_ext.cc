@@ -1218,11 +1218,11 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
 
   std::vector<GlobalVariable *> deferred_child_variables;
   for (GlobalVariable &variable : module.globals()) {
-    if (variable.isDeclaration() || variable.hasComdat())
+    if (variable.isDeclaration())
       continue;
-    if (pinned_variables.contains(&variable) || aliased_objects.contains(&variable) ||
-        variable.hasAppendingLinkage() || variable.hasAvailableExternallyLinkage() ||
-        !variable.hasName()) {
+    if (variable.hasComdat() || pinned_variables.contains(&variable) ||
+        aliased_objects.contains(&variable) || variable.hasAppendingLinkage() ||
+        variable.hasAvailableExternallyLinkage() || !variable.hasName()) {
       home_of_value[&variable] = 0;
       continue;
     }
