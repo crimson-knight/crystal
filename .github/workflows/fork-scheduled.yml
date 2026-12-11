@@ -79,8 +79,10 @@ jobs:
               continue
             fi
             # GitHub switches a workflow off after 60 days without activity.
-            if [ "$workflow_state" = disabled_inactivity ]; then
-              gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"
+            if [ "$workflow_state" = disabled_inactivity ] && ! gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"; then
+              echo "::error::could not switch $workflow_file back on"
+              status=1
+              continue
             fi
             if gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$CHECKED_BRANCH"; then
               echo "started $workflow_file"
@@ -108,8 +110,9 @@ jobs:
             workflow_state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file" --jq .state 2>/dev/null || echo unknown)"
             [ "$workflow_state" = disabled_manually ] && continue
             run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
-              --json status,conclusion,createdAt --jq '.[0] | "\(.status) \(.conclusion) \(.createdAt)"' || true)"
-            if [ -z "$run_facts" ] || [ "$run_facts" = "null null null" ]; then
+              --json status,conclusion,createdAt \
+              --jq 'if length == 0 then "none" else .[0] | "\(.status) \(if (.conclusion // "") == "" then "none" else .conclusion end) \(.createdAt)" end' || true)"
+            if [ -z "$run_facts" ] || [ "$run_facts" = none ]; then
               list_of_linux_problems="$list_of_linux_problems $workflow_file(never ran)"
               continue
             fi
@@ -136,8 +139,10 @@ jobs:
               continue
             fi
             # GitHub switches a workflow off after 60 days without activity.
-            if [ "$workflow_state" = disabled_inactivity ]; then
-              gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"
+            if [ "$workflow_state" = disabled_inactivity ] && ! gh workflow enable "$workflow_file" --repo "$GITHUB_REPOSITORY"; then
+              echo "::error::could not switch $workflow_file back on"
+              status=1
+              continue
             fi
             if gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$CHECKED_BRANCH"; then
               echo "started $workflow_file"
@@ -173,8 +178,9 @@ jobs:
               continue
             fi
             run_facts="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow_file" --branch "$CHECKED_BRANCH" --event workflow_dispatch --limit 1 \
-              --json status,conclusion,url,createdAt,headSha --jq '.[0] | "\(.status) \(.conclusion) \(.url) \(.createdAt) \(.headSha[0:12])"' || true)"
-            if [ -z "$run_facts" ] || [ "$run_facts" = "null null null null null" ]; then
+              --json status,conclusion,url,createdAt,headSha \
+              --jq 'if length == 0 then "none" else .[0] | "\(.status) \(if (.conclusion // "") == "" then "none" else .conclusion end) \(.url) \(.createdAt) \(.headSha[0:12])" end' || true)"
+            if [ -z "$run_facts" ] || [ "$run_facts" = none ]; then
               if [ "$is_macos_workflow" = true ] && [ "$linux_checks_failed" = true ]; then
                 row="| $workflow_file | held back: the Linux checks did not all pass | | | |"
               else
@@ -193,8 +199,8 @@ jobs:
                 fi
               elif [ "$run_status" != completed ]; then
                 result="still $run_status"
-              elif [ "$age_hours" -ge 30 ]; then
-                result="no run since $run_created_at (last: $run_conclusion)"
+              elif [ "$age_hours" -gt "$TONIGHTS_RUN_MAX_AGE_HOURS" ]; then
+                result="no run tonight; last run $run_created_at ($run_conclusion)"
               else
                 result="$run_conclusion"
               fi
