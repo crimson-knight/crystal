@@ -23,10 +23,25 @@ export class ProcessExit extends Error {
 }
 
 // The in-memory file system: a map from absolute path to node.
+// Every mutation advances a monotonic nanosecond clock (`clockNs`) so guest
+// `stat` calls see distinct `st_mtim` values without wall-clock races, and
+// creating, deleting, or renaming entries bumps the parent directory's `mtimeNs`.
 export class MemoryFileSystem {
   constructor() {
-    this.nodes = new Map([["/", { type: "dir", ino: 1 }]]);
+    this.clockNs = 1000000000n;
+    this.nodes = new Map([["/", { type: "dir", ino: 1, mtimeNs: this.clockNs }]]);
     this.nextIno = 2;
+  }
+
+  nextTickNs() {
+    this.clockNs += 1000000n;
+    return this.clockNs;
+  }
+
+  touchParent(path) {
+    if (path === "/") return;
+    const parentNode = this.nodes.get(MemoryFileSystem.parent(path));
+    if (parentNode) parentNode.mtimeNs = this.nextTickNs();
   }
 
   static normalize(path) {
@@ -48,17 +63,33 @@ export class MemoryFileSystem {
     path = MemoryFileSystem.normalize(path);
     if (this.nodes.has(path)) return this.nodes.get(path);
     this.mkdirs(MemoryFileSystem.parent(path));
-    const node = { type: "dir", ino: this.nextIno++ };
+    const node = { type: "dir", ino: this.nextIno++, mtimeNs: this.nextTickNs() };
     this.nodes.set(path, node);
+    this.touchParent(path);
     return node;
   }
 
   writeFile(path, bytes) {
     path = MemoryFileSystem.normalize(path);
+    const existing = this.nodes.get(path);
+    if (existing && existing.type === "file") {
+      existing.data = bytes;
+      existing.size = bytes.length;
+      existing.mtimeNs = this.nextTickNs();
+      return existing;
+    }
     this.mkdirs(MemoryFileSystem.parent(path));
-    const node = { type: "file", ino: this.nextIno++, data: bytes, size: bytes.length };
+    const node = { type: "file", ino: this.nextIno++, data: bytes, size: bytes.length, mtimeNs: this.nextTickNs() };
     this.nodes.set(path, node);
+    this.touchParent(path);
     return node;
+  }
+
+  deleteNode(path) {
+    path = MemoryFileSystem.normalize(path);
+    if (!this.nodes.delete(path)) return false;
+    this.touchParent(path);
+    return true;
   }
 
   readFileBytes(path) {
@@ -138,14 +169,15 @@ export class WasiHost {
   writeFilestat(ptr, node) {
     ptr >>>= 0;
     const view = this.view();
+    const mtime = BigInt(node.mtimeNs || 0n);
     view.setBigUint64(ptr, 0n, true);
     view.setBigUint64(ptr + 8, BigInt(node.ino), true);
     view.setUint8(ptr + 16, node.type === "dir" ? FILETYPE.DIRECTORY : FILETYPE.REGULAR_FILE);
     view.setBigUint64(ptr + 24, 1n, true);
     view.setBigUint64(ptr + 32, BigInt(node.type === "dir" ? 0 : node.size), true);
-    view.setBigUint64(ptr + 40, 0n, true);
-    view.setBigUint64(ptr + 48, 0n, true);
-    view.setBigUint64(ptr + 56, 0n, true);
+    view.setBigUint64(ptr + 40, mtime, true);
+    view.setBigUint64(ptr + 48, mtime, true);
+    view.setBigUint64(ptr + 56, mtime, true);
   }
 
   // Copies the string list (args or environ) into guest memory.
@@ -210,6 +242,7 @@ export class WasiHost {
     node.data.set(chunk, entry.pos);
     entry.pos = end;
     node.size = Math.max(node.size, end);
+    node.mtimeNs = this.fs.nextTickNs();
   }
 
   functions() {
@@ -418,7 +451,7 @@ export class WasiHost {
         const node = host.fs.nodes.get(path);
         if (!node) return ERRNO.NOENT;
         if (node.type === "dir") return ERRNO.ISDIR;
-        host.fs.nodes.delete(path);
+        host.fs.deleteNode(path);
         return ERRNO.SUCCESS;
       },
 
@@ -429,7 +462,7 @@ export class WasiHost {
         if (!node) return ERRNO.NOENT;
         if (node.type !== "dir") return ERRNO.NOTDIR;
         if (host.fs.children(path).length > 0) return ERRNO.NOTEMPTY;
-        host.fs.nodes.delete(path);
+        host.fs.deleteNode(path);
         return ERRNO.SUCCESS;
       },
 
@@ -440,8 +473,11 @@ export class WasiHost {
         const node = host.fs.nodes.get(oldPath);
         if (!node) return ERRNO.NOENT;
         if (!host.fs.nodes.has(MemoryFileSystem.parent(newPath))) return ERRNO.NOENT;
-        host.fs.nodes.delete(oldPath);
+        const existedAtNew = host.fs.nodes.has(newPath);
+        host.fs.deleteNode(oldPath);
+        node.mtimeNs = host.fs.nextTickNs();
         host.fs.nodes.set(newPath, node);
+        if (!existedAtNew) host.fs.touchParent(newPath);
         return ERRNO.SUCCESS;
       },
 
@@ -456,7 +492,10 @@ export class WasiHost {
           node = host.fs.writeFile(path, new Uint8Array(0));
         }
         if ((oflags & OFLAGS.DIRECTORY) && node.type !== "dir") return ERRNO.NOTDIR;
-        if (node.type === "file" && (oflags & OFLAGS.TRUNC)) node.size = 0;
+        if (node.type === "file" && (oflags & OFLAGS.TRUNC)) {
+          node.size = 0;
+          node.mtimeNs = host.fs.nextTickNs();
+        }
         const newFd = host.nextFd++;
         host.fds.set(newFd, node.type === "dir"
           ? { kind: "dir", path }

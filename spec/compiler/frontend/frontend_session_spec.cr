@@ -159,5 +159,57 @@ describe Crystal::FrontendIncrementalSession do
         end
       end
     end
+
+    it "refuses incremental reuse when a target profile is overwritten in place or a wildcard directory gains a file" do
+      with_tempfile("incremental-session-profile-and-glob") do |dir|
+        models_dir = File.join(dir, "models")
+        Dir.mkdir_p(models_dir)
+        entry_path = File.join(dir, "app.cr")
+        profile_path = File.join(dir, "profile.json")
+
+        File.write(entry_path, <<-CRYSTAL)
+          require "./models/*"
+
+          class Box
+            def count : Int32
+              1
+            end
+          end
+
+          Box.new.count
+          CRYSTAL
+
+        File.write(profile_path, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
+
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          target_profile_path: profile_path,
+          prelude: "empty",
+        )
+
+        session.check(request).ok?.should be_true
+
+        # Overwriting the profile at the exact same path with broken JSON must refuse reuse,
+        # and the follow-up full check must report a structured error rather than stale success.
+        File.write(profile_path, "{")
+        broken_profile_reuse = session.check(request)
+        broken_profile_reuse.refused?.should be_true
+        broken_profile_reuse.refusal_reason.should eq("target profile content changed")
+
+        broken_profile_full = session.check(request)
+        broken_profile_full.ok?.should be_false
+        broken_profile_full.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+
+        # Restore a valid profile, re-warm, and verify adding a new wildcard-matched file refuses reuse.
+        File.write(profile_path, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
+        session.check(request).ok?.should be_true
+
+        File.write(File.join(models_dir, "post.cr"), "class Post\nend\n")
+        glob_changed = session.check(request)
+        glob_changed.refused?.should be_true
+        glob_changed.refusal_reason.should contain("resolves to different files")
+      end
+    end
   end
 end

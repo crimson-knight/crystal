@@ -159,6 +159,11 @@ module Crystal
       end
     end
 
+    # :nodoc:
+    record FileStamp,
+      byte_size : Int64,
+      modification_time : Time
+
     private record KeptState,
       program : Program,
       root_node : ASTNode,
@@ -166,8 +171,12 @@ module Crystal
       entry_filename : String,
       target : String,
       target_profile_path : String,
+      target_profile_content : String?,
       prelude : String,
-      list_of_defines : Array(String)
+      list_of_defines : Array(String),
+      crystal_path_env : String?,
+      file_stamp_by_filename : Hash(String, FileStamp),
+      dir_mtime_by_dirname : Hash(String, Time)
 
     @kept_state : KeptState? = nil
 
@@ -211,7 +220,14 @@ module Crystal
       started : Time::Instant,
     ) : FrontendCheckResponse
       @kept_state = nil
-      profile = request.target_profile_path.empty? ? nil : FrontendTargetProfile.load(request.target_profile_path)
+      target_profile_content = nil
+      profile = if request.target_profile_path.empty?
+                  nil
+                else
+                  raw_profile = File.read(request.target_profile_path)
+                  target_profile_content = raw_profile
+                  FrontendTargetProfile.from_json(raw_profile)
+                end
       profile_target = profile ? profile.target : ""
       resolved_target = if !request.target.empty?
                           request.target
@@ -262,6 +278,8 @@ module Crystal
       warnings_count = program.warnings.infos.size
 
       if warnings_count == 0 && source_record.blocked_reason.nil?
+        file_stamps = collect_file_stamps(source_record, request.target_profile_path)
+        dir_mtimes = collect_directory_mtimes(program, source_record, expanded_entry)
         @kept_state = KeptState.new(
           program: program,
           root_node: typed_root,
@@ -269,8 +287,12 @@ module Crystal
           entry_filename: expanded_entry,
           target: program.codegen_target.to_s,
           target_profile_path: request.target_profile_path,
+          target_profile_content: target_profile_content,
           prelude: request.prelude,
           list_of_defines: request.list_of_defines.dup,
+          crystal_path_env: ENV["CRYSTAL_PATH"]?,
+          file_stamp_by_filename: file_stamps,
+          dir_mtime_by_dirname: dir_mtimes,
         )
       end
 
@@ -286,10 +308,10 @@ module Crystal
     rescue ex : CodeError
       @kept_state = nil
       error_response(expanded_entry, request.target, "cold_full", started, diagnostics_from_code_error(ex))
-    rescue ex : Crystal::Error
+    rescue ex : Crystal::Error | JSON::ParseException | IO::Error
       @kept_state = nil
       error_response(expanded_entry, request.target, "cold_full", started, [
-        FrontendDiagnostic.new(file: expanded_entry, message: ex.message || "compiler error"),
+        FrontendDiagnostic.new(file: expanded_entry, message: "#{ex.class}: #{ex.message}"),
       ])
     end
 
@@ -302,10 +324,11 @@ module Crystal
       program = kept.program
       VirtualFile.current_program_files = program.virtual_files
 
-      verify_matching_request(kept, expanded_entry, request)
-      verify_macro_inputs_unchanged(kept)
+      now = Time.utc
+      verify_matching_request(kept, expanded_entry, request, now)
+      verify_macro_inputs_unchanged(kept, now)
 
-      list_of_modified_files = collect_modified_files(kept.source_record)
+      list_of_modified_files = collect_modified_files(kept, now)
       if list_of_modified_files.empty?
         return FrontendCheckResponse.new(
           status: "ok",
@@ -338,6 +361,11 @@ module Crystal
       retyped_count = apply_method_body_edits(kept, list_of_edits)
       list_of_modified_files.each do |(filename, _old_text, new_text)|
         kept.source_record.add_source(filename, new_text)
+        if updated_stamp = read_file_stamp(filename)
+          kept.file_stamp_by_filename[filename] = updated_stamp
+        else
+          kept.file_stamp_by_filename.delete(filename)
+        end
       end
 
       FrontendCheckResponse.new(
@@ -375,10 +403,17 @@ module Crystal
       kept : KeptState,
       expanded_entry : String,
       request : FrontendCheckRequest,
+      now : Time,
     ) : Nil
       raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
       raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
       raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
+      if !request.target_profile_path.empty? && !file_unchanged?(request.target_profile_path, kept, now)
+        current_profile = File.file?(request.target_profile_path) ? File.read(request.target_profile_path) : nil
+        unless current_profile == kept.target_profile_content
+          raise InferReuse::Refusal.new("target profile content changed")
+        end
+      end
       raise InferReuse::Refusal.new("defines changed") unless request.list_of_defines == kept.list_of_defines
       if !request.target.empty? && request.target != kept.target
         raise InferReuse::Refusal.new("target changed")
@@ -388,19 +423,21 @@ module Crystal
       end
     end
 
-    private def verify_macro_inputs_unchanged(kept : KeptState) : Nil
+    private def verify_macro_inputs_unchanged(kept : KeptState, now : Time) : Nil
       record = kept.source_record
       program = kept.program
 
-      record.list_of_requires.each do |result|
-        found = begin
-          program.find_in_path(result.filename, result.relative_to)
-        rescue Crystal::Error
-          nil
-        end
-        list_of_found = found || [] of String
-        unless list_of_found == result.list_of_found_files
-          raise InferReuse::Refusal.new("require \"#{result.filename}\" resolves to different files")
+      unless directories_unchanged?(kept, now)
+        record.list_of_requires.each do |result|
+          found = begin
+            program.find_in_path(result.filename, result.relative_to)
+          rescue Crystal::Error
+            nil
+          end
+          list_of_found = found || [] of String
+          unless list_of_found == result.list_of_found_files
+            raise InferReuse::Refusal.new("require \"#{result.filename}\" resolves to different files")
+          end
         end
       end
 
@@ -411,6 +448,9 @@ module Crystal
       end
 
       record.content_by_read_file.each do |filename, expected_content|
+        if expected_content && file_unchanged?(filename, kept, now)
+          next
+        end
         current_content = File.file?(filename) ? File.read(filename) : nil
         unless current_content == expected_content
           raise InferReuse::Refusal.new("macro-read file #{filename} changed")
@@ -425,18 +465,139 @@ module Crystal
     end
 
     private def collect_modified_files(
-      record : InferReuse::SourceRecord,
+      kept : KeptState,
+      now : Time,
     ) : Array({String, String, String})
+      record = kept.source_record
       list_of_modified = [] of {String, String, String}
       record.text_by_filename.each do |filename, old_text|
+        next if file_unchanged?(filename, kept, now)
         unless File.file?(filename)
           raise InferReuse::Refusal.new("required file #{filename} was removed")
         end
         new_text = File.read(filename)
-        next if new_text == old_text
+        if new_text == old_text
+          if refreshed_stamp = read_file_stamp(filename)
+            kept.file_stamp_by_filename[filename] = refreshed_stamp
+          end
+          next
+        end
         list_of_modified << {filename, old_text, new_text}
       end
       list_of_modified
+    end
+
+    private def read_file_stamp(filename : String) : FileStamp?
+      info = File.info?(filename)
+      return nil unless info && info.type.file?
+      mtime = info.modification_time
+      return nil if mtime == Time.unix(0)
+      FileStamp.new(byte_size: info.size, modification_time: mtime)
+    end
+
+    private def file_unchanged?(filename : String, kept : KeptState, now : Time) : Bool
+      expected = kept.file_stamp_by_filename[filename]?
+      return false unless expected
+      current = read_file_stamp(filename)
+      return false unless current && current == expected
+      # Re-read files modified within 2 seconds of wall-clock `now` on native
+      # filesystems so two same-size writes inside a coarse kernel tick never
+      # alias. WASI MemoryFileSystem stamps live near 1970-01-01 + monotonic ms.
+      (now - current.modification_time).total_seconds.abs >= 2.0
+    end
+
+    private def directories_unchanged?(kept : KeptState, now : Time) : Bool
+      return false unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
+      return false if kept.dir_mtime_by_dirname.empty?
+
+      kept.dir_mtime_by_dirname.each do |dirname, expected_mtime|
+        info = File.info?(dirname)
+        return false unless info && info.type.directory?
+        current_mtime = info.modification_time
+        return false unless current_mtime == expected_mtime
+        return false if (now - current_mtime).total_seconds.abs < 2.0
+      end
+      true
+    end
+
+    private def collect_file_stamps(
+      source_record : InferReuse::SourceRecord,
+      target_profile_path : String,
+    ) : Hash(String, FileStamp)
+      stamps = {} of String => FileStamp
+      source_record.text_by_filename.each_key do |filename|
+        if stamp = read_file_stamp(filename)
+          stamps[filename] = stamp
+        end
+      end
+      source_record.content_by_read_file.each_key do |filename|
+        if stamp = read_file_stamp(filename)
+          stamps[filename] = stamp
+        end
+      end
+      if !target_profile_path.empty?
+        if stamp = read_file_stamp(target_profile_path)
+          stamps[target_profile_path] = stamp
+        end
+      end
+      stamps
+    end
+
+    private def collect_directory_mtimes(
+      program : Program,
+      source_record : InferReuse::SourceRecord,
+      expanded_entry : String,
+    ) : Hash(String, Time)
+      cache_env = ENV["CRYSTAL_CACHE_DIR"]?
+      excluded_cache_dir = cache_env && !cache_env.empty? ? File.expand_path(cache_env) : nil
+      roots = Set(String).new
+      roots << File.expand_path(File.dirname(expanded_entry))
+      program.crystal_path.entries.each do |entry|
+        next if entry.empty?
+        roots << File.expand_path(entry)
+      end
+      source_record.text_by_filename.each_key do |filename|
+        roots << File.expand_path(File.dirname(filename))
+      end
+      source_record.list_of_requires.each do |req|
+        if rel = req.relative_to
+          base_dir = File.directory?(rel) ? rel : File.dirname(rel)
+          expanded_base = File.expand_path(base_dir)
+          roots << expanded_base
+          if req.filename.starts_with?('.')
+            candidate = File.expand_path(req.filename, expanded_base)
+            ancestor = File.directory?(candidate) ? candidate : File.dirname(candidate)
+            roots << ancestor if File.directory?(ancestor)
+          end
+        end
+      end
+
+      mtimes = {} of String => Time
+      queue = roots.to_a
+      until queue.empty?
+        dir = queue.pop
+        next if mtimes.has_key?(dir)
+        if cache_dir = excluded_cache_dir
+          next if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
+        end
+        info = File.info?(dir, follow_symlinks: false)
+        next unless info && info.type.directory?
+        mtime = info.modification_time
+        return {} of String => Time if mtime == Time.unix(0)
+        mtimes[dir] = mtime
+        begin
+          Dir.each_child(dir) do |child_name|
+            child_path = File.join(dir, child_name)
+            child_info = File.info?(child_path, follow_symlinks: false)
+            if child_info && child_info.type.directory?
+              queue << child_path
+            end
+          end
+        rescue File::Error
+          return {} of String => Time
+        end
+      end
+      mtimes
     end
 
     private def apply_method_body_edits(
@@ -610,7 +771,7 @@ module Crystal
       location_key : {String, Int32, Int32},
     ) : Def?
       visited = Set(UInt64).new
-      roots = [program.as(Type)]
+      roots = [program] of Type
       program.file_modules.each_value { |file_module| roots << file_module }
       found_def : Def? = nil
       roots.each do |root|
@@ -639,7 +800,7 @@ module Crystal
     ) : Array({DefInstanceContainer, DefInstanceKey, Def})
       list_of_results = [] of {DefInstanceContainer, DefInstanceKey, Def}
       visited = Set(UInt64).new
-      roots = [program.as(Type)]
+      roots = [program] of Type
       program.file_modules.each_value { |file_module| roots << file_module }
       roots.each do |root|
         each_type(root, visited) do |type|
