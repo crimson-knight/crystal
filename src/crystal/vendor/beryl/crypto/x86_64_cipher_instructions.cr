@@ -208,7 +208,7 @@ module Crystal::Beryl::Crypto
     # Registers: r8 hash key, r9 table, rax constants; xmm3 twisted H, xmm4
     # its Karatsuba operand, xmm0 the running power.
     macro prepare_hash_key_powers(hash_key, hash_key_powers)
-      {% template = "
+      {% template = ["
   mov $0, %r8
   mov $1, %r9
   lea 8f(%rip), %rax
@@ -232,9 +232,9 @@ module Crystal::Beryl::Crypto
   movdqu %xmm4, 496(%r9)
   movdqu %xmm3, 1008(%r9)
   movdqa %xmm3, %xmm0
-" %}
+"] %}
       {% for power in 2..32 %}
-        {% template = template + "  movdqa %xmm0, %xmm1
+        {% template << "  movdqa %xmm0, %xmm1
   pshufd $$0x4e, %xmm0, %xmm2
   pxor %xmm0, %xmm2
   pclmulqdq $$0x00, %xmm3, %xmm0
@@ -249,15 +249,15 @@ module Crystal::Beryl::Crypto
   pxor %xmm5, %xmm0
 " + ::Crystal::Beryl::Crypto::X8664CipherInstructions::REDUCTION_LINES.gsub(/@L/, "%xmm0").gsub(/@H/, "%xmm1").gsub(/@A/, "%xmm5").gsub(/@B/, "%xmm6") + "  movdqu %xmm0, #{512 + (32 - power) * 16}(%r9)\n" %}
         {% if power <= 16 %}
-          {% template = template + "  pshufd $$0x4e, %xmm0, %xmm2
+          {% template << "  pshufd $$0x4e, %xmm0, %xmm2
   pxor %xmm0, %xmm2
   movdqu %xmm0, #{(16 - power) * 32}(%r9)
   movdqu %xmm2, #{(16 - power) * 32 + 16}(%r9)
 " %}
         {% end %}
       {% end %}
-      {% template = template + ::Crystal::Beryl::Crypto::X8664CipherInstructions::CONSTANT_LINES %}
-      asm({{ template }} :: "r"({{ hash_key }}), "r"({{ hash_key_powers }})
+      {% template << ::Crystal::Beryl::Crypto::X8664CipherInstructions::CONSTANT_LINES %}
+      asm({{ template.join("") }} :: "r"({{ hash_key }}), "r"({{ hash_key_powers }})
         : "rax", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "memory", "flags")
     end
 
@@ -283,10 +283,10 @@ module Crystal::Beryl::Crypto
     # byte-reversing mask, xmm0 to xmm9 two sets of block, power and product
     # registers that alternate.
     macro absorb_hash_blocks(accumulator, first_hash_key_power, input, group_count, blocks_per_group)
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  lea 8f(%rip), %rax\n  movdqu (%rax), %xmm15\n  movdqu (%r8), %xmm14\n" %}
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  lea 8f(%rip), %rax\n  movdqu (%rax), %xmm15\n  movdqu (%r8), %xmm14\n"] %}
       {% reduction = ::Crystal::Beryl::Crypto::X8664CipherInstructions::REDUCTION_LINES.gsub(/@L/, "%xmm11").gsub(/@H/, "%xmm12").gsub(/@A/, "%xmm1").gsub(/@B/, "%xmm2") %}
       {% if blocks_per_group == 16 %}
-        {% template = template + "1:\n" %}
+        {% template << "1:\n" %}
         {% for block in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0] %}
           {% base = (block % 2) * 5 %}
           {% x = "%xmm#{base}" %}
@@ -294,11 +294,11 @@ module Crystal::Beryl::Crypto
           {% middle = "%xmm#{base + 2}" %}
           {% power = "%xmm#{base + 3}" %}
           {% karatsuba = "%xmm#{base + 4}" %}
-          {% template = template + "  movdqu #{block * 16}(%r10), #{x.id}\n  pshufb %xmm15, #{x.id}\n" %}
+          {% template << "  movdqu #{block * 16}(%r10), #{x.id}\n  pshufb %xmm15, #{x.id}\n" %}
           {% if block == 0 %}
-            {% template = template + "  pxor %xmm14, #{x.id}\n" %}
+            {% template << "  pxor %xmm14, #{x.id}\n" %}
           {% end %}
-          {% template = template + "  movdqu #{block * 32}(%r9), #{power.id}
+          {% template << "  movdqu #{block * 32}(%r9), #{power.id}
   movdqu #{block * 32 + 16}(%r9), #{karatsuba.id}
   pshufd $$0x4e, #{x.id}, #{middle.id}
   pxor #{x.id}, #{middle.id}
@@ -308,13 +308,13 @@ module Crystal::Beryl::Crypto
   pclmulqdq $$0x00, #{karatsuba.id}, #{middle.id}
 " %}
           {% if block == 1 %}
-            {% template = template + "  movdqa #{x.id}, %xmm11\n  movdqa #{high.id}, %xmm12\n  movdqa #{middle.id}, %xmm13\n" %}
+            {% template << "  movdqa #{x.id}, %xmm11\n  movdqa #{high.id}, %xmm12\n  movdqa #{middle.id}, %xmm13\n" %}
           {% else %}
-            {% template = template + "  pxor #{x.id}, %xmm11\n  pxor #{high.id}, %xmm12\n  pxor #{middle.id}, %xmm13\n" %}
+            {% template << "  pxor #{x.id}, %xmm11\n  pxor #{high.id}, %xmm12\n  pxor #{middle.id}, %xmm13\n" %}
           {% end %}
         {% end %}
       {% else %}
-        {% template = template + "  pxor %xmm11, %xmm11\n  pxor %xmm12, %xmm12\n  pxor %xmm13, %xmm13\n  movdqa %xmm14, %xmm10\n1:
+        {% template << "  pxor %xmm11, %xmm11\n  pxor %xmm12, %xmm12\n  pxor %xmm13, %xmm13\n  movdqa %xmm14, %xmm10\n1:
   movdqu (%r10), %xmm0
   pshufb %xmm15, %xmm0
   pxor %xmm10, %xmm0
@@ -336,7 +336,7 @@ module Crystal::Beryl::Crypto
   jnz 1b
 " %}
       {% end %}
-      {% template = template + "  pxor %xmm11, %xmm13
+      {% template << "  pxor %xmm11, %xmm13
   pxor %xmm12, %xmm13
   movdqa %xmm13, %xmm1
   psrldq $$8, %xmm13
@@ -345,10 +345,10 @@ module Crystal::Beryl::Crypto
   pxor %xmm13, %xmm12
 " + reduction + "  movdqa %xmm11, %xmm14\n" %}
       {% if blocks_per_group == 16 %}
-        {% template = template + "  add $$256, %r10\n  dec %r11\n  jnz 1b\n" %}
+        {% template << "  add $$256, %r10\n  dec %r11\n  jnz 1b\n" %}
       {% end %}
-      {% template = template + "  movdqu %xmm14, (%r8)\n" + ::Crystal::Beryl::Crypto::X8664CipherInstructions::CONSTANT_LINES %}
-      asm({{ template }} :: "r"({{ accumulator }}), "r"({{ first_hash_key_power }}), "r"({{ input }}), "r"({{ group_count }})
+      {% template << "  movdqu %xmm14, (%r8)\n" + ::Crystal::Beryl::Crypto::X8664CipherInstructions::CONSTANT_LINES %}
+      asm({{ template.join("") }} :: "r"({{ accumulator }}), "r"({{ first_hash_key_power }}), "r"({{ input }}), "r"({{ group_count }})
         : "rax", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "flags")
@@ -376,36 +376,37 @@ module Crystal::Beryl::Crypto
     # message is XORed into the last round key, which `aesenclast` adds at
     # its end.
     macro encrypt_counter_blocks(round_keys, counter_block, input, output, group_count, round_count, is_pipelined)
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
   movdqu (%r9), %xmm11
   mov 12(%r9), %edx
   bswap %edx
   movdqu (%r8), %xmm12
   movdqu #{round_count * 16}(%r8), %xmm10
-" %}
+"] %}
       {% block_count = is_pipelined ? 8 : 1 %}
-      {% group_lines = "" %}
+      {% group_lines = [] of String %}
       {% for block in 0...block_count %}
-        {% group_lines = group_lines + "  movdqa %xmm11, %xmm#{block}\n  lea #{block}(%rdx), %eax\n  bswap %eax\n  pinsrd $$3, %eax, %xmm#{block}\n  pxor %xmm12, %xmm#{block}\n" %}
+        {% group_lines << "  movdqa %xmm11, %xmm#{block}\n  lea #{block}(%rdx), %eax\n  bswap %eax\n  pinsrd $$3, %eax, %xmm#{block}\n  pxor %xmm12, %xmm#{block}\n" %}
       {% end %}
-      {% group_lines = group_lines + "  add $$#{block_count}, %edx\n" %}
+      {% group_lines << "  add $$#{block_count}, %edx\n" %}
       {% for round in 1...round_count %}
-        {% group_lines = group_lines + "  movdqu #{round * 16}(%r8), %xmm8\n" %}
+        {% group_lines << "  movdqu #{round * 16}(%r8), %xmm8\n" %}
         {% for block in 0...block_count %}
-          {% group_lines = group_lines + "  aesenc %xmm8, %xmm#{block}\n" %}
+          {% group_lines << "  aesenc %xmm8, %xmm#{block}\n" %}
         {% end %}
       {% end %}
       {% for block in 0...block_count %}
-        {% group_lines = group_lines + "  movdqu #{block * 16}(%r10), %xmm9\n  pxor %xmm10, %xmm9\n  aesenclast %xmm9, %xmm#{block}\n  movdqu %xmm#{block}, #{block * 16}(%r11)\n" %}
+        {% group_lines << "  movdqu #{block * 16}(%r10), %xmm9\n  pxor %xmm10, %xmm9\n  aesenclast %xmm9, %xmm#{block}\n  movdqu %xmm#{block}, #{block * 16}(%r11)\n" %}
       {% end %}
-      {% group_lines = group_lines + "  add $$#{block_count * 16}, %r10\n  add $$#{block_count * 16}, %r11\n" %}
+      {% group_lines << "  add $$#{block_count * 16}, %r10\n  add $$#{block_count * 16}, %r11\n" %}
+      {% group_lines = group_lines.join("") %}
       {% if is_pipelined %}
-        {% template = template + "1:\n" + group_lines + group_lines + "  dec %rcx\n  jnz 1b\n" + group_lines %}
+        {% template << "1:\n" + group_lines + group_lines + "  dec %rcx\n  jnz 1b\n" + group_lines %}
       {% else %}
-        {% template = template + "1:\n" + group_lines + "  dec %rcx\n  jnz 1b\n" %}
+        {% template << "1:\n" + group_lines + "  dec %rcx\n  jnz 1b\n" %}
       {% end %}
-      {% template = template + "  bswap %edx\n  mov %edx, 12(%r9)\n" %}
-      asm({{ template }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
+      {% template << "  bswap %edx\n  mov %edx, 12(%r9)\n" %}
+      asm({{ template.join("") }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
         : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "memory", "flags")
@@ -437,7 +438,7 @@ module Crystal::Beryl::Crypto
       {% exclusive_or = register_bitsize == 512 ? "vpxord" : "vpxor" %}
       {% move = register_bitsize == 512 ? "vmovdqu64" : "vmovdqu" %}
       {% step_offset = register_bitsize == 512 ? 96 : 112 %}
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
   lea 8f(%rip), %rax
   #{broadcast.id} 16(%rax), %#{vector.id}13
   #{broadcast.id} (%r9), %#{vector.id}11
@@ -447,27 +448,27 @@ module Crystal::Beryl::Crypto
   #{broadcast.id} (%r8), %#{vector.id}14
   #{broadcast.id} #{round_count * 16}(%r8), %#{vector.id}10
 1:
-" %}
+"] %}
       {% for register in 0...registers_per_group %}
-        {% template = template + "  vpshufb %#{vector.id}13, %#{vector.id}11, %#{vector.id}#{register}
+        {% template << "  vpshufb %#{vector.id}13, %#{vector.id}11, %#{vector.id}#{register}
   vpaddd %#{vector.id}12, %#{vector.id}11, %#{vector.id}11
   #{exclusive_or.id} %#{vector.id}14, %#{vector.id}#{register}, %#{vector.id}#{register}
 " %}
       {% end %}
       {% for round in 1...round_count %}
-        {% template = template + "  #{broadcast.id} #{round * 16}(%r8), %#{vector.id}8\n" %}
+        {% template << "  #{broadcast.id} #{round * 16}(%r8), %#{vector.id}8\n" %}
         {% for register in 0...registers_per_group %}
-          {% template = template + "  vaesenc %#{vector.id}8, %#{vector.id}#{register}, %#{vector.id}#{register}\n" %}
+          {% template << "  vaesenc %#{vector.id}8, %#{vector.id}#{register}, %#{vector.id}#{register}\n" %}
         {% end %}
       {% end %}
       {% for register in 0...registers_per_group %}
-        {% template = template + "  #{move.id} #{register * register_bytesize}(%r10), %#{vector.id}9
+        {% template << "  #{move.id} #{register * register_bytesize}(%r10), %#{vector.id}9
   #{exclusive_or.id} %#{vector.id}10, %#{vector.id}9, %#{vector.id}9
   vaesenclast %#{vector.id}9, %#{vector.id}#{register}, %#{vector.id}#{register}
   #{move.id} %#{vector.id}#{register}, #{register * register_bytesize}(%r11)
 " %}
       {% end %}
-      {% template = template + "  add $$#{registers_per_group * register_bytesize}, %r10
+      {% template << "  add $$#{registers_per_group * register_bytesize}, %r10
   add $$#{registers_per_group * register_bytesize}, %r11
   dec %rcx
   jnz 1b
@@ -475,7 +476,7 @@ module Crystal::Beryl::Crypto
   vmovdqu %xmm11, (%r9)
   vzeroupper
 " + ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_CONSTANT_LINES %}
-      asm({{ template }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
+      asm({{ template.join("") }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
         : "rax", "rcx", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "memory", "flags")
@@ -523,17 +524,17 @@ module Crystal::Beryl::Crypto
     # up exist only in the EVEX encoding, so that side writes `vpxorq` and
     # `vmovdqu64`.
     macro encrypt_counter_blocks_and_hash_with_vector_aes(round_keys, counter_block, input, output, group_count, round_count, accumulator, hash_key_powers, is_hashing_input = false, is_counter_aligned = false)
-      {% template = "  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
+      {% template = ["  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx
   vbroadcasti32x4 8f+16(%rip), %zmm13
   vbroadcasti32x4 ($1), %zmm11
   vpshufb %zmm13, %zmm11, %zmm11
-" %}
+"] %}
       {% if is_counter_aligned %}
-        {% template = template + "  vbroadcasti32x4 7f+512(%rip), %zmm12\n" %}
+        {% template << "  vbroadcasti32x4 7f+512(%rip), %zmm12\n" %}
       {% else %}
-        {% template = template + "  vpaddd 8f+32(%rip), %zmm11, %zmm11\n  vbroadcasti32x4 8f+96(%rip), %zmm12\n" %}
+        {% template << "  vpaddd 8f+32(%rip), %zmm11, %zmm11\n  vbroadcasti32x4 8f+96(%rip), %zmm12\n" %}
       {% end %}
-      {% template = template + "
+      {% template << "
   vbroadcasti32x4 ($0), %zmm14
   vbroadcasti32x4 #{round_count * 16}($0), %zmm10
   vbroadcasti32x4 8f(%rip), %zmm15
@@ -541,13 +542,13 @@ module Crystal::Beryl::Crypto
 1:
 " %}
       {% if is_counter_aligned %}
-        {% template = template + "  vpshufb %zmm13, %zmm11, %zmm9\n  vpxord %zmm14, %zmm9, %zmm9\n  vpaddd %zmm12, %zmm11, %zmm11\n" %}
+        {% template << "  vpshufb %zmm13, %zmm11, %zmm9\n  vpxord %zmm14, %zmm9, %zmm9\n  vpaddd %zmm12, %zmm11, %zmm11\n" %}
         {% for register in 0...8 %}
-          {% template = template + "  vpxord 7f+#{register * 64}(%rip), %zmm9, %zmm#{register}\n" %}
+          {% template << "  vpxord 7f+#{register * 64}(%rip), %zmm9, %zmm#{register}\n" %}
         {% end %}
       {% else %}
         {% for register in 0...8 %}
-          {% template = template + "  vpshufb %zmm13, %zmm11, %zmm#{register}
+          {% template << "  vpshufb %zmm13, %zmm11, %zmm#{register}
   vpaddd %zmm12, %zmm11, %zmm11
   vpxord %zmm14, %zmm#{register}, %zmm#{register}
 " %}
@@ -577,24 +578,24 @@ module Crystal::Beryl::Crypto
       {% reduction_lines = ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_LANE_REDUCTION_LINES.gsub(/@X3\(@T, @LO, @MI\)/, "  vpternlogq $$0x96, %zmm16, %zmm22, %zmm24\n").gsub(/@X3\(@T, @MI, @HI\)/, "  vpternlogq $$0x96, %zmm16, %zmm24, %zmm23\n").gsub(/@C/, "8f+128(%rip)").gsub(/@LO/, "%zmm22").gsub(/@MI/, "%zmm24").gsub(/@HI/, "%zmm23").gsub(/@T/, "%zmm16") +
                            "  vextracti64x4 $$1, %zmm23, %ymm16\n  vpxorq %ymm16, %ymm23, %ymm23\n  vextracti32x4 $$1, %ymm23, %xmm16\n  vpxorq %xmm16, %xmm23, %xmm25\n" %}
       {% for round in 1...round_count %}
-        {% template = template + "  vbroadcasti32x4 #{round * 16}($0), %zmm8\n" %}
+        {% template << "  vbroadcasti32x4 #{round * 16}($0), %zmm8\n" %}
         {% for register in 0...8 %}
-          {% template = template + "  vaesenc %zmm8, %zmm#{register}, %zmm#{register}\n" %}
+          {% template << "  vaesenc %zmm8, %zmm#{register}, %zmm#{register}\n" %}
         {% end %}
         {% for chunk in 0..8 %}
           {% if round == 1 + chunk * (round_count - 2) // 8 %}
-            {% template = template + (chunk < 8 ? list_of_hash_lines[chunk] : reduction_lines) %}
+            {% template << (chunk < 8 ? list_of_hash_lines[chunk] : reduction_lines) %}
           {% end %}
         {% end %}
       {% end %}
       {% for register in 0...8 %}
-        {% template = template + "  vmovdqu64 #{register * 64}(%r10), %zmm9
+        {% template << "  vmovdqu64 #{register * 64}(%r10), %zmm9
   vpxord %zmm10, %zmm9, %zmm9
   vaesenclast %zmm9, %zmm#{register}, %zmm#{register}
   vmovdqu64 %zmm#{register}, #{register * 64}(%r11)
 " %}
       {% end %}
-      {% template = template + "  add $$512, %r10
+      {% template << "  add $$512, %r10
   add $$512, %r11
   dec %rcx
   jnz 1b
@@ -604,9 +605,9 @@ module Crystal::Beryl::Crypto
   vzeroupper
 " + ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_CONSTANT_LINES %}
       {% if is_counter_aligned %}
-        {% template = template + ::Crystal::Beryl::Crypto::X8664CipherInstructions::ALIGNED_COUNTER_CONSTANT_LINES %}
+        {% template << ::Crystal::Beryl::Crypto::X8664CipherInstructions::ALIGNED_COUNTER_CONSTANT_LINES %}
       {% end %}
-      asm({{ template }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}),
+      asm({{ template.join("") }} :: "r"({{ round_keys }}), "r"({{ counter_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}),
         "r"({{ accumulator }}), "r"({{ hash_key_powers }})
         : "rcx", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
@@ -649,25 +650,25 @@ module Crystal::Beryl::Crypto
       {% broadcast = register_bitsize == 512 ? "vbroadcasti32x4" : "vbroadcasti128" %}
       {% exclusive_or = register_bitsize == 512 ? "vpxord" : "vpxor" %}
       {% move = register_bitsize == 512 ? "vmovdqu64" : "vmovdqu" %}
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11
   lea 8f(%rip), %rax
   #{broadcast.id} (%rax), %#{vector.id}15
   vmovdqu (%r8), %xmm14
-" %}
+"] %}
       {% joined = is_grouped ? "14" : "10" %}
-      {% register_lines = "" %}
+      {% register_lines = [] of String %}
       {% for position in 0...registers_per_group %}
         {% register = (position + 1) % registers_per_group %}
-        {% register_lines = register_lines + "  #{move.id} #{register * register_bytesize}(%r10), %#{vector.id}0
+        {% register_lines << "  #{move.id} #{register * register_bytesize}(%r10), %#{vector.id}0
   vpshufb %#{vector.id}15, %#{vector.id}0, %#{vector.id}0
 " %}
         {% if register == 0 %}
-          {% register_lines = register_lines + "  #{exclusive_or.id} %#{vector.id}#{joined.id}, %#{vector.id}0, %#{vector.id}0\n" %}
+          {% register_lines << "  #{exclusive_or.id} %#{vector.id}#{joined.id}, %#{vector.id}0, %#{vector.id}0\n" %}
           {% if !is_grouped %}
-            {% register_lines = register_lines + "  vpxor %xmm10, %xmm10, %xmm10\n" %}
+            {% register_lines << "  vpxor %xmm10, %xmm10, %xmm10\n" %}
           {% end %}
         {% end %}
-        {% register_lines = register_lines + "  #{move.id} #{register * register_bytesize}(%r9), %#{vector.id}1
+        {% register_lines << "  #{move.id} #{register * register_bytesize}(%r9), %#{vector.id}1
   vpclmulqdq $$0x00, %#{vector.id}1, %#{vector.id}0, %#{vector.id}2
   vpclmulqdq $$0x11, %#{vector.id}1, %#{vector.id}0, %#{vector.id}3
   vpclmulqdq $$0x01, %#{vector.id}1, %#{vector.id}0, %#{vector.id}4
@@ -676,11 +677,12 @@ module Crystal::Beryl::Crypto
   #{exclusive_or.id} %#{vector.id}3, %#{vector.id}12, %#{vector.id}12
 " %}
         {% if register_bitsize == 512 %}
-          {% register_lines = register_lines + "  vpternlogq $$0x96, %zmm5, %zmm4, %zmm13\n" %}
+          {% register_lines << "  vpternlogq $$0x96, %zmm5, %zmm4, %zmm13\n" %}
         {% else %}
-          {% register_lines = register_lines + "  vpxor %ymm4, %ymm13, %ymm13\n  vpxor %ymm5, %ymm13, %ymm13\n" %}
+          {% register_lines << "  vpxor %ymm4, %ymm13, %ymm13\n  vpxor %ymm5, %ymm13, %ymm13\n" %}
         {% end %}
       {% end %}
+      {% register_lines = register_lines.join("") %}
       {% three_way = register_bitsize == 512 ? "  vpternlogq $$0x96, @A, @B, @D\n" : "  vpxor @A, @D, @D\n  vpxor @B, @D, @D\n" %}
       {% folding_lines = ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_LANE_REDUCTION_LINES.gsub(/@X3\(@T, @LO, @MI\)/, three_way.gsub(/@A/, "@T").gsub(/@B/, "@LO").gsub(/@D/, "@MI")).gsub(/@X3\(@T, @MI, @HI\)/, three_way.gsub(/@A/, "@T").gsub(/@B/, "@MI").gsub(/@D/, "@HI")).gsub(/@C/, "128(%rax)").gsub(/@LO/, "%#{vector.id}11").gsub(/@MI/, "%#{vector.id}13").gsub(/@HI/, "%#{vector.id}12").gsub(/@T/, "%#{vector.id}2") %}
       {% if register_bitsize == 512 %}
@@ -689,12 +691,12 @@ module Crystal::Beryl::Crypto
       {% folding_lines = folding_lines + "  vextracti128 $$1, %ymm12, %xmm2\n  vpxor %xmm2, %xmm12, %xmm14\n" %}
       {% zeroing_lines = "  vpxor %xmm11, %xmm11, %xmm11\n  vpxor %xmm12, %xmm12, %xmm12\n  vpxor %xmm13, %xmm13, %xmm13\n" %}
       {% if is_grouped %}
-        {% template = template + "1:\n" + zeroing_lines + register_lines + folding_lines + "  add $$512, %r10\n  dec %r11\n  jnz 1b\n" %}
+        {% template << "1:\n" + zeroing_lines + register_lines + folding_lines + "  add $$512, %r10\n  dec %r11\n  jnz 1b\n" %}
       {% else %}
-        {% template = template + zeroing_lines + "  vmovdqa %xmm14, %xmm10\n1:\n" + register_lines + "  add $$#{register_bytesize}, %r10\n  add $$#{register_bytesize}, %r9\n  dec %r11\n  jnz 1b\n" + folding_lines %}
+        {% template << zeroing_lines + "  vmovdqa %xmm14, %xmm10\n1:\n" + register_lines + "  add $$#{register_bytesize}, %r10\n  add $$#{register_bytesize}, %r9\n  dec %r11\n  jnz 1b\n" + folding_lines %}
       {% end %}
-      {% template = template + "  vmovdqu %xmm14, (%r8)\n  vzeroupper\n" + ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_CONSTANT_LINES %}
-      asm({{ template }} :: "r"({{ accumulator }}), "r"({{ first_hash_key_power }}), "r"({{ input }}), "r"({{ group_count }})
+      {% template << "  vmovdqu %xmm14, (%r8)\n  vzeroupper\n" + ::Crystal::Beryl::Crypto::X8664CipherInstructions::VECTOR_CONSTANT_LINES %}
+      asm({{ template.join("") }} :: "r"({{ accumulator }}), "r"({{ first_hash_key_power }}), "r"({{ input }}), "r"({{ group_count }})
         : "rax", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "flags")
     end
@@ -704,15 +706,15 @@ module Crystal::Beryl::Crypto
     # encryption round keys at *round_keys*: the last key first, the middle
     # keys through `aesimc`, the first key last. No loop.
     macro prepare_decryption_round_keys(round_keys, decryption_round_keys, round_count)
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n" %}
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n"] %}
       {% for index in 0..round_count %}
-        {% template = template + "  movdqu #{(round_count - index) * 16}(%r8), %xmm0\n" %}
+        {% template << "  movdqu #{(round_count - index) * 16}(%r8), %xmm0\n" %}
         {% if index > 0 && index < round_count %}
-          {% template = template + "  aesimc %xmm0, %xmm0\n" %}
+          {% template << "  aesimc %xmm0, %xmm0\n" %}
         {% end %}
-        {% template = template + "  movdqu %xmm0, #{index * 16}(%r9)\n" %}
+        {% template << "  movdqu %xmm0, #{index * 16}(%r9)\n" %}
       {% end %}
-      asm({{ template }} :: "r"({{ round_keys }}), "r"({{ decryption_round_keys }}) : "r8", "r9", "xmm0", "memory")
+      asm({{ template.join("") }} :: "r"({{ round_keys }}), "r"({{ decryption_round_keys }}) : "r8", "r9", "xmm0", "memory")
     end
 
     # CBC encryption (SP 800-38A §6.2) of *block_count* blocks (at least 1),
@@ -725,15 +727,15 @@ module Crystal::Beryl::Crypto
     # round key, xmm2 to xmm15 the other round keys, kept in registers since
     # every block needs them all.
     macro encrypt_chained_blocks(round_keys, chaining_block, input, output, block_count, round_count)
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  movdqu (%r9), %xmm0\n" %}
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  movdqu (%r9), %xmm0\n"] %}
       {% for round in 1..round_count %}
-        {% template = template + "  movdqu #{round * 16}(%r8), %xmm#{round + 1}\n" %}
+        {% template << "  movdqu #{round * 16}(%r8), %xmm#{round + 1}\n" %}
       {% end %}
-      {% template = template + "1:\n  movdqu (%r10), %xmm1\n  pxor %xmm1, %xmm0\n  movdqu (%r8), %xmm1\n  pxor %xmm1, %xmm0\n" %}
+      {% template << "1:\n  movdqu (%r10), %xmm1\n  pxor %xmm1, %xmm0\n  movdqu (%r8), %xmm1\n  pxor %xmm1, %xmm0\n" %}
       {% for round in 1...round_count %}
-        {% template = template + "  aesenc %xmm#{round + 1}, %xmm0\n" %}
+        {% template << "  aesenc %xmm#{round + 1}, %xmm0\n" %}
       {% end %}
-      {% template = template + "  aesenclast %xmm#{round_count + 1}, %xmm0
+      {% template << "  aesenclast %xmm#{round_count + 1}, %xmm0
   movdqu %xmm0, (%r11)
   add $$16, %r10
   add $$16, %r11
@@ -741,7 +743,7 @@ module Crystal::Beryl::Crypto
   jnz 1b
   movdqu %xmm0, (%r9)
 " %}
-      asm({{ template }} :: "r"({{ round_keys }}), "r"({{ chaining_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ block_count }})
+      asm({{ template.join("") }} :: "r"({{ round_keys }}), "r"({{ chaining_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ block_count }})
         : "rcx", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "flags")
@@ -759,31 +761,31 @@ module Crystal::Beryl::Crypto
     # groups left; xmm0 to xmm7 the blocks, xmm8 a round key, xmm9 a
     # ciphertext block, xmm10 the chain.
     macro decrypt_chained_blocks(decryption_round_keys, chaining_block, input, output, group_count, round_count, blocks_per_group)
-      {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  movdqu (%r9), %xmm10\n1:\n  movdqu (%r8), %xmm8\n" %}
+      {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  movdqu (%r9), %xmm10\n1:\n  movdqu (%r8), %xmm8\n"] %}
       {% for block in 0...blocks_per_group %}
-        {% template = template + "  movdqu #{block * 16}(%r10), %xmm#{block}\n  pxor %xmm8, %xmm#{block}\n" %}
+        {% template << "  movdqu #{block * 16}(%r10), %xmm#{block}\n  pxor %xmm8, %xmm#{block}\n" %}
       {% end %}
       {% for round in 1...round_count %}
-        {% template = template + "  movdqu #{round * 16}(%r8), %xmm8\n" %}
+        {% template << "  movdqu #{round * 16}(%r8), %xmm8\n" %}
         {% for block in 0...blocks_per_group %}
-          {% template = template + "  aesdec %xmm8, %xmm#{block}\n" %}
+          {% template << "  aesdec %xmm8, %xmm#{block}\n" %}
         {% end %}
       {% end %}
-      {% template = template + "  movdqu #{round_count * 16}(%r8), %xmm8\n" %}
+      {% template << "  movdqu #{round_count * 16}(%r8), %xmm8\n" %}
       {% for block in 0...blocks_per_group %}
-        {% template = template + "  aesdeclast %xmm8, %xmm#{block}\n" %}
+        {% template << "  aesdeclast %xmm8, %xmm#{block}\n" %}
         {% if block == 0 %}
-          {% template = template + "  pxor %xmm10, %xmm0\n" %}
+          {% template << "  pxor %xmm10, %xmm0\n" %}
         {% else %}
-          {% template = template + "  movdqu #{(block - 1) * 16}(%r10), %xmm9\n  pxor %xmm9, %xmm#{block}\n" %}
+          {% template << "  movdqu #{(block - 1) * 16}(%r10), %xmm9\n  pxor %xmm9, %xmm#{block}\n" %}
         {% end %}
       {% end %}
-      {% template = template + "  movdqu #{(blocks_per_group - 1) * 16}(%r10), %xmm10\n" %}
+      {% template << "  movdqu #{(blocks_per_group - 1) * 16}(%r10), %xmm10\n" %}
       {% for block in 0...blocks_per_group %}
-        {% template = template + "  movdqu %xmm#{block}, #{block * 16}(%r11)\n" %}
+        {% template << "  movdqu %xmm#{block}, #{block * 16}(%r11)\n" %}
       {% end %}
-      {% template = template + "  add $$#{blocks_per_group * 16}, %r10\n  add $$#{blocks_per_group * 16}, %r11\n  dec %rcx\n  jnz 1b\n  movdqu %xmm10, (%r9)\n" %}
-      asm({{ template }} :: "r"({{ decryption_round_keys }}), "r"({{ chaining_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
+      {% template << "  add $$#{blocks_per_group * 16}, %r10\n  add $$#{blocks_per_group * 16}, %r11\n  dec %rcx\n  jnz 1b\n  movdqu %xmm10, (%r9)\n" %}
+      asm({{ template.join("") }} :: "r"({{ decryption_round_keys }}), "r"({{ chaining_block }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
         : "rcx", "r8", "r9", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
     end
@@ -813,63 +815,63 @@ module Crystal::Beryl::Crypto
     # rows of the three blocks, xmm12 and xmm13 scratch, xmm14 and xmm15 the
     # masks of the rotations by 16 and 8.
     macro xor_chacha20_keystream(state, input, output, group_count)
-      {% template = "  mov $0, %r8\n  mov $1, %r10\n  mov $2, %r11\n  mov $3, %rcx
+      {% template = ["  mov $0, %r8\n  mov $1, %r10\n  mov $2, %r11\n  mov $3, %rcx
   lea 8f(%rip), %rax
   movdqu (%rax), %xmm14
   movdqu 16(%rax), %xmm15
   mov 48(%r8), %edx
 1:
-" %}
+"] %}
       {% for block in 0...3 %}
         {% for row in 0...4 %}
-          {% template = template + "  movdqu #{row * 16}(%r8), %xmm#{block * 4 + row}\n" %}
+          {% template << "  movdqu #{row * 16}(%r8), %xmm#{block * 4 + row}\n" %}
         {% end %}
-        {% template = template + "  lea #{block}(%rdx), %eax\n  pinsrd $$0, %eax, %xmm#{block * 4 + 3}\n" %}
+        {% template << "  lea #{block}(%rdx), %eax\n  pinsrd $$0, %eax, %xmm#{block * 4 + 3}\n" %}
       {% end %}
       {% for double_round in 0...10 %}
         {% for half in 0...2 %}
           {% for step in [[0, 1, 3, 16], [2, 3, 1, 12], [0, 1, 3, 8], [2, 3, 1, 7]] %}
             {% for block in 0...3 %}
-              {% template = template + "  paddd %xmm#{block * 4 + step[1]}, %xmm#{block * 4 + step[0]}\n" %}
+              {% template << "  paddd %xmm#{block * 4 + step[1]}, %xmm#{block * 4 + step[0]}\n" %}
             {% end %}
             {% for block in 0...3 %}
-              {% template = template + "  pxor %xmm#{block * 4 + step[0]}, %xmm#{block * 4 + step[2]}\n" %}
+              {% template << "  pxor %xmm#{block * 4 + step[0]}, %xmm#{block * 4 + step[2]}\n" %}
             {% end %}
             {% for block in 0...3 %}
               {% target = "%xmm#{block * 4 + step[2]}" %}
               {% if step[3] == 16 %}
-                {% template = template + "  pshufb %xmm14, #{target.id}\n" %}
+                {% template << "  pshufb %xmm14, #{target.id}\n" %}
               {% elsif step[3] == 8 %}
-                {% template = template + "  pshufb %xmm15, #{target.id}\n" %}
+                {% template << "  pshufb %xmm15, #{target.id}\n" %}
               {% else %}
                 {% scratch = "%xmm#{12 + block % 2}" %}
-                {% template = template + "  movdqa #{target.id}, #{scratch.id}\n  pslld $$#{step[3]}, #{target.id}\n  psrld $$#{32 - step[3]}, #{scratch.id}\n  por #{scratch.id}, #{target.id}\n" %}
+                {% template << "  movdqa #{target.id}, #{scratch.id}\n  pslld $$#{step[3]}, #{target.id}\n  psrld $$#{32 - step[3]}, #{scratch.id}\n  por #{scratch.id}, #{target.id}\n" %}
               {% end %}
             {% end %}
           {% end %}
           {% for block in 0...3 %}
             {% if half == 0 %}
-              {% template = template + "  pshufd $$0x39, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x93, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
+              {% template << "  pshufd $$0x39, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x93, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
             {% else %}
-              {% template = template + "  pshufd $$0x93, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x39, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
+              {% template << "  pshufd $$0x93, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x39, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
             {% end %}
           {% end %}
         {% end %}
       {% end %}
       {% for block in 0...3 %}
         {% for row in 0...4 %}
-          {% template = template + "  movdqu #{row * 16}(%r8), %xmm12\n" %}
+          {% template << "  movdqu #{row * 16}(%r8), %xmm12\n" %}
           {% if row == 3 %}
-            {% template = template + "  lea #{block}(%rdx), %eax\n  pinsrd $$0, %eax, %xmm12\n" %}
+            {% template << "  lea #{block}(%rdx), %eax\n  pinsrd $$0, %eax, %xmm12\n" %}
           {% end %}
-          {% template = template + "  paddd %xmm12, %xmm#{block * 4 + row}
+          {% template << "  paddd %xmm12, %xmm#{block * 4 + row}
   movdqu #{block * 64 + row * 16}(%r10), %xmm13
   pxor %xmm13, %xmm#{block * 4 + row}
   movdqu %xmm#{block * 4 + row}, #{block * 64 + row * 16}(%r11)
 " %}
         {% end %}
       {% end %}
-      {% template = template + "  add $$3, %edx\n  add $$192, %r10\n  add $$192, %r11\n  dec %rcx\n  jnz 1b\n  mov %edx, 48(%r8)
+      {% template << "  add $$3, %edx\n  add $$192, %r10\n  add $$192, %r11\n  dec %rcx\n  jnz 1b\n  mov %edx, 48(%r8)
   jmp 9f
   .p2align 4
 8:
@@ -879,7 +881,7 @@ module Crystal::Beryl::Crypto
   .quad 0x0e0d0c0f0a09080b
 9:
 " %}
-      asm({{ template }} :: "r"({{ state }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
+      asm({{ template.join("") }} :: "r"({{ state }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }})
         : "rax", "rcx", "rdx", "r8", "r10", "r11",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "flags")
@@ -921,20 +923,20 @@ module Crystal::Beryl::Crypto
         {% word_operands = (0...16).map { |word| "#{256 + word * 4}($0)" } %}
         {% scratch_base = "($0)" %}
         {% counter = "%r12d" %}
-        {% template = "  mov $1, %rcx\n  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 304($0), %r12d\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15\n1:\n" %}
+        {% template = ["  mov $1, %rcx\n  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 304($0), %r12d\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15\n1:\n"] %}
       {% else %}
         {% word_operands = (0...16).map { |word| "#{word * 4}(%r8)" } %}
         {% scratch_base = "(%r9)" %}
         {% counter = "%edx" %}
-        {% template = "  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  mov 48(%r8), %edx\n1:\n" %}
+        {% template = ["  mov $0, %r8\n  mov $1, %r9\n  mov $2, %r10\n  mov $3, %r11\n  mov $4, %rcx\n  mov 48(%r8), %edx\n1:\n"] %}
       {% end %}
       {% for word in 0...16 %}
         {% if word == 12 %}
-          {% template = template + "  vmovd #{counter.id}, %xmm12\n  vpbroadcastd %xmm12, %ymm12\n  vpaddd 6f(%rip), %ymm12, %ymm12\n" %}
+          {% template << "  vmovd #{counter.id}, %xmm12\n  vpbroadcastd %xmm12, %ymm12\n  vpaddd 6f(%rip), %ymm12, %ymm12\n" %}
         {% elsif word == 10 || word == 11 %}
-          {% template = template + "  vpbroadcastd #{word_operands[word].id}, %ymm10\n  vmovdqu %ymm10, #{(word - 8) * 32}#{scratch_base.id}\n" %}
+          {% template << "  vpbroadcastd #{word_operands[word].id}, %ymm10\n  vmovdqu %ymm10, #{(word - 8) * 32}#{scratch_base.id}\n" %}
         {% else %}
-          {% template = template + "  vpbroadcastd #{word_operands[word].id}, %ymm#{word}\n" %}
+          {% template << "  vpbroadcastd #{word_operands[word].id}, %ymm#{word}\n" %}
         {% end %}
       {% end %}
       # Each pair lists two quarter rounds as the registers of their a, b, c
@@ -942,38 +944,40 @@ module Crystal::Beryl::Crypto
       # other two.
       {% swap_to_high = "  vmovdqu %ymm8, #{scratch_base.id}\n  vmovdqu %ymm9, 32#{scratch_base.id}\n  vmovdqu 64#{scratch_base.id}, %ymm8\n  vmovdqu 96#{scratch_base.id}, %ymm9\n" %}
       {% swap_to_low = "  vmovdqu %ymm8, 64#{scratch_base.id}\n  vmovdqu %ymm9, 96#{scratch_base.id}\n  vmovdqu #{scratch_base.id}, %ymm8\n  vmovdqu 32#{scratch_base.id}, %ymm9\n" %}
-      {% double_round = "" %}
+      {% double_round = [] of String %}
       {% for pair in [[[0, 4, 8, 12], [1, 5, 9, 13]], "high", [[2, 6, 8, 14], [3, 7, 9, 15]], [[0, 5, 8, 15], [1, 6, 9, 12]], "low", [[2, 7, 8, 13], [3, 4, 9, 14]]] %}
         {% if pair == "high" %}
-          {% double_round = double_round + swap_to_high %}
+          {% double_round << swap_to_high %}
         {% elsif pair == "low" %}
-          {% double_round = double_round + swap_to_low %}
+          {% double_round << swap_to_low %}
         {% else %}
           {% for step in [[0, 1, 3, 16], [2, 3, 1, 12], [0, 1, 3, 8], [2, 3, 1, 7]] %}
             {% for quarter in pair %}
-              {% double_round = double_round + "  vpaddd %ymm#{quarter[step[1]]}, %ymm#{quarter[step[0]]}, %ymm#{quarter[step[0]]}\n" %}
+              {% double_round << "  vpaddd %ymm#{quarter[step[1]]}, %ymm#{quarter[step[0]]}, %ymm#{quarter[step[0]]}\n" %}
             {% end %}
             {% for quarter in pair %}
-              {% double_round = double_round + "  vpxor %ymm#{quarter[step[0]]}, %ymm#{quarter[step[2]]}, %ymm#{quarter[step[2]]}\n" %}
+              {% double_round << "  vpxor %ymm#{quarter[step[0]]}, %ymm#{quarter[step[2]]}, %ymm#{quarter[step[2]]}\n" %}
             {% end %}
             {% for quarter, position in pair %}
               {% target = "%ymm#{quarter[step[2]]}" %}
               {% if step[3] == 16 %}
-                {% double_round = double_round + "  vpshufb 8f(%rip), #{target.id}, #{target.id}\n" %}
+                {% double_round << "  vpshufb 8f(%rip), #{target.id}, #{target.id}\n" %}
               {% elsif step[3] == 8 %}
-                {% double_round = double_round + "  vpshufb 7f(%rip), #{target.id}, #{target.id}\n" %}
+                {% double_round << "  vpshufb 7f(%rip), #{target.id}, #{target.id}\n" %}
               {% else %}
                 {% spare = "%ymm#{10 + position}" %}
-                {% double_round = double_round + "  vpsrld $$#{32 - step[3]}, #{target.id}, #{spare.id}\n  vpslld $$#{step[3]}, #{target.id}, #{target.id}\n  vpor #{spare.id}, #{target.id}, #{target.id}\n" %}
+                {% double_round << "  vpsrld $$#{32 - step[3]}, #{target.id}, #{spare.id}\n  vpslld $$#{step[3]}, #{target.id}, #{target.id}\n  vpor #{spare.id}, #{target.id}, #{target.id}\n" %}
               {% end %}
             {% end %}
           {% end %}
         {% end %}
       {% end %}
-      {% rounds = "" %}
+      {% double_round = double_round.join("") %}
+      {% rounds = [] of String %}
       {% for index in 0...10 %}
-        {% rounds = rounds + double_round %}
+        {% rounds << double_round %}
       {% end %}
+      {% rounds = rounds.join("") %}
       # Absorbing, the Poly1305 blocks of the pass are spread evenly through
       # the rounds, but for those of the bytes this pass writes itself,
       # which follow its stores.
@@ -996,40 +1000,41 @@ module Crystal::Beryl::Crypto
             {% list_of_poly1305_lines = list_of_poly1305_lines + lines.split("\n").reject { |line| line.empty? } %}
           {% end %}
         {% end %}
-        {% rounds = "" %}
+        {% rounds = [] of String %}
         {% emitted = 0 %}
         {% for line, index in list_of_round_lines %}
-          {% rounds = rounds + line + "\n" %}
+          {% rounds << line + "\n" %}
           {% target = ((index + 1) * list_of_poly1305_lines.size) // list_of_round_lines.size %}
           {% if target > emitted %}
             {% for poly1305_line in list_of_poly1305_lines[emitted...target] %}
-              {% rounds = rounds + poly1305_line + "\n" %}
+              {% rounds << poly1305_line + "\n" %}
             {% end %}
             {% emitted = target %}
           {% end %}
         {% end %}
+        {% rounds = rounds.join("") %}
       {% end %}
-      {% template = template + rounds %}
+      {% template << rounds %}
       # Words 8 and 9 are in registers again: words 8 to 15 go to scratch,
       # and the two halves of the words are added to the state, transposed
       # and XORed into the message one after the other.
       {% for register in [8, 9, 12, 13, 14, 15] %}
-        {% template = template + "  vmovdqu %ymm#{register}, #{(register - 8) * 32}#{scratch_base.id}\n" %}
+        {% template << "  vmovdqu %ymm#{register}, #{(register - 8) * 32}#{scratch_base.id}\n" %}
       {% end %}
       {% for half in 0...2 %}
         {% if half == 1 %}
           {% for register in 0...8 %}
-            {% template = template + "  vmovdqu #{register * 32}#{scratch_base.id}, %ymm#{register}\n" %}
+            {% template << "  vmovdqu #{register * 32}#{scratch_base.id}, %ymm#{register}\n" %}
           {% end %}
         {% end %}
         {% for register in 0...8 %}
           {% word = half * 8 + register %}
           {% if word == 12 %}
-            {% template = template + "  vmovd #{counter.id}, %xmm8\n  vpbroadcastd %xmm8, %ymm8\n  vpaddd 6f(%rip), %ymm8, %ymm8\n" %}
+            {% template << "  vmovd #{counter.id}, %xmm8\n  vpbroadcastd %xmm8, %ymm8\n  vpaddd 6f(%rip), %ymm8, %ymm8\n" %}
           {% else %}
-            {% template = template + "  vpbroadcastd #{word_operands[word].id}, %ymm8\n" %}
+            {% template << "  vpbroadcastd #{word_operands[word].id}, %ymm8\n" %}
           {% end %}
-          {% template = template + "  vpaddd %ymm8, %ymm#{register}, %ymm#{register}\n" %}
+          {% template << "  vpaddd %ymm8, %ymm#{register}, %ymm#{register}\n" %}
         {% end %}
         # Each four words transpose into four registers that hold blocks k
         # and k + 4 (k = 0 to 3) in their two halves.
@@ -1040,7 +1045,7 @@ module Crystal::Beryl::Crypto
           {% c = "%ymm#{quad * 4 + 2}" %}
           {% d = "%ymm#{quad * 4 + 3}" %}
           {% t = "%ymm#{8 + quad}" %}
-          {% template = template + "  vpunpckldq #{b.id}, #{a.id}, #{t.id}
+          {% template << "  vpunpckldq #{b.id}, #{a.id}, #{t.id}
   vpunpckhdq #{b.id}, #{a.id}, #{b.id}
   vpunpckldq #{d.id}, #{c.id}, #{a.id}
   vpunpckhdq #{d.id}, #{c.id}, #{d.id}
@@ -1054,22 +1059,22 @@ module Crystal::Beryl::Crypto
         {% for block in 0...4 %}
           {% first = list_of_block_registers[block] %}
           {% second = list_of_block_registers[4 + block] %}
-          {% template = template + "  vperm2i128 $$0x20, #{second.id}, #{first.id}, %ymm10\n  vperm2i128 $$0x31, #{second.id}, #{first.id}, %ymm11\n" %}
+          {% template << "  vperm2i128 $$0x20, #{second.id}, #{first.id}, %ymm10\n  vperm2i128 $$0x31, #{second.id}, #{first.id}, %ymm11\n" %}
           {% if shift > 0 && block == 0 %}
-            {% template = template + "  vmovdqu %ymm10, #{half * 32}(%r12)\n" %}
+            {% template << "  vmovdqu %ymm10, #{half * 32}(%r12)\n" %}
           {% else %}
-            {% template = template + "  vpxor #{block * 64 + half * 32 - shift}(%r10), %ymm10, %ymm10\n  vmovdqu %ymm10, #{block * 64 + half * 32 - shift}(%r11)\n" %}
+            {% template << "  vpxor #{block * 64 + half * 32 - shift}(%r10), %ymm10, %ymm10\n  vmovdqu %ymm10, #{block * 64 + half * 32 - shift}(%r11)\n" %}
           {% end %}
-          {% template = template + "  vpxor #{(block + 4) * 64 + half * 32 - shift}(%r10), %ymm11, %ymm11\n  vmovdqu %ymm11, #{(block + 4) * 64 + half * 32 - shift}(%r11)\n" %}
+          {% template << "  vpxor #{(block + 4) * 64 + half * 32 - shift}(%r10), %ymm11, %ymm11\n  vmovdqu %ymm11, #{(block + 4) * 64 + half * 32 - shift}(%r11)\n" %}
         {% end %}
       {% end %}
-      {% template = template + late_poly1305 + "  add $$8, #{counter.id}\n  add $$512, %r10\n  add $$512, %r11\n  dec %rcx\n  jnz 1b\n" %}
+      {% template << late_poly1305 + "  add $$8, #{counter.id}\n  add $$512, %r10\n  add $$512, %r11\n  dec %rcx\n  jnz 1b\n" %}
       {% if is_absorbing %}
-        {% template = template + "  mov %r12d, 304($0)\n  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)\n" %}
+        {% template << "  mov %r12d, 304($0)\n  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)\n" %}
       {% else %}
-        {% template = template + "  mov %edx, 48(%r8)\n" %}
+        {% template << "  mov %edx, 48(%r8)\n" %}
       {% end %}
-      {% template = template + "  vzeroupper
+      {% template << "  vzeroupper
   jmp 9f
   .p2align 5
 6:
@@ -1087,15 +1092,15 @@ module Crystal::Beryl::Crypto
 9:
 " %}
       {% if is_absorbing %}
-        asm({{ template }} :: "r"({{ state }}), "r"({{ group_count }})
+        asm({{ template.join("") }} :: "r"({{ state }}), "r"({{ group_count }})
           : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r10", "r11", "r12", "r13", "r14", "r15",
             "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9",
             "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "flags")
       {% else %}
         {% if shift > 0 %}
-          {% template = "  mov $5, %r12\n" + template %}
+          {% template = ["  mov $5, %r12\n"] + template %}
         {% end %}
-        asm({{ template }} :: "r"({{ state }}), "r"({{ scratch }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}), "r"({{ key_block || 0_u64 }})
+        asm({{ template.join("") }} :: "r"({{ state }}), "r"({{ scratch }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}), "r"({{ key_block || 0_u64 }})
           : "rcx", "rdx", "r8", "r9", "r10", "r11", "r12",
             "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9",
             "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "flags")
@@ -1192,48 +1197,49 @@ module Crystal::Beryl::Crypto
     # the counter nor the pointers move. The statement leaves two general
     # registers to the compiler for its operands.
     macro xor_chacha20_keystream_absorbing_poly1305_on_128_bit_registers(parameters, absorbed, block_count)
-      {% template = "  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 304($0), %r12d\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15
+      {% template = ["  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 304($0), %r12d\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15
   lea 8f(%rip), %r8
   movdqu (%r8), %xmm14
   movdqu 16(%r8), %xmm15
-" %}
+"] %}
       {% for block in 0...3 %}
         {% for row in 0...4 %}
-          {% template = template + "  movdqu #{256 + row * 16}($0), %xmm#{block * 4 + row}\n" %}
+          {% template << "  movdqu #{256 + row * 16}($0), %xmm#{block * 4 + row}\n" %}
         {% end %}
-        {% template = template + "  lea #{block}(%r12), %r8d\n  pinsrd $$0, %r8d, %xmm#{block * 4 + 3}\n" %}
+        {% template << "  lea #{block}(%r12), %r8d\n  pinsrd $$0, %r8d, %xmm#{block * 4 + 3}\n" %}
       {% end %}
-      {% rounds = "" %}
+      {% rounds = [] of String %}
       {% for double_round in 0...10 %}
         {% for half in 0...2 %}
           {% for step in [[0, 1, 3, 16], [2, 3, 1, 12], [0, 1, 3, 8], [2, 3, 1, 7]] %}
             {% for block in 0...3 %}
-              {% rounds = rounds + "  paddd %xmm#{block * 4 + step[1]}, %xmm#{block * 4 + step[0]}\n" %}
+              {% rounds << "  paddd %xmm#{block * 4 + step[1]}, %xmm#{block * 4 + step[0]}\n" %}
             {% end %}
             {% for block in 0...3 %}
-              {% rounds = rounds + "  pxor %xmm#{block * 4 + step[0]}, %xmm#{block * 4 + step[2]}\n" %}
+              {% rounds << "  pxor %xmm#{block * 4 + step[0]}, %xmm#{block * 4 + step[2]}\n" %}
             {% end %}
             {% for block in 0...3 %}
               {% target = "%xmm#{block * 4 + step[2]}" %}
               {% if step[3] == 16 %}
-                {% rounds = rounds + "  pshufb %xmm14, #{target.id}\n" %}
+                {% rounds << "  pshufb %xmm14, #{target.id}\n" %}
               {% elsif step[3] == 8 %}
-                {% rounds = rounds + "  pshufb %xmm15, #{target.id}\n" %}
+                {% rounds << "  pshufb %xmm15, #{target.id}\n" %}
               {% else %}
                 {% scratch = "%xmm#{12 + block % 2}" %}
-                {% rounds = rounds + "  movdqa #{target.id}, #{scratch.id}\n  pslld $$#{step[3]}, #{target.id}\n  psrld $$#{32 - step[3]}, #{scratch.id}\n  por #{scratch.id}, #{target.id}\n" %}
+                {% rounds << "  movdqa #{target.id}, #{scratch.id}\n  pslld $$#{step[3]}, #{target.id}\n  psrld $$#{32 - step[3]}, #{scratch.id}\n  por #{scratch.id}, #{target.id}\n" %}
               {% end %}
             {% end %}
           {% end %}
           {% for block in 0...3 %}
             {% if half == 0 %}
-              {% rounds = rounds + "  pshufd $$0x39, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x93, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
+              {% rounds << "  pshufd $$0x39, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x93, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
             {% else %}
-              {% rounds = rounds + "  pshufd $$0x93, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x39, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
+              {% rounds << "  pshufd $$0x93, %xmm#{block * 4 + 1}, %xmm#{block * 4 + 1}\n  pshufd $$0x4e, %xmm#{block * 4 + 2}, %xmm#{block * 4 + 2}\n  pshufd $$0x39, %xmm#{block * 4 + 3}, %xmm#{block * 4 + 3}\n" %}
             {% end %}
           {% end %}
         {% end %}
       {% end %}
+      {% rounds = rounds.join("") %}
       {% list_of_round_lines = rounds.split("\n").reject { |line| line.empty? } %}
       {% list_of_poly1305_lines = [] of String %}
       {% for block in 0...block_count %}
@@ -1242,29 +1248,29 @@ module Crystal::Beryl::Crypto
       {% end %}
       {% emitted = 0 %}
       {% for line, index in list_of_round_lines %}
-        {% template = template + line + "\n" %}
+        {% template << line + "\n" %}
         {% target = ((index + 1) * list_of_poly1305_lines.size) // list_of_round_lines.size %}
         {% if target > emitted %}
           {% for poly1305_line in list_of_poly1305_lines[emitted...target] %}
-            {% template = template + poly1305_line + "\n" %}
+            {% template << poly1305_line + "\n" %}
           {% end %}
           {% emitted = target %}
         {% end %}
       {% end %}
       {% for block in 0...3 %}
         {% for row in 0...4 %}
-          {% template = template + "  movdqu #{256 + row * 16}($0), %xmm12\n" %}
+          {% template << "  movdqu #{256 + row * 16}($0), %xmm12\n" %}
           {% if row == 3 %}
-            {% template = template + "  lea #{block}(%r12), %r8d\n  pinsrd $$0, %r8d, %xmm12\n" %}
+            {% template << "  lea #{block}(%r12), %r8d\n  pinsrd $$0, %r8d, %xmm12\n" %}
           {% end %}
-          {% template = template + "  paddd %xmm12, %xmm#{block * 4 + row}
+          {% template << "  paddd %xmm12, %xmm#{block * 4 + row}
   movdqu #{block * 64 + row * 16}(%r10), %xmm13
   pxor %xmm13, %xmm#{block * 4 + row}
   movdqu %xmm#{block * 4 + row}, #{block * 64 + row * 16}(%r11)
 " %}
         {% end %}
       {% end %}
-      {% template = template + "  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)
+      {% template << "  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)
   jmp 9f
   .p2align 4
 8:
@@ -1274,7 +1280,7 @@ module Crystal::Beryl::Crypto
   .quad 0x0e0d0c0f0a09080b
 9:
 " %}
-      asm({{ template }} :: "r"({{ parameters }}), "r"({{ absorbed }})
+      asm({{ template.join("") }} :: "r"({{ parameters }}), "r"({{ absorbed }})
         : "rax", "rbx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "r12", "r13", "r14", "r15",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
           "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "flags")
@@ -1306,33 +1312,34 @@ module Crystal::Beryl::Crypto
       {% if is_absorbing %}
         {% word_operands = (0...16).map { |word| "#{256 + word * 4}($0)" } %}
         {% counter = "304($0)" %}
-        {% template = "  mov $1, %rcx\n  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 384($0), %r12\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15\n1:\n" %}
+        {% template = ["  mov $1, %rcx\n  mov 368($0), %r10\n  mov 376($0), %r11\n  mov 384($0), %r12\n  mov 320($0), %r13\n  mov 328($0), %r14\n  mov 336($0), %r15\n1:\n"] %}
       {% else %}
         {% word_operands = (0...16).map { |word| "#{word * 4}(%r8)" } %}
         {% counter = "%edx" %}
-        {% template = "  mov $0, %r8\n  mov $1, %r10\n  mov $2, %r11\n  mov $3, %rcx\n  mov 48(%r8), %edx\n1:\n" %}
+        {% template = ["  mov $0, %r8\n  mov $1, %r10\n  mov $2, %r11\n  mov $3, %rcx\n  mov 48(%r8), %edx\n1:\n"] %}
       {% end %}
       {% for word in 0...16 %}
         {% if word == 12 %}
-          {% template = template + "  vpbroadcastd #{counter.id}, %zmm12\n  vpaddd 8f(%rip), %zmm12, %zmm12\n" %}
+          {% template << "  vpbroadcastd #{counter.id}, %zmm12\n  vpaddd 8f(%rip), %zmm12, %zmm12\n" %}
         {% else %}
-          {% template = template + "  vpbroadcastd #{word_operands[word].id}, %zmm#{word}\n" %}
+          {% template << "  vpbroadcastd #{word_operands[word].id}, %zmm#{word}\n" %}
         {% end %}
       {% end %}
-      {% double_round = "" %}
+      {% double_round = [] of String %}
       {% for quarters in [[[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15]], [[0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]]] %}
         {% for step in [[0, 1, 3, 16], [2, 3, 1, 12], [0, 1, 3, 8], [2, 3, 1, 7]] %}
           {% for quarter in quarters %}
-            {% double_round = double_round + "  vpaddd %zmm#{quarter[step[1]]}, %zmm#{quarter[step[0]]}, %zmm#{quarter[step[0]]}\n" %}
+            {% double_round << "  vpaddd %zmm#{quarter[step[1]]}, %zmm#{quarter[step[0]]}, %zmm#{quarter[step[0]]}\n" %}
           {% end %}
           {% for quarter in quarters %}
-            {% double_round = double_round + "  vpxord %zmm#{quarter[step[0]]}, %zmm#{quarter[step[2]]}, %zmm#{quarter[step[2]]}\n" %}
+            {% double_round << "  vpxord %zmm#{quarter[step[0]]}, %zmm#{quarter[step[2]]}, %zmm#{quarter[step[2]]}\n" %}
           {% end %}
           {% for quarter in quarters %}
-            {% double_round = double_round + "  vprold $$#{step[3]}, %zmm#{quarter[step[2]]}, %zmm#{quarter[step[2]]}\n" %}
+            {% double_round << "  vprold $$#{step[3]}, %zmm#{quarter[step[2]]}, %zmm#{quarter[step[2]]}\n" %}
           {% end %}
         {% end %}
       {% end %}
+      {% double_round = double_round.join("") %}
       # A first group (with *key_block*) carries a seventeenth block, the one
       # that would otherwise need a pass of its own: its four rows in xmm28
       # to xmm31, a quarter round on all four columns at once as in
@@ -1350,25 +1357,26 @@ module Crystal::Beryl::Crypto
           {% end %}
         {% end %}
         {% round_lines = double_round.split("\n").reject { |line| line.empty? } %}
-        {% merged = "" %}
+        {% merged = [] of String %}
         {% emitted = 0 %}
         {% for line, index in round_lines %}
-          {% merged = merged + line + "\n" %}
+          {% merged << line + "\n" %}
           {% target = ((index + 1) * extra_lines.size) // round_lines.size %}
           {% if target > emitted %}
             {% for extra_line in extra_lines[emitted...target] %}
-              {% merged = merged + extra_line + "\n" %}
+              {% merged << extra_line + "\n" %}
             {% end %}
             {% emitted = target %}
           {% end %}
         {% end %}
-        {% double_round = merged %}
-        {% template = template + "  vmovdqu32 (%r8), %xmm28\n  vmovdqu32 16(%r8), %xmm29\n  vmovdqu32 32(%r8), %xmm30\n  vmovdqu32 48(%r8), %xmm31\n  lea 16(%rdx), %eax\n  vpinsrd $$0, %eax, %xmm31, %xmm31\n" %}
+        {% double_round = merged.join("") %}
+        {% template << "  vmovdqu32 (%r8), %xmm28\n  vmovdqu32 16(%r8), %xmm29\n  vmovdqu32 32(%r8), %xmm30\n  vmovdqu32 48(%r8), %xmm31\n  lea 16(%rdx), %eax\n  vpinsrd $$0, %eax, %xmm31, %xmm31\n" %}
       {% end %}
-      {% rounds = "" %}
+      {% rounds = [] of String %}
       {% for index in 0...10 %}
-        {% rounds = rounds + double_round %}
+        {% rounds << double_round %}
       {% end %}
+      {% rounds = rounds.join("") %}
       # Absorbing, the Poly1305 blocks (from r12, which moves on by as many)
       # are spread through the rounds.
       {% if is_absorbing %}
@@ -1380,36 +1388,37 @@ module Crystal::Beryl::Crypto
           {% lines = ::Crystal::Beryl::Crypto::X8664CipherInstructions::POLY1305_BLOCK_LINES.gsub(/@M/, low_word).gsub(/@N/, high_word) %}
           {% list_of_poly1305_lines = list_of_poly1305_lines + lines.split("\n").reject { |line| line.empty? } %}
         {% end %}
-        {% rounds = "" %}
+        {% rounds = [] of String %}
         {% emitted = 0 %}
         {% for line, index in list_of_round_lines %}
-          {% rounds = rounds + line + "\n" %}
+          {% rounds << line + "\n" %}
           {% target = ((index + 1) * list_of_poly1305_lines.size) // list_of_round_lines.size %}
           {% if target > emitted %}
             {% for poly1305_line in list_of_poly1305_lines[emitted...target] %}
-              {% rounds = rounds + poly1305_line + "\n" %}
+              {% rounds << poly1305_line + "\n" %}
             {% end %}
             {% emitted = target %}
           {% end %}
         {% end %}
+        {% rounds = rounds.join("") %}
       {% end %}
-      {% template = template + rounds %}
+      {% template << rounds %}
       {% if shift > 0 %}
         {% for row in 0...4 %}
-          {% template = template + "  vmovdqu32 #{row * 16}(%r8), %xmm16\n" %}
+          {% template << "  vmovdqu32 #{row * 16}(%r8), %xmm16\n" %}
           {% if row == 3 %}
-            {% template = template + "  vpinsrd $$0, %eax, %xmm16, %xmm16\n" %}
+            {% template << "  vpinsrd $$0, %eax, %xmm16, %xmm16\n" %}
           {% end %}
-          {% template = template + "  vpaddd %xmm16, %xmm#{28 + row}, %xmm#{28 + row}\n  vpxord #{960 + row * 16}(%r10), %xmm#{28 + row}, %xmm#{28 + row}\n  vmovdqu32 %xmm#{28 + row}, #{960 + row * 16}(%r11)\n" %}
+          {% template << "  vpaddd %xmm16, %xmm#{28 + row}, %xmm#{28 + row}\n  vpxord #{960 + row * 16}(%r10), %xmm#{28 + row}, %xmm#{28 + row}\n  vmovdqu32 %xmm#{28 + row}, #{960 + row * 16}(%r11)\n" %}
         {% end %}
       {% end %}
       {% for word in 0...16 %}
         {% if word == 12 %}
-          {% template = template + "  vpbroadcastd #{counter.id}, %zmm16\n  vpaddd 8f(%rip), %zmm16, %zmm16\n" %}
+          {% template << "  vpbroadcastd #{counter.id}, %zmm16\n  vpaddd 8f(%rip), %zmm16, %zmm16\n" %}
         {% else %}
-          {% template = template + "  vpbroadcastd #{word_operands[word].id}, %zmm16\n" %}
+          {% template << "  vpbroadcastd #{word_operands[word].id}, %zmm16\n" %}
         {% end %}
-        {% template = template + "  vpaddd %zmm16, %zmm#{word}, %zmm#{word}\n" %}
+        {% template << "  vpaddd %zmm16, %zmm#{word}, %zmm#{word}\n" %}
       {% end %}
       # Each four words transpose into four registers whose quarter q holds
       # block 4q + k (k = 0 to 3); then the quarters of each block are
@@ -1421,7 +1430,7 @@ module Crystal::Beryl::Crypto
         {% c = "%zmm#{quad * 4 + 2}" %}
         {% d = "%zmm#{quad * 4 + 3}" %}
         {% t = "%zmm#{16 + quad}" %}
-        {% template = template + "  vpunpckldq #{b.id}, #{a.id}, #{t.id}
+        {% template << "  vpunpckldq #{b.id}, #{a.id}, #{t.id}
   vpunpckhdq #{b.id}, #{a.id}, #{b.id}
   vpunpckldq #{d.id}, #{c.id}, #{a.id}
   vpunpckhdq #{d.id}, #{c.id}, #{d.id}
@@ -1437,7 +1446,7 @@ module Crystal::Beryl::Crypto
         {% u1 = list_of_sets[1][block] %}
         {% u2 = list_of_sets[2][block] %}
         {% u3 = list_of_sets[3][block] %}
-        {% template = template + "  vshufi32x4 $$0x44, #{u1.id}, #{u0.id}, %zmm20
+        {% template << "  vshufi32x4 $$0x44, #{u1.id}, #{u0.id}, %zmm20
   vshufi32x4 $$0xee, #{u1.id}, #{u0.id}, %zmm21
   vshufi32x4 $$0x44, #{u3.id}, #{u2.id}, %zmm22
   vshufi32x4 $$0xee, #{u3.id}, #{u2.id}, %zmm23
@@ -1449,24 +1458,24 @@ module Crystal::Beryl::Crypto
         {% for quarter in 0...4 %}
           {% offset = (block + 4 * quarter) * 64 - shift %}
           {% if offset < 0 %}
-            {% template = template + "  vmovdqu32 %zmm#{24 + quarter}, (%r12)\n" %}
+            {% template << "  vmovdqu32 %zmm#{24 + quarter}, (%r12)\n" %}
           {% else %}
-            {% template = template + "  vpxord #{offset}(%r10), %zmm#{24 + quarter}, %zmm#{24 + quarter}\n  vmovdqu32 %zmm#{24 + quarter}, #{offset}(%r11)\n" %}
+            {% template << "  vpxord #{offset}(%r10), %zmm#{24 + quarter}, %zmm#{24 + quarter}\n  vmovdqu32 %zmm#{24 + quarter}, #{offset}(%r11)\n" %}
           {% end %}
         {% end %}
       {% end %}
       {% if is_absorbing %}
-        {% template = template + "  addl $$16, 304($0)\n  add $$#{absorbed_block_count * 16}, %r12\n" %}
+        {% template << "  addl $$16, 304($0)\n  add $$#{absorbed_block_count * 16}, %r12\n" %}
       {% else %}
-        {% template = template + "  add $$#{shift > 0 ? 17 : 16}, %edx\n" %}
+        {% template << "  add $$#{shift > 0 ? 17 : 16}, %edx\n" %}
       {% end %}
-      {% template = template + "  add $$1024, %r10\n  add $$1024, %r11\n  dec %rcx\n  jnz 1b\n" %}
+      {% template << "  add $$1024, %r10\n  add $$1024, %r11\n  dec %rcx\n  jnz 1b\n" %}
       {% if is_absorbing %}
-        {% template = template + "  mov %r12, 384($0)\n  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)\n" %}
+        {% template << "  mov %r12, 384($0)\n  mov %r13, 320($0)\n  mov %r14, 328($0)\n  mov %r15, 336($0)\n" %}
       {% else %}
-        {% template = template + "  mov %edx, 48(%r8)\n" %}
+        {% template << "  mov %edx, 48(%r8)\n" %}
       {% end %}
-      {% template = template + "  vzeroupper
+      {% template << "  vzeroupper
   jmp 9f
   .p2align 6
 8:
@@ -1474,16 +1483,16 @@ module Crystal::Beryl::Crypto
 9:
 " %}
       {% if is_absorbing %}
-        asm({{ template }} :: "r"({{ state }}), "r"({{ group_count }})
+        asm({{ template.join("") }} :: "r"({{ state }}), "r"({{ group_count }})
           : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r10", "r11", "r12", "r13", "r14", "r15",
             "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9",
             "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19",
             "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "memory", "flags")
       {% else %}
         {% if shift > 0 %}
-          {% template = "  mov $4, %r12\n" + template %}
+          {% template = ["  mov $4, %r12\n"] + template %}
         {% end %}
-        asm({{ template }} :: "r"({{ state }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}), "r"({{ key_block || 0_u64 }})
+        asm({{ template.join("") }} :: "r"({{ state }}), "r"({{ input }}), "r"({{ output }}), "r"({{ group_count }}), "r"({{ key_block || 0_u64 }})
           : "rax", "rcx", "rdx", "r8", "r10", "r11", "r12",
             "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9",
             "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19",
@@ -1525,13 +1534,13 @@ module Crystal::Beryl::Crypto
     macro absorb_poly1305_groups(table, input, earlier_group_count)
       {% width = 32 %}
       {% v = (0...16).map { |index| "%ymm#{index}" } %}
-      {% template = "  mov $0, %r8\n  mov $1, %r10\n  mov $2, %rcx\n  lea 8f(%rip), %rax\n  vpbroadcastq (%rax), #{v[15].id}\n" %}
+      {% template = ["  mov $0, %r8\n  mov $1, %r10\n  mov $2, %rcx\n  lea 8f(%rip), %rax\n  vpbroadcastq (%rax), #{v[15].id}\n"] %}
       {% for limb in 0...5 %}
-        {% template = template + "  vmovdqu #{limb * width}(%r8), #{v[limb].id}\n" %}
+        {% template << "  vmovdqu #{limb * width}(%r8), #{v[limb].id}\n" %}
       {% end %}
       {% lines_by_pass = [] of String %}
       {% for table_base in [5, 14] %}
-        {% lines = "  vmovdqu (%r10), #{v[11].id}
+        {% lines = ["  vmovdqu (%r10), #{v[11].id}
   vmovdqu #{width}(%r10), #{v[12].id}
   vpunpcklqdq #{v[12].id}, #{v[11].id}, #{v[13].id}
   vpunpckhqdq #{v[12].id}, #{v[11].id}, #{v[14].id}
@@ -1552,7 +1561,7 @@ module Crystal::Beryl::Crypto
   vpbroadcastq 8(%rax), #{v[12].id}
   vpor #{v[12].id}, #{v[11].id}, #{v[11].id}
   vpaddq #{v[11].id}, #{v[4].id}, #{v[4].id}
-" %}
+"] %}
         # Product limb k sums accumulator limb i times power limb k - i,
         # or times 5 * power limb k - i + 5 when k < i.
         {% for product in 0...5 %}
@@ -1560,31 +1569,31 @@ module Crystal::Beryl::Crypto
             {% power = product - limb %}
             {% offset = power >= 0 ? (table_base + power) * width : (table_base + 4 + power + 5) * width %}
             {% if limb == 0 %}
-              {% lines = lines + "  vpmuludq #{offset}(%r8), #{v[limb].id}, #{v[5 + product].id}\n" %}
+              {% lines << "  vpmuludq #{offset}(%r8), #{v[limb].id}, #{v[5 + product].id}\n" %}
             {% else %}
-              {% lines = lines + "  vpmuludq #{offset}(%r8), #{v[limb].id}, #{v[10].id}\n  vpaddq #{v[10].id}, #{v[5 + product].id}, #{v[5 + product].id}\n" %}
+              {% lines << "  vpmuludq #{offset}(%r8), #{v[limb].id}, #{v[10].id}\n  vpaddq #{v[10].id}, #{v[5 + product].id}, #{v[5 + product].id}\n" %}
             {% end %}
           {% end %}
         {% end %}
         {% for carry in [[3, 4], [0, 1], [4, 0], [1, 2], [2, 3], [0, 1], [3, 4]] %}
-          {% lines = lines + "  vpsrlq $$26, #{v[5 + carry[0]].id}, #{v[10].id}\n  vpand #{v[15].id}, #{v[5 + carry[0]].id}, #{v[5 + carry[0]].id}\n  vpaddq #{v[10].id}, #{v[5 + carry[1]].id}, #{v[5 + carry[1]].id}\n" %}
+          {% lines << "  vpsrlq $$26, #{v[5 + carry[0]].id}, #{v[10].id}\n  vpand #{v[15].id}, #{v[5 + carry[0]].id}, #{v[5 + carry[0]].id}\n  vpaddq #{v[10].id}, #{v[5 + carry[1]].id}, #{v[5 + carry[1]].id}\n" %}
           {% if carry[0] == 4 %}
-            {% lines = lines + "  vpsllq $$2, #{v[10].id}, #{v[10].id}\n  vpaddq #{v[10].id}, #{v[5].id}, #{v[5].id}\n" %}
+            {% lines << "  vpsllq $$2, #{v[10].id}, #{v[10].id}\n  vpaddq #{v[10].id}, #{v[5].id}, #{v[5].id}\n" %}
           {% end %}
         {% end %}
-        {% lines_by_pass = lines_by_pass + [lines] %}
+        {% lines_by_pass = lines_by_pass + [lines.join("")] %}
       {% end %}
-      {% template = template + "1:\n" + lines_by_pass[0] %}
+      {% template << "1:\n" + lines_by_pass[0] %}
       {% for limb in 0...5 %}
-        {% template = template + "  vmovdqa #{v[5 + limb].id}, #{v[limb].id}\n" %}
+        {% template << "  vmovdqa #{v[5 + limb].id}, #{v[limb].id}\n" %}
       {% end %}
-      {% template = template + "  add $$#{width * 2}, %r10\n  dec %rcx\n  jnz 1b\n" + lines_by_pass[1] %}
+      {% template << "  add $$#{width * 2}, %r10\n  dec %rcx\n  jnz 1b\n" + lines_by_pass[1] %}
       # The lanes of each product limb add up into lane 0.
       {% for limb in 0...5 %}
         {% product = 5 + limb %}
-        {% template = template + "  vextracti128 $$1, %ymm#{product}, %xmm10\n  vpaddq %xmm10, %xmm#{product}, %xmm#{product}\n  vpsrldq $$8, %xmm#{product}, %xmm10\n  vpaddq %xmm10, %xmm#{product}, %xmm#{product}\n  vmovq %xmm#{product}, #{23 * width + limb * 8}(%r8)\n" %}
+        {% template << "  vextracti128 $$1, %ymm#{product}, %xmm10\n  vpaddq %xmm10, %xmm#{product}, %xmm#{product}\n  vpsrldq $$8, %xmm#{product}, %xmm10\n  vpaddq %xmm10, %xmm#{product}, %xmm#{product}\n  vmovq %xmm#{product}, #{23 * width + limb * 8}(%r8)\n" %}
       {% end %}
-      {% template = template + "  vzeroupper
+      {% template << "  vzeroupper
   jmp 9f
   .p2align 3
 8:
@@ -1592,7 +1601,7 @@ module Crystal::Beryl::Crypto
   .quad 0x1000000
 9:
 " %}
-      asm({{ template }} :: "r"({{ table }}), "r"({{ input }}), "r"({{ earlier_group_count }})
+      asm({{ template.join("") }} :: "r"({{ table }}), "r"({{ input }}), "r"({{ earlier_group_count }})
         : "rax", "rcx", "r8", "r10",
           "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9",
           "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "flags")
@@ -1640,11 +1649,11 @@ module Crystal::Beryl::Crypto
     # (3) halves of the products and, at 13, a carry.
     macro absorb_poly1305_groups_with_fused_multiply_add(table, input, earlier_group_count, set_count, scalar_block_count = 0)
       {% if scalar_block_count > 0 %}
-        {% template = "  mov $0, %r8\n  mov $1, %rcx\n  mov 1272(%r8), %r10\n  mov 1264(%r8), %r9\n  mov 1240(%r8), %r13\n  mov 1248(%r8), %r14\n  mov 1256(%r8), %r15\n" %}
+        {% template = ["  mov $0, %r8\n  mov $1, %rcx\n  mov 1272(%r8), %r10\n  mov 1264(%r8), %r9\n  mov 1240(%r8), %r13\n  mov 1248(%r8), %r14\n  mov 1256(%r8), %r15\n"] %}
       {% else %}
-        {% template = "  mov $0, %r8\n  mov $1, %r10\n  mov $2, %rcx\n" %}
+        {% template = ["  mov $0, %r8\n  mov $1, %r10\n  mov $2, %rcx\n"] %}
       {% end %}
-      {% template = template + "  lea 8f(%rip), %rax
+      {% template << "  lea 8f(%rip), %rax
   vpbroadcastq (%rax), %zmm14
   vpbroadcastq 8(%rax), %zmm15
   vpbroadcastq 16(%rax), %zmm30
@@ -1658,11 +1667,11 @@ module Crystal::Beryl::Crypto
   vmovdqu64 448(%r8), %zmm31
 " %}
       {% if set_count == 2 %}
-        {% template = template + "  vpxorq %zmm16, %zmm16, %zmm16\n  vpxorq %zmm17, %zmm17, %zmm17\n  vpxorq %zmm18, %zmm18, %zmm18\n" %}
+        {% template << "  vpxorq %zmm16, %zmm16, %zmm16\n  vpxorq %zmm17, %zmm17, %zmm17\n  vpxorq %zmm18, %zmm18, %zmm18\n" %}
       {% end %}
       {% lines_by_pass = [] of String %}
       {% for pass in 0...2 %}
-        {% lines = "" %}
+        {% lines = [] of String %}
         # Each step lists the lines of every set, the sets taking turns.
         {% list_of_steps = [] of Array(String) %}
         {% for set in 0...set_count %}
@@ -1706,15 +1715,15 @@ module Crystal::Beryl::Crypto
         # steps (the message) run before the next set's.
         {% for set in 0...set_count %}
           {% for step in 0...7 %}
-            {% lines = lines + list_of_steps[set][step] %}
+            {% lines << list_of_steps[set][step] %}
           {% end %}
         {% end %}
         {% for step in 7...list_of_steps[0].size %}
           {% for set in 0...set_count %}
-            {% lines = lines + list_of_steps[set][step] %}
+            {% lines << list_of_steps[set][step] %}
           {% end %}
         {% end %}
-        {% lines_by_pass = lines_by_pass + [lines] %}
+        {% lines_by_pass = lines_by_pass + [lines.join("")] %}
       {% end %}
       # Mixed, the scalar blocks of each pass are spread through its lines.
       {% loop_lines = lines_by_pass[0] %}
@@ -1725,29 +1734,30 @@ module Crystal::Beryl::Crypto
           {% lines = ::Crystal::Beryl::Crypto::X8664CipherInstructions::POLY1305_BLOCK_LINES.gsub(/344\(\$0\)/, "1216(%r8)").gsub(/352\(\$0\)/, "1224(%r8)").gsub(/360\(\$0\)/, "1232(%r8)").gsub(/@M/, "#{block * 16}(%r9)").gsub(/@N/, "#{block * 16 + 8}(%r9)") %}
           {% list_of_scalar_lines = list_of_scalar_lines + lines.split("\n").reject { |line| line.empty? } %}
         {% end %}
-        {% loop_lines = "" %}
+        {% loop_lines = [] of String %}
         {% emitted = 0 %}
         {% for line, index in list_of_vector_lines %}
-          {% loop_lines = loop_lines + line + "\n" %}
+          {% loop_lines << line + "\n" %}
           {% target = ((index + 1) * list_of_scalar_lines.size) // list_of_vector_lines.size %}
           {% if target > emitted %}
             {% for scalar_line in list_of_scalar_lines[emitted...target] %}
-              {% loop_lines = loop_lines + scalar_line + "\n" %}
+              {% loop_lines << scalar_line + "\n" %}
             {% end %}
             {% emitted = target %}
           {% end %}
         {% end %}
-        {% loop_lines = loop_lines + "  add $$#{16 * scalar_block_count}, %r9\n" %}
+        {% loop_lines << "  add $$#{16 * scalar_block_count}, %r9\n" %}
+        {% loop_lines = loop_lines.join("") %}
       {% end %}
-      {% template = template + "1:\n" + loop_lines + "  add $$#{128 * set_count}, %r10\n  dec %rcx\n  jnz 1b\n" + lines_by_pass[1] %}
+      {% template << "1:\n" + loop_lines + "  add $$#{128 * set_count}, %r10\n  dec %rcx\n  jnz 1b\n" + lines_by_pass[1] %}
       {% if scalar_block_count > 0 %}
-        {% template = template + "  mov %r13, 1240(%r8)\n  mov %r14, 1248(%r8)\n  mov %r15, 1256(%r8)\n" %}
+        {% template << "  mov %r13, 1240(%r8)\n  mov %r14, 1248(%r8)\n  mov %r15, 1256(%r8)\n" %}
       {% end %}
       {% if set_count == 2 %}
-        {% template = template + "  vpaddq %zmm16, %zmm0, %zmm0\n  vpaddq %zmm17, %zmm1, %zmm1\n  vpaddq %zmm18, %zmm2, %zmm2\n" %}
+        {% template << "  vpaddq %zmm16, %zmm0, %zmm0\n  vpaddq %zmm17, %zmm1, %zmm1\n  vpaddq %zmm18, %zmm2, %zmm2\n" %}
       {% end %}
       {% for limb in 0...3 %}
-        {% template = template + "  vextracti64x4 $$1, %zmm#{limb}, %ymm13
+        {% template << "  vextracti64x4 $$1, %zmm#{limb}, %ymm13
   vpaddq %ymm13, %ymm#{limb}, %ymm#{limb}
   vextracti128 $$1, %ymm#{limb}, %xmm13
   vpaddq %xmm13, %xmm#{limb}, %xmm#{limb}
@@ -1756,7 +1766,7 @@ module Crystal::Beryl::Crypto
   vmovq %xmm#{limb}, #{(8 + 5 * set_count) * 64 + limb * 8}(%r8)
 " %}
       {% end %}
-      {% template = template + "  vzeroupper
+      {% template << "  vzeroupper
   jmp 9f
   .p2align 3
 8:
@@ -1766,14 +1776,14 @@ module Crystal::Beryl::Crypto
 9:
 " %}
       {% if scalar_block_count > 0 %}
-        asm({{ template }} :: "r"({{ table }}), "r"({{ earlier_group_count }})
+        asm({{ template.join("") }} :: "r"({{ table }}), "r"({{ earlier_group_count }})
           : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r13", "r14", "r15",
             "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10",
             "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20",
             "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30",
             "zmm31", "memory", "flags")
       {% else %}
-        asm({{ template }} :: "r"({{ table }}), "r"({{ input }}), "r"({{ earlier_group_count }})
+        asm({{ template.join("") }} :: "r"({{ table }}), "r"({{ input }}), "r"({{ earlier_group_count }})
           : "rax", "rcx", "r8", "r10",
             "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10",
             "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20",
