@@ -23,11 +23,12 @@ mounts = mounts.reject do |arg|
 end
 abort "usage: build_bundle.rb <out.json> <mount>=<dir> ..." if out.nil? || mounts.empty?
 
-SKIPPED_DIRECTORIES = %w[compiler spec samples benchmarks docs .git .build node_modules .amber .minecart tmp].freeze
+SKIPPED_DIRECTORIES = %w[compiler spec samples examples benchmarks docs .git .build node_modules .amber .minecart tmp].freeze
 BUNDLED_EXTENSIONS = %w[.cr .ecr .js .css .json .yml].freeze
 BUNDLED_FILENAMES = %w[shard.yml].freeze
 
 files = {}
+dirs = []
 mounts.each do |pair|
   mount, directory = pair.split("=", 2)
   directory = File.expand_path(directory)
@@ -35,9 +36,16 @@ mounts.each do |pair|
     files[mount] = File.read(directory, encoding: "UTF-8")
     next
   end
+  dirs << mount unless dirs.include?(mount)
   Find.find(directory) do |path|
     if File.directory?(path)
-      Find.prune if path != directory && SKIPPED_DIRECTORIES.include?(File.basename(path))
+      if path != directory && SKIPPED_DIRECTORIES.include?(File.basename(path))
+        Find.prune
+      else
+        rel_dir = path.delete_prefix(directory).sub(%r{\A/}, "")
+        guest_dir = rel_dir.empty? ? mount : (mount == "/" ? "/#{rel_dir}" : File.join(mount, rel_dir))
+        dirs << guest_dir unless dirs.include?(guest_dir)
+      end
       next
     end
     base = File.basename(path)
@@ -50,7 +58,7 @@ mounts.each do |pair|
   end
 end
 
-bundle = { "files" => files }
+bundle = { "dirs" => dirs.sort, "files" => files }
 bundle["crystal_path"] = crystal_path if crystal_path
 bundle["default_args"] = default_args if default_args
 File.write(out, JSON.generate(bundle))

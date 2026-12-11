@@ -162,8 +162,16 @@ def info(path):
     data = open(path, "rb").read()
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
+def git_head_or_unknown():
+    if not os.path.isdir(".git"):
+        return os.environ.get("GIT_HEAD_SHA", "exported-tree")
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        return "unknown"
+
 manifest = {
-    "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    "git_head": git_head_or_unknown(),
     "opt_level": "$OPT_LEVEL",
     "tools": {
         "wasm_ld_sha256": "$CRYSTAL_WASM_LD_SHA256",

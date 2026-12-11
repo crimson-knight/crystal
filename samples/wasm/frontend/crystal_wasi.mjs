@@ -72,8 +72,11 @@ export class MemoryFileSystem {
     return bytes ? new TextDecoder().decode(bytes) : null;
   }
 
-  // Loads a bundle: { "files": { "/abs/path": "utf-8 text", ... } }.
+  // Loads a bundle: { "dirs": ["/abs/dir", ...], "files": { "/abs/path": "utf-8 text", ... } }.
   loadBundle(bundle) {
+    if (Array.isArray(bundle.dirs)) {
+      for (const dir of bundle.dirs) this.mkdirs(dir);
+    }
     const encoder = new TextEncoder();
     let bytes = 0;
     for (const [path, text] of Object.entries(bundle.files)) {

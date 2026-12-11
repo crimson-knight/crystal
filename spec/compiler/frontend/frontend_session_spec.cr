@@ -90,9 +90,9 @@ describe Crystal::FrontendIncrementalSession do
         bad_type.ok?.should be_false
         bad_type.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
         bad_type.mode.should eq("incremental_retype")
-        first_diag = bad_type.list_of_diagnostics.first?
-        first_diag.should_not be_nil
-        if diag = first_diag
+        leaf_diag = bad_type.list_of_diagnostics.last?
+        leaf_diag.should_not be_nil
+        if diag = leaf_diag
           diag.file.should eq(File.expand_path(controller_path))
           diag.line.should eq(2)
           diag.message.should contain("must return Int32")
