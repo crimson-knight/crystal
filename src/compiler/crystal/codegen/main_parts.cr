@@ -84,6 +84,7 @@ class Crystal::CodeGenVisitor
     class Scan < Visitor
       getter node_count = 0
       getter var_names = Set(String).new
+      getter address_taken_var_names = Set(String).new
       getter blocker : String?
       @proc_depth = 0
 
@@ -95,6 +96,26 @@ class Crystal::CodeGenVisitor
       def visit(node : Var) : Bool
         @node_count += 1
         @var_names << node.name if @proc_depth == 0
+        true
+      end
+
+      def visit(node : PointerOf) : Bool
+        @node_count += 1
+        if @proc_depth == 0
+          target = node.exp
+          while target.is_a?(ReadInstanceVar)
+            target = target.obj
+          end
+          @address_taken_var_names << target.name if target.is_a?(Var)
+        end
+        true
+      end
+
+      def visit(node : Out) : Bool
+        @node_count += 1
+        if @proc_depth == 0 && (exp = node.exp).is_a?(Var)
+          @address_taken_var_names << exp.name
+        end
         true
       end
 
@@ -208,6 +229,7 @@ class Crystal::CodeGenVisitor
     class Group
       getter list_of_indexes = [] of Int32
       getter var_names = Set(String).new
+      getter address_taken_var_names = Set(String).new
       property node_count = 0
       property? outlined = false
       @hasher = IrSkip::Hasher.new
@@ -222,6 +244,7 @@ class Crystal::CodeGenVisitor
         @list_of_indexes << index
         @hasher.mix(head)
         @var_names.concat(scan.var_names)
+        @address_taken_var_names.concat(scan.address_taken_var_names)
         @node_count += scan.node_count
       end
     end
@@ -410,7 +433,10 @@ class Crystal::CodeGenVisitor
   end
 
   # The variables declared in the scope that only one part names, by the
-  # index of that part's group.
+  # index of that part's group. Variables whose address is taken (`pointerof`,
+  # `out`) or whose stack storage may be passed by pointer (`passed_by_value?`,
+  # such as structs and `StaticArray`) stay in the enclosing function so their
+  # storage outlives the outlined part.
   private def local_vars_by_group(plan : MainParts::Plan, scope_vars : MetaVars?, owner, list_of_arg_names : Array(String)) : Hash(Int32, Array(MetaVar))
     locals_by_group = {} of Int32 => Array(MetaVar)
     return locals_by_group unless scope_vars
@@ -418,6 +444,7 @@ class Crystal::CodeGenVisitor
     group_index_by_name = {} of String => Int32
     shared_names = Set(String).new
     plan.list_of_groups.each_with_index do |group, group_index|
+      shared_names.concat(group.address_taken_var_names)
       group.var_names.each do |name|
         if !group.outlined?
           shared_names << name
@@ -433,6 +460,7 @@ class Crystal::CodeGenVisitor
       next if shared_names.includes?(name) || list_of_arg_names.includes?(name)
       var = scope_vars[name]?
       next unless var && var.belongs_to?(owner) && !var.closured? && !var.special_var?
+      next unless (var_type = var.type?) && !var_type.passed_by_value?
       (locals_by_group[group_index] ||= [] of MetaVar) << var
     end
     locals_by_group

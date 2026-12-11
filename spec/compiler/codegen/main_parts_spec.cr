@@ -247,45 +247,235 @@ describe "Code gen: top-level code in parts" do
 
   it "emits single-module main parts and non-trivial constant/class-var initializers as noinline" do
     with_env("CRYSTAL_MAIN_PART_NODES", "50") do
-      body = Array.new(30) { |i| "  x = x &+ #{i}" }.join("\n")
-      mod = codegen(<<-CRYSTAL, single_module: true)
-        def compute(n : Int32) : Int32
-          n &+ 1
-        end
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        body = Array.new(30) { |i| "  x = x &+ #{i}" }.join("\n")
+        mod = codegen(<<-CRYSTAL, single_module: true)
+          def compute(n : Int32) : Int32
+            n &+ 1
+          end
 
+          def run(&)
+            yield
+          end
+
+          class Holder
+            @@value : Int32 = compute(41)
+
+            def self.value : Int32
+              @@value
+            end
+          end
+
+          DYNAMIC = compute(1)
+          x = DYNAMIC &+ Holder.value
+          run do
+          #{body}
+          end
+          x
+          CRYSTAL
+
+        part_names = [] of String
+        mod.functions.each do |func|
+          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        end
+        {% if flag?(:win32) || flag?(:wasm32) %}
+          part_names.should be_empty
+        {% else %}
+          part_names.should_not be_empty
+          part_names.each do |name|
+            func = mod.functions[name]
+            func.linkage.should eq(LLVM::Linkage::Internal)
+            func.attributes.includes?(LLVM::Attribute::NoInline).should be_true
+          end
+        {% end %}
+
+        mod.functions["~DYNAMIC:const_init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
+        mod.functions["~Holder::value:init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
+      end
+    end
+  end
+
+  it "splits single-module top-level bodies at the threshold and keeps bodies below it inline" do
+    part_nodes = Crystal::CodeGenVisitor::MainParts::SMALLEST_PART_NODE_COUNT
+    threshold = part_nodes * Crystal::CodeGenVisitor::MainParts::SPLIT_FACTOR
+
+    build_threshold_source = ->(extra_tail_nodes : Int32) do
+      # Each `x = x &+ i &+ 1` statement has 7 AST nodes; 14 statements = 98 nodes.
+      # Adding 1 or 2 trailing `x` statements (1 node each) hits 99 and 100 exactly.
+      statements = Array.new(14) { |i| "  x = x &+ #{i} &+ 1" }
+      extra_tail_nodes.times { statements << "  x" }
+      <<-CRYSTAL
         def run(&)
           yield
         end
 
-        class Holder
-          @@value : Int32 = compute(41)
-
-          def self.value : Int32
-            @@value
-          end
-        end
-
-        DYNAMIC = compute(1)
-        x = DYNAMIC &+ Holder.value
+        x = 0
         run do
-        #{body}
+        #{statements.join("\n")}
         end
         x
         CRYSTAL
+    end
 
-      part_names = [] of String
+    scan_block_nodes = ->(node : Crystal::ASTNode) do
+      run_call = node.as(Crystal::Expressions).expressions.find { |expr| expr.is_a?(Crystal::Call) && expr.name == "run" }.as(Crystal::Call)
+      run_call.block.not_nil!.body.as(Crystal::Expressions).expressions.sum do |statement|
+        scan = Crystal::CodeGenVisitor::MainParts::Scan.new
+        statement.accept scan
+        scan.node_count
+      end
+    end
+
+    collect_part_names = ->(mod : LLVM::Module) do
+      names = [] of String
       mod.functions.each do |func|
-        part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
       end
-      part_names.should_not be_empty
-      part_names.each do |name|
-        func = mod.functions[name]
-        func.linkage.should eq(LLVM::Linkage::Internal)
-        func.attributes.includes?(LLVM::Attribute::NoInline).should be_true
+      names
+    end
+
+    with_env("CRYSTAL_MAIN_PART_NODES", part_nodes.to_s) do
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        below_result = semantic(build_threshold_source.call(1))
+        scan_block_nodes.call(below_result.node).should eq(threshold - 1)
+        below_mod = below_result.program.codegen(below_result.node, single_module: true)[""].mod
+        collect_part_names.call(below_mod).should be_empty
+
+        at_result = semantic(build_threshold_source.call(2))
+        scan_block_nodes.call(at_result.node).should eq(threshold)
+        at_mod = at_result.program.codegen(at_result.node, single_module: true)[""].mod
+        at_parts = collect_part_names.call(at_mod)
+        {% if flag?(:win32) || flag?(:wasm32) %}
+          at_parts.should be_empty
+        {% else %}
+          at_parts.should_not be_empty
+          at_parts.each do |name|
+            func = at_mod.functions[name]
+            func.linkage.should eq(LLVM::Linkage::Internal)
+            func.attributes.includes?(LLVM::Attribute::NoInline).should be_true
+          end
+        {% end %}
       end
 
-      mod.functions["~DYNAMIC:const_init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
-      mod.functions["~Holder::value:init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
+      with_env("CRYSTAL_MAIN_PARTS", "0") do
+        disabled_result = semantic(build_threshold_source.call(2))
+        disabled_mod = disabled_result.program.codegen(disabled_result.node, single_module: true)[""].mod
+        collect_part_names.call(disabled_mod).should be_empty
+      end
+    end
+  end
+
+  it "tracks address-taken locals in MainParts::Scan for pointerof and out" do
+    pointerof_node = Crystal::Parser.parse("pointerof(a.@field)")
+    pointerof_scan = Crystal::CodeGenVisitor::MainParts::Scan.new
+    pointerof_node.accept pointerof_scan
+    pointerof_scan.address_taken_var_names.should eq(Set{"a"})
+
+    out_node = Crystal::Parser.parse("LibFoo.bar(out b)")
+    out_scan = Crystal::CodeGenVisitor::MainParts::Scan.new
+    out_node.accept out_scan
+    out_scan.address_taken_var_names.should eq(Set{"b"})
+  end
+
+  it "preserves address-taken and value-type locals across outlined parts in both compilation modes" do
+    filler = Array.new(16) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    source = <<-CRYSTAL
+      @[NoInline]
+      def touch_buffer(ptr : Int64*, len : Int32) : Int64
+        sum = 0_i64
+        i = 0
+        while i < len
+          sum ^= ptr[i]
+          i &+= 1
+        end
+        sum
+      end
+
+      @[NoInline]
+      def clobber_stack(depth : Int32) : Int64
+        scratch = StaticArray(Int64, 256).new { |i| 0x5a5a5a5a5a5a5a5a_i64 ^ depth ^ i }
+        value = touch_buffer(scratch.to_unsafe, 256)
+        depth > 0 ? clobber_stack(depth - 1) ^ value : value
+      end
+
+      def run(&)
+        yield
+      end
+
+      acc = 0_i64
+      barrier = 0
+      saved_ptr = Pointer(Int64).null
+      saved_buf = Pointer(Int64).null
+      run do
+      #{filler}
+        saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
+        saved_buf = (buf = StaticArray[101_i64, 202_i64, 303_i64, 404_i64]; buf.to_unsafe)
+        # Non-outlinable closure closes the preceding outlined part before clobbering the stack.
+        -> { barrier }
+        sink = clobber_stack(8)
+        puts "\#{saved_ptr.value},\#{saved_buf[0]},\#{saved_buf[1]},\#{saved_buf[2]},\#{saved_buf[3]},\#{acc},\#{sink != 0}"
+      end
+      CRYSTAL
+
+    expected = "#{0x1122334455667788_i64},101,202,303,404,136,true\n"
+
+    [false, true].each do |single_module|
+      with_tempfile("main_parts_address_taken_#{single_module}") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        executable_path = File.join(directory, "program")
+        File.write(program_path, source)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = !single_module
+        compiler.single_module = single_module
+        compiler.n_threads = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+          with_env("CRYSTAL_MAIN_PARTS", nil) do
+            compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
+          end
+        end
+
+        {% unless flag?(:win32) || flag?(:wasm32) %}
+          unless single_module
+            cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+            Dir.glob(File.join(cache_directory, "126main126*.o")).should_not be_empty
+          end
+        {% end %}
+
+        Process.capture([executable_path]).should eq(expected)
+      end
+    end
+
+    # Also verify single-module IR emits outlined parts for this fixture.
+    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        mod = codegen(<<-CRYSTAL, single_module: true)
+          def run(&)
+            yield
+          end
+
+          acc = 0_i64
+          barrier = 0
+          saved_ptr = Pointer(Int64).new(0_u64)
+          run do
+          #{filler}
+            saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
+            -> { barrier }
+            saved_ptr.value &+ acc
+          end
+          CRYSTAL
+        part_names = [] of String
+        mod.functions.each do |func|
+          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        end
+        {% if flag?(:win32) || flag?(:wasm32) %}
+          part_names.should be_empty
+        {% else %}
+          part_names.should_not be_empty
+        {% end %}
+      end
     end
   end
 end
