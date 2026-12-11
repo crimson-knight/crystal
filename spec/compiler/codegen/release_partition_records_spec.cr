@@ -143,23 +143,31 @@ describe "Compiler#release_module_bitcode?" do
     end
   end
 
-  it "keeps the whole-module cache of an --incremental build, which keeps the unit and the executable after a comment edit" do
+  it "keeps only partition records in an --incremental build too, and after a comment edit rebuilds the changed partitions into the objects of a clean build" do
     with_tempfile("release_partition_records_incremental") do |directory|
       Dir.mkdir_p(directory)
-      FileUtils.rm_rf(program_cache_directory(directory))
-      build_partitioned_program(directory, "incremental", incremental: true)
-      whole_module_cache_files(directory).should eq(["_main.o3.bc", "_main.o3.hash"])
-      first_times = partition_object_modification_times(directory)
-
-      # A comment at the end of a line: the bitcode of the module stays as it was.
+      # A comment at the end of a line still changes the bitcode of the
+      # module, so the unit is compiled again.
       commented_source = PARTITION_RECORDS_PROGRAM.sub("5.times { Counter.bump }", "5.times { Counter.bump } # bumped five times")
       commented_source.should_not eq(PARTITION_RECORDS_PROGRAM)
+
+      FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "clean", commented_source, incremental: true)
+      clean_objects = partition_objects(directory)
+
+      FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "incremental", incremental: true)
+      whole_module_cache_files(directory).should be_empty
+      partition_record_count(directory).should eq(4)
+
       commented = build_partitioned_program(directory, "incremental", commented_source, incremental: true)
       commented.compilation_skipped?.should be_false
-      unit_with_partitions(commented).reused_previous_compilation?.should be_true
-      commented.link_skipped?.should be_true
-      whole_module_cache_files(directory).should eq(["_main.o3.bc", "_main.o3.hash"])
-      partition_object_modification_times(directory).should eq(first_times)
+      whole_module_cache_files(directory).should be_empty
+      reused_partition_count = unit_with_partitions(commented).reused_partition_count
+      reused_partition_count.should be > 0
+      reused_partition_count.should be < 4
+      partition_objects(directory).should eq(clean_objects)
+      File.read(executable_of(directory, "incremental")).should eq(File.read(executable_of(directory, "clean")))
       Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
     end
   end
