@@ -197,6 +197,18 @@ private def build_and_run_in_modules(directory : String, code : String) : String
   Process.capture(executable)
 end
 
+# Extracts `{table_length, gep_bound}` from `@"~metaclass:table"` and
+# `@"~metaclass"` in *llvm_ir*.
+private def metaclass_table_and_gep_bounds(llvm_ir : String) : {Int32, Int32}
+  table_match = llvm_ir.match(/@"~metaclass:table" = private constant \[(\d+) x i32\]/) ||
+                fail("expected @\"~metaclass:table\" in LLVM IR")
+  fun_match = llvm_ir.match(/define internal i32 @"~metaclass"\([^\)]*\)[^{]*\{([^}]*)\}/m) ||
+              fail("expected @\"~metaclass\" definition in LLVM IR")
+  gep_match = fun_match[1].match(/getelementptr inbounds \[(\d+) x i32\][^\n]*@"~metaclass:table"/) ||
+              fail("expected getelementptr on @\"~metaclass:table\" in @\"~metaclass\"")
+  {table_match[1].to_i, gep_match[1].to_i}
+end
+
 describe "Code generation: stable numbering" do
   describe "type ids" do
     it "numbers a program the usual way when no ids are kept" do
@@ -340,9 +352,8 @@ describe "Code generation: stable numbering" do
       restored.id_limit.should eq(initial_id_limit)
     end
 
-    it "maps virtual objects to their metaclass after a new class is numbered past kept lazy ids" do
-      numbering = Crystal::StableNumbering.new
-      before_classes = <<-CRYSTAL
+    it "keeps ~metaclass:table length and GEP bound equal to metaclass_id_limit across clean builds and rebuilds with late-numbered types" do
+      base_types = <<-CRYSTAL
         class Animal
           def self.tag
             0
@@ -361,30 +372,137 @@ describe "Code generation: stable numbering" do
           end
         end
 
-        module Extra
+        class Box(T) < Animal
+          def initialize(@value : T)
+          end
+
+          def self.tag
+            4
+          end
+        end
+
+        abstract struct Shape
+          def self.tag
+            0
+          end
+        end
+
+        struct Rect < Shape
+          def self.tag
+            5
+          end
+        end
+
+        struct Circle < Shape
+          def self.tag
+            6
+          end
+        end
+
+        module LateMod
+          def self.tag
+            7
+          end
+        end
+
+        class LateImpl < Animal
+          include LateMod
+
+          def self.tag
+            8
+          end
         end
         CRYSTAL
-      before = semantic(<<-CRYSTAL, inject_primitives: true)
-        #{before_classes}
-        (Dog.new || Bird.new).class.tag
-        Extra.crystal_type_id
-        CRYSTAL
-      before.program.stable_numbering = numbering
-      before.program.codegen(before.node, single_module: true)
-      numbering.type_ids_by_stable_key = before.program.llvm_id.type_ids_in_use_by_stable_key
 
-      after = semantic(<<-CRYSTAL, inject_primitives: true)
-        #{before_classes}
+      # Calls .class on virtual types (creating ~metaclass mid-codegen) BEFORE
+      # LateMod receives its lazy type id, and exercises a generic class holding
+      # a tuple plus a virtual struct hierarchy.
+      base_code = <<-CRYSTAL
+        #{base_types}
+        pair = {1, 2}
+        a1 = (Dog.new || Bird.new).class.tag
+        a2 = (Box.new(pair) || Dog.new).class.tag
+        a3 = (LateImpl.new || Dog.new).class.tag
+        s1 = (Rect.new || Circle.new).class.tag
+        m1 = LateMod.class.crystal_type_id > 0 ? 7 : 0
+        _lazy = LateMod.crystal_type_id
+        a1 &+ a2 &* 10 &+ a3 &* 100 &+ s1 &* 1000 &+ m1 &* 10000
+        CRYSTAL
+
+      added_code = <<-CRYSTAL
+        #{base_types}
         class Puppy < Dog
           def self.tag
             3
           end
         end
 
-        (Puppy.new || Dog.new || Bird.new).class.tag &+ (Dog.new || Puppy.new || Bird.new).class.tag &* 10 &+ (Bird.new || Puppy.new || Dog.new).class.tag &* 100
+        pair = {1, 2}
+        triple = {1, 2, 3}
+        a1 = (Puppy.new || Dog.new || Bird.new).class.tag
+        a2 = (Dog.new || Puppy.new || Bird.new).class.tag
+        a3 = (Bird.new || Puppy.new || Dog.new).class.tag
+        a4 = (Box.new(triple) || Box.new(pair) || Dog.new).class.tag
+        a5 = (LateImpl.new || Puppy.new).class.tag
+        s1 = (Circle.new || Rect.new).class.tag
+        m1 = LateMod.class.crystal_type_id > 0 ? 7 : 0
+        _lazy = LateMod.crystal_type_id
+        a1 &+ a2 &* 10 &+ a3 &* 100 &+ a4 &* 1000 &+ a5 &* 10000 &+ s1 &* 100000 &+ m1 &* 1000000
         CRYSTAL
-      after.program.stable_numbering = numbering
-      after.program.evaluate(after.node, Int32).should eq(213)
+
+      # 1. Clean build: ~metaclass:table length and GEP bound equal
+      # metaclass_id_limit, strictly below id_limit once LateMod gets its lazy id.
+      clean_numbering = Crystal::StableNumbering.new
+      clean_cg = semantic(base_code, inject_primitives: true)
+      clean_cg.program.stable_numbering = clean_numbering
+      clean_mod = clean_cg.program.codegen(clean_cg.node, single_module: true)[""].mod
+      clean_table_length, clean_gep_bound = metaclass_table_and_gep_bounds(clean_mod.to_s)
+      clean_llvm_id = clean_cg.program.llvm_id
+      clean_table_length.should eq(clean_llvm_id.metaclass_id_limit)
+      clean_gep_bound.should eq(clean_table_length)
+      clean_table_length.should be < clean_llvm_id.id_limit
+      clean_llvm_id.id_to_metaclass.each_key.all? { |id| id >= 0 && id < clean_table_length }.should be_true
+
+      clean_eval = semantic(base_code, inject_primitives: true)
+      clean_eval.program.stable_numbering = Crystal::StableNumbering.new
+      clean_eval.program.evaluate(clean_eval.node, Int32).should eq(75841)
+
+      # 2. Unchanged rebuild seeded with clean build's kept ids (including LateMod):
+      # ~metaclass:table length and GEP bound stay identical to the clean build.
+      kept_numbering = Crystal::StableNumbering.new
+      kept_numbering.type_ids_by_stable_key = clean_llvm_id.type_ids_in_use_by_stable_key
+      kept_max_id = kept_numbering.type_ids_by_stable_key.each_value.max
+
+      rebuild_cg = semantic(base_code, inject_primitives: true)
+      rebuild_cg.program.stable_numbering = kept_numbering
+      rebuild_mod = rebuild_cg.program.codegen(rebuild_cg.node, single_module: true)[""].mod
+      rebuild_table_length, rebuild_gep_bound = metaclass_table_and_gep_bounds(rebuild_mod.to_s)
+      rebuild_table_length.should eq(clean_table_length)
+      rebuild_gep_bound.should eq(rebuild_table_length)
+      rebuild_cg.program.llvm_id.id_to_metaclass.each_key.all? { |id| id >= 0 && id < rebuild_table_length }.should be_true
+
+      rebuild_eval = semantic(base_code, inject_primitives: true)
+      rebuild_eval.program.stable_numbering = kept_numbering
+      rebuild_eval.program.evaluate(rebuild_eval.node, Int32).should eq(75841)
+
+      # 3. Rebuild adding Puppy and Box(Tuple(Int32, Int32, Int32)) past kept lazy ids:
+      # both new class ids sit below the extended table length and GEP bound, and
+      # virtual .class lookups through ~metaclass return the right classes.
+      added_cg = semantic(added_code, inject_primitives: true)
+      added_cg.program.stable_numbering = kept_numbering
+      added_mod = added_cg.program.codegen(added_cg.node, single_module: true)[""].mod
+      added_table_length, added_gep_bound = metaclass_table_and_gep_bounds(added_mod.to_s)
+      added_llvm_id = added_cg.program.llvm_id
+      puppy_id = added_llvm_id.type_id(added_cg.program.types["Puppy"])
+      puppy_id.should be > kept_max_id
+      puppy_id.should be < added_table_length
+      added_table_length.should eq(added_llvm_id.metaclass_id_limit)
+      added_gep_bound.should eq(added_table_length)
+      added_llvm_id.id_to_metaclass.each_key.all? { |id| id >= 0 && id < added_table_length }.should be_true
+
+      added_eval = semantic(added_code, inject_primitives: true)
+      added_eval.program.stable_numbering = kept_numbering
+      added_eval.program.evaluate(added_eval.node, Int32).should eq(7684213)
     end
   end
 
