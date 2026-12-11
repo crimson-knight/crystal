@@ -223,7 +223,7 @@ module FileUtils
       dest_path = File.join(dest_path, File.basename(src_path))
     end
 
-    rm_rf(dest_path) if File.exists?(dest_path)
+    rm_rf(dest_path) if File.exists?(dest_path, follow_symlinks: false)
     File.symlink(src_path, dest_path)
   end
 
@@ -334,7 +334,6 @@ module FileUtils
     raise ArgumentError.new("No such directory : #{dest}") unless Dir.exists?(dest)
     srcs.each do |src|
       mv(src, File.join(dest, File.basename(src)))
-    rescue File::Error
     end
   end
 
@@ -351,7 +350,7 @@ module FileUtils
     Dir.current
   end
 
-  # Deletes the *path* file given.
+  # Deletes the *path* file given, raises if the path does not exist.
   #
   # ```
   # require "file_utils"
@@ -364,7 +363,7 @@ module FileUtils
     File.delete(path)
   end
 
-  # Deletes all *paths* file given.
+  # Deletes all *paths* files given, raises if any of the paths doesn't exist.
   #
   # ```
   # require "file_utils"
@@ -374,6 +373,32 @@ module FileUtils
   def rm(paths : Enumerable(Path | String)) : Nil
     paths.each do |path|
       File.delete(path)
+    end
+  end
+
+  # Deletes the given *path* file, ignoring it if it does not exist.
+  #
+  # ```
+  # require "file_utils"
+  #
+  # FileUtils.rm_f("afile.cr")
+  # ```
+  #
+  # NOTE: Alias of `File.delete?`
+  def rm_f(path : Path | String) : Nil
+    File.delete?(path)
+  end
+
+  # Deletes all *paths* files given, ignoring non-existing ones.
+  #
+  # ```
+  # require "file_utils"
+  #
+  # FileUtils.rm_f(["dir/afile", "afile_copy"])
+  # ```
+  def rm_f(paths : Enumerable(Path | String)) : Nil
+    paths.each do |path|
+      File.delete?(path)
     end
   end
 
@@ -387,7 +412,7 @@ module FileUtils
   # FileUtils.rm_r("file.cr")
   # ```
   def rm_r(path : Path | String) : Nil
-    if Dir.exists?(path) && !File.symlink?(path)
+    if File.info?(path, follow_symlinks: false).try(&.type.directory?)
       Dir.each_child(path) do |entry|
         src = File.join(path, entry)
         rm_r(src)
@@ -452,7 +477,7 @@ module FileUtils
   # FileUtils.rmdir("baz")
   # ```
   #
-  # NOTE: Alias of `Dir.rmdir`
+  # NOTE: Alias of `Dir.delete`
   def rmdir(path : Path | String) : Nil
     Dir.delete(path)
   end

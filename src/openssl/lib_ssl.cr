@@ -6,8 +6,8 @@ require "./lib_crypto"
 
 # Supported library versions:
 #
-# * openssl (1.1.0–3.3+)
-# * libressl (2.0–4.0+)
+# * openssl (1.1.0–4.0+)
+# * libressl (3.0–4.0+)
 #
 # See https://crystal-lang.org/reference/man/required_libraries.html#tls
 {% begin %}
@@ -30,7 +30,7 @@ require "./lib_crypto"
       {% from_libressl = (`sh -c 'hash pkg-config 2> /dev/null || printf %s false'` != "false") &&
                          (`sh -c 'test -f $(pkg-config --silence-errors --variable=includedir libssl)/openssl/opensslv.h || printf %s false'` != "false") &&
                          (`sh -c 'printf "#include <openssl/opensslv.h>\nLIBRESSL_VERSION_NUMBER" | ${CC:-cc} $(pkg-config --cflags --silence-errors libssl || true) -E -'`.chomp.split('\n').last != "LIBRESSL_VERSION_NUMBER") %}
-      {% ssl_version = `sh -c 'hash pkg-config 2> /dev/null && pkg-config --silence-errors --modversion libssl || printf %s 0.0.0'`.split.last.gsub(/[^0-9.]/, "") %}
+      {% ssl_version = `sh -c 'hash pkg-config 2> /dev/null && pkg-config --silence-errors --modversion libssl || printf %s 0.0.0'`.split.last.gsub(/[^0-9.]/, "").gsub(/\.0(\d)/, ".\\1") %}
     {% end %}
 
     {% if from_libressl %}
@@ -40,6 +40,8 @@ require "./lib_crypto"
       LIBRESSL_VERSION = "0.0.0"
       OPENSSL_VERSION = {{ ssl_version }}
     {% end %}
+
+    VERSION_MAJOR = {{ ssl_version.gsub(/[^0-9].*/, "") }}
   end
 {% end %}
 
@@ -52,9 +54,9 @@ require "./lib_crypto"
   @[Link(ldflags: "`command -v pkg-config > /dev/null && pkg-config --libs --silence-errors libssl || printf %s '-lssl -lcrypto'`")]
 {% end %}
 {% if compare_versions(Crystal::VERSION, "1.11.0-dev") >= 0 %}
-  # TODO: if someone brings their own OpenSSL 1.x.y on Windows, will this have a different name?
-  @[Link(dll: "libssl-3-x64.dll")]
-  @[Link(dll: "libcrypto-3-x64.dll")]
+  {% suffix = flag?(:aarch64) ? "arm64" : "x64" %}
+  @[Link(dll: {{ "libssl-#{LibSSL::VERSION_MAJOR.id}-#{suffix.id}.dll" }})]
+  @[Link(dll: {{ "libcrypto-#{LibCrypto::VERSION_MAJOR.id}-#{suffix.id}.dll" }})]
 {% end %}
 lib LibSSL
   alias Int = LibC::Int
@@ -115,12 +117,23 @@ lib LibSSL
   SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG = 54
 
   enum Options : ULong
-    LEGACY_SERVER_CONNECT       = 0x00000004
+    LEGACY_SERVER_CONNECT = 0x00000004
+
+    {% if compare_versions(OPENSSL_VERSION, "3.0.0") >= 0 %}
+      ENABLE_KTLS = 0x00000008
+    {% else %}
+      ENABLE_KTLS = 0x00000000
+    {% end %}
+
+    {% if compare_versions(OPENSSL_VERSION, "4.1.0") < 0 %}
+      TLSEXT_PADDING = 0x00000010
+    {% else %}
+      @[Deprecated("Removed from LibSSL.")]
+      TLSEXT_PADDING = 0x00000000
+    {% end %}
+
     SAFARI_ECDHE_ECDSA_BUG      = 0x00000040
     DONT_INSERT_EMPTY_FRAGMENTS = 0x00000800
-
-    # Various bug workarounds that should be rather harmless.
-    ALL = 0x80000BFF
 
     NO_QUERY_MTU     = 0x00001000
     COOKIE_EXCHANGE  = 0x00002000
@@ -181,6 +194,17 @@ lib LibSSL
 
     @[Deprecated("Removed from LibSSL.")]
     SINGLE_DH_USE = 0x00000000
+
+    # Various bug workarounds that should be rather harmless.
+    {% if LIBRESSL_VERSION != "0.0.0" %}
+      ALL = LEGACY_SERVER_CONNECT
+    {% elsif compare_versions(OPENSSL_VERSION, "4.1.0") >= 0 %}
+      ALL = CRYPTOPRO_TLSEXT_BUG | DONT_INSERT_EMPTY_FRAGMENTS | SAFARI_ECDHE_ECDSA_BUG
+    {% elsif compare_versions(OPENSSL_VERSION, "3.0.0") >= 0 %}
+      ALL = CRYPTOPRO_TLSEXT_BUG | DONT_INSERT_EMPTY_FRAGMENTS | TLSEXT_PADDING | SAFARI_ECDHE_ECDSA_BUG
+    {% else %}
+      ALL = CRYPTOPRO_TLSEXT_BUG | DONT_INSERT_EMPTY_FRAGMENTS | LEGACY_SERVER_CONNECT | TLSEXT_PADDING | SAFARI_ECDHE_ECDSA_BUG
+    {% end %}
   end
 
   @[Flags]
@@ -207,9 +231,11 @@ lib LibSSL
   # TLS alert codes
   SSL_AD_INTERNAL_ERROR = 80
 
-  fun tlsv1_method = TLSv1_method : SSLMethod
-  fun tlsv1_1_method = TLSv1_1_method : SSLMethod
-  fun tlsv1_2_method = TLSv1_2_method : SSLMethod
+  {% if compare_versions(OPENSSL_VERSION, "4.0.0") < 0 %}
+    fun tlsv1_method = TLSv1_method : SSLMethod
+    fun tlsv1_1_method = TLSv1_1_method : SSLMethod
+    fun tlsv1_2_method = TLSv1_2_method : SSLMethod
+  {% end %}
 
   fun ssl_get_error = SSL_get_error(handle : SSL, ret : Int) : SSLError
   fun ssl_get_servername = SSL_get_servername(ssl : SSL, host_type : TLSExt) : UInt8*

@@ -34,30 +34,61 @@ class Crystal::CodeGenVisitor
   # The special constants ARGC_UNSAFE and ARGV_UNSAFE (and others) need to be initialized
   # as soon as the program starts, because we have access to argc and argv
   # in the main function.
+  # Only the constants the program reads: the others (such as `Crystal::PATH`
+  # and `Crystal::CACHE_DIR`, which hold paths of the machine that built the
+  # program) would otherwise stay in every unoptimized build.
   def initialize_predefined_constants
     @program.predefined_constants.each do |const|
-      initialize_no_init_flag_const(const)
+      initialize_no_init_flag_const(const) if const.used?
     end
   end
 
   def declare_const(const)
     global_name = const.llvm_name
-    global = @main_mod.globals[global_name]? ||
-             @main_mod.globals.add(@main_llvm_typer.llvm_type(const.value.type), global_name)
+    global = @main_mod.globals[global_name]?
+    unless global
+      global = @main_mod.globals.add(@main_llvm_typer.llvm_type(const.value.type), global_name)
 
-    type = const.value.type
-    # TODO: LLVM < 9.0.0 has a bug that prevents us from having internal globals of type i128 or u128:
-    # https://bugs.llvm.org/show_bug.cgi?id=42932
-    # so we just use global in that case.
-    {% if compare_versions(Crystal::LLVM_VERSION, "9.0.0") < 0 %}
-      if @single_module && !(type.is_a?(IntegerType) && (type.kind.i128? || type.kind.u128?))
-        global.linkage = LLVM::Linkage::Internal
-      end
-    {% else %}
-      global.linkage = LLVM::Linkage::Internal if @single_module
-    {% end %}
+      type = const.value.type
+      # TODO: LLVM < 9.0.0 has a bug that prevents us from having internal globals of type i128 or u128:
+      # https://bugs.llvm.org/show_bug.cgi?id=42932
+      # so we just use global in that case.
+      {% if compare_versions(Crystal::LLVM_VERSION, "9.0.0") < 0 %}
+        if @single_module && !(type.is_a?(IntegerType) && (type.kind.i128? || type.kind.u128?))
+          global.linkage = LLVM::Linkage::Internal
+        end
+      {% else %}
+        global.linkage = LLVM::Linkage::Internal if @single_module
+      {% end %}
+
+      declare_const_debug_info(global, const) if @debug.variables?
+    end
 
     global
+  end
+
+  private def declare_const_debug_info(global, const)
+    location = const.locations.try(&.first?).try(&.expanded_location)
+    return unless location
+
+    debug_type = in_main { get_debug_type(const.value.type) }
+    return unless debug_type
+
+    file, dir = file_and_dir(location.filename)
+    builder = di_builder(@main_module_info)
+    file_metadata = builder.create_file(file, dir)
+
+    gv_expr = builder.create_global_variable_expression(
+      scope: file_metadata,
+      name: const.llvm_name,
+      linkage_name: const.llvm_name,
+      file: file_metadata,
+      line: location.line_number,
+      type: debug_type,
+      local_to_unit: @single_module
+    )
+
+    global.global_set_metadata("dbg", gv_expr)
   end
 
   def declare_const_initialized_flag(const)
@@ -189,7 +220,7 @@ class Crystal::CodeGenVisitor
   end
 
   def read_const(const, node)
-    # We inline constants. Otherwise we use an LLVM const global.
+    # We inline literal constants. Otherwise we use an LLVM const global.
     @last =
       case value = const.compile_time_value
       when Bool    then int1(value ? 1 : 0)
@@ -212,6 +243,7 @@ class Crystal::CodeGenVisitor
   end
 
   def read_const_pointer(const)
+    record_ir_const_pointer(const)
     const.read = true
 
     if !const.needs_init_flag?
@@ -226,10 +258,28 @@ class Crystal::CodeGenVisitor
       return global
     end
 
-    read_function_name = "~#{const.llvm_name}:const_read"
-    func = typed_fun?(@main_mod, read_function_name) || create_read_const_function(read_function_name, const)
-    func = check_main_fun read_function_name, func
+    func = read_const_function_in_main(const)
+    func = check_main_fun func.func.name, func
     call func
+  end
+
+  # The function that initializes *const* if need be and returns a pointer
+  # to it, defined in the main module on first use.
+  private def read_const_function_in_main(const : Const) : LLVMTypedFunction
+    read_function_name = "~#{const.llvm_name}:const_read"
+    typed_fun?(@main_mod, read_function_name) || create_read_const_function(read_function_name, const)
+  end
+
+  # What reading *const* asks of the main module, without reading it: the
+  # part of `read_const_pointer` a replayed trace repeats (see `IrSkip`).
+  def request_const_pointer_in_main(const : Const) : Nil
+    const.read = true
+
+    if const.needs_init_flag?
+      read_const_function_in_main(const)
+    else
+      declare_const(const)
+    end
   end
 
   def create_read_const_function(fun_name, const)

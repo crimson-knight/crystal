@@ -63,11 +63,40 @@ module Crystal
   # be of type `Foo`. These simplifications are needed because the codegen would have no
   # idea on how to generate code for unreachable branches, because they have no type,
   # and for now the codegen only deals with typed nodes.
+  #
+  # ## Parallelism Analysis
+  #
+  # The CleanupTransformer cannot be easily parallelized due to shared mutable state:
+  #
+  # 1. **`@transformed` (Set(Def))**: Tracks which Def bodies have been transformed.
+  #    When processing a Call, the transformer recursively transforms each target_def's
+  #    body. The `@transformed.add?` check prevents re-processing. If multiple
+  #    transformers ran in parallel with separate @transformed sets, the same Def body
+  #    would be transformed multiple times concurrently -- a data race on the AST.
+  #
+  # 2. **In-place AST mutation**: `target_def.body = target_def.body.transform(self)`
+  #    modifies shared Def objects. Two threads transforming different Call nodes could
+  #    both reach the same target Def, causing concurrent writes.
+  #
+  # 3. **`cleanup_types`**: Iterates `after_inference_types` and transforms instance
+  #    var initializer values. While each type's initializers are independent, the
+  #    initializer values can contain Calls that reach into shared Defs (see point 2).
+  #
+  # A future parallelization would need either:
+  # - A shared concurrent `@transformed` set with atomic add-or-skip semantics, plus
+  #   a lock or CAS on each Def body during transformation, OR
+  # - A two-phase approach: first collect all reachable Defs, then partition them into
+  #   independent groups with no shared Call targets.
+  #
+  # See `SemanticPhaseCoordinator` for the full parallelism analysis.
   class CleanupTransformer < Transformer
     @transformed : Set(Def)
 
     # The current method we are processing
     @current_def : Def?
+    @visiting = [] of Def
+    @pending_callers = ({} of Def => Set(Def)).compare_by_identity
+    @pending_callees = ({} of Def => Def).compare_by_identity
 
     def initialize(@program : Program)
       @transformed = Set(Def).new.compare_by_identity
@@ -79,6 +108,20 @@ module Crystal
 
     def inside_def!
       @def_nest_count += 1
+    end
+
+    # Cleans up the body of *typed_def* (and the typed defs its calls reach)
+    # the way a call reaching it does, unless that already happened: for a
+    # typed def a build server typed again (see `InferReuse::Retyper`).
+    def transform_typed_def(typed_def : Def) : Nil
+      return unless @transformed.add?(typed_def)
+
+      current_def = @current_def
+      @current_def = typed_def
+      @def_nest_count += 1
+      typed_def.body = typed_def.body.transform(self)
+      @def_nest_count -= 1
+      @current_def = current_def
     end
 
     def after_transform(node)
@@ -592,6 +635,7 @@ module Crystal
         end
 
         current_def = @current_def
+        @visiting << current_def if current_def
 
         target_defs.each do |target_def|
           if @transformed.add?(target_def)
@@ -602,12 +646,38 @@ module Crystal
               @def_nest_count -= 1
               @current_def = current_def
             end
+
+            # propagate raises state of unresolved cycle to dependents
+            callers = @pending_callers.delete(target_def)
+            if target_def.raises?
+              callers.try &.each do |caller_def|
+                caller_def.raises = true
+                @pending_callees.delete(caller_def)
+              end
+            end
+          elsif current_def && !current_def.raises? && !target_def.raises?
+            if @visiting.any?(&.same?(target_def))
+              # cycle detected: can't decide if target_def raises, yet
+              callers = @pending_callers.put_if_absent(target_def) { Set(Def).new.compare_by_identity }
+              @visiting.each do |caller_def|
+                callers << caller_def
+                @pending_callees[caller_def] = target_def
+              end
+            elsif existing_target_def = @pending_callees[target_def]?
+              # no cycles here, but target_def is already part of a pending
+              # cycle: append this def to that same cycle
+              callers = @pending_callers.put_if_absent(existing_target_def) { Set(Def).new.compare_by_identity }
+              callers << current_def
+              @pending_callees[current_def] = existing_target_def
+            end
           end
 
           # If the current call targets a method that raises, the method
           # where the call happens also raises.
           current_def.raises = true if current_def && target_def.raises?
         end
+
+        @visiting.pop if current_def
 
         if node.target_defs.not_nil!.empty?
           exps = [] of ASTNode
@@ -636,6 +706,8 @@ module Crystal
       unless @current_def.try(&.annotation(@program.deprecated_annotation))
         @program.check_call_to_deprecated_method(node)
       end
+
+      @program.check_write_to_struct_copy(node)
 
       node
     end
@@ -780,7 +852,10 @@ module Crystal
 
     def untyped_expression(node, msg = nil)
       ex_msg = String.build do |str|
-        str << "can't execute `" << node << "` at " << node.location
+        str << "can't execute `" << node << "` at "
+        if location = node.location
+          str << @program.location_for_runtime_message(location)
+        end
         if msg
           str << ": "
           str << msg
@@ -1015,8 +1090,8 @@ module Crystal
       exp_type = node.exp.type?
 
       if exp_type
-        instance_type = exp_type.devirtualize
-        if instance_type.struct? || instance_type.module? || instance_type.metaclass? || instance_type.is_a?(UnionType)
+        case instance_type = exp_type.devirtualize
+        when .struct?, .module?, .metaclass?, .void?, .no_return?, UnionType
           node.exp.raise "instance_sizeof can only be used with a class, but #{instance_type} is a #{instance_type.type_desc}"
         end
       end
@@ -1032,8 +1107,8 @@ module Crystal
       exp_type = node.exp.type?
 
       if exp_type
-        instance_type = exp_type.devirtualize
-        if instance_type.struct? || instance_type.module? || instance_type.metaclass? || instance_type.is_a?(UnionType)
+        case instance_type = exp_type.devirtualize
+        when .struct?, .module?, .metaclass?, .void?, .no_return?, UnionType
           node.exp.raise "instance_alignof can only be used with a class, but #{instance_type} is a #{instance_type.type_desc}"
         end
       end
@@ -1064,6 +1139,7 @@ module Crystal
       # at not invoked block.). This assignment is for it.
       node.program = @program
       node.update
+      node.validate_splats!
 
       node
     end

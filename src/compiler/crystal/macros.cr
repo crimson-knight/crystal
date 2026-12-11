@@ -22,6 +22,10 @@ private macro def_string_methods(klass)
   def +(other : StringLiteral | CharLiteral) : {{klass}}
   end
 
+  # Similar to `String#bytesize`.
+  def bytesize : NumberLiteral
+  end
+
   # Similar to `String#camelcase`.
   def camelcase(*, lower : BoolLiteral = false) : {{klass}}
   end
@@ -650,6 +654,10 @@ module Crystal::Macros
 
     # Same as `Number#~`
     def ~ : NumberLiteral
+    end
+
+    # Same as `Int#chr`
+    def chr : CharLiteral
     end
 
     # The type of the literal: `:i32`, `:u16`, `:f32`, `:f64`, etc.
@@ -2901,6 +2909,10 @@ module Crystal::Macros
     # Returns the instance methods defined by this type, without including
     # inherited methods.
     def methods : ArrayLiteral(Def)
+    end
+
+    # Returns the instance methods defined by this type, including those inherited from ancestors and base types (`Reference`, `Value`, and `Object`).
+    def all_methods : ArrayLiteral(Def)
     end
 
     # Returns `true` if this type has a method. For example `default_options`

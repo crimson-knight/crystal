@@ -60,7 +60,18 @@ module Spec
     "#{minutes}:#{seconds < 10 ? "0" : ""}#{seconds} minutes"
   end
 
-  record SplitFilter, remainder : Int32, quotient : Int32
+  # One slice of a split run (`SPEC_SPLIT=REMAINDER%QUOTIENT`): the examples
+  # whose index, counted in the order the spec files define them, leaves
+  # *remainder* when divided by *quotient*.
+  record SplitFilter, remainder : Int32, quotient : Int32 do
+    # Raises `ArgumentError` unless *quotient* is at least 1 and *remainder*
+    # is in `0...quotient`, the only splits that select a slice.
+    def check_bounds : Nil
+      return if quotient >= 1 && (0...quotient).includes?(remainder)
+
+      raise ArgumentError.new("Split must be REMAINDER%QUOTIENT with QUOTIENT at least 1 and REMAINDER from 0 to QUOTIENT - 1, got #{remainder}%#{quotient}")
+    end
+  end
 
   # Instructs the spec runner to execute the given block
   # before each spec in the spec suite.
@@ -171,8 +182,16 @@ module Spec
 
     def add_split_filter(filter)
       if filter
-        r, _, m = filter.partition('%')
-        @split_filter = SplitFilter.new(remainder: r.to_i, quotient: m.to_i)
+        remainder_text, _, quotient_text = filter.partition('%')
+        remainder = remainder_text.to_i?
+        quotient = quotient_text.to_i?
+        unless remainder && quotient
+          raise ArgumentError.new("Split must be REMAINDER%QUOTIENT, got #{filter.inspect}")
+        end
+
+        split_filter = SplitFilter.new(remainder: remainder, quotient: quotient)
+        split_filter.check_bounds
+        @split_filter = split_filter
       else
         @split_filter = nil
       end
@@ -214,9 +233,24 @@ module Spec
 
     def execute_examples
       log_setup
-      maybe_randomize
-      run_filters
+      split_randomize_and_filter_examples
       root_context.run
+    end
+
+    # :nodoc:
+    #
+    # Applies the split filter (`SPEC_SPLIT`) first, then the random order,
+    # then every other filter. The split counts the examples in the order the
+    # spec files define them, which is the same in every slice, so the slices
+    # together hold every example exactly once; each slice then runs its own
+    # examples in random order when `--order` asks for it. Without a split
+    # nothing changes: a seed shuffles the whole suite and the other filters
+    # remove examples afterwards, so `--order N -e foo` keeps the relative
+    # order of the full run with seed N.
+    def split_randomize_and_filter_examples : Nil
+      run_split_filter
+      maybe_randomize
+      run_filters_other_than_split
     end
 
     def execute_list_tags
@@ -302,7 +336,20 @@ module Spec
 
     # :nodoc:
     def run_filters
-      root_context.run_filters(@pattern, @line, @locations, @split_filter, @focus, @tags, @anti_tags)
+      run_split_filter
+      run_filters_other_than_split
+    end
+
+    # :nodoc:
+    def run_split_filter : Nil
+      if split_filter = @split_filter
+        root_context.filter_by_split(split_filter)
+      end
+    end
+
+    # :nodoc:
+    def run_filters_other_than_split : Nil
+      root_context.run_filters(@pattern, @line, @locations, nil, @focus, @tags, @anti_tags)
     end
   end
 

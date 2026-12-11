@@ -13,12 +13,64 @@ module Crystal
 
     record Unclosed, name : String, location : Location
 
+    # C-4 fix (docs_c4_design.md §3 Layer 3): maximum recursive-descent parse
+    # depth. Beyond this the parser raises a clean SyntaxException ("syntax
+    # nesting too deep") instead of letting genuine deep recursion trap the
+    # browser's fixed ~1 MB VM call stack (L1-report break C-4). Set
+    # conservatively below the browser budget with margin; real code never
+    # nests any single recursive path this deep (unions/method-chains/array
+    # siblings are parsed iteratively, not via this recursion).
+    #
+    # A single shared counter (@parse_recursion_depth) bounds EVERY unbounded
+    # recursive-descent path, not just parenthesized expressions:
+    #   - parse_op_assign     (the expression-container chokepoint: parens,
+    #                          array/hash/tuple literals, call args, index
+    #                          subscripts, interpolation, block/begin bodies —
+    #                          all re-enter here once per nesting level)
+    #   - parse_prefix        (deep unary chains: `!!!…x`)
+    #   - parse_pow           (right-assoc `**` chains: `2**2**2**…`)
+    #   - parse_union_type    (nested generic/union/proc types: `Pointer(Pointer(…))`)
+    #   - parse_macro_control / parse_macro_if (nested macro control flow:
+    #                          `{% if %}`/`{% unless %}`/`{% begin %}`/`{% for %}`/
+    #                          `{% verbatim %}`/`elsif` — a distinct mutual
+    #                          recursion through parse_macro_body that re-enters
+    #                          none of the expression chokepoints above)
+    #   - parse_if            (runtime `if`/`elsif` chains — parse_if re-enters
+    #                          itself through parse_if_after_condition's `elsif`
+    #                          branch, bypassing parse_op_assign)
+    #   - parse_question_colon (right-assoc ternary `a ? b : c ? d : …` edges)
+    #   - parse_atomic_method_suffix (`a.[0].[0]…` and `a.!.!…` suffix chains
+    #                          that self-recurse without re-entering parse_op_assign)
+    #   - parse_block_param   (nested block-parameter unpacking `|((((x))))|`)
+    # parse_op_assign / parse_union_type / parse_macro_control / parse_macro_if /
+    # parse_if guard their whole body; parse_prefix, parse_pow, parse_question_colon,
+    # parse_atomic_method_suffix and parse_block_param self-recurse without
+    # re-entering parse_op_assign, so only their *recursive edge* is guarded (a
+    # flat expression is not taxed).
+    #
+    # NOTE (docs_c4_implementation_notes.md §Completeness): this call-depth guard
+    # bounds recursion that traps DURING parse. It does NOT catch constructs that
+    # parse ITERATIVELY into a deep LEFT-NESTED AST (`a && b && c…`, `a.b.c…`,
+    # `a[0][0]…`, `a rescue b rescue c…`, `Int32****…`) — those complete parsing
+    # and trap later in normalize/semantic while walking the deep AST. Those are
+    # bounded by a separate iterative post-parse AST-depth check in the frontend
+    # entry point (src/compiler/frontend_main.cr).
+    MAX_PARSE_RECURSION = 128
+
     property visibility : Visibility?
     property def_nest : Int32
     property fun_nest : Int32
     property type_nest : Int32
     getter? wants_doc : Bool
     @block_arg_name : String?
+
+    # Says whether a name is a local variable of the code around the source,
+    # below the outermost scope of *var_scopes*: a macro expansion asks the
+    # variables of the scope it expands in this way instead of copying all
+    # their names. Only scopes that see that outermost scope see them (none
+    # inside a def).
+    property outer_local_var_lookup : Proc(String, Bool)?
+    @isolated_var_scope_depth = 0
 
     def self.parse(str, string_pool : StringPool? = nil, var_scopes = [Set(String).new]) : ASTNode
       new(str, string_pool, var_scopes).parse
@@ -36,6 +88,7 @@ module Crystal
       @def_nest = 0
       @fun_nest = 0
       @type_nest = 0
+      @parse_recursion_depth = 0
       @is_constant_assignment = false
 
       # Keeps track of current call args starting locations,
@@ -288,6 +341,27 @@ module Crystal
       exp
     end
 
+    # C-4 fix (docs_c4_design.md §3 Layer 3): bound recursive-descent parse
+    # depth so pathological input degrades to a clean SyntaxException instead of
+    # an uncatchable VM call-stack trap in the browser. Increments a single
+    # shared counter around a recursive edge and raises past MAX_PARSE_RECURSION.
+    # Used at every unbounded recursion chokepoint (parse_op_assign /
+    # parse_prefix / parse_pow / parse_union_type / parse_macro_control /
+    # parse_macro_if). `ensure` guarantees the
+    # depth is decremented on normal return, early `return` inside the block,
+    # and on the raised exception alike.
+    private def with_recursion_guard(&)
+      @parse_recursion_depth += 1
+      begin
+        if @parse_recursion_depth > MAX_PARSE_RECURSION
+          raise "syntax nesting too deep (exceeds #{MAX_PARSE_RECURSION})"
+        end
+        yield
+      ensure
+        @parse_recursion_depth -= 1
+      end
+    end
+
     def parse_expression
       location = @token.location
       atomic = parse_op_assign
@@ -315,6 +389,7 @@ module Crystal
             rescue_body = parse_op_assign
             rescues = [Rescue.new(rescue_body).at(rescue_location).at_end(rescue_body)] of Rescue
             if atomic.is_a?(Assign)
+              location = atomic.value.location
               atomic.value = ex = ExceptionHandler.new(atomic.value, rescues)
             else
               atomic = ex = ExceptionHandler.new(atomic, rescues)
@@ -326,13 +401,23 @@ module Crystal
             next_token_skip_space
             ensure_body = parse_op_assign
             if atomic.is_a?(Assign)
-              atomic.value = ex = ExceptionHandler.new(atomic.value, ensure: ensure_body)
+              location = atomic.value.location
+              if (value = atomic.value).is_a?(ExceptionHandler)
+                ex = value.tap(&.ensure = ensure_body)
+              else
+                ex = atomic.value = ExceptionHandler.new(value, ensure: ensure_body)
+                ex.suffix = true
+              end
             else
-              atomic = ex = ExceptionHandler.new(atomic, ensure: ensure_body)
+              if atomic.is_a?(ExceptionHandler)
+                ex = atomic.tap(&.ensure = ensure_body)
+              else
+                ex = atomic = ExceptionHandler.new(atomic, ensure: ensure_body)
+                ex.suffix = true
+              end
             end
             ex.at(location).at_end(ensure_body)
             ex.ensure_location = ensure_location
-            ex.suffix = true
           else
             break
           end
@@ -362,6 +447,22 @@ module Crystal
     end
 
     def parse_op_assign(allow_ops = true, allow_suffix = true)
+      # C-4 fix: parse_op_assign is the single chokepoint that EVERY nested
+      # expression container re-enters exactly once per nesting level —
+      # parenthesized expressions, array/hash/tuple literals, call arguments,
+      # index subscripts, string interpolations, and (via parse_expression)
+      # block/begin bodies all bottom out here. Guarding it — rather than only
+      # parse_expression — bounds all of them, so pathological input like
+      # `[[[[…]]]]` or `f(f(f(…)))` degrades to a clean SyntaxException instead
+      # of trapping the browser's fixed VM call stack. (Unary / `**` / nested
+      # types self-recurse WITHOUT re-entering here, so they carry their own
+      # edge guards in parse_prefix / parse_pow / parse_union_type.)
+      with_recursion_guard do
+        parse_op_assign_internal(allow_ops, allow_suffix)
+      end
+    end
+
+    private def parse_op_assign_internal(allow_ops, allow_suffix)
       doc = @token.doc
       location = @token.location
       start_token = @token
@@ -496,13 +597,19 @@ module Crystal
         next_token_skip_space_or_newline
 
         @no_type_declaration += 1
-        true_val = parse_question_colon
+        # C-4 fix: the right-associative conditional `a ? b : c ? d : e …`
+        # self-recurses through true_val/false_val WITHOUT re-entering
+        # parse_op_assign, so the shared counter never rises and a deep ternary
+        # chain traps the browser VM call stack. Guard just the two recursive
+        # edges (like parse_prefix / parse_pow) so a flat expression pays
+        # nothing and the chain degrades to a clean SyntaxException.
+        true_val = with_recursion_guard { parse_question_colon }
 
         skip_space_or_newline
         check :OP_COLON
         next_token_skip_space_or_newline
 
-        false_val = parse_question_colon
+        false_val = with_recursion_guard { parse_question_colon }
         @no_type_declaration -= 1
 
         cond = If.new(cond, true_val, false_val, ternary: true).at(cond).at_end(false_val)
@@ -520,11 +627,24 @@ module Crystal
         exp = parse_or
       end
 
+      # C-4 fix: `a..b..c..…` parses ITERATIVELY here into a deep left-nested
+      # RangeLiteral. Even though this loop does not recurse, a constant chained
+      # range used as a `when` expression is inserted into a Set(ASTNode) by
+      # add_when_exp, whose `hash`/`==` recurse over the spine and trap the
+      # browser VM call stack DURING parse (before the post-parse AST-depth
+      # check can run). Bound the chain length so a deep range degrades to a
+      # clean SyntaxException. (Real code never chains ranges past a couple;
+      # 128 is far beyond any legitimate use.)
+      range_chain_depth = 0
       while true
         case @token.type
         when .op_period_period?
+          range_chain_depth += 1
+          raise "syntax nesting too deep (exceeds #{MAX_PARSE_RECURSION})" if range_chain_depth > MAX_PARSE_RECURSION
           exp = new_range(exp, location, false)
         when .op_period_period_period?
+          range_chain_depth += 1
+          raise "syntax nesting too deep (exceeds #{MAX_PARSE_RECURSION})" if range_chain_depth > MAX_PARSE_RECURSION
           exp = new_range(exp, location, true)
         else
           return exp
@@ -568,7 +688,15 @@ module Crystal
 
             slash_is_regex!
             next_token_skip_space_or_newline
-            right = parse_{{(right_associative ? name : next_operator).id}}
+            {% if right_associative %}
+              # C-4 fix: right-assoc operators (only `**`) self-recurse once per
+              # operator (`2**2**2**…`). Guard just the recursive edge so a flat
+              # expression pays nothing and the chain degrades to a clean
+              # SyntaxException before it can trap the browser VM call stack.
+              right = with_recursion_guard { parse_{{name.id}} }
+            {% else %}
+              right = parse_{{next_operator.id}}
+            {% end %}
             left = ({{node.id}}).at(location).at_end(right)
             left.name_location = name_location if left.is_a?(Call)
           else
@@ -635,7 +763,11 @@ module Crystal
         location = @token.location
         next_token_skip_space_or_newline
         check_void_expression_keyword
-        arg = parse_prefix
+        # C-4 fix: deep unary chains (`!!!…x`, `----…x`) self-recurse once per
+        # operator. Guard just the recursive edge so a single prefix pays
+        # nothing and the chain degrades to a clean SyntaxException before it
+        # can trap the browser VM call stack.
+        arg = with_recursion_guard { parse_prefix }
         if token_type.op_bang?
           Not.new(arg).at(location).at_end(arg)
         else
@@ -709,9 +841,16 @@ module Crystal
             atomic = parse_nil?(atomic).at(location)
           elsif @token.type.op_bang?
             atomic = parse_negation_suffix(atomic).at(location)
-            atomic = parse_atomic_method_suffix_special(atomic, location)
+            # C-4 fix: `a.!.!.!…` re-enters parse_atomic_method_suffix through
+            # parse_atomic_method_suffix_special once per `.!`, a self-recursion
+            # that never re-enters parse_op_assign. Guard the recursive edge so
+            # a deep chain degrades to a clean SyntaxException, not a VM trap.
+            atomic = with_recursion_guard { parse_atomic_method_suffix_special(atomic, location) }
           elsif @token.type.op_lsquare?
-            return parse_atomic_method_suffix(atomic, location)
+            # C-4 fix: `a.[0].[0].[0]…` re-enters parse_atomic_method_suffix
+            # directly once per `.[`, another self-recursion off the guarded
+            # chokepoints. Guard the recursive edge.
+            return with_recursion_guard { parse_atomic_method_suffix(atomic, location) }
           else
             name = case @token.type
                    when .ident?, .const?
@@ -1079,11 +1218,23 @@ module Crystal
           when .begin?
             check_type_declaration { parse_begin }
           when Keyword::NIL
-            check_type_declaration { node_and_next_token NilLiteral.new }
+            check_type_declaration do
+              @wants_regex = false
+              slash_is_not_regex!
+              node_and_next_token NilLiteral.new
+            end
           when .true?
-            check_type_declaration { node_and_next_token BoolLiteral.new(true) }
+            check_type_declaration do
+              @wants_regex = false
+              slash_is_not_regex!
+              node_and_next_token BoolLiteral.new(true)
+            end
           when .false?
-            check_type_declaration { node_and_next_token BoolLiteral.new(false) }
+            check_type_declaration do
+              @wants_regex = false
+              slash_is_not_regex!
+              node_and_next_token BoolLiteral.new(false)
+            end
           when .yield?
             check_type_declaration { parse_yield }
           when .with?
@@ -1229,7 +1380,7 @@ module Crystal
           set_visibility parse_var_or_call
         end
       when .const?
-        parse_generic_or_custom_literal
+        parse_const
       when .instance_var?
         if @in_macro_expression && @token.value == "@type"
           @is_macro_def = true
@@ -1261,13 +1412,15 @@ module Crystal
       end
     end
 
-    def parse_type_declaration(var)
+    def parse_type_declaration(var, is_const = false)
       next_token_skip_space_or_newline
       var_type = parse_bare_proc_type
       skip_space
       if @token.type.op_eq?
         next_token_skip_space_or_newline
         value = parse_op_assign_no_control
+      elsif is_const
+        raise "expected '=' for constant type declaration"
       end
       TypeDeclaration.new(var, var_type, value).at(var).at_end(value || var_type)
     end
@@ -1307,10 +1460,19 @@ module Crystal
       end
     end
 
-    def parse_generic_or_custom_literal
-      type = parse_generic(expression: true)
+    def parse_const(global = false, location = @token.location)
+      type = parse_generic global, location, expression: true
+      space_after_name = @token.type.space?
       skip_space
-      parse_custom_literal type
+
+      if @no_type_declaration == 0 && @token.type.op_colon? && type.is_a?(Path)
+        unless space_after_name
+          warnings.add_warning_at(@token.location, "space required before colon in type declaration (run `crystal tool format` to fix this)")
+        end
+        parse_type_declaration(type, is_const: true)
+      else
+        parse_custom_literal type
+      end
     end
 
     def parse_custom_literal(type)
@@ -1401,8 +1563,8 @@ module Crystal
       slash_is_regex!
       next_token_skip_statement_end
       exps = parse_expressions
-      node, end_location = parse_exception_handler exps, begin_location: begin_location
-      if !node.is_a?(ExceptionHandler) && (!node.is_a?(Expressions) || !node.keyword.none?)
+      node, end_location, found_handler = parse_exception_handler exps, begin_location: begin_location
+      if !found_handler && (!node.is_a?(Expressions) || !node.keyword.none?)
         node = Expressions.new([node])
       end
       node.at(begin_location).at_end(end_location)
@@ -1462,6 +1624,7 @@ module Crystal
 
       check_ident :end
       slash_is_not_regex!
+      @wants_regex = false
       next_token_skip_space
 
       if rescues || a_ensure
@@ -1470,9 +1633,9 @@ module Crystal
         ex.implicit = true if implicit
         ex.else_location = else_location
         ex.ensure_location = ensure_location
-        {ex, end_location}
+        {ex, end_location, true}
       else
-        {exp, end_location}
+        {exp, end_location, false}
       end
     end
 
@@ -1597,6 +1760,7 @@ module Crystal
         skip_space_or_newline
         check :OP_RPAREN
         end_location = token_end_location
+        @wants_regex = false
         next_token_skip_space
       else
         skip_space
@@ -1642,6 +1806,7 @@ module Crystal
           exp = parse_op_assign
           call.name = "#{call.name}="
           call.args << exp
+          call.at_end(exp)
         end
       else
         # At this point we want to attach the "do" to the next call
@@ -1660,8 +1825,10 @@ module Crystal
         if @token.type.op_eq?
           unexpected_token unless can_be_assigned?(call)
 
-          next_token_skip_space
+          next_token
+
           if @token.type.op_lparen?
+            skip_space
             next_token_skip_space
             exp = parse_op_assign
             check :OP_RPAREN
@@ -1670,10 +1837,13 @@ module Crystal
             call.args = [exp] of ASTNode
             call = parse_atomic_method_suffix call, location
           else
+            skip_space
             exp = parse_op_assign
             call.name = "#{call.name}="
             call.args = [exp] of ASTNode
           end
+
+          call.at_end(exp)
         else
           call = parse_atomic_method_suffix call, location
 
@@ -1682,6 +1852,7 @@ module Crystal
             exp = parse_op_assign
             call.name = "#{call.name}="
             call.args << exp
+            call.at_end(exp)
           end
         end
 
@@ -1941,7 +2112,7 @@ module Crystal
           next_token_skip_statement_end
           check_not_pipe_before_proc_literal_body
           body = parse_expressions
-          body, end_location = parse_exception_handler body, implicit: true
+          body, end_location, _ = parse_exception_handler body, implicit: true
         elsif @token.type.op_lcurly?
           next_token_skip_statement_end
           check_not_pipe_before_proc_literal_body
@@ -2103,9 +2274,8 @@ module Crystal
       delimiter_state = @token.delimiter_state
 
       pieces = [] of Piece
-      has_interpolation = false
 
-      delimiter_state, has_interpolation, options, end_location = consume_delimiter pieces, delimiter_state, has_interpolation
+      delimiter_state, options, end_location = consume_delimiter pieces, delimiter_state
 
       if want_skip_space && delimiter_state.kind.string?
         while true
@@ -2115,37 +2285,39 @@ module Crystal
           if passed_backslash_newline && @token.type.delimiter_start? && @token.delimiter_state.kind.string?
             next_string_token(delimiter_state)
             delimiter_state = @token.delimiter_state
-            delimiter_state, has_interpolation, options, end_location = consume_delimiter pieces, delimiter_state, has_interpolation
+            delimiter_state, options, end_location = consume_delimiter pieces, delimiter_state
           else
             break
           end
         end
       end
 
-      if has_interpolation
-        pieces = combine_interpolation_pieces(pieces, delimiter_state)
-        result = StringInterpolation.new(pieces).at(location)
-      else
-        string = combine_pieces(pieces, delimiter_state)
-        result = StringLiteral.new string
-      end
+      result = combine_pieces(pieces, delimiter_state).at(location).at_end(end_location)
 
       case delimiter_state.kind
       when .command?
-        result = Call.new("`", result).at(location)
+        result = Call.new("`", result).at(result)
       when .regex?
-        if result.is_a?(StringLiteral) && (regex_error = Regex.error?(result.value))
+        if result.is_a?(StringLiteral) && (regex_error = RegexLiteralSyntax.error?(result.value))
           raise "invalid regex: #{regex_error}", location
         end
 
-        result = RegexLiteral.new(result, options).at(location)
+        result = RegexLiteral.new(result, options).at(result)
       else
         # no special treatment
       end
 
-      result.end_location = end_location
-
       result
+    end
+
+    private def combine_pieces(pieces, delimiter_state)
+      if pieces.any?(&.value.is_a?(ASTNode))
+        pieces = combine_interpolation_pieces(pieces, delimiter_state)
+        StringInterpolation.new(pieces)
+      else
+        string = combine_stringliteral_pieces(pieces, delimiter_state)
+        StringLiteral.new(string)
+      end
     end
 
     private def combine_interpolation_pieces(pieces, delimiter_state)
@@ -2159,7 +2331,7 @@ module Crystal
       end
     end
 
-    private def combine_pieces(pieces, delimiter_state)
+    private def combine_stringliteral_pieces(pieces, delimiter_state)
       if needs_heredoc_indent_removed?(delimiter_state)
         pieces = remove_heredoc_indent(pieces, delimiter_state.heredoc_indent)
         pieces.join { |piece| piece.as(StringLiteral).value }
@@ -2168,7 +2340,7 @@ module Crystal
       end
     end
 
-    def consume_delimiter(pieces, delimiter_state, has_interpolation)
+    def consume_delimiter(pieces, delimiter_state)
       options = Regex::CompileOptions::None
       end_location = nil
       while true
@@ -2197,35 +2369,40 @@ module Crystal
             raise "Unterminated string literal"
           end
         else
-          line_number = @token.line_number
-          delimiter_state = @token.delimiter_state
           next_token_skip_space_or_newline
-          old_inside_interpolation = @inside_interpolation
-          @inside_interpolation = true
-          exp = preserve_stop_on_do { parse_expression }
 
-          # We cannot reduce `StringLiteral` of interpolation inside heredoc into `String`
-          # because heredoc try to remove its indentation.
-          if exp.is_a?(StringLiteral) && !delimiter_state.kind.heredoc?
-            pieces << Piece.new(exp.value, line_number)
-          else
-            pieces << Piece.new(exp, line_number)
-            has_interpolation = true
-          end
-
-          skip_space_or_newline
-          if !@token.type.op_rcurly?
-            raise "Unterminated string interpolation"
-          end
-
-          @token.delimiter_state = delimiter_state
-          next_string_token(delimiter_state)
-          @inside_interpolation = old_inside_interpolation
+          line_number = @token.line_number
+          exp = consume_interpolation(delimiter_state)
+          next_string_token delimiter_state
+          pieces << Piece.new(exp, line_number)
           delimiter_state = @token.delimiter_state
         end
       end
 
-      {delimiter_state, has_interpolation, options, end_location}
+      {delimiter_state, options, end_location}
+    end
+
+    def consume_interpolation(delimiter_state)
+      old_inside_interpolation = @inside_interpolation
+      @inside_interpolation = true
+
+      exp = preserve_stop_on_do { parse_expression }
+
+      skip_space_or_newline
+      if !@token.type.op_rcurly?
+        raise "Unterminated string interpolation"
+      end
+
+      @token.delimiter_state = delimiter_state
+      @inside_interpolation = old_inside_interpolation
+
+      # We cannot reduce `StringLiteral` of interpolation inside heredoc into `String`
+      # because heredoc try to remove its indentation.
+      if exp.is_a?(StringLiteral) && !delimiter_state.kind.heredoc?
+        exp = exp.value
+      end
+
+      exp
     end
 
     def consume_regex_options
@@ -2265,16 +2442,14 @@ module Crystal
       delimiter_state = @token.delimiter_state
 
       pieces = [] of Piece
-      has_interpolation = false
 
-      delimiter_state, has_interpolation, _options, end_location = consume_delimiter pieces, delimiter_state, has_interpolation
+      delimiter_state, _options, end_location = consume_delimiter pieces, delimiter_state
 
-      if has_interpolation
-        pieces = combine_interpolation_pieces(pieces, delimiter_state)
-        node.expressions.concat(pieces)
+      result = combine_pieces(pieces, delimiter_state)
+      if result.is_a?(StringInterpolation)
+        node.expressions.concat(result.expressions)
       else
-        string = combine_pieces(pieces, delimiter_state)
-        node.expressions.push(StringLiteral.new(string).at(node).at_end(end_location))
+        node.expressions.push(result.at(node).at_end(end_location))
       end
 
       node.heredoc_indent = delimiter_state.heredoc_indent
@@ -2402,32 +2577,89 @@ module Crystal
     end
 
     def parse_string_array
-      parse_string_or_symbol_array StringLiteral, "String"
+      strings, end_location = parse_string_or_symbol_array_strings do |pieces|
+        combine_pieces(pieces, @token.delimiter_state)
+      end
+
+      ArrayLiteral.new(strings, Path.global("String")).at_end(end_location)
     end
 
     def parse_symbol_array
-      parse_string_or_symbol_array SymbolLiteral, "Symbol"
+      strings, end_location = parse_string_or_symbol_array_strings do |pieces|
+        string = combine_stringliteral_pieces(pieces, @token.delimiter_state)
+        SymbolLiteral.new(string)
+      end
+
+      ArrayLiteral.new(strings, Path.global("Symbol")).at_end(end_location)
     end
 
-    def parse_string_or_symbol_array(klass, elements_type)
+    def parse_string_or_symbol_array_strings(&)
       strings = [] of ASTNode
-      end_location = nil
 
-      while true
-        next_string_array_token
-        case @token.type
-        when .string?
-          strings << klass.new(@token.value.to_s).at(@token.location).at_end(token_end_location)
-        when .string_array_end?
-          end_location = token_end_location
-          next_token
-          break
-        else
-          raise "Unterminated #{elements_type.downcase} array literal"
+      while !@token.type.string_array_end?
+        if element = parse_percent_array_element { |pieces| yield pieces }
+          strings << element
         end
       end
 
-      ArrayLiteral.new(strings, Path.global(elements_type)).at_end(end_location)
+      check :STRING_ARRAY_END
+
+      end_location = @token.location
+
+      next_token
+
+      {strings, end_location}
+    end
+
+    def parse_percent_array_element(&)
+      pieces = [] of Piece
+      start_location = nil
+      end_location = nil
+      delimiter_state = @token.delimiter_state
+
+      while true
+        end_location = token_end_location
+        next_string_token(delimiter_state)
+        start_location ||= @token.location
+        delimiter_state = @token.delimiter_state
+        case @token.type
+        when .string?
+          pieces << Piece.new(@token.value.to_s, @token.line_number)
+        when .interpolation_start?
+          line_number = @token.line_number
+          # parse interpolation expression
+          next_token_skip_space_or_newline
+          if @token.type.op_star?
+            unless pieces.empty?
+              raise "splat interpolation must be the only piece in a string array element", @token
+            end
+
+            splat_location = @token.location
+            next_token_skip_space_or_newline
+
+            exp = consume_interpolation(delimiter_state)
+
+            next_string_token(delimiter_state)
+            unless @token.type.space? || @token.type.string_array_end?
+              raise "splat interpolation must be the only piece in a string array element", @token
+            end
+
+            if exp.is_a?(String)
+              exp = StringLiteral.new(exp)
+            end
+
+            return Splat.new(exp).at(splat_location)
+          else
+            pieces << Piece.new(consume_interpolation(delimiter_state), line_number)
+          end
+        else
+          break
+        end
+      end
+
+      return if pieces.empty?
+
+      (yield pieces).at(start_location).at_end(end_location)
     end
 
     def parse_empty_array_literal
@@ -2515,12 +2747,13 @@ module Crystal
         else
           if @token.type.op_star?
             first_is_splat = true
+            first_splat_location = @token.location
             next_token_skip_space_or_newline
           end
 
           key_location = @token.location
           first_key = parse_op_assign_no_control
-          first_key = Splat.new(first_key).at(location) if first_is_splat
+          first_key = Splat.new(first_key).at(first_splat_location) if first_is_splat
           case @token.type
           when .op_colon?
             unexpected_token if first_is_splat
@@ -2923,22 +3156,33 @@ module Crystal
     # value, but the second same call returns something different
     # and matches it.
     def when_exp_constant?(exp)
-      case exp
-      when NilLiteral, BoolLiteral, CharLiteral, NumberLiteral,
-           StringLiteral, SymbolLiteral, Path
-        true
-      when ArrayLiteral
-        exp.elements.all? { |e| when_exp_constant?(e) }
-      when TupleLiteral
-        exp.elements.all? { |e| when_exp_constant?(e) }
-      when RegexLiteral
-        when_exp_constant?(exp.value)
-      when RangeLiteral
-        when_exp_constant?(exp.from) &&
-          when_exp_constant?(exp.to)
-      else
-        false
+      # C-4 fix: this is a parser-time recursive AST walk. A deeply chained
+      # range spine in a `when` clause (`when 1..2..3..…`, built iteratively by
+      # parse_range) would recurse here once per level and trap the browser VM
+      # call stack DURING parse. Walk iteratively with an explicit stack:
+      # every reachable node must be a constant literal, else the whole
+      # expression is non-constant (return false on the first non-constant).
+      stack = [exp] of ASTNode
+      until stack.empty?
+        node = stack.pop
+        case node
+        when NilLiteral, BoolLiteral, CharLiteral, NumberLiteral,
+             StringLiteral, SymbolLiteral, Path
+          # constant leaf — nothing to descend into
+        when ArrayLiteral
+          stack.concat node.elements
+        when TupleLiteral
+          stack.concat node.elements
+        when RegexLiteral
+          stack.push node.value
+        when RangeLiteral
+          stack.push node.from
+          stack.push node.to
+        else
+          return false
+        end
       end
+      true
     end
 
     def when_expression_end
@@ -3103,8 +3347,18 @@ module Crystal
       result
     end
 
+    # Told about every def with a body this parser reads, with where the
+    # def starts, when the caller can read the source again later (see
+    # `LazyDefBody`).
+    property def_body_recorder : DefBodyRecorder?
+
+    abstract class DefBodyRecorder
+      abstract def record(a_def : Def, start : Lexer::LocationState, type_nest : Int32) : Nil
+    end
+
     def parse_def(is_abstract = false, is_macro_def = false, doc = nil)
       doc ||= @token.doc
+      def_start = @def_body_recorder && !is_abstract ? token_start_location_state : nil
 
       prepare_parse_def
       a_def = with_isolated_var_scope do
@@ -3124,6 +3378,9 @@ module Crystal
       @assigns_special_var = false
       @block_arg_name = nil
       @is_macro_def = false
+      if def_start && (recorder = @def_body_recorder)
+        recorder.record(a_def, def_start, @type_nest)
+      end
       a_def
     end
 
@@ -3283,7 +3540,8 @@ module Crystal
           if macro_var_name[0].uppercase? || macro_var_name[0].titlecase?
             warnings.add_warning_at @token.location, "macro fresh variables with constant names are deprecated"
           end
-          if current_char == '{'
+
+          if lookahead { next_token.type.op_lcurly? }
             if macro_var_name.size == 1
               warnings.add_warning_at @token.location, "single-letter macro fresh variables with indices are deprecated"
             end
@@ -3317,19 +3575,15 @@ module Crystal
     end
 
     def parse_macro_var_exps
-      next_token # '{'
       next_token
 
       exps = [] of ASTNode
-      while true
+      while !@token.type.op_rcurly?
         exps << parse_expression_inside_macro
         skip_space
         case @token.type
         when .op_comma?
           next_token_skip_space
-          if @token.type.op_rcurly?
-            break
-          end
         when .op_rcurly?
           break
         else
@@ -3399,6 +3653,22 @@ module Crystal
     end
 
     def parse_macro_control(start_location, macro_state = Token::MacroState.default)
+      # C-4 fix (docs_c4_design.md §3 Layer 3): the macro-control family
+      # (parse_macro_control / parse_macro_if / parse_macro_body) mutually
+      # recurses once per nested {% if %} / {% unless %} / {% begin %} /
+      # {% for %} / {% verbatim %} level. Every parse_macro_body re-entry is
+      # reached through a guarded parse_macro_control or parse_macro_if frame,
+      # so guarding this edge on the shared @parse_recursion_depth counter makes
+      # deep macro nesting raise the clean "syntax nesting too deep"
+      # SyntaxException instead of trapping the browser's fixed ~1 MB VM call
+      # stack (L1-report break C-4). Wrapper-delegates to _internal (like
+      # parse_op_assign) so the body's early `return`s stay ordinary returns.
+      with_recursion_guard do
+        parse_macro_control_internal(start_location, macro_state)
+      end
+    end
+
+    private def parse_macro_control_internal(start_location, macro_state)
       location = @token.location
       next_token_skip_space_or_newline
 
@@ -3491,6 +3761,16 @@ module Crystal
     end
 
     def parse_macro_if(start_location, macro_state, check_end = true, is_unless = false)
+      # C-4 fix: an `elsif` chain ({% if %}{% elsif %}{% elsif %}…) re-enters
+      # parse_macro_if DIRECTLY, bypassing parse_macro_control's guard, so this
+      # edge carries its own guard on the same shared @parse_recursion_depth
+      # counter. Bounds elsif depth to a clean SyntaxException, not a VM trap.
+      with_recursion_guard do
+        parse_macro_if_internal(start_location, macro_state, check_end, is_unless)
+      end
+    end
+
+    private def parse_macro_if_internal(start_location, macro_state, check_end, is_unless)
       location = @token.location
 
       next_token_skip_space
@@ -3796,7 +4076,7 @@ module Crystal
             end
             body = Expressions.from(exps).at(body)
           end
-          body, end_location = parse_exception_handler body, implicit: true
+          body, end_location, _ = parse_exception_handler body, implicit: true
         end
       end
 
@@ -3843,6 +4123,12 @@ module Crystal
 
     def compute_block_arg_yields(block_arg)
       block_arg_restriction = block_arg.restriction
+
+      # Unwrap parens unions
+      while block_arg_restriction.is_a?(Union) && block_arg_restriction.singleton?
+        block_arg_restriction = block_arg_restriction.types.first
+      end
+
       if block_arg_restriction.is_a?(ProcNotation)
         @block_arity = block_arg_restriction.inputs.try(&.size) || 0
       else
@@ -4213,6 +4499,22 @@ module Crystal
     end
 
     def parse_if(check_end = true)
+      # C-4 fix (docs_c4_implementation_notes.md): an `if`/`elsif` chain
+      # (`if … elsif … elsif …`) re-enters parse_if DIRECTLY through
+      # parse_if_after_condition's `elsif` branch (`a_else = parse_if
+      # check_end: false`), bypassing parse_op_assign's guard (each elsif
+      # condition enters+exits that guard and returns before the next parse_if,
+      # so the shared counter never accumulates across the chain). Guard the
+      # whole body — the same wrapper->_internal pattern used for parse_macro_if
+      # — so a deep elsif chain raises the clean "syntax nesting too deep"
+      # SyntaxException instead of trapping the browser's fixed ~1 MB VM call
+      # stack (L1-report break C-4).
+      with_recursion_guard do
+        parse_if_internal(check_end)
+      end
+    end
+
+    private def parse_if_internal(check_end)
       location = @token.location
 
       slash_is_regex!
@@ -4335,12 +4637,11 @@ module Crystal
         name = @token.type.to_s
       end
 
-      is_var = var?(name)
+      is_var = !global && var?(name)
 
       # If the name is a var and '+' or '-' follow, never treat the name as a call
       if is_var && next_comes_plus_or_minus?
-        var = Var.new(name)
-        var.doc = doc
+        var = doc ? DocumentedVar.new(name, doc) : Var.new(name)
         var.location = name_location
         var.end_location = end_location
         next_token
@@ -4348,6 +4649,12 @@ module Crystal
       end
 
       @wants_regex = false
+      # Some keyword tokens (e.g. `self`, `super`) early-return from the
+      # lexer without resetting `@slash_is_regex`, so it can persist from
+      # an earlier `slash_is_regex!` and make `self/2` or `super/2` lex
+      # as a regex. The atomic we've just parsed is a value, so the next
+      # `/` is always division.
+      slash_is_not_regex!
       next_token
 
       name_followed_by_space = @token.type.space?
@@ -4490,7 +4797,8 @@ module Crystal
 
         raise "block already specified with &" if block
         parse_block2 do |body|
-          parse_exception_handler body, implicit: true
+          body, end_location, _ = parse_exception_handler body, implicit: true
+          {body, end_location}
         end
       else
         parse_curly_block(block)
@@ -4504,6 +4812,7 @@ module Crystal
           check :OP_RCURLY
           end_location = token_end_location
           slash_is_not_regex!
+          @wants_regex = false
           next_token_skip_space
           {body, end_location}
         end
@@ -4610,10 +4919,16 @@ module Crystal
 
         while true
           sub_location = @token.location
-          sub_var, new_found_splat_in_nested_expression, sub_unpack_expressions = parse_block_param(
-            found_splat: found_splat_in_nested_expression,
-            all_names: all_names,
-          )
+          # C-4 fix: nested block-parameter unpacking `|((((x))))|` re-enters
+          # parse_block_param once per `(` without passing a guarded chokepoint.
+          # Guard the recursive edge so a deep unpack raises a clean
+          # SyntaxException instead of trapping the browser VM call stack.
+          sub_var, new_found_splat_in_nested_expression, sub_unpack_expressions = with_recursion_guard do
+            parse_block_param(
+              found_splat: found_splat_in_nested_expression,
+              all_names: all_names,
+            )
+          end
 
           unpack_expression =
             if sub_unpack_expressions
@@ -5007,9 +5322,7 @@ module Crystal
       when .ident?
         set_visibility parse_var_or_call global: true, location: location
       when .const?
-        ident = parse_generic global: true, location: location, expression: true
-        skip_space
-        parse_custom_literal ident
+        parse_const global: true, location: location
       else
         unexpected_token
       end
@@ -5044,16 +5357,24 @@ module Crystal
     end
 
     def parse_union_type
-      type = parse_atomic_type_with_suffix
-      return type unless @token.type.op_bar?
+      # C-4 fix: nested generic/union/proc types (`Pointer(Pointer(…))`, deep
+      # unions, proc types) re-enter parse_union_type once per nesting level via
+      # parse_type_arg / parse_type_splat / the `(` case of parse_atomic_type.
+      # This is the single type-parsing chokepoint, so guarding the whole body
+      # bounds every nested-type descent. `return` inside still decrements the
+      # depth via with_recursion_guard's `ensure`.
+      with_recursion_guard do
+        type = parse_atomic_type_with_suffix
+        next type unless @token.type.op_bar?
 
-      types = [type]
-      while @token.type.op_bar?
-        next_token_skip_space_or_newline
-        types << parse_atomic_type_with_suffix
+        types = [type]
+        while @token.type.op_bar?
+          next_token_skip_space_or_newline
+          types << parse_atomic_type_with_suffix
+        end
+
+        Union.new(types).at(type).at_end(types.last)
       end
-
-      Union.new(types).at(type).at_end(types.last)
     end
 
     def parse_atomic_type_with_suffix
@@ -5100,16 +5421,23 @@ module Crystal
         parse_proc_type_output(nil, location)
       when .op_lparen?
         next_token_skip_space_or_newline
-        type = parse_type_splat { parse_union_type }
-        if type.is_a?(Union)
-          type.at(location).at_end(@token.location)
-        end
         if @token.type.op_rparen?
+          # ProcNotation without argument types: `() ->`
+          next_token_skip_space
+          check :OP_MINUS_GT
+          return parse_proc_type_output([] of ASTNode, location)
+        end
+
+        type = parse_type_splat { parse_union_type }
+        if @token.type.op_rparen?
+          end_location = @token.location
           next_token_skip_space
           if @token.type.op_minus_gt? # `(A) -> B` case
-            type = parse_proc_type_output([type], location)
+            type = parse_proc_type_output([type] of ASTNode, location)
           elsif type.is_a?(Splat)
             raise "invalid type splat", type.location.not_nil!
+          else
+            type = Union.parens(type).at(location).at_end(end_location)
           end
         else
           input_types = [type]
@@ -5122,6 +5450,11 @@ module Crystal
             type = parse_proc_type_output(input_types, input_types.first.location)
             check :OP_RPAREN
             next_token_skip_space
+            unless @token.type.op_minus_gt?
+              # Usually the parenthesis is encoded in a Union instance.
+              # But not when nesting proc notations like `(->) ->`.
+              type = Union.parens(type).at(type)
+            end
           else # `(A, B, C) -> D` case
             check :OP_RPAREN
             next_token_skip_space
@@ -5419,37 +5752,43 @@ module Crystal
     end
 
     def type_start?
-      while @token.type.op_lparen? || @token.type.op_lcurly?
-        next_token_skip_space_or_newline
-      end
-
-      # TODO: the below conditions are not complete, and there are many false-positive or true-negative examples.
-
-      case @token.type
-      when .ident?
-        return false if named_tuple_start?
-        case @token.value
-        when Keyword::TYPEOF
-          true
-        when Keyword::SELF, "self?"
-          next_token_skip_space
-          delimiter_or_type_suffix?
-        else
-          false
+      # C-4 fix: the leading-splat case (`*`) used to tail-recurse into
+      # type_start?; a deep `********…Type` lookahead would trap the browser VM
+      # call stack DURING a peek. Loop instead — behaviour is identical (each
+      # `*` consumes a token and re-checks), but bounded to O(1) native stack.
+      while true
+        while @token.type.op_lparen? || @token.type.op_lcurly?
+          next_token_skip_space_or_newline
         end
-      when .const?
-        return false if named_tuple_start?
-        type_path_start?
-      when .op_colon_colon?
-        next_token
-        type_path_start?
-      when .underscore?, .op_minus_gt?
-        true
-      when .op_star?
-        next_token_skip_space_or_newline
-        type_start?
-      else
-        false
+
+        # TODO: the below conditions are not complete, and there are many false-positive or true-negative examples.
+
+        case @token.type
+        when .ident?
+          return false if named_tuple_start?
+          case @token.value
+          when Keyword::TYPEOF
+            return true
+          when Keyword::SELF, "self?"
+            next_token_skip_space
+            return delimiter_or_type_suffix?
+          else
+            return false
+          end
+        when .const?
+          return false if named_tuple_start?
+          return type_path_start?
+        when .op_colon_colon?
+          next_token
+          return type_path_start?
+        when .underscore?, .op_minus_gt?
+          return true
+        when .op_star?
+          next_token_skip_space_or_newline
+          # loop (was: type_start?)
+        else
+          return false
+        end
       end
     end
 
@@ -5465,20 +5804,26 @@ module Crystal
     end
 
     def delimiter_or_type_suffix?
-      case @token.type
-      when .op_period?
-        next_token_skip_space_or_newline
-        @token.keyword?(:class)
-      when .op_question?, .op_star?, .op_star_star?
-        # They are conflicted with operators, so more look-ahead is needed.
-        next_token_skip_space
-        delimiter_or_type_suffix?
-      when .op_minus_gt?, .op_bar?, .op_comma?, .op_eq_gt?, .newline?, .eof?,
-           .op_eq?, .op_semicolon?, .op_lparen?, .op_rparen?, .op_lsquare?, .op_rsquare?
-        # -> | , => \n EOF = ; ( ) [ ]
-        true
-      else
-        false
+      # C-4 fix: the `? * **` case used to tail-recurse; a long run of type
+      # suffixes (`Int32 ? ? ? …` / `Int32 ** ** …`) in a lookahead would trap
+      # the browser VM call stack DURING a peek. Loop instead — identical
+      # behaviour, bounded native stack.
+      while true
+        case @token.type
+        when .op_period?
+          next_token_skip_space_or_newline
+          return @token.keyword?(:class)
+        when .op_question?, .op_star?, .op_star_star?
+          # They are conflicted with operators, so more look-ahead is needed.
+          next_token_skip_space
+          # loop (was: delimiter_or_type_suffix?)
+        when .op_minus_gt?, .op_bar?, .op_comma?, .op_eq_gt?, .newline?, .eof?,
+             .op_eq?, .op_semicolon?, .op_lparen?, .op_rparen?, .op_lsquare?, .op_rsquare?
+          # -> | , => \n EOF = ; ( ) [ ]
+          return true
+        else
+          return false
+        end
       end
     end
 
@@ -5916,7 +6261,7 @@ module Crystal
             next_token
           else
             body = parse_expressions
-            body, end_location = parse_exception_handler body, implicit: true
+            body, end_location, _ = parse_exception_handler body, implicit: true
           end
 
           @fun_nest -= 1
@@ -6116,13 +6461,13 @@ module Crystal
 
     def parse_c_struct_or_union_fields(exps)
       doc = @token.doc
-      vars = [Var.new(@token.value.to_s).at(@token.location).at_end(token_end_location)]
+      vars = [new_c_struct_or_union_field_var(@token.value.to_s, doc).at(@token.location).at_end(token_end_location)]
 
       next_token_skip_space_or_newline
 
       while @token.type.op_comma?
         next_token_skip_space_or_newline
-        vars << Var.new(check_ident).at(@token.location).at_end(token_end_location)
+        vars << new_c_struct_or_union_field_var(check_ident, doc).at(@token.location).at_end(token_end_location)
         next_token_skip_space_or_newline
       end
 
@@ -6134,9 +6479,12 @@ module Crystal
       skip_statement_end
 
       vars.each do |var|
-        var.doc = doc
         exps << TypeDeclaration.new(var, type).at(var).at_end(type)
       end
+    end
+
+    private def new_c_struct_or_union_field_var(name : String, doc : String?) : Var
+      doc ? DocumentedVar.new(name, doc) : Var.new(name)
     end
 
     def parse_enum_def
@@ -6287,7 +6635,7 @@ module Crystal
         true
       when Call
         return false if node.has_parentheses?
-        no_args = node.args.empty? && node.named_args.nil? && node.block.nil?
+        no_args = node.args.empty? && node.named_args.nil? && node.block.nil? && node.block_arg.nil?
         return true if Lexer.ident?(node.name) && no_args
         node.name == "[]" && (node.args_in_brackets? || no_args)
       else
@@ -6343,8 +6691,10 @@ module Crystal
 
       begin
         @var_scopes.push(Set(String).new)
+        @isolated_var_scope_depth += 1
         yield
       ensure
+        @isolated_var_scope_depth -= 1
         @var_scopes.pop
       end
     end
@@ -6390,7 +6740,10 @@ module Crystal
     end
 
     def var_in_scope?(name)
-      @var_scopes.last.includes? name
+      return true if @var_scopes.last.includes?(name)
+      return false unless @isolated_var_scope_depth == 0
+
+      !!@outer_local_var_lookup.try &.call(name)
     end
 
     def open(symbol, location = @token.location, &)

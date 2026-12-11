@@ -1,0 +1,780 @@
+name: Fork CI
+
+# The checks every pull request to crystal-alpha runs. They cover the platforms
+# the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
+# Linux and arm64 Linux) and the fork's own work. Each job builds the compiler
+# from the branch with the bootstrap compiler and LLVM the tap builds with
+# (upstream Crystal 1.20.0; LLVM 21 on macOS), lets that compiler build itself
+# in release mode, and then runs one part of the checks with it:
+#
+#   std        the standard library specs, the primitives specs, the sample
+#              programs (built plain and with --debug), a release build with
+#              an explicit partition count (--release-units 8), and on x86_64
+#              Linux the format check and the docs build
+#   compiler-NofM  the whole compiler spec suite (make compiler_spec: every
+#              file under spec/compiler), one of M slices per job, chosen with
+#              SPEC_SPLIT so the slices run side by side. The examples are
+#              sliced in the order the spec files define them, so the slices
+#              together run each example exactly once; each slice then runs
+#              its own examples in a random order whose seed the job prints
+#              before the run, with the command that reproduces the slice
+#   release    the release pipeline specs (partitions, islands, release units,
+#              main-function parts, machine cores)
+#   incremental  the incremental compilation specs (the `crystal build` CLI
+#              specs, the build server, persisted inference, module segments,
+#              line patches, stable numbering, the macro run seed)
+#
+# A separate wasm32-simd job builds the SIMD vector type specs for wasm32-wasi
+# with and without simd128 and runs them under wasmtime (tools pinned by
+# version and sha256). A separate llvm15-simd job builds the compiler against
+# LLVM 15 (pinned by version and sha256) and runs the SIMD codegen and
+# standard library specs, so the lowering used before LLVM 19 runs on every
+# pull request.
+#
+# The spec-slice-coverage job proves the compiler-NofM slices of each
+# platform ran every example of the suite exactly once: each slice lists the
+# whole suite (--dry-run) and the examples it ran (JUnit reports), and the job
+# compares the slices' union with the whole list
+# (scripts/check_spec_shard_coverage.sh).
+#
+# One more job, no-upstream-merge, keeps the separation from upstream Crystal
+# (SEPARATION.md): it fails a pull request that carries a commit of an
+# upstream Crystal branch or tag.
+#
+# Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
+# other LLVM versions, cross-compilation smoke tests) and upstream's lint
+# suite run by schedule or by hand instead; each of those workflow files says
+# why at its `on:` block.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - incremental-compilation
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' }}
+
+env:
+  SPEC_SPLIT_DOTS: 160
+  # Compiler flags of `make compiler_spec`, for the spec groups below.
+  FORK_SPEC_FLAGS: >-
+    -D strict_multi_assign -D preview_overload_order
+    -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib
+    --exclude-warnings spec/std --exclude-warnings spec/compiler
+    --exclude-warnings src/float/printer --exclude-warnings src/random.cr
+  # The compiler spec groups. A spec file a branch adds that matches one of
+  # these patterns joins the run on its own; a pattern with no file is left out.
+  RELEASE_SPEC_GROUP: >-
+    spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/main_parts_spec.cr
+    spec/compiler/machine_cores_spec.cr
+  INCREMENTAL_SPEC_GROUP: >-
+    spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler/incremental_rebuild_spec.cr
+    spec/compiler/incremental/*_spec.cr
+    spec/compiler/infer_reuse/*_spec.cr
+    spec/compiler/codegen/module_segments_spec.cr
+    spec/compiler/codegen/module_spill_spec.cr
+    spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler/codegen/stable_numbering_spec.cr
+    spec/compiler/codegen/released_body_spec.cr
+    spec/compiler/memory_budget_spec.cr
+    spec/compiler/macro/macro_run_seed_spec.cr
+  # The patterns above that may match no file: open pull requests add these
+  # files, and a branch from before they existed still runs the rest. Every other pattern must match a file, so a
+  # renamed or deleted spec file fails its job instead of leaving it quietly.
+  SPEC_FILES_THAT_MAY_BE_ABSENT: >-
+    spec/compiler/machine_cores_spec.cr
+    spec/compiler/incremental/*_spec.cr
+  # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
+  # which these runners do not carry. The wasm32 SIMD job, which has wasm-ld
+  # and Binaryen, runs crystal-build-wasm32_spec.cr.
+  FORK_SPEC_EXCLUDED: >-
+    spec/compiler-cli/crystal-build-android_spec.cr
+    spec/compiler-cli/crystal-build-wasm32_spec.cr
+
+jobs:
+  no-upstream-merge:
+    name: no-upstream-merge
+    # Fails when a commit the pull request adds is also on an upstream Crystal
+    # branch or tag (master, release branches, release tags). An upstream
+    # change we adopt arrives as a new commit of ours, with a record under
+    # doc/upstream-decisions/, and passes. See SEPARATION.md.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source with its full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The check refuses a shallow checkout.
+          fetch-depth: 0
+          # Commits and trees only; the check compares commit ids.
+          filter: blob:none
+
+      - name: Test the check on fixture histories
+        run: scripts/test/check_no_upstream_merge_test.sh
+
+      - name: Fetch upstream's branches and tags
+        run: |
+          source scripts/upstream_separation.sh
+          git fetch --no-tags --filter=blob:none "$UPSTREAM_REPOSITORY_URL" \
+            '+refs/heads/*:refs/upstream/heads/*' '+refs/tags/*:refs/upstream/tags/*'
+
+      - name: Check the pull request's commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
+
+  linux:
+    name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        part: [std, release, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
+    env:
+      # Upstream Crystal 1.20.0 with its LLVM, Boehm GC and C libraries, the
+      # bootstrap version the tap builds with; the digest names the multi-arch
+      # index, so each runner pulls its own architecture.
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH as bin/crystal gives it. An init
+          # process reaps the processes the build server leaves behind, as on a
+          # host. Seccomp is off because the default profile blocks io_uring.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
+            --security-opt seccomp=unconfined \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
+
+      - name: Build the compiler from this branch
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Release-build the compiler with itself
+        # The branch's compiler builds itself in release mode, the way a
+        # published build is made (make crystal release=1, which gives
+        # --release-units 8 where the branch's Makefile has it). Everything
+        # below runs with this optimized compiler.
+        run: |
+          touch src/compiler/crystal.cr
+          "$RUNNER_TEMP/in-image" 'make crystal release=1 stats=1 FLAGS=--no-debug'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Check formatting with this branch's formatter
+        if: matrix.part == 'std' && matrix.arch == 'x86_64'
+        # The sources of `make format`, less the vendored copies of Mica and
+        # Beryl, which must match their tagged releases byte for byte
+        # (vendored-sources.yml checks them).
+        run: '"$RUNNER_TEMP/in-image" "bin/crystal tool format --check --exclude src/crystal/mica --exclude src/crystal/vendor src spec samples scripts"'
+
+      - name: Standard library specs
+        if: matrix.part == 'std'
+        timeout-minutes: 25
+        run: '"$RUNNER_TEMP/in-image" "make std_spec threads=1"'
+
+      - name: Primitives specs
+        if: matrix.part == 'std'
+        timeout-minutes: 15
+        run: '"$RUNNER_TEMP/in-image" "make primitives_spec threads=1"'
+
+      - name: Sample programs, plain and with --debug
+        if: matrix.part == 'std'
+        timeout-minutes: 25
+        run: |
+          "$RUNNER_TEMP/in-image" 'make samples'
+          # The second build starts from nothing, so every sample is built again.
+          "$RUNNER_TEMP/in-image" 'make -C samples clean && CRYSTAL_OPTS=--debug make samples'
+
+      - name: Release build with --release-units 8
+        if: matrix.part == 'std'
+        run: |
+          # The Makefile's own check of the release command line, where the
+          # branch has it (make check_release_units).
+          if "$RUNNER_TEMP/in-image" 'make -n check_release_units >/dev/null 2>&1'; then
+            "$RUNNER_TEMP/in-image" 'make check_release_units release_units=8'
+          else
+            echo "::notice::this branch's Makefile has no check_release_units target; the release build below still runs"
+          fi
+          # A release build with an explicit partition count must leave exactly
+          # that many partition objects of the main module, and the program runs.
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_CACHE_DIR=/mnt/.ci/release-units bin/crystal build --release --release-units 8 samples/fibonacci.cr -o .build/fibonacci-release && .build/fibonacci-release'
+          list_of_part_names="$(find .ci/release-units -name '_main.o3.p*of*.o' -printf '%f\n' | sort -u)"
+          echo "$list_of_part_names"
+          part_count="$(echo "$list_of_part_names" | grep -c -E '^_main\.o3\.p[0-7]of8\.o$' || true)"
+          other_count="$(echo "$list_of_part_names" | grep -v -E '^_main\.o3\.p[0-7]of8\.o$' | grep -c . || true)"
+          if [ "$part_count" != 8 ] || [ "$other_count" != 0 ]; then
+            echo "::error::a release build with --release-units 8 left $part_count of 8 partition objects and $other_count others"
+            exit 1
+          fi
+
+      - name: Standard library docs
+        if: matrix.part == 'std' && matrix.arch == 'x86_64'
+        # amber-lsp builds src/docs_main.cr for its standard library lookup.
+        run: '"$RUNNER_TEMP/in-image" "make docs"'
+
+      - name: Compiler specs (${{ matrix.part }})
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        timeout-minutes: 45
+        env:
+          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+        run: |
+          set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_pattern in "${list_of_spec_patterns[@]}"; do
+            list_of_matches=()
+            for spec_file in $spec_pattern; do
+              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
+            done
+            if [ "${#list_of_matches[@]}" = 0 ]; then
+              case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
+                *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
+              esac
+              echo "::error::no spec file matches $spec_pattern: the group in fork-ci.yml names a file that was renamed or deleted"
+              exit 1
+            fi
+            for spec_file in "${list_of_matches[@]}"; do
+              case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+              list_of_spec_files+=("$spec_file")
+            done
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
+          # Standard input is empty, as on a runner without a terminal: the specs'
+          # compilers, build servers and programs never read the terminal.
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose < /dev/null"
+
+      - name: Whole compiler spec suite, one slice
+        if: startsWith(matrix.part, 'compiler-')
+        timeout-minutes: 80
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          slice="${PART#compiler-}"
+          spec_split="${slice%of*}%${slice#*of}"
+          # The slice's examples run in a random order; the seed is printed
+          # before the run so a failure reproduces exactly.
+          spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
+          echo "SPEC_SPLIT=$spec_split order=$spec_seed"
+          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
+          "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
+          mkdir -p .ci/spec-coverage
+          # The whole suite, listed without running it, for spec-slice-coverage.
+          "$RUNNER_TEMP/in-image" '.build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null'
+          # Standard input is empty, as on a runner without a terminal.
+          "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed junit_output=.ci/spec-coverage/examples-run.xml < /dev/null"
+
+      - name: Keep the slice's example lists for spec-slice-coverage
+        if: always() && startsWith(matrix.part, 'compiler-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-coverage-linux-${{ matrix.arch }}-${{ matrix.part }}
+          path: .ci/spec-coverage/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  wasm32-simd:
+    # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
+    # code, so every pull request builds their standard library specs for
+    # wasm32-wasi twice, with --mattr=+simd128 and without it (the scalar
+    # fallback lowering), and runs both under wasmtime. The full wasm32 suite
+    # (wasm32.yml) still runs by hand.
+    name: "wasm32 SIMD specs (simd128 and scalar fallback)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+      WASMTIME_VERSION: 41.0.3
+      WASMTIME_SHA256: 797d0a4f790e79c33ccaf43bfe413f077fff951e3a35145afe7b5a8324f14644
+      WASI_SDK_VERSION: "34.0"
+      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+      BINARYEN_VERSION: "126"
+      BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
+      WASM_LIBS_VERSION: 0.0.3
+      WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen and the wasm32 libraries, verified by sha256
+        run: |
+          mkdir -p .ci/tools/bin .ci/wasm-libs "$RUNNER_TEMP/downloads"
+          cd "$RUNNER_TEMP/downloads"
+
+          curl -fsSL -o wasmtime.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          echo "${WASMTIME_SHA256}  wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf wasmtime.tar.xz
+          install -m 755 "wasmtime-v${WASMTIME_VERSION}-x86_64-linux/wasmtime" "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime"
+
+          curl -fsSL -o wasi-sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          echo "${WASI_SDK_SHA256}  wasi-sdk.tar.gz" | sha256sum -c -
+          tar -xzf wasi-sdk.tar.gz
+          mv "wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux" "$GITHUB_WORKSPACE/.ci/tools/wasi-sdk"
+          ln -s ../wasi-sdk/bin/wasm-ld "$GITHUB_WORKSPACE/.ci/tools/bin/wasm-ld"
+
+          curl -fsSL -o binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          for tool in wasm-opt wasm-merge wasm-dis; do
+            install -m 755 "binaryen-version_${BINARYEN_VERSION}/bin/$tool" "$GITHUB_WORKSPACE/.ci/tools/bin/$tool"
+          done
+
+          curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
+          echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
+          tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+          rm -rf "$RUNNER_TEMP/downloads"
+
+          "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH, the wasm32 libraries on
+          # CRYSTAL_LIBRARY_PATH and the downloaded wasm tools last on PATH.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/mnt/.ci/tools/bin \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && wasm-ld --version && wasm-opt --version'
+
+      - name: Build the compiler from this branch
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Build the SIMD specs for wasm32, with simd128 and without
+        run: |
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs bin/crystal build spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr -o .build/simd_specs_simd128.wasm $WASM32_FLAGS --mattr=+simd128"
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs bin/crystal build spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr -o .build/simd_specs_scalar.wasm $WASM32_FLAGS"
+
+      - name: Check that only the simd128 build holds vector instructions
+        run: |
+          simd128_count="$(.ci/tools/bin/wasm-dis .build/simd_specs_simd128.wasm | grep -c -E 'f32x4|i32x4|i8x16\.shuffle|v128\.' || true)"
+          scalar_count="$(.ci/tools/bin/wasm-dis .build/simd_specs_scalar.wasm | grep -c -E 'f32x4|i32x4|i8x16\.shuffle|v128\.' || true)"
+          echo "vector instructions: simd128 build $simd128_count, scalar build $scalar_count"
+          if [ "$simd128_count" -lt 100 ] || [ "$scalar_count" != 0 ]; then
+            echo "::error::expected vector instructions only in the simd128 build (simd128 $simd128_count, scalar $scalar_count)"
+            exit 1
+          fi
+
+      - name: Run the SIMD specs under wasmtime (simd128)
+        timeout-minutes: 5
+        run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_simd128.wasm < /dev/null
+
+      - name: Run the SIMD specs under wasmtime (scalar fallback)
+        timeout-minutes: 5
+        run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
+
+      - name: Run the wasm32 build specs (wasm-ld, Binaryen)
+        timeout-minutes: 30
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_build_spec spec/compiler-cli/crystal-build-wasm32_spec.cr'
+          "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_build_spec --verbose < /dev/null'
+
+  llvm15-simd:
+    # Before LLVM 19 the SIMD float min and max lower to compares and selects
+    # (llvm.minimum/maximum crash the x86 backend there), so every pull request
+    # builds the compiler against LLVM 15 and runs the SIMD codegen specs and
+    # the Float32x4/Int32x4 standard library specs with it. LLVM 15.0.6 is the
+    # last LLVM 15 release with an x86_64 Linux build; it links statically.
+    name: "LLVM 15 SIMD specs (lowering before LLVM 19)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+      LLVM_VERSION: 15.0.6
+      LLVM_SHA256: 38bc7f5563642e73e69ac5626724e206d6d539fbef653541b34cae0ba9c3f036
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download LLVM 15, verified by sha256
+        run: |
+          mkdir -p .ci/llvm15 "$RUNNER_TEMP/downloads"
+          cd "$RUNNER_TEMP/downloads"
+          curl -fsSL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/clang+llvm-${LLVM_VERSION}-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
+          # Only what building against LLVM needs: llvm-config, the static
+          # LLVM and Polly libraries (llvm-config --libs names Polly) and the
+          # headers.
+          tar -xJf llvm.tar.xz -C "$GITHUB_WORKSPACE/.ci/llvm15" --strip-components=1 --wildcards \
+            '*/bin/llvm-config' '*/lib/libLLVM*.a' '*/lib/libPolly*.a' '*/include/llvm/*' '*/include/llvm-c/*'
+          rm -rf "$RUNNER_TEMP/downloads"
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/sh
+          # Runs one shell command in the build image, in the checkout, with the
+          # standard library on CRYSTAL_PATH and LLVM 15 as the LLVM to build
+          # against.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e LLVM_CONFIG=/mnt/.ci/llvm15/bin/llvm-config \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          "$RUNNER_TEMP/in-image" 'crystal --version && "$LLVM_CONFIG" --version'
+
+      - name: Build the compiler from this branch against LLVM 15
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal stats=1'
+          version="$("$RUNNER_TEMP/in-image" 'bin/crystal --version')"
+          echo "$version"
+          if ! grep -q "LLVM: ${LLVM_VERSION}" <<< "$version"; then
+            echo "::error::expected a compiler built against LLVM ${LLVM_VERSION}"
+            exit 1
+          fi
+
+      - name: Run the SIMD codegen specs
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -Dwithout_interpreter -o .build/simd_codegen_spec spec/compiler/codegen/simd_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/simd_codegen_spec --verbose < /dev/null'
+
+      - name: Run the Float32x4 and Int32x4 standard library specs
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/simd_std_spec --verbose < /dev/null'
+
+  macos:
+    name: "macOS arm64 (${{ matrix.part }})"
+    runs-on: macos-26
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [std, release, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CRYSTAL_CACHE_DIR: ${{ github.workspace }}/.ci/cache
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the bootstrap compiler and LLVM, verified by sha256
+        # Crystal 1.20.0-1 and Homebrew's llvm@21 are what the tap builds with.
+        # Each Homebrew bottle below is downloaded from GHCR by its pinned
+        # sha256, checked against that sha256, and poured from the file, in the
+        # order listed (dependencies first). The runner image's own formula
+        # data and preinstalled kegs play no part, so a new runner image cannot
+        # change what is installed: the list moves only when this file does.
+        # The ghcr.io blob for a bottle is the bottle's sha256, the same value
+        # the formula's bottle block in Homebrew/homebrew-core holds.
+        # The dependency check reads llvm@21's install receipt, which comes from
+        # the checked bottle, so no formula code from outside the pins is read.
+        env:
+          # Homebrew never taps or updates homebrew/core here: auto-update is
+          # off, and the API mode stays on, because with the API off the first
+          # install clones homebrew/core at its moving HEAD.
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_ENV_HINTS: 1
+          # name, version_revision, arm64_tahoe bottle sha256
+          HOMEBREW_BOTTLE_PINS: |-
+            lz4 1.11.1_0 9ab0175d769ca830f573defafb22b020f3e9b4e0862ee6ee9f47e0b46a29468d
+            xz 5.8.5_0 58830f1135725271937d2a70246d6dfc63dc87212a55d0722709798f9a12686a
+            zstd 1.6.0_0 406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
+            llvm@21 21.1.8_1 aef68da81e94be677a2260d4901f156b54e70fbde69a92c0b47d28573eca0f8e
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/bottles"
+          cd "$RUNNER_TEMP/downloads"
+          curl -fsSL -o crystal.tar.gz https://github.com/crystal-lang/crystal/releases/download/1.20.0/crystal-1.20.0-1-darwin-universal.tar.gz
+          echo "d852706dc1c58bd9abc68756f6eceb88f5ac10b01f2bd0d9a3b93e1f26b5036c  crystal.tar.gz" | shasum -a 256 -c -
+          tar -xzf crystal.tar.gz -C "$RUNNER_TEMP/crystal" --strip-components=1
+          rm crystal.tar.gz
+
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
+          while read -r formula pinned_version bottle_sha256; do
+            bottle_version="${pinned_version%_0}"
+            ghcr_repository="${formula//@//}"
+            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.arm64_tahoe.bottle.tar.gz"
+            curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
+              "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
+            echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
+            # A keg the runner image preinstalled comes out first, so the keg
+            # in use is the one poured from the checked file.
+            if brew list --versions "$formula" >/dev/null 2>&1; then
+              echo "replacing the runner image's $(brew list --versions "$formula")"
+              brew uninstall --force --ignore-dependencies "$formula"
+            fi
+            brew install --ignore-dependencies "$bottle_file"
+            installed="$(brew list --versions "$formula")"
+            if [ "$installed" != "$formula $bottle_version" ]; then
+              echo "::error::installed '$installed', pinned '$formula $bottle_version'"
+              exit 1
+            fi
+          done <<< "$HOMEBREW_BOTTLE_PINS"
+
+          # Homebrew read no homebrew/core clone: the step leaves the tap as
+          # the runner image had it.
+          core_tap_after="$([ -d "$core_tap_path" ] && echo present || echo absent)"
+          if [ "$core_tap_before" != "$core_tap_after" ]; then
+            echo "::error::homebrew/core tap was ${core_tap_before} before the installs and ${core_tap_after} after"
+            exit 1
+          fi
+
+          # The runtime dependencies recorded in the poured llvm@21 keg's
+          # receipt, which comes from the checked bottle, are exactly the
+          # other formulae on the list.
+          list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix llvm@21)/INSTALL_RECEIPT.json" | sort)"
+          list_of_pinned_dependencies="$(grep -v '^llvm@21 ' <<< "$HOMEBREW_BOTTLE_PINS" | cut -d' ' -f1 | sort)"
+          echo "llvm@21 receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
+          if [ "$list_of_dependencies" != "$list_of_pinned_dependencies" ]; then
+            echo "::error::llvm@21 dependencies differ from the pinned list"
+            diff <(echo "$list_of_pinned_dependencies") <(echo "$list_of_dependencies") || true
+            exit 1
+          fi
+
+          echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib" >> "$GITHUB_ENV"
+          mkdir -p "$CRYSTAL_CACHE_DIR"
+
+      - name: Build the compiler from this branch
+        run: |
+          crystal --version
+          "$LLVM_CONFIG" --version
+          make crystal stats=1
+          bin/crystal --version
+
+      - name: Release-build the compiler with itself
+        # As on Linux: the branch's compiler builds itself in release mode.
+        run: |
+          touch src/compiler/crystal.cr
+          make crystal release=1 stats=1 FLAGS=--no-debug
+          bin/crystal --version
+
+      - name: Standard library specs
+        if: matrix.part == 'std'
+        timeout-minutes: 25
+        run: make std_spec threads=1
+
+      - name: Primitives specs
+        if: matrix.part == 'std'
+        timeout-minutes: 15
+        run: make primitives_spec threads=1
+
+      - name: Sample programs, plain and with --debug
+        if: matrix.part == 'std'
+        timeout-minutes: 25
+        run: |
+          make samples
+          # The second build starts from nothing, so every sample is built again.
+          make -C samples clean
+          CRYSTAL_OPTS=--debug make samples
+
+      - name: Release build with --release-units 8
+        if: matrix.part == 'std'
+        run: |
+          if make -n check_release_units >/dev/null 2>&1; then
+            make check_release_units release_units=8
+          else
+            echo "::notice::this branch's Makefile has no check_release_units target; the release build below still runs"
+          fi
+          CRYSTAL_CACHE_DIR="$PWD/.ci/release-units" bin/crystal build --release --release-units 8 samples/fibonacci.cr -o .build/fibonacci-release
+          .build/fibonacci-release
+          list_of_part_names="$(find .ci/release-units -name '_main.o3.p*of*.o' -exec basename {} \; | sort -u)"
+          echo "$list_of_part_names"
+          part_count="$(echo "$list_of_part_names" | grep -c -E '^_main\.o3\.p[0-7]of8\.o$' || true)"
+          other_count="$(echo "$list_of_part_names" | grep -v -E '^_main\.o3\.p[0-7]of8\.o$' | grep -c . || true)"
+          if [ "$part_count" != 8 ] || [ "$other_count" != 0 ]; then
+            echo "::error::a release build with --release-units 8 left $part_count of 8 partition objects and $other_count others"
+            exit 1
+          fi
+
+      - name: Compiler specs (${{ matrix.part }})
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        timeout-minutes: 50
+        env:
+          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+        run: |
+          set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
+          shopt -s nullglob
+          list_of_spec_files=()
+          for spec_pattern in "${list_of_spec_patterns[@]}"; do
+            list_of_matches=()
+            for spec_file in $spec_pattern; do
+              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
+            done
+            if [ "${#list_of_matches[@]}" = 0 ]; then
+              case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
+                *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
+              esac
+              echo "::error::no spec file matches $spec_pattern: the group in fork-ci.yml names a file that was renamed or deleted"
+              exit 1
+            fi
+            for spec_file in "${list_of_matches[@]}"; do
+              case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
+              list_of_spec_files+=("$spec_file")
+            done
+          done
+          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
+          bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
+          # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
+          # the specs that run .build/crystal themselves.
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose < /dev/null
+
+      - name: Whole compiler spec suite, one slice
+        if: startsWith(matrix.part, 'compiler-')
+        timeout-minutes: 80
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          slice="${PART#compiler-}"
+          spec_split="${slice%of*}%${slice#*of}"
+          # As on Linux: a random order within the slice, its seed printed first.
+          spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
+          echo "SPEC_SPLIT=$spec_split order=$spec_seed"
+          echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' CRYSTAL_PATH=\"lib:\$PWD/src\" make compiler_spec order=$spec_seed"
+          make .build/compiler_spec
+          mkdir -p .ci/spec-coverage
+          # The whole suite, listed without running it, for spec-slice-coverage.
+          CRYSTAL_PATH="lib:$PWD/src" .build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null
+          SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec order="$spec_seed" junit_output=.ci/spec-coverage/examples-run.xml < /dev/null
+
+      - name: Keep the slice's example lists for spec-slice-coverage
+        if: always() && startsWith(matrix.part, 'compiler-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-coverage-macos-arm64-${{ matrix.part }}
+          path: .ci/spec-coverage/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  spec-slice-coverage:
+    # Proves that the compiler-NofM slices of each platform together ran every
+    # example of the compiler spec suite exactly once. It runs whatever the
+    # slices' results, so a failing slice still has its coverage checked.
+    name: "Compiler spec slices cover the suite"
+    needs: [linux, macos]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the check on fixture reports
+        run: scripts/test/check_spec_shard_coverage_test.sh
+
+      - name: Download the slices' example lists
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: spec-coverage-*
+          path: spec-coverage
+
+      - name: Check each platform's slices
+        run: |
+          check_status=0
+          # The platforms whose slices must report, plus any other platform a
+          # slice reported from, so a platform added to the matrix is checked
+          # as soon as its slices upload their lists.
+          list_of_platforms=(linux-x86_64 linux-aarch64 macos-arm64)
+          shopt -s nullglob
+          for slice_directory in spec-coverage/spec-coverage-*-compiler-*of*; do
+            platform="${slice_directory#spec-coverage/spec-coverage-}"
+            platform="${platform%-compiler-*}"
+            case " ${list_of_platforms[*]} " in
+              *" $platform "*) ;;
+              *)
+                echo "::notice::slices reported from $platform, which is not in the required list; checking it too"
+                list_of_platforms+=("$platform")
+                ;;
+            esac
+          done
+          shopt -u nullglob
+          for platform in "${list_of_platforms[@]}"; do
+            # The slice count comes from the matrix part names (compiler-NofM);
+            # every slice 0 to M-1 must have left its lists.
+            shopt -s nullglob
+            list_of_slice_directories=(spec-coverage/spec-coverage-"$platform"-compiler-*of*)
+            shopt -u nullglob
+            if [ "${#list_of_slice_directories[@]}" = 0 ]; then
+              echo "::error::compiler specs, $platform: no slice left its example lists"
+              check_status=1
+              continue
+            fi
+            slice_total="${list_of_slice_directories[0]##*of}"
+            list_of_expected_directories=()
+            for ((slice_index = 0; slice_index < slice_total; slice_index++)); do
+              list_of_expected_directories+=("spec-coverage/spec-coverage-$platform-compiler-${slice_index}of${slice_total}")
+            done
+            scripts/check_spec_shard_coverage.sh "compiler specs, $platform" "${list_of_expected_directories[@]}" || check_status=1
+          done
+          exit "$check_status"

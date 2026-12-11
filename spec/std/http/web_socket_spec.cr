@@ -5,6 +5,7 @@ require "http/server"
 require "random/secure"
 require "../../support/fibers"
 require "../../support/ssl"
+require "../../support/http_tls"
 require "../socket/spec_helper.cr"
 
 private def assert_text_packet(packet, size, final = false)
@@ -38,12 +39,21 @@ private class MalformerHandler
   end
 end
 
+private def protocol_pair(&)
+  IO::Stapled.pipe do |io1, io2|
+    client = HTTP::WebSocket::Protocol.new(io1, masked: true)
+    server = HTTP::WebSocket::Protocol.new(io2)
+
+    yield client, server
+  end
+end
+
 describe HTTP::WebSocket do
-  describe "receive" do
+  describe "Protocol#receive" do
     it "can read a small text packet" do
       data = Bytes[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(64)
       result = ws.receive(buffer)
@@ -55,7 +65,7 @@ describe HTTP::WebSocket do
       data = Bytes[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f,
         0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(3)
 
@@ -94,7 +104,7 @@ describe HTTP::WebSocket do
         0x01, 0x03, 0x48, 0x65, 0x6c, 0x80, 0x02, 0x6c, 0x6f]
 
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(10)
 
@@ -112,7 +122,7 @@ describe HTTP::WebSocket do
     it "read ping packet" do
       data = Bytes[0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(64)
       result = ws.receive(buffer)
@@ -125,7 +135,7 @@ describe HTTP::WebSocket do
         0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f,
         0x80, 0x02, 0x6c, 0x6f]
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(64)
 
@@ -161,7 +171,7 @@ describe HTTP::WebSocket do
       data.copy_from(header)
 
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(0x010000)
 
@@ -172,11 +182,98 @@ describe HTTP::WebSocket do
     it "can read a close packet" do
       data = Bytes[0x88, 0x00]
       io = IO::Memory.new(data)
-      ws = HTTP::WebSocket::Protocol.new(io)
+      ws = HTTP::WebSocket::Protocol.new(io, masked: true)
 
       buffer = Bytes.new(64)
       result = ws.receive(buffer)
       assert_close_packet result, 0, final: true
+    end
+
+    it "server rejects unmasked frames" do
+      IO::Stapled.pipe do |io1, io2|
+        # Unmasked frame with payload "foobar"
+        io2.write Bytes[129, 6, 102, 111, 111, 98, 97, 114]
+
+        buffer = Bytes.new(6)
+        server = HTTP::WebSocket::Protocol.new(io1)
+
+        expect_raises(Exception, "Protocol error: expected masked frame") do
+          server.receive(buffer)
+        end
+
+        client = HTTP::WebSocket::Protocol.new(io2, masked: true)
+        info = client.receive(buffer)
+        info.opcode.should eq HTTP::WebSocket::Protocol::Opcode::CLOSE
+        info.size.should eq 2
+        IO::ByteFormat::NetworkEndian.decode(UInt16, buffer).should eq HTTP::WebSocket::CloseCode::ProtocolError.value
+      end
+    end
+
+    it "client rejects masked frames" do
+      IO::Stapled.pipe do |io1, io2|
+        # Masked frame with payload "foobar"
+        io1.write Bytes[129, 134, 69, 235, 78, 53, 35, 132, 33, 87, 36, 153]
+
+        buffer = Bytes.new(6)
+        client = HTTP::WebSocket::Protocol.new(io2, masked: true)
+
+        expect_raises(Exception, "Protocol error: expected unmasked frame") do
+          client.receive(buffer)
+        end
+
+        server = HTTP::WebSocket::Protocol.new(io1)
+        info = server.receive(buffer)
+        info.opcode.should eq HTTP::WebSocket::Protocol::Opcode::CLOSE
+        info.size.should eq 2
+        IO::ByteFormat::NetworkEndian.decode(UInt16, buffer).should eq HTTP::WebSocket::CloseCode::ProtocolError.value
+      end
+    end
+  end
+
+  describe "#receive" do
+    it "reads ping packet in between fragmented packet" do
+      protocol_pair do |a, b|
+        a.send "Hel".to_slice, :text, :none
+        a.ping "Foo"
+        a.send "lo".to_slice, :text
+
+        HTTP::WebSocket.new(b).receive?.should eq "Hello"
+
+        buffer = Bytes.new(16)
+        info = a.receive(buffer)
+        info.opcode.should eq HTTP::WebSocket::Protocol::Opcode::PONG
+
+        buffer[0, info.size].should eq "Foo".to_slice
+      end
+    end
+
+    it "rejects invalid packets" do
+      protocol_pair do |a, b|
+        a.send Bytes.empty, :ping, :none
+
+        ws = HTTP::WebSocket.new(b)
+        ws.receive?.should be_nil
+        ws.closed?.should be_true
+
+        info = a.receive(Bytes.empty)
+        info.opcode.should eq HTTP::WebSocket::Protocol::Opcode::CLOSE
+      end
+    end
+  end
+
+  describe "#receive" do
+    it "rejects mixed opcode continuation" do
+      protocol_pair do |a, b|
+        a.send "Foo".to_slice, :text, :none
+        a.send "Bar".to_slice, :binary
+
+        ws = HTTP::WebSocket.new(b)
+        ws.receive?.should be_nil
+        ws.closed?.should be_true
+
+        info = a.receive(Bytes.empty)
+        info.opcode.should eq HTTP::WebSocket::Protocol::Opcode::CLOSE
+      end
     end
   end
 
@@ -384,7 +481,7 @@ describe HTTP::WebSocket do
           end
 
           ws.on_close do |code, message|
-            http_ref.not_nil!.close
+            http_ref.should_not(be_nil).close
             close_chan.send({code.to_i, message})
           end
         end
@@ -417,7 +514,7 @@ describe HTTP::WebSocket do
     it "negotiates over HTTPS correctly" do
       address_chan = Channel(Socket::IPAddress).new
 
-      server_context, client_context = ssl_context_pair
+      server_context, client_context = http_tls_context_pair
 
       f = spawn do
         http_ref = nil
@@ -430,7 +527,7 @@ describe HTTP::WebSocket do
           end
 
           ws.on_close do
-            http_ref.not_nil!.close
+            http_ref.should_not(be_nil).close
           end
         end
 
@@ -535,6 +632,130 @@ describe HTTP::WebSocket do
       client.send "hello"
       client.run
       message.should eq("hello")
+    end
+  end
+
+  it "allows receiving messages synchronously" do
+    ws_handler = HTTP::WebSocketHandler.new do |ws, ctx|
+      str = ws.receive.as(String)
+      2.times do
+        ws.send(str)
+        ws.send(str.to_slice)
+      end
+      ws.close :normal_closure, "bye!"
+    end
+    http_server = HTTP::Server.new([ws_handler])
+
+    address = http_server.bind_unused_port
+
+    run_server(http_server) do
+      client = HTTP::WebSocket.new("ws://#{address}")
+      client.send "hello"
+
+      client.receive.should eq "hello"
+      client.receive.should eq "hello".to_slice
+
+      client.receive?.should eq "hello"
+      client.receive?.should eq "hello".to_slice
+
+      # The WebSocket is closed after sending the above messages
+      client.receive?.should eq nil
+    end
+  end
+
+  describe "Sec-WebSocket-Protocol" do
+    it "fails handshake if server does not include Sec-WebSocket-Protocol in response when requested" do
+      http_server = HTTP::Server.new do |context|
+        response = context.response
+        key = context.request.headers["Sec-WebSocket-Key"]
+        response.status_code = 101
+        response.headers["Upgrade"] = "websocket"
+        response.headers["Connection"] = "Upgrade"
+        response.headers["Sec-WebSocket-Accept"] = HTTP::WebSocket::Protocol.key_challenge(key) if key
+      end
+
+      address = http_server.bind_unused_port
+
+      run_server(http_server) do
+        expect_raises(Socket::Error, "Handshake got denied. Server did not respond with Sec-WebSocket-Protocol.") do
+          HTTP::WebSocket::Protocol.new(
+            address.address,
+            port: address.port,
+            path: "/",
+            protocols: ["chat"]
+          )
+        end
+      end
+    end
+
+    it "fails handshake if server responds with non-requested Sec-WebSocket-Protocol" do
+      http_server = HTTP::Server.new do |context|
+        response = context.response
+        key = context.request.headers["Sec-WebSocket-Key"]
+        response.status_code = 101
+        response.headers["Upgrade"] = "websocket"
+        response.headers["Connection"] = "Upgrade"
+        response.headers["Sec-WebSocket-Accept"] = HTTP::WebSocket::Protocol.key_challenge(key) if key
+        response.headers["Sec-WebSocket-Protocol"] = "video"
+      end
+
+      address = http_server.bind_unused_port
+
+      run_server(http_server) do
+        expect_raises(Socket::Error, "Handshake got denied. Server responded with an invalid Sec-WebSocket-Protocol.") do
+          HTTP::WebSocket::Protocol.new(
+            address.address,
+            port: address.port,
+            path: "/",
+            protocols: ["chat"]
+          )
+        end
+      end
+    end
+
+    it "accepts handshake if server responds with one of the requested Sec-WebSocket-Protocol" do
+      http_server = HTTP::Server.new do |context|
+        response = context.response
+        key = context.request.headers["Sec-WebSocket-Key"]
+        response.status_code = 101
+        response.headers["Upgrade"] = "websocket"
+        response.headers["Connection"] = "Upgrade"
+        response.headers["Sec-WebSocket-Accept"] = HTTP::WebSocket::Protocol.key_challenge(key) if key
+        response.headers["Sec-WebSocket-Protocol"] = "chat"
+      end
+
+      address = http_server.bind_unused_port
+
+      run_server(http_server) do
+        ws = HTTP::WebSocket::Protocol.new(
+          address.address,
+          port: address.port,
+          path: "/",
+          protocols: ["chat", "video"]
+        )
+        ws.protocol.should eq("chat")
+      end
+    end
+
+    it "accepts handshake if neither provided nor responded Sec-WebSocket-Protocol" do
+      http_server = HTTP::Server.new do |context|
+        response = context.response
+        key = context.request.headers["Sec-WebSocket-Key"]
+        response.status_code = 101
+        response.headers["Upgrade"] = "websocket"
+        response.headers["Connection"] = "Upgrade"
+        response.headers["Sec-WebSocket-Accept"] = HTTP::WebSocket::Protocol.key_challenge(key) if key
+      end
+
+      address = http_server.bind_unused_port
+
+      run_server(http_server) do
+        HTTP::WebSocket::Protocol.new(
+          address.address,
+          port: address.port,
+          path: "/"
+        )
+      end
     end
   end
 

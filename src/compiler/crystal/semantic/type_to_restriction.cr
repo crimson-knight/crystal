@@ -27,6 +27,10 @@ module Crystal
       Path.global("Symbol")
     end
 
+    def convert(type : SimdVectorType)
+      Path.global(type.name)
+    end
+
     def convert(type : IntegerType | FloatType)
       case type.kind
       in NumberKind::I8   then Path.global("Int8")

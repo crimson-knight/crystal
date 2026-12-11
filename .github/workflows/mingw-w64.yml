@@ -1,6 +1,12 @@
 name: MinGW-w64 CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by hand only, never on pull requests or branch pushes, so
+# a pull request's checks show only what the fork ships.
+# Why:
+# Windows (MSYS2 UCRT64 and CLANGARM64), a platform the fork does not ship
+# By hand: gh workflow run mingw-w64.yml --ref incremental-compilation
+on:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -17,7 +23,7 @@ jobs:
     uses: ./.github/workflows/mingw-w64-steps.yml
     with:
       arch: x86_64
-      runs-on: windows-2025
+      runs-on: windows-2025-vs2026
       msystem: UCRT64
       mingw-package-prefix: mingw-w64-ucrt-x86_64
 
@@ -26,6 +32,6 @@ jobs:
     uses: ./.github/workflows/mingw-w64-steps.yml
     with:
       arch: aarch64
-      runs-on: windows-11-arm
+      runs-on: windows-11-vs2026-arm
       msystem: CLANGARM64
       mingw-package-prefix: mingw-w64-clang-aarch64

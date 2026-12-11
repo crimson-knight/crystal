@@ -2,6 +2,7 @@ require "../spec_helper"
 require "http/server"
 require "http/client"
 require "../../../support/ssl"
+require "../../../support/http_tls"
 require "../../../support/channel"
 
 # TODO: replace with `HTTP::Client.get` once it supports connecting to Unix socket (#2735)
@@ -111,7 +112,7 @@ describe HTTP::Server do
 
   it "handles Expect: 100-continue correctly when body is read" do
     server = HTTP::Server.new do |context|
-      context.response << context.request.body.not_nil!.gets_to_end
+      context.response << context.request.body.should_not(be_nil).gets_to_end
     end
 
     address = server.bind_unused_port
@@ -271,10 +272,71 @@ describe HTTP::Server do
 
         begin
           expect_raises(ArgumentError, "missing private key") { server.bind "tls://127.0.0.1:8081" }
-          expect_raises(OpenSSL::Error, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
+          expect_raises(File::NotFoundError, "No such file or directory") { server.bind "tls://127.0.0.1:8081?key=foo.key" }
           expect_raises(ArgumentError, "missing certificate") { server.bind "tls://127.0.0.1:8081?key=#{private_key}" }
         ensure
           server.close
+        end
+      end
+
+      # The tls:// parameters as the Beryl listener reads them.
+      describe "on Beryl" do
+        certificate = datapath("openssl", "openssl.crt")
+        private_key = datapath("openssl", "openssl.key")
+
+        it "asks for a client certificate with verify_mode=peer and accepts a client without one" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "peer", "ca" => certificate}
+          HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Optional
+
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind "tls://127.0.0.1:0?#{params}"
+          run_server(server) do
+            HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure).body.should eq "ok"
+          end
+        end
+
+        it "requires a client certificate with verify_mode=force-peer and ca=" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => certificate}
+          HTTP::Server.tls_server_context(params).client_verify_mode.should eq Crystal::Beryl::TLS::ClientVerifyMode::Required
+
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind "tls://127.0.0.1:0?#{params}"
+          run_server(server) do
+            error = expect_raises(Crystal::Beryl::TLS::Error) do
+              HTTP::Client.get("https://#{address}/", tls: HTTP::Client::TLSClientContext.insecure)
+            end
+            error.alert_description.should eq Crystal::Beryl::TLS::AlertDescription::CertificateRequired
+          end
+        end
+
+        it "raises ArgumentError for an unknown verify_mode" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "sometimes"}
+          expect_raises(ArgumentError, %(unknown verify mode "sometimes")) do
+            HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
+          end
+        end
+
+        it "raises ArgumentError when ca= names a directory" do
+          params = URI::Params{"key" => private_key, "cert" => certificate, "verify_mode" => "force-peer", "ca" => datapath("openssl")}
+          expect_raises(ArgumentError, "names a directory") do
+            HTTP::Server.new { }.bind "tls://127.0.0.1:0?#{params}"
+          end
+        end
+
+        it "refuses a client that offers at most TLS 1.2" do
+          params = URI::Params{"key" => private_key, "cert" => certificate}
+          server = HTTP::Server.new { |context| context.response.print "ok" }
+          address = server.bind("tls://127.0.0.1:0?#{params}").as(Socket::IPAddress)
+          client_context = OpenSSL::SSL::Context::Client.new
+          client_context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
+          client_context.add_options(OpenSSL::SSL::Options::NO_TLS_V1_3)
+          run_server(server) do
+            TCPSocket.open(address.address, address.port) do |socket|
+              expect_raises(OpenSSL::SSL::Error, /protocol version/) do
+                OpenSSL::SSL::Socket::Client.new(socket, client_context)
+              end
+            end
+          end
         end
       end
 
@@ -299,9 +361,9 @@ describe HTTP::Server do
         context.response.close
       end
 
-      server_context, client_context = ssl_context_pair
+      server_context, client_context = http_server_tls_context_pair
 
-      socket = OpenSSL::SSL::Server.new(TCPServer.new("127.0.0.1", 0), server_context)
+      socket = http_tls_server(TCPServer.new("127.0.0.1", 0), server_context)
       server.bind socket
       ip_address1 = server.bind_tls "127.0.0.1", 0, server_context
       ip_address2 = socket.local_address
@@ -377,7 +439,7 @@ describe HTTP::Server do
       context.response.close
     end
 
-    server_context, client_context = ssl_context_pair
+    server_context, client_context = http_server_tls_context_pair
     address = server.bind_tls "localhost", server_context
 
     run_server(server) do |server_done|
@@ -406,11 +468,16 @@ describe HTTP::Server do
   end
 
   it "can process simultaneous SSL handshakes" do
+    {% if flag?(:win32) && flag?(:gnu) && flag?(:x86_64) %}
+      # FIXME: why does the spec causes the process to die with status code 67?
+      pending! "process dies with exit code 67 on msys2-ucrt-x86_64 on CI"
+    {% end %}
+
     server = HTTP::Server.new do |context|
       context.response.print "ok"
     end
 
-    server_context, client_context = ssl_context_pair
+    server_context, client_context = http_server_tls_context_pair
     address = server.bind_tls "localhost", server_context
 
     run_server(server) do
@@ -501,9 +568,9 @@ describe HTTP::Server do
         local_address = context.request.local_address
       end
 
-      server_context, client_context = ssl_context_pair
+      server_context, client_context = http_server_tls_context_pair
 
-      socket = OpenSSL::SSL::Server.new(TCPServer.new("127.0.0.1", 0), server_context)
+      socket = http_tls_server(TCPServer.new("127.0.0.1", 0), server_context)
       server.bind socket
       ip_address1 = server.bind_tls "127.0.0.1", 0, server_context
 
@@ -512,8 +579,8 @@ describe HTTP::Server do
           uri: URI.parse("https://#{ip_address1}"),
           tls: client_context) do |client|
           client.get("/")
-          remote_address.should eq(client.@io.as(OpenSSL::SSL::Socket).local_address)
-          local_address.should eq(client.@io.as(OpenSSL::SSL::Socket).remote_address)
+          remote_address.should eq(client.@io.as(HTTP::Client::TLSClientSocket).local_address)
+          local_address.should eq(client.@io.as(HTTP::Client::TLSClientSocket).remote_address)
         end
       end
     end
@@ -535,7 +602,7 @@ describe HTTP::Server do
       write = IO::Memory.new
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::OK
 
@@ -545,7 +612,7 @@ describe HTTP::Server do
       server.max_request_line_size = 20
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::URI_TOO_LONG
     end
@@ -567,7 +634,7 @@ describe HTTP::Server do
       write = IO::Memory.new
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::OK
 
@@ -577,7 +644,7 @@ describe HTTP::Server do
       server.max_request_line_size = 20
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::URI_TOO_LONG
     end
@@ -599,7 +666,7 @@ describe HTTP::Server do
       write = IO::Memory.new
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::OK
 
@@ -609,9 +676,36 @@ describe HTTP::Server do
       server.max_headers_size = 10
 
       io = IO::Stapled.new(read, write)
-      server.@processor.process(io, io)
+      server.@processor.process(io)
       write.rewind
       HTTP::Client::Response.from_io(write).status.should eq HTTP::Status::REQUEST_HEADER_FIELDS_TOO_LARGE
+    end
+  end
+
+  describe "request smuggling/splitting mitigations (RFC 9112, Section 6.1)" do
+    it "rejects when content-length and transfer-encoding are both defined then closes the connection" do
+      channel = Channel({String, String, String?}).new(4)
+      response = nil
+
+      server = HTTP::Server.new do |ctx|
+        channel.send({ctx.request.method, ctx.request.path, ctx.request.body.try(&.gets_to_end)})
+      end
+
+      with_tempfile("socket") do |path|
+        server.bind_unix(path)
+        spawn { server.listen }
+
+        UNIXSocket.open(path) do |socket|
+          socket << "GET /one HTTP/1.1\r\nhost: example.org\r\ncontent-length: 4\r\ntransfer-encoding: chunked\r\n\r\n2a\r\nGET /admin HTTP/1.1\r\nhost: example.org\r\n\r\n\r\n0\r\n\r\nGET /two HTTP/1.1\r\nhost: example.org\r\n\r\n"
+          socket.close_write
+          response = socket.gets_to_end
+        end
+
+        channel.close
+      end
+
+      channel.receive?.should be_nil
+      response.not_nil!.should start_with("HTTP/1.1 400 ")
     end
   end
 

@@ -17,6 +17,8 @@ class Crystal::CodeGenVisitor
       if !global.initializer && type.includes_type?(@program.nil_type)
         global.initializer = main_llvm_type.null
       end
+
+      declare_class_var_debug_info(global, class_var) if @debug.variables?
     end
     global
   end
@@ -81,6 +83,7 @@ class Crystal::CodeGenVisitor
   end
 
   def initialize_class_var(class_var : MetaTypeVar, initializer : ClassVarInitializer)
+    mark_ir_trace_unreplayable("a class variable initialized inside a function")
     init_func = create_initialize_class_var_function(class_var, initializer)
     init_func = check_main_fun(init_func.func.name, init_func) if init_func
 
@@ -114,6 +117,15 @@ class Crystal::CodeGenVisitor
     return nil if class_var.simple_initializer?
     type = class_var.type
     node = initializer.node
+
+    # A struct built only from literals is static data, like a primitive or
+    # enum constant below (see `static_class_var_value`).
+    if static_value = static_class_var_value(class_var)
+      global = declare_class_var(class_var)
+      global.initializer = static_value
+      class_var.simple_initializer = true
+      return nil
+    end
     init_function_name = "~#{class_var_global_initialized_name(class_var)}"
 
     typed_fun?(@main_mod, init_function_name) || begin
@@ -179,6 +191,7 @@ class Crystal::CodeGenVisitor
   end
 
   def read_class_var_ptr(class_var : MetaTypeVar)
+    record_ir_class_var_pointer(class_var)
     class_var.read = true
 
     owner = class_var.owner
@@ -204,6 +217,41 @@ class Crystal::CodeGenVisitor
     else
       get_class_var_global(class_var)
     end
+  end
+
+  # What reading *class_var* asks of the main module, without reading it:
+  # the part of `read_class_var_ptr` a replayed trace repeats (see `IrSkip`).
+  def request_class_var_pointer_in_main(class_var : MetaTypeVar) : Nil
+    class_var.read = true
+
+    owner = class_var.owner
+    read_function_name = "~#{class_var_global_name(class_var)}:read"
+    if owner.is_a?(VirtualType)
+      typed_fun?(@main_mod, read_function_name) ||
+        create_read_virtual_class_var_ptr_function(read_function_name, class_var, owner)
+      return
+    end
+    if owner.is_a?(VirtualMetaclassType)
+      typed_fun?(@main_mod, read_function_name) ||
+        create_read_virtual_metaclass_var_ptr_function(read_function_name, class_var, owner)
+      return
+    end
+
+    initializer = class_var.initializer
+    reads_through_function = initializer && !class_var.uninitialized? && !class_var.no_init_flag? &&
+                             create_read_class_var_function(class_var, initializer)
+    define_class_var_global_in_main(class_var) unless reads_through_function
+  end
+
+  # The main module's side of `get_global_var` for a class variable that is
+  # read from another module.
+  private def define_class_var_global_in_main(class_var : MetaTypeVar) : Nil
+    global_name = class_var_global_name(class_var)
+    return if @main_mod.globals[global_name]?
+
+    main_llvm_type = @main_llvm_typer.llvm_type(class_var.type)
+    main_global = @main_mod.globals.add(main_llvm_type, global_name)
+    main_global.initializer = main_llvm_type.null
   end
 
   def get_class_var_global(class_var)
@@ -332,5 +380,29 @@ class Crystal::CodeGenVisitor
 
   def class_var_global_initialized_name(class_var : MetaTypeVar)
     "#{class_var.owner.llvm_name}#{class_var.name.gsub('@', ':')}:init"
+  end
+
+  private def declare_class_var_debug_info(global, class_var)
+    location = class_var.initializer.try(&.node.location).try(&.expanded_location)
+    return unless location
+
+    debug_type = in_main { get_debug_type(class_var.type) }
+    return unless debug_type
+
+    file, dir = file_and_dir(location.filename)
+    builder = di_builder(@main_module_info)
+    file_metadata = builder.create_file(file, dir)
+    global_name = class_var_global_name(class_var)
+    gv_expr = builder.create_global_variable_expression(
+      scope: file_metadata,
+      name: global_name,
+      linkage_name: global_name,
+      file: file_metadata,
+      line: location.line_number,
+      type: debug_type,
+      local_to_unit: @single_module
+    )
+
+    global.global_set_metadata("dbg", gv_expr)
   end
 end

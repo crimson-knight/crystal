@@ -1,4 +1,4 @@
-all:
+all: ##
 
 -include Makefile.local # for optional local options e.g. threads
 
@@ -11,7 +11,11 @@ all:
 ## Clean up built files then build the compiler
 ##   $ make clean crystal
 ## Build the compiler in release mode
-##   $ make crystal release=1 interpreter=1
+##   $ make crystal release=1
+## Build all assets for a package install (compiler and manpages)
+##   $ make build
+## Build and install crystal package
+##   $ make build && sudo make install
 ## Run tests
 ##   $ make test
 ## Run stdlib tests
@@ -23,30 +27,39 @@ all:
 
 CRYSTAL ?= crystal## which previous crystal compiler use
 
-release ?=        ## Compile in release mode
-stats ?=          ## Enable statistics output
-progress ?=       ## Enable progress output
-threads ?=        ## Maximum number of threads to use
-debug ?=          ## Add symbolic debug info
-verbose ?=        ## Run specs in verbose mode
-junit_output ?=   ## Path to output junit results
-static ?=         ## Enable static linking
-target ?=         ## Cross-compilation target
-interpreter ?=    ## Enable interpreter feature
-check ?=          ## Enable only check when running format
-order ?=random    ## Enable order for spec execution (values: "default" | "random" | seed number)
-deref_symlinks ?= ## Dereference symbolic links for `make install`
-docs_sanitizer ?= ## Enable sanitization for documentation generation
-sequential_codegen ?=$(if $(filter 0,$(supports_preview_mt)),true,)## Enforce sequential codegen in compiler builds. Base compiler before Crystal 1.8 cannot build with `-Dpreview_mt -Dexecution_context`
+release            ?= ## Compile in release mode
+stats              ?= ## Enable statistics output
+progress           ?= ## Enable progress output
+threads            ?= ## Maximum number of threads to use
+release_units      ?= 8## Partitions of a release build (--release-units); fixed so a published build is the same on every host
+debug              ?= ## Add symbolic debug info
+verbose            ?= ## Run specs in verbose mode
+junit_output       ?= ## Path to output junit results
+static             ?= ## Enable static linking
+target             ?= ## Cross-compilation target
+check              ?= ## Enable only check when running format
+order              ?= random## Enable order for spec execution (values: "default" | "random" | seed number)
+deref_symlinks     ?= ## Dereference symbolic links for `make install`
+docs_sanitizer     ?= ## Enable sanitization for documentation generation
+sequential_codegen ?= $(if $(filter 0,$(supports_mt)),true,)## Enforce sequential codegen in compiler builds.
 
-O := .build
-SOURCES := $(shell find src -name '*.cr')
+O            := .build
+SOURCES      := $(shell find src -name '*.cr')
 SPEC_SOURCES := $(shell find spec -name '*.cr')
-MAN1PAGES := $(patsubst doc/man/%.adoc,man/%.1,$(wildcard doc/man/*.adoc))
-override FLAGS += -D strict_multi_assign -D preview_overload_order $(if $(release),--release )$(if $(stats),--stats )$(if $(progress),--progress )$(if $(threads),--threads $(threads) )$(if $(debug),-d )$(if $(static),--static )$(if $(LDFLAGS),--link-flags="$(LDFLAGS)" )$(if $(target),--cross-compile --target $(target) )
-# NOTE: USE_PCRE1 is only used for testing compatibility with legacy environments that don't provide libpcre2.
-# Newly built compilers should never be distributed with libpcre to ensure syntax consistency.
-override COMPILER_FLAGS += $(if $(interpreter),,-Dwithout_interpreter )$(if $(docs_sanitizer),,-Dwithout_libxml2 ) -Dwithout_openssl -Dwithout_zlib$(if $(sequential_codegen),, -Dpreview_mt -Dexecution_context) $(if $(USE_PCRE1),-Duse_pcre,-Duse_pcre2)
+MAN1PAGES    := $(patsubst doc/man/%.adoc,man/%.1,$(wildcard doc/man/*.adoc))
+# A release build gives its partition count (--release-units): this fork's
+# compiler otherwise picks 8 or 16 from the cores of the build machine, and
+# the program a partitioned build produces, so a published compiler's
+# sha256, depends on the count. A published build's count is fixed so its
+# sha256 is the same on every build host; 8 is the count every published
+# compiler was built with. A bootstrap compiler without release partitions
+# (upstream Crystal, which the Homebrew tap and CI build with) neither knows
+# the option nor depends on a count, so the option goes only to a compiler
+# whose help lists it; `make check_release_units` checks the command line.
+release_units_flag = $(if $(crystal_knows_release_units),--release-units $(release_units) )
+crystal_knows_release_units = $(eval crystal_knows_release_units := $(shell ./bin/crystal build --help 2>/dev/null | grep -q -e '--release-units' && echo 1))$(crystal_knows_release_units)
+override FLAGS += -D strict_multi_assign -D preview_overload_order $(if $(release),--release $(release_units_flag))$(if $(stats),--stats )$(if $(progress),--progress )$(if $(threads),--threads $(threads) )$(if $(debug),-d )$(if $(static),--static )$(if $(LDFLAGS),--link-flags="$(LDFLAGS)" )$(if $(target),--cross-compile --target $(target) )
+override COMPILER_FLAGS += $(if $(docs_sanitizer),,-Dwithout_libxml2 ) -Dwithout_openssl -Dwithout_zlib$(if $(sequential_codegen), -Dwithout_mt,)
 SPEC_WARNINGS_OFF := --exclude-warnings spec/std --exclude-warnings spec/compiler --exclude-warnings spec/primitives --exclude-warnings src/float/printer --exclude-warnings src/random.cr
 override SPEC_FLAGS += $(if $(verbose),-v )$(if $(junit_output),--junit_output $(junit_output) )$(if $(order),--order=$(order) )
 CRYSTAL_CONFIG_LIBRARY_PATH := '$$ORIGIN/../lib/crystal'
@@ -69,12 +82,14 @@ ifeq ($(shell $(check_lld)),1)
 endif
 override EXPORTS += \
   CRYSTAL_CONFIG_BUILD_COMMIT="$(CRYSTAL_CONFIG_BUILD_COMMIT)" \
-	CRYSTAL_CONFIG_PATH=$(CRYSTAL_CONFIG_PATH) \
-	SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)"
+  CRYSTAL_CONFIG_PATH=$(CRYSTAL_CONFIG_PATH) \
+  SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)"
 override EXPORTS_BUILD += \
 	$(EXPORT_CC) \
 	CRYSTAL_CONFIG_LIBRARY_PATH=$(CRYSTAL_CONFIG_LIBRARY_PATH)
 SHELL = sh
+
+manpages_gz := $(patsubst %.1,%.1.gz,$(MAN1PAGES))
 
 ifeq ($(LLVM_VERSION),)
 	ifndef LLVM_CONFIG
@@ -83,30 +98,32 @@ ifeq ($(LLVM_VERSION),)
 	LLVM_VERSION := $(if $(LLVM_CONFIG),$(shell "$(LLVM_CONFIG)" --version 2> /dev/null))
 endif
 
-# Crystal versions before 1.8 cannot build a functional compiler with `-Dpreview_mt` (https://github.com/crystal-lang/crystal/pull/16380)
-supports_preview_mt := $(if $(filter 1.8.0,$(shell printf "%s\n%s" "1.8.0" "$(BASE_CRYSTAL_VERSION)" | sort -V | tail -n1)),0,1)
+# FIXME: Crystal docker images before 1.8 can't build a functional compiler
+# with MT because the bundled LLVM version is buggy (roughly LLVM < 15)
+# See https://github.com/crystal-lang/crystal/pull/16380
+supports_mt := $(if $(filter 1.8.0,$(shell printf "%s\n%s" "1.8.0" "$(BASE_CRYSTAL_VERSION)" | sort -V | tail -n1)),0,1)
 
 LLVM_EXT_DIR = src/llvm/ext
 LLVM_EXT_OBJ = $(LLVM_EXT_DIR)/llvm_ext.o
-CXXFLAGS += $(if $(debug),-g -O0)
+CXXFLAGS     += $(if $(debug),-g -O0)
 
 # MSYS2 support (native Windows should use `Makefile.win` instead)
 ifeq ($(OS),Windows_NT)
-  EXE := .exe
-  WINDOWS := 1
+EXE     := .exe
+WINDOWS := 1
 else
-  EXE :=
-  WINDOWS :=
+EXE     :=
+WINDOWS :=
 endif
 CRYSTAL_BIN := crystal$(EXE)
 
 DESTDIR ?=
-PREFIX ?= /usr/local
-BINDIR ?= $(PREFIX)/bin
-LIBDIR ?= $(PREFIX)/lib
+PREFIX  ?= /usr/local
+BINDIR  ?= $(PREFIX)/bin
+LIBDIR  ?= $(PREFIX)/lib
 DATADIR ?= $(PREFIX)/share
-DOCDIR ?= $(DATADIR)/doc/crystal
-MANDIR ?= $(DATADIR)/man
+DOCDIR  ?= $(DATADIR)/doc/crystal
+MANDIR  ?= $(DATADIR)/man
 INSTALL ?= /usr/bin/install
 
 ifeq ($(or $(TERM),$(TERM),dumb),dumb)
@@ -116,20 +133,15 @@ else
 endif
 
 DEPS = $(LLVM_EXT_OBJ)
-ifneq ($(LLVM_VERSION),)
-  ifeq ($(shell test $(firstword $(subst ., ,$(LLVM_VERSION))) -ge 18; echo $$?),0)
-    DEPS =
-  endif
-endif
 
 check_llvm_config = $(eval \
-	check_llvm_config := $(if $(LLVM_VERSION),\
-		$(call colorize,Using $(or $(LLVM_CONFIG),externally configured LLVM) [version=$(LLVM_VERSION)]),\
-		$(error "Could not locate compatible llvm-config, make sure it is installed and in your PATH, or set LLVM_VERSION / LLVM_CONFIG. Compatible versions: $(shell cat src/llvm/ext/llvm-versions.txt)))\
+	check_llvm_config := $(if $(LLVM_VERSION), \
+	$(call colorize,Using $(or $(LLVM_CONFIG),externally configured LLVM) [version=$(LLVM_VERSION)]), \
+	$(error "Could not locate compatible llvm-config, make sure it is installed and in your PATH, or set LLVM_VERSION / LLVM_CONFIG. Compatible versions: $(shell cat src/llvm/ext/llvm-versions.txt))) \
 	)
 
 .PHONY: all
-all: crystal ## Build all files (currently crystal only) [default]
+all: crystal
 
 .PHONY: test
 test: spec ## Run tests
@@ -149,9 +161,9 @@ compiler_spec: $(O)/compiler_spec$(EXE) ## Run compiler specs
 primitives_spec: $(O)/primitives_spec$(EXE) ## Run primitives specs
 	$(O)/primitives_spec$(EXE) $(SPEC_FLAGS)
 
-.PHONY: interpreter_spec
-interpreter_spec: $(O)/interpreter_spec$(EXE) ## Run interpreter specs
-	$(O)/interpreter_spec$(EXE) $(SPEC_FLAGS)
+.PHONY: cli_spec
+cli_spec: $(O)/cli_spec$(EXE) ## Run compiler CLI specs
+	$(O)/cli_spec$(EXE) $(SPEC_FLAGS)
 
 .PHONY: simple_smoke_test
 simple_smoke_test: ## Build std specs as a smoke test
@@ -182,7 +194,33 @@ docs: ## Generate standard library documentation
 	cp -R -P -p doc/ docs/
 
 .PHONY: crystal
-crystal: $(O)/$(CRYSTAL_BIN) ## Build the compiler
+crystal: $(O)/$(CRYSTAL_BIN) ## Build the compiler [default]
+
+.PHONY: check_release_units
+check_release_units: ## Fail unless a release build of the compiler gives its partition count (--release-units)
+	@case '$(release_units)' in ''|*[!0-9]*|0*) echo "check_release_units: release_units must be a whole number of at least 1, not '$(release_units)'" >&2; exit 1;; esac
+	@for target in crystal build; do \
+	  line=$$($(MAKE) --no-print-directory -n -B $$target release=1 crystal_knows_release_units=1 LLVM_VERSION=check | grep -e ' build .*src/compiler/crystal.cr'); \
+	  case " $$line " in \
+	    *" --release-units $(release_units) "*) echo "check_release_units: make $$target release=1 gives --release-units $(release_units)";; \
+	    *) echo "check_release_units: the release build's command line lacks --release-units $(release_units) (make $$target):" >&2; echo "$$line" >&2; exit 1;; \
+	  esac; \
+	done
+
+.PHONY: build
+build: ## Build all files for a package install (currently the compiler and manpages)
+# bake-format off: Mbake bug with Duplicate target rule https://github.com/EbodShojaei/bake/issues/106
+build: release := 1
+build: crystal manpages
+# bake-format on
+
+.PHONY: manpages
+manpage: ## Build the manpages
+manpages: $(manpages_gz)
+
+.PHONY: macro_run_seed
+macro_run_seed: $(O)/$(CRYSTAL_BIN) ## Precompile the ECR helper for src/ so clean builds skip compiling it
+	./bin/crystal run scripts/seed_macro_run.cr -- "$(CURDIR)/bin/crystal" "$(CURDIR)/src"
 
 .PHONY: deps llvm_ext
 deps: $(DEPS) ## Build dependencies
@@ -197,7 +235,15 @@ generate_data: ## Run generator scripts for Unicode, SSL config, ...
 	$(MAKE) -B -f scripts/generate_data.mk
 
 .PHONY: install
-install: $(O)/$(CRYSTAL_BIN) man/crystal.1.gz ## Install the compiler at DESTDIR
+install: ## Install the crystal compiler package at DESTDIR
+install: install_compiler install_man install_completions
+
+.PHONY: uninstall
+uninstall: ## Uninstall the Crystal compiler package from DESTDIR
+uninstall: uninstall_compiler uninstall_man uninstall_completions
+
+.PHONY: install_compiler
+install_compiler: $(O)/$(CRYSTAL_BIN)
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(BINDIR)/"
 	$(INSTALL) -m 0755 "$(O)/$(CRYSTAL_BIN)" "$(DESTDIR)$(BINDIR)/$(CRYSTAL_BIN)"
 
@@ -205,11 +251,27 @@ install: $(O)/$(CRYSTAL_BIN) man/crystal.1.gz ## Install the compiler at DESTDIR
 	cp -R -p $(if $(deref_symlinks),-L,-P) src "$(DESTDIR)$(DATADIR)/crystal/src"
 	rm -rf "$(DESTDIR)$(DATADIR)/crystal/$(LLVM_EXT_OBJ)" # Don't install llvm_ext.o
 
-	$(INSTALL) -d -m 0755 "$(DESTDIR)$(MANDIR)/man1/"
-	$(INSTALL) -m 644 man/crystal.1.gz "$(DESTDIR)$(MANDIR)/man1/crystal.1.gz"
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(DATADIR)/licenses/crystal/"
 	$(INSTALL) -m 644 LICENSE "$(DESTDIR)$(DATADIR)/licenses/crystal/LICENSE"
 
+.PHONY: uninstall_compiler
+uninstall_compiler:
+	rm -f "$(DESTDIR)$(BINDIR)/$(CRYSTAL_BIN)"
+
+	rm -rf "$(DESTDIR)$(DATADIR)/crystal/src"
+	rm -f "$(DESTDIR)$(DATADIR)/licenses/crystal/LICENSE"
+
+.PHONY: install_man
+install_man: $(manpages_gz)
+	$(INSTALL) -d -m 0755 "$(DESTDIR)$(MANDIR)/man1/"
+	$(INSTALL) -m 644 $^ "$(DESTDIR)$(MANDIR)/man1/"
+
+.PHONY: uninstall_man
+uninstall_man:
+	rm -f $(patsubst man/%,$(DESTDIR)$(MANDIR)/man1/%.gz,$(MAN1PAGES))
+
+.PHONY: install_completions
+install_completions:
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(DATADIR)/bash-completion/completions/"
 	$(INSTALL) -m 644 etc/completion.bash "$(DESTDIR)$(DATADIR)/bash-completion/completions/crystal"
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(DATADIR)/zsh/site-functions/"
@@ -217,25 +279,18 @@ install: $(O)/$(CRYSTAL_BIN) man/crystal.1.gz ## Install the compiler at DESTDIR
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(DATADIR)/fish/vendor_completions.d/"
 	$(INSTALL) -m 644 etc/completion.fish "$(DESTDIR)$(DATADIR)/fish/vendor_completions.d/crystal.fish"
 
+.PHONY: uninstall_completions
+uninstall_completions:
+	rm -f "$(DESTDIR)$(DATADIR)/bash-completion/completions/crystal"
+	rm -f "$(DESTDIR)$(DATADIR)/zsh/site-functions/_crystal"
+	rm -f "$(DESTDIR)$(DATADIR)/fish/vendor_completions.d/crystal.fish"
+
 ifeq ($(WINDOWS),1)
 .PHONY: install_dlls
 install_dlls: $(O)/$(CRYSTAL_BIN) ## Install the compiler's dependent DLLs at DESTDIR (Windows only)
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(BINDIR)/"
 	@ldd $(O)/$(CRYSTAL_BIN) | grep -iv ' => /c/windows/system32' | sed 's/.* => //; s/ (.*//' | xargs -t -i $(INSTALL) -m 0755 '{}' "$(DESTDIR)$(BINDIR)/"
 endif
-
-.PHONY: uninstall
-uninstall: ## Uninstall the compiler from DESTDIR
-	rm -f "$(DESTDIR)$(BINDIR)/$(CRYSTAL_BIN)"
-
-	rm -rf "$(DESTDIR)$(DATADIR)/crystal/src"
-
-	rm -f "$(DESTDIR)$(MANDIR)/man1/crystal.1.gz"
-	rm -f "$(DESTDIR)$(DATADIR)/licenses/crystal/LICENSE"
-
-	rm -f "$(DESTDIR)$(DATADIR)/bash-completion/completions/crystal"
-	rm -f "$(DESTDIR)$(DATADIR)/zsh/site-functions/_crystal"
-	rm -f "$(DESTDIR)$(DATADIR)/fish/vendor_completions.d/crystal.fish"
 
 .PHONY: install_docs
 install_docs: docs ## Install docs at DESTDIR
@@ -268,10 +323,9 @@ $(O)/primitives_spec$(EXE): $(O)/$(CRYSTAL_BIN) $(DEPS) $(SOURCES) $(SPEC_SOURCE
 	@mkdir -p $(O)
 	$(EXPORT_CC) ./bin/crystal build $(FLAGS) $(SPEC_WARNINGS_OFF) -o $@ spec/primitives_spec.cr
 
-$(O)/interpreter_spec$(EXE): $(DEPS) $(SOURCES) $(SPEC_SOURCES)
-	$(eval interpreter=1)
+$(O)/cli_spec$(EXE): $(O)/$(CRYSTAL_BIN) $(DEPS) $(SOURCES) $(SPEC_SOURCES)
 	@mkdir -p $(O)
-	$(EXPORT_CC) ./bin/crystal build $(FLAGS) $(COMPILER_FLAGS) $(SPEC_WARNINGS_OFF) -o $@ spec/compiler/interpreter_spec.cr
+	$(EXPORT_CC) ./bin/crystal build $(FLAGS) $(SPEC_WARNINGS_OFF) -o $@ spec/cli_spec.cr
 
 $(O)/$(CRYSTAL_BIN): $(DEPS) $(SOURCES)
 	$(call check_llvm_config)
@@ -294,14 +348,17 @@ man/%.1: doc/man/%.adoc
 	SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) asciidoctor -a crystal_version=$(CRYSTAL_VERSION) $< -b manpage -o $@
 
 .PHONY: clean
-clean: clean_crystal ## Clean up built directories and files
+clean: clean_crystal clean_man ## Clean up built directories and files
 	rm -rf $(LLVM_EXT_OBJ)
-	rm -rf man/*.gz
 
 .PHONY: clean_crystal
 clean_crystal: ## Clean up crystal built files
 	rm -rf $(O)
 	rm -rf ./docs
+
+.PHONY: clean_man
+clean_man:
+	rm -rf ./man
 
 .PHONY: clean_cache
 clean_cache: ## Clean up CRYSTAL_CACHE_DIR files
@@ -312,12 +369,12 @@ help: ## Show this help
 	@echo
 	@printf '\033[34mtargets:\033[0m\n'
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) |\
-		sort |\
+		sort | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@printf '\033[34moptional variables:\033[0m\n'
 	@grep -hE '^[a-zA-Z_-]+ \?=.*?## .*$$' $(MAKEFILE_LIST) |\
-		sort |\
+		sort | \
 		awk 'BEGIN {FS = " \\?=.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@printf '\033[34mrecipes:\033[0m\n'

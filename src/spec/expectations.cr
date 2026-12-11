@@ -343,7 +343,9 @@ module Spec
       Spec::CloseExpectation.new(expected, delta)
     end
 
-    # Returns a factory to create a comparison `Expectation` that:
+    # Returns a factory to create a comparison `Expectation`.
+    #
+    # The created expectation:
     #
     # * passes if actual is lesser than *value*: `be < value`
     # * passes if actual is lesser than or equal *value*: `be <= value`
@@ -496,7 +498,10 @@ module Spec
     #
     # See `Spec::Expectations` for available expectations.
     def should(expectation, failure_message : String? = nil, *, file = __FILE__, line = __LINE__)
-      unless expectation.match self
+      # FIXME: Cannot add `self` type restriction due to https://github.com/crystal-lang/crystal/issues/17009
+      if expectation.match self
+        self
+      else
         failure_message ||= expectation.failure_message(self)
         fail(failure_message, file, line)
       end
@@ -516,6 +521,7 @@ module Spec
     #
     # See `Spec::Expectations` for available expectations.
     def should_not(expectation : BeAExpectation(T), failure_message : String? = nil, *, file = __FILE__, line = __LINE__) forall T
+      # FIXME: Cannot add `self` type restriction due to https://github.com/crystal-lang/crystal/issues/17009
       if expectation.match self
         failure_message ||= expectation.negative_failure_message(self)
         fail(failure_message, file, line)
@@ -552,6 +558,8 @@ module Spec
       if expectation.match self
         failure_message ||= expectation.negative_failure_message(self)
         fail(failure_message, file, line)
+      else
+        self
       end
     end
   end

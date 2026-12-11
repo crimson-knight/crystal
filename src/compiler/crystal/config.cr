@@ -16,10 +16,22 @@ module Crystal
 
         io << "\n\nThe compiler was not built in release mode." unless release_mode?
 
-        io << "\n\nLLVM: " << LLVM.version
+        io << "\n\nLLVM: " << llvm_version
         io << "\nDefault target: " << host_target
         io << "\n"
       end
+    end
+
+    # The version of LLVM this compiler uses. Under `-Dwithout_llvm`
+    # (frontend-only builds) no LLVM is linked, so the value is baked at
+    # build time from `CRYSTAL_CONFIG_LLVM_VERSION` (the version exposed to
+    # user code via the `Crystal::LLVM_VERSION` predefined constant).
+    def self.llvm_version : String
+      {% if flag?(:without_llvm) %}
+        {{ env("CRYSTAL_CONFIG_LLVM_VERSION") || "0.0.0 (without_llvm)" }}
+      {% else %}
+        LLVM.version
+      {% end %}
     end
 
     def self.build_commit
@@ -53,7 +65,15 @@ module Crystal
 
     def self.host_target : Crystal::Codegen::Target
       @@host_target ||= begin
-        target = Crystal::Codegen::Target.new({{env("CRYSTAL_CONFIG_TARGET")}} || LLVM.default_target_triple)
+        # Under -Dwithout_llvm there is no host triple autodetection: the
+        # target must be baked in at build time via CRYSTAL_CONFIG_TARGET.
+        default_triple =
+          {% if flag?(:without_llvm) %}
+            {{ env("CRYSTAL_CONFIG_TARGET") || raise("CRYSTAL_CONFIG_TARGET must be set when building with -Dwithout_llvm") }}
+          {% else %}
+            {{env("CRYSTAL_CONFIG_TARGET")}} || LLVM.default_target_triple
+          {% end %}
+        target = Crystal::Codegen::Target.new(default_triple)
 
         if target.linux?
           # The statically linked linux binary runs as well on linux-gnu as
@@ -88,11 +108,28 @@ module Crystal
           if min_version = ENV["MACOSX_DEPLOYMENT_TARGET"]?
             triple = "#{target.architecture}-#{target.vendor}-macosx#{min_version}"
             target = Crystal::Codegen::Target.new(triple)
+          elsif target.environment.starts_with?("darwin") && (product_version = macos_product_version)
+            # LLVM derives the version from the Darwin kernel version and
+            # gets it wrong for releases it predates: LLVM 21 reads Darwin
+            # 27.2 (macOS 27.2) as macOS 28.0. The running system's version
+            # is the right one; the link passes it on as
+            # `-mmacosx-version-min` (`Compiler#linker_command`).
+            triple = "#{target.architecture}-#{target.vendor}-macosx#{product_version}"
+            target = Crystal::Codegen::Target.new(triple)
           end
         end
 
         target
       end
+    end
+
+    # The major and minor version of the running macOS (for example
+    # `"27.2"`), read from its `SystemVersion.plist`, or `nil`.
+    def self.macos_product_version : String?
+      plist = File.read("/System/Library/CoreServices/SystemVersion.plist")
+      plist.match(/<key>ProductVersion<\/key>\s*<string>(\d+\.\d+)/).try(&.[1])
+    rescue File::Error
+      nil
     end
 
     def self.linux_runtime_libc

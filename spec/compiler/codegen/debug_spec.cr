@@ -1,6 +1,28 @@
 require "../../spec_helper"
 
 describe "Code gen: debug" do
+  it "makes the type tables' debug locations in their own LLVM context (#105)" do
+    # The match functions are generated in nested `in_module` calls into
+    # the type tables, which put the main function back as the current one.
+    codegen(<<-CRYSTAL, debug: Crystal::Debug::LineNumbers)
+      class Foo
+      end
+
+      class Bar < Foo
+      end
+
+      class Baz < Foo
+      end
+
+      class Qux < Foo
+      end
+
+      foo = Bar.new.as(Foo)
+      foo.is_a?(Bar | Baz)
+      foo.is_a?(Baz | Qux)
+      CRYSTAL
+  end
+
   it "codegens abstract struct (#3578)" do
     codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
       abstract struct Base
@@ -202,6 +224,76 @@ describe "Code gen: debug" do
       CRYSTAL
   end
 
+  it "emits global debug info for constants" do
+    mod = codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      struct Bar
+        def initialize(@x : Int32)
+        end
+      end
+
+      A = Bar.new(41)
+
+      v1 = A
+      v1
+      CRYSTAL
+
+    str = mod.to_s
+    str.should contain("DIGlobalVariable(name: \"A\", linkageName: \"A\",")
+    str.should contain(%(~A:const_init))
+  end
+
+  it "emits global debug info once for constants read before assignment" do
+    mod = codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      require "prelude"
+
+      struct Bar
+        def initialize(@x : Int32)
+        end
+      end
+
+      A
+      A = Bar.new(41)
+      CRYSTAL
+
+    str = mod.to_s
+    str.scan(%r{DIGlobalVariable\(name: "A", linkageName: "A",}).size.should eq(1)
+    str.should contain(%(~A:const_init))
+  end
+
+  it "keeps literal constants inlined in debug mode" do
+    mod = codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      A = 1
+
+      def foo
+        A
+      end
+
+      foo
+      CRYSTAL
+
+    str = mod.to_s
+    str.should_not match(/^@A =/)
+    str.should contain("ret i32 1")
+  end
+
+  it "emits global debug info for class vars" do
+    mod = codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      class Foo
+        @@x = "world"
+
+        def self.x
+          @@x
+        end
+      end
+
+      Foo.x
+      CRYSTAL
+
+    str = mod.to_s
+    str.should match(/@"Foo::x" = global (?:ptr|%String\*) null, !dbg !/)
+    str.should contain("DIGlobalVariable(name: \"Foo::x\", linkageName: \"Foo::x\",")
+  end
+
   it "stores and restores debug location after jumping to main (#6920)" do
     codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
       require "prelude"
@@ -302,6 +394,16 @@ describe "Code gen: debug" do
       CRYSTAL
   end
 
+  it "codegens proc debug info" do
+    codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      x = ->(n : Int32) { n &+ 1 }
+      y : Proc(Int32, Int32)? = ->(n : Int32) { n &+ 2 }
+      captured = 40
+      z = ->(n : Int32) { captured &+ n }
+      {x, y, z}
+      CRYSTAL
+  end
+
   {% unless LibLLVM::IS_LT_210 %}
     it "supports 128-bit enumerators" do
       codegen(<<-CRYSTAL, debug: Crystal::Debug::All).to_s.should contain(%(!DIEnumerator(name: "X", value: 1002003004005006007008009)))
@@ -332,6 +434,27 @@ describe "Code gen: debug" do
       CRYSTAL
   end
 
+  it "emits debug location for inlined calls and primitives (#15360)" do
+    mod = codegen(<<-CRYSTAL, debug: Crystal::Debug::All)
+      class Foo
+        @x = 1
+
+        def x
+          @x
+        end
+      end
+
+      foo = Foo.new
+      a = foo.x
+      b = a &* 2
+      CRYSTAL
+
+    str = mod.to_s
+    main = str[/^define [^\n]+ @__crystal_main\(.+?^}/m]
+    debug_line_of(str, main, /getelementptr inbounds %Foo,/).should eq(10)
+    debug_line_of(str, main, / = mul i32 /).should eq(11)
+  end
+
   it "doesn't fail if Proc self is closured (#16382)" do
     codegen <<-CRYSTAL, debug: Crystal::Debug::All
       struct Proc
@@ -345,4 +468,12 @@ describe "Code gen: debug" do
       -> { }.partial.call
       CRYSTAL
   end
+end
+
+# Returns the line number of the debug location attached to the first instruction in *function* matching *pattern*.
+# *ir* is the whole module.
+private def debug_line_of(ir, function, pattern)
+  instruction = function.each_line.find!(&.matches?(pattern))
+  dbg_id = instruction[/!dbg (![0-9]+)/, 1]
+  ir[/^#{dbg_id} = !DILocation\(line: ([0-9]+)/m, 1].to_i
 end

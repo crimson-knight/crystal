@@ -10,9 +10,15 @@ module Crystal
     @layout : LLVM::TargetData
     @landing_pad_type : LLVM::Type
 
-    @@closure_counter = 0
-
-    def initialize(@program : Program, @llvm_context : LLVM::Context)
+    # *data_layout* computes sizes and offsets. LLVM caches the layout of a
+    # struct in the data layout object, by the address of the struct type,
+    # and never forgets one. A typer whose context can be disposed while
+    # the compiler goes on must therefore get the data layout of a module of
+    # that context (`LLVM::Module#data_layout`), which goes away with it:
+    # in a data layout that outlives the context, a struct type of a later
+    # context that is allocated at the same address would get the size of
+    # the struct that used to be there.
+    def initialize(@program : Program, @llvm_context : LLVM::Context, data_layout : LLVM::TargetData? = nil)
       @cache = TypeCache.new
       @struct_cache = TypeCache.new
 
@@ -47,9 +53,13 @@ module Crystal
 
       @structs = {} of String => LLVM::Type
 
-      machine = program.target_machine
-      @layout = machine.data_layout
+      @layout = data_layout || program.target_machine.data_layout
       @landing_pad_type = @llvm_context.struct([@llvm_context.void_pointer, @llvm_context.int32], "landing_pad")
+    end
+
+    # The data layout this typer computes sizes, alignments and offsets with.
+    def data_layout : LLVM::TargetData
+      @layout
     end
 
     def type_id_pointer
@@ -117,6 +127,10 @@ module Crystal
 
     private def create_llvm_type(type : FloatType, wants_size)
       type.bytes == 4 ? @llvm_context.float : @llvm_context.double
+    end
+
+    private def create_llvm_type(type : SimdVectorType, wants_size)
+      llvm_type(type.element_type, wants_size).vector(type.lane_count)
     end
 
     private def create_llvm_type(type : SymbolType, wants_size)
@@ -277,6 +291,10 @@ module Crystal
     end
 
     private def create_llvm_struct_type(type : NamedTupleInstanceType, wants_size)
+      llvm_type(type, wants_size)
+    end
+
+    private def create_llvm_struct_type(type : ReferenceStorageType, wants_size)
       llvm_type(type, wants_size)
     end
 
@@ -489,10 +507,9 @@ module Crystal
       LLVM::Type.function(arg_types, llvm_type(type.return_type))
     end
 
-    def closure_context_type(vars, parent_llvm_type, self_type)
-      @@closure_counter += 1
-      llvm_name = "closure_#{@@closure_counter}"
-
+    # The type of a closure's context. *llvm_name* names it in every module:
+    # no other closure type of the program may have that name.
+    def closure_context_type(llvm_name : String, vars, parent_llvm_type, self_type)
       has_inner_pointers = !parent_llvm_type.nil?
       closure_type = @llvm_context.struct(llvm_name) do |a_struct|
         @structs[llvm_name] = a_struct
@@ -580,11 +597,10 @@ module Crystal
     end
 
     def size_of(type)
-      if type.void?
-        0_u64
-      else
-        @layout.size_in_bytes type
-      end
+      # NOTE: this is identical to `#size_in_bytes` unless the LLVM type's
+      # natural size is not a multiple of its natural alignment, which can only
+      # occur in types like the 80-bit long double
+      @layout.abi_size(type)
     end
 
     def offset_of(type, element_index)
@@ -592,11 +608,7 @@ module Crystal
     end
 
     def align_of(type)
-      if type.void?
-        1_u32
-      else
-        @layout.abi_alignment(type)
-      end
+      @layout.abi_alignment(type)
     end
 
     def size_t

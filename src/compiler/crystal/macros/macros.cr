@@ -22,9 +22,19 @@ class Crystal::Program
   def expand_macro(a_macro : Macro, call : Call, scope : Type, path_lookup : Type? = nil, a_def : Def? = nil)
     check_call_to_deprecated_macro a_macro, call
 
-    interpreter = MacroInterpreter.new self, scope, path_lookup || scope, a_macro, call, a_def, in_macro: true
-    a_macro.body.accept interpreter
-    {interpreter.to_s, interpreter.macro_expansion_pragmas}
+    record = infer_reuse_record
+    if record
+      record.method_list_frames.push(call.location, record.declarations_complete?, InferReuse::MacroRerun.new(self, a_macro, call, nil, scope, path_lookup, nil, a_def))
+    end
+    output = nil
+    begin
+      interpreter = MacroInterpreter.new self, scope, path_lookup || scope, a_macro, call, a_def, in_macro: true
+      a_macro.body.accept interpreter
+      output = interpreter.to_s
+      {output, interpreter.macro_expansion_pragmas}
+    ensure
+      record.try &.method_list_frames.pop(output)
+    end
   rescue ex
     raise ex if @program.macro_expansion_error_hook.nil?
 
@@ -35,10 +45,20 @@ class Crystal::Program
   end
 
   def expand_macro(node : ASTNode, scope : Type, path_lookup : Type? = nil, free_vars = nil, a_def : Def? = nil)
-    interpreter = MacroInterpreter.new self, scope, path_lookup || scope, node.location, def: a_def, in_macro: false
-    interpreter.free_vars = free_vars
-    node.accept interpreter
-    {interpreter.to_s, interpreter.macro_expansion_pragmas}
+    record = infer_reuse_record
+    if record
+      record.method_list_frames.push(node.location, record.declarations_complete?, InferReuse::MacroRerun.new(self, nil, nil, node, scope, path_lookup, free_vars, a_def))
+    end
+    output = nil
+    begin
+      interpreter = MacroInterpreter.new self, scope, path_lookup || scope, node.location, def: a_def, in_macro: false
+      interpreter.free_vars = free_vars
+      node.accept interpreter
+      output = interpreter.to_s
+      {output, interpreter.macro_expansion_pragmas}
+    ensure
+      record.try &.method_list_frames.pop(output)
+    end
   rescue ex
     raise ex if @program.macro_expansion_error_hook.nil?
 
@@ -53,8 +73,16 @@ class Crystal::Program
   end
 
   def parse_macro_source(generated_source, macro_expansion_pragmas, the_macro, node, vars, current_def = nil, inside_type = false, inside_exp = false, visibility : Visibility = :public, &)
-    parser = @program.new_parser(generated_source, var_scopes: [vars.dup])
-    parser.filename = VirtualFile.new(the_macro, generated_source, node.location)
+    parser = new_macro_parser(generated_source, vars)
+    virtual_file = VirtualFile.new(the_macro, generated_source, node.location, @program.macro_source_store)
+    # The bodies of the defs this expansion declares can be parsed again
+    # from its text once they are let go (see `lazy_def_bodies.cr`).
+    lazy_recorder = @program.lazy_def_bodies? && current_def.nil? ? ReparsableDefBodies.new(@program, virtual_file, nil, macro_expansion_pragmas, ->(parsed : ASTNode) { normalize(parsed, inside_exp: inside_exp, current_def: nil) }) : nil
+    parser.def_body_recorder = lazy_recorder
+    @program.virtual_files << virtual_file
+    infer_reuse_record.try &.method_list_frames.attach(generated_source, virtual_file)
+    VirtualFile.current_program_files = @program.virtual_files
+    parser.filename = virtual_file
     parser.macro_expansion_pragmas = macro_expansion_pragmas
     parser.visibility = visibility
     parser.def_nest = 1 if current_def && !current_def.is_a?(External)
@@ -62,25 +90,52 @@ class Crystal::Program
     parser.type_nest = 1 if inside_type
     parser.wants_doc = @program.wants_doc?
     generated_node = yield parser
-    normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
+    normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
+    lazy_recorder.try &.attach_sources
+    normalized_node
+  end
+
+  # *vars* are the names of the local variables in scope, or the variables
+  # themselves: the parser then asks them by name, so a scope of thousands of
+  # variables is not copied for every macro expanded in it.
+  private def new_macro_parser(generated_source : String, vars : Set(String)) : Parser
+    @program.new_parser(generated_source, var_scopes: [vars.dup])
+  end
+
+  private def new_macro_parser(generated_source : String, vars : MetaVars) : Parser
+    parser = @program.new_parser(generated_source, var_scopes: [Set(String).new])
+    parser.outer_local_var_lookup = ->(name : String) { vars.has_key?(name) }
+    parser
   end
 
   record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
-  def macro_run(filename, args)
-    compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
-    compiled_file = compiled_macro_run.filename
+  {% if flag?(:without_llvm) %}
+    # `{{ "{{ run(...) }}".id }}` requires compiling and executing a full
+    # program, which needs the LLVM backend (and, under WASI, subprocesses):
+    # not available in a frontend-only build.
+    def macro_run(filename, args)
+      raise "macro `run` is not supported in a frontend-only (without_llvm) compiler build"
+    end
+  {% else %}
+    def macro_run(filename, args)
+      compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
+      # Compiling the macro program made its own virtual files the current ones.
+      VirtualFile.current_program_files = @program.virtual_files
+      compiled_file = compiled_macro_run.filename
 
-    out_io = IO::Memory.new
-    err_io = IO::Memory.new
-    Process.run(compiled_file, args: args, output: out_io, error: err_io)
-    MacroRunResult.new(out_io.to_s, err_io.to_s, $?)
-  end
+      out_io = IO::Memory.new
+      err_io = IO::Memory.new
+      Process.run(compiled_file, args: args, output: out_io, error: err_io)
+      MacroRunResult.new(out_io.to_s, err_io.to_s, $?)
+    end
+  {% end %}
 
   record RequireWithTimestamp, filename : String, epoch : Int64 do
     include JSON::Serializable
   end
 
+  {% unless flag?(:without_llvm) %}
   def macro_compile(filename)
     time = Time.instant
 
@@ -110,6 +165,10 @@ class Crystal::Program
       return CompiledMacroRun.new(executable_path, time.elapsed, true)
     end
 
+    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
+      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+    end
+
     result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
@@ -130,7 +189,134 @@ class Crystal::Program
       requires_with_timestamps.to_json(file)
     end
 
+    # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
+    # seed (see `#seeded_macro_run`): record the compiler that built the
+    # program and the content of every file it was built from.
+    if writing_macro_run_seed?
+      if identity = macro_run_compiler_identity
+        File.write(File.join(program_dir, MACRO_RUN_SEED_COMPILER_FILE), identity)
+      end
+      source_digests = result.program.requires.map do |required_file|
+        SourceDigest.new(required_file, Crystal::Digest::MD5.hexdigest(File.read(required_file)))
+      end
+      File.open(File.join(program_dir, MACRO_RUN_SEED_SOURCES_FILE), "w") do |file|
+        source_digests.to_json(file)
+      end
+    end
+
     CompiledMacroRun.new(executable_path, time.elapsed, false)
+  end
+
+  # The directory, next to the standard library's `src` directory, that holds
+  # macro run programs compiled when the compiler was installed.
+  MACRO_RUN_SEED_DIRECTORY = "macro_run_seed"
+
+  # The file in a macro run seed that identifies the compiler that built it.
+  MACRO_RUN_SEED_COMPILER_FILE = "compiler"
+
+  # The file in a macro run seed with the content digest of every source
+  # file the program was built from.
+  MACRO_RUN_SEED_SOURCES_FILE = "source_digests"
+
+  # Set to `write` by `scripts/seed_macro_run.cr`: macro run programs are
+  # then always compiled, and their cache directories get the files that
+  # make them a seed.
+  MACRO_RUN_SEED_ENV = "CRYSTAL_MACRO_RUN_SEED"
+
+  record SourceDigest, filename : String, md5 : String do
+    include JSON::Serializable
+  end
+
+  private def writing_macro_run_seed? : Bool
+    ENV[MACRO_RUN_SEED_ENV]? == "write"
+  end
+
+  # Returns the executable of a macro run program that was compiled ahead of
+  # time for the standard library, or `nil` if there is none that this
+  # compilation can use.
+  #
+  # A seed for `<stdlib>/ecr/process.cr` lives in
+  # `<stdlib>/../macro_run_seed/ecr-process.cr/`: a macro run cache directory
+  # written by `scripts/seed_macro_run.cr` when the compiler is installed. It
+  # is used only when
+  #
+  # * the running compiler executable is byte for byte the one that built it,
+  # * every source file it was built from resolves the same way and has the
+  #   same content (the recorded timestamps and an MD5 digest of each file),
+  # * the macro run compiler has the default settings the seed was built
+  #   with (no `-D` flags, link flags, CPU or code model options, for the
+  #   host),
+  #
+  # so the program is the one this compilation would build. This saves the
+  # cold-cache compile of the ECR helper (0.7 s on an Apple M4) in every
+  # clean build of an app that renders ECR templates.
+  private def seeded_macro_run(filename) : String?
+    return unless default_macro_run_settings?
+
+    seed_dir = macro_run_seed_directory(filename)
+    return unless seed_dir
+
+    executable_path = File.join(seed_dir, "macro_run")
+    recorded_requires_path = File.join(seed_dir, "recorded_requires")
+    requires_path = File.join(seed_dir, "requires")
+    compiler_path = File.join(seed_dir, MACRO_RUN_SEED_COMPILER_FILE)
+    sources_path = File.join(seed_dir, MACRO_RUN_SEED_SOURCES_FILE)
+
+    return unless File::Info.executable?(executable_path) && File.exists?(compiler_path) && File.exists?(sources_path)
+    return unless can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+
+    identity = macro_run_compiler_identity
+    return unless identity && File.read(compiler_path) == identity
+
+    source_digests = Array(SourceDigest).from_json(File.read(sources_path))
+    requires = Array(RequireWithTimestamp).from_json(File.read(requires_path))
+    return unless source_digests.map(&.filename).sort! == requires.map(&.filename).sort!
+    return unless source_digests.all? { |digest| Crystal::Digest::MD5.hexdigest(File.read(digest.filename)) == digest.md5 }
+
+    executable_path
+  rescue IO::Error | JSON::Error
+    nil
+  end
+
+  # Returns the seed directory for *filename* if it is a file of the
+  # standard library (the first `CRYSTAL_PATH` entry that holds `prelude.cr`).
+  private def macro_run_seed_directory(filename) : String?
+    crystal_path.entries.each do |entry|
+      stdlib_dir = File.expand_path(entry)
+      next unless File.exists?(File.join(stdlib_dir, "prelude.cr"))
+
+      prefix = File.join(stdlib_dir, "")
+      return unless filename.starts_with?(prefix)
+
+      seed_name = filename.lchop(prefix).gsub(File::SEPARATOR, '-')
+      return File.join(File.dirname(stdlib_dir), MACRO_RUN_SEED_DIRECTORY, seed_name)
+    end
+  end
+
+  # Whether macro run programs are compiled with the settings a seed is
+  # built with: no `-D` flags, no link flags, the default CPU, code model,
+  # prelude and linking, for the host.
+  private def default_macro_run_settings? : Bool
+    host = host_compiler
+    host.flags == ["release"] &&
+      host.link_flags.nil? &&
+      host.mcpu.nil? &&
+      host.mattr.nil? &&
+      host.mcmodel.default? &&
+      !host.static? &&
+      host.prelude == "prelude" &&
+      host.codegen_target == Config.host_target
+  end
+
+  # Identifies the running compiler: its version description and an MD5
+  # digest of its executable, or `nil` if the executable cannot be found.
+  private def macro_run_compiler_identity : String?
+    executable = Process.executable_path
+    return unless executable
+
+    digest = Crystal::Digest::MD5.new
+    File.open(executable, "rb") { |file| digest.update(file.getb_to_end) }
+    "#{Config.description}#{digest.final.hexstring}\n"
   end
 
   @host_compiler : Compiler?
@@ -159,9 +345,20 @@ class Crystal::Program
         host_compiler.prelude = compiler.prelude
       end
 
-      # Although release takes longer, once the bc is cached in .crystal
-      # the subsequent times will make program execution faster.
-      host_compiler.release!
+      # Macro run programs (such as `ecr/process.cr`) are compiled without
+      # optimizations and split into one LLVM module per type, so the modules
+      # are compiled in parallel. Compiling the ECR helper this way takes
+      # 0.7 s instead of 3.0 s in release mode on an Apple M4, and the helper
+      # still processes an 890 KB template in 40 ms: its run time is
+      # dominated by process startup, not by the optimization level.
+      host_compiler.optimization_mode = Compiler::OptimizationMode::O0
+      host_compiler.single_module = false
+
+      # Macro run programs used to be release builds, so they keep the
+      # `release` flag: one that checks `flag?(:release)` prints the same
+      # output as before. A new array leaves the target compiler's flags
+      # untouched.
+      host_compiler.flags = host_compiler.flags | ["release"]
 
       # Don't cleanup old directories after compiling: it might happen
       # that in doing so we remove the directory associated with the current
@@ -173,6 +370,7 @@ class Crystal::Program
       host_compiler.debug = Crystal::Debug::None
     end
   end
+  {% end %}
 
   private def can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
     return false unless File.exists?(executable_path)

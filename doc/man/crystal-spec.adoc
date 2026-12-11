@@ -6,9 +6,11 @@
 :man source: crystal {crystal_version}
 
 == Name
+
 crystal-spec - Compile and run Crystal spec files
 
 == Synopsis
+
 *crystal spec* [options] [files]
 
 == Options
@@ -19,14 +21,24 @@ when debugging the built program with tools like lldb, gdb, valgrind etc. and pr
 those tools.
 *--no-debug*::
 Generate the output without any symbolic debug symbols.
+*--dsymutil*::
+On macOS, run dsymutil after linking, so exception backtraces show file and line numbers (needs debug information, so not with *--no-debug*). This command does it by default.
+*--no-dsymutil*::
+On macOS, skip dsymutil after linking. Backtraces then show addresses and method names without file and line numbers.
 *-D* _FLAG_, *--define* _FLAG_::
 Define a compile-time flag. This is useful to conditionally define types, methods, or commands based on flags available at compile time. The default flags are from the target triple given
 with *--target-triple*  or the hosts default, if none is given.
 *--error-trace*::
 Show full error trace.
-*-O* _LEVEL_::	 Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for details.
+*-O* _LEVEL_:: Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for details.
 *--release*::
 Compile in release mode. Equivalent to *-O3 --single-module*
+*--release-partitions*, *--no-release-partitions*::
+With *--release*, split the program into partitions and optimize them in
+parallel (the default), or optimize it as one module. See crystal-build(1).
+*--release-partition-workers* _NUM_::
+Optimize at most _NUM_ release partitions at the same time (by default as many
+as fit in the memory budget or the machine's memory).
 *-s*, *--stats*::
 Print statistics about the different compiler stages for the current build. Output time and used memory for each compiler
 process.

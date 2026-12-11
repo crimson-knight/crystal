@@ -1,5 +1,15 @@
 class Crystal::Call
   def recalculate_lib_call(obj_type)
+    # Typing a lib call looks variables up in the visitor that typed its
+    # surroundings (`out` arguments, and argument conversions that visit a
+    # copy of the argument), each time the call is typed again.
+    if parent_visitor = @parent_visitor
+      if parent_visitor.vars_released?
+        ::raise "BUG: lib call typed after its visitor released its variables"
+      end
+      parent_visitor.keeps_vars = true
+    end
+
     replace_splats
 
     old_target_defs = @target_defs
@@ -24,7 +34,7 @@ class Crystal::Call
     external.used = true
 
     untyped_defs = [external] of Def
-    @target_defs = untyped_defs
+    @target_defs = external
 
     self.unbind_from old_target_defs if old_target_defs
     self.bind_to untyped_defs
@@ -114,13 +124,17 @@ class Crystal::Call
             call_arg.raise "can't use out with Void* (parameter #{lib_arg_name(arg, i)} of #{untyped_def.owner}.#{untyped_def.name} is Void*)"
           end
 
-          if call_arg.exp.is_a?(Underscore)
+          case exp = call_arg.exp
+          when Underscore
             call_arg.exp.type = arg_type.element_type
           else
             var = parent_visitor.lookup_var_or_instance_var(call_arg.exp)
             var.bind_to Var.new("out", arg_type.element_type)
             call_arg.exp.bind_to var
-            parent_visitor.bind_meta_var(call_arg.exp)
+            if exp.is_a?(Var)
+              meta_var = parent_visitor.bind_meta_var(exp)
+              meta_var.freeze_type = arg_type.element_type
+            end
           end
         else
           call_arg.raise "parameter #{lib_arg_name(arg, i)} of #{untyped_def.owner}.#{untyped_def.name} cannot be passed as 'out' because it is not a pointer"
@@ -154,6 +168,9 @@ class Crystal::Call
           unless self_arg_type.nil_type? || self_arg_type.allowed_in_lib?
             implicit_call = Conversions.try_to_unsafe(self_arg.clone, parent_visitor) do |ex|
               if Conversions.to_unsafe_lookup_failed?(ex)
+                if vector_type = self_arg_type.simd_vector_by_value
+                  self_arg.raise vector_type.by_value_across_c_boundary_message
+                end
                 self_arg.raise "argument ##{i + 1} of '#{full_name(obj_type)}' is not a primitive type and no #{self_arg_type}#to_unsafe method found"
               else
                 self_arg.raise ex.message, ex
@@ -164,6 +181,9 @@ class Crystal::Call
               if implicit_call_type.allowed_in_lib?
                 self.args[i] = implicit_call
               else
+                if vector_type = implicit_call_type.simd_vector_by_value
+                  self_arg.raise vector_type.by_value_across_c_boundary_message
+                end
                 self_arg.raise "converted #{self_arg_type} invoking to_unsafe, but #{implicit_call_type} is not a primitive type"
               end
             else
@@ -267,28 +287,99 @@ end
 class Crystal::Type
   # Returns `true` if this type can be used in a lib declaration:
   # in a fun, struct/union member, or typedef.
-  def allowed_in_lib?
+  #
+  # No SIMD vector crosses the C boundary by value, because the C ABI lowering
+  # has no rule for vector arguments. Behind a pointer only an address crosses,
+  # so *vector_allowed* is `true` for the data a pointer points to: a
+  # `Pointer(Float32x4)` or a `Pointer(StaticArray(Float32x4, 4))` is allowed.
+  # A callback is different: calling it passes its arguments and result by
+  # value, so its signature is checked with *vector_allowed* `false` even
+  # behind a pointer, and `(Float32x4 -> Int32)*` is refused.
+  def allowed_in_lib?(vector_allowed : Bool = false) : Bool
     case self
     when NilType
       false
+    when SimdVectorType
+      vector_allowed
     when PrimitiveType, NoReturnType, VoidType, TypeDefType, EnumType
       true
     when PointerInstanceType
-      self.element_type.allowed_in_lib?
+      self.element_type.allowed_in_lib?(vector_allowed: true)
     when TupleInstanceType
-      self.tuple_types.all? &.allowed_in_lib?
+      self.tuple_types.all? &.allowed_in_lib?(vector_allowed)
     when NamedTupleInstanceType
-      self.entries.all? &.type.allowed_in_lib?
+      self.entries.all? &.type.allowed_in_lib?(vector_allowed)
     when NilableType
-      self.not_nil_type.allowed_in_lib?
+      self.not_nil_type.allowed_in_lib?(vector_allowed)
     when NilableProcType
       self.proc_type.allowed_in_lib?
     when ProcInstanceType
       self.arg_types.all?(&.allowed_in_lib?) && (self.return_type.allowed_in_lib? || self.return_type.nil_type?)
     when StaticArrayInstanceType
-      self.element_type.allowed_in_lib?
+      self.element_type.allowed_in_lib?(vector_allowed)
     else
       self.extern?
+    end
+  end
+
+  # Returns the SIMD vector type this type would pass across the C boundary by
+  # value, if any: the type itself, a tuple, named tuple or union member, a
+  # static array element, or a proc argument or return type. A pointer to data
+  # passes only an address, so a vector stored behind it is fine; a proc found
+  # through any number of pointers and the containers they point to is looked
+  # into, because calling the proc passes its arguments by value.
+  def simd_vector_by_value : SimdVectorType?
+    case self
+    when SimdVectorType
+      self
+    when PointerInstanceType
+      self.element_type.simd_vector_in_pointed_to_callback
+    when UnionType
+      self.union_types.each { |union_type| union_type.simd_vector_by_value.try { |vector| return vector } }
+      nil
+    when TupleInstanceType
+      self.tuple_types.each { |tuple_type| tuple_type.simd_vector_by_value.try { |vector| return vector } }
+      nil
+    when NamedTupleInstanceType
+      self.entries.each { |entry| entry.type.simd_vector_by_value.try { |vector| return vector } }
+      nil
+    when NilableProcType
+      self.proc_type.simd_vector_by_value
+    when ProcInstanceType
+      self.arg_types.each { |arg_type| arg_type.simd_vector_by_value.try { |vector| return vector } }
+      self.return_type.simd_vector_by_value
+    when StaticArrayInstanceType
+      self.element_type.simd_vector_by_value
+    else
+      nil
+    end
+  end
+
+  # Returns the SIMD vector type that a proc stored in this type, the data a
+  # pointer points to, would pass by value when called, if any. Looks through
+  # pointers, tuples, named tuples, static arrays and unions for procs, and
+  # skips vectors stored as data, which cross the C boundary only by address:
+  # `Pointer({(Float32x4 -> Int32), Int32})` gives `Float32x4`, and
+  # `Pointer({Float32x4, Int32})` gives `nil`.
+  protected def simd_vector_in_pointed_to_callback : SimdVectorType?
+    case self
+    when ProcInstanceType, NilableProcType
+      simd_vector_by_value
+    when PointerInstanceType
+      self.element_type.simd_vector_in_pointed_to_callback
+    when UnionType
+      self.union_types.each { |union_type| union_type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when TupleInstanceType
+      self.tuple_types.each { |tuple_type| tuple_type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when NamedTupleInstanceType
+      self.entries.each { |entry| entry.type.simd_vector_in_pointed_to_callback.try { |vector| return vector } }
+      nil
+    when StaticArrayInstanceType
+      self.element_type.simd_vector_in_pointed_to_callback
+    else
+      nil
     end
   end
 

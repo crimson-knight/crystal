@@ -1,36 +1,150 @@
+# Helper for `#pretty_print` implementation. It describes the type.
+private def pp_type(pp, left, right, &) : Nil
+  pp.text left
+  pp.group_sub do
+    pp.nest(2) do
+      pp.breakable ""
+      yield
+    end
+    pp.breakable ""
+  end
+  pp.text right
+end
+
+# Helper for `#pretty_print` to emit optional properties.
+private macro pp_option(pp, name, comma = true, default = nil)
+  %value = {{ name.id }}
+  if %value {% if default %}!= {{ default }}{% end %}
+    {{ pp }}.comma if {{ comma }}
+    {{ pp }}.group do
+      {{ pp }}.text "#{{{name.id.stringify}}.rchop('?').lchop("self.")}: "
+      %value.pretty_print({{ pp }})
+    end
+    true
+  else
+    false
+  end
+end
+
+# Helper for joining elements with commas in `#pretty_print`.
+private def pp_join(pp, ary)
+  ary.each_with_index do |elem, i|
+    pp.comma if i > 0
+    elem.pretty_print(pp)
+  end
+end
+
 module Crystal
   # Base class for nodes in the grammar.
   abstract class ASTNode
+    # Set by type inference when this node's type changed and its observers
+    # have yet to be told. Declared first so it shares the object header's
+    # padding instead of taking a word of its own.
+    @dirty : Bool = false
+
+    # Bits for the boolean properties of the node classes with the most
+    # instances (see `flag_property?`). Like `@dirty`, this byte sits in the
+    # object header's padding.
+    @flags : UInt8 = 0_u8
+
+    # Defines the boolean property *name* stored in bit *bit* of `@flags`.
+    # A class and its subclasses must give each of their flags its own bit.
+    macro flag_property?(name, bit)
+      def {{name.id}}? : Bool
+        @flags & (1_u8 << {{bit}}) != 0
+      end
+
+      def {{name.id}}=(value : Bool)
+        if value
+          @flags |= 1_u8 << {{bit}}
+        else
+          @flags &= ~(1_u8 << {{bit}})
+        end
+        value
+      end
+    end
+
+    # Defines the `Location?` property *name*, stored as the location's
+    # 64-bit word (zero when the location is not known).
+    macro location_property(name)
+      @{{name.id}}_bits : UInt64 = 0_u64
+
+      def {{name.id}} : Location?
+        Location.from_bits?(@{{name.id}}_bits)
+      end
+
+      def {{name.id}}=(location : Location?)
+        @{{name.id}}_bits = Location.bits(location)
+      end
+    end
+
     # The location where this node starts, or `nil`
     # if the location is not known.
-    property location : Location?
+    location_property location
 
     # The location where this node ends, or `nil`
     # if the location is not known.
-    property end_location : Location?
+    location_property end_location
+
+    # Gives this class a `RareFields` side object for the fields that few of
+    # its instances set. An instance allocates it the first time one of those
+    # fields gets a value, so every other instance pays a single pointer for
+    # all of them. Declare each such field with `rare_property`.
+    macro has_rare_fields
+      class RareFields
+      end
+
+      @rare_fields : RareFields?
+
+      private def rare_fields : RareFields
+        @rare_fields ||= RareFields.new
+      end
+    end
+
+    # Declares a nilable property stored in this class's `RareFields`.
+    macro rare_property(declaration)
+      class RareFields
+        property {{declaration}}
+      end
+
+      def {{declaration.var}} : {{declaration.type}}
+        if rare_fields = @rare_fields
+          rare_fields.{{declaration.var}}
+        end
+      end
+
+      def {{declaration.var}}=(value : {{declaration.type}})
+        if !value.nil? || @rare_fields
+          rare_fields.{{declaration.var}} = value
+        end
+        value
+      end
+    end
 
     # Updates this node's location and returns `self`
-    def at(@location : Location?)
+    def at(location : Location?)
+      @location_bits = Location.bits(location)
       self
     end
 
     # Sets this node's location and end location to those
     # of `node`, and returns `self`
     def at(node : ASTNode)
-      @location = node.location
-      @end_location = node.end_location
+      @location_bits = Location.bits(node.location)
+      @end_location_bits = Location.bits(node.end_location)
       self
     end
 
     # Updates this node's end location and returns `self`
-    def at_end(@end_location : Location?)
+    def at_end(end_location : Location?)
+      @end_location_bits = Location.bits(end_location)
       self
     end
 
     # Sets this node's end location to those of `node` and
     # returns self
     def at_end(node : ASTNode)
-      @end_location = node.end_location
+      @end_location_bits = Location.bits(node.end_location)
       self
     end
 
@@ -110,6 +224,10 @@ module Crystal
     def single_expression?
       nil
     end
+
+    def inspect(io : IO) : Nil
+      PrettyPrint.format(self, io, 79)
+    end
   end
 
   class Nop < ASTNode
@@ -118,6 +236,10 @@ module Crystal
     end
 
     def_equals_and_hash
+
+    def pretty_print(pp) : Nil
+      pp.text "Nop.new"
+    end
   end
 
   # A container for one or many expressions.
@@ -190,11 +312,11 @@ module Crystal
     end
 
     def location
-      @location || @expressions.first?.try &.location
+      super || @expressions.first?.try &.location
     end
 
     def end_location
-      @end_location || @expressions.last?.try &.end_location
+      super || @expressions.last?.try &.end_location
     end
 
     # It yields first node if this holds only one node, or yields `nil`.
@@ -213,6 +335,17 @@ module Crystal
     end
 
     def_equals_and_hash expressions
+
+    def pretty_print(pp) : Nil
+      if keyword.none?
+        before, after = "Expressions[", "]"
+      else
+        before, after = "Expressions.#{keyword.to_s.downcase}(", ")"
+      end
+      pp_type(pp, before, after) do
+        pp_join(pp, expressions)
+      end
+    end
   end
 
   # The nil literal.
@@ -225,6 +358,10 @@ module Crystal
     end
 
     def_equals_and_hash
+
+    def pretty_print(pp) : Nil
+      pp.text "NilLiteral.new"
+    end
   end
 
   # A bool literal.
@@ -242,6 +379,12 @@ module Crystal
     end
 
     def_equals_and_hash value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "BoolLiteral[", "]") do
+        value.pretty_print(pp)
+      end
+    end
   end
 
   # The kind of primitive numbers.
@@ -330,6 +473,8 @@ module Crystal
 
   # Any number literal.
   class NumberLiteral < ASTNode
+    include Comparable(self)
+
     property value : String
     property kind : NumberKind
 
@@ -349,7 +494,7 @@ module Crystal
         raise "BUG: called 'integer_value' for non-integer literal"
       end
 
-      kind.cast(value)
+      kind.cast(value).as(Int)
     end
 
     # Returns true if this literal is representable in the *other_type*. Used to
@@ -371,12 +516,36 @@ module Crystal
       end
     end
 
+    def <=>(other : self)
+      if (kind.signed_int? || kind.unsigned_int?) && (other.kind.signed_int? || other.kind.unsigned_int?)
+        integer_value <=> other.integer_value
+      else
+        value.to_f64 <=> other.value.to_f64
+      end
+    end
+
+    def succ : self
+      if kind.signed_int? || kind.unsigned_int?
+        NumberLiteral.new(integer_value.succ.to_s, kind)
+      else
+        raise "BUG: called 'succ' for non-integer literal"
+      end
+    end
+
     def clone_without_location
       NumberLiteral.new(@value, @kind)
     end
 
     def_equals value.to_f64, kind
     def_hash value, kind
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "NumberLiteral[", "]") do
+        value.pretty_print(pp)
+        pp.comma
+        pp.text ":#{kind}"
+      end
+    end
   end
 
   # A char literal.
@@ -384,6 +553,8 @@ module Crystal
   #     "'" \w "'"
   #
   class CharLiteral < ASTNode
+    include Comparable(self)
+
     property value : Char
 
     def initialize(@value : Char)
@@ -394,6 +565,20 @@ module Crystal
     end
 
     def_equals_and_hash value
+
+    def <=>(other : self)
+      value <=> other.value
+    end
+
+    def succ : self
+      CharLiteral.new(value.succ)
+    end
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "CharLiteral[", "]") do
+        value.pretty_print(pp)
+      end
+    end
   end
 
   class StringLiteral < ASTNode
@@ -407,6 +592,12 @@ module Crystal
     end
 
     def_equals_and_hash value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "StringLiteral[", "]") do
+        value.pretty_print(pp)
+      end
+    end
   end
 
   class StringInterpolation < ASTNode
@@ -428,6 +619,14 @@ module Crystal
     end
 
     def_equals_and_hash expressions
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "StringInterpolation[", "]") do
+        pp.group do
+          pp_join(pp, expressions)
+        end
+      end
+    end
   end
 
   class SymbolLiteral < ASTNode
@@ -441,6 +640,12 @@ module Crystal
     end
 
     def_equals_and_hash value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "SymbolLiteral[", "]") do
+        value.pretty_print(pp)
+      end
+    end
   end
 
   # An array literal.
@@ -474,6 +679,17 @@ module Crystal
     end
 
     def_equals_and_hash @elements, @of, @name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ArrayLiteral[", "]") do
+        pp.group do
+          pp_join(pp, elements)
+        end
+
+        pp_option pp, of, comma: !elements.empty?
+        pp_option pp, name, comma: !elements.empty? || of
+      end
+    end
   end
 
   class HashLiteral < ASTNode
@@ -502,7 +718,25 @@ module Crystal
 
     def_equals_and_hash @entries, @of, @name
 
-    record Entry, key : ASTNode, value : ASTNode
+    record Entry, key : ASTNode, value : ASTNode do
+      def pretty_print(pp) : Nil
+        pp_type(pp, "HashLiteral::Entry[", "]") do
+          key.pretty_print pp
+          pp.comma
+          value.pretty_print pp
+        end
+      end
+    end
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "HashLiteral[", "]") do
+        pp.group do
+          pp_join(pp, entries)
+        end
+        pp_option pp, of, comma: !entries.empty?
+        pp_option pp, name, comma: !entries.empty? || of
+      end
+    end
   end
 
   class NamedTupleLiteral < ASTNode
@@ -524,6 +758,17 @@ module Crystal
     def_equals_and_hash @entries
 
     record Entry, key : String, value : ASTNode
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "NamedTupleLiteral[", "]") do
+        entries.each_with_index do |entry, i|
+          pp.comma if i > 0
+          entry.key.pretty_print pp
+          pp.text ": "
+          entry.value.pretty_print pp
+        end
+      end
+    end
   end
 
   class RangeLiteral < ASTNode
@@ -544,6 +789,15 @@ module Crystal
     end
 
     def_equals_and_hash @from, @to, @exclusive
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "RangeLiteral[", "]") do
+        from.pretty_print(pp)
+        pp.comma
+        to.pretty_print(pp)
+        pp_option pp, exclusive?
+      end
+    end
   end
 
   class RegexLiteral < ASTNode
@@ -562,6 +816,13 @@ module Crystal
     end
 
     def_equals_and_hash @value, @options
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "RegexLiteral[", "]") do
+        value.pretty_print(pp)
+        pp_option(pp, options, default: Regex::CompileOptions::None)
+      end
+    end
   end
 
   class TupleLiteral < ASTNode
@@ -587,6 +848,12 @@ module Crystal
     end
 
     def_equals_and_hash elements
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "TupleLiteral[", "]") do
+        pp_join(pp, elements)
+      end
+    end
   end
 
   module SpecialVar
@@ -600,7 +867,6 @@ module Crystal
     include SpecialVar
 
     property name : String
-    property doc : String?
 
     def initialize(@name : String)
     end
@@ -613,8 +879,32 @@ module Crystal
       Var.new(@name)
     end
 
-    def_equals name
-    def_hash name
+    def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Var[", "]") do
+        name.pretty_print(pp)
+      end
+    end
+  end
+
+  # A `Var` that carries a doc comment. The parser creates one in place of a
+  # `Var` when doc comments are enabled and the variable has one, so that
+  # every other `Var` does without the field.
+  class DocumentedVar < Var
+    property doc : String?
+
+    def initialize(name : String, @doc : String? = nil)
+      super(name)
+    end
+
+    def self.class_desc
+      "Var"
+    end
+
+    def clone_without_location
+      DocumentedVar.new(@name, @doc)
+    end
   end
 
   # A code block.
@@ -655,6 +945,16 @@ module Crystal
     end
 
     def_equals_and_hash args, body, splat_index, unpacks
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Block[", "]") do
+        pp.group do
+          pp_join(pp, args)
+        end
+        pp_option(pp, body, comma: !args.empty?)
+        pp_option(pp, splat_index)
+      end
+    end
   end
 
   # A method call.
@@ -675,18 +975,27 @@ module Crystal
     property name : String
     property args : Array(ASTNode)
     property block : Block?
-    property block_arg : ASTNode?
-    property named_args : Array(NamedArgument)?
-    property name_location : Location?
+    location_property name_location
+    has_rare_fields
     @name_size = -1
-    property doc : String?
     property visibility = Visibility::Public
-    property? global : Bool
+    flag_property? global, 0
     property? expansion = false
     property? args_in_brackets = false
     property? has_parentheses = false
 
-    def initialize(@obj : ASTNode?, @name : String, @args : Array(ASTNode) = [] of ASTNode, @block = nil, @block_arg = nil, @named_args = nil, @global : Bool = false)
+    rare_property block_arg : ASTNode?
+    rare_property named_args : Array(NamedArgument)?
+    rare_property doc : String?
+
+    # The `a.b op= c` this setter call came from, when the normalizer copied
+    # the receiver `a` to a temporary variable (see `Normalizer#transform_op_assign_call`).
+    rare_property op_assign_source : OpAssign?
+
+    def initialize(@obj : ASTNode?, @name : String, @args : Array(ASTNode) = [] of ASTNode, @block = nil, block_arg = nil, named_args = nil, global : Bool = false)
+      self.global = true if global
+      self.block_arg = block_arg if block_arg
+      self.named_args = named_args if named_args
       if block = @block
         block.call = self
       end
@@ -724,22 +1033,23 @@ module Crystal
     def accept_children(visitor)
       @obj.try &.accept visitor
       @args.each &.accept visitor
-      @named_args.try &.each &.accept visitor
-      @block_arg.try &.accept visitor
+      named_args.try &.each &.accept visitor
+      block_arg.try &.accept visitor
       @block.try &.accept visitor
     end
 
     def clone_without_location
-      clone = Call.new(@obj.clone, @name, @args.clone, @block.clone, @block_arg.clone, @named_args.clone, @global)
+      clone = Call.new(@obj.clone, @name, @args.clone, @block.clone, block_arg.clone, named_args.clone, global?)
       clone.name_location = name_location
       clone.has_parentheses = has_parentheses?
       clone.name_size = name_size
       clone.expansion = expansion?
+      clone.op_assign_source = op_assign_source
       clone
     end
 
     def name_end_location
-      loc = @name_location
+      loc = name_location
       return unless loc
 
       Location.new(loc.filename, loc.line_number, loc.column_number + name_size - 1)
@@ -754,6 +1064,24 @@ module Crystal
     end
 
     def_equals_and_hash obj, name, args, block, block_arg, named_args, global?
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Call[", "]") do
+        if obj = @obj
+          obj.pretty_print(pp)
+          pp.comma
+        end
+        name.pretty_print(pp)
+        unless args.empty?
+          pp.comma
+          args.pretty_print(pp)
+        end
+        pp_option(pp, block)
+        pp_option(pp, block_arg)
+        pp_option(pp, named_args)
+        pp_option(pp, global?)
+      end
+    end
   end
 
   class NamedArgument < ASTNode
@@ -772,10 +1100,18 @@ module Crystal
     end
 
     def end_location
-      @end_location || value.end_location
+      super || value.end_location
     end
 
     def_equals_and_hash name, value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "NamedArgument[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        value.pretty_print(pp)
+      end
+    end
   end
 
   # An if expression.
@@ -794,14 +1130,15 @@ module Crystal
     property cond : ASTNode
     property then : ASTNode
     property else : ASTNode
-    property? ternary : Bool
+    flag_property? ternary, 0
 
     # The location of the `else` keyword if present.
-    property else_location : Location?
+    location_property else_location
 
-    def initialize(@cond, a_then = nil, a_else = nil, @ternary = false)
+    def initialize(@cond, a_then = nil, a_else = nil, ternary : Bool = false)
       @then = Expressions.from a_then
       @else = Expressions.from a_else
+      self.ternary = true if ternary
     end
 
     def accept_children(visitor)
@@ -811,10 +1148,25 @@ module Crystal
     end
 
     def clone_without_location
-      If.new(@cond.clone, @then.clone, @else.clone, @ternary)
+      If.new(@cond.clone, @then.clone, @else.clone, ternary?)
     end
 
     def_equals_and_hash @cond, @then, @else
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "If[", "]") do
+        cond.pretty_print(pp)
+        if a_then = @then
+          pp.comma
+          a_then.pretty_print(pp)
+        end
+        if a_else = @else
+          pp.comma
+          a_else.pretty_print(pp)
+        end
+        pp_option(pp, ternary?)
+      end
+    end
   end
 
   class Unless < ASTNode
@@ -823,7 +1175,7 @@ module Crystal
     property else : ASTNode
 
     # The location of the `else` keyword if present.
-    property else_location : Location?
+    location_property else_location
 
     def initialize(@cond, a_then = nil, a_else = nil)
       @then = Expressions.from a_then
@@ -841,6 +1193,20 @@ module Crystal
     end
 
     def_equals_and_hash @cond, @then, @else
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Unless[", "]") do
+        cond.pretty_print(pp)
+        if a_then = @then
+          pp.comma
+          a_then.pretty_print(pp)
+        end
+        if a_else = @else
+          pp.comma
+          a_else.pretty_print(pp)
+        end
+      end
+    end
   end
 
   # Assign expression.
@@ -865,7 +1231,7 @@ module Crystal
     end
 
     def end_location
-      @end_location || value.end_location
+      super || value.end_location
     end
 
     def clone_without_location
@@ -873,6 +1239,14 @@ module Crystal
     end
 
     def_equals_and_hash @target, @value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Assign[", "]") do
+        target.pretty_print(pp)
+        pp.comma
+        value.pretty_print(pp)
+      end
+    end
   end
 
   # Operator assign expression.
@@ -886,7 +1260,7 @@ module Crystal
     property target : ASTNode
     property op : String
     property value : ASTNode
-    property name_location : Location?
+    location_property name_location
 
     def initialize(@target, @op, @value)
     end
@@ -897,7 +1271,7 @@ module Crystal
     end
 
     def end_location
-      @end_location || value.end_location
+      super || value.end_location
     end
 
     def clone_without_location
@@ -905,6 +1279,16 @@ module Crystal
     end
 
     def_equals_and_hash @target, @op, @value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "OpAssign[", "]") do
+        target.pretty_print(pp)
+        pp.comma
+        op.pretty_print(pp)
+        pp.comma
+        value.pretty_print(pp)
+      end
+    end
   end
 
   # Assign expression.
@@ -924,7 +1308,7 @@ module Crystal
     end
 
     def end_location
-      @end_location || @values.last.end_location
+      super || @values.last.end_location
     end
 
     def clone_without_location
@@ -932,6 +1316,14 @@ module Crystal
     end
 
     def_equals_and_hash @targets, @values
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MultiAssign[", "]") do
+        targets.pretty_print(pp)
+        pp.comma
+        values.pretty_print(pp)
+      end
+    end
   end
 
   # An instance variable.
@@ -950,6 +1342,12 @@ module Crystal
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "InstanceVar[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class ReadInstanceVar < ASTNode
@@ -968,6 +1366,14 @@ module Crystal
     end
 
     def_equals_and_hash @obj, @name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ReadInstanceVar[", "]") do
+        obj.pretty_print(pp)
+        pp.comma
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class ClassVar < ASTNode
@@ -981,6 +1387,12 @@ module Crystal
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ClassVar[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   # A global variable.
@@ -999,6 +1411,12 @@ module Crystal
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Global[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   abstract class BinaryOp < ASTNode
@@ -1014,10 +1432,19 @@ module Crystal
     end
 
     def end_location
-      @end_location || @right.end_location
+      super || @right.end_location
     end
 
     def_equals_and_hash left, right
+
+    def pretty_print(pp) : Nil
+      _, _, name = self.class.name.rpartition("::")
+      pp_type(pp, "#{name}[", "]") do
+        left.pretty_print(pp)
+        pp.comma
+        right.pretty_print(pp)
+      end
+    end
   end
 
   # Expressions and.
@@ -1070,6 +1497,17 @@ module Crystal
     end
 
     def_equals_and_hash name, default_value, restriction, external_name, parsed_annotations
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Arg[", "]") do
+        name.pretty_print(pp)
+        pp_option(pp, default_value)
+        pp_option(pp, restriction)
+        if @external_name != @name
+          pp_option(pp, external_name)
+        end
+      end
+    end
   end
 
   # The Proc notation in the type grammar:
@@ -1092,6 +1530,18 @@ module Crystal
     end
 
     def_equals_and_hash inputs, output
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ProcNotation[", "]") do
+        if inputs = @inputs
+          pp_join(pp, inputs)
+        end
+        if output = @output
+          pp.comma if @inputs
+          output.pretty_print(pp)
+        end
+      end
+    end
   end
 
   # A method definition.
@@ -1104,42 +1554,113 @@ module Crystal
   #       body
   #     'end'
   #
+  # Where the body of a `Def` can be read again from, so that the body itself
+  # need not stay in memory while nothing reads it (see
+  # `Program#drop_lazy_def_bodies`).
+  abstract class LazyDefBody
+    # Parses the body of *a_def* again.
+    abstract def body_for(a_def : Def) : ASTNode
+
+    # Whether the body can be let go again once it was parsed again.
+    def lets_go_again? : Bool
+      true
+    end
+  end
+
   class Def < ASTNode
-    property free_vars : Array(String)?
-    property receiver : ASTNode?
     property name : String
     property args : Array(Arg)
-    property double_splat : Arg?
-    property body : ASTNode
+    @body : ASTNode
+
+    # Stands for a body out of memory (see `LazyDefBody`).
+    LAZY_BODY = Nop.new
     property block_arg : Arg?
     property return_type : ASTNode?
     # Number of block arguments accepted by this method.
     # `nil` if it does not receive a block.
     property block_arity : Int32?
-    property name_location : Location?
-    property splat_index : Int32?
-    property doc : String?
+    location_property name_location
+    has_rare_fields
     property visibility = Visibility::Public
 
-    property? macro_def : Bool
+    rare_property free_vars : Array(String)?
+    rare_property receiver : ASTNode?
+    rare_property double_splat : Arg?
+    rare_property splat_index : Int32?
+    rare_property doc : String?
+
+    # Set on a typed def typed with a `self` shared by several receivers (a
+    # class and its subclasses) whose body, or a method it calls with that
+    # `self`, calls a macro without a receiver: what is called, for the error
+    # a typed-once caller gives (see `type_once_soundness.cr`).
+    rare_property macro_for_shared_self : String?
+
+    # Where the body can be parsed again from: set while the body is out of
+    # memory, and kept once it is parsed again so the body can be let go
+    # again (`#drop_body_again`). Assigning `#body` forgets it.
+    rare_property lazy_body : LazyDefBody?
+
+    flag_property? macro_def, 0
     property? calls_super = false
     property? calls_initialize = false
     property? calls_previous_def = false
     property? uses_block_arg = false
     property? assigns_special_var = false
-    property? abstract : Bool
+    flag_property? :abstract, 1
 
-    def initialize(@name, @args = [] of Arg, body = nil, @receiver = nil, @block_arg = nil, @return_type = nil, @macro_def = false, @block_arity = nil, @abstract = false, @splat_index = nil, @double_splat = nil, @free_vars = nil)
+    def initialize(@name, @args = [] of Arg, body = nil, receiver : ASTNode? = nil, @block_arg = nil, @return_type = nil, macro_def : Bool = false, @block_arity = nil, abstract is_abstract : Bool = false, splat_index : Int32? = nil, double_splat : Arg? = nil, free_vars : Array(String)? = nil)
       @body = Expressions.from body
+      self.macro_def = true if macro_def
+      self.abstract = true if is_abstract
+      self.receiver = receiver if receiver
+      self.splat_index = splat_index if splat_index
+      self.double_splat = double_splat if double_splat
+      self.free_vars = free_vars if free_vars
+    end
+
+    def body : ASTNode
+      body = @body
+      body.same?(LAZY_BODY) ? materialize_lazy_body : body
+    end
+
+    def body=(body : ASTNode) : ASTNode
+      self.lazy_body = nil
+      @body = body
+    end
+
+    # Whether the body is out of memory (see `LazyDefBody`).
+    def lazy_body? : Bool
+      @body.same?(LAZY_BODY)
+    end
+
+    # Lets the body go; `#body` parses it again from *source*.
+    def drop_body(source : LazyDefBody) : Nil
+      self.lazy_body = source
+      @body = LAZY_BODY
+    end
+
+    # Lets the body go again if it can be parsed again, and returns
+    # whether it did.
+    def drop_body_again : Bool
+      return false if lazy_body?
+      return false unless (source = lazy_body) && source.lets_go_again?
+
+      drop_body(source)
+      true
+    end
+
+    private def materialize_lazy_body : ASTNode
+      source = lazy_body || raise "BUG: def #{@name} has no body"
+      @body = source.body_for(self)
     end
 
     def accept_children(visitor)
-      @receiver.try &.accept visitor
+      receiver.try &.accept visitor
       @args.each &.accept visitor
-      @double_splat.try &.accept visitor
+      double_splat.try &.accept visitor
       @block_arg.try &.accept visitor
       @return_type.try &.accept visitor
-      @body.accept visitor
+      body.accept visitor
     end
 
     def name_size
@@ -1147,7 +1668,7 @@ module Crystal
     end
 
     def clone_without_location
-      a_def = Def.new(@name, @args.clone, @body.clone, @receiver.clone, @block_arg.clone, @return_type.clone, @macro_def, @block_arity, @abstract, @splat_index, @double_splat.clone, @free_vars)
+      a_def = Def.new(@name, @args.clone, body.clone, receiver.clone, @block_arg.clone, @return_type.clone, macro_def?, @block_arity, abstract?, splat_index, double_splat.clone, free_vars)
       a_def.calls_super = calls_super?
       a_def.calls_initialize = calls_initialize?
       a_def.calls_previous_def = calls_previous_def?
@@ -1158,7 +1679,7 @@ module Crystal
       a_def
     end
 
-    def_equals_and_hash @name, @args, @body, @receiver, @block_arg, @return_type, @macro_def, @block_arity, @abstract, @splat_index, @double_splat
+    def_equals_and_hash @name, @args, body, receiver, @block_arg, @return_type, macro_def?, @block_arity, abstract?, splat_index, double_splat
 
     def autogenerated?
       location == body.location
@@ -1166,6 +1687,25 @@ module Crystal
 
     def has_any_args?
       args.present? || !block_arity.nil?
+    end
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Def[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        args.pretty_print(pp)
+        pp.comma
+        body.pretty_print(pp)
+
+        pp_option(pp, receiver)
+        pp_option(pp, block_arg)
+        pp_option(pp, return_type)
+        pp_option(pp, macro_def?)
+        pp_option(pp, block_arity)
+        pp_option(pp, abstract?)
+        pp_option(pp, splat_index)
+        pp_option(pp, double_splat)
+      end
     end
   end
 
@@ -1175,7 +1715,7 @@ module Crystal
     property body : ASTNode
     property double_splat : Arg?
     property block_arg : Arg?
-    property name_location : Location?
+    location_property name_location
     property splat_index : Int32?
     property doc : String?
     property visibility = Visibility::Public
@@ -1205,6 +1745,19 @@ module Crystal
     end
 
     def_equals_and_hash @name, @args, @body, @block_arg, @splat_index, @double_splat
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Macro[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        args.pretty_print(pp)
+        pp.comma
+        body.pretty_print(pp)
+        pp_option(pp, block_arg)
+        pp_option(pp, splat_index)
+        pp_option(pp, double_splat)
+      end
+    end
   end
 
   abstract class UnaryExpression < ASTNode
@@ -1218,10 +1771,17 @@ module Crystal
     end
 
     def end_location
-      @end_location || @exp.end_location
+      super || @exp.end_location
     end
 
     def_equals_and_hash exp
+
+    def pretty_print(pp) : Nil
+      _, _, name = self.class.name.rpartition("::")
+      pp_type(pp, "#{name}[", "]") do
+        exp.pretty_print(pp)
+      end
+    end
   end
 
   # Used only for flags
@@ -1284,6 +1844,14 @@ module Crystal
     end
 
     def_equals_and_hash @offsetof_type, @offset
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "OffsetOf[", "]") do
+        offsetof_type.pretty_print(pp)
+        pp.comma
+        offset.pretty_print(pp)
+      end
+    end
   end
 
   class VisibilityModifier < ASTNode
@@ -1303,10 +1871,18 @@ module Crystal
     end
 
     def end_location
-      @end_location || @exp.end_location
+      super || @exp.end_location
     end
 
     def_equals_and_hash modifier, exp
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "VisibilityModifier[", "]") do
+        modifier.pretty_print(pp)
+        pp.comma
+        exp.pretty_print(pp)
+      end
+    end
   end
 
   class IsA < ASTNode
@@ -1327,6 +1903,15 @@ module Crystal
     end
 
     def_equals_and_hash @obj, @const, @nil_check
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "IsA[", "]") do
+        obj.pretty_print(pp)
+        pp.comma
+        const.pretty_print(pp)
+        pp_option(pp, nil_check?)
+      end
+    end
   end
 
   class RespondsTo < ASTNode
@@ -1345,6 +1930,14 @@ module Crystal
     end
 
     def_equals_and_hash @obj, @name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "RespondsTo[", "]") do
+        obj.pretty_print(pp)
+        pp.comma
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class Require < ASTNode
@@ -1358,6 +1951,12 @@ module Crystal
     end
 
     def_equals_and_hash string
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Require[", "]") do
+        string.pretty_print(pp)
+      end
+    end
   end
 
   class When < ASTNode
@@ -1383,6 +1982,17 @@ module Crystal
     end
 
     def_equals_and_hash @conds, @body, @exhaustive
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "When[", "]") do
+        pp.group do
+          pp_join(pp, conds)
+        end
+        pp.comma
+        body.pretty_print(pp)
+        pp_option(pp, exhaustive?)
+      end
+    end
   end
 
   class Case < ASTNode
@@ -1408,6 +2018,17 @@ module Crystal
     end
 
     def_equals_and_hash @exhaustive, @cond, @whens, @else
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Case[", "]") do
+        pp.group do
+          pp_join(pp, whens)
+        end
+        pp_option(pp, :else)
+        pp_option(pp, cond)
+        pp_option(pp, exhaustive?)
+      end
+    end
   end
 
   class Select < ASTNode
@@ -1427,6 +2048,15 @@ module Crystal
     end
 
     def_equals_and_hash @whens, @else
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Select[", "]") do
+        pp.group do
+          pp_join(pp, whens)
+        end
+        pp_option(pp, :else)
+      end
+    end
   end
 
   # Node that represents an implicit obj in:
@@ -1444,6 +2074,10 @@ module Crystal
     end
 
     def_hash
+
+    def pretty_print(pp) : Nil
+      pp.text "ImplicitObj.new"
+    end
   end
 
   # A qualified identifier.
@@ -1452,10 +2086,20 @@ module Crystal
   #
   class Path < ASTNode
     property names : Array(String)
-    property? global : Bool
-    property visibility = Visibility::Public
+    flag_property? global, 0
 
-    def initialize(@names : Array, @global = false)
+    def initialize(@names : Array, global = false)
+      self.global = true if global
+    end
+
+    # The visibility takes bits 1 and 2 of the node's flags.
+    def visibility : Visibility
+      Visibility.new(((@flags >> 1) & 3_u8).to_i8!)
+    end
+
+    def visibility=(visibility : Visibility)
+      @flags = (@flags & ~(3_u8 << 1)) | (visibility.value.to_u8! << 1)
+      visibility
     end
 
     def self.new(name : String, global = false)
@@ -1485,12 +2129,24 @@ module Crystal
       names.first if names.size == 1 && !global?
     end
 
+    # A clone shares the names array: paths are copied once per typed def
+    # instance and nothing changes a path's names in place.
     def clone_without_location
-      ident = Path.new(@names.clone, @global)
-      ident
+      Path.new(@names, global?)
     end
 
-    def_equals_and_hash @names, @global
+    def_equals_and_hash @names, global?
+
+    def pretty_print(pp) : Nil
+      if global?
+        before, after = "Path.global(", ")"
+      else
+        before, after = "Path[", "]"
+      end
+      pp_type(pp, before, after) do
+        pp_join(pp, names)
+      end
+    end
   end
 
   # Class definition:
@@ -1504,7 +2160,7 @@ module Crystal
     property body : ASTNode
     property superclass : ASTNode?
     property type_vars : Array(String)?
-    property name_location : Location?
+    location_property name_location
     property doc : String?
     property splat_index : Int32?
     property? abstract : Bool
@@ -1527,6 +2183,17 @@ module Crystal
     end
 
     def_equals_and_hash @name, @body, @superclass, @type_vars, @abstract, @struct, @splat_index
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ClassDef[", "]") do
+        name.pretty_print(pp)
+        pp_option(pp, superclass)
+        pp_option(pp, type_vars)
+        pp_option(pp, abstract?)
+        pp_option(pp, struct?)
+        pp_option(pp, body)
+      end
+    end
   end
 
   # Module definition:
@@ -1540,7 +2207,7 @@ module Crystal
     property body : ASTNode
     property type_vars : Array(String)?
     property splat_index : Int32?
-    property name_location : Location?
+    location_property name_location
     property doc : String?
     property visibility = Visibility::Public
 
@@ -1558,7 +2225,15 @@ module Crystal
       clone
     end
 
-    def_equals_and_hash @name, @body, @type_vars, @splat_index
+    def_equals_and_hash @name, @body, @type_vars
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ModuleDef[", "]") do
+        name.pretty_print(pp)
+        pp_option(pp, type_vars)
+        pp_option(pp, body)
+      end
+    end
   end
 
   # Annotation definition:
@@ -1569,7 +2244,7 @@ module Crystal
   class AnnotationDef < ASTNode
     property name : Path
     property doc : String?
-    property name_location : Location?
+    location_property name_location
 
     def initialize(@name)
     end
@@ -1584,6 +2259,12 @@ module Crystal
     end
 
     def_equals_and_hash @name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "AnnotationDef[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   # While expression.
@@ -1610,6 +2291,13 @@ module Crystal
     end
 
     def_equals_and_hash @cond, @body
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "While[", "]") do
+        cond.pretty_print(pp)
+        pp_option(pp, body) unless body.is_a?(Nop)
+      end
+    end
   end
 
   # Until expression.
@@ -1636,6 +2324,13 @@ module Crystal
     end
 
     def_equals_and_hash @cond, @body
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Until[", "]") do
+        cond.pretty_print(pp)
+        pp_option(pp, body) unless body.is_a?(Nop)
+      end
+    end
   end
 
   class Generic < ASTNode
@@ -1673,6 +2368,20 @@ module Crystal
     end
 
     def_equals_and_hash @name, @type_vars, @named_args
+
+    def pretty_print(pp) : Nil
+      if suffix.none?
+        before, after = "Generic[", "]"
+      else
+        before, after = "Generic.#{suffix.to_s.downcase}(", ")"
+      end
+      pp_type(pp, before, after) do
+        name.pretty_print(pp)
+        pp.comma
+        type_vars.pretty_print(pp)
+        pp_option(pp, named_args)
+      end
+    end
   end
 
   class TypeDeclaration < ASTNode
@@ -1701,6 +2410,8 @@ module Crystal
         var.name.size
       when Global
         var.name.size
+      when Path
+        var.name_size
       else
         raise "can't happen"
       end
@@ -1711,6 +2422,15 @@ module Crystal
     end
 
     def_equals_and_hash @var, @declared_type, @value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "TypeDeclaration[", "]") do
+        var.pretty_print(pp)
+        pp.comma
+        declared_type.pretty_print(pp)
+        pp_option(pp, value)
+      end
+    end
   end
 
   class UninitializedVar < ASTNode
@@ -1744,6 +2464,14 @@ module Crystal
     end
 
     def_equals_and_hash @var, @declared_type
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "UninitializedVar[", "]") do
+        var.pretty_print(pp)
+        pp.comma
+        declared_type.pretty_print(pp)
+      end
+    end
   end
 
   class Rescue < ASTNode
@@ -1765,6 +2493,19 @@ module Crystal
     end
 
     def_equals_and_hash @body, @types, @name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Rescue[", "]") do
+        comma = false
+        unless body.is_a?(Nop)
+          body.pretty_print(pp)
+          comma = true
+        end
+        c = pp_option(pp, types, comma: comma)
+        comma ||= c
+        pp_option(pp, name, comma: comma)
+      end
+    end
   end
 
   class ExceptionHandler < ASTNode
@@ -1776,10 +2517,10 @@ module Crystal
     property suffix = false
 
     # The location of the `else` keyword if present.
-    property else_location : Location?
+    location_property else_location
 
     # The location of the `ensure` keyword if present.
-    property ensure_location : Location?
+    location_property ensure_location
 
     def initialize(body = nil, @rescues = nil, @else = nil, @ensure = nil)
       @body = Expressions.from body
@@ -1800,6 +2541,23 @@ module Crystal
     end
 
     def_equals_and_hash @body, @rescues, @else, @ensure
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ExceptionHandler[", "]") do
+        comma = false
+        c = pp_option(pp, rescues, comma: comma)
+        comma ||= c
+        c = pp_option(pp, self.else, comma: comma)
+        comma ||= c
+        c = pp_option(pp, self.ensure, comma: comma)
+        comma ||= c
+        c = pp_option(pp, implicit, comma: comma)
+        comma ||= c
+        c = pp_option(pp, suffix, comma: comma)
+        comma ||= c
+        pp_option(pp, body, comma: comma) unless body.is_a?(Nop)
+      end
+    end
   end
 
   class ProcLiteral < ASTNode
@@ -1817,6 +2575,12 @@ module Crystal
     end
 
     def_equals_and_hash @def
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ProcLiteral[", "]") do
+        @def.pretty_print(pp)
+      end
+    end
   end
 
   class ProcPointer < ASTNode
@@ -1839,6 +2603,21 @@ module Crystal
 
     def_equals_and_hash @obj, @name, @args, @global
 
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ProcPointer[", "]") do
+        if obj = @obj
+          obj.pretty_print(pp)
+          pp.comma
+        end
+        name.pretty_print(pp)
+        unless args.empty?
+          pp.comma
+          args.pretty_print(pp)
+        end
+        pp_option(pp, global?)
+      end
+    end
+
     def has_any_args?
       args.present?
     end
@@ -1846,8 +2625,23 @@ module Crystal
 
   class Union < ASTNode
     property types : Array(ASTNode)
+    property? parens : Bool
 
-    def initialize(@types)
+    def self.parens(type : ASTNode)
+      # Wrap existing union in parens if it doesn't already have parens
+      if type.is_a?(Union) && !type.parens?
+        return type.tap { |t| t.parens = true }
+      end
+
+      new [type] of ASTNode, parens: true
+    end
+
+    def initialize(@types, @parens = false)
+    end
+
+    # A union with only one element typically represents parenthesis in the type grammar: `(A)`
+    def singleton?
+      types.size == 1
     end
 
     def accept_children(visitor)
@@ -1855,10 +2649,21 @@ module Crystal
     end
 
     def clone_without_location
-      Union.new(@types.clone)
+      Union.new(@types.clone, @parens)
     end
 
-    def_equals_and_hash types
+    def_equals_and_hash types, parens?
+
+    def pretty_print(pp) : Nil
+      if parens?
+        before, after = "Union.parens(", ")"
+      else
+        before, after = "Union[", "]"
+      end
+      pp_type(pp, before, after) do
+        pp_join(pp, types)
+      end
+    end
   end
 
   class Self < ASTNode
@@ -1871,6 +2676,10 @@ module Crystal
     end
 
     def_hash
+
+    def pretty_print(pp) : Nil
+      pp.text "Self.new"
+    end
   end
 
   abstract class ControlExpression < ASTNode
@@ -1884,10 +2693,17 @@ module Crystal
     end
 
     def end_location
-      @end_location || @exp.try(&.end_location)
+      super || @exp.try(&.end_location)
     end
 
     def_equals_and_hash exp
+
+    def pretty_print(pp) : Nil
+      _, _, name = self.class.name.rpartition("::")
+      pp_type(pp, "#{name}[", "]") do
+        exp.pretty_print(pp)
+      end
+    end
   end
 
   class Return < ControlExpression
@@ -1926,10 +2742,20 @@ module Crystal
     end
 
     def end_location
-      @end_location || @exps.last?.try(&.end_location)
+      super || @exps.last?.try(&.end_location)
     end
 
     def_equals_and_hash @exps, @scope, @has_parentheses
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Yield[", "]") do
+        pp.group do
+          pp_join(pp, exps)
+        end
+        pp_option(pp, scope, comma: !@exps.empty?)
+        pp_option(pp, has_parentheses?)
+      end
+    end
   end
 
   class Include < ASTNode
@@ -1947,10 +2773,16 @@ module Crystal
     end
 
     def end_location
-      @end_location || @name.end_location
+      super || @name.end_location
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Include[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class Extend < ASTNode
@@ -1968,17 +2800,23 @@ module Crystal
     end
 
     def end_location
-      @end_location || @name.end_location
+      super || @name.end_location
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Extend[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class LibDef < ASTNode
     property name : Path
     property doc : String?
     property body : ASTNode
-    property name_location : Location?
+    location_property name_location
     property visibility = Visibility::Public
 
     def initialize(@name, body = nil)
@@ -1996,6 +2834,14 @@ module Crystal
     end
 
     def_equals_and_hash @name, @body
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "LibDef[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        body.pretty_print(pp)
+      end
+    end
   end
 
   class FunDef < ASTNode
@@ -2006,7 +2852,7 @@ module Crystal
     property real_name : String
     property doc : String?
     property? varargs : Bool
-    property name_location : Location?
+    location_property name_location
 
     def initialize(@name, @args = [] of Arg, @return_type = nil, @varargs = false, @body = nil, @real_name = name)
     end
@@ -2032,13 +2878,27 @@ module Crystal
     end
 
     def_equals_and_hash @name, @args, @return_type, @varargs, @body, @real_name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "FunDef[", "]") do
+        name.pretty_print(pp)
+        pp.comma if args.present?
+        pp.group do
+          pp_join(pp, args)
+        end
+        pp_option(pp, return_type)
+        pp_option(pp, varargs?)
+        pp_option(pp, real_name)
+        pp_option(pp, body)
+      end
+    end
   end
 
   class TypeDef < ASTNode
     property name : String
     property doc : String?
     property type_spec : ASTNode
-    property name_location : Location?
+    location_property name_location
 
     def initialize(@name, @type_spec)
     end
@@ -2054,6 +2914,14 @@ module Crystal
     end
 
     def_equals_and_hash @name, @type_spec
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "TypeDef[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        type_spec.pretty_print(pp)
+      end
+    end
   end
 
   # A c struct/union definition inside a lib declaration
@@ -2076,6 +2944,15 @@ module Crystal
     end
 
     def_equals_and_hash @name, @union, @body
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "CStructOrUnionDef[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        body.pretty_print(pp)
+        pp_option(pp, union?)
+      end
+    end
   end
 
   class EnumDef < ASTNode
@@ -2098,6 +2975,17 @@ module Crystal
     end
 
     def_equals_and_hash @name, @members, @base_type
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "EnumDef[", "]") do
+        name.pretty_print(pp)
+        pp.comma if members.present?
+        pp.group do
+          pp_join(pp, members)
+        end
+        pp_option(pp, base_type)
+      end
+    end
   end
 
   class ExternalVar < ASTNode
@@ -2118,6 +3006,15 @@ module Crystal
     end
 
     def_equals_and_hash @name, @type_spec, @real_name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "ExternalVar[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        type_spec.pretty_print(pp)
+        pp_option(pp, real_name)
+      end
+    end
   end
 
   class Alias < ASTNode
@@ -2138,6 +3035,14 @@ module Crystal
     end
 
     def_equals_and_hash @name, @value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Alias[", "]") do
+        name.pretty_print(pp)
+        pp.comma
+        value.pretty_print(pp)
+      end
+    end
   end
 
   class Metaclass < ASTNode
@@ -2155,6 +3060,12 @@ module Crystal
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Metaclass[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   # obj as to
@@ -2175,10 +3086,18 @@ module Crystal
     end
 
     def end_location
-      @end_location || @to.end_location
+      super || @to.end_location
     end
 
     def_equals_and_hash @obj, @to
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Cast[", "]") do
+        obj.pretty_print(pp)
+        pp.comma
+        to.pretty_print(pp)
+      end
+    end
   end
 
   # obj.as?(to)
@@ -2199,10 +3118,18 @@ module Crystal
     end
 
     def end_location
-      @end_location || @to.end_location
+      super || @to.end_location
     end
 
     def_equals_and_hash @obj, @to
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "NilableCast[", "]") do
+        obj.pretty_print(pp)
+        pp.comma
+        to.pretty_print(pp)
+      end
+    end
   end
 
   # typeof(exp, exp, ...)
@@ -2221,6 +3148,14 @@ module Crystal
     end
 
     def_equals_and_hash expressions
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "TypeOf[", "]") do
+        pp.group do
+          pp_join(pp, expressions)
+        end
+      end
+    end
   end
 
   class Annotation < ASTNode
@@ -2247,6 +3182,17 @@ module Crystal
     end
 
     def_equals_and_hash path, args, named_args
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Annotation[", "]") do
+        path.pretty_print(pp)
+        unless !@args.empty?
+          pp.comma
+          args.pretty_print(pp)
+        end
+        pp_option(pp, named_args)
+      end
+    end
   end
 
   # A macro expression,
@@ -2268,6 +3214,13 @@ module Crystal
     end
 
     def_equals_and_hash exp, output?
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MacroExpression[", "]") do
+        exp.pretty_print(pp)
+        pp_option(pp, output?, default: true)
+      end
+    end
   end
 
   # Free text that is part of a macro
@@ -2282,6 +3235,12 @@ module Crystal
     end
 
     def_equals_and_hash value
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MacroLiteral[", "]") do
+        value.pretty_print(pp)
+      end
+    end
   end
 
   class MacroVerbatim < UnaryExpression
@@ -2319,6 +3278,19 @@ module Crystal
     end
 
     def_equals_and_hash @cond, @then, @else, @is_unless
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MacroIf[", "]") do
+        cond.pretty_print(pp)
+        pp.comma
+        @then.pretty_print(pp)
+        unless @else.is_a?(Nop)
+          pp.comma
+          @else.pretty_print(pp)
+          pp_option(pp, is_unless?)
+        end
+      end
+    end
   end
 
   # for inside a macro:
@@ -2345,6 +3317,16 @@ module Crystal
     end
 
     def_equals_and_hash @vars, @exp, @body
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MacroFor[", "]") do
+        vars.pretty_print(pp)
+        pp.comma
+        exp.pretty_print(pp)
+        pp.comma
+        body.pretty_print(pp)
+      end
+    end
   end
 
   # A uniquely named variable inside a macro (like %var)
@@ -2364,6 +3346,13 @@ module Crystal
     end
 
     def_equals_and_hash @name, @exps
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MacroVar[", "]") do
+        name.pretty_print(pp)
+        pp_option(pp, exps)
+      end
+    end
   end
 
   # An underscore matches against any type
@@ -2377,6 +3366,10 @@ module Crystal
     end
 
     def_hash
+
+    def pretty_print(pp) : Nil
+      pp.text "Underscore.new"
+    end
   end
 
   class Splat < UnaryExpression
@@ -2441,6 +3434,12 @@ module Crystal
     end
 
     def_equals_and_hash name
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "MagicConstant[", "]") do
+        name.pretty_print(pp)
+      end
+    end
   end
 
   class Asm < ASTNode
@@ -2466,6 +3465,19 @@ module Crystal
     end
 
     def_equals_and_hash text, outputs, inputs, clobbers, volatile?, alignstack?, intel?, can_throw?
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "Asm[", "]") do
+        text.pretty_print(pp)
+        pp_option(pp, outputs)
+        pp_option(pp, inputs)
+        pp_option(pp, clobbers)
+        pp_option(pp, :volatile?)
+        pp_option(pp, :alignstack?)
+        pp_option(pp, :intel?)
+        pp_option(pp, :can_throw?)
+      end
+    end
   end
 
   class AsmOperand < ASTNode
@@ -2484,6 +3496,14 @@ module Crystal
     end
 
     def_equals_and_hash constraint, exp
+
+    def pretty_print(pp) : Nil
+      pp_type(pp, "AsmOperand[", "]") do
+        constraint.pretty_print(pp)
+        pp.comma
+        exp.pretty_print(pp)
+      end
+    end
   end
 
   enum Visibility : Int8

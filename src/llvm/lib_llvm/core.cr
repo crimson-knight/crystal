@@ -23,6 +23,7 @@ lib LibLLVM
 
   fun create_context = LLVMContextCreate : ContextRef
   fun dispose_context = LLVMContextDispose(c : ContextRef)
+  fun context_set_discard_value_names = LLVMContextSetDiscardValueNames(c : ContextRef, discard : Bool)
 
   fun get_md_kind_id_in_context = LLVMGetMDKindIDInContext(c : ContextRef, name : Char*, s_len : UInt) : UInt
 
@@ -47,6 +48,7 @@ lib LibLLVM
   {% else %}
     fun get_inline_asm = LLVMGetInlineAsm(t : TypeRef, asm_string : Char*, asm_string_size : SizeT, constraints : Char*, constraints_size : SizeT, has_side_effects : Bool, is_align_stack : Bool, dialect : LLVM::InlineAsmDialect) : ValueRef
   {% end %}
+  fun append_module_inline_asm = LLVMAppendModuleInlineAsm(m : ModuleRef, asm : Char*, len : SizeT)
   fun get_module_context = LLVMGetModuleContext(m : ModuleRef) : ContextRef
 
   fun add_function = LLVMAddFunction(m : ModuleRef, name : Char*, function_ty : TypeRef) : ValueRef
@@ -103,6 +105,7 @@ lib LibLLVM
   fun get_vector_size = LLVMGetVectorSize(vector_ty : TypeRef) : UInt
 
   fun void_type_in_context = LLVMVoidTypeInContext(c : ContextRef) : TypeRef
+  fun token_type_in_context = LLVMTokenTypeInContext(c : ContextRef) : TypeRef
 
   fun type_of = LLVMTypeOf(val : ValueRef) : TypeRef
   fun get_value_kind = LLVMGetValueKind(val : ValueRef) : LLVM::Value::Kind
@@ -113,6 +116,7 @@ lib LibLLVM
   fun is_constant = LLVMIsConstant(val : ValueRef) : Bool
   fun get_value_name = LLVMGetValueName(val : ValueRef) : Char*
   fun set_value_name = LLVMSetValueName(val : ValueRef, name : Char*)
+  fun replace_all_uses_with = LLVMReplaceAllUsesWith(old_val : ValueRef, new_val : ValueRef)
 
   fun get_operand = LLVMGetOperand(val : ValueRef, index : UInt) : ValueRef
   fun get_num_operands = LLVMGetNumOperands(val : ValueRef) : Int
@@ -135,7 +139,9 @@ lib LibLLVM
     fun const_string_in_context2 = LLVMConstStringInContext2(c : ContextRef, str : Char*, length : SizeT, dont_null_terminate : Bool) : ValueRef
   {% end %}
   fun const_struct_in_context = LLVMConstStructInContext(c : ContextRef, constant_vals : ValueRef*, count : UInt, packed : Bool) : ValueRef
+  fun const_named_struct = LLVMConstNamedStruct(struct_ty : TypeRef, constant_vals : ValueRef*, count : UInt) : ValueRef
   fun const_array = LLVMConstArray(element_ty : TypeRef, constant_vals : ValueRef*, length : UInt) : ValueRef
+  fun const_vector = LLVMConstVector(scalar_constant_vals : ValueRef*, size : UInt) : ValueRef
   {% unless LibLLVM::IS_LT_210 %}
     fun const_data_array = LLVMConstDataArray(element_ty : TypeRef, data : Char*, size_in_bytes : SizeT) : ValueRef
   {% end %}
@@ -150,6 +156,7 @@ lib LibLLVM
 
   fun set_alignment = LLVMSetAlignment(v : ValueRef, bytes : UInt)
 
+  fun delete_global = LLVMDeleteGlobal(global_var : ValueRef)
   fun add_global = LLVMAddGlobal(m : ModuleRef, ty : TypeRef, name : Char*) : ValueRef
   {% if LibLLVM::IS_LT_200 %}
     fun get_named_global = LLVMGetNamedGlobal(m : ModuleRef, name : Char*) : ValueRef
@@ -162,6 +169,7 @@ lib LibLLVM
   fun set_thread_local = LLVMSetThreadLocal(global_var : ValueRef, is_thread_local : Bool)
   fun is_global_constant = LLVMIsGlobalConstant(global_var : ValueRef) : Bool
   fun set_global_constant = LLVMSetGlobalConstant(global_var : ValueRef, is_constant : Bool)
+  fun global_set_metadata = LLVMGlobalSetMetadata(global_var : ValueRef, kind : UInt, md : MetadataRef)
 
   fun delete_function = LLVMDeleteFunction(fn : ValueRef)
   fun set_personality_fn = LLVMSetPersonalityFn(fn : ValueRef, personality_fn : ValueRef)
@@ -302,6 +310,9 @@ lib LibLLVM
   fun build_select = LLVMBuildSelect(BuilderRef, if : ValueRef, then : ValueRef, else : ValueRef, name : Char*) : ValueRef
   fun build_va_arg = LLVMBuildVAArg(BuilderRef, list : ValueRef, ty : TypeRef, name : Char*) : ValueRef
   fun build_extract_value = LLVMBuildExtractValue(BuilderRef, agg_val : ValueRef, index : UInt, name : Char*) : ValueRef
+  fun build_extract_element = LLVMBuildExtractElement(BuilderRef, vec_val : ValueRef, index : ValueRef, name : Char*) : ValueRef
+  fun build_insert_element = LLVMBuildInsertElement(BuilderRef, vec_val : ValueRef, elt_val : ValueRef, index : ValueRef, name : Char*) : ValueRef
+  fun build_shuffle_vector = LLVMBuildShuffleVector(BuilderRef, v1 : ValueRef, v2 : ValueRef, mask : ValueRef, name : Char*) : ValueRef
   fun build_fence = LLVMBuildFence(b : BuilderRef, ordering : LLVM::AtomicOrdering, single_thread : Bool, name : Char*) : ValueRef
   fun build_atomicrmw = LLVMBuildAtomicRMW(b : BuilderRef, op : LLVM::AtomicRMWBinOp, ptr : ValueRef, val : ValueRef, ordering : LLVM::AtomicOrdering, single_thread : Bool) : ValueRef
   fun build_atomic_cmp_xchg = LLVMBuildAtomicCmpXchg(b : BuilderRef, ptr : ValueRef, cmp : ValueRef, new : ValueRef, success_ordering : LLVM::AtomicOrdering, failure_ordering : LLVM::AtomicOrdering, single_thread : Bool) : ValueRef

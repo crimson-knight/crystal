@@ -6,9 +6,11 @@
 :man source: crystal {crystal_version}
 
 == Name
+
 crystal-env - Print environment variables for the Crystal compiler
 
 == Synopsis
+
 *crystal env* [variables]
 
 == Description
@@ -33,6 +35,9 @@ Please see ENVIRONMENT VARIABLES.
 
 *CRYSTAL_VERSION*::
 Contains Crystal version.
+
+*crystal env* does not print *CRYSTAL_MEMORY_BUDGET*, which the compiler
+also reads; see ENVIRONMENT VARIABLES in crystal(1).
 
 == Informative Variables
 

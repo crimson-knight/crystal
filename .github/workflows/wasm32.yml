@@ -1,6 +1,13 @@
 name: WebAssembly CI
 
-on: [push, pull_request]
+# crystal-alpha fork: by hand only, never on pull requests or branch pushes, so
+# a pull request's checks show only what the fork ships.
+# Why:
+# the wasm32 target, which the fork's Homebrew tap does not ship a compiler
+# for
+# By hand: gh workflow run wasm32.yml --ref incremental-compilation
+on:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -10,31 +17,59 @@ concurrency:
 
 env:
   SPEC_SPLIT_DOTS: 160
+  WASI_SDK_PATH: /opt/wasi-sdk
+  CRYSTAL_WASM_LIBS: ${{ github.workspace }}/wasm32-wasi-libs
+  WASMTIME_BACKTRACE_DETAILS: 1
 
 jobs:
   wasm32-test:
-    runs-on: ubuntu-24.04
-    container: crystallang/crystal:1.19.1-build
+    runs-on: ubuntu-26.04
+    container: crystallang/crystal:1.21.0-build@sha256:34ac3d5dd5098f85790b800c046f2a6d7fc292193a706d7a3f1acc5f004b94c3
     steps:
       - name: Download Crystal source
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install wasmtime
-        uses: mwilliamson/setup-wasmtime-action@bf814d7d8fc3c3a77dfe114bd9fb8a2c575f6ad6 #v2
-        with:
-          wasmtime-version: "2.0.0"
+        run: |
+          apt-get update
+          apt-get install -y curl
+          curl -sSfL -o wasmtime-v29.0.1-x86_64-linux.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/v29.0.1/wasmtime-v29.0.1-x86_64-linux.tar.xz"
+          echo "579ec7086f34ff6bbc53483ae00f660be1570f3ef10af0880a4ba9867067a77c  wasmtime-v29.0.1-x86_64-linux.tar.xz" | sha256sum -c -
+          tar -xf wasmtime-v29.0.1-x86_64-linux.tar.xz
+          install -m 755 wasmtime-v29.0.1-x86_64-linux/wasmtime /usr/local/bin/wasmtime
+          rm -rf wasmtime-v29.0.1-x86_64-linux wasmtime-v29.0.1-x86_64-linux.tar.xz
+
+      - name: Verify wasmtime version
+        run: wasmtime --version
 
       - name: Install LLVM
         run: |
           apt-get update
           apt-get remove -y 'llvm-*' 'libllvm*'
           apt-get install -y curl software-properties-common
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-          apt-add-repository -y deb http://apt.llvm.org/noble/ llvm-toolchain-noble-18 main
+          wget -qO llvm-snapshot.gpg.key https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  llvm-snapshot.gpg.key" | sha256sum -c -
+          install -d -m 755 /etc/apt/keyrings
+          install -m 644 llvm-snapshot.gpg.key /etc/apt/keyrings/apt.llvm.org.asc
+          rm llvm-snapshot.gpg.key
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-18 main" > /etc/apt/sources.list.d/apt.llvm.org.list
+          apt-get update
           apt-get install -y llvm-18-dev lld-18
           ln -s "$(which wasm-ld-18)" /usr/bin/wasm-ld
+
+      - name: Install Binaryen
+        run: |
+          BINARYEN_VERSION=126
+          BINARYEN_SHA256=e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
+          curl -sSfLO "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" | sha256sum -c -
+          tar -xzf "binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          cp "binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/
+          cp "binaryen-version_${BINARYEN_VERSION}/bin/wasm-merge" /usr/local/bin/
+          rm -rf "binaryen-version_${BINARYEN_VERSION}" "binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          wasm-opt --version
 
       - name: Download wasm32 libs
         run: |
@@ -44,11 +79,107 @@ jobs:
           tar -f wasm32-wasi-libs.tar.gz -C wasm32-wasi-libs -xz
           rm wasm32-wasi-libs.tar.gz
 
+      # ── Standard library specs ──────────────────────────────────────
       - name: Build spec/wasm32_std_spec.cr
-        run: bin/crystal build spec/wasm32_std_spec.cr -o wasm32_std_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        run: bin/crystal build spec/wasm32_std_spec.cr -o wasm32_std_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt
         env:
           CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
 
       - name: Run wasm32_std_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_std_spec.wasm
+
+      # ── Exception handling specs (Phase 1) ──────────────────────────
+      - name: Build spec/wasm32/exception_handling_spec.cr
+        run: bin/crystal build spec/wasm32/exception_handling_spec.cr -o wasm32_eh_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_eh_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_eh_spec.wasm
+
+      # ── Garbage collection specs (Phase 2) ──────────────────────────
+      - name: Build spec/wasm32/gc_spec.cr
+        run: bin/crystal build spec/wasm32/gc_spec.cr -o wasm32_gc_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_gc_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_gc_spec.wasm
+
+      - name: Build spec/compiler-cli/fixtures/wasm32-gc-load-dump.cr
+        run: bin/crystal build spec/compiler-cli/fixtures/wasm32-gc-load-dump.cr -o wasm32_gc_load_dump.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt --release
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_gc_load_dump.wasm (automatic collections, 60,000 rounds intact)
+        shell: bash
         run: |
-          wasmtime run wasm32_std_spec.wasm
+          wasmtime run -W exceptions=y wasm32_gc_load_dump.wasm 60000 | tee wasm32_gc_load_dump.out
+          grep -qx "60000 of 60000 rounds intact" wasm32_gc_load_dump.out
+
+      # ── Fiber/concurrency specs (Phase 3) ──────────────────────────
+      - name: Build spec/wasm32/fiber_spec.cr
+        run: bin/crystal build spec/wasm32/fiber_spec.cr -o wasm32_fiber_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_fiber_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_fiber_spec.wasm
+
+      # ── Linking specs ───────────────────────────────────────────────
+      - name: Build spec/wasm32/linking_spec.cr
+        run: bin/crystal build spec/wasm32/linking_spec.cr -o wasm32_linking_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_linking_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_linking_spec.wasm
+
+      # ── I/O and stdlib integration specs ──────────────────────────
+      - name: Build spec/wasm32/io_spec.cr
+        run: bin/crystal build spec/wasm32/io_spec.cr -o wasm32_io_spec.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_io_spec.wasm
+        run: wasmtime run -W exceptions=y wasm32_io_spec.wasm
+
+      # ── Standalone fiber test (stack overflow fix validation) ─────
+      - name: Build spec/wasm32/standalone_fiber_test.cr
+        run: bin/crystal build spec/wasm32/standalone_fiber_test.cr -o wasm32_fiber_test.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_fiber_test.wasm
+        run: wasmtime run -W exceptions=y wasm32_fiber_test.wasm
+
+      # ── Finalizer switch guard (asyncify leaves the collector uninstrumented) ──
+      # The four steps below test the fork's wasm-opt pipeline only once this job
+      # builds the fork's compiler; with the container's Crystal 1.21 alone they
+      # build without it. Until then compiler_wasm_check.rb (AC8 evidence) runs them.
+      - name: Build spec/wasm32/finalizer_switch_guard.cr
+        run: bin/crystal build spec/wasm32/finalizer_switch_guard.cr -o wasm32_finalizer_switch_guard.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_finalizer_switch_guard.wasm (must stop with exit 1 and the FATAL line)
+        timeout-minutes: 2
+        run: |
+          set +e
+          wasmtime run -W exceptions=y wasm32_finalizer_switch_guard.wasm > guard.out 2> guard.err
+          status=$?
+          set -e
+          cat guard.out guard.err
+          test "$status" -eq 1
+          grep -q "finalizers that finish: [1-9]" guard.out
+          grep -q "FATAL: a finalizer tried to switch fibers" guard.err
+
+      # ── GC roots across a collecting callee (a smoke check; the flag spec pins the pass order) ──
+      - name: Build spec/wasm32/gc_root_across_collect.cr (release)
+        run: bin/crystal build spec/wasm32/gc_root_across_collect.cr -o wasm32_gc_root_across_collect.wasm --target wasm32-wasi -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib -Dwithout_mt --release
+        env:
+          CRYSTAL_LIBRARY_PATH: ${{ github.workspace }}/wasm32-wasi-libs
+
+      - name: Run wasm32_gc_root_across_collect.wasm
+        timeout-minutes: 5
+        run: wasmtime run -W exceptions=y wasm32_gc_root_across_collect.wasm

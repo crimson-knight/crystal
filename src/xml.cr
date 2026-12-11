@@ -180,6 +180,24 @@ module XML
     # Construct a formatted version string
     "#{number // 10_000}.#{number % 10_000 // 100}.#{number % 100}"
   end
+
+  # :nodoc:
+  protected def self.node_content_to_string(node : LibXML::Node*) : String
+    if ptr = LibXML.xmlNodeGetContent(node)
+      begin
+        String.new(ptr)
+      ensure
+        XML.free(ptr.as(Void*))
+      end
+    else
+      ""
+    end
+  end
+
+  protected def self.free(pointer : Void*)
+    xmlFree = LibXML.xmlFree
+    xmlFree.call(pointer.as(Void*))
+  end
 end
 
 require "./xml/*"

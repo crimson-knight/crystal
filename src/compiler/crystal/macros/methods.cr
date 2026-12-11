@@ -142,6 +142,7 @@ module Crystal
         arg.accept self
         cmd = @last.to_macro_id
         env_value = ENV[cmd]?
+        @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
       end
     end
@@ -252,24 +253,51 @@ module Crystal
       end
       cmd = cmd.join " "
 
-      begin
-        result = `#{cmd}`
-      rescue exc : File::Error | IO::Error
-        # Taking the os_error message to avoid duplicating the "error executing process: "
-        # prefix of the error message and ensure uniqueness between all error messages.
-        node.raise "error executing command: #{cmd}: #{exc.os_error.try(&.message) || exc.message}"
-      rescue exc
-        node.raise "error executing command: #{cmd}: #{exc.message}"
+      # A target profile (see `Program#macro_shell_answers_by_command`) answers the
+      # commands a target's std library runs at macro time, such as
+      # `pkg-config bdw-gc --modversion`, so a program can be checked for a
+      # target whose libraries are not on this machine.
+      if answers = @program.macro_shell_answers_by_command
+        if answer = answers[cmd]?
+          # The dispatcher treats a nil result as an unknown macro method.
+          return @last = MacroId.new(answer)
+        end
       end
 
-      if $?.success?
-        @last = MacroId.new(result)
-      elsif result.empty?
-        node.raise "error executing command: #{cmd}, got exit status #{$?}"
-      else
-        node.raise "error executing command: #{cmd}, got exit status #{$?}:\n\n#{result}\n"
-      end
+      run_macro_system_command(node, cmd)
     end
+
+    {% if flag?(:wasm32) %}
+      # WASI has no subprocesses: macro `system`/backticks cannot work.
+      # Raise a proper macro error instead of referencing backticks/`$?`
+      # (Process::Status#to_s needs Signal, which doesn't exist on wasm32).
+      private def run_macro_system_command(node, cmd)
+        node.raise "macro `system` (backticks) is not supported on WASI: the platform has no subprocesses. A target profile can answer this command: #{cmd}"
+      end
+    {% else %}
+      private def run_macro_system_command(node, cmd)
+        begin
+          result = `#{cmd}`
+        rescue exc : File::Error | IO::Error
+          # Taking the os_error message to avoid duplicating the "error executing process: "
+          # prefix of the error message and ensure uniqueness between all error messages.
+          node.raise "error executing command: #{cmd}: #{exc.os_error.try(&.message) || exc.message}"
+        rescue exc
+          node.raise "error executing command: #{cmd}: #{exc.message}"
+        end
+
+        @program.infer_reuse_record.try &.add_command_output(cmd, $?.success? ? result : nil)
+
+        if $?.success?
+          @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
+          @last = MacroId.new(result)
+        elsif result.empty?
+          node.raise "error executing command: #{cmd}, got exit status #{$?}"
+        else
+          node.raise "error executing command: #{cmd}, got exit status #{$?}:\n\n#{result}\n"
+        end
+      end
+    {% end %}
 
     def interpret_raise(node)
       macro_raise(node, node.args, self, Crystal::TopLevelMacroRaiseException)
@@ -284,7 +312,9 @@ module Crystal
         arg.accept self
         filename = @last.to_macro_id
 
-        @last = BoolLiteral.new(File.exists?(filename))
+        exists = File.exists?(filename)
+        @program.infer_reuse_record.try &.add_file_check(filename, exists)
+        @last = BoolLiteral.new(exists)
       end
     end
 
@@ -294,8 +324,11 @@ module Crystal
         filename = @last.to_macro_id
 
         begin
-          @last = StringLiteral.new(File.read(filename))
+          content = File.read(filename)
+          @program.infer_reuse_record.try &.add_file_read(filename, content)
+          @last = StringLiteral.new(content)
         rescue ex
+          @program.infer_reuse_record.try &.add_file_read(filename, nil)
           node.raise ex.to_s unless nilable
           @last = NilLiteral.new
         end
@@ -323,6 +356,8 @@ module Crystal
       end
 
       result = @program.macro_run(filename, run_args)
+      @program.infer_reuse_record.try &.add_program_run(filename, run_args, result.status.success? ? result.stdout : nil)
+      @program.record_macro_program_run(filename, run_args)
       if result.status.success?
         @last = MacroId.new(result.stdout)
       else
@@ -423,7 +458,9 @@ module Crystal
         end
       when "line_number"
         interpret_check_args do
-          line_number = location.try &.expanded_location.try &.line_number
+          expanded = location.try &.expanded_location
+          interpreter.record_line_read(expanded)
+          line_number = expanded.try &.line_number
           line_number ? NumberLiteral.new(line_number) : NilLiteral.new
         end
       when "column_number"
@@ -433,7 +470,9 @@ module Crystal
         end
       when "end_line_number"
         interpret_check_args do
-          line_number = end_location.try &.expanded_location.try &.line_number
+          expanded = end_location.try &.expanded_location
+          interpreter.record_line_read(expanded)
+          line_number = expanded.try &.line_number
           line_number ? NumberLiteral.new(line_number) : NilLiteral.new
         end
       when "end_column_number"
@@ -547,6 +586,12 @@ module Crystal
           num = to_number
           raise "undefined method '~' for float literal: #{self}" unless num.is_a?(Int)
           NumberLiteral.new(~num)
+        end
+      when "chr"
+        interpret_check_args do
+          num = to_number
+          raise "undefined method 'chr' for float literal: #{self}" unless num.is_a?(Int)
+          CharLiteral.new(num.chr)
         end
       when "kind"
         interpret_check_args { SymbolLiteral.new(kind.to_s) }
@@ -711,6 +756,8 @@ module Crystal
 
           StringLiteral.new(@value * num)
         end
+      when "bytesize"
+        interpret_check_args { NumberLiteral.new(@value.bytesize) }
       when "camelcase"
         interpret_check_args(named_params: ["lower"]) do
           lower = if named_args && (lower_arg = named_args["lower"]?)
@@ -1334,7 +1381,7 @@ module Crystal
           end
 
           range.each do |num|
-            interpreter.define_var(block_arg.name, NumberLiteral.new(num)) if block_arg
+            interpreter.define_var(block_arg.name, num) if block_arg
             interpreter.accept block.body
           end
 
@@ -1345,15 +1392,13 @@ module Crystal
           block_arg = block.args.first?
 
           interpret_map(block, interpreter) do |num|
-            interpreter.define_var(block_arg.name, NumberLiteral.new(num)) if block_arg
+            interpreter.define_var(block_arg.name, num) if block_arg
             interpreter.accept block.body
           end
         end
       when "to_a"
         interpret_check_args do
-          interpret_map(nil, interpreter) do |num|
-            NumberLiteral.new(num)
-          end
+          interpret_map(nil, interpreter, &.itself)
         end
       else
         super
@@ -1373,23 +1418,22 @@ module Crystal
     end
 
     def interpret_to_range(interpreter)
-      node = interpreter.accept(self.from)
-      from = case node
-             when NumberLiteral
-               node.to_number.to_i
-             else
-               raise "range begin must be a NumberLiteral, not #{node.class_desc}"
-             end
+      interpret_to_range(
+        interpreter.accept(self.from),
+        interpreter.accept(self.to)
+      )
+    end
 
-      node = interpreter.accept(self.to)
-      to = case node
-           when NumberLiteral
-             node.to_number.to_i
-           else
-             raise "range end must be a NumberLiteral, not #{node.class_desc}"
-           end
-
+    def interpret_to_range(from : NumberLiteral, to : NumberLiteral)
       Range.new(from, to, self.exclusive?)
+    end
+
+    def interpret_to_range(from : CharLiteral, to : CharLiteral)
+      Range.new(from, to, self.exclusive?)
+    end
+
+    def interpret_to_range(from, to)
+      raise "range begin and end must be both NumberLiteral or both CharLiteral, not #{from.class_desc}..#{to.class_desc}"
     end
 
     def interpret_to_nilable_range(interpreter)
@@ -1652,7 +1696,36 @@ module Crystal
   end
 
   class Def
+    # Macro methods of a def that read nothing of its body.
+    MACRO_METHODS_WITHOUT_BODY = {
+      "name", "args", "splat_index", "double_splat", "block_arg", "accepts_block?", "return_type",
+      "free_vars", "receiver", "visibility", "abstract?", "annotation", "annotations", "filename",
+      "line_number", "column_number", "end_line_number", "end_column_number", "doc", "doc_comment",
+      "==", "!=", "is_a?", "class_name", "nil?",
+    }
+
     def interpret(method : String, args : Array(ASTNode), named_args : Hash(String, ASTNode)?, block : Crystal::Block?, interpreter : Crystal::MacroInterpreter, name_loc : Location?)
+      unless MACRO_METHODS_WITHOUT_BODY.includes?(method)
+        # A build server re-types a changed method body alone only when no
+        # macro output can depend on it (see `InferReuse::Retyper`): it notes
+        # the lines of each method whose body a macro read.
+        interpreter.@program.infer_reuse_record.try do |record|
+          location = self.location
+          end_location = self.end_location
+          filename = location.try(&.filename)
+          if filename.is_a?(VirtualFile)
+            # A method a macro expansion wrote: its text came from a macro body
+            # (outside any method body, so an edit there types the program
+            # fresh) or from what macros read, which is recorded where read.
+          elsif location && end_location && filename.is_a?(String) && end_location.filename == filename
+            record.add_def_body_read(filename, @name, location.line_number, end_location.line_number)
+          else
+            place = name_loc.try { |macro_location| macro_location.macro_location || macro_location }
+            record.block("a macro read the body of method '#{@name}', which has no source lines (`#{method}` at #{place})")
+          end
+        end
+      end
+
       case method
       when "name"
         interpret_check_args { MacroId.new(@name) }
@@ -1660,10 +1733,10 @@ module Crystal
         interpret_check_args { ArrayLiteral.map @args, &.itself }
       when "splat_index"
         interpret_check_args do
-          @splat_index ? NumberLiteral.new(@splat_index.not_nil!) : NilLiteral.new
+          (index = splat_index) ? NumberLiteral.new(index) : NilLiteral.new
         end
       when "double_splat"
-        interpret_check_args { @double_splat || Nop.new }
+        interpret_check_args { double_splat || Nop.new }
       when "block_arg"
         interpret_check_args { @block_arg || Nop.new }
       when "accepts_block?"
@@ -1672,22 +1745,22 @@ module Crystal
         interpret_check_args { @return_type || Nop.new }
       when "free_vars"
         interpret_check_args do
-          if (free_vars = @free_vars) && !free_vars.empty?
+          if (free_vars = self.free_vars) && !free_vars.empty?
             ArrayLiteral.map(free_vars) { |free_var| MacroId.new(free_var) }
           else
             empty_no_return_array
           end
         end
       when "body"
-        interpret_check_args { @body }
+        interpret_check_args { body }
       when "receiver"
-        interpret_check_args { @receiver || Nop.new }
+        interpret_check_args { receiver || Nop.new }
       when "visibility"
         interpret_check_args do
           visibility_to_symbol(@visibility)
         end
       when "abstract?"
-        interpret_check_args { BoolLiteral.new(@abstract) }
+        interpret_check_args { BoolLiteral.new(abstract?) }
       when "annotation"
         fetch_annotation(self, method, args, named_args, block) do |type|
           self.annotation(type)
@@ -2018,8 +2091,8 @@ module Crystal
       when "stringify", "class_name", "symbolize"
         super
       else
-        value = StringLiteral.new(@value).interpret(method, args, named_args, block, interpreter, location)
-        value = MacroId.new(value.value) if value.is_a?(StringLiteral)
+        value = StringLiteral.new(@value).at(self).interpret(method, args, named_args, block, interpreter, location)
+        value = MacroId.new(value.value).at(self) if value.is_a?(StringLiteral)
         value
       end
     rescue UndefinedMacroMethodError
@@ -2092,29 +2165,41 @@ module Crystal
       when "superclass"
         interpret_check_args { TypeNode.superclass(type) }
       when "subclasses"
+        interpreter.@program.infer_reuse_record.try &.add_type_list_read(type)
         interpret_check_args { TypeNode.subclasses(type) }
       when "all_subclasses"
+        interpreter.@program.infer_reuse_record.try &.add_type_list_read(type)
         interpret_check_args { TypeNode.all_subclasses(type) }
       when "includers"
+        interpreter.@program.infer_reuse_record.try &.add_type_list_read(type)
         interpret_check_args { TypeNode.includers(type) }
       when "constants"
+        interpreter.@program.infer_reuse_record.try &.add_type_list_read(type)
         interpret_check_args { TypeNode.constants(type) }
       when "constant"
         interpret_check_args do |arg|
           value = arg.to_string("argument to 'TypeNode#constant'")
+          interpreter.@program.infer_reuse_record.try &.add_constant_name_read(type, value)
           TypeNode.constant(type, value)
         end
       when "has_constant?"
         interpret_check_args do |arg|
           value = arg.to_string("argument to 'TypeNode#has_constant?'")
+          interpreter.@program.infer_reuse_record.try &.add_constant_name_read(type, value)
           TypeNode.has_constant?(type, value)
         end
       when "methods"
-        interpret_check_args { TypeNode.methods(type) }
+        interpret_check_args do
+          InferReuse.methods_for_macro(interpreter.@program, type, "methods") { TypeNode.methods(type) }
+        end
+      when "all_methods"
+        interpret_check_args do
+          InferReuse.methods_for_macro(interpreter.@program, type, "all_methods") { TypeNode.all_methods(type) }
+        end
       when "has_method?"
         interpret_check_args do |arg|
           value = arg.to_string("argument to 'TypeNode#has_method?'")
-          TypeNode.has_method?(type, value)
+          InferReuse.has_method_for_macro(interpreter.@program, type, value) { TypeNode.has_method?(type, value) }
         end
       when "annotation"
         fetch_annotation(self, method, args, named_args, block) do |type|
@@ -2142,7 +2227,7 @@ module Crystal
         interpret_check_args do
           type = self.type.instance_type
           if type.is_a?(NamedTupleInstanceType)
-            ArrayLiteral.map(type.entries) { |entry| MacroId.new(entry.name) }
+            ArrayLiteral.map(type.entries) { |entry| MacroId.new(entry.name).at(entry.loc) }
           else
             raise "undefined method 'keys' for TypeNode of type #{type} (must be a named tuple type)"
           end
@@ -2221,6 +2306,7 @@ module Crystal
           BoolLiteral.new(!!value)
         end
       when "overrides?"
+        interpreter.@program.infer_reuse_record.try &.add_overrides_read(type)
         interpret_check_args do |arg1, arg2|
           unless arg1.is_a?(TypeNode)
             raise "TypeNode##{method} expects TypeNode as a first argument, not #{arg1.class_desc}"
@@ -2420,12 +2506,25 @@ module Crystal
 
     def self.methods(type)
       defs = [] of ASTNode
-      type.defs.try &.each do |name, metadatas|
+      collect_methods(defs, type)
+      ArrayLiteral.new(defs)
+    end
+
+    def self.all_methods(type)
+      defs = [] of ASTNode
+      collect_methods(defs, type)
+      type.ancestors.each do |ancestor|
+        collect_methods(defs, ancestor)
+      end
+      ArrayLiteral.new(defs)
+    end
+
+    private def self.collect_methods(defs, type)
+      type.defs.try &.each_value do |metadatas|
         metadatas.each do |metadata|
           defs << metadata.def
         end
       end
-      ArrayLiteral.new(defs)
     end
 
     def self.has_method?(type, name)
@@ -2474,7 +2573,7 @@ module Crystal
       when "block_arg"
         interpret_check_args { self.block_arg || Nop.new }
       when "global?"
-        interpret_check_args { BoolLiteral.new(@global) }
+        interpret_check_args { BoolLiteral.new(global?) }
       else
         super
       end
@@ -2711,9 +2810,9 @@ module Crystal
         end
       when "global"
         interpreter.warnings.add_warning_at(name_loc, "Deprecated Path#global. Use `#global?` instead")
-        interpret_check_args { BoolLiteral.new(@global) }
+        interpret_check_args { BoolLiteral.new(global?) }
       when "global?"
-        interpret_check_args { BoolLiteral.new(@global) }
+        interpret_check_args { BoolLiteral.new(global?) }
       when "resolve"
         interpret_check_args { interpreter.resolve(self) }
       when "resolve?"
@@ -3023,7 +3122,7 @@ module Crystal
     def interpret(method : String, args : Array(ASTNode), named_args : Hash(String, ASTNode)?, block : Crystal::Block?, interpreter : Crystal::MacroInterpreter, name_loc : Location?)
       case method
       when "name"
-        interpret_check_args { Path.new(@name).at(@name_location) }
+        interpret_check_args { Path.new(@name).at(name_location) }
       when "type"
         interpret_check_args { @type_spec }
       else

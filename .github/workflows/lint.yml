@@ -1,7 +1,16 @@
 name: Lint
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# upstream's contributor lint suite (prek: ameba, typos, mbake, Makefile.win
+# parity, asciidoc). Seth ruled on 2026-11-09 that amber-lsp, not ameba,
+# lints the Crystal ecosystem, and Makefile.win is Windows-only; Fork CI
+# checks formatting with the branch's own formatter
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run lint.yml --ref incremental-compilation
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions: {}
@@ -11,25 +20,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: cachix/install-nix-action@4e002c8ec80594ecd40e759629461e26c8abed15 # v31
-      - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          nix_path: nixpkgs=channel:nixos-26.05
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
           name: devenv
       - name: Install devenv.sh
         run: nix profile install nixpkgs#devenv
       - name: "Download target branch: ${{ github.base_ref || 'master' }}"
         run: git fetch origin "${TARGET_BRANCH}"
+      - name: Check whether to run full test on all files
+        id: test_full_run
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          # Trigger full run if devenv.lock or this workflow file changed
+          if git diff --quiet "origin/${TARGET_BRANCH}" HEAD -- devenv.lock .github/workflows/lint.yml; then
+            echo "test_full_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "test_full_run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run prek on all files
+        id: run_full
+        run: prek run --all-files
+        shell: devenv --profile lint shell bash -- -e {0}
+        if: ${{ github.event_name == 'workflow_dispatch' || steps.test_full_run.outputs.test_full_run == 'true' }}
       - name: Run prek hooks for changes against target branch (${{ github.base_ref || 'master' }})
         run: prek run --from-ref "origin/${TARGET_BRANCH}" --to-ref HEAD
         shell: devenv --profile lint shell bash -- -e {0}
-        if: "${{ github.event_name != 'workflow_dispatch' }}"
-      - name: Run prek on all files
-        run: prek run --all-files
-        shell: devenv --profile lint shell bash -- -e {0}
-        if: "${{ github.event_name == 'workflow_dispatch' }}"
+        if: "${{ steps.run_full.outcome == 'skipped' }}"
     env:
       TARGET_BRANCH: "${{ github.base_ref || 'master' }}"

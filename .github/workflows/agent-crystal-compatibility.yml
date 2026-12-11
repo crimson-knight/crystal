@@ -1,0 +1,85 @@
+name: Agent Crystal Compatibility
+
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# a toolchain-switching smoke test that downloads upstream 1.19.1 and 1.20.0
+# without a sha256 check. Fork CI builds the fork, its docs and samples on
+# the same platforms on every pull request
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run agent-crystal-compatibility.yml --ref incremental-compilation
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  compatibility-smoke:
+    name: "${{ matrix.name }}"
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-latest
+            runs_on: ubuntu-latest
+            travis_os_name: linux
+            arch: x86_64
+            arch_cmd: linux64
+            ci_nix_shell: ""
+          - name: macos-14
+            runs_on: macos-14
+            travis_os_name: ""
+            arch: ""
+            arch_cmd: ""
+            ci_nix_shell: "true"
+
+    env:
+      SPEC_SPLIT_DOTS: 160
+      TRAVIS_OS_NAME: ${{ matrix.travis_os_name }}
+      ARCH: ${{ matrix.arch }}
+      ARCH_CMD: ${{ matrix.arch_cmd }}
+      CI_NIX_SHELL: ${{ matrix.ci_nix_shell }}
+
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        if: ${{ matrix.ci_nix_shell == 'true' }}
+        uses: cachix/install-nix-action@4e002c8ec80594ecd40e759629461e26c8abed15 # v31.9.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command
+
+      - name: Prepare System
+        run: bin/ci prepare_system
+
+      - name: Prepare Build
+        run: bin/ci prepare_build
+
+      - name: Build Agent Crystal fork
+        run: bin/ci with_build_env 'make llvm_ext crystal release=true FLAGS=--no-debug threads=1'
+
+      # amber-lsp builds src/docs_main.cr for its stdlib lookup layer, so the
+      # stdlib docs must build with every release.
+      - name: Build standard library docs
+        run: bin/ci with_build_env 'make docs threads=1'
+
+      # The gate links programs on the runner itself, outside the build image.
+      - name: Install the Boehm GC library on the Linux runner
+        if: ${{ matrix.travis_os_name == 'linux' }}
+        run: sudo apt-get install -y libgc-dev
+
+      - name: Run compatibility release gate
+        env:
+          CRYSTAL_TOOLCHAIN_FORK: ${{ github.workspace }}/.build/crystal
+        run: ./scripts/compatibility_release_gate.sh 1.19.1 1.20.0 fork

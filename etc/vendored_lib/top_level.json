@@ -1,0 +1,10 @@
+{
+  "made_by": "scripts/vendored_lib_manifest.rb",
+  "note": "The files directly in lib/, outside every shard: .shards.info, which shards writes to record what it installed. Every directory in lib/ is a shard with its own manifest here.",
+  "list_of_files": [
+    {
+      "path": ".shards.info",
+      "sha256": "51348c50fc0ffa438a7f06f73ba9fcd4fe4adf0c821814593f678ca37bfaae0f"
+    }
+  ]
+}

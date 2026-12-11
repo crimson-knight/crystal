@@ -2,14 +2,22 @@ require "./codegen"
 
 class Crystal::CodeGenVisitor
   def typed_fun?(mod : LLVM::Module, name : String) : LLVMTypedFunction?
-    if func = mod.functions[name]?
-      LLVMTypedFunction.new(@fun_types[{mod, name}], func)
+    typed_fun?(module_info_of(mod), name)
+  end
+
+  def typed_fun?(module_info : ModuleInfo, name : String) : LLVMTypedFunction?
+    if func = module_info.mod.functions[name]?
+      LLVMTypedFunction.new(module_info.fun_types[name], func)
     end
   end
 
   def add_typed_fun(mod : LLVM::Module, name : String, type : LLVM::Type) : LLVMTypedFunction
-    func = mod.functions.add(name, type)
-    @fun_types[{mod, name}] = type
+    add_typed_fun(module_info_of(mod), name, type)
+  end
+
+  def add_typed_fun(module_info : ModuleInfo, name : String, type : LLVM::Type) : LLVMTypedFunction
+    func = module_info.mod.functions.add(name, type)
+    module_info.fun_types[name] = type
     LLVMTypedFunction.new(type, func)
   end
 
@@ -18,11 +26,258 @@ class Crystal::CodeGenVisitor
   end
 
   def target_def_fun(target_def, self_type) : LLVMTypedFunction
-    mangled_name = target_def.mangled_name(@program, self_type)
-    self_type_mod = type_module(self_type).mod
+    record_ir_fun_request(target_def, self_type)
+    resolve_target_def_fun(target_def, self_type, declares_in_current_module: true) ||
+      raise "BUG: #{target_def.name} was not declared in the module that calls it"
+  end
 
-    func = typed_fun?(self_type_mod, mangled_name) || codegen_fun(mangled_name, target_def, self_type)
-    check_mod_fun self_type_mod, mangled_name, func
+  # Makes sure the function of *target_def* exists (generated, or matched
+  # with the build before, see `IrSkip`), without declaring it in the module
+  # code is being generated into. Replaying a trace asks this way.
+  def request_target_def_fun(target_def, self_type) : Nil
+    resolve_target_def_fun(target_def, self_type, declares_in_current_module: false)
+  end
+
+  private def resolve_target_def_fun(target_def, self_type, declares_in_current_module : Bool) : LLVMTypedFunction?
+    # A lib fun or LLVM intrinsic has no body, so a declaration in the module
+    # code is being generated into is all a call needs; nothing is generated
+    # for it, so a replayed trace (see `IrSkip`) asks for nothing. Declaring
+    # it in its lib's module (the main module) and copying the declaration
+    # over fails for a parameter with a `range` attribute (upstream #17637).
+    if target_def.is_a?(External)
+      return declares_in_current_module ? declare_external_in_current_module(target_def, self_type) : nil
+    end
+
+    if (sharing = @owner_shape_sharing) && (representative = sharing.representative?(target_def))
+      unless self_type.same?(target_def.owner)
+        raise "BUG: #{target_def.name} shares the function of another def but is called with self type #{self_type} instead of its owner #{target_def.owner}"
+      end
+      target_def = representative
+      self_type = representative.owner
+    end
+
+    mangled_name = target_def.mangled_name(@program, self_type)
+
+    # Matched with the build before, in a module that is generated after
+    # all: it is generated now, as it would have been when it was first
+    # asked for.
+    generate_late_pending_fun(mangled_name) unless @ir_skip_late_pending.empty?
+
+    if existing_declaration = declaration_of_known_fun?(mangled_name, declares_in_current_module)
+      return existing_declaration[0]
+    end
+
+    # The function is in a part of its type's modules that is in memory, or
+    # it is generated now, into the type's newest module. Reading a function
+    # to declare it does not count as a use of its module: a module is kept
+    # in memory for the functions it is about to get, not for the ones it has.
+    existing_module_info = @single_module ? @main_module_info : existing_type_module_info?(self_type)
+    if existing_module_info && (func = typed_fun_in_segments?(existing_module_info, mangled_name))
+      return declares_in_current_module ? declare_in_current_module(mangled_name, func) : nil
+    end
+    # Deep in a chain of functions that each call the next, every module of
+    # the chain is pinned (`codegen_fun` holds values of it), however large
+    # it is. From `DEFERRED_GENERATION_DEPTH` on, a new function is only
+    # declared here, from its signature, and generated once the outermost
+    # function is done (see `generate_deferred_funs`). The type's module is
+    # made then too: a module made now would stay in memory, empty, until
+    # its first function.
+    if defers_generation_of?(target_def)
+      func = declare_deferred_fun(mangled_name, target_def, self_type)
+      if @deferred_fun_names.add?(mangled_name)
+        @list_of_deferred_funs << DeferredFun.new(mangled_name, target_def, self_type)
+        @module_spill.try &.record_deferred_fun
+      end
+      return declares_in_current_module ? declare_in_current_module(mangled_name, func) : nil
+    end
+
+    first_module_info = existing_module_info || type_module_info(self_type)
+    declared_fun = generate_target_def_fun(mangled_name, target_def, self_type, first_module_info, declares_in_current_module)
+    generate_deferred_funs if @codegen_fun_depth == 0
+    declared_fun
+  end
+
+  private def generate_target_def_fun(mangled_name, target_def, self_type, first_module_info : ModuleInfo,
+                                      declares_in_current_module : Bool, deferred : Bool = false) : LLVMTypedFunction?
+    self_type_module_info = segment_for_next_fun(first_module_info, mangled_name)
+
+    # A module that matches the build before gets no code: the function is
+    # declared and its trace replayed.
+    invalidation_count = @ir_skip_invalidation_count
+    if skipped_fun = skip_ir_generation_of(self_type_module_info, mangled_name, target_def, self_type)
+      return declares_in_current_module ? declare_in_current_module(mangled_name, skipped_fun) : nil
+    end
+    if invalidation_count != @ir_skip_invalidation_count
+      # Modules were generated after all in the meantime, and this function
+      # may be among what they generated. A deferred function is known by
+      # its signature until it is generated.
+      if !deferred && (existing_declaration = declaration_of_known_fun?(mangled_name, declares_in_current_module))
+        return existing_declaration[0]
+      end
+      if (func = typed_fun_in_segments?(first_module_info, mangled_name)) && !func.func.basic_blocks.empty?
+        return declares_in_current_module ? declare_in_current_module(mangled_name, func) : nil
+      end
+    end
+
+    # Declaring the new function here reads it from its module, which must
+    # stay in memory until then.
+    make_module_resident(self_type_module_info)
+    use_module(self_type_module_info)
+    pin_module(self_type_module_info)
+    func = codegen_fun(mangled_name, target_def, self_type, fun_module_info: self_type_module_info)
+    declared_fun = declares_in_current_module ? check_mod_fun(self_type_module_info, mangled_name, func) : nil
+    unpin_module(self_type_module_info)
+    declared_fun
+  end
+
+  # Declares the lib fun or LLVM intrinsic *target_def* in the module code is
+  # being generated into, from its signature.
+  private def declare_external_in_current_module(target_def : External, self_type) : LLVMTypedFunction
+    mangled_name = target_def.mangled_name(@program, self_type)
+    if existing_fun = typed_fun?(@module_info, mangled_name)
+      return existing_fun
+    end
+
+    with_cloned_context do
+      context.type = self_type
+      codegen_fun_signature(mangled_name, target_def, self_type, false, false)
+      add_wasm_import_attributes(target_def) if @program.has_flag?("wasm32")
+      LLVMTypedFunction.new(context.fun_type, context.fun)
+    end
+  end
+
+  # Tells wasm-ld which module and name the host provides the lib fun
+  # *target_def* under (`@[Link(wasm_import_module: "...")]`); without them
+  # the import falls back to the `env` module.
+  private def add_wasm_import_attributes(target_def : External) : Nil
+    if wasm_import_module = target_def.wasm_import_module
+      context.fun.add_target_dependent_attribute("wasm-import-name", target_def.real_name)
+      context.fun.add_target_dependent_attribute("wasm-import-module", wasm_import_module)
+    end
+  end
+
+  # A function whose generation was put off (see `defers_generation_of?`).
+  record DeferredFun, mangled_name : String, target_def : Def, self_type : Type
+
+  # The nesting depth of `codegen_fun` from which new functions are
+  # deferred. A Grant app of 300 models chains 300 of them (a function of
+  # each model calls one of the next model), which pinned 860 MB of IR.
+  DEFERRED_GENERATION_DEPTH = 8
+
+  @list_of_deferred_funs = Deque(DeferredFun).new
+  @deferred_fun_names = Set(String).new
+  @codegen_fun_depth = 0
+  @generates_deferred_funs = false
+
+  # Whether `CRYSTAL_DEFER_DEEP_CODEGEN=0` turned deferring off.
+  class_getter?(defers_deep_generation : Bool) { ENV["CRYSTAL_DEFER_DEEP_CODEGEN"]? != "0" }
+
+  # Not in an incremental build: there a module is compared with the build
+  # before by the order its functions were asked for in, and a build that
+  # skips unchanged modules nests calls to other depths than the build
+  # before did, so deferring would change that order and nothing would be
+  # reused.
+  private def defers_generation_of?(target_def) : Bool
+    return false unless @module_spill && CodeGenVisitor.defers_deep_generation?
+    return false if ir_skip_session || @program.stable_numbering
+    return false if @single_module || @debug.variables? || target_def.is_a?(External)
+    @codegen_fun_depth >= DEFERRED_GENERATION_DEPTH
+  end
+
+  # Records the signature of the function of *target_def*, from which
+  # callers declare it, without generating it.
+  private def declare_deferred_fun(mangled_name, target_def, self_type) : FunSignature
+    if known_signature = known_fun_signature?(mangled_name)
+      return known_signature
+    end
+
+    signatures = fun_signatures
+    old_llvm_mod = @llvm_mod
+    old_module_info = @module_info
+    old_llvm_context = @llvm_context
+    old_llvm_typer = @llvm_typer
+    begin
+      with_cloned_context do
+        @llvm_mod = signatures.mod
+        @module_info = signatures
+        @llvm_context = @llvm_mod.context
+        @llvm_typer = signatures.typer
+        codegen_fun_signature(mangled_name, target_def, self_type, false, false)
+        record_signature_of_scratch_fun(mangled_name, LLVMTypedFunction.new(context.fun_type, context.fun))
+      end
+    ensure
+      @llvm_mod = old_llvm_mod
+      @module_info = old_module_info
+      @llvm_context = old_llvm_context
+      @llvm_typer = old_llvm_typer
+    end
+  end
+
+  # Generates the deferred functions, and the ones they defer in turn.
+  # Called when no function is being generated, and before IR generation
+  # finishes.
+  def generate_deferred_funs : Nil
+    return if @generates_deferred_funs || @list_of_deferred_funs.empty?
+
+    @generates_deferred_funs = true
+    begin
+      while deferred = @list_of_deferred_funs.shift?
+        # Generated in the meantime (`codegen_fun` forgets it).
+        next unless @deferred_fun_names.includes?(deferred.mangled_name)
+
+        generate_target_def_fun(deferred.mangled_name, deferred.target_def, deferred.self_type,
+          type_module_info(deferred.self_type), declares_in_current_module: false, deferred: true)
+        @deferred_fun_names.delete(deferred.mangled_name)
+      end
+    ensure
+      @generates_deferred_funs = false
+    end
+  end
+
+  # A deferred function that is still waiting when IR generation ends is
+  # declared by its callers and defined nowhere, which only the linker
+  # would report, as an undefined symbol.
+  def check_no_deferred_funs_left : Nil
+    if mangled_name = @deferred_fun_names.first?
+      raise "BUG: #{mangled_name} was deferred and never generated"
+    end
+  end
+
+  # Declares *func* in the module code is being generated into, unless that
+  # module has it already. Replaying a trace (see `IrSkip`) can generate
+  # code into the current module late, and that code may have declared the
+  # function in the meantime; a second declaration would get another name.
+  private def declare_in_current_module(mangled_name : String, func : LLVMTypedFunction | FunSignature) : LLVMTypedFunction
+    typed_fun?(@module_info, mangled_name) || declare_fun(mangled_name, func)
+  end
+
+  # Records the signature of *func*, just generated into the function
+  # signature module, and takes the function out of that module again.
+  private def record_signature_of_scratch_fun(mangled_name : String, func : LLVMTypedFunction) : FunSignature
+    signature = record_fun_signature(mangled_name, func)
+    func.func.delete
+    fun_signatures.fun_types.delete(mangled_name)
+    signature
+  end
+
+  # The function named *mangled_name* when it needs no generating: it is in
+  # the module code is being generated into, or its signature is known
+  # (declared in another module before, generated into a module part that
+  # is on disk by now, or matched with the build before). The tuple tells a
+  # function that is known but, as asked, not declared (`nil`) from one
+  # that is not known (no tuple).
+  private def declaration_of_known_fun?(mangled_name : String, declares_in_current_module : Bool) : {LLVMTypedFunction?}?
+    # Already defined or declared in the current module: the module of the
+    # self type is not needed (it may be on disk).
+    if existing_fun = typed_fun?(@module_info, mangled_name)
+      return {existing_fun}
+    end
+
+    if known_signature = known_fun_signature?(mangled_name)
+      return {declares_in_current_module ? declare_fun(mangled_name, known_signature) : nil}
+    end
+
+    nil
   end
 
   def main_fun(name)
@@ -31,33 +286,54 @@ class Crystal::CodeGenVisitor
   end
 
   def check_main_fun(name, func : LLVMTypedFunction) : LLVMTypedFunction
-    check_mod_fun @main_mod, name, func
+    check_mod_fun @main_module_info, name, func
   end
 
-  def check_mod_fun(mod, name, func : LLVMTypedFunction) : LLVMTypedFunction
-    if @llvm_mod == mod
+  def check_mod_fun(module_info : ModuleInfo, name, func : LLVMTypedFunction) : LLVMTypedFunction
+    if @module_info.same?(module_info)
       func
-    elsif existing_func = @llvm_mod.functions[name]?
-      LLVMTypedFunction.new(@fun_types[{@llvm_mod, name}], existing_func)
+    elsif existing_fun = typed_fun?(@module_info, name)
+      existing_fun
     else
       declare_fun(name, func)
     end
   end
 
-  def declare_fun(mangled_name, func : LLVMTypedFunction) : LLVMTypedFunction
-    type = @llvm_typer.copy_type(func.type)
-    typed_fun = add_typed_fun(@llvm_mod, mangled_name, type)
+  # Declares *func*, a function of another module, in *module_info*.
+  def declare_fun(mangled_name, func : LLVMTypedFunction, module_info : ModuleInfo = @module_info) : LLVMTypedFunction
+    type = module_info.typer.copy_type(func.type)
+    typed_fun = add_typed_fun(module_info, mangled_name, type)
 
+    source_fun = func.func
     new_fun = typed_fun.func
-    func.func.params.to_a.each_with_index do |p1, index|
-      attrs = new_fun.attributes(index + 1)
-      new_fun.add_attribute(attrs, index + 1) unless attrs.value == 0
+    source_fun.params.each_index do |index|
+      attrs = source_fun.attributes(index + 1)
+      if attrs.value != 0
+        param_type = new_fun.params[index].type
+        new_fun.add_attribute(attrs, index + 1, param_type)
+      end
     end
 
     typed_fun
   end
 
-  def codegen_fun(mangled_name, target_def, self_type, is_exported_fun = false, fun_module_info = type_module(self_type), is_fun_literal = false, is_closure = false)
+  # Declares the function of *signature* in *module_info*.
+  def declare_fun(mangled_name, signature : FunSignature, module_info : ModuleInfo = @module_info) : LLVMTypedFunction
+    type = module_info.typer.copy_type(signature.type)
+    typed_fun = add_typed_fun(module_info, mangled_name, type)
+
+    if list_of_param_attributes = signature.list_of_param_attributes
+      new_fun = typed_fun.func
+      list_of_param_attributes.each_with_index do |attributes, index|
+        next if attributes.value == 0
+        new_fun.add_attribute(attributes, index + 1, new_fun.params[index].type)
+      end
+    end
+
+    typed_fun
+  end
+
+  def codegen_fun(mangled_name, target_def, self_type, is_exported_fun = false, fun_module_info = type_module(self_type, mangled_name), is_fun_literal = false, is_closure = false)
     old_position = insert_block
     old_entry_block = @entry_block
     old_alloca_block = @alloca_block
@@ -65,20 +341,49 @@ class Crystal::CodeGenVisitor
     old_rescue_block = @rescue_block
     old_catch_pad = @catch_pad
     old_llvm_mod = @llvm_mod
+    old_module_info = @module_info
     old_llvm_context = @llvm_context
     old_llvm_typer = @llvm_typer
     old_builder = self.builder
+    # Whether the caller's block already ended (`unreachable` after a call
+    # that does not return). Positioning the builder there again below clears
+    # the flag, and the caller would then add code after the terminator.
+    caller_block_ended = old_builder.end
     old_debug_location = @current_debug_location
     old_fun = context.fun
 
     old_needs_value = @needs_value
 
-    with_cloned_context do |old_context|
+    if target_def.body.is_a?(ReleasedBody)
+      raise "BUG: the body of #{target_def.name} was released after its function was generated, but codegen needs it again for #{mangled_name}"
+    end
+
+    # The module gets a new function, and stays in memory while this frame
+    # holds values of it.
+    fun_module_info.list_of_generated_fun_names << mangled_name
+    pin_module(fun_module_info)
+    @deferred_fun_names.delete(mangled_name)
+    @codegen_fun_depth += 1
+    @peak_trace_fun_count += 1
+    trace_peak("functions") if @peak_trace_fun_count % 5000 == 0
+
+    # Proc literals and closures are numbered within their function.
+    @proc_counts.delete(mangled_name)
+    @closure_counts.delete(mangled_name)
+    # The function of a proc literal that is generated into the module of the
+    # function that holds the literal belongs to that function: what it asks
+    # of the rest of the program goes into that function's trace.
+    inherits_ir_trace_frame = (is_fun_literal || is_closure) && !fun_module_info.same?(@main_module_info)
+    ir_trace_frame = inherits_ir_trace_frame ? nil : begin_ir_trace_frame(mangled_name, target_def, self_type, fun_module_info,
+      records: !(is_fun_literal || is_closure || is_exported_fun))
+
+    typed_function = with_cloned_context do |old_context|
       context.type = self_type
       context.vars = LLVMVars.new
       context.block_context = nil
 
       @llvm_mod = fun_module_info.mod
+      @module_info = fun_module_info
       @llvm_context = @llvm_mod.context
       @llvm_typer = fun_module_info.typer
       @builder = fun_module_info.builder
@@ -91,6 +396,7 @@ class Crystal::CodeGenVisitor
       args = codegen_fun_signature(mangled_name, target_def, self_type, is_fun_literal, is_closure)
 
       needs_body = !target_def.is_a?(External) || is_exported_fun
+      @generated_fun_count += 1 if needs_body
       if needs_body
         emit_def_debug_metadata target_def unless @debug.none?
         set_current_debug_location target_def if @debug.line_numbers?
@@ -178,22 +484,32 @@ class Crystal::CodeGenVisitor
           end
 
           codegen_primitive(nil, body, target_def, primitive_params)
+        elsif !is_fun_literal && !is_closure && !is_exported_fun && @dispatch_prune.try(&.stubs?(target_def))
+          # Its owner is a class nothing creates (see `DispatchPrune`): the
+          # function only stops the program, and nothing its real body
+          # calls is generated.
+          @stubbed_fun_count += 1
+          codegen_unreachable_type(target_def.name, target_def.location) { build_string_constant(target_def.owner.to_s) }
         else
           accept target_def.body
         end
 
-        codegen_return(target_def)
+        codegen_return target_def.body.type?, target_def
 
         br_from_alloca_to_entry
       end
 
-      @last = llvm_nil
-
       @llvm_mod = old_llvm_mod
+      @module_info = old_module_info
       @llvm_context = old_llvm_context
       @llvm_typer = old_llvm_typer
       @builder = old_builder
+
+      # A value of the caller's context: the context of the function that
+      # was just generated may be disposed while the caller still holds this.
+      @last = llvm_nil
       position_at_end old_position
+      @builder.end = caller_block_ended
 
       @ensure_exception_handlers = old_ensure_exception_handlers
       @rescue_block = old_rescue_block
@@ -218,10 +534,7 @@ class Crystal::CodeGenVisitor
       end
 
       if @program.has_flag?("wasm32")
-        if target_def.is_a?(External) && (wasm_import_module = target_def.wasm_import_module)
-          context.fun.add_target_dependent_attribute("wasm-import-name", target_def.real_name)
-          context.fun.add_target_dependent_attribute("wasm-import-module", wasm_import_module)
-        end
+        add_wasm_import_attributes(target_def) if target_def.is_a?(External)
 
         if is_exported_fun
           context.fun.add_target_dependent_attribute("wasm-export-name", mangled_name)
@@ -230,34 +543,68 @@ class Crystal::CodeGenVisitor
 
       LLVMTypedFunction.new(context.fun_type, context.fun)
     end
+
+    end_ir_trace_frame(ir_trace_frame, mangled_name, fun_module_info) unless inherits_ir_trace_frame
+    unpin_module(fun_module_info)
+    @codegen_fun_depth -= 1
+
+    # Proc literals can be generated more than once (a block inlined at
+    # several `yield`s), so only plain method defs are released.
+    release_typed_body(target_def) unless is_fun_literal || is_closure || is_exported_fun
+    typed_function
   end
 
-  def codegen_return(target_def : Def)
-    # Check if this def must use the C calling convention and the return
-    # value must be either casted or passed by sret
-    if target_def.c_calling_convention? && target_def.abi_info?
-      return_type = target_def.body.type
-      if return_type.proc?
-        @last = check_proc_is_not_closure(@last, return_type)
-      end
+  # Released bodies between two collections that return free heap pages to
+  # the OS (see `release_typed_body`).
+  RELEASED_BODIES_PER_UNMAP = 50_000
 
-      abi_info = abi_info(target_def)
-      abi_ret_type = abi_info.return_type
-      if cast = abi_ret_type.cast
-        casted_last = pointer_cast @last, cast.pointer
-        last = load cast, casted_last
-        ret last
-        return
-      end
+  private def release_typed_body(target_def) : Nil
+    return unless release_typed_bodies?
+    return if target_def.is_a?(External)
+    return if target_def.body.is_a?(Primitive)
+    # A body that is generated in place of a call is read by every later call.
+    return if CodeGenVisitor.inlines_body_at_call?(target_def, target_def.body)
 
-      if (attr = abi_ret_type.attr) && attr == LLVM::Attribute::StructRet
-        store load(llvm_type(return_type), @last), context.fun.params[0]
-        ret
-        return
-      end
+    target_def.body = ReleasedBody.new
+    # Cut the edges that would keep the old body reachable: the def's own
+    # (it depends on its body) and those of its args and local vars.
+    target_def.release_bindings
+    target_def.args.each &.release_bindings
+    if target_def.special_vars
+      # The signature of a def with special vars (`$~`, `$?`) reads their
+      # types from the vars of the def.
+      target_def.vars.try &.each_value &.release_bindings(@program.nil_var)
+    else
+      # The local vars were read to generate the function, and by nothing
+      # afterwards.
+      target_def.vars = nil
     end
+    @released_body_count += 1
+    # Hand the freed heap back to the OS now and then, so LLVM (which
+    # allocates outside the GC heap) can use it instead of it sitting free.
+    if @released_bodies_per_unmap > 0 && @released_body_count % @released_bodies_per_unmap == 0
+      LibGC.set_force_unmap_on_gcollect(1)
+      GC.collect
+      LibGC.set_force_unmap_on_gcollect(0)
+    end
+  end
 
-    codegen_return target_def.body.type?
+  # Releases the bodies of the defs that share another def's function: codegen
+  # never generates them. Bodies that codegen inlines at the call (a literal,
+  # `self`, an instance variable, a def that takes a block) are kept.
+  def release_shared_bodies : Nil
+    sharing = @owner_shape_sharing
+    return unless sharing && release_typed_bodies?
+    sharing.each_shared_def do |typed_def, _representative|
+      next if typed_def.block_arg || typed_def.block_arity
+      case typed_def.body
+      when Nop, NilLiteral, BoolLiteral, CharLiteral, StringLiteral, NumberLiteral, SymbolLiteral, Var, InstanceVar,
+           Primitive, ReleasedBody
+        next
+      end
+      release_typed_body(typed_def)
+      sharing.stats.released_bodies += 1
+    end
   end
 
   def codegen_fun_signature(mangled_name, target_def, self_type, is_fun_literal, is_closure)
@@ -344,6 +691,16 @@ class Crystal::CodeGenVisitor
     args.each_with_index do |arg, i|
       param = context.fun.params[i + offset]
       param.name = arg.name
+
+      # Mark self parameter as nonnull for reference types.
+      # In Crystal, calling a method on a reference type guarantees self is
+      # a valid heap pointer (never null). We exclude nilable types since
+      # those can legitimately be null.
+      if i == 0 && !is_fun_literal && self_type.passed_as_self? &&
+         self_type.reference_like? && !self_type.is_a?(NilType) &&
+         !self_type.is_a?(NilableType) && !self_type.is_a?(NilableReferenceUnionType)
+        context.fun.add_attribute(LLVM::Attribute::NonNull, i + offset + 1)
+      end
     end
 
     args
@@ -430,7 +787,7 @@ class Crystal::CodeGenVisitor
 
     llvm_args_types = external.args.map { |arg| llvm_c_type(arg.type) }
     llvm_return_type = llvm_c_return_type(external.type)
-    @abi.abi_info(llvm_args_types, llvm_return_type, !llvm_return_type.void?, llvm_context)
+    abi.abi_info(llvm_args_types, llvm_return_type, !llvm_return_type.void?, llvm_context)
   end
 
   def abi_info(external : Def, node : Call)
@@ -438,25 +795,56 @@ class Crystal::CodeGenVisitor
       llvm_c_type((external.args[i]? || arg).type)
     end
     llvm_return_type = llvm_c_return_type(external.type)
-    @abi.abi_info(llvm_args_types, llvm_return_type, !llvm_return_type.void?, llvm_context)
+    abi.abi_info(llvm_args_types, llvm_return_type, !llvm_return_type.void?, llvm_context)
   end
 
   def setup_context_fun(mangled_name, target_def, llvm_args_types, llvm_return_type) : Nil
     fun_type = LLVM::Type.function(llvm_args_types, llvm_return_type, target_def.varargs?)
-    typed_fun = add_typed_fun(@llvm_mod, mangled_name, fun_type)
+    # A deferred function may be declared in its own module already, by a
+    # function of that module that called it before it was generated.
+    existing_declaration = typed_fun?(@llvm_mod, mangled_name)
+    typed_fun = if existing_declaration && existing_declaration.func.basic_blocks.empty?
+                  existing_declaration
+                else
+                  add_typed_fun(@llvm_mod, mangled_name, fun_type)
+                end
     context.fun = typed_fun.func
     context.fun_type = typed_fun.type
 
-    if @debug.variables?
+    optimize_none = @debug.variables?
+    features = target_def.target_features
+    cpu = target_def.target_cpu
+
+    if optimize_none || features || cpu
+      # Make it a hard boundary, disabling inlining
       context.fun.add_attribute LLVM::Attribute::NoInline
-      context.fun.add_attribute LLVM::Attribute::OptimizeNone
+
+      context.fun.add_attribute LLVM::Attribute::OptimizeNone if optimize_none
+      if features
+        # A function's "target-features" replace the target machine's for that
+        # function, so the machine's own (`--mattr`, the ones a target always
+        # enables) come first. Without them a function compiled for, say,
+        # `+bmi2,+adx` under `--mattr +popcnt` could inline none of its callees,
+        # whose features would no longer be a subset of its own.
+        machine_features = @program.target_machine.feature_string
+        context.fun.add_target_dependent_attribute("target-features", Codegen::Target.join_features(machine_features, features))
+      end
+      context.fun.add_target_dependent_attribute("target-cpu", cpu) if cpu
     else
       context.fun.add_attribute LLVM::Attribute::AlwaysInline if target_def.always_inline?
+      context.fun.add_attribute LLVM::Attribute::NoInline if target_def.no_inline?
     end
+
+    {% unless LibLLVM::IS_LT_130 %}
+      case @program.optimization_mode
+      when .os? then context.fun.add_attribute LLVM::Attribute::OptimizeForSize
+      when .oz? then context.fun.add_attribute LLVM::Attribute::MinSize
+      end
+    {% end %}
+
     context.fun.add_attribute LLVM::Attribute::ReturnsTwice if target_def.returns_twice?
     context.fun.add_attribute LLVM::Attribute::Naked if target_def.naked?
     context.fun.add_attribute LLVM::Attribute::NoReturn if target_def.no_returns?
-    context.fun.add_attribute LLVM::Attribute::NoInline if target_def.no_inline?
   end
 
   def setup_closure_vars(target_def, closure_vars, context, closure_type, closure_ptr)
@@ -627,28 +1015,35 @@ class Crystal::CodeGenVisitor
     assign pointer, var_type, arg.type, value
   end
 
-  def type_module(type)
+  # The module of *type*, in memory. See `use_module` for how long handles
+  # into other modules stay valid.
+  def type_module(type, mangled_name : String? = nil) : ModuleInfo
     return @main_module_info if @single_module
 
+    module_info = segment_for_next_fun(type_module_info(type), mangled_name)
+    use_module(module_info)
+    module_info
+  end
+
+  # The module of *type* if it was made already (see `type_module_info`).
+  private def existing_type_module_info?(type) : ModuleInfo?
+    @types_to_modules[type]? || @modules[module_type_name(type)]?.try { |module_info| @types_to_modules[type] = module_info }
+  end
+
+  private def module_type_name(type) : String
+    type = type.remove_typedef
+    case type
+    when Nil, Program, LibType
+      ""
+    else
+      type.instance_type.to_s
+    end
+  end
+
+  private def type_module_info(type) : ModuleInfo
     @types_to_modules[type] ||= begin
-      type = type.remove_typedef
-      case type
-      when Nil, Program, LibType
-        type_name = ""
-      else
-        type_name = type.instance_type.to_s
-      end
-
-      @modules[type_name] ||= begin
-        llvm_context = LLVM::Context.new
-        # LLVM::Context.register(llvm_context, type_name)
-
-        llvm_typer = LLVMTyper.new(@program, llvm_context)
-        llvm_mod = configure_module(llvm_context.new_module(type_name))
-        llvm_builder = new_builder(llvm_context)
-
-        ModuleInfo.new(llvm_mod, llvm_typer, llvm_builder)
-      end
+      type_name = module_type_name(type)
+      @modules[type_name] ||= new_module_info(type_name)
     end
   end
 end

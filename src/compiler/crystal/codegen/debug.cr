@@ -4,12 +4,21 @@ module Crystal
   class CodeGenVisitor
     # workaround for `LLVM::Builder` not being GC'ed (#13250)
     private class DIBuilder
+      @disposed = false
+
       def initialize(mod : LLVM::Module)
         @builder = LLVM::DIBuilder.new(mod)
       end
 
-      def finalize
+      def dispose : Nil
+        return if @disposed
+        @disposed = true
+
         @builder.dispose
+      end
+
+      def finalize
+        dispose
       end
 
       forward_missing_to @builder
@@ -21,13 +30,9 @@ module Crystal
 
     @current_debug_location : Location?
 
-    # We cache these either for performance, memory use, or protection from the GC
-    @debug_files_per_module = {} of LLVM::Module => Hash(DebugFilename, LibLLVM::MetadataRef)
-    @debug_types_per_module = {} of LLVM::Module => Hash(Type, LibLLVM::MetadataRef?)
-
-    def di_builder(llvm_module = @llvm_mod || @main_mod)
-      di_builders = @di_builders ||= {} of LLVM::Module => DIBuilder
-      di_builders[llvm_module] ||= DIBuilder.new(llvm_module).tap do |di_builder|
+    def di_builder(module_info : ModuleInfo = @module_info)
+      module_info.di_builder ||= DIBuilder.new(module_info.mod).tap do |di_builder|
+        llvm_module = module_info.mod
         file, dir = file_and_dir(llvm_module.name == "" ? "main" : llvm_module.name)
         # @debug.variables? is set to true if parameter --debug is set in command line.
         # This flag affects only debug variables generation. It sets Optimized parameter to false.
@@ -37,8 +42,24 @@ module Crystal
       end
     end
 
-    def push_debug_info_metadata(mod)
-      di_builder(mod).end
+    # Disposes the debug info builders once their modules are finished. A
+    # builder refers to its module's context, and a compilation unit may
+    # dispose that context before the GC would finalize the builder.
+    def dispose_di_builders : Nil
+      @modules.each_value do |module_info|
+        module_info.di_builder.try &.dispose
+        module_info.di_builder = nil
+      end
+    end
+
+    # Completes the debug info of a module that is about to be verified or
+    # written as bitcode.
+    def finish_module_debug_info(module_info : ModuleInfo) : Nil
+      mod = module_info.mod
+      di_builder = di_builder(module_info)
+      di_builder.end
+      di_builder.dispose
+      module_info.di_builder = nil
 
       if @program.has_flag?("msvc")
         # Windows uses CodeView instead of DWARF
@@ -52,8 +73,8 @@ module Crystal
       )
     end
 
-    def fun_metadatas
-      @fun_metadatas ||= {} of LLVM::Function => Array(FunMetadata)
+    def fun_metadatas(module_info : ModuleInfo = @module_info)
+      module_info.fun_metadatas
     end
 
     def fun_metadata_type(debug_types = [] of LibLLVM::MetadataRef)
@@ -67,13 +88,13 @@ module Crystal
     def debug_type_cache
       # We must cache debug types per module so metadata of a type
       # from one module isn't incorrectly used in another module.
-      @debug_types_per_module[@llvm_mod] ||= {} of Type => LibLLVM::MetadataRef?
+      @module_info.debug_types
     end
 
     def debug_files_cache
       # We must cache debug files per module so metadata of a type
       # from one module isn't incorrectly used in another module.
-      @debug_files_per_module[@llvm_mod] ||= {} of DebugFilename => LibLLVM::MetadataRef
+      @module_info.debug_files
     end
 
     private def current_debug_file
@@ -122,6 +143,13 @@ module Crystal
       di_builder.create_basic_type(type.to_s, 8u64 * type.bytes, 8u64 * type.bytes, LLVM::DwarfTypeEncoding::Float)
     end
 
+    def create_debug_type(type : SimdVectorType, original_type : Type)
+      element_debug_type = get_debug_type(type.element_type)
+      return unless element_debug_type
+      subrange = di_builder.get_or_create_array_subrange(0, type.lane_count)
+      di_builder.create_array_type(8u64 * type.bytes, 8u64 * type.bytes, element_debug_type, [subrange])
+    end
+
     def create_debug_type(type : BoolType, original_type : Type)
       di_builder.create_basic_type(type.to_s, 8, 8, LLVM::DwarfTypeEncoding::Boolean)
     end
@@ -134,7 +162,7 @@ module Crystal
 
       size_in_bits = type.base_type.kind.bytesize
       align_in_bits = align_of(type.base_type)
-      di_builder.create_enumeration_type(nil, original_type.to_s, nil, 1, size_in_bits, align_in_bits, elements, get_debug_type(type.base_type))
+      di_builder.create_enumeration_type(nil, original_type.to_s, nil, 0, size_in_bits, align_in_bits, elements, get_debug_type(type.base_type))
     end
 
     def create_debug_type(type : InstanceVarContainer, original_type : Type)
@@ -142,25 +170,25 @@ module Crystal
       element_types = [] of LibLLVM::MetadataRef
       struct_type = llvm_struct_type(type)
 
-      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 1)
+      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 0)
       debug_type_cache[original_type] = tmp_debug_type
 
       ivars.each_with_index do |(name, ivar), idx|
         next if ivar.type.is_a?(NilType)
         if (ivar_type = ivar.type?) && (ivar_debug_type = get_debug_type(ivar_type))
-          offset = type.extern_union? ? 0_u64 : @program.target_machine.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
-          size = @program.target_machine.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
+          offset = type.extern_union? ? 0_u64 : llvm_typer.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
+          size = llvm_typer.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
 
-          member = di_builder.create_member_type(nil, name[1..-1], nil, 1, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
+          member = di_builder.create_member_type(nil, name[1..-1], nil, 0, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
           element_types << member
         end
       end
 
-      size = @program.target_machine.data_layout.size_in_bits(struct_type)
+      size = llvm_typer.data_layout.size_in_bits(struct_type)
       if type.extern_union?
-        debug_type = di_builder.create_union_type(nil, original_type.to_s, current_debug_file, 1, size, size, LLVM::DIFlags::Zero, element_types)
+        debug_type = di_builder.create_union_type(nil, original_type.to_s, current_debug_file, 0, size, size, LLVM::DIFlags::Zero, element_types)
       else
-        debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 1, size, size, LLVM::DIFlags::Zero, nil, element_types)
+        debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 0, size, size, LLVM::DIFlags::Zero, nil, element_types)
         unless type.struct?
           debug_type = di_builder.create_pointer_type(debug_type, 8u64 * llvm_typer.pointer_size, 8u64 * llvm_typer.pointer_size, original_type.to_s)
         end
@@ -178,31 +206,31 @@ module Crystal
     def create_debug_type(type : MixedUnionType, original_type : Type)
       element_types = [] of LibLLVM::MetadataRef
       struct_type = llvm_type(type)
-      struct_type_size = @program.target_machine.data_layout.size_in_bits(struct_type)
+      struct_type_size = llvm_typer.data_layout.size_in_bits(struct_type)
       is_struct = struct_type.struct_element_types.size == 1
 
-      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 1)
+      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 0)
       debug_type_cache[original_type] = tmp_debug_type
 
       type.expand_union_types.each do |ivar_type|
         next if ivar_type.is_a?(NilType)
         if ivar_debug_type = get_debug_type(ivar_type)
           embedded_type = llvm_type(ivar_type)
-          size = @program.target_machine.data_layout.size_in_bits(embedded_type)
+          size = llvm_typer.data_layout.size_in_bits(embedded_type)
           align = align_of(ivar_type)
-          member = di_builder.create_member_type(nil, ivar_type.to_s, nil, 1, size, align, 0, LLVM::DIFlags::Zero, ivar_debug_type)
+          member = di_builder.create_member_type(nil, ivar_type.to_s, nil, 0, size, align, 0, LLVM::DIFlags::Zero, ivar_debug_type)
           element_types << member
         end
       end
 
-      size = @program.target_machine.data_layout.size_in_bits(struct_type.struct_element_types[is_struct ? 0 : 1])
-      offset = @program.target_machine.data_layout.offset_of_element(struct_type, 1) * 8u64
-      debug_type = di_builder.create_union_type(nil, "", current_debug_file, 1, size, size, LLVM::DIFlags::Zero, element_types)
+      size = llvm_typer.data_layout.size_in_bits(struct_type.struct_element_types[is_struct ? 0 : 1])
+      offset = llvm_typer.data_layout.offset_of_element(struct_type, 1) * 8u64
+      debug_type = di_builder.create_union_type(nil, "", current_debug_file, 0, size, size, LLVM::DIFlags::Zero, element_types)
       unless is_struct
         element_types.clear
-        element_types << di_builder.create_member_type(nil, "type_id", nil, 1, 32, 32, 0, LLVM::DIFlags::Zero, get_debug_type(@program.uint32))
-        element_types << di_builder.create_member_type(nil, "union", nil, 1, size, size, offset, LLVM::DIFlags::Zero, debug_type)
-        debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 1, struct_type_size, struct_type_size, LLVM::DIFlags::Zero, nil, element_types)
+        element_types << di_builder.create_member_type(nil, "type_id", nil, 0, 32, 32, 0, LLVM::DIFlags::Zero, get_debug_type(@program.uint32))
+        element_types << di_builder.create_member_type(nil, "union", nil, 0, size, size, offset, LLVM::DIFlags::Zero, debug_type)
+        debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 0, struct_type_size, struct_type_size, LLVM::DIFlags::Zero, nil, element_types)
       end
       di_builder.replace_temporary(tmp_debug_type, debug_type)
       debug_type
@@ -211,21 +239,21 @@ module Crystal
     def create_debug_type(type : NilableReferenceUnionType | ReferenceUnionType, original_type : Type)
       element_types = [] of LibLLVM::MetadataRef
       struct_type = llvm_type(type)
-      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 1)
+      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 0)
       debug_type_cache[original_type] = tmp_debug_type
 
       type.expand_union_types.each do |ivar_type|
         next if ivar_type.is_a?(NilType)
         if ivar_debug_type = get_debug_type(ivar_type)
           embedded_type = llvm_type(ivar_type)
-          size = @program.target_machine.data_layout.size_in_bits(embedded_type)
-          member = di_builder.create_member_type(nil, ivar_type.to_s, nil, 1, size, size, 0, LLVM::DIFlags::Zero, ivar_debug_type)
+          size = llvm_typer.data_layout.size_in_bits(embedded_type)
+          member = di_builder.create_member_type(nil, ivar_type.to_s, nil, 0, size, size, 0, LLVM::DIFlags::Zero, ivar_debug_type)
           element_types << member
         end
       end
 
-      size = @program.target_machine.data_layout.size_in_bits(struct_type)
-      debug_type = di_builder.create_union_type(nil, original_type.to_s, current_debug_file, 1, size, size, LLVM::DIFlags::Zero, element_types)
+      size = llvm_typer.data_layout.size_in_bits(struct_type)
+      debug_type = di_builder.create_union_type(nil, original_type.to_s, current_debug_file, 0, size, size, LLVM::DIFlags::Zero, element_types)
       di_builder.replace_temporary(tmp_debug_type, debug_type)
       debug_type
     end
@@ -250,22 +278,22 @@ module Crystal
       element_types = [] of LibLLVM::MetadataRef
       struct_type = llvm_struct_type(type)
 
-      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 1)
+      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 0)
       debug_type_cache[original_type] = tmp_debug_type
 
       ivars.each_with_index do |ivar_type, idx|
         next if ivar_type.is_a?(NilType)
         if ivar_debug_type = get_debug_type(ivar_type)
-          offset = @program.target_machine.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
-          size = @program.target_machine.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
+          offset = llvm_typer.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
+          size = llvm_typer.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
 
-          member = di_builder.create_member_type(nil, "[#{idx}]", nil, 1, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
+          member = di_builder.create_member_type(nil, "[#{idx}]", nil, 0, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
           element_types << member
         end
       end
 
-      size = @program.target_machine.data_layout.size_in_bits(struct_type)
-      debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 1, size, size, LLVM::DIFlags::Zero, nil, element_types)
+      size = llvm_typer.data_layout.size_in_bits(struct_type)
+      debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 0, size, size, LLVM::DIFlags::Zero, nil, element_types)
       unless type.struct?
         debug_type = di_builder.create_pointer_type(debug_type, 8u64 * llvm_typer.pointer_size, 8u64 * llvm_typer.pointer_size, original_type.to_s)
       end
@@ -278,22 +306,22 @@ module Crystal
       element_types = [] of LibLLVM::MetadataRef
       struct_type = llvm_struct_type(type)
 
-      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 1)
+      tmp_debug_type = di_builder.create_replaceable_composite_type(nil, original_type.to_s, nil, 0)
       debug_type_cache[original_type] = tmp_debug_type
 
       ivars.each_with_index do |ivar, idx|
         next if (ivar_type = ivar.type).is_a?(NilType)
         if ivar_debug_type = get_debug_type(ivar_type)
-          offset = @program.target_machine.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
-          size = @program.target_machine.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
+          offset = llvm_typer.data_layout.offset_of_element(struct_type, idx &+ (type.struct? ? 0 : 1))
+          size = llvm_typer.data_layout.size_in_bits(llvm_embedded_type(ivar_type))
 
-          member = di_builder.create_member_type(nil, ivar.name, nil, 1, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
+          member = di_builder.create_member_type(nil, ivar.name, nil, 0, size, size, 8u64 * offset, LLVM::DIFlags::Zero, ivar_debug_type)
           element_types << member
         end
       end
 
-      size = @program.target_machine.data_layout.size_in_bits(struct_type)
-      debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 1, size, size, LLVM::DIFlags::Zero, nil, element_types)
+      size = llvm_typer.data_layout.size_in_bits(struct_type)
+      debug_type = di_builder.create_struct_type(nil, original_type.to_s, nil, 0, size, size, LLVM::DIFlags::Zero, nil, element_types)
       unless type.struct?
         debug_type = di_builder.create_pointer_type(debug_type, 8u64 * llvm_typer.pointer_size, 8u64 * llvm_typer.pointer_size, original_type.to_s)
       end
@@ -301,8 +329,56 @@ module Crystal
       debug_type
     end
 
+    def create_debug_type(type : ProcInstanceType, original_type : Type)
+      # `Proc` is lowered as `{pointer, closure_data}`. Exposing that shape in
+      # DWARF lets debuggers inspect proc values instead of treating them as an
+      # opaque unsupported type.
+      element_types = [] of LibLLVM::MetadataRef
+      struct_type = llvm_typer.proc_type
+      size_ptr = 8u64 * llvm_typer.pointer_size
+      di_builder = di_builder()
+
+      arg_types = type.arg_types.compact_map { |arg_type| get_debug_type(arg_type).as(LibLLVM::MetadataRef?) }
+      return_type = get_debug_type(type.return_type)
+
+      func_ptr_type =
+        if arg_types.size == type.arg_types.size && return_type
+          subroutine_type = di_builder.create_subroutine_type(nil, [return_type] + arg_types)
+          di_builder.create_pointer_type(subroutine_type, size_ptr, size_ptr, "#{original_type}*")
+        else
+          di_builder.create_basic_type("Void", size_ptr, size_ptr, LLVM::DwarfTypeEncoding::Address)
+        end
+
+      offset_func = llvm_typer.data_layout.offset_of_element(struct_type, 0)
+      element_types << di_builder.create_member_type(
+        nil, "func", nil, 0,
+        size_ptr, size_ptr, 8u64 * offset_func,
+        LLVM::DIFlags::Zero, func_ptr_type
+      )
+
+      void_type = di_builder.create_basic_type("Void", 8, 8, LLVM::DwarfTypeEncoding::Address)
+      ctx_ptr_type = di_builder.create_pointer_type(void_type, size_ptr, size_ptr, "Void*")
+      offset_ctx = llvm_typer.data_layout.offset_of_element(struct_type, 1)
+      element_types << di_builder.create_member_type(
+        nil, "closure_data", nil, 0,
+        size_ptr, size_ptr, 8u64 * offset_ctx,
+        LLVM::DIFlags::Zero, ctx_ptr_type
+      )
+
+      total_size = llvm_typer.data_layout.size_in_bits(struct_type)
+      di_builder.create_struct_type(
+        nil, original_type.to_s, nil, 0,
+        total_size, total_size,
+        LLVM::DIFlags::Zero, nil, element_types
+      )
+    end
+
+    def create_debug_type(type : NilableProcType, original_type : Type)
+      get_debug_type(type.proc_type, original_type)
+    end
+
     # This is a sinkhole for debug types that most likely does not need to be implemented
-    def create_debug_type(type : NonGenericModuleType | GenericClassInstanceMetaclassType | MetaclassType | NilableProcType | VirtualMetaclassType, original_type : Type)
+    def create_debug_type(type : NonGenericModuleType | GenericClassInstanceMetaclassType | MetaclassType | VirtualMetaclassType, original_type : Type)
     end
 
     def create_debug_type(type, original_type : Type)
@@ -329,7 +405,7 @@ module Crystal
     end
 
     private def align_of(type)
-      @program.target_machine.data_layout.abi_alignment(llvm_type(type)) * 8
+      llvm_typer.data_layout.abi_alignment(llvm_type(type)) * 8
     end
 
     # see also the other DWARF enums in `crystal/dwarf/abbrev.cr` (note that
@@ -430,15 +506,40 @@ module Crystal
       end
     end
 
+    # The file of the last debug location set in the main function, and its
+    # scope. Top-level code sets one location after the other in the same
+    # file, and this is asked for every one of them.
+    @last_main_scope_filename : String?
+    @last_main_scope : LibLLVM::MetadataRef?
+
     def get_current_debug_scope(location)
-      if context.fun.name == MAIN_NAME
-        main_scopes = (@main_scopes ||= {} of {String, String} => LibLLVM::MetadataRef)
-        file, dir = file_and_dir(location.filename)
-        main_scope = main_scopes[{file, dir}] ||= begin
-          di_builder = di_builder(@main_mod)
-          file = di_builder.create_file(file, dir)
-          di_builder.create_lexical_block(fun_metadatas[context.fun][0].metadata, file, 1, 1)
+      # A function of another module than the current one has no scope
+      # here: its scopes are metadata of that module's LLVM context, and a
+      # debug location made in this context must not point into another
+      # one, or disposing this context reads the other context's metadata
+      # after it was freed (crimson-knight/crystal#105). Nested `in_module`
+      # calls into the same module (the type tables) put the main function
+      # back as the current one while that module is still current.
+      return nil unless LibLLVM.get_global_parent(context.fun) == @llvm_mod.to_unsafe
+
+      # The main function is recognized by identity: reading a function's
+      # name from LLVM allocates a string each time.
+      if context.fun == @main
+        filename = location.filename
+        if filename.is_a?(String) && filename.same?(@last_main_scope_filename)
+          if last_main_scope = @last_main_scope
+            return last_main_scope
+          end
         end
+        main_scopes = (@main_scopes ||= {} of {String, String} => LibLLVM::MetadataRef)
+        file, dir = file_and_dir(filename)
+        main_scope = main_scopes[{file, dir}] ||= begin
+          di_builder = di_builder(@main_module_info)
+          file = di_builder.create_file(file, dir)
+          di_builder.create_lexical_block(fun_metadatas(@main_module_info)[context.fun][0].metadata, file, 1, 1)
+        end
+        @last_main_scope_filename = filename.as?(String)
+        @last_main_scope = main_scope
         main_scope
       else
         scope = nil
@@ -465,6 +566,11 @@ module Crystal
       scope = get_current_debug_scope(location)
 
       if scope
+        # A location must not refer to another context's metadata: that
+        # context may be disposed first (crimson-knight/crystal#105).
+        unless LibLLVMExt.get_md_node_context(scope) == @llvm_context.to_unsafe
+          raise "BUG: the debug scope of #{location} belongs to another LLVM context than module #{@module_info.name}"
+        end
         debug_loc = di_builder.create_debug_location(location.line_number || 1, location.column_number, scope)
         # NOTE: `di_builder.context` is only necessary for LLVM 8
         builder.set_current_debug_location(debug_loc, di_builder.context)

@@ -344,6 +344,11 @@ describe Indexable do
     Indexable.range_to_index_and_count((Int32::MAX - 4)..-2, Int32::MAX).should eq({Int32::MAX - 4, 3})
   end
 
+  it "open ended exclusive range includes last element" do
+    Indexable.range_to_index_and_count(0..., 10).should eq({0, 10})
+    Indexable.range_to_index_and_count(0.., 10).should eq({0, 10})
+  end
+
   it "errors on start indices that are off the end" do
     expect_raises IndexError, "Index out of bounds" do
       "foobar"[100..1000]
@@ -867,6 +872,8 @@ describe Indexable do
     it { SafeIndexable.new(3, 1).repeated_combinations(0).should eq([[] of Int32]) }
     it { SafeIndexable.new(3, 1).repeated_combinations(4).should eq([[1, 1, 1, 1], [1, 1, 1, 2], [1, 1, 1, 3], [1, 1, 2, 2], [1, 1, 2, 3], [1, 1, 3, 3], [1, 2, 2, 2], [1, 2, 2, 3], [1, 2, 3, 3], [1, 3, 3, 3], [2, 2, 2, 2], [2, 2, 2, 3], [2, 2, 3, 3], [2, 3, 3, 3], [3, 3, 3, 3]]) }
     it { expect_raises(ArgumentError, "Size must be positive") { [1].repeated_combinations(-1) } }
+    it { ([] of Int32).each_repeated_combination(2).to_a.should eq([] of Array(Int32)) }
+    it { ([] of Int32).each_repeated_combination(0).to_a.should eq([[] of Int32]) }
 
     it "accepts a block" do
       sums = [] of Int32

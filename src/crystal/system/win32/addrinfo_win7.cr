@@ -37,13 +37,21 @@ module Crystal::System::Addrinfo
 
     if service.is_a?(Int)
       flags |= LibC::AI_NUMERICSERV
-      if service < 0
+
+      # The win32 implementation of getadrinfo does not handle
+      # out-of-range service values correctly, so we validate manually.
+      # https://github.com/crystal-lang/crystal/issues/17847
+      unless 0 <= service <= UInt16::MAX
         raise ::Socket::Addrinfo::Error.from_os_error(nil, WinError::WSATYPE_NOT_FOUND, domain: domain, type: type, protocol: protocol, service: service)
       end
     end
 
     hints.ai_flags = flags
-    ret = LibC.getaddrinfo(domain, service.to_s, pointerof(hints), out ptr)
+
+    ptr = Pointer(LibC::Addrinfo).null
+    ret = ::Fiber.syscall do
+      LibC.getaddrinfo(domain, service.to_s, pointerof(hints), pointerof(ptr))
+    end
     unless ret.zero?
       error = WinError.new(ret.to_u32!)
       raise ::Socket::Addrinfo::Error.from_os_error(nil, error, domain: domain, type: type, protocol: protocol, service: service)

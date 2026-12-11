@@ -1,12 +1,107 @@
 # Changelog
 
-## Previous Releases
+## crystal-alpha (crimson-knight fork), unreleased
 
-For information on prior releases, refer to their changelogs:
+- **One Mica and one Beryl in the standard library, each from a tagged
+  release.** The standard library carried three copies of Mica, each with its
+  own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,
+  `YAML::Mica` and `Crystal::Mica` from two untagged commits). It now carries
+  one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.2:
+  the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
+  gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
+  regenerated from Beryl v0.2.10. `scripts/vendor_crystal_mica.cr` and
+  `scripts/vendor_beryl.rb` take a tag, stop unless it is the pinned tag
+  object, resolves to the pinned commit and tree, and its release tarball
+  (`git archive --format=tar.gz --prefix=NAME-VERSION/`) has the pinned
+  sha256, and write a manifest naming the tag, tag object, commit, tree,
+  tarball sha256 and every file's sha256 (`src/crystal/mica/VENDORED.json`,
+  `src/crystal/vendor/BERYL_VENDORED.json`). Specs check the files against
+  the manifests offline, and each script's `--check` (run by the
+  `Vendored Sources` workflow) regenerates the copy from the tag and fails on
+  any difference. Regex and YAML run the same engine code as before. From
+  the newer Mica: CRC-32 and Adler-32 pick a kernel for the processor at
+  startup on Linux and x86-64 as well as on Apple silicon
+  (`-Dmica_generic_kernels` forces the generic bodies), and the UTF-16 and
+  CJK legacy encoders and decoders take faster paths. From the newer Beryl:
+  `Crystal::Beryl::TLS::Socket#close_write` and `#write_closed?`.
 
-- [1.19](https://github.com/crystal-lang/crystal/blob/release/1.19/CHANGELOG.md)
-- [1.18](https://github.com/crystal-lang/crystal/blob/release/1.18/CHANGELOG.md)
-- [1.17](https://github.com/crystal-lang/crystal/blob/release/1.17/CHANGELOG.md)
-- [1.16](https://github.com/crystal-lang/crystal/blob/release/1.16/CHANGELOG.md)
-- [1.0 to 1.15](https://github.com/crystal-lang/crystal/blob/release/1.15/CHANGELOG.md)
-- [before 1.0](https://github.com/crystal-lang/crystal/blob/release/0.36/CHANGELOG.md)
+- **wasm32 programs run about twice as fast where they allocate.** Asyncify
+  (the pass that lets fibers switch) assumes any indirect call can switch
+  fibers, and Boehm GC and wasi-libc's exit and stdio functions make indirect
+  calls, so every function that allocates was instrumented. The compiler now
+  leaves those C functions out (`Crystal::Compiler.wasm_asyncify_removelist`)
+  and passes the build's optimization level to asyncify as a setting
+  (`--optimize-level`, `--shrink-level`), so it optimizes its own
+  instrumentation. On the Amber codec benchmark in Chrome on an Apple M4,
+  JSON went from 2.5-5.4 times its native arm64 time to 1.0-2.2 times, and
+  CBOR from 2.5-3.2 to 1.2-1.7. A finalizer now runs inside the uninstrumented
+  collector, so on wasm32 a finalizer that switches fibers (for example, one
+  that waits on a `Mutex`, `Channel`, `sleep` or IO while another fiber is
+  runnable) stops the program with a FATAL message; see WASM_GUIDE.md,
+  "Finalizers".
+
+- The interpreter is removed. `crystal i`, `crystal interactive` and
+  `crystal interpret` print one line saying so, point to `crystal run`, and
+  exit with status 1. The compiler no longer carries the interpreter or its
+  libffi binding (`Crystal::Repl`, `Crystal::FFI`), so no build of it links
+  libffi, and the vendored `reply` shard (the REPL line editor) is dropped
+  from `shard.yml` and `lib/`. The `interpreter=1` make switch, the
+  `-Dwithout_interpreter` flag, the `interpreter_spec` and `crystal-pu` make
+  targets, and the standard library's `flag?(:interpreted)` code paths and
+  interpreter primitives (`Crystal::Interpreter`) are gone; compiled programs
+  build and behave as before. `make interpreter=1` still builds, and the
+  variable has no effect.
+
+- **Portable binaries by default.** Without `--mcpu`, code is generated for
+  the target's baseline CPU again: `generic` (the x86-64 instruction set)
+  for x86_64, `apple-m1` for AArch64 macOS, `generic` (Armv8.0-A) for other
+  AArch64 targets. Since 2026-02 (550402b08) the compiler had used the CPU
+  of the machine running it, so a binary built on a runner with AVX-512 died
+  with an illegal instruction (SIGILL, exit 132) on one without it; Homebrew
+  bottles, release archives and macro run seeds all carried the build
+  machine's features. The standard library's runtime-dispatched paths
+  (Beryl's SHA, AES, AVX2 and AVX-512 code, BigNum's BMI2/ADX kernels,
+  Mica's CRC) still run on processors that have them. To keep the old
+  host tuning for a program that only runs where it is built, pass
+  `--mcpu native`. The object and IR caches key on the effective CPU, so
+  switching between the default and `--mcpu native` never reuses objects
+  built for the other. On x86-64 the floor is SSE3 rather than plain
+  x86-64: the statically linked collector from the agent-crystal keg carries
+  one SSE3 instruction (`movddup` in `GC_init_headers`); every x86-64
+  processor since about 2005 has it.
+- `String#valid_encoding?` (`Unicode.valid?`, which Regex runs on its
+  haystack) picks a body compiled for BMI2 at run time on x86-64, so the
+  portable default validates as fast as a host-tuned build on Intel
+  processors (35% faster than the baseline body on a Xeon 6975P). For
+  benches and tests, `-Dunicode_baseline_validation` forces the baseline
+  body, alongside `-Dberyl_portable_hashes`, `-Dberyl_portable_ciphers` and
+  `-Dbignum_generic_kernels`, which force the portable Beryl and BigNum
+  bodies.
+- `@[TargetFeature]` functions keep the features given with `--mattr` (and
+  those a target always enables) in front of their own. Before, any
+  `--mattr` kept such a function from inlining its callees; BigInt
+  arithmetic ran 4.9x slower with `--mattr +popcnt` on x86-64.
+
+- `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` speak TLS
+  through Beryl only. The `-Duse_openssl` opt-out is removed everywhere in
+  the HTTP stack: `HTTP::Client::TLSClientContext` is always
+  `Crystal::Beryl::TLS::Context::Client` and `HTTP::Server::TLSServerContext`
+  is always `Crystal::Beryl::TLS::Context::Server`. A program built with
+  `-Duse_openssl` compiles, serves and connects on Beryl, and links no
+  OpenSSL through `http`. TLS 1.3 only: a server that stops at TLS 1.2 gets
+  an error that says so, and a TLS 1.2 client is refused with the
+  protocol_version alert. In a program that requires `openssl` (before or
+  after `http`), in every build, `bind_tls` still takes an
+  `OpenSSL::SSL::Context::Server`, and `HTTP::Client` and `HTTP::WebSocket`
+  still take an `OpenSSL::SSL::Context::Client` as `tls`, running that
+  connection on OpenSSL; `client.openssl_tls_context` returns it, and
+  `client.tls` stays `Crystal::Beryl::TLS::Context::Client` in every
+  program; `client.uses_tls?` says whether a client connects over TLS with
+  either context (OAuth and OAuth2 sign with it). Macro checks for `HTTP::Client::TLSContext` read false at top
+  level; check `HTTP::Client::TLSClientContext`. OpenSSL setters on `HTTP::Client::TLSClientContext`
+  (`verify_mode=`, `add_options`, `ciphers=`) no longer compile; use
+  `TLSClientContext.insecure` or pass an OpenSSL context. `require "openssl"`
+  and the `OpenSSL` module are unchanged for programs that use them
+  directly. Migration table: [doc/http_tls_opt_in.md](./doc/http_tls_opt_in.md).
+
+For information on prior releases, refer to the changelogs in [./doc/changelogs](./doc/changelogs/README.md)

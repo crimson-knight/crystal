@@ -16,9 +16,13 @@
 *.pdb
 *.exe
 /.build/
+/macro_run_seed/
 /samples/.build/
 /docs/
-/man/*.gz
+/man/
+
+# Spec artifacts
+/spec/manual/dwarf/
 
 # CI
 /coverage/

@@ -1,5 +1,4 @@
 require "spec"
-require "../support/interpreted"
 
 private abstract class Base
 end
@@ -20,6 +19,14 @@ private class Bar < Base
 
   def initialize(@x)
   end
+end
+
+private class Shelf(T)
+  getter list_of_items = [] of T
+end
+
+private class WideShelf(T) < Shelf(T)
+  @padding = 0_i64
 end
 
 private struct Inner
@@ -56,10 +63,7 @@ describe "Primitives: reference" do
       base = Foo.pre_initialize(foo_buffer).as(Base)
       base.should be_a(Foo)
       base.as(typeof(Foo.crystal_instance_type_id)*).value.should eq(Foo.crystal_instance_type_id)
-      {% unless flag?(:interpreted) %}
-        # FIXME: `Object#crystal_type_id` is incorrect for virtual types in the interpreter (#14967)
-        base.crystal_type_id.should eq(Foo.crystal_instance_type_id)
-      {% end %}
+      base.crystal_type_id.should eq(Foo.crystal_instance_type_id)
     end
 
     it "runs inline instance initializers" do
@@ -73,6 +77,15 @@ describe "Primitives: reference" do
       foo = Foo.pre_initialize(pointerof(foo_buffer))
       pointerof(foo_buffer).as(typeof(Foo.crystal_instance_type_id)*).value.should eq(Foo.crystal_instance_type_id)
       foo.str.should eq("abc")
+    end
+
+    it "works in storage for a class that has a generic subclass" do
+      shelf_buffer = uninitialized ReferenceStorage(Shelf(Int32))
+      sizeof(typeof(shelf_buffer)).should eq(instance_sizeof(Shelf(Int32)))
+      shelf = Shelf(Int32).unsafe_construct(pointerof(shelf_buffer))
+      shelf.list_of_items << 3
+      shelf.list_of_items.should eq([3])
+      shelf.should_not be_a(WideShelf(Int32))
     end
 
     # see notes in `Reference.pre_initialize`

@@ -156,13 +156,13 @@ class LLVM::Builder
 
   {% for method_name in %w(gep inbounds_gep) %}
     @[Deprecated("Pass the type of `value` as well (equal to `value.type`) in order to support LLVM 15+")]
-    def {{method_name.id}}(value : LLVM::Value, indices : Array(LLVM::ValueRef), name = "")
+    def {{method_name.id}}(value : LLVM::Value, indices : Array(LLVM::Value), name = "")
       # check_value(value)
 
       Value.new LibLLVM.build_{{method_name.id}}2(self, value.type, value, indices.to_unsafe.as(LibLLVM::ValueRef*), indices.size, name)
     end
 
-    def {{method_name.id}}(type : LLVM::Type, value : LLVM::Value, indices : Array(LLVM::ValueRef), name = "")
+    def {{method_name.id}}(type : LLVM::Type, value : LLVM::Value, indices : Array(LLVM::Value), name = "")
       # check_type({{method_name}}, type)
       # check_value(value)
 
@@ -249,6 +249,22 @@ class LLVM::Builder
 
   def unreachable
     Value.new LibLLVM.build_unreachable(self)
+  end
+
+  # Lane *index* of the vector *vector*.
+  def extract_element(vector, index, name = "")
+    Value.new LibLLVM.build_extract_element(self, vector, index, name)
+  end
+
+  # *vector* with lane *index* replaced by *element*.
+  def insert_element(vector, element, index, name = "")
+    Value.new LibLLVM.build_insert_element(self, vector, element, index, name)
+  end
+
+  # The lanes of *left* followed by those of *right*, picked by the constant
+  # vector *mask*.
+  def shuffle_vector(left, right, mask, name = "")
+    Value.new LibLLVM.build_shuffle_vector(self, left, right, mask, name)
   end
 
   def select(cond, a_then, a_else, name = "")
@@ -385,6 +401,7 @@ class LLVM::Builder
     @disposed = true
 
     LibLLVM.dispose_builder(@unwrap)
+    LLVM.forget_finalizer(self)
   end
 
   def finalize

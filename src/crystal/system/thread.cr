@@ -33,6 +33,19 @@ module Crystal::System::Thread
   # private def system_wait_suspended : Nil
 
   # private def system_resume : Nil
+
+  # Called to initialize the object (usually a semaphore) for #wait and #wake.
+  # protected def init_semaphore : Nil
+
+  # Suspend a thread until #wake is called. Synchronizes with #wake so it won't
+  # block if #wake was called before (race).
+  #
+  # WARNING: must only be called on the current thread.
+  # def wait : Nil
+
+  # Wake a waiting thread. Synchronizes with #wait so it won't block if #wake
+  # has been called before (race).
+  # def wake : Nil
 end
 
 {% if flag?(:wasi) %}
@@ -51,6 +64,15 @@ class Thread
 
   # all thread objects, so the GC can see them (it doesn't scan thread locals)
   @@threads = uninitialized Thread::LinkedList(Thread)
+
+  # :nodoc:
+  #
+  # How many times this process was made by `fork` from a multithreaded
+  # parent (see `.keep_only_current_after_fork`). A `Thread::ConditionVariable`
+  # keeps the count it was created under: its finalizer can then tell that
+  # the threads counted as its waiters may exist only in the parent. A
+  # `Thread::Mutex` does the same for the thread that holds it.
+  class_getter fork_generation : Int32 = 0
 
   protected def self.threads : Thread::LinkedList(Thread)
     @@threads
@@ -79,7 +101,7 @@ class Thread
 
   getter name : String?
 
-  {% if flag?(:execution_context) %}
+  {% if !flag?(:without_mt) && !flag?(:preview_mt) || flag?(:execution_context) %}
     # :nodoc:
     getter! execution_context : Fiber::ExecutionContext
 
@@ -123,6 +145,37 @@ class Thread
     end
   {% end %}
 
+  # :nodoc:
+  #
+  # In a child process that `fork` made from a multithreaded program only the
+  # calling thread exists: drops the others from the thread list, so that the
+  # garbage collector's hooks never reach them. The compiler's build server
+  # (`Crystal::InferReuse.fork_process`) uses it.
+  #
+  # A `Thread::Mutex` or `Thread::ConditionVariable` made before the fork keeps
+  # the state it had then: a mutex a dropped thread held stays locked, and a
+  # condition variable a dropped thread waited on still counts that waiter, so
+  # a signal sent to it in the child can go to the waiter that is not there.
+  # Their finalizers leave them alone (see `.fork_generation`); code that runs
+  # in the child must use the ones it makes itself. The build server's child
+  # runs with one scheduler thread and shares none with the dropped threads.
+  def self.keep_only_current_after_fork : Nil
+    @@fork_generation &+= 1
+    current = Thread.current
+    # Without allocating: a collection now would still see the other threads.
+    loop do
+      other = nil
+      unsafe_each do |thread|
+        unless thread.same?(current)
+          other = thread
+          break
+        end
+      end
+      break unless other
+      threads.delete(other)
+    end
+  end
+
   def self.unsafe_each(&)
     # nothing to iterate when @@threads is nil + don't lazily allocate in a
     # method called from a GC collection callback!
@@ -144,6 +197,7 @@ class Thread
   # Creates and starts a new system thread.
   def initialize(@name : String? = nil, &@func : Thread ->)
     @system_handle = uninitialized Crystal::System::Thread::Handle
+    init_semaphore
     init_handle
   end
 
@@ -153,6 +207,7 @@ class Thread
     @func = ->(t : Thread) { }
     @system_handle = Crystal::System::Thread.current_handle
     @current_fiber = @main_fiber = Fiber.new(stack_address, self)
+    init_semaphore
 
     Thread.threads.push(self)
   end
@@ -197,10 +252,12 @@ class Thread
     Crystal::System::Thread.sleep(time)
   end
 
+  MAX_DELAY_ATTEMPTS_BEFORE_YIELD = 7
+
   # Delays execution for a brief moment.
   @[NoInline]
   def self.delay(backoff : Int32) : Int32
-    if backoff < 7
+    if backoff < MAX_DELAY_ATTEMPTS_BEFORE_YIELD
       backoff.times { Intrinsics.pause }
       backoff &+ 1
     else

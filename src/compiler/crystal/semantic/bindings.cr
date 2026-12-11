@@ -1,63 +1,102 @@
 module Crystal
   # Specialized container for ASTNodes to use for bindings tracking.
   #
-  # The average number of elements in both dependencies and observers is below 2
-  # for ASTNodes. This struct inlines the first two elements saving up 4
-  # allocations per node (two arrays, with a header and buffer for each) but we
-  # need to pay a slight extra cost in memory upfront: a total of 6 pointers (48
-  # bytes) vs 2 pointers (16 bytes). The other downside is that since this is a
-  # struct, we need to be careful with mutation.
+  # Most nodes have no dependencies or observers, or exactly one, so this
+  # struct is a single pointer (8 bytes per list): nothing, the only element,
+  # a `NodePair` holding two, or an array once there are three or more.
+  # Since this is a struct, we need to be careful with mutation.
   struct SmallNodeList
     include Enumerable(ASTNode)
 
-    @first : ASTNode?
-    @second : ASTNode?
-    @tail : Array(ASTNode)?
+    # The two elements of a list that holds exactly two.
+    class NodePair
+      property first : ASTNode
+      property second : ASTNode
 
+      def initialize(@first : ASTNode, @second : ASTNode)
+      end
+    end
+
+    @items : ASTNode | NodePair | Array(ASTNode) | Nil
+
+    # Elements pushed while the block runs are yielded too: the list is read
+    # again before every element.
     def each(& : ASTNode ->)
-      yield @first || return
-      yield @second || return
-      @tail.try(&.each { |node| yield node })
+      index = 0
+      while true
+        case items = @items
+        when Nil
+          return
+        when ASTNode
+          return if index >= 1
+          yield items
+        when NodePair
+          return if index >= 2
+          yield index == 0 ? items.first : items.second
+        else
+          return if index >= items.size
+          yield items.unsafe_fetch(index)
+        end
+        index += 1
+      end
     end
 
     def size
-      if @first.nil?
-        0
-      elsif @second.nil?
-        1
-      elsif (tail = @tail).nil?
-        2
-      else
-        2 + tail.size
+      case items = @items
+      when Nil      then 0
+      when ASTNode  then 1
+      when NodePair then 2
+      else               items.size
+      end
+    end
+
+    def empty? : Bool
+      @items.nil?
+    end
+
+    def first : ASTNode
+      case items = @items
+      when Nil      then raise Enumerable::EmptyError.new
+      when ASTNode  then items
+      when NodePair then items.first
+      else               items.first
       end
     end
 
     def push(node : ASTNode) : self
-      if @first.nil?
-        @first = node
-      elsif @second.nil?
-        @second = node
-      elsif (tail = @tail).nil?
-        @tail = [node] of ASTNode
-      else
-        tail.push(node)
+      case items = @items
+      when Nil      then @items = node
+      when ASTNode  then @items = NodePair.new(items, node)
+      when NodePair then @items = [items.first, items.second, node] of ASTNode
+      else               items.push(node)
       end
       self
     end
 
     def reject!(& : ASTNode ->) : self
-      if first = @first
-        if second = @second
-          if tail = @tail
-            tail.reject! { |node| yield node }
-          end
-          if yield second
-            @second = tail.try &.shift?
-          end
+      case items = @items
+      when Nil
+        # nothing to remove
+      when ASTNode
+        @items = nil if yield items
+      when NodePair
+        first = items.first
+        second = items.second
+        drop_first = yield first
+        drop_second = yield second
+        if drop_first && drop_second
+          @items = nil
+        elsif drop_first
+          @items = second
+        elsif drop_second
+          @items = first
         end
-        if yield first
-          @first = @second
-          @second = tail.try &.shift?
+      else
+        items.reject! { |node| yield node }
+        case items.size
+        when 0 then @items = nil
+        when 1 then @items = items.unsafe_fetch(0)
+        when 2 then @items = NodePair.new(items.unsafe_fetch(0), items.unsafe_fetch(1))
         end
       end
       self
@@ -67,14 +106,46 @@ module Crystal
       nodes.each { |node| self.push(node) }
       self
     end
+
+    # Puts *new* in the place of the first element that is *old*, keeping
+    # every other element where it is, and says whether it found one. An
+    # iteration that is under way stays valid.
+    def replace_first(old : ASTNode, new : ASTNode) : Bool
+      case items = @items
+      when Nil
+        false
+      when ASTNode
+        return false unless items.same?(old)
+        @items = new
+        true
+      when NodePair
+        if items.first.same?(old)
+          items.first = new
+        elsif items.second.same?(old)
+          items.second = new
+        else
+          return false
+        end
+        true
+      else
+        index = items.index { |node| node.same?(old) }
+        return false unless index
+        items[index] = new
+        true
+      end
+    end
+
+    # The heap objects this list allocated (memory census only).
+    def census_allocation : NodePair | Array(ASTNode) | Nil
+      items = @items
+      items.is_a?(ASTNode) ? nil : items
+    end
   end
 
   class ASTNode
     getter dependencies : SmallNodeList = SmallNodeList.new
     @observers : SmallNodeList = SmallNodeList.new
     property enclosing_call : Call?
-
-    @dirty = false
 
     @type : Type?
 
@@ -239,8 +310,38 @@ module Crystal
       @observers.push observer
     end
 
+    # Yields every node that observes this one.
+    def each_observer(& : ASTNode ->) : Nil
+      @observers.each { |observer| yield observer }
+    end
+
+    # Makes this node depend on *new_node* where it depended on *old_node*,
+    # and observe it instead, without looking at types again: for a typed def
+    # a build server replaced with one of the same type (see
+    # `InferReuse::Retyper`). Returns whether *old_node* was a dependency.
+    def replace_dependency(old_node : ASTNode, new_node : ASTNode) : Bool
+      return false unless @dependencies.replace_first(old_node, new_node)
+      old_node.remove_observer(self)
+      new_node.add_observer(self)
+      true
+    end
+
     def remove_observer(observer)
       @observers.try &.reject! &.same?(observer)
+    end
+
+    # Drops this node's type-inference edges and keeps its type.
+    #
+    # Codegen reads types, not edges, so once semantic analysis is over the
+    # edges only keep other nodes alive (a released def body stays reachable
+    # through the vars that observe it). When this node depends on
+    # *nil_marker*, that single dependency is kept: codegen checks local vars
+    # for it (`CodeGenVisitor#bound_to_mod_nil?`).
+    def release_bindings(nil_marker : ASTNode? = nil) : Nil
+      keeps_nil_marker = nil_marker && @dependencies.any?(&.same?(nil_marker))
+      @dependencies = SmallNodeList.new
+      @observers = SmallNodeList.new
+      @dependencies.push(nil_marker) if nil_marker && keeps_nil_marker
     end
 
     def set_enclosing_call(enclosing_call)
@@ -262,10 +363,75 @@ module Crystal
     end
 
     def notify_observers
+      was_notifying_observers = notifying_observers?
+      self.notifying_observers = true
       @observers.try &.each &.update self
       @enclosing_call.try &.recalculate
       @observers.try &.each &.propagate
       @enclosing_call.try &.propagate
+      self.notifying_observers = was_notifying_observers
+    end
+
+    # Is `notify_observers` walking this node's observers right now? Taking
+    # an observer out of the list would make that walk skip one, so whoever
+    # wants to take one out leaves it alone while this is true. (When an
+    # error unwinds the walk this stays true, which only keeps a node alive.)
+    def notifying_observers? : Bool
+      @flags & NOTIFYING_OBSERVERS_FLAG != 0
+    end
+
+    private def notifying_observers=(value : Bool)
+      if value
+        @flags |= NOTIFYING_OBSERVERS_FLAG
+      else
+        @flags &= ~NOTIFYING_OBSERVERS_FLAG
+      end
+    end
+
+    # Bit 7 of `@flags`; `flag_property?` users take the low bits.
+    private NOTIFYING_OBSERVERS_FLAG = 0x80_u8
+
+    # Makes this node depend on *new* where it depended on *old*. The two
+    # have the same type, so this node's type stays as it is.
+    def replace_dependency(old : ASTNode, new : ASTNode) : Nil
+      @dependencies.replace_first(old, new)
+    end
+
+    # Takes this node out of a chain `observers -> self -> dependency`: every
+    # observer now depends on the dependency directly, and nothing reaches
+    # this node through type-inference edges any more. The caller makes sure
+    # this node has exactly one dependency and the same type as it, so no
+    # type changes.
+    #
+    # Returns false, changing nothing, when the node has no observers and the
+    # dependency is notifying its observers (see `notifying_observers?`).
+    def splice_out_of_bindings : Bool
+      dependency = @dependencies.first
+      observers = @observers
+      if observers.empty?
+        return false if dependency.notifying_observers?
+        dependency.remove_observer(self)
+      else
+        # The first observer takes this node's place in the dependency's
+        # list, the others go to its end: nothing in the list moves.
+        first = true
+        observers.each do |observer|
+          observer.replace_dependency(self, dependency)
+          if first
+            first = false
+            dependency.replace_observer(self, observer)
+          else
+            dependency.add_observer(observer)
+          end
+        end
+      end
+      @observers = SmallNodeList.new
+      @dependencies = SmallNodeList.new
+      true
+    end
+
+    protected def replace_observer(old : ASTNode, new : ASTNode) : Nil
+      @observers.replace_first(old, new) || @observers.push(new)
     end
 
     def update(from = nil)
@@ -648,7 +814,7 @@ module Crystal
 
           node_type = node_type.virtual_type
 
-          entries << NamedArgumentType.new(named_arg.name, node_type)
+          entries << NamedArgumentType.new(named_arg.name, node_type, named_arg.location)
         end
 
         generic_type = instance_type.instantiate_named_args(entries)
@@ -742,6 +908,16 @@ module Crystal
 
   class TupleLiteral
     property! program : Program
+
+    def validate_splats!
+      elements.each do |element|
+        if element.is_a?(Splat) && (type = element.type?)
+          unless type.is_a?(TupleInstanceType)
+            element.raise "argument to splat must be a tuple, not #{type}"
+          end
+        end
+      end
+    end
 
     def update(from = nil)
       types = [] of TypeVar

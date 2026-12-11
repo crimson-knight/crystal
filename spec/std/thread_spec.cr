@@ -1,8 +1,7 @@
 require "./spec_helper"
 require "../support/thread"
 
-# interpreter doesn't support threads yet (#14287)
-pending_interpreted describe: Thread do
+describe Thread do
   it "allows passing an argumentless fun to execute" do
     a = 0
     thread = Thread.new { a = 1; 10 }
@@ -45,7 +44,7 @@ pending_interpreted describe: Thread do
   end
 
   it "names the thread" do
-    {% if flag?(:execution_context) %}
+    {% if Fiber.has_constant?(:ExecutionContext) %}
       Thread.current.name.should match(/DEFAULT-\d+/)
     {% else %}
       Thread.current.name.should be_nil

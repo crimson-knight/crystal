@@ -1,4 +1,3 @@
-require "set"
 require "../program"
 require "../syntax/transformer"
 
@@ -287,6 +286,14 @@ module Crystal
         call.name_location = node.name_location
       end
 
+      # The setter in (3) or (4) writes to `tmp`, a copy of `a`; remember the
+      # source so a write to a struct copy can be reported (see
+      # `Program#check_write_to_struct_copy`).
+      if assign
+        setter = call.is_a?(BinaryOp) ? call.right : call
+        setter.op_assign_source = node if setter.is_a?(Call)
+      end
+
       # (1); (4)
       if assign
         Expressions.new([assign, call] of ASTNode).at(node)
@@ -509,6 +516,15 @@ module Crystal
       end
       values = [Var.new(var_name).at(expressions)] of ASTNode
       MultiAssign.new(targets, values).at(expressions)
+    end
+
+    def transform(node : Union)
+      if node.singleton?
+        # If the union has just one type, return that instead of a union
+        node.types.first
+      else
+        super
+      end
     end
   end
 end

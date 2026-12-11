@@ -58,23 +58,23 @@ let
   # Hashes obtained using `nix-prefetch-url --unpack <url>`
   latestCrystalBinary = genericBinary ({
     x86_64-darwin = {
-      url = "https://github.com/crystal-lang/crystal/releases/download/1.19.1/crystal-1.19.1-1-darwin-universal.tar.gz";
-      sha256 = "sha256:1w2ph2sz91pddkpc6nxbgpbx4gvml481g2gr1a5325w7hk523d7v";
+      url = "https://github.com/crystal-lang/crystal/releases/download/1.21.0/crystal-1.21.0-1-darwin-universal.tar.gz";
+      sha256 = "sha256:1494m94c1z71xrcr3zp4zxkxgnfimjg29sbs5wphiqsywx3y5kw8";
     };
 
     aarch64-darwin = {
-      url = "https://github.com/crystal-lang/crystal/releases/download/1.19.1/crystal-1.19.1-1-darwin-universal.tar.gz";
-      sha256 = "sha256:1w2ph2sz91pddkpc6nxbgpbx4gvml481g2gr1a5325w7hk523d7v";
+      url = "https://github.com/crystal-lang/crystal/releases/download/1.21.0/crystal-1.21.0-1-darwin-universal.tar.gz";
+      sha256 = "sha256:1494m94c1z71xrcr3zp4zxkxgnfimjg29sbs5wphiqsywx3y5kw8";
     };
 
     x86_64-linux = {
-      url = "https://github.com/crystal-lang/crystal/releases/download/1.19.1/crystal-1.19.1-1-linux-x86_64.tar.gz";
-      sha256 = "sha256:0vh0m9dppjwv0af40sz8y2y7dm1ysrm2z3va1cgn4g9f9p0wnfcq";
+      url = "https://github.com/crystal-lang/crystal/releases/download/1.21.0/crystal-1.21.0-1-linux-x86_64.tar.gz";
+      sha256 = "sha256:16fycjl297ahxskmxksxi5mkj049ixc74algvhd7z746hd7kpsy4";
     };
 
     aarch64-linux = {
-      url = "https://github.com/crystal-lang/crystal/releases/download/1.19.1/crystal-1.19.1-1-linux-aarch64.tar.gz";
-      sha256 = "sha256:1c4xgwcxanss5scx4aj814qjb7amwbhbrv8izgfvfq73d8b7azng";
+      url = "https://github.com/crystal-lang/crystal/releases/download/1.21.0/crystal-1.21.0-1-linux-aarch64.tar.gz";
+      sha256 = "sha256:1dgql0ry4gd6g3q45wsfjhs87lrz9n1fnb3r4jxcyia3ikmzd0yz";
     };
   }.${pkgs.stdenv.system});
 
@@ -96,7 +96,6 @@ pkgs.stdenv.mkDerivation rec {
     latestCrystalBinary
     pkgs.pkg-config
     llvmPackages.libllvm
-    pkgs.libffi
   ];
 
   LLVM_CONFIG = "${llvmPackages.libllvm.dev}/bin/llvm-config";

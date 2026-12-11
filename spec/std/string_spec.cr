@@ -39,6 +39,10 @@ describe "String" do
       "há日本語"[1..nil].should eq("á日本語")
     end
 
+    it "gets with exclusive range without end" do
+      "há日本語"[1...nil].should eq("á日本語")
+    end
+
     it "gets with range without beginning" do
       "há日本語"[nil..2].should eq("há日")
     end
@@ -749,6 +753,20 @@ describe "String" do
       String.build { |io| "a\xA0b".titleize(io) }.should eq("A\xA0b".scrub)
     end
 
+    it "handles consecutive spaces (#17199)" do
+      assert_prints "a  b".titleize, "A  B"
+      assert_prints "a  b".titleize(underscore_to_space: true), "A  B"
+      assert_prints "a _b".titleize(underscore_to_space: true), "A  B"
+      assert_prints "a_ b".titleize(underscore_to_space: true), "A  B"
+      assert_prints "a__b".titleize(underscore_to_space: true), "A  B"
+
+      assert_prints "á  é".titleize, "Á  É"
+      assert_prints "á  é".titleize(underscore_to_space: true), "Á  É"
+      assert_prints "á _é".titleize(underscore_to_space: true), "Á  É"
+      assert_prints "á_ é".titleize(underscore_to_space: true), "Á  É"
+      assert_prints "á__é".titleize(underscore_to_space: true), "Á  É"
+    end
+
     describe "with IO" do
       it { String.build { |io| "foo_Bar".titleize io }.should eq "Foo_bar" }
       it { String.build { |io| "foo_bar".titleize io }.should eq "Foo_bar" }
@@ -960,6 +978,12 @@ describe "String" do
   describe "empty?" do
     it { "a".empty?.should be_false }
     it { "".empty?.should be_true }
+  end
+
+  describe "present?" do
+    it { "a".present?.should be_true }
+    it { "".present?.should be_false }
+    it { " \t\n".present?.should be_false }
   end
 
   describe "blank?" do
@@ -1459,6 +1483,9 @@ describe "String" do
       it { "foo".split(":-").should eq(["foo"]) }
       it { "foo".split("").should eq(["f", "o", "o"]) }
       it { "日本さん語日本さん語".split("さん").should eq(["日本", "語日本", "語"]) }
+      it "splits by a multibyte separator" do
+        "a💥b💥c".split("💥").should eq(["a", "b", "c"])
+      end
       it { "foo,bar,baz,qux".split(",", 1).should eq(["foo,bar,baz,qux"]) }
       it { "foo,bar,baz,qux".split(",", 3).should eq(["foo", "bar", "baz,qux"]) }
       it { "foo,bar,baz,qux".split(",", 30).should eq(["foo", "bar", "baz", "qux"]) }
@@ -1483,9 +1510,15 @@ describe "String" do
       it { "foo,bar,baz,qux".split(/,/, 30).should eq(["foo", "bar", "baz", "qux"]) }
       it { "a b c".split(Regex.new(" "), 2).should eq(["a", "b c"]) }
       it { "日本ん語日本ん語".split(/ん/).should eq(["日本", "語日本", "語"]) }
-      it { "九十九十九".split(/(?=十)/).should eq(["九", "十九", "十九"]) }
+      {% unless Regex::Engine.resolve.name == "Regex::MicaEngine" %}
+        # lookahead is outside the Mica dialect
+        it { "九十九十九".split(/(?=十)/).should eq(["九", "十九", "十九"]) }
+      {% end %}
       it { "hello world".split(/\b/).should eq(["hello", " ", "world", ""]) }
-      it { "hello world".split(/\w+|(?= )/).should eq(["", " ", ""]) }
+      {% unless Regex::Engine.resolve.name == "Regex::MicaEngine" %}
+        # lookahead is outside the Mica dialect
+        it { "hello world".split(/\w+|(?= )/).should eq(["", " ", ""]) }
+      {% end %}
       it { "abc".split(//).should eq(["a", "b", "c"]) }
       it { "hello".split(/\w+/).should eq(["", ""]) }
       it { "foo".split(/o/).should eq(["f", "", ""]) }
@@ -2021,9 +2054,27 @@ describe "String" do
       "┬  7".gsub(/\B/, "-").should eq "-┬- - 7"
     end
 
+    {% unless Regex::Engine.resolve.name == "Regex::MicaEngine" %}
+      # lookahead and lookbehind are outside the Mica dialect
+      it "empty match + advanced offset" do
+        "a  b".gsub(/(?= )/, "-").should eq "a- - b"
+        "┬  7".gsub(/(?= )/, "-").should eq "┬- - 7"
+        "a  ".gsub(/(?<= )/, "-").should eq "a - -"
+        "┬  ".gsub(/(?<= )/, "-").should eq "┬ - -"
+      end
+    {% end %}
+
     it "empty string" do
       "ab".gsub("", "-").should eq "-a-b-"
       "┬7".gsub("", "-").should eq "-┬-7-"
+    end
+
+    it "very long match with empty string" do
+      str = "a" * 0x40000
+      str.gsub(str, "").should eq ""
+
+      str = "┬7" * 0x20000
+      str.gsub(str, "").should eq ""
     end
   end
 
@@ -2391,11 +2442,18 @@ describe "String" do
     it "works when match is empty" do
       r = %r([\s,]*(~@|[\[\]{}()'`~^@]|"(?:\\.|[^\\"])*"|;.*|[^\s\[\]{}('"`,;)]*))
       "hello".scan(r).map(&.[0]).should eq(["hello", ""])
-      "hello world".scan(/\w+|(?= )/).map(&.[0]).should eq(["hello", "", "world"])
+      {% unless Regex::Engine.resolve.name == "Regex::MicaEngine" %}
+        # lookahead is outside the Mica dialect
+        "hello world".scan(/\w+|(?= )/).map(&.[0]).should eq(["hello", "", "world"])
+      {% end %}
     end
 
     it "works when match is empty, multibyte char" do
       "\u{80}\u{800}\u{10000}".scan(/()/).map(&.begin).should eq([0, 1, 2, 3])
+      {% unless Regex::Engine.resolve.name == "Regex::MicaEngine" %}
+        # lookahead is outside the Mica dialect
+        " Äa".scan(/(?=(\S))/).map(&.[1]).should eq(["Ä", "a"])
+      {% end %}
     end
 
     it "works with strings with block" do
@@ -2463,19 +2521,19 @@ describe "String" do
 
   it "#match_full" do
     pending! if {{ Regex::Engine.resolve.name == "Regex::PCRE" }}
-    "foo".match_full(/foo/).not_nil![0].should eq "foo"
+    "foo".match_full(/foo/).should_not(be_nil)[0].should eq "foo"
     "fooo".match_full(/foo/).should be_nil
     "ofoo".match_full(/foo/).should be_nil
-    "pattern".match_full(/(\A)?pattern(\z)?/).not_nil![0].should eq "pattern"
+    "pattern".match_full(/(\A)?pattern(\z)?/).should_not(be_nil)[0].should eq "pattern"
     "_pattern_".match_full(/(\A)?pattern(\z)?/).should be_nil
   end
 
   it "#match_full!" do
     pending! if {{ Regex::Engine.resolve.name == "Regex::PCRE" }}
-    "foo".match_full!(/foo/).not_nil![0].should eq "foo"
+    "foo".match_full!(/foo/).should_not(be_nil)[0].should eq "foo"
     expect_raises(Regex::Error) { "fooo".match_full!(/foo/) }
     expect_raises(Regex::Error) { "ofoo".match_full!(/foo/) }
-    "pattern".match_full!(/(\A)?pattern(\z)?/).not_nil![0].should eq "pattern"
+    "pattern".match_full!(/(\A)?pattern(\z)?/).should_not(be_nil)[0].should eq "pattern"
     expect_raises(Regex::Error) { "_pattern_".match_full!(/(\A)?pattern(\z)?/) }
   end
 
@@ -2725,6 +2783,8 @@ describe "String" do
   it_iterates "#each_line(chomp: false)", ["foo\n", "bar\r\n", "baz\r\n"], "foo\nbar\r\nbaz\r\n".each_line(chomp: false)
   it_iterates "#each_line(remove_empty: true)", ["foo", "bar", "baz"], "\nfoo\n\nbar\r\n\r\nbaz".each_line(remove_empty: true)
   it_iterates "#each_line(remove_empty: true, chomp: false)", ["foo\n", "bar\r\n", "baz"], "\nfoo\n\nbar\r\n\r\nbaz".each_line(remove_empty: true, chomp: false)
+  it_iterates "#each_line(remove_empty: true)", [] of String, "\n\n\n".each_line(remove_empty: true)
+  it_iterates "#each_line(remove_empty: true)", [] of String, ("\n" * 100_000).each_line(remove_empty: true)
 
   it_iterates "#each_codepoint", [97, 98, 9731], "ab☃".each_codepoint
 
@@ -2857,6 +2917,9 @@ describe "String" do
       "h".compare("zzz", case_insensitive: true).should eq(-1)
       "ä".compare("äA", case_insensitive: true).should eq(-1)
       "äÄ".compare("äÄ", case_insensitive: true).should eq(0)
+      "".compare("äbc", case_insensitive: true).should eq(-1)
+      "äbc".compare("", case_insensitive: true).should eq(1)
+      "".compare("", case_insensitive: true).should eq(0)
       "heIIo".compare("heııo", case_insensitive: true, options: Unicode::CaseOptions::Turkic).should eq(0)
       "".compare("abc", case_insensitive: true).should eq(-1)
       "abc".compare("", case_insensitive: true).should eq(1)
@@ -2865,13 +2928,25 @@ describe "String" do
 
     it "compares case-insensitive, multiple chars after case conversion (#4513)" do
       "ﬄ".compare("ffl", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
+      "ﬄﬄﬄ".compare("fflfflffl", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
       "FFL".compare("ﬄ", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
+      "ﬄ".compare("FFL", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
+      "Fﬀﬀﬀ".compare("ﬀﬀﬀF", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
+      "FFFL".compare("Fﬄ", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
+      "Fﬄ".compare("FFFL", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
       "sß".compare("ßs", case_insensitive: true, options: Unicode::CaseOptions::Fold).should eq(0)
     end
 
+    it "treats invalid code units as replacement char in an non-optimizable string" do
+      "ö\xC0".compare("ö\xE0", case_insensitive: true).should eq(-1)
+      "ö\xE0".compare("ö\xC0", case_insensitive: true).should eq(1)
+      "ö\xC0".compare("öa", case_insensitive: true).should eq(1)
+      "öa".compare("ö\xC0", case_insensitive: true).should eq(-1)
+    end
+
     it "treats invalid code units as replacement char in an otherwise ascii string" do
-      "\xC0".compare("\xE0", case_insensitive: true).should eq(0)
-      "\xE0".compare("\xC0", case_insensitive: true).should eq(0)
+      "\xC0".compare("\xE0", case_insensitive: true).should eq(-1)
+      "\xE0".compare("\xC0", case_insensitive: true).should eq(1)
       "\xC0".compare("a", case_insensitive: true).should eq(1)
       "a".compare("\xC0", case_insensitive: true).should eq(-1)
     end
@@ -2934,6 +3009,39 @@ describe "String" do
           "Hello".encode("FOO", invalid: :skip)
         end
       end
+
+      {% unless flag?(:use_libiconv) || flag?(:use_iconv) %}
+        it "names the flag that brings iconv back for an encoding outside the built-in set" do
+          expect_raises ArgumentError, "Invalid encoding: UTF-7 (the built-in engine knows" do
+            "Hello".encode("UTF-7")
+          end
+          expect_raises ArgumentError, "build with -Duse_libiconv or -Duse_iconv for others" do
+            String.new(Bytes[0x2B], "EBCDIC-US")
+          end
+        end
+
+        it "reads iconv names with their iconv meaning, not the web's" do
+          String.new(Bytes[0x80], "ISO-8859-1").should eq("\u0080")
+          String.new(Bytes[0x80], "windows-1252").should eq("€")
+          "A".encode("UTF-16").should eq(Bytes[0xFF, 0xFE, 0x41, 0x00])
+          String.new(Bytes[0xFE, 0xFF, 0x00, 0x41], "UTF-16").should eq("A")
+          "A".encode("UCS-2").should eq(Bytes[0x41, 0x00])
+          expect_raises ArgumentError, "Invalid multibyte sequence" do
+            String.new(Bytes[0x80], "US-ASCII")
+          end
+        end
+
+        it "decodes every WHATWG CJK encoding" do
+          String.new(Bytes[0x82, 0xA0], "Shift_JIS").should eq("あ")
+          String.new(Bytes[0xA4, 0xA2], "EUC-JP").should eq("あ")
+          String.new(Bytes[0x1B, 0x24, 0x42, 0x24, 0x22, 0x1B, 0x28, 0x42], "ISO-2022-JP").should eq("あ")
+          String.new(Bytes[0xB0, 0xA1], "EUC-KR").should eq("가")
+          String.new(Bytes[0xD6, 0xD0], "GBK").should eq("中")
+          String.new(Bytes[0x81, 0x30, 0x81, 0x30], "GB18030").should eq("\u0080")
+          String.new(Bytes[0xA4, 0xA4], "Big5").should eq("中")
+          "あ".encode("ISO-2022-JP").should eq(Bytes[0x1B, 0x24, 0x42, 0x24, 0x22, 0x1B, 0x28, 0x42])
+        end
+      {% end %}
 
       it "raises if illegal byte sequence" do
         expect_raises ArgumentError, "Invalid multibyte sequence" do
@@ -3075,6 +3183,25 @@ describe "String" do
       {% for bytes in INVALID_UTF8_BYTE_SEQUENCES %}
         String.new(Bytes{{ bytes }}).valid_encoding?.should be_false
       {% end %}
+    end
+
+    it "valid_encoding? gives the same answer on every body the processor runs" do
+      padding = "a" * 70
+      list_of_samples = [] of Bytes
+      {% for bytes in VALID_UTF8_BYTE_SEQUENCES.keys + INVALID_UTF8_BYTE_SEQUENCES %}
+        list_of_samples << Bytes{{ bytes }}
+        # Past the 64-byte unrolled loop, so both of its loops see the sequence.
+        list_of_samples << (padding.to_slice + Bytes{{ bytes }})
+        list_of_samples << (Bytes{{ bytes }} + padding.to_slice)
+      {% end %}
+
+      list_of_samples.each do |bytes|
+        expected = Unicode.valid_with_baseline?(bytes)
+        Unicode.valid?(bytes).should eq(expected)
+        {% if flag?(:x86_64) %}
+          Unicode.valid_with_bmi2?(bytes).should eq(expected) if Unicode::UTF8Validation::HAS_BMI2
+        {% end %}
+      end
     end
 
     it "scrubs" do

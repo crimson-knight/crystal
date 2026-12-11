@@ -1,12 +1,7 @@
 require "socket"
-require "../client"
 require "../headers"
 require "base64"
-{% if flag?(:without_openssl) %}
-  require "crystal/digest/sha1"
-{% else %}
-  require "openssl/sha1"
-{% end %}
+require "crystal/digest/sha1"
 require "uri"
 
 # :nodoc:
@@ -38,12 +33,16 @@ class HTTP::WebSocket::Protocol
     size : Int32,
     final : Bool
 
-  def initialize(@io : IO, masked = false, @sync_close = true)
+  getter protocol : String?
+
+  def initialize(@io : IO, masked = false, @sync_close = true, @protocol : String? = nil)
     @header = uninitialized UInt8[2]
     @mask = uninitialized UInt8[4]
     @mask_offset = 0
     @opcode = Opcode::CONTINUATION
     @remaining = 0_u64
+
+    # If true, outgoing data is masked and incoming data is unmasked.
     @masked = !!masked
   end
 
@@ -186,8 +185,19 @@ class HTTP::WebSocket::Protocol
     opcode = read_opcode
     @remaining = read_size
 
-    # Read mask, if needed
-    if masked?
+    header_masked = (@header[1] & 0x80_u8) != 0_u8
+
+    if @masked
+      if header_masked
+        close :ProtocolError
+        raise "Protocol error: expected unmasked frame"
+      end
+    else
+      if !header_masked
+        close :ProtocolError
+        raise "Protocol error: expected masked frame"
+      end
+
       @io.read_fully(@mask.to_slice)
       @mask_offset = 0
     end
@@ -230,7 +240,7 @@ class HTTP::WebSocket::Protocol
   private def read_payload(buffer)
     count = Math.min(@remaining, buffer.size)
     @io.read_fully(buffer[0, count])
-    if masked?
+    unless @masked
       count.times do |i|
         buffer[i] ^= @mask[@mask_offset & 0b11] # x & 0b11 == x % 4
         @mask_offset += 1
@@ -245,10 +255,6 @@ class HTTP::WebSocket::Protocol
 
   private def final?
     (@header[0] & 0x80_u8) != 0_u8
-  end
-
-  private def masked?
-    (@header[1] & 0x80_u8) != 0_u8
   end
 
   def ping(message = nil)
@@ -295,77 +301,9 @@ class HTTP::WebSocket::Protocol
     close(CloseCode.new(code), message)
   end
 
-  def self.new(host : String, path : String, port : Int32? = nil, tls : HTTP::Client::TLSContext = nil, headers : HTTP::Headers = HTTP::Headers.new) : self
-    {% if flag?(:without_openssl) %}
-      if tls
-        raise "WebSocket TLS is disabled because `-D without_openssl` was passed at compile time"
-      end
-    {% end %}
-
-    port ||= tls ? 443 : 80
-
-    socket = TCPSocket.new(host, port)
-    begin
-      {% if !flag?(:without_openssl) %}
-        if tls
-          if tls.is_a?(Bool) # true, but we want to get rid of the union
-            context = OpenSSL::SSL::Context::Client.new
-          else
-            context = tls
-          end
-          socket = OpenSSL::SSL::Socket::Client.new(socket, context: context, sync_close: true, hostname: host)
-        end
-      {% end %}
-
-      random_key = Base64.strict_encode(StaticArray(UInt8, 16).new { rand(256).to_u8 })
-
-      headers["Host"] = "#{host}:#{port}"
-      headers["Connection"] = "Upgrade"
-      headers["Upgrade"] = "websocket"
-      headers["Sec-WebSocket-Version"] = VERSION
-      headers["Sec-WebSocket-Key"] = random_key
-
-      path = "/" if path.empty?
-      handshake = HTTP::Request.new("GET", path, headers)
-      handshake.to_io(socket)
-      socket.flush
-
-      handshake_response = HTTP::Client::Response.from_io(socket, ignore_body: true)
-      unless handshake_response.status.switching_protocols?
-        raise Socket::Error.new("Handshake got denied. Status code was #{handshake_response.status.code}.")
-      end
-
-      challenge_response = Protocol.key_challenge(random_key)
-      unless handshake_response.headers["Sec-WebSocket-Accept"]? == challenge_response
-        raise Socket::Error.new("Handshake got denied. Server did not verify WebSocket challenge.")
-      end
-    rescue exc
-      socket.close
-      raise exc
-    end
-
-    new(socket, masked: true)
-  end
-
-  def self.new(uri : URI | String, headers : HTTP::Headers = HTTP::Headers.new) : self
-    uri = URI.parse(uri) if uri.is_a?(String)
-
-    if (host = uri.hostname) && (path = uri.request_target)
-      tls = uri.scheme.in?("https", "wss")
-      if (user = uri.user) && (password = uri.password)
-        headers["Authorization"] ||= "Basic #{Base64.strict_encode("#{user}:#{password}")}"
-      end
-      return new(host, path, uri.port, tls, headers)
-    end
-
-    raise ArgumentError.new("No host or path specified which are required.")
-  end
-
+  # The handshake hash (RFC 6455, section 1.3) uses the standard library's own
+  # SHA-1, so a WebSocket server or client links no OpenSSL for it.
   def self.key_challenge(key : String) : String
-    {% if flag?(:without_openssl) %}
-      ::Crystal::Digest::SHA1.base64digest(key + GUID)
-    {% else %}
-      Base64.strict_encode(OpenSSL::SHA1.hash(key + GUID))
-    {% end %}
+    ::Crystal::Digest::SHA1.base64digest(key + GUID)
   end
 end

@@ -1,3 +1,20 @@
+module LLVM
+  # Tells the garbage collector that *object*, which has just disposed what
+  # it owned, needs no finalizer anymore.
+  #
+  # The collector counts the objects that wait for a finalizer, and once any
+  # has run it collects every time 500 more are waiting, however little was
+  # allocated. A compiler that creates and disposes thousands of contexts
+  # during IR generation would otherwise run full collections at that rate.
+  #
+  # :nodoc:
+  def self.forget_finalizer(object : Reference) : Nil
+    {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      LibGC.register_finalizer_ignore_self(object.as(Void*), nil, nil, nil, nil)
+    {% end %}
+  end
+end
+
 class LLVM::Context
   def self.new(*, dispose_on_finalize : Bool = true)
     new(LibLLVM.create_context, dispose_on_finalize)
@@ -6,6 +23,14 @@ class LLVM::Context
   def initialize(@unwrap : LibLLVM::ContextRef, @dispose_on_finalize = true)
     @disposed = false
     @builders = [] of LLVM::Builder
+  end
+
+  # Whether values that are not global (instructions, arguments, basic
+  # blocks) keep the names they are given. Set it before the context gets
+  # its first value.
+  def discard_value_names=(discard : Bool) : Bool
+    LibLLVM.context_set_discard_value_names(self, discard ? 1 : 0)
+    discard
   end
 
   def new_module(name : String) : Module
@@ -21,6 +46,10 @@ class LLVM::Context
 
   def void : Type
     Type.new LibLLVM.void_type_in_context(self)
+  end
+
+  def token : Type
+    Type.new LibLLVM.token_type_in_context(self)
   end
 
   def int1 : Type
@@ -133,6 +162,7 @@ class LLVM::Context
 
   def parse_ir(buf : MemoryBuffer)
     ret = LibLLVM.parse_ir_in_context(self, buf, out mod, out msg)
+    buf.transfer_ownership_to_llvm
     if ret != 0 && msg
       raise LLVM.string_and_dispose(msg)
     end
@@ -147,7 +177,13 @@ class LLVM::Context
     @unwrap
   end
 
-  def finalize
+  # Disposes this context together with its modules and builders, unless
+  # the context was created with `dispose_on_finalize: false` (it is owned
+  # elsewhere). Nothing created in this context may be used afterwards.
+  #
+  # Calling this releases LLVM's memory right away instead of when the
+  # garbage collector finalizes the context.
+  def dispose : Nil
     return unless @dispose_on_finalize
     return if @disposed
     @disposed = true
@@ -155,6 +191,11 @@ class LLVM::Context
     @builders.each &.dispose
 
     LibLLVM.dispose_context(self)
+    LLVM.forget_finalizer(self)
+  end
+
+  def finalize
+    dispose
   end
 
   # The next lines are for ease debugging when a types/values

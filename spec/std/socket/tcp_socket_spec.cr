@@ -38,11 +38,51 @@ describe TCPSocket, tags: "network" do
             TCPSocket.new(address, port)
           end
         end
+
+        it "raises when connection is refused with a connect timeout" do
+          port = unused_local_tcp_port
+
+          error = expect_raises(Socket::ConnectError, "Error connecting to '#{address}:#{port}'") do
+            TCPSocket.new(address, port, connect_timeout: 5.seconds)
+          end
+          {% unless flag?(:win32) %}
+            error.os_error.should eq(Errno::ECONNREFUSED)
+          {% end %}
+        end
+
+        it "raises ECONNREFUSED from Socket#connect when connection is refused" do
+          port = unused_local_tcp_port
+
+          socket = Socket.tcp(family)
+          begin
+            error = expect_raises(Socket::ConnectError) do
+              socket.connect(Socket::IPAddress.new(address, port))
+            end
+            {% unless flag?(:win32) %}
+              error.os_error.should eq(Errno::ECONNREFUSED)
+            {% end %}
+          ensure
+            socket.close
+          end
+        end
       {% end %}
 
       it "raises when port is negative" do
         error = expect_raises(Socket::Addrinfo::Error) do
           TCPSocket.new(address, -12)
+        end
+        error.os_error.should eq({% if flag?(:win32) %}
+          WinError::WSATYPE_NOT_FOUND
+        {% elsif (flag?(:linux) && !flag?(:android)) || flag?(:openbsd) %}
+          Errno.new(LibC::EAI_SERVICE)
+        {% else %}
+          Errno.new(LibC::EAI_NONAME)
+        {% end %})
+      end
+
+      it "raises when port is out of range" do
+        error = expect_raises(Socket::Addrinfo::Error) do
+          TCPSocket.new(address, UInt16::MAX.to_i + 1)
         end
         error.os_error.should eq({% if flag?(:win32) %}
           WinError::WSATYPE_NOT_FOUND
@@ -85,6 +125,8 @@ describe TCPSocket, tags: "network" do
           [WinError::WSAHOST_NOT_FOUND, WinError::WSATRY_AGAIN].should contain err.os_error
         {% elsif flag?(:android) || flag?(:netbsd) || flag?(:openbsd) %}
           err.os_error.should eq(Errno.new(LibC::EAI_NODATA))
+        {% elsif flag?(:freebsd) %}
+          err.os_error.should eq(Errno.new(LibC::EAI_ADDRFAMILY))
         {% else %}
           [Errno.new(LibC::EAI_NONAME), Errno.new(LibC::EAI_NODATA), Errno.new(LibC::EAI_AGAIN)].should contain err.os_error
         {% end %}
@@ -99,6 +141,8 @@ describe TCPSocket, tags: "network" do
           [WinError::WSAHOST_NOT_FOUND, WinError::WSATRY_AGAIN].should contain err.os_error
         {% elsif flag?(:android) || flag?(:netbsd) || flag?(:openbsd) %}
           err.os_error.should eq(Errno.new(LibC::EAI_NODATA))
+        {% elsif flag?(:freebsd) %}
+          err.os_error.should eq(Errno.new(LibC::EAI_ADDRFAMILY))
         {% else %}
           [Errno.new(LibC::EAI_NONAME), Errno.new(LibC::EAI_NODATA), Errno.new(LibC::EAI_AGAIN)].should contain err.os_error
         {% end %}

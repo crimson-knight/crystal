@@ -229,6 +229,12 @@ module Crystal
       self
     end
 
+    # The virtual type of this type, if it can have one and one was ever
+    # asked for.
+    def existing_virtual_type : VirtualType?
+      nil
+    end
+
     def instance_type
       self
     end
@@ -736,6 +742,10 @@ module Crystal
         # In the case of an abstract struct we want to consider the union type
         # of all subtypes (if it's not abstract it's concrete and this will return self)
         virtual_type.remove_indirection
+      elsif void?
+        # Treat `Void` like `UInt8` so that methods like `Pointer(Void).malloc`
+        # behave like `Pointer(UInt8).malloc`
+        @program.uint8
       else
         devirtualize
       end
@@ -899,6 +909,16 @@ module Crystal
     def lookup_def_instance(key)
       def_instances[key]?
     end
+
+    # `#def_instances`, or `nil` when it was never created.
+    def def_instances? : Hash(DefInstanceKey, Def)?
+      @def_instances
+    end
+
+    # Forgets the typed def kept under *key*.
+    def delete_def_instance(key : DefInstanceKey) : Nil
+      @def_instances.try &.delete(key)
+    end
   end
 
   # Base type for all module-like types (modules, classes, structs, enums).
@@ -1003,6 +1023,11 @@ module Crystal
       unless parents.includes?(mod)
         parents.insert 0, mod
         mod.add_including_type(self)
+        if self.is_a?(GenericType)
+          # There might be existing instantiations of this generic type and
+          # we need to make sure they include the module, too (#8771).
+          self.backfill_including_type(mod)
+        end
       end
     end
 
@@ -1063,6 +1088,12 @@ module Crystal
 
     def notify_subclass_added
       @subclass_observers.try &.dup.each &.on_new_subclass
+    end
+
+    # Forgets the calls waiting for new subclasses (see
+    # `Program#release_semantic_only_data`).
+    def release_subclass_observers : Nil
+      @subclass_observers = nil
     end
   end
 
@@ -1299,6 +1330,11 @@ module Crystal
       @virtual_type ||= VirtualType.new(program, self)
     end
 
+    # The virtual type of this type, if one was ever asked for.
+    def existing_virtual_type : VirtualType?
+      @virtual_type
+    end
+
     def class?
       true
     end
@@ -1436,6 +1472,24 @@ module Crystal
     # :ditto:
     def subset_of?(other_type : FloatType) : Bool
       kind.f32? && other_type.kind.f64?
+    end
+  end
+
+  # A fixed-width SIMD vector: *lane_count* lanes of *element_type* held as one
+  # value, lowered to an LLVM vector (`Float32x4` is `<4 x float>`, `Int32x4` is
+  # `<4 x i32>`). Its operations are the `:simd` primitive.
+  class SimdVectorType < PrimitiveType
+    getter element_type : IntegerType | FloatType
+    getter lane_count : Int32
+
+    def initialize(program, namespace, name, superclass, @element_type : IntegerType | FloatType, @lane_count : Int32)
+      super(program, namespace, name, superclass, element_type.bytes * lane_count)
+    end
+
+    # The error for a declaration that would pass this vector across the C
+    # boundary by value (see `Type#allowed_in_lib?`).
+    def by_value_across_c_boundary_message : String
+      "#{self} cannot cross the C boundary by value: no SIMD vector type may be a parameter or return type of a lib fun or an exported fun, a lib struct or union field, an extern struct field, a lib typedef or variable, or a callback argument or return type, because the C ABI lowering has no rule for vector values. Pass a Pointer(#{self}) instead."
     end
   end
 
@@ -1579,6 +1633,18 @@ module Crystal
       end
     end
 
+    def backfill_including_type(mod : GenericModuleInstanceType)
+      each_instantiated_type do |instance|
+        mod.replace_type_parameters(instance).add_including_type(instance)
+      end
+    end
+
+    def backfill_including_type(mod)
+      each_instantiated_type do |instance|
+        mod.add_including_type(instance)
+      end
+    end
+
     # Returns a TypeParameter relative to this type
     def type_parameter(name) : TypeParameter
       type_parameters = @type_parameters ||= {} of String => TypeParameter
@@ -1618,6 +1684,7 @@ module Crystal
 
       instance = self.new_generic_instance(program, self, instance_type_vars)
       generic_types[type_vars] = instance
+      program.generic_instance_count += 1
 
       if instance.is_a?(GenericClassInstanceType) && !instance.superclass
         instance.superclass = instantiated_generic_superclass(instance)
@@ -1986,10 +2053,31 @@ module Crystal
       generic_type.class_var_owner
     end
 
+    # The parents of the generic type with this instance's type arguments in
+    # place. Type lookups ask for them constantly, and working them out
+    # allocates, so the answer is kept. The generic type's parents only ever
+    # grow (an `include` or a superclass adds one): the answer is worked out
+    # again when their number changes. Callers must not change the array.
+    @parents : Array(Type)?
+    @generic_parents : Array(Type)?
+    @generic_parents_size = 0
+
     def parents
-      generic_type.parents.try &.map do |parent|
-        parent.replace_type_parameters(self)
+      generic_parents = generic_type.parents
+      return nil unless generic_parents
+
+      parents = @parents
+      if parents && @generic_parents.same?(generic_parents) && @generic_parents_size == generic_parents.size
+        return parents
       end
+
+      size = generic_parents.size
+      parents = generic_parents.map do |parent|
+        parent.replace_type_parameters(self).as(Type)
+      end
+      @generic_parents = generic_parents
+      @generic_parents_size = size
+      @parents = parents
     end
 
     def replace_type_parameters(instance)
@@ -2161,6 +2249,11 @@ module Crystal
 
     def virtual_type!
       @virtual_type ||= VirtualType.new(program, self)
+    end
+
+    # The virtual type of this type, if one was ever asked for.
+    def existing_virtual_type : VirtualType?
+      @virtual_type
     end
 
     delegate depth, defs, superclass, macros, abstract?, struct?,
@@ -2349,6 +2442,7 @@ module Crystal
 
       instance = ProcInstanceType.new(program, types, return_type)
       generic_types[type_vars] = instance
+      program.generic_instance_count += 1
       instance.after_initialize
       instance
     end
@@ -2427,6 +2521,7 @@ module Crystal
       end
       instance = TupleInstanceType.new(program, types)
       generic_types[type_vars] = instance
+      program.generic_instance_count += 1
       instance.after_initialize
       instance
     end
@@ -2626,7 +2721,7 @@ module Crystal
 
     def replace_type_parameters(instance)
       new_entries = entries.map do |entry|
-        NamedArgumentType.new(entry.name, entry.type.replace_type_parameters(instance))
+        NamedArgumentType.new(entry.name, entry.type.replace_type_parameters(instance), entry.loc)
       end
       program.named_tuple_of(new_entries)
     end
@@ -2662,7 +2757,10 @@ module Crystal
 
     def new_generic_instance(program, generic_type, type_vars)
       type_param = self.type_vars.first
-      t = type_vars[type_param].type
+      # A class that has subclasses arrives as its virtual type (`Foo+`). The
+      # storage is laid out for the class that was written, which is the one
+      # `Foo.unsafe_construct` builds in it.
+      t = type_vars[type_param].type.devirtualize
 
       unless t.is_a?(TypeParameter) || (t.class? && !t.struct?)
         raise TypeException.new "Can't instantiate ReferenceStorage(#{type_param}) with #{type_param} = #{t} (#{type_param} must be a reference type)"
@@ -2845,10 +2943,15 @@ module Crystal
 
       add_def Def.new("value", [] of Arg, Primitive.new("enum_value", @base_type))
       metaclass.as(ModuleType).add_def Def.new("new", [Arg.new("value", restriction: Path.global(@base_type.to_s))], Primitive.new("enum_new", self))
+      program.enum.add_subclass self
     end
 
     def parents
       @parents ||= [program.enum] of Type
+    end
+
+    def superclass
+      program.enum
     end
 
     def add_constant(name, value)
@@ -3320,6 +3423,12 @@ module Crystal
   # saved under a type types like any other type.
   class Const < NamedType
     property value : ASTNode
+
+    # Type restriction declared with `FOO : Int64 = 123` syntax. The value's
+    # inferred type must conform to this and number/symbol literals autocast
+    # to it.
+    property declared_type : ASTNode?
+
     property fake_def : Def?
     property? used = false
     property? visited = false

@@ -1,4 +1,6 @@
 class LLVM::TargetMachine
+  @disposed = false
+
   def initialize(@unwrap : LibLLVM::TargetMachineRef)
   end
 
@@ -24,6 +26,13 @@ class LLVM::TargetMachine
     LLVM.string_and_dispose(cpu_c)
   end
 
+  # The comma-separated feature list this machine was created with (`--mattr`
+  # and the features a target always enables), without the CPU's own.
+  def feature_string : String
+    features_c = LibLLVM.get_target_machine_feature_string(self)
+    LLVM.string_and_dispose(features_c)
+  end
+
   def emit_obj_to_file(llvm_mod, filename)
     emit_to_file llvm_mod, filename, LLVM::CodeGenFileType::ObjectFile
   end
@@ -35,6 +44,10 @@ class LLVM::TargetMachine
   def enable_global_isel=(enable : Bool)
     {{ LibLLVM::IS_LT_180 ? LibLLVMExt : LibLLVM }}.set_target_machine_global_isel(self, enable ? 1 : 0)
     enable
+  end
+
+  def enable_wasm_eh
+    LibLLVMExt.set_wasm_exception_handling(self)
   end
 
   private def emit_to_file(llvm_mod, filename, type)
@@ -72,7 +85,18 @@ class LLVM::TargetMachine
     @unwrap
   end
 
-  def finalize
+  # Disposes this target machine. It may not be used afterwards.
+  #
+  # Calling this releases LLVM's memory right away instead of when the
+  # garbage collector finalizes the target machine.
+  def dispose : Nil
+    return if @disposed
+    @disposed = true
+
     LibLLVM.dispose_target_machine(@unwrap)
+  end
+
+  def finalize
+    dispose
   end
 end

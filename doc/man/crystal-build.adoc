@@ -6,102 +6,199 @@
 :man source: crystal {crystal_version}
 
 == Name
+
 crystal-build - Compile a Crystal program
 
 == Synopsis
+
 *crystal build* [options] [programfile] [--] [arguments]
 
 == Options
 
 *--cross-compile*::
-Generate an object file for cross compilation and prints the command to build the executable.	The object file should be copied
-to the target system and the printed command should be executed
-there. This flag mainly exists for porting the compiler to new
-platforms, where possible run the compiler on the target platform
-directly.
+  Generate an object file for cross compilation and prints the command to build
+  the executable. The object file should be copied to the target system and the
+  printed command should be executed there. This flag mainly exists for porting
+  the compiler to new platforms, where possible run the compiler on the target
+  platform directly.
 *-d*, *--debug*::
-Generate the output with symbolic debug symbols.  These are read
-when debugging the built program with tools like lldb, gdb, valgrind etc. and provide mappings to the original source code for
-those tools.
+  Generate the output with symbolic debug symbols.  These are read when
+  debugging the built program with tools like lldb, gdb, valgrind etc. and
+  provide mappings to the original source code for those tools.
 *--no-debug*::
-Generate the output without any symbolic debug symbols.
+  Generate the output without any symbolic debug symbols.
+*--dsymutil*::
+  On macOS, run dsymutil after linking a program that has debug information
+  (every build without *--no-debug*). It writes _output_.dwarf next to the
+  program; exception backtraces read file and line numbers from it. This is the
+  default for optimized builds (*--release*, *-O1* and above). Unoptimized
+  builds skip it, which saves about 0.2 seconds a build, and their backtraces
+  show addresses and method names without file and line numbers. Tools such as
+  lldb still find the debug information in the compiler cache. *crystal run*,
+  *crystal spec*, *crystal eval*, *crystal play* and *crystal watch --run* run
+  dsymutil by default.
+*--wasm-names*::
+  For a wasm32 target, keep the function names (the WebAssembly `name`
+  section) through Binaryen, so a profiler such as V8's names each function.
+  DWARF is stripped first, so the module is optimized as it is without the
+  option. Builds without it are unchanged.
+*--no-dsymutil*::
+  On macOS, skip dsymutil after linking, also for optimized builds.
 *-D* _FLAG_, *--define* _FLAG_::
-Define a compile-time flag. This is useful to conditionally define types, methods, or commands based on flags available at compile time. The default flags are from the target triple given
-with *--target-triple*  or the hosts default, if none is given.
+  Define a compile-time flag. This is useful to conditionally define types,
+  methods, or commands based on flags available at compile time. The default
+  flags are from the target triple given with *--target-triple*  or the hosts
+  default, if none is given.
 *--emit* [asm|llvm-bc|llvm-ir|obj]::
-Comma separated list of types of output for the compiler to emit.
-You can use this to see the generated LLVM IR, LLVM bitcode, assembly, and object files.
+  Comma separated list of types of output for the compiler to emit.  You can use
+  this to see the generated LLVM IR, LLVM bitcode, assembly, and object files.
 *--x86-asm-syntax* [att|intel]::
-Select the assembly dialect for *--emit=asm*. The default is `att`, which stands
-for the AT&T syntax supported by tools like the GNU Assembler. `intel` selects
-the Intel syntax which is preferred for Windows tools.
+  Select the assembly dialect for *--emit=asm*. The default is `att`, which
+  stands for the AT&T syntax supported by tools like the GNU Assembler. `intel`
+  selects the Intel syntax which is preferred for Windows tools.
 *--frame-pointers* [auto|always|non-leaf]::
-Control the preservation of frame pointers. The default value,
-`--frame-pointers=auto`, will preserve frame pointers on debug
-builds and try to omit them on release builds (certain platforms
-require them to stay enabled). `--frame-pointers=always` will always preserve them, and non-leaf will only force their preservation on non-leaf functions.
+  Control the preservation of frame pointers. The default value,
+  `--frame-pointers=auto`, will preserve frame pointers on debug builds and try
+  to omit them on release builds (certain platforms require them to stay
+  enabled). `--frame-pointers=always` will always preserve them, and non-leaf
+  will only force their preservation on non-leaf functions.
 *-f* text|json, *--format* text|json::
-Format of output. Defaults to text. The json format can be used
-to get a more parser-friendly output.
+  Format of output. Defaults to text. The json format can be used to get a more
+  parser-friendly output.
 *--error-trace*::
-Show full error trace. Disabled by default, as the full trace
-usually makes error messages less readable and may not always deliver
-relevant information.
-*--ll*:: 	 Dump LLVM assembly file to output directory.
+  Show full error trace. Disabled by default, as the full trace usually makes
+  error messages less readable and may not always deliver relevant information.
+*--ll*::
+  Dump LLVM assembly file to output directory.
 *--link-flags* _FLAGS_::
-Pass additional flags to the linker. Though you can specify those
-flags on the source code, this is useful for passing environment
-specific information directly to the linker, like non-standard
-library paths or names. For more information on specifying linker
-flags on source, you can read the "C bindings" section of the
-documentation available on the official web site.
+  Pass additional flags to the linker. Though you can specify those flags on the
+  source code, this is useful for passing environment specific information
+  directly to the linker, like non-standard library paths or names. For more
+  information on specifying linker flags on source, you can read the "C
+  bindings" section of the documentation available on the official web site.
 *--mcpu* _CPU_::
-Specify a specific CPU to generate code for. This will pass a
--mcpu flag to LLVM, and is only intended to be used for cross-
-compilation. For a list of available CPUs, pass --mcpu help
-when building any Crystal source code.  Passing --mcpu native
-will pass the host CPU name to tune performance for the host.
-*--mattr* _CPU_::
-Override or control specific attributes of the target, such as
-whether SIMD operations are enabled or not. The default set of
-attributes is set by the current CPU. This will pass a -mattr
-flag to LLVM, and is only intended to be used for cross-compilation. For a list of available attributes, invoke "llvm-as <
-/dev/null | llc -march=xyz -mattr=help".
+  Specify the CPU to generate code for. This passes a `-mcpu` flag to LLVM.
+  Without it, code is generated for the target's portable baseline, so the
+  program runs on every machine of its target family: `generic` (the x86-64
+  instruction set) for x86_64, `apple-m1` for AArch64 macOS, and `generic`
+  (Armv8.0-A) for other AArch64 targets. The standard library still picks
+  faster code paths (for example AVX2, SHA or BMI2 instructions) at run time on
+  processors that have them. Passing `--mcpu native` generates code for the
+  CPU of the machine running the compiler; such a program may stop with an
+  illegal instruction on an older processor, so use it only for programs that
+  run where they are built. For a list of available CPUs, pass `--mcpu help`
+  when building any Crystal source code.
+*--mattr* _FEATURES_::
+  Enable or disable specific attributes of the target, such as SIMD
+  instructions, on top of those of the CPU chosen by `--mcpu` (or of the
+  baseline). This passes a `-mattr` flag to LLVM. For a list of available
+  attributes, invoke `llvm-as < /dev/null | llc -march=xyz -mattr=help`.
 *--mcmodel* default|kernel|tiny|small|medium|large::
-Specifies a specific code model to generate code for. This will
-pass a --code-model flag to LLVM.
+  Specifies a specific code model to generate code for. This will pass a
+  `--code-model` flag to LLVM.
 *--no-color*::
-Disable colored output.
+  Disable colored output.
 *--no-codegen*::
-Don't do code generation, just parse the file.
+  Don't do code generation, just parse the file.
 *-o* _FILE_, *--output* _FILE_::
-Specify output path. If a directory, the filename is derived from the first source file (default: current directory)
+  Specify output path. If a directory, the filename is derived from the first
+  source file (default:   current directory)
 *--prelude*::
-Specify prelude to use. The default one initializes the garbage
-collector. You can also use --prelude=empty to use no preludes.
-This can be useful for checking code generation for a specific
-source code file.
-*-O* _LEVEL_::  Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for
-details.
+  Specify prelude to use. The default one initializes the garbage collector. You
+  can also use `--prelude=empty` to use no preludes.  This can be useful for
+  checking code generation for a specific source code file.
+*-O* _LEVEL_::
+  Optimization mode: 0 (default), 1, 2, 3. See *OPTIMIZATIONS* for details.
 *--release*::
-Compile in release mode. Equivalent to *-O3 --single-module*
+  Compile in release mode. Equivalent to *-O3 --single-module*
+*--release-units* _NUM_::
+  Emit an optimized single-module build as _NUM_ object files in parallel,
+  and with release partitions split it into _NUM_ partitions. By default
+  the count follows the cores the compiler may use: 8, or 16 with 16 or
+  more fast cores, where 16 leave one core of every eight free for the
+  rest of the machine and the thread limit (*--threads*) is at least 16.
+  The cores are counted as follows. On macOS the fast cores are the
+  performance cores (*hw.perflevel0.logicalcpu*). On Linux the compiler
+  counts the logical CPUs its CPU affinity allows (*taskset*, *docker
+  --cpuset-cpus*), bounded by the CPU quota of its control group (*docker
+  --cpus*, a Kubernetes CPU limit: *cpu.max*, or the version 1
+  *cpu.cfs_quota_us* over *cpu.cfs_period_us*, rounded down); its fast
+  cores are the physical cores of the fastest kind (the performance cores
+  of an Intel hybrid processor from */sys/devices/cpu_core/cpus*, the cores
+  with the highest *cpu_capacity* on Arm big.LITTLE, every core otherwise),
+  with the hyperthreads of one core counted once, in proportion to the
+  CPUs the process may use. Where the system does not describe its cores,
+  every CPU the compiler may use counts as a fast core. *--stats* prints
+  the count and where it came from.
++
+*Reproducible builds:* the program a partitioned build produces depends on
+the count, because what is inlined across partitions does, so two machines
+with different defaults build different binaries from the same command
+line. A published build gives the count, so its sha256 is the same on
+every build host: the Makefile passes *--release-units 8* to a release
+build of the compiler (the count every published compiler used before the
+default followed the machine).
++
+Why only 8 and 16: the speed of the built program was measured on one
+program only, a server application, at 8, 10, 12, 14, 16, 20 and 24
+partitions. Built in 12 partitions it answered about 9% fewer requests
+per second than at the other counts, in two separate builds. The cause of
+that slowdown has not been found: a partition boundary that separates a
+hot caller from its callee is suspected, not proven. Other programs may
+have a slow count of their own.
+*--release-partitions*, *--no-release-partitions*::
+  A release build simplifies each function, splits the program into
+  *--release-units* partitions and optimizes them in
+  parallel; an edited build reuses the objects of the partitions it did
+  not change. This is the default. *--no-release-partitions* optimizes the
+  program as one module and splits it only for emission, which takes about
+  1.6 times as long.
+*--release-partition-workers* _NUM_::
+  Optimize at most _NUM_ release partitions at the same time. By default as
+  many run as fit in the memory budget (*--memory-budget*, or the memory
+  limit of a Linux container) or, without one, in three quarters of the
+  machine's memory, and at least one; never more than *--threads*.
+*--memory-budget* _SIZE_::
+  Fit the compilation in about _SIZE_ of memory, for example `4G` or `4096M`
+  (also *CRYSTAL_MEMORY_BUDGET*). Near the budget the garbage collector
+  collects more often, less LLVM IR stays in memory during code generation,
+  the object file workers share the budget, and a release build optimizes
+  fewer partitions at a time. Without it, on Linux, the memory limit of the
+  process's control group (the smallest *memory.max* or *memory.high* of its
+  group and the groups above it, or the version 1 *memory.limit_in_bytes*)
+  or its *ulimit -v* or *ulimit -d* is the budget, when it is below the
+  machine's memory; so a build in a container with a memory limit adapts
+  all of these without a flag.
 *-s*, *--stats*::
-Print statistics about the different compiler stages for the current build. Output time and used memory for each compiler process.
+  Print statistics about the different compiler stages for the current build.
+  Output time and used memory for each compiler process.
 *-p*, *--progress*::
-Print statistics about the progress for the current build.
+  Print statistics about the progress for the current build.
 *-t*, *--time*::
-Print statistics about the execution time.
+  Print statistics about the execution time.
 *--single-module*::
-Generate a single LLVM module.  By default, one LLVM module is
-created for each type in a program.  *--release* implies this option.
+  Generate a single LLVM module.  By default, one LLVM module is created for
+  each type in a program.  *--release* implies this option.
 *--threads* _NUM_::
-Maximum number of threads to use for code generation. The default
-is 8 threads.
+  Use at most _NUM_ threads (also *CRYSTAL_BUILD_THREADS*; *--threads*
+  takes precedence), in debug and release builds alike. _NUM_ is a whole
+  number of at least 1; anything else is a usage error. The limit caps
+  both the worker threads and the partitions: the compiler cuts its
+  scheduler's threads to _NUM_; at most _NUM_ LLVM modules, object files
+  or release partitions are built at the same time; and below 16 a release
+  build whose count follows the machine keeps 8 partitions instead of 16.
+  A count given with *--release-units* never changes with the limit, so a
+  limited build with a given count produces the same program as an
+  unlimited one. The garbage collector's marking threads are not counted.
+  The default is the CPUs the compiler may use (*CRYSTAL_WORKERS* when it
+  is set). Give a smaller number to run several builds at once or to keep
+  a machine free for other work.
 *--target* _TRIPLE_::
-Enable target triple; intended to use for cross-compilation. See
-llvm documentation for more information about target triple.
+  Enable target triple; intended to use for cross-compilation. See llvm
+  documentation for more information about target triple.
 *--verbose*::
-Display the commands executed by the system.
-*--static*::	 Create a statically linked executable.
+  Display the commands executed by the system.
+*--static*::
+  Create a statically linked executable.
 *--stdin-filename* _FILENAME_::
-Source file name to be read from STDIN.
+  Source file name to be read from STDIN.

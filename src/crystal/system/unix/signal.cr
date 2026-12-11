@@ -23,27 +23,23 @@ module Crystal::System::Signal
   @@handlers = {} of ::Signal => Handler
   @@sigset = Sigset.new
   class_property child_handler : Handler?
-  @@mutex = Mutex.new(:unchecked)
+  @@mutex = Sync::Mutex.new(:unchecked)
 
   def self.trap(signal, handler) : Nil
     @@mutex.synchronize do
       unless @@handlers[signal]?
         @@sigset << signal
-        {% if flag?(:interpreted) && Crystal::Interpreter.class.has_method?(:signal) %}
-          Crystal::Interpreter.signal(signal.value, 2)
-        {% else %}
-          action = LibC::Sigaction.new
+        action = LibC::Sigaction.new
 
-          # restart some interrupted syscalls (read, write, accept, ...) instead
-          # of returning EINTR:
-          action.sa_flags = LibC::SA_RESTART
+        # restart some interrupted syscalls (read, write, accept, ...) instead
+        # of returning EINTR:
+        action.sa_flags = LibC::SA_RESTART
 
-          action.sa_sigaction = LibC::SigactionHandlerT.new do |value, _, _|
-            FileDescriptor.write_fully(writer.fd, pointerof(value)) unless writer.closed?
-          end
-          LibC.sigemptyset(pointerof(action.@sa_mask))
-          LibC.sigaction(signal, pointerof(action), nil)
-        {% end %}
+        action.sa_sigaction = LibC::SigactionHandlerT.new do |value, _, _|
+          FileDescriptor.write_fully(writer.fd, pointerof(value)) unless writer.closed?
+        end
+        LibC.sigemptyset(pointerof(action.@sa_mask))
+        LibC.sigaction(signal, pointerof(action), nil)
       end
       @@handlers[signal] = handler
     end
@@ -73,16 +69,7 @@ module Crystal::System::Signal
     else
       @@mutex.synchronize do
         @@handlers.delete(signal)
-        {% if flag?(:interpreted) && Crystal::Interpreter.class.has_method?(:signal) %}
-          h = case handler
-              when LibC::SIG_DFL then 0
-              when LibC::SIG_IGN then 1
-              else                    2
-              end
-          Crystal::Interpreter.signal(signal.value, h)
-        {% else %}
-          LibC.signal(signal, handler)
-        {% end %}
+        LibC.signal(signal, handler)
         @@sigset.delete(signal)
       end
     end
@@ -116,6 +103,10 @@ module Crystal::System::Signal
 
   # Replaces the signal pipe so the child process won't share the file
   # descriptors of the parent process and send it received signals.
+  #
+  # The signal loop the parent started waits on the old pipe, which nothing
+  # wakes up any more, so a child that keeps running (rather than exec a new
+  # program) gets a loop of its own on the new pipe.
   def self.after_fork
     @@pipe.each do |pipe_io|
       Crystal::EventLoop.remove(pipe_io)
@@ -123,6 +114,7 @@ module Crystal::System::Signal
     end
   ensure
     @@pipe = IO.pipe(read_blocking: false, write_blocking: true)
+    start_loop if @@setup_default_handlers.get(:relaxed)
   end
 
   # Resets signal handlers to `SIG_DFL`. This avoids the child to receive
@@ -141,14 +133,10 @@ module Crystal::System::Signal
     ::Signal.each do |signal|
       next unless @@sigset.includes?(signal)
 
-      {% if flag?(:interpreted) && Crystal::Interpreter.class.has_method?(:signal) %}
-        Crystal::Interpreter.signal(signal.value, 0)
-      {% else %}
-        LibC.signal(signal, LibC::SIG_DFL)
-      {% end %}
+      LibC.signal(signal, LibC::SIG_DFL)
     end
   ensure
-    {% unless flag?(:preview_mt) %}
+    {% if flag?(:without_mt) %}
       @@pipe.each(&.file_descriptor_close)
     {% end %}
   end
@@ -161,13 +149,11 @@ module Crystal::System::Signal
     @@pipe[1]
   end
 
-  {% unless flag?(:interpreted) %}
-    # :nodoc:
-    def self.writer=(writer : IO::FileDescriptor)
-      @@pipe = {@@pipe[0], writer}
-      writer
-    end
-  {% end %}
+  # :nodoc:
+  def self.writer=(writer : IO::FileDescriptor)
+    @@pipe = {@@pipe[0], writer}
+    writer
+  end
 
   private def self.fatal(message : String)
     STDERR.puts("FATAL: #{message}, exiting")
@@ -219,14 +205,7 @@ module Crystal::System::Signal
     @@sigset.clear
     start_loop
 
-    {% if flag?(:interpreted) && Interpreter.class.has_method?(:signal_descriptor) %}
-      # replace the interpreter's writer pipe with the interpreted, so signals
-      # will be received by the interpreter, but handled by the interpreted
-      # signal loop
-      Crystal::Interpreter.signal_descriptor(@@pipe[1].fd)
-    {% else %}
-      ::Signal::PIPE.ignore
-    {% end %}
+    ::Signal::PIPE.ignore
 
     ::Signal::CHLD.reset
   end
@@ -234,9 +213,16 @@ module Crystal::System::Signal
   def self.setup_segfault_handler
     return if @@setup_segfault_handler.swap(true, :relaxed)
 
+    # Exception::CallStack::DWARF needs the stack to be around 9KB in dev mode
+    # to lookup the function name and file:line numbers from preloaded tables
+    # and indexes,  and around 4KB in release mode.
+    #
+    # To make sure we always have enough room, we allocate at least 16KB.
+    stack_size = LibC::SIGSTKSZ.clamp(16384..)
+
     altstack = LibC::StackT.new
-    altstack.ss_sp = LibC.malloc(LibC::SIGSTKSZ)
-    altstack.ss_size = LibC::SIGSTKSZ
+    altstack.ss_sp = LibC.malloc(stack_size)
+    altstack.ss_size = stack_size
     altstack.ss_flags = 0
     LibC.sigaltstack(pointerof(altstack), nil)
 
@@ -287,7 +273,7 @@ module Crystal::System::SignalChildHandler
 
   @@pending = {} of LibC::PidT => Int32
   @@waiting = {} of LibC::PidT => Channel(Int32)
-  @@mutex = Mutex.new(:unchecked)
+  @@mutex = Sync::Mutex.new(:unchecked)
 
   def self.wait(pid : LibC::PidT) : Channel(Int32)
     channel = Channel(Int32).new(1)
@@ -329,6 +315,8 @@ module Crystal::System::SignalChildHandler
     end
   end
 
+  # Clears the parent's child-process table in a forked child (used by the
+  # compiler's build server, `Crystal::InferReuse.fork_process`).
   def self.after_fork
     @@pending.clear
     @@waiting.each_value(&.close)

@@ -128,7 +128,15 @@ class Crystal::Def
     end
     expansion.original_name = original_name
 
-    if retain_body
+    simd_body = self.body
+    if simd_body.is_a?(Primitive) && simd_body.name == "simd" && !retain_body &&
+       named_args && args_size + named_args.size == args.size
+      # A SIMD primitive called with named arguments out of order keeps its
+      # primitive body instead of forwarding to itself, so a lane index stays
+      # the literal the caller wrote. The primitive takes its arguments back in
+      # declared order by name (`#simd_declared_parameter_names`).
+      expansion.body = simd_body.clone
+    elsif retain_body
       new_body = [] of ASTNode
       body = self.body.clone
 
@@ -227,5 +235,22 @@ class Crystal::Def
     end
 
     expansion
+  end
+
+  # The external names of this `:simd` primitive's parameters, in the order
+  # its declaration gives them. This def may be the expansion made for named
+  # arguments out of order (see `#expand_default_arguments`), whose parameters
+  # follow the call's order; the declaration is the primitive with the same
+  # name and the same parameter names.
+  def simd_declared_parameter_names : Array(String)
+    names = args.map(&.external_name)
+    return names if original_name == name
+
+    declaration = owner.lookup_defs(original_name).find do |candidate|
+      candidate_body = candidate.body
+      candidate_body.is_a?(Primitive) && candidate_body.name == "simd" &&
+        candidate.args.map(&.external_name).sort! == names.sort
+    end
+    declaration ? declaration.args.map(&.external_name) : names
   end
 end

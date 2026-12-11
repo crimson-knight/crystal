@@ -3,7 +3,7 @@ require "c/netdb"
 # On musl systems, librt is empty. The entire library is already included in libc.
 # On gnu systems, it's been integrated into `glibc` since 2.34 and it's not available
 # as a shared library.
-{% if flag?(:linux) && flag?(:gnu) && !flag?(:interpreted) && !flag?(:android) %}
+{% if flag?(:linux) && flag?(:gnu) && !flag?(:android) %}
   @[Link("rt")]
 {% end %}
 
@@ -18,7 +18,7 @@ require "c/netdb"
 {% else %}
   @[Link("event", pkg_config: "libevent")]
 {% end %}
-{% if flag?(:preview_mt) %}
+{% unless flag?(:without_mt) %}
   @[Link("event_pthreads", pkg_config: "libevent_pthreads")]
 {% end %}
 lib LibEvent2
@@ -75,7 +75,7 @@ lib LibEvent2
   fun evdns_getaddrinfo_cancel(DnsGetAddrinfoRequest)
   fun evutil_freeaddrinfo(ai : LibC::Addrinfo*)
 
-  {% if flag?(:preview_mt) %}
+  {% unless flag?(:without_mt) %}
     fun evthread_use_pthreads : Int
   {% end %}
 end

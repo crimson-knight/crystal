@@ -17,7 +17,6 @@
 # wasm32-wasi
 # x86_64-darwin
 # x86_64-dragonfly
-# x86_64-freebsd
 # x86_64-linux-gnu
 # x86_64-linux-musl
 # x86_64-netbsd
@@ -29,19 +28,16 @@
 # Platforms for which we currently run full tests are excluded from this workflow.
 name: Smoke tests
 
+# crystal-alpha fork: started every night for this branch, or by hand; never on
+# pull requests or branch pushes, so a pull request's checks show only what the
+# fork ships.
+# Why:
+# cross-compilation smoke tests for targets the fork does not ship a compiler
+# for (Android, 32-bit ARM, i386, the BSDs, Solaris)
+# The nightly start comes from fork-scheduled.yml on the default branch, which
+# runs this file as it is on incremental-compilation and opens or updates an
+# issue when it fails. By hand: gh workflow run smoke.yml --ref incremental-compilation
 on:
-  push:
-    paths:
-      - 'src/lib_c/**'
-      - 'src/crystal/system/**'
-      - '.github/workflows/smoke.yml'
-  pull_request:
-    paths:
-      - 'src/lib_c/**'
-      - 'src/crystal/system/**'
-      - '.github/workflows/smoke.yml'
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -70,14 +66,13 @@ jobs:
           - i386-linux-gnu
           - i386-linux-musl
           - x86_64-dragonfly
-          - x86_64-freebsd
           - x86_64-netbsd
           - x86_64-openbsd
           - x86_64-solaris
 
     steps:
       - name: Download Crystal source
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

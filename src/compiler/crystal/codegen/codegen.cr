@@ -17,6 +17,10 @@ module Crystal
   GET_EXCEPTION_NAME     = "__crystal_get_exception"
   ONCE_INIT              = "__crystal_once_init"
   ONCE                   = "__crystal_once"
+  UNREACHABLE_TYPE_NAME  = "__crystal_raise_unreachable_type"
+
+  TYPE_ID_TO_CLASS_NAME_PTR = "__crystal_type_id_to_class_name_ptr"
+  TYPE_ID_TO_CLASS_NAME_MAP = "__crystal_type_id_to_class_name_map"
 
   class Program
     def run(code, filename : String? = nil, debug = Debug::Default)
@@ -29,7 +33,7 @@ module Crystal
     end
 
     def evaluate(node, debug = Debug::Default)
-      visitor = CodeGenVisitor.new self, node, single_module: true, debug: debug
+      visitor = CodeGenVisitor.new self, node, single_module: true, debug: debug, main_returns_value: true
       visitor.accept node
       visitor.process_finished_hooks
       visitor.finish
@@ -93,7 +97,7 @@ module Crystal
           LLVM::Context.new(dispose_on_finalize: false)
         {% end %}
 
-      visitor = CodeGenVisitor.new self, node, single_module: true, debug: debug, llvm_context: llvm_context
+      visitor = CodeGenVisitor.new self, node, single_module: true, debug: debug, llvm_context: llvm_context, main_returns_value: true
       visitor.accept node
       visitor.process_finished_hooks
       visitor.finish
@@ -153,18 +157,24 @@ module Crystal
     end
 
     def codegen(node, single_module = false, debug = Debug::Default,
-                frame_pointers = FramePointers::Auto)
+                frame_pointers = FramePointers::Auto, release_typed_bodies = false,
+                module_spill : ModuleSpill? = nil, module_segment_instructions : Int64 = 0_i64)
       visitor = CodeGenVisitor.new self, node, single_module: single_module,
         debug: debug, frame_pointers: frame_pointers
+      visitor.release_typed_bodies = release_typed_bodies
+      visitor.release_shared_bodies
+      # `DUMP` prints every module when code generation finishes, so they
+      # all stay in memory.
+      visitor.module_spill = module_spill unless single_module || ENV["DUMP"]?
+      visitor.module_segment_instructions = module_segment_instructions unless single_module
       visitor.accept node
       visitor.process_finished_hooks
       visitor.finish
+      visitor.run_peak_probe(node) if PeakProbe.enabled?
+      visitor.report_owner_shape_sharing
+      visitor.report_dispatch_prune
 
       visitor.modules
-    end
-
-    def llvm_id
-      @llvm_id ||= LLVMId.new(self)
     end
 
     def llvm_typer
@@ -221,6 +231,21 @@ module Crystal
     getter builder : CrystalLLVMBuilder
     getter main : LLVM::Function
     getter modules : Hash(String, ModuleInfo)
+
+    # When set, the body of each typed def is replaced by a `ReleasedBody`
+    # once its function is generated (see `ReleasedBody`).
+    property? release_typed_bodies = false
+    @released_body_count = 0
+
+    # Released bodies between two collections that return free heap pages
+    # to the OS (`CRYSTAL_RELEASED_BODIES_PER_UNMAP` overrides it for
+    # measuring; 0 turns these collections off).
+    @released_bodies_per_unmap : Int32 = ENV["CRYSTAL_RELEASED_BODIES_PER_UNMAP"]?.try(&.to_i?) || RELEASED_BODIES_PER_UNMAP
+
+    # The groups of typed defs that share one function, or `nil` when sharing
+    # is off (see `OwnerShapeSharing`).
+    getter owner_shape_sharing : OwnerShapeSharing?
+    getter generated_fun_count = 0
     getter context : Context
     getter llvm_typer : LLVMTyper
     getter alloca_block : LLVM::BasicBlock
@@ -250,8 +275,6 @@ module Crystal
     alias LLVMVars = Hash(String, LLVMVar)
 
     record Handler, node : ExceptionHandler, context : Context
-    record StringKey, mod : LLVM::Module, string : String
-    record ModuleInfo, mod : LLVM::Module, typer : LLVMTyper, builder : CrystalLLVMBuilder
 
     @abi : ABI
     @main_ret_type : Type
@@ -259,12 +282,13 @@ module Crystal
     @argv : LLVM::Value
     @rescue_block : LLVM::BasicBlock?
     @catch_pad : LLVM::Value?
-    @fun_types : Hash({LLVM::Module, String}, LLVM::Type)
     @sret_value : LLVM::Value?
     @cant_pass_closure_to_c_exception_call : Call?
     @main_llvm_context : LLVM::Context
     @main_llvm_typer : LLVMTyper
     @main_module_info : ModuleInfo
+    # The module code is being generated into (the one `@llvm_mod` belongs to).
+    @module_info : ModuleInfo
     @main_builder : CrystalLLVMBuilder
     @call_location : Location?
 
@@ -273,6 +297,10 @@ module Crystal
     @realloc_fun : LLVMTypedFunction?
     @raise_overflow_fun : LLVMTypedFunction?
     @raise_cast_failed_fun : LLVMTypedFunction?
+    @raise_unreachable_type_fun : LLVMTypedFunction?
+    @dispatch_prune : DispatchPrune::Analysis?
+    @left_out_branch_count = 0
+    @stubbed_fun_count = 0
     @c_malloc_fun : LLVMTypedFunction?
     @c_realloc_fun : LLVMTypedFunction?
 
@@ -280,24 +308,49 @@ module Crystal
                    @single_module : Bool = false,
                    @debug = Debug::Default,
                    @frame_pointers : FramePointers = :auto,
-                   @llvm_context : LLVM::Context = LLVM::Context.new)
+                   @llvm_context : LLVM::Context = LLVM::Context.new,
+                   main_returns_value : Bool = false)
+      discard_local_value_names(@llvm_context)
       @abi = ABI.from(@program.target_machine)
+      # Before owner shapes, which can release typed bodies the analysis reads.
+      @dispatch_prune = @program.dispatch_prune || @program.analyze_dispatch_prune(@node)
+      if @program.share_owner_shapes?
+        sharing = OwnerShapeSharing.new(@program).tap(&.analyze(@node))
+        @owner_shape_sharing = sharing
+        @dispatch_prune.try &.keep_shared_representatives(sharing)
+      end
       # LLVM::Context.register(@llvm_context, "main")
       @llvm_mod = configure_module(@llvm_context.new_module("main_module"))
       @main_mod = @llvm_mod
       @main_llvm_context = @main_mod.context
-      @llvm_typer = LLVMTyper.new(@program, @llvm_context)
+      @llvm_typer = LLVMTyper.new(@program, @llvm_context, data_layout: @main_mod.data_layout)
       @main_llvm_typer = @llvm_typer
-      @main_ret_type = node.type? || @program.nil_type
+      @main_module_info = ModuleInfo.new("", @main_mod, @main_llvm_typer)
+      # The main module is in use for the whole code generation.
+      @main_module_info.pin_count = 1
+      @module_info = @main_module_info
+
+      @main_ret_type = @program.nil_type
+      if main_returns_value && (node_type = node.type?)
+        @main_ret_type = node_type
+      end
       ret_type = @llvm_typer.llvm_return_type(@main_ret_type)
       main_type = LLVM::Type.function([llvm_context.int32, llvm_context.void_pointer.pointer], ret_type)
       @main = @llvm_mod.functions.add(MAIN_NAME, main_type)
       @main.linkage = LLVM::Linkage::Internal if @single_module
-      @fun_types = { {@llvm_mod, MAIN_NAME} => main_type }
+      @main_module_info.fun_types[MAIN_NAME] = main_type
 
       if @program.has_flag?("msvc")
         @personality_name = "__CxxFrameHandler3"
         @main.personality_function = windows_personality_fun.func
+      elsif @program.has_flag?("wasm32")
+        @personality_name = "__gxx_wasm_personality_v0"
+        @main.personality_function = wasm_personality_fun.func
+        {% if LibLLVM::IS_LT_150 %}
+          @main.add_attribute LLVM::Attribute::UWTable
+        {% else %}
+          @main.add_attribute LLVM::Attribute::UWTable, value: LLVM::UWTableKind::Async
+        {% end %}
       else
         @personality_name = "__crystal_personality"
       end
@@ -311,19 +364,22 @@ module Crystal
       @argv = @main.params[1]
       @argv.name = "argv"
 
-      @builder = new_builder(@main_llvm_context)
+      @builder = new_builder(@main_module_info)
       @main_builder = @builder
+      @main_module_info.builder = @builder
 
-      @main_module_info = ModuleInfo.new(@main_mod, @main_llvm_typer, @builder)
       @modules = {"" => @main_module_info} of String => ModuleInfo
       @types_to_modules = {} of Type => ModuleInfo
+
+      # Whether to build the mapping from type IDs to their names. Currently
+      # required for raising `TypeCastError`.
+      @needs_typeinfo = false
 
       set_internal_fun_debug_location(@main, MAIN_NAME, nil)
 
       @alloca_block, @entry_block = new_entry_block_chain "alloca", "entry"
 
       @in_lib = false
-      @strings = {} of StringKey => LLVM::Value
       @symbols = {} of String => Int32
       @symbols_by_index = [] of String
       @symbol_table_values = [] of LLVM::Value
@@ -353,7 +409,8 @@ module Crystal
       @needs_value = true
 
       @unused_fun_defs = [] of FunDef
-      @proc_counts = Hash(String, Int32).new(0)
+      @proc_counts = {} of String => Hash(String, Int32)
+      @closure_counts = Hash(String, Int32).new(0)
 
       # We need to define __crystal_malloc and __crystal_realloc as soon as possible,
       # to avoid some memory being allocated with plain malloc.
@@ -368,12 +425,23 @@ module Crystal
       once_init
       initialize_simple_constants
 
+      if @program.has_flag?("wasm32")
+        initialize_wasm_exception_context
+      end
+
       alloca_vars @program.vars, @program
 
       emit_vars_debug_info(@program.vars) if @debug.variables?
     end
 
     getter llvm_context
+
+    # The C ABI, computing sizes with the data layout of the module code is
+    # being generated into.
+    private def abi : ABI
+      @abi.target_data = @llvm_typer.data_layout
+      @abi
+    end
 
     def configure_module(llvm_mod)
       llvm_mod.data_layout = @program.target_machine.data_layout
@@ -399,8 +467,9 @@ module Crystal
       llvm_mod
     end
 
-    def new_builder(llvm_context)
-      wrap_builder(llvm_context.new_builder)
+    # A builder for the module of *module_info*, in that module's context.
+    def new_builder(module_info : ModuleInfo)
+      CrystalLLVMBuilder.new module_info.mod.context.new_builder, module_info.typer, -> { c_printf_fun }
     end
 
     # Here we only initialize simple constants, those
@@ -415,8 +484,36 @@ module Crystal
       end
     end
 
-    def wrap_builder(builder)
-      CrystalLLVMBuilder.new builder, llvm_typer, c_printf_fun
+    # Emit WASM exception handling symbols directly in LLVM IR, replacing the
+    # pre-compiled object files (wasm_eh_tag.o and wasm_eh_lpad.o).
+    #
+    # __cpp_exception: WASM tag with signature (i32) used by throw/catch
+    #   instructions. Emitted as module-level inline assembly (.tagtype directive)
+    #   so the tag is defined in the binary rather than imported.
+    #
+    # __wasm_lpad_context: Global struct {i32, ptr, i32} used by LLVM's
+    #   WasmEHPrepare pass to communicate landing-pad index, LSDA pointer, and
+    #   type-selector between catch sites and the personality function.
+    #   Layout must match LibWasmEH::WasmLpadContext in src/exception/lib_unwind.cr.
+    private def initialize_wasm_exception_context
+      name = "__wasm_lpad_context"
+      return if @main_mod.globals[name]?
+
+      # Emit __cpp_exception tag definition as module-level inline assembly.
+      # This replaces the pre-compiled wasm_eh_tag.o file.
+      @main_mod.append_inline_asm(".tagtype __cpp_exception i32\n.globl __cpp_exception\n__cpp_exception:\n")
+
+      # Emit __wasm_lpad_context global. This replaces the pre-compiled wasm_eh_lpad.o file.
+      int32 = @main_llvm_context.int32
+      ptr = @main_llvm_context.void_pointer
+      struct_type = @main_llvm_context.struct([int32, ptr, int32])
+
+      global = @main_mod.globals.add(struct_type, name)
+      global.initializer = @main_llvm_context.const_struct([
+        int32.const_int(0),
+        ptr.null,
+        int32.const_int(0),
+      ])
     end
 
     def define_symbol_table(llvm_mod, llvm_typer)
@@ -499,7 +596,7 @@ module Crystal
         case node.name
         when MALLOC_NAME, MALLOC_ATOMIC_NAME, REALLOC_NAME, RAISE_NAME,
              @codegen.personality_name, GET_EXCEPTION_NAME, RAISE_OVERFLOW_NAME,
-             RAISE_CAST_FAILED_NAME, ONCE_INIT, ONCE
+             RAISE_CAST_FAILED_NAME, ONCE_INIT, ONCE, UNREACHABLE_TYPE_NAME
           @codegen.accept node
         end
 
@@ -524,9 +621,42 @@ module Crystal
       context.type.not_nil!
     end
 
+    # Prints the sharing counters to standard error when
+    # `CRYSTAL_OWNER_SHAPES_STATS` is set.
+    # Prints, with `CRYSTAL_PRUNE_DISPATCH_STATS=1`, how many dispatch
+    # branches code generation left out and how many functions it generated.
+    def report_dispatch_prune : Nil
+      return unless DispatchPrune.print_stats?
+
+      STDERR.printf("prune dispatch: %d dispatch branches left out, %d functions stubbed, %d LLVM functions generated\n", @left_out_branch_count, @stubbed_fun_count, @generated_fun_count)
+    end
+
+    def report_owner_shape_sharing : Nil
+      return unless ENV["CRYSTAL_OWNER_SHAPES_STATS"]?.presence
+      if sharing = @owner_shape_sharing
+        stats = sharing.stats
+        STDERR.printf("owner shapes: %d typed defs, %d groups, %d share another def's function, %d unshareable, %d pinned, %d bodies released, %d rounds, %.1f s\n",
+          stats.typed_defs, stats.groups, stats.shared, stats.unshareable, stats.pinned, stats.released_bodies, stats.rounds, stats.seconds)
+        STDERR.printf("owner shapes: %d walks taken from the build server, %d walked\n", sharing.cached_walk_count, sharing.fresh_walk_count)
+      end
+      STDERR.printf("owner shapes: %d LLVM functions generated\n", @generated_fun_count)
+      if sharing && (pattern = ENV["CRYSTAL_OWNER_SHAPES_DEBUG"]?.presence)
+        regex = Regex.new(pattern)
+        sharing.shapes.each do |shape|
+          typed_def = shape.typed_def
+          label = "#{typed_def.owner?}##{typed_def.name}"
+          next unless label.matches?(regex)
+          representative = sharing.representative?(typed_def)
+          STDERR.puts "owner shapes: #{label} shareable=#{shape.shareable?} pinned=#{shape.pinned?} group=#{shape.first.to_s(16)} function=#{representative ? representative.owner.to_s : "own"} blocker=#{shape.blocker}"
+        end
+      end
+    end
+
     def finish
+      generate_deferred_funs
+      trace_peak("finish begins")
       clear_current_debug_location if @debug.line_numbers?
-      codegen_return @main_ret_type
+      codegen_return @main_ret_type, nil
 
       # If there are no instructions in the alloca block and the
       # const block, we just removed them (less noise)
@@ -539,6 +669,13 @@ module Crystal
       @unused_fun_defs.each do |node|
         codegen_fun node.real_name, node.external, @program, is_exported_fun: true
       end
+      # A `fun` with a body that no Crystal code calls is generated only
+      # here, and a deep chain in it defers functions like any other.
+      generate_deferred_funs
+
+      finish_ir_skip
+      generate_type_tables
+      check_no_deferred_funs_left
 
       env_dump = ENV["DUMP"]?
       case env_dump
@@ -551,8 +688,12 @@ module Crystal
       end
 
       @modules.each do |name, info|
+        # A module part on disk was finished when it was written, and is
+        # verified when its compilation unit is built.
+        next unless info.resident?
+
         mod = info.mod
-        push_debug_info_metadata(mod) unless @debug.none?
+        finish_module_debug_info(info) unless @debug.none?
 
         mod.dump if dump_all_llvm || name =~ dump_llvm_regex
 
@@ -561,6 +702,11 @@ module Crystal
         # release mode, once we reach 1.0.
         mod.verify
       end
+
+      trace_peak("modules verified")
+      dispose_di_builders
+      spill_last_parts_of_spilled_modules
+      trace_peak("last parts written")
 
       if type_info_path = ENV["CRYSTAL_DUMP_TYPE_INFO"]?.presence
         dump_type_info(type_info_path)
@@ -607,7 +753,7 @@ module Crystal
 
           emit_vars_debug_info(vars) if @debug.variables?
         end
-        accept node.node
+        accept_scope_body node.node, file_module.vars?, file_module, [] of String
         @last = llvm_nil
       end
 
@@ -734,11 +880,12 @@ module Crystal
               when InstanceVar
                 instance_var_ptr context.type.remove_typedef, node_exp.name, llvm_self_ptr
               when ClassVar
-                # Make sure the class var is initializer before taking a pointer of it
-                if node_exp.var.initializer
-                  initialize_class_var(node_exp)
-                end
-                get_global class_var_global_name(node_exp.var), node_exp.type, node_exp.var
+                # A pointer reads the class var: initialize it the way a read
+                # does (once, behind its init flag when it has one) and point
+                # at the one global. Running the initializer here instead
+                # would reset the class var at every `pointerof`.
+                mark_ir_trace_unreplayable("pointerof a class variable")
+                read_class_var_ptr(node_exp)
               when Global
                 node.raise "BUG: there should be no use of global variables other than $~ and $?"
               when Path
@@ -763,19 +910,11 @@ module Crystal
       fun_literal_name = fun_literal_name(node)
       is_closure = node.def.closure?
 
-      # If we don't care about a proc literal's return type then we mark the associated
-      # def as returning void. This can't be done in the type inference phase because
-      # of bindings and type propagation.
-      if node.force_nil?
-        node.def.set_type @program.nil
-      else
-        # Use proc literal's type, which might have a broader type then the body
-        # (for example, return type: Int32 | String, body: String)
-        node.def.set_type node.return_type
-      end
+      set_proc_literal_def_type(node)
 
-      the_fun = codegen_fun fun_literal_name, node.def, context.type, fun_module_info: @main_module_info, is_fun_literal: true, is_closure: is_closure
-      the_fun = check_main_fun fun_literal_name, the_fun
+      literal_module_info = proc_literal_module_info
+      the_fun = codegen_fun fun_literal_name, node.def, context.type, fun_module_info: literal_module_info, is_fun_literal: true, is_closure: is_closure
+      the_fun = check_mod_fun literal_module_info, fun_literal_name, the_fun
 
       set_current_debug_location(node) if @debug.line_numbers?
       fun_ptr = cast_to_void_pointer(the_fun.func)
@@ -789,29 +928,64 @@ module Crystal
       false
     end
 
-    def fun_literal_name(node : ProcLiteral)
-      location = node.location.try &.expanded_location
-      if location && (type = node.type?)
-        proc_name = true
-        filename = location.filename.as(String)
-        fun_literal_name = Crystal.safe_mangling(@program, "~proc#{type}@#{Crystal.relative_filename(filename)}:#{location.line_number}")
+    # The module the function of a proc literal is generated into: the module
+    # of the function that holds the literal. A module that gets no code (see
+    # `IrSkip`) keeps the functions of its literals in its cached object
+    # file, and the literals' functions are spilled with their module: the
+    # main module is never spilled, and with every literal in it (13,000 in
+    # a Grant app of 300 models) it was the largest module in memory and the
+    # longest object file job. `CRYSTAL_PROC_LITERALS_IN_MAIN=1` puts them in
+    # the main module again, for measuring.
+    private def proc_literal_module_info : ModuleInfo
+      return @main_module_info if CodeGenVisitor.proc_literals_in_main? && !ir_skip_session
+
+      @module_info
+    end
+
+    class_getter?(proc_literals_in_main : Bool) { ENV["CRYSTAL_PROC_LITERALS_IN_MAIN"]? == "1" }
+
+    # If we don't care about a proc literal's return type then we mark the associated
+    # def as returning void. This can't be done in the type inference phase because
+    # of bindings and type propagation.
+    private def set_proc_literal_def_type(node : ProcLiteral) : Nil
+      if node.force_nil?
+        node.def.set_type @program.nil
       else
-        proc_name = false
-        fun_literal_name = "~fun_literal"
+        # Use proc literal's type, which might have a broader type then the body
+        # (for example, return type: Int32 | String, body: String)
+        node.def.set_type node.return_type
       end
-      proc_count = @proc_counts[fun_literal_name]
-      proc_count += 1
-      @proc_counts[fun_literal_name] = proc_count
+    end
 
-      if proc_count > 1
-        if proc_name
-          fun_literal_name = "#{fun_literal_name[0...5]}#{proc_count}#{fun_literal_name[5..-1]}"
-        else
-          fun_literal_name = "#{fun_literal_name}#{proc_count}"
-        end
+    # Joins the type of a proc literal function and the function it is in
+    # (see `#fun_literal_name`).
+    PROC_LITERAL_SEPARATOR = "~in~"
+
+    # The name of the function of a proc literal: its type, the function it
+    # is generated in, and its turn among the proc literals of that type
+    # there (`~procProc(Nil)~in~*Foo#bar:Nil`, then `~proc2Proc(Nil)~in~*Foo#bar:Nil`).
+    #
+    # The name says nothing about where the literal is in its file, so that
+    # lines added above it leave the name, and with it the code of every
+    # module that refers to the function, as they were.
+    #
+    # The enclosing function is joined with `PROC_LITERAL_SEPARATOR`, never
+    # with `@`: an ELF linker reads `name@text` as a reference to version
+    # *text* of *name*, and GNU ld then defines an absolute symbol named
+    # *text*. With `@` that symbol is the enclosing function itself, and the
+    # program fails to link with a multiple definition of it whenever the
+    # proc function is referred to from another object file.
+    def fun_literal_name(node : ProcLiteral)
+      enclosing_fun_name = context.fun.name
+      prefix = "~proc"
+      type = node.type?
+      unless type
+        prefix = "~fun_literal"
       end
-
-      fun_literal_name
+      proc_counts_of_fun = @proc_counts[enclosing_fun_name] ||= Hash(String, Int32).new(0)
+      proc_count = (proc_counts_of_fun["#{prefix}#{type}"] += 1)
+      turn = proc_count > 1 ? proc_count.to_s : ""
+      Crystal.safe_mangling(@program, "#{prefix}#{turn}#{type}#{PROC_LITERAL_SEPARATOR}#{enclosing_fun_name}")
     end
 
     def visit(node : ProcPointer)
@@ -863,22 +1037,48 @@ module Crystal
     def codegen_return_node(node, node_type)
       old_last = @last
 
-      execute_ensures_until(node.target.as(Def))
+      target_def = node.target.as(Def)
+      execute_ensures_until(target_def)
 
       @last = old_last
 
       if return_phi = context.return_phi
         return_phi.add @last, node_type
       else
-        codegen_return node_type
+        codegen_return node_type, target_def
       end
     end
 
-    def codegen_return(type : NoReturnType | Nil)
-      unreachable
-    end
+    def codegen_return(return_type : Type?, target_def : Def?)
+      case return_type
+      when NoReturnType, Nil
+        unreachable
+        return
+      end
 
-    def codegen_return(type : Type)
+      # Check if the def must use the C calling convention and the return
+      # value must be either casted or passed by sret
+      if target_def && target_def.c_calling_convention? && target_def.abi_info?
+        if return_type.proc?
+          @last = check_proc_is_not_closure(@last, return_type)
+        end
+
+        abi_info = abi_info(target_def)
+        abi_ret_type = abi_info.return_type
+        if cast = abi_ret_type.cast
+          casted_last = pointer_cast @last, cast.pointer
+          last = load cast, casted_last
+          ret last
+          return
+        end
+
+        if (attr = abi_ret_type.attr) && attr == LLVM::Attribute::StructRet
+          store load(llvm_type(return_type), @last), context.fun.params[0]
+          ret
+          return
+        end
+      end
+
       return if @builder.end
 
       method_type = context.return_type.not_nil!
@@ -889,7 +1089,7 @@ module Crystal
       elsif method_type.no_return?
         unreachable
       else
-        value = upcast(@last, method_type, type)
+        value = upcast(@last, method_type, return_type)
         ret to_rhs(value, method_type)
       end
     end
@@ -957,22 +1157,22 @@ module Crystal
     end
 
     def visit(node : SizeOf)
-      @last = trunc(llvm_size(node.exp.type.sizeof_type), llvm_context.int32)
+      @last = int32(@llvm_typer.size_of(llvm_type(node.exp.type.sizeof_type)).to_i32)
       false
     end
 
     def visit(node : InstanceSizeOf)
-      @last = trunc(llvm_struct_size(node.exp.type.sizeof_type), llvm_context.int32)
+      @last = int32(@llvm_typer.size_of(llvm_struct_type(node.exp.type.sizeof_type)).to_i32)
       false
     end
 
     def visit(node : AlignOf)
-      @last = trunc(llvm_alignment(node.exp.type.sizeof_type), llvm_context.int32)
+      @last = int32(@llvm_typer.align_of(llvm_type(node.exp.type.sizeof_type)).to_i32)
       false
     end
 
     def visit(node : InstanceAlignOf)
-      @last = trunc(llvm_struct_alignment(node.exp.type.sizeof_type), llvm_context.int32)
+      @last = int32(@llvm_typer.align_of(llvm_struct_type(node.exp.type.sizeof_type)).to_i32)
       false
     end
 
@@ -1321,6 +1521,7 @@ module Crystal
       # which is the same as the global, but through a non-inlined function.
       #
       # Making a function that just returns the pointer doesn't work: LLVM inlines it.
+      mark_ir_trace_unreplayable("a thread local variable")
       fun_name = "*#{name}"
       thread_local_fun = typed_fun?(@main_mod, fun_name)
       unless thread_local_fun
@@ -1596,7 +1797,7 @@ module Crystal
         call_args = [
           cast_to_void_pointer(type_id_to_class_name(type_id)),
           cast_to_void_pointer(build_string_constant(to_type.to_s)),
-          location ? cast_to_void_pointer(build_string_constant(location.expanded_location.to_s)) : llvm_context.void_pointer.null,
+          location ? cast_to_void_pointer(build_string_constant(@program.location_for_runtime_message(location))) : llvm_context.void_pointer.null,
         ] of LLVM::Value
 
         if (rescue_block = @rescue_block)
@@ -1618,37 +1819,63 @@ module Crystal
     end
 
     def type_id_to_class_name(type_id)
-      map_name = "__crystal_type_id_to_class_name_map"
+      @needs_typeinfo = true
 
-      global = @main_mod.globals[map_name]?
-      unless global
-        global = @main_mod.globals.add(@main_llvm_typer.llvm_type(@program.string).array(@program.llvm_id.@ids.size), map_name)
-        global.linkage = LLVM::Linkage::Internal if @single_module
-        global.initializer = create_type_id_to_class_name_map
-        global.global_constant = true
-      end
+      # A module that is skipped (see `IrSkip`) replays this effect, so the
+      # type tables still define the map.
+      record_ir_effect(IrSkip::TraceKind::ClassNameMap)
 
-      if @llvm_mod != @main_mod
-        global = @llvm_mod.globals[map_name]?
-        unless global
-          global = @llvm_mod.globals.add(@llvm_typer.llvm_type(@program.string).array(@program.llvm_id.@ids.size), map_name)
-          global.linkage = LLVM::Linkage::External
-          global.global_constant = true
-        end
-      end
-
-      str_ptr = gep llvm_type(@program.string).array(@program.llvm_id.@ids.size), global, 0, type_id
+      type_id_map = load llvm_type(@program.string).pointer, define_type_id_to_class_name_ptr
+      str_ptr = gep llvm_type(@program.string), type_id_map, type_id
       load llvm_type(@program.string), str_ptr
     end
 
-    def create_type_id_to_class_name_map
-      ids = @program.llvm_id.@ids
-      id_map = Array(LLVM::Value).new(size: ids.size, value: LLVM::Value.null)
-      ids.each do |type, (_, type_id)|
-        id_map[type_id] = build_string_constant(type.to_s, llvm_mod: @main_mod, llvm_typer: @main_llvm_typer)
+    def create_type_id_to_class_name_map(module_info : ModuleInfo)
+      llvm_id = @program.llvm_id
+      string_type = module_info.typer.llvm_type(@program.string)
+      # An id that no type has (possible with kept ids) maps to a null
+      # string; no value ever carries such an id.
+      id_map = Array(LLVM::Value).new(size: llvm_id.id_limit, value: string_type.null)
+      llvm_id.each_type_with_id do |type, type_id|
+        id_map[type_id] = build_string_constant(type.to_s, module_info: module_info)
       end
 
-      @main_llvm_typer.llvm_type(@program.string).const_array(id_map)
+      string_type.const_array(id_map)
+    end
+
+    # Defines the map from type ids to class names in *module_info*, the
+    # module that defines the type tables (see `TypeTables`).
+    def codegen_typeinfo(module_info : ModuleInfo) : Nil
+      return unless @needs_typeinfo
+
+      llvm_mod = module_info.mod
+      str_type = module_info.typer.llvm_type(@program.string)
+      map_type = str_type.array(@program.llvm_id.id_limit)
+
+      map_global = llvm_mod.globals.add(map_type, TYPE_ID_TO_CLASS_NAME_MAP)
+      map_global.linkage = LLVM::Linkage::Private
+      map_global.initializer = create_type_id_to_class_name_map(module_info)
+      map_global.global_constant = true
+
+      ptr_global = define_type_id_to_class_name_ptr(llvm_mod: llvm_mod, llvm_typer: module_info.typer)
+      # The map's own address (the GEP to element 0 folds to it with opaque
+      # pointers); a GEP built here would take its indices from the LLVM
+      # context of the module generated last, which is not this one.
+      {% if LibLLVM::IS_LT_150 %}
+        ptr_global.initializer = gep(map_type, map_global, 0, 0)
+      {% else %}
+        ptr_global.initializer = map_global
+      {% end %}
+    end
+
+    private def define_type_id_to_class_name_ptr(*, llvm_mod = @llvm_mod, llvm_typer = @llvm_typer)
+      llvm_mod.globals[TYPE_ID_TO_CLASS_NAME_PTR]? || begin
+        llvm_type = llvm_typer.llvm_type(@program.string).pointer
+        global = llvm_mod.globals.add(llvm_type, TYPE_ID_TO_CLASS_NAME_PTR)
+        global.linkage = @single_module ? LLVM::Linkage::Internal : LLVM::Linkage::External
+        global.global_constant = true
+        global
+      end
     end
 
     def visit(node : IsA)
@@ -1840,7 +2067,9 @@ module Crystal
 
           set_ensure_exception_handler(block)
 
-          request_value(block.body)
+          request_value(@needs_value) do
+            accept_scope_body block.body, block.vars, block, block.args.map(&.name)
+          end
         end
 
         phi.add @last, block.body.type?, last: true
@@ -1858,12 +2087,24 @@ module Crystal
       false
     end
 
+    def visit(node : ReleasedBody)
+      raise "BUG: reached a def body that was released after its function was generated"
+    end
+
     def check_proc_is_not_closure(value, type)
       check_fun_name = "~check_proc_is_not_closure"
-      func = typed_fun?(@main_mod, check_fun_name) || create_check_proc_is_not_closure_fun(check_fun_name)
+      record_ir_effect(IrSkip::TraceKind::CheckProcIsNotClosure)
+      func = check_proc_is_not_closure_fun_in_main
       func = check_main_fun check_fun_name, func
       value = call func, [value] of LLVM::Value
       pointer_cast value, llvm_proc_type(type).pointer
+    end
+
+    # The function that raises when a closure is passed to C, defined in the
+    # main module on first use.
+    def check_proc_is_not_closure_fun_in_main : LLVMTypedFunction
+      check_fun_name = "~check_proc_is_not_closure"
+      typed_fun?(@main_mod, check_fun_name) || create_check_proc_is_not_closure_fun(check_fun_name)
     end
 
     def create_check_proc_is_not_closure_fun(fun_name)
@@ -1905,9 +2146,20 @@ module Crystal
     end
 
     def in_main(&)
+      in_module(@main_module_info) { yield }
+    end
+
+    # Generates what the block generates into *module_info* (the main module,
+    # or the type tables, see `TypeTables`), then returns to the function
+    # code was being generated into.
+    def in_module(module_info : ModuleInfo, &)
       old_builder = self.builder
       old_position = old_builder.insert_block
+      # Positioning the builder at *old_position* again clears its end flag;
+      # a block that had ended must stay ended (see `codegen_fun`).
+      caller_block_ended = old_builder.end
       old_llvm_mod = @llvm_mod
+      old_module_info = @module_info
       old_llvm_context = @llvm_context
       old_llvm_typer = @llvm_typer
       old_fun = context.fun
@@ -1920,10 +2172,11 @@ module Crystal
       old_needs_value = @needs_value
       old_debug_location = @current_debug_location
 
-      @llvm_mod = @main_mod
-      @llvm_context = @main_llvm_context
-      @llvm_typer = @main_llvm_typer
-      @builder = @main_builder
+      @llvm_mod = module_info.mod
+      @module_info = module_info
+      @llvm_context = module_info.mod.context
+      @llvm_typer = module_info.typer
+      @builder = module_info.builder
 
       @ensure_exception_handlers = nil
       @rescue_block = nil
@@ -1931,12 +2184,19 @@ module Crystal
 
       clear_current_debug_location if @debug.line_numbers?
 
+      # What is generated into the main module is no request of the
+      # function that is being generated (see `IrSkip`).
+      traces_requests = !@ir_trace_frames.empty?
+      @ir_trace_frames << nil if traces_requests
       block_value = yield
+      @ir_trace_frames.pop if traces_requests
 
       @builder = old_builder
       position_at_end old_position
+      @builder.end = caller_block_ended
 
       @llvm_mod = old_llvm_mod
+      @module_info = old_module_info
       @llvm_context = old_llvm_context
       @llvm_typer = old_llvm_typer
       @ensure_exception_handlers = old_ensure_exception_handlers
@@ -1957,11 +2217,11 @@ module Crystal
     end
 
     def define_main_function(name, type : LLVM::Type, needs_alloca : Bool = false, &)
-      if @llvm_mod != @main_mod
+      unless @module_info.same?(@main_module_info) || @module_info.same?(@type_tables_module_info)
         raise "wrong usage of define_main_function: you must put it inside an `in_main` block"
       end
 
-      func = add_typed_fun(@main_mod, name, type)
+      func = add_typed_fun(@module_info, name, type)
       context.fun = func.func
       context.fun_type = type
       context.fun.linkage = LLVM::Linkage::Internal if @single_module
@@ -2124,6 +2384,18 @@ module Crystal
       closure_vars
     end
 
+    # The name of the next closure type of the function being generated:
+    # the function's name and the type's turn among its closure types
+    # (`closure@*Foo#bar:Nil`, then `closure2@*Foo#bar:Nil`).
+    #
+    # The name is the same in every module the type is copied to, and it
+    # depends on nothing outside the function.
+    private def next_closure_type_name : String
+      fun_name = context.fun.name
+      closure_count = (@closure_counts[fun_name] += 1)
+      closure_count > 1 ? "closure#{closure_count}@#{fun_name}" : "closure@#{fun_name}"
+    end
+
     def malloc_closure(closure_vars, current_context, parent_context = nil, self_closured = false)
       parent_closure_type = parent_context.try &.closure_type
 
@@ -2131,7 +2403,7 @@ module Crystal
         closure_vars ||= [] of MetaVar
 
         closure_type, closure_has_inner_pointers =
-          @llvm_typer.closure_context_type(closure_vars, parent_closure_type, (self_closured ? current_context.type : nil))
+          @llvm_typer.closure_context_type(next_closure_type_name, closure_vars, parent_closure_type, (self_closured ? current_context.type : nil))
         closure_ptr = closure_has_inner_pointers ? malloc(closure_type) : malloc_atomic(closure_type)
 
         closure_vars.each_with_index do |var, i|
@@ -2264,7 +2536,7 @@ module Crystal
     end
 
     def pre_initialize_aggregate(type, struct_type, ptr)
-      memset ptr, int8(0), size_t(struct_type.size)
+      memset ptr, int8(0), size_t(@llvm_typer.size_of(struct_type))
       run_instance_vars_initializers(type, type, ptr)
 
       unless type.struct?
@@ -2328,10 +2600,10 @@ module Crystal
     end
 
     def generic_malloc(type, &)
-      size = type.size
+      size = @llvm_typer.size_of(type)
 
       if malloc_fun = yield
-        pointer = call malloc_fun, size
+        pointer = call malloc_fun, int64(size)
       else
         pointer = call c_malloc_fun, size_t(size)
       end
@@ -2348,7 +2620,7 @@ module Crystal
     end
 
     def generic_array_malloc(type, count, &)
-      size = builder.mul type.size, count
+      size = builder.mul int64(@llvm_typer.size_of(type)), count
 
       if malloc_fun = yield
         pointer = call malloc_fun, size
@@ -2388,7 +2660,11 @@ module Crystal
     end
 
     def crystal_raise_overflow_fun
-      @raise_overflow_fun ||= typed_fun?(@main_mod, RAISE_OVERFLOW_NAME)
+      @raise_overflow_fun ||= begin
+        fun_ref = typed_fun?(@main_mod, RAISE_OVERFLOW_NAME)
+        fun_ref.try &.func.add_attribute(LLVM::Attribute::Cold)
+        fun_ref
+      end
       if raise_overflow_fun = @raise_overflow_fun
         check_main_fun RAISE_OVERFLOW_NAME, raise_overflow_fun
       else
@@ -2396,8 +2672,26 @@ module Crystal
       end
     end
 
+    # The function that stops the program when a value of a type left out
+    # of a dispatch reaches it (see `DispatchPrune`), or `nil` when the
+    # prelude has none.
+    def crystal_raise_unreachable_type_fun : LLVMTypedFunction?
+      @raise_unreachable_type_fun ||= begin
+        fun_ref = typed_fun?(@main_mod, UNREACHABLE_TYPE_NAME)
+        fun_ref.try &.func.add_attribute(LLVM::Attribute::Cold)
+        fun_ref
+      end
+      if raise_unreachable_type_fun = @raise_unreachable_type_fun
+        check_main_fun UNREACHABLE_TYPE_NAME, raise_unreachable_type_fun
+      end
+    end
+
     def crystal_raise_cast_failed_fun
-      @raise_cast_failed_fun ||= typed_fun?(@main_mod, RAISE_CAST_FAILED_NAME)
+      @raise_cast_failed_fun ||= begin
+        fun_ref = typed_fun?(@main_mod, RAISE_CAST_FAILED_NAME)
+        fun_ref.try &.func.add_attribute(LLVM::Attribute::Cold)
+        fun_ref
+      end
       if raise_cast_failed_fun = @raise_cast_failed_fun
         check_main_fun RAISE_CAST_FAILED_NAME, raise_cast_failed_fun
       else
@@ -2413,6 +2707,7 @@ module Crystal
     # be invoked instead.
 
     def c_malloc_fun
+      record_ir_effect(IrSkip::TraceKind::CMalloc)
       malloc_fun = @c_malloc_fun = fetch_typed_fun(@main_mod, "malloc") do
         LLVM::Type.function([main_llvm_context_size_t], @main_llvm_context.void_pointer)
       end
@@ -2421,6 +2716,7 @@ module Crystal
     end
 
     def c_realloc_fun
+      record_ir_effect(IrSkip::TraceKind::CRealloc)
       realloc_fun = @c_realloc_fun = fetch_typed_fun(@main_mod, "realloc") do
         LLVM::Type.function([@main_llvm_context.void_pointer, main_llvm_context_size_t], @main_llvm_context.void_pointer)
       end
@@ -2552,12 +2848,13 @@ module Crystal
       @last = last
     end
 
-    def build_string_constant(str, name = "str", *, llvm_mod = @llvm_mod, llvm_typer = @llvm_typer)
+    def build_string_constant(str, name = "str", *, module_info = @module_info)
+      llvm_mod = module_info.mod
+      llvm_typer = module_info.typer
       name = "#{name[0..18]}..." if name.bytesize > 18
       name = name.gsub '@', '.'
       name = "'#{name}'"
-      key = StringKey.new(llvm_mod, str)
-      @strings.put_if_absent(key) do
+      module_info.strings.put_if_absent(str) do
         llvm_context = llvm_mod.context
         global = llvm_mod.globals.add(llvm_typer.llvm_string_type(str.bytesize), name.gsub('\\', "\\\\"))
         global.linkage = LLVM::Linkage::Private
@@ -2607,6 +2904,25 @@ module Crystal
     end
   end
 
+  # Stands for `@` in symbol names on ELF targets (see `.safe_mangling`).
+  # `Exception::CallStack` turns it back into `@` when it prints a frame.
+  # Identifiers and type names never contain `~at~` (`~` is only an
+  # operator method name, followed by `<`, `:` or `'`), so the escape
+  # reads back exactly; only a quoted named tuple key, which can hold any
+  # text and already any `@`, could carry it.
+  ELF_AT_SIGN_ESCAPE = "~at~"
+
+  # The symbol name of *name* on the target of *program*.
+  #
+  # On ELF targets `@` is replaced with `ELF_AT_SIGN_ESCAPE`. A method
+  # inherited from another type is named `*Owner@Ancestor#method...`, and
+  # an ELF linker reads such a name as symbol `*Owner` at version
+  # `Ancestor#method...`. Exported with `-rdynamic`, every distinct text
+  # after an `@` becomes a version definition of the executable. The
+  # `.gnu.version` index has 15 bits, so past 32,767 versions the index of
+  # the C library's own versions (`memmove@GLIBC_2.17`) wraps onto one of
+  # those definitions and the program stops at start with
+  # "symbol lookup error: undefined symbol: memmove, version ...".
   def self.safe_mangling(program, name)
     if program.has_flag?("msvc")
       String.build do |str|
@@ -2620,6 +2936,8 @@ module Crystal
           end
         end
       end
+    elsif program.codegen_target.elf? && name.includes?('@')
+      name.gsub('@', ELF_AT_SIGN_ESCAPE)
     else
       name
     end

@@ -156,7 +156,7 @@ module LLVM
       end
 
       unless LibLLVM::IS_LT_130
-        # LLVM 13 manadates type params for inalloca
+        # LLVM 13 mandates type params for inalloca
         typed_attrs << InAlloca
       end
 
@@ -299,6 +299,19 @@ module LLVM
     Kernel
     Medium
     Large
+  end
+
+  # Exception handling model for a target machine.
+  # Maps to LLVMExceptionModel (LLVM 22+).
+  enum ExceptionModel
+    Default # Use target default (maps to ExceptionHandling::None)
+    DwarfCFI
+    SjLj
+    ARM
+    WinEH
+    Wasm
+    AIX
+    ZOS
   end
 
   enum VerifierFailureAction

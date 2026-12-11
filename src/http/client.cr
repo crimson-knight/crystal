@@ -1,6 +1,4 @@
-{% if !flag?(:without_openssl) %}
-  require "openssl"
-{% end %}
+require "./client/tls"
 
 # An HTTP Client.
 #
@@ -62,6 +60,30 @@
 #
 # WARNING: A single `HTTP::Client` instance is not safe for concurrent use by multiple fibers.
 #
+# ### Client certificates
+#
+# A server that asks for a client certificate (mutual TLS) gets the chain and
+# key set on the `TLSClientContext`. The chain is a PEM file, leaf first, and
+# the key a PEM private key (PKCS #8, SEC 1 or PKCS #1); `certified_key=`
+# takes both already loaded.
+#
+# ```
+# require "http/client"
+#
+# context = HTTP::Client::TLSClientContext.new
+# context.ca_certificates = "/path/to/server-ca.pem" # the server's issuer
+# context.certificate_chain = "/path/to/client.pem"
+# context.private_key = "/path/to/client.key"
+#
+# client = HTTP::Client.new(URI.parse("https://api.example.com"), tls: context)
+# client.get("/").status_code # => 200
+# ```
+#
+# Without a certificate, a server that requires one ends the connection with
+# the certificate_required alert, raised on Beryl as a
+# `Crystal::Beryl::TLS::Error` whose `alert_description` is
+# `CertificateRequired`.
+#
 # ### Compression
 #
 # If `compress` isn't set to `false`, and no `Accept-Encoding` header is explicitly specified,
@@ -97,7 +119,11 @@ class HTTP::Client
   # ```
   getter port : Int32
 
-  # If this client uses TLS, returns its `OpenSSL::SSL::Context::Client`, raises otherwise.
+  # If this client uses TLS through Beryl, returns its `TLSClientContext`
+  # (`Crystal::Beryl::TLS::Context::Client`), raises otherwise. The type is
+  # the same in every program, whatever else it requires. A client given an
+  # `OpenSSL::SSL::Context::Client` returns that context from
+  # `#openssl_tls_context` instead (defined when the program requires `openssl`).
   #
   # Changes made after the initial request will have no effect.
   #
@@ -105,15 +131,36 @@ class HTTP::Client
   # require "http/client"
   #
   # client = HTTP::Client.new "www.example.com", tls: true
-  # client.tls # => #<OpenSSL::SSL::Context::Client ...>
+  # client.tls # => #<Crystal::Beryl::TLS::Context::Client ...>
+  # client.tls.list_of_alpn_protocols << "h2"
   # ```
-  {% if flag?(:without_openssl) %}
-    getter! tls : Nil
-    alias TLSContext = Bool | Nil
-  {% else %}
-    getter! tls : OpenSSL::SSL::Context::Client
-    alias TLSContext = OpenSSL::SSL::Context::Client | Bool | Nil
-  {% end %}
+  getter! tls : TLSClientContext
+
+  # Returns `true` if this client connects over TLS, with a `TLSClientContext`
+  # or, in a program that requires `openssl`, an `OpenSSL::SSL::Context::Client`.
+  # Use it to ask "is this HTTPS?": `#tls?` is `nil` for a client given an
+  # OpenSSL context.
+  #
+  # ```
+  # require "http/client"
+  #
+  # HTTP::Client.new("www.example.com", tls: true).uses_tls? # => true
+  # HTTP::Client.new("www.example.com").uses_tls?            # => false
+  # ```
+  def uses_tls? : Bool
+    !tls_context_for_connection.nil?
+  end
+
+  # The values the `tls` argument of `HTTP::Client` and `HTTP::WebSocket`
+  # takes: `true` for `HTTP::Client.default_tls_context`, `false` or `nil`
+  # for none, or a `TLSClientContext`. A program that requires `openssl`,
+  # before or after `http/client`, can also pass an
+  # `OpenSSL::SSL::Context::Client`. The alias is declared once every file is
+  # loaded, when that is known, so macro code that looks for the full client
+  # checks `HTTP::Client.has_constant?("TLSClientContext")` instead.
+  macro finished
+    alias TLSContext = TLSClientContext | {% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %} OpenSSL::SSL::Context::Client | {% end %} Bool | Nil
+  end
 
   # Whether automatic compression/decompression is enabled.
   property? compress : Bool = true
@@ -124,28 +171,35 @@ class HTTP::Client
   # Creates a new HTTP client with the given *host*, *port* and *tls*
   # configurations. If no port is given, the default one will
   # be used depending on the *tls* arguments: 80 for if *tls* is `false`,
-  # 443 if *tls* is truthy. If *tls* is `true` a new `OpenSSL::SSL::Context::Client` will
+  # 443 if *tls* is truthy. If *tls* is `true` a new `HTTP::Client.default_tls_context` will
   # be used, else the given one. In any case the active context can be accessed through `tls`.
   def initialize(@host : String, port = nil, tls : TLSContext = nil)
     check_host_only(@host)
 
-    {% if flag?(:without_openssl) %}
-      if tls
-        raise "HTTP::Client TLS is disabled because `-D without_openssl` was passed at compile time"
-      end
-      @tls = nil
-    {% else %}
-      @tls = case tls
-             when true
-               OpenSSL::SSL::Context::Client.new
-             when OpenSSL::SSL::Context::Client
-               tls
-             when false, nil
-               nil
-             end
-    {% end %}
+    @tls = HTTP::Client.beryl_tls_context_for(tls)
+    is_using_tls = tls.is_a?(Bool) ? tls : !tls.nil?
+    @port = (port || (is_using_tls ? 443 : 80)).to_i
+    remember_openssl_tls_context(tls)
+  end
 
-    @port = (port || (@tls ? 443 : 80)).to_i
+  # The Beryl context `#tls` holds for a *tls* argument: the default context
+  # for `true`, the context itself, or `nil` for none (and, in a program that
+  # requires `openssl`, for an `OpenSSL::SSL::Context::Client`).
+  protected def self.beryl_tls_context_for(tls : Bool) : TLSClientContext?
+    tls ? default_tls_context : nil
+  end
+
+  protected def self.beryl_tls_context_for(tls : TLSClientContext) : TLSClientContext
+    tls
+  end
+
+  protected def self.beryl_tls_context_for(tls : Nil) : Nil
+    nil
+  end
+
+  # Keeps a given `OpenSSL::SSL::Context::Client`; `http/client/tls/openssl`
+  # defines it for programs that require `openssl`.
+  private def remember_openssl_tls_context(tls : TLSContext) : Nil
   end
 
   # Creates a new HTTP client bound to an existing `IO`.
@@ -185,7 +239,7 @@ class HTTP::Client
   # uri = URI.parse("https://secure.example.com")
   # client = HTTP::Client.new(uri)
   #
-  # client.tls? # => #<OpenSSL::SSL::Context::Client>
+  # client.tls? # => #<Crystal::Beryl::TLS::Context::Client>
   # client.get("/")
   # ```
   # This constructor will *ignore* any path or query segments in the URI
@@ -214,7 +268,7 @@ class HTTP::Client
   #
   # uri = URI.parse("https://secure.example.com")
   # HTTP::Client.new(uri) do |client|
-  #   client.tls? # => #<OpenSSL::SSL::Context::Client>
+  #   client.tls? # => #<Crystal::Beryl::TLS::Context::Client>
   #   client.get("/")
   # end
   # ```
@@ -584,21 +638,16 @@ class HTTP::Client
     set_defaults request
     run_before_request_callbacks(request)
 
-    begin
-      response = exec_internal_single(request, implicit_compression: implicit_compression)
-    rescue exc : IO::Error
-      raise exc if @io.nil? # do not retry if client was closed
-      response = nil
+    response = retry_once(request) do
+      exec_internal_single(request, implicit_compression: implicit_compression)
     end
-    return handle_response(response) if response
 
-    # Server probably closed the connection, so retry once
+    raise IO::EOFError.new("Unexpected end of http response") unless response
+
+    handle_response(response)
+  rescue ex : IO::Error
     close
-    request.body.try &.rewind
-    response = exec_internal_single(request, implicit_compression: implicit_compression)
-    return handle_response(response) if response
-
-    raise IO::EOFError.new("Unexpected end of http response")
+    raise ex
   end
 
   private def exec_internal_single(request, implicit_compression = false)
@@ -636,30 +685,80 @@ class HTTP::Client
     set_defaults request
     run_before_request_callbacks(request)
 
-    exec_internal_single(request, ignore_io_error: true, implicit_compression: implicit_compression) do |response|
-      if response
-        return handle_response(response) { yield response }
+    user_exception = nil
+    retry_once(request) do
+      exec_internal_single(request, implicit_compression: implicit_compression) do |response|
+        if response
+          handle_response(response) do
+            result = yield response
+          rescue exc : Exception
+            # Capture exception in user code to re-raise it afterwards, so it
+            # does not interfere with the retry logic in case of an IO error in
+            # user code.
+            user_exception = exc
+            break
+          else
+            return result
+          end
+        end
       end
+    end
+
+    raise user_exception if user_exception
+
+    raise IO::EOFError.new("Unexpected end of http response")
+  rescue ex : IO::Error
+    close
+    raise ex
+  end
+
+  # Determine whether we should retry a request after an IO error happened,
+  # which might've been caused by a stale connection broken down.
+  #
+  # The conditions are inspired from the implementation in Go's net/http library:
+  # https://github.com/golang/go/blob/608e9fac9055aa188c513f4dd53f12e692bc3c0c/src/net/http/transport.go#L808
+  private def should_retry_request?(request, exc, reusing_connection) : Bool
+    # The client was closed explicitly
+    return false if @io.nil?
+
+    # If the connection is fresh, the server should not have hung up on us and
+    # there's no reason to retry.
+    return false unless reusing_connection
+
+    # Only retry if the error connection was reset by the peer, which is a
+    # strong indicator of a stale connection.
+    return false unless exc.nil? || exc.os_error.in?(Errno::ECONNRESET, WinError::WSAECONNRESET, Errno::EPIPE, WinError::WSAECONNABORTED)
+
+    # Do not retry requests if they are not replayable
+    return false unless request.replayable?
+
+    true
+  end
+
+  private def retry_once(request, &)
+    reusing_connection = !@io.nil?
+
+    begin
+      result = yield
+    rescue exc : IO::Error
+      unless should_retry_request?(request, exc, reusing_connection)
+        raise exc
+      end
+    else
+      return result if result
+
+      # Reading resulted in EOF which might be caused by a stale connection
+      return unless should_retry_request?(request, nil, reusing_connection)
     end
 
     # Server probably closed the connection, so retry once
     close
-    request.body.try &.rewind
-    exec_internal_single(request, implicit_compression: implicit_compression) do |response|
-      if response
-        return handle_response(response) { yield response }
-      end
-    end
-    raise IO::EOFError.new("Unexpected end of http response")
+
+    yield
   end
 
-  private def exec_internal_single(request, ignore_io_error = false, implicit_compression = false, &)
-    begin
-      send_request(request)
-    rescue ex : IO::Error
-      return yield nil if ignore_io_error && !@io.nil? # ignore_io_error only if client was not closed
-      raise ex
-    end
+  private def exec_internal_single(request, implicit_compression = false, &)
+    send_request(request)
     HTTP::Client::Response.from_io?(io, ignore_body: request.ignore_body?, decompress: implicit_compression) do |response|
       yield response
     end
@@ -797,24 +896,28 @@ class HTTP::Client
     io.write_timeout = @write_timeout if @write_timeout
     io.sync = false
 
-    {% if !flag?(:without_openssl) %}
-      if tls = @tls
-        tcp_socket = io
-        begin
-          io = OpenSSL::SSL::Socket::Client.new(tcp_socket, context: tls, sync_close: true, hostname: @host.rchop('.'))
-        rescue exc
-          # don't leak the TCP socket when the SSL connection failed
-          tcp_socket.close
-          raise exc
-        end
+    if tls = tls_context_for_connection
+      tcp_socket = io
+      begin
+        io = HTTP::Client.open_tls_socket(tcp_socket, tls, hostname.rchop('.'))
+      rescue exc
+        # don't leak the TCP socket when the TLS connection failed
+        tcp_socket.close
+        raise exc
       end
-    {% end %}
+    end
 
     @io = io
   end
 
+  # The context the connection's TLS handshake runs with, or `nil` for plain
+  # HTTP. `http/client/tls/openssl` widens it to a given OpenSSL context.
+  private def tls_context_for_connection : TLSClientContext?
+    @tls
+  end
+
   private def host_header
-    if (@tls && @port != 443) || (!@tls && @port != 80)
+    if (uses_tls? && @port != 443) || (!uses_tls? && @port != 80)
       "#{@host}:#{@port}"
     else
       @host
@@ -837,26 +940,26 @@ class HTTP::Client
   protected def self.tls_flag(uri, context : TLSContext) : TLSContext
     scheme = uri.scheme
     raise ArgumentError.new("Missing scheme: #{uri}") if !scheme
-    {% if flag?(:without_openssl) %}
-      case scheme
-      when "http"  then false
-      when "https" then true
-      else              raise ArgumentError.new "Unsupported scheme: #{scheme}"
-      end
-    {% else %}
+    if context.is_a?(Bool) || context.nil?
       case {scheme, context}
       when {"http", false}, {"http", nil}
         false
-      when {"http", OpenSSL::SSL::Context::Client}
-        raise ArgumentError.new("TLS context given for HTTP URI")
       when {"https", true}, {"https", nil}
         true
-      when {"https", OpenSSL::SSL::Context::Client}
+      else
+        raise ArgumentError.new "Unsupported scheme: #{scheme}"
+      end
+    else
+      # A context: Beryl's, or OpenSSL's in a program that requires `openssl`.
+      case scheme
+      when "http"
+        raise ArgumentError.new("TLS context given for HTTP URI")
+      when "https"
         context
       else
         raise ArgumentError.new "Unsupported scheme: #{scheme}"
       end
-    {% end %}
+    end
   end
 
   protected def self.validate_host(uri)
@@ -922,3 +1025,10 @@ require "socket"
 require "uri"
 require "base64"
 require "./common"
+
+# A program that requires `openssl` can pass an `OpenSSL::SSL::Context::Client`
+# as `tls`; a program that requires `openssl` later gets it from the end of
+# `openssl.cr`.
+{% if @top_level.has_constant?("OpenSSL") && OpenSSL.has_constant?("SSL") && OpenSSL::SSL.has_constant?("Context") && OpenSSL::SSL::Context.has_constant?("Client") %}
+  require "./client/tls/openssl"
+{% end %}

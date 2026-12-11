@@ -21,6 +21,8 @@ class Crystal::CodeGenVisitor
     @last = case node.name
             when "binary"
               codegen_primitive_binary node, target_def, call_args
+            when "simd"
+              codegen_primitive_simd call, node, target_def, call_args
             when "convert"
               codegen_primitive_convert node, target_def, call_args, checked: true
             when "unchecked_convert"
@@ -308,7 +310,7 @@ class Crystal::CodeGenVisitor
   # because it was of higher rank
   def codegen_trunc_binary_op_result(t1, t2, result)
     if t1.normal_rank != t2.normal_rank && t1.rank < t2.rank
-      result = trunc result, llvm_type(t1)
+      trunc result, llvm_type(t1)
     else
       result
     end
@@ -887,7 +889,7 @@ class Crystal::CodeGenVisitor
     type = context.type.remove_typedef.as(PointerInstanceType)
 
     casted_ptr = cast_to_void_pointer(call_args[0])
-    size = builder.mul call_args[1], llvm_size(type.element_type)
+    size = builder.mul call_args[1], int64(@llvm_typer.size_of(@llvm_typer.llvm_type(type.element_type)))
     reallocated_ptr = realloc casted_ptr, size
     cast_to_pointer reallocated_ptr, type.element_type
   end
@@ -1020,37 +1022,58 @@ class Crystal::CodeGenVisitor
 
   def codegen_primitive_class_with_type(type : VirtualType, value)
     type_id = type_id(value, type)
-    metaclass_fun_name = "~metaclass"
-    func = typed_fun?(@main_mod, metaclass_fun_name) || create_metaclass_fun(metaclass_fun_name)
-    func = check_main_fun metaclass_fun_name, func
-    call func, [type_id] of LLVM::Value
+    record_ir_effect(IrSkip::TraceKind::Metaclass)
+    call metaclass_fun, [type_id] of LLVM::Value
   end
 
-  def create_metaclass_fun(name)
-    id_to_metaclass = @program.llvm_id.id_to_metaclass.to_a.sort_by! &.[0]
+  METACLASS_FUN_NAME = "~metaclass"
 
-    in_main do
+  # The function that maps the type id of an object to the type id of its
+  # class, in the module code is being generated into: one of the type
+  # tables (see `TypeTables`).
+  def metaclass_fun : LLVMTypedFunction
+    @type_table_requests.needs_metaclass = true unless type_tables_home
+    type_table_fun(METACLASS_FUN_NAME, LLVM::Type.function([llvm_context.int32], llvm_context.int32)) do
+      create_metaclass_fun(METACLASS_FUN_NAME)
+    end
+  end
+
+  # Makes sure the metaclass function is defined, without declaring it in
+  # the module code is being generated into. A replayed trace asks this way.
+  def request_metaclass_fun : Nil
+    if home = type_tables_home
+      in_module(home) { metaclass_fun }
+    else
+      @type_table_requests.needs_metaclass = true
+    end
+  end
+
+  # The metaclass function reads the class's type id from a table indexed
+  # by the object's type id. A switch with a case per type, which LLVM's
+  # optimizer turns into the same table, took it seconds to do so for a
+  # program of ten thousand types (`SimplifyCFGPass`), and its object was
+  # compiled again whenever a type was added.
+  def create_metaclass_fun(name)
+    id_limit = @program.llvm_id.id_limit
+
+    in_module(type_tables_home || raise "BUG: #{name} is defined before the type tables are generated") do
+      # An id that is no type's (possible with ids kept from an earlier
+      # build) maps to 0; no value ever carries such an id.
+      list_of_metaclass_ids = Array(LLVM::Value).new(id_limit, int32(0))
+      @program.llvm_id.id_to_metaclass.each do |type_id, metaclass_id|
+        list_of_metaclass_ids[type_id] = int32(metaclass_id)
+      end
+      table_type = llvm_context.int32.array(id_limit)
+      table = @llvm_mod.globals.add(table_type, "#{name}:table")
+      table.linkage = LLVM::Linkage::Private
+      table.initializer = llvm_context.int32.const_array(list_of_metaclass_ids)
+      table.global_constant = true
+
       define_main_function(name, ([llvm_context.int32]), llvm_context.int32) do |func|
         set_internal_fun_debug_location(func, name)
 
-        arg = func.params.first
-
-        current_block = insert_block
-
-        cases = {} of LLVM::Value => LLVM::BasicBlock
-        id_to_metaclass.each do |(type_id, metaclass_id)|
-          block = new_block "type_#{type_id}"
-          cases[int32(type_id)] = block
-          position_at_end block
-          ret int32(metaclass_id)
-        end
-
-        otherwise = new_block "otherwise"
-        position_at_end otherwise
-        unreachable
-
-        position_at_end current_block
-        @builder.switch arg, otherwise, cases
+        type_id = func.params.first
+        ret load(llvm_context.int32, gep(table_type, table, int32(0), type_id))
       end
     end
   end

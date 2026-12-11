@@ -2,7 +2,12 @@ module Crystal
   class CrystalLLVMBuilder
     property end : Bool
 
-    def initialize(@builder : LLVM::Builder, @llvm_typer : LLVMTyper, @printf : LLVMTypedFunction)
+    # How many instructions were built with this builder.
+    getter instruction_count = 0_i64
+
+    # *printf* returns the declaration of `printf` in the module code is
+    # being generated into; it is only called by `#printf`.
+    def initialize(@builder : LLVM::Builder, @llvm_typer : LLVMTyper, @printf : -> LLVMTypedFunction)
       @end = false
     end
 
@@ -46,7 +51,7 @@ module Crystal
       end
 
       begin
-        call @printf, [global_string_pointer(format)] + args, bundle: funclet
+        call @printf.call, [global_string_pointer(format)] + args, bundle: funclet
       ensure
         funclet.dispose
       end
@@ -79,14 +84,15 @@ module Crystal
 
     {% for name in %w(add add_handler alloca and ashr atomicrmw bit_cast build_catch_ret call
                      catch_pad catch_switch clear_current_debug_location cmpxchg cond
-                     current_debug_location exact_sdiv extract_value fadd fcmp fdiv fence fmul
-                     fp2si fp2ui fpext fptrunc fsub global_string_pointer icmp inbounds_gep int2ptr
+                     current_debug_location exact_sdiv extract_element extract_value fadd fcmp fdiv fence fmul fneg
+                     fp2si fp2ui fpext fptrunc fsub global_string_pointer icmp inbounds_gep insert_element int2ptr
                      invoke landing_pad load lshr mul not or phi ptr2int sdiv select
-                     set_current_debug_location sext shl si2fp srem store store_volatile sub switch
+                     set_current_debug_location sext shl shuffle_vector si2fp srem store store_volatile sub switch
                      trunc udiv ui2fp urem va_arg xor zext) %}
       def {{name.id}}(*args, **kwargs)
         return llvm_nil if @end
 
+        @instruction_count += 1
         @builder.{{name.id}}(*args, **kwargs)
       end
     {% end %}

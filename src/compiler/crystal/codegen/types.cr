@@ -98,11 +98,16 @@ module Crystal
       end
     end
 
-    def llvm_name
-      String.build do |io|
+    # The name of this type in LLVM IR. Kept once built: every module that
+    # uses the type asks for it, and IR generation creates thousands of
+    # modules.
+    def llvm_name : String
+      @llvm_name ||= String.build do |io|
         llvm_name io
       end
     end
+
+    @llvm_name : String?
 
     def llvm_name(io)
       to_s_with_options io, codegen: true
@@ -165,12 +170,6 @@ module Crystal
       else
         union_types
       end
-    end
-  end
-
-  class TypeDefType
-    def llvm_name(io)
-      typedef.llvm_name(io)
     end
   end
 

@@ -75,10 +75,16 @@ STDERR = IO::FileDescriptor.from_stdio(2)
 #
 # See `Process.executable_path` for a more convenient alternative that always
 # returns the absolute real path to the executable file (if it exists).
-PROGRAM_NAME = String.new(ARGV_UNSAFE.value)
+#
+# A host may start the program with no arguments at all (`argc` is 0, as many
+# WebAssembly hosts do) or with a null `argv[0]`; the name is then empty.
+PROGRAM_NAME = begin
+  program_name_pointer = ARGC_UNSAFE > 0 ? ARGV_UNSAFE.value : Pointer(UInt8).null
+  program_name_pointer.null? ? "" : String.new(program_name_pointer)
+end
 
 # An array of arguments passed to the program.
-ARGV = Array.new(ARGC_UNSAFE - 1) { |i| String.new(ARGV_UNSAFE[1 + i]) }
+ARGV = Array.new(ARGC_UNSAFE > 1 ? ARGC_UNSAFE - 1 : 0) { |argument_index| String.new(ARGV_UNSAFE[1 + argument_index]) }
 
 # An `IO` for reading files from `ARGV`.
 #
@@ -577,30 +583,12 @@ def abort(message = nil, status = 1) : NoReturn
   exit status
 end
 
-{% if !flag?(:preview_mt) && flag?(:unix) %}
-  class Process
-    # :nodoc:
-    #
-    # Hooks are defined here due to load order problems.
-    def self.after_fork_child_callbacks
-      @@after_fork_child_callbacks ||= [
-        # reinit event loop first:
-        -> { Crystal::EventLoop.current.after_fork },
-
-        # reinit signal handling:
-        ->Crystal::System::Signal.after_fork,
-        ->Crystal::System::SignalChildHandler.after_fork,
-
-        # additional reinitialization
-        ->Random::DEFAULT.new_seed,
-        -> { Random.thread_default.new_seed },
-      ] of -> Nil
-    end
-  end
+{% if flag?(:win32) && (!flag?(:without_mt) && !flag?(:preview_mt) || flag?(:execution_context)) %}
+  Crystal::EventLoop::IOCP.start_forwarder_thread
 {% end %}
 
-{% unless flag?(:interpreted) || flag?(:wasm32) %}
-  {% if flag?(:execution_context) %}
+{% unless flag?(:wasm32) %}
+  {% if !flag?(:without_mt) && !flag?(:preview_mt) || flag?(:execution_context) %}
     Fiber::ExecutionContext.init_default_context
   {% else %}
     Crystal::Scheduler.init
@@ -620,8 +608,4 @@ end
   {% else %}
     Crystal::System::Signal.setup_default_handlers
   {% end %}
-{% end %}
-
-{% if flag?(:interpreted) && flag?(:unix) && Crystal::Interpreter.class.has_method?(:signal_descriptor) %}
-  Crystal::System::Signal.setup_default_handlers
 {% end %}

@@ -128,9 +128,15 @@ struct Crystal::TypeDeclarationProcessor
       @guessed_instance_vars, @initialize_infos, @instance_vars_outside, @errors)
   end
 
-  def process(node)
+  # *finished_hooks* is false for the declarations of a new file a build
+  # server takes in (`InferReuse::NewFile`): the hooks ran in the kept build.
+  def process(node, finished_hooks : Bool = true)
     # First check type declarations
-    @program.visit_with_finished_hooks(node, type_decl_visitor)
+    if finished_hooks
+      @program.visit_with_finished_hooks(node, type_decl_visitor)
+    else
+      node.accept type_decl_visitor
+    end
 
     # Use the last type found for class variables to declare them
     type_decl_visitor.class_vars.each do |owner, vars|
@@ -141,7 +147,11 @@ struct Crystal::TypeDeclarationProcessor
 
     # Then use several syntactic rules to infer the types of
     # variables that don't have an explicit type set
-    @program.visit_with_finished_hooks(node, type_guess_visitor)
+    if finished_hooks
+      @program.visit_with_finished_hooks(node, type_guess_visitor)
+    else
+      node.accept type_guess_visitor
+    end
 
     # Process class variables
     type_guess_visitor.class_vars.each do |owner, vars|
@@ -177,6 +187,9 @@ struct Crystal::TypeDeclarationProcessor
     remove_error owner, name
 
     if owner.extern? && !type.allowed_in_lib?
+      if vector_type = type.simd_vector_by_value
+        raise TypeException.new(vector_type.by_value_across_c_boundary_message, location.not_nil!)
+      end
       raise TypeException.new("only primitive types, pointers, structs, unions, enums and tuples are allowed in extern struct declarations, not #{type}", location.not_nil!)
     end
 
@@ -264,7 +277,7 @@ struct Crystal::TypeDeclarationProcessor
       if extender = find_extending_type(owner)
         raise TypeException.new("can't declare instance variables in #{owner} because #{extender} extends it", type_decl.location)
       end
-    elsif owner.metaclass?
+    elsif owner.metaclass? || !owner.is_a?(InstanceVarContainer)
       raise TypeException.new("can't declare instance variables in #{owner}", type_decl.location)
     end
 
@@ -378,7 +391,7 @@ struct Crystal::TypeDeclarationProcessor
       if extender = find_extending_type(owner)
         raise TypeException.new("can't declare instance variables in #{owner} because #{extender} extends it", type_info.location)
       end
-    elsif owner.metaclass?
+    elsif owner.metaclass? || !owner.is_a?(InstanceVarContainer)
       raise TypeException.new("can't declare instance variables in #{owner}", type_info.location)
     end
 
@@ -530,11 +543,17 @@ struct Crystal::TypeDeclarationProcessor
       end
     end
 
-    # Get all instance vars assigned in all the initialize methods
+    # Get all instance vars assigned in all the initialize methods, plus
+    # any that the type itself explicitly declared (`@x : Int32`).
+    # Declared-but-never-assigned ivars must still be checked so
+    # subclasses that override `initialize` are required to initialize
+    # them — without this they could silently leave the ivar uninitialized
+    # and segfault at access time (#16729).
     all_instance_vars = [] of String
     infos.each do |info|
       info.instance_vars.try { |ivars| all_instance_vars.concat(ivars) }
     end
+    @explicit_instance_vars[owner]?.try &.each_key { |name| all_instance_vars << name }
     all_instance_vars.uniq!
 
     # Then check which ones are assigned in all of them

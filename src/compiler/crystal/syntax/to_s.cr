@@ -3,10 +3,6 @@ require "./visitor"
 
 module Crystal
   class ASTNode
-    def inspect(io : IO) : Nil
-      to_s(io)
-    end
-
     def to_s(io : IO, macro_expansion_pragmas = nil, emit_doc = false, emit_location_pragmas : Bool = false) : Nil
       visitor = ToSVisitor.new(io, macro_expansion_pragmas: macro_expansion_pragmas, emit_doc: emit_doc, emit_location_pragmas: emit_location_pragmas)
       self.accept visitor
@@ -40,15 +36,12 @@ module Crystal
       @inside_macro = 0
     end
 
+    # The expression wrapped by the `VisibilityModifier` being written. Its doc
+    # comment was already written before the `private` or `protected` keyword.
+    @expression_documented_by_visibility_modifier : ASTNode? = nil
+
     def visit_any(node)
-      if @emit_doc && (doc = node.doc) && !doc.empty?
-        doc.each_line(chomp: true) do |line|
-          @str << "# "
-          @str << line
-          newline
-          append_indent
-        end
-      end
+      write_doc_comment(node) if @emit_doc
 
       if (macro_expansion_pragmas = @macro_expansion_pragmas) && (loc = node.location) && (filename = loc.filename).is_a?(String)
         pragmas = macro_expansion_pragmas[@str.pos.to_i32] ||= [] of Lexer::LocPragma
@@ -56,6 +49,38 @@ module Crystal
       end
 
       true
+    end
+
+    # Writes *node*'s doc comment as `#` lines before the node.
+    #
+    # The parser gives a visibility modifier and the expression it wraps the
+    # same doc comment. The comment is written once, before the keyword:
+    # written again between `private` and the expression, it would comment out
+    # the rest of that line, and re-parsing a macro expansion would fail.
+    private def write_doc_comment(node : ASTNode) : Nil
+      return if node.same?(@expression_documented_by_visibility_modifier)
+
+      doc = node.doc
+      doc = doc_of_wrapped_expression(node) if node.is_a?(VisibilityModifier) && (doc.nil? || doc.empty?)
+      return if doc.nil? || doc.empty?
+
+      doc.each_line(chomp: true) do |line|
+        @str << "# "
+        @str << line
+        newline
+        append_indent
+      end
+    end
+
+    # The doc comment of the expression *modifier* wraps, looking through
+    # nested visibility modifiers (`private private def foo`) to the first one
+    # that has a doc. A macro can copy a doc onto the generated expression alone.
+    private def doc_of_wrapped_expression(modifier : VisibilityModifier) : String?
+      expression = modifier.exp
+      doc = expression.doc
+      return doc if doc && !doc.empty?
+
+      doc_of_wrapped_expression(expression) if expression.is_a?(VisibilityModifier)
     end
 
     private def write_extra_newlines(first_node_location : Location?, second_node_location : Location?) : Nil
@@ -1149,15 +1174,20 @@ module Crystal
     end
 
     def visit(node : Union)
-      node.types.join(@str, " | ", &.accept self)
+      @str << "(" if node.parens?
+
+      if node.singleton?
+        drop_parens_for_proc_notation(node.types.first, &.accept(self))
+      else
+        node.types.join(@str, " | ", &.accept self)
+      end
+
+      @str << ")" if node.parens?
       false
     end
 
     def visit(node : Metaclass)
-      needs_parens = node.name.is_a?(Union)
-      @str << '(' if needs_parens
       node.name.accept self
-      @str << ')' if needs_parens
       @str << ".class"
       false
     end
@@ -1363,7 +1393,15 @@ module Crystal
     def visit(node : VisibilityModifier)
       @str << node.modifier.to_s.downcase
       @str << ' '
-      node.exp.accept self
+
+      expression = node.exp
+      outer_expression = @expression_documented_by_visibility_modifier
+      @expression_documented_by_visibility_modifier = expression
+      begin
+        expression.accept self
+      ensure
+        @expression_documented_by_visibility_modifier = outer_expression
+      end
       false
     end
 
@@ -1871,7 +1909,7 @@ module Crystal
           # call arguments
           node.declared_type.is_a?(ProcNotation)
         else
-          false
+          node.is_a?(ProcNotation)
         end
 
       drop_parens_for_proc_notation(outermost_type_is_proc_notation) { yield node }

@@ -71,4 +71,25 @@ describe Digest::CRC32 do
     combined = Digest::CRC32.combine(crc1, crc2, " world!".size)
     Digest::CRC32.checksum("hello world!").should eq(combined)
   end
+
+  it "combines checksums of pieces of every size" do
+    content = Bytes.new(70_000) { |index| (index * 31 + index // 7).to_u8! }
+    {0, 1, 2, 3, 100, 4_095, 65_536, 69_999}.each do |split|
+      first, second = content[0, split], content[split, content.size - split]
+      Digest::CRC32.combine(Digest::CRC32.checksum(first), Digest::CRC32.checksum(second), second.size)
+        .should eq(Digest::CRC32.checksum(content))
+    end
+  end
+
+  # Mica's folding CRC against its own table-driven body; -Duse_libz runs zlib's CRC.
+  {% unless flag?(:use_libz) %}
+    it "matches the table-driven CRC on inputs long enough to fold several streams" do
+      random = Random.new(42)
+      data = Bytes.new(3 * 4096 * 3 + 3 * 256 * 2 + 77) { random.rand(256).to_u8 }
+      {0, 1, 7, 8, 767, 768, 769, 3 * 4096 - 1, 3 * 4096, 3 * 4096 + 9, 2 * 3 * 4096 + 3 * 256 + 5, data.size}.each do |size|
+        Crystal::Mica::Deflate::CRC32.update(0_u32, data.to_unsafe, size).should eq(
+          Crystal::Mica::Deflate::CRC32.update_with_tables(0_u32, data.to_unsafe, size))
+      end
+    end
+  {% end %}
 end

@@ -70,7 +70,40 @@ module Unicode
   # is that it does not compute anything else, such as the code points
   # themselves or their count, because the required handling for invalid byte
   # sequences would significantly slow down the loop.
+  #
+  # On x86-64 processors with BMI2 the loop runs a body compiled for `+bmi2`,
+  # chosen at run time: each step shifts by a variable count, which BMI2's
+  # `shrx` does in one micro-operation where `shr` by `cl` takes three on Intel
+  # processors. Both bodies inline the same loop and give the same answer.
   def self.valid?(bytes : Bytes) : Bool
+    {% if flag?(:x86_64) %}
+      return valid_with_bmi2?(bytes) if UTF8Validation::HAS_BMI2
+    {% end %}
+    valid_with_baseline?(bytes)
+  end
+
+  # :nodoc:
+  # `valid?` compiled for the build's CPU (the target's baseline unless
+  # `--mcpu` or `--mattr` name another), with no feature of its own.
+  def self.valid_with_baseline?(bytes : Bytes) : Bool
+    validate_utf8(bytes)
+  end
+
+  {% if flag?(:x86_64) %}
+    # :nodoc:
+    # `valid?` compiled for the build's CPU plus BMI2; call it only when
+    # `UTF8Validation::HAS_BMI2`.
+    @[TargetFeature("+bmi2")]
+    def self.valid_with_bmi2?(bytes : Bytes) : Bool
+      validate_utf8(bytes)
+    end
+  {% end %}
+
+  # The loop of `valid?`. Always inlined, so each caller compiles it with its
+  # own features (a `@[TargetFeature]` caller keeps the build's features and
+  # adds its own, so the call inlines).
+  @[AlwaysInline]
+  private def self.validate_utf8(bytes : Bytes) : Bool
     state = 0_u64
     table = UTF8_ENCODING_DFA.to_unsafe
     s = bytes.to_unsafe
@@ -91,6 +124,29 @@ module Unicode
     end
 
     state & 0x3F == 0
+  end
+
+  # :nodoc:
+  # Whether this processor has BMI2 (CPUID leaf 7, EBX bit 8), read once when
+  # the program starts. `-Dunicode_baseline_validation` keeps it false, so a
+  # test can run the baseline body on a processor that has BMI2.
+  module UTF8Validation
+    {% if flag?(:x86_64) && !flag?(:unicode_baseline_validation) %}
+      private def self.has_bmi2? : Bool
+        eax = 0_u32
+        ebx = 0_u32
+        ecx = 0_u32
+        edx = 0_u32
+        asm("cpuid" : "={eax}"(eax), "={ebx}"(ebx), "={ecx}"(ecx), "={edx}"(edx) : "{eax}"(0_u32), "{ecx}"(0_u32) : "flags")
+        return false if eax < 7
+        asm("cpuid" : "={eax}"(eax), "={ebx}"(ebx), "={ecx}"(ecx), "={edx}"(edx) : "{eax}"(7_u32), "{ecx}"(0_u32) : "flags")
+        ebx.bit(8) == 1
+      end
+
+      HAS_BMI2 = has_bmi2?
+    {% else %}
+      HAS_BMI2 = false
+    {% end %}
   end
 
   private UTF8_ENCODING_DFA = begin

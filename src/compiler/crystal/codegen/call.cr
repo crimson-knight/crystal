@@ -47,6 +47,37 @@ class Crystal::CodeGenVisitor
     end
   end
 
+  # Converts a call's receiver or argument to the type the target def was
+  # typed with. A `@[TypeOnce]` def can declare a wider type than the
+  # call passes, which is an upcast; every other def gets the usual downcast.
+  private def type_once_cast(target_def : Def, value : LLVM::Value, to_type : Type, from_type : Type) : LLVM::Value
+    if target_def.type_once?
+      from = from_type.remove_indirection
+      to = to_type.remove_indirection
+      # A method typed once for every instance of a generic class takes the
+      # receiver as the erased instance: an object pointer (or, for a class
+      # method, a type id) of the same representation.
+      return value if from != to && erased_instance_receiver?(to)
+      if from != to && !from.is_a?(VoidType) && type_once_upcast?(from, to)
+        return upcast(value, to_type, from_type)
+      end
+    end
+    downcast(value, to_type, from_type, true)
+  end
+
+  private def type_once_upcast?(from : Type, to : Type) : Bool
+    if from.is_a?(UnionType)
+      to.is_a?(UnionType) && from.union_types.all? { |member| to.union_types.includes?(member) || to.union_types.any? { |wide| type_once_upcast?(member, wide) } }
+    elsif to.is_a?(UnionType)
+      to.union_types.includes?(from) || to.union_types.any? { |wide| wide.is_a?(VirtualType) && type_once_upcast?(from, wide) }
+    elsif to.is_a?(VirtualType)
+      from = from.base_type if from.is_a?(VirtualType)
+      from.implements?(to.base_type)
+    else
+      false
+    end
+  end
+
   def prepare_call_args_non_external(node, target_def, owner)
     is_primitive = target_def.body.is_a?(Primitive)
 
@@ -76,10 +107,13 @@ class Crystal::CodeGenVisitor
         call_args << llvm_nil
       else
         if obj && obj.type.passed_as_self?
-          call_args << downcast(@last, target_def.owner, obj.type, true)
+          call_args << type_once_cast(target_def, @last, target_def.owner, obj.type)
         else
           if node.uses_with_scope? && (yield_scope = context.vars["%scope"]?)
             call_args << downcast(yield_scope.pointer, target_def.owner, node.with_scope.not_nil!, true)
+          elsif target_def.type_once? && (self_var = context.vars["self"]?)
+            # An implicit call on `self` from a subclass's own copy.
+            call_args << type_once_cast(target_def, self_var.pointer, owner, self_var.type)
           else
             call_args << llvm_self(owner)
           end
@@ -98,13 +132,17 @@ class Crystal::CodeGenVisitor
       else
         call_arg = @last
         call_arg = llvm_nil if arg.type.nil_type?
-        call_arg = downcast(call_arg, def_arg.type, arg.type, true)
+        call_arg = type_once_cast(target_def, call_arg, def_arg.type, arg.type)
       end
+
+      # A `@[TypeOnce]` parameter can be wider than the argument: the value is
+      # then passed in the parameter's representation.
+      passed_type = target_def.type_once? ? def_arg.type : arg.type
 
       # - C calling convention passing needs a separate handling of pass-by-value
       # - Primitives might need a separate handling (for example invoking a Proc)
-      if arg.type.passed_by_value? && !c_calling_convention && !is_primitive
-        call_arg = load(llvm_type(arg.type), call_arg)
+      if passed_type.passed_by_value? && !c_calling_convention && !is_primitive
+        call_arg = load(llvm_type(passed_type), call_arg)
       end
 
       call_args << call_arg
@@ -247,8 +285,8 @@ class Crystal::CodeGenVisitor
       final_value = alloca cast
       final_value_casted = cast_to_void_pointer final_value
       gep_call_arg = cast_to_void_pointer gep(llvm_type(call_arg_type), call_arg, 0, 0)
-      size = @abi.size(abi_arg_type.type)
-      align = @abi.align(abi_arg_type.type)
+      size = abi.size(abi_arg_type.type)
+      align = abi.align(abi_arg_type.type)
       memcpy(final_value_casted, gep_call_arg, size_t(size), align, int1(0))
       call_arg = load cast, final_value
     else
@@ -263,8 +301,8 @@ class Crystal::CodeGenVisitor
     final_value = alloca abi_arg_type.type
     final_value_casted = cast_to_void_pointer final_value
     call_arg_casted = cast_to_void_pointer call_arg
-    size = @abi.size(abi_arg_type.type)
-    align = @abi.align(abi_arg_type.type)
+    size = abi.size(abi_arg_type.type)
+    align = abi.align(abi_arg_type.type)
     memcpy(final_value_casted, call_arg_casted, size_t(size), align, int1(0))
     final_value
   end
@@ -320,7 +358,7 @@ class Crystal::CodeGenVisitor
   end
 
   def codegen_call_with_block_as_fun_literal(node, fun_literal, self_type, call_args)
-    accept fun_literal
+    request_value(fun_literal)
     call_args.push @last
 
     target_def = node.target_def
@@ -343,9 +381,9 @@ class Crystal::CodeGenVisitor
       obj_type_id = context.vars["%scope"].pointer
     else
       owner = node.scope
-      obj_type_id = llvm_self
+      obj_type_id = llvm_self if owner.passed_as_self?
     end
-    obj_type_id = type_id(obj_type_id, owner)
+    obj_type_id = type_id(obj_type_id, owner) if obj_type_id
 
     # Create self var if available
     if node_obj
@@ -378,15 +416,32 @@ class Crystal::CodeGenVisitor
     with_cloned_context do
       context.vars = new_vars
 
+      # The branches that no created type can select (see `DispatchPrune`)
+      # are left out; in check mode they are kept and stop the program. One
+      # branch always stays, so the code after the call has a value to work
+      # with even where the whole call is dead.
+      dispatch_prune = @dispatch_prune
+      list_of_left_out = target_defs.map { |a_def| dispatch_prune ? dispatch_prune.prunes?(node, a_def) : false }
+      list_of_left_out[0] = false if list_of_left_out.all?
+      left_out_any = false
       Phi.open(self, node, old_needs_value) do |phi|
         # Iterate all defs and check if any match the current types, given their ids (obj_type_id and arg_type_ids)
-        target_defs.each do |a_def|
-          if is_super
+        target_defs.each_with_index do |a_def, index|
+          left_out = list_of_left_out[index]
+          if left_out && dispatch_prune.try(&.mode.on?)
+            left_out_any = true
+            @left_out_branch_count += 1
+            next
+          end
+
+          if obj_type_id && !is_super
+            result = match_type_id(owner, a_def.owner, obj_type_id)
+          else
+            # If owner is not passed then it cannot possibly affect dispatch
             # A super call always matches the obj type
             result = int1(1)
-          else
-            result = match_type_id(owner, a_def.owner, obj_type_id)
           end
+
           node.args.each_with_index do |node_arg, i|
             a_def_arg = a_def.args[i]
             if node_arg.supports_autocast?(!@program.has_flag?("no_number_autocast"))
@@ -407,6 +462,12 @@ class Crystal::CodeGenVisitor
 
           position_at_end current_def_label
 
+          if left_out
+            codegen_unreachable_type(node) { dispatch_type_name(obj_type_id, owner) }
+            position_at_end next_def_label
+            next
+          end
+
           # Prepare this specific call
           call.target_defs = [a_def] of Def
           call.obj.try &.set_type(a_def.owner)
@@ -423,6 +484,12 @@ class Crystal::CodeGenVisitor
           phi.add @last, call.type
           position_at_end next_def_label
         end
+        # Where a left out type arrives after all, the program stops with an
+        # "unreachable type" error, in release builds too: the check costs
+        # one cold call, and a wrong analysis must never run on silently.
+        if left_out_any
+          codegen_unreachable_type(node) { dispatch_type_name(obj_type_id, owner) }
+        end
         unreachable
       end
     end
@@ -430,8 +497,62 @@ class Crystal::CodeGenVisitor
     @needs_value = old_needs_value
   end
 
+  # The name of the type a dispatch branches on, for the "unreachable type"
+  # error: read from the type id at run time, or the owner's name when the
+  # owner is not passed at run time and has no type id (upstream #17424).
+  private def dispatch_type_name(obj_type_id : LLVM::Value?, owner : Type) : LLVM::Value
+    obj_type_id ? type_id_to_class_name(obj_type_id) : build_string_constant(owner.to_s)
+  end
+
+  # Stops the program with an "unreachable type" error: a value of the
+  # type the block names (as a string value) reached *node*, a call compiled
+  # without code for that type (see `DispatchPrune`). The block only runs
+  # when the error is reported, so a lean build never reads the type name
+  # table.
+  private def codegen_unreachable_type(node : Call, & : -> LLVM::Value) : Nil
+    codegen_unreachable_type(node.name, node.location) { yield }
+  end
+
+  # The same, for a call to the method *call_name* at *location*. Ends the
+  # current block with `unreachable` whether or not the prelude has the
+  # function. With `-Dlean_unreachable` the program traps there instead
+  # (`llvm.trap`, the `unreachable` instruction on wasm32), so it carries
+  # neither the message, the type names nor the source locations.
+  private def codegen_unreachable_type(call_name : String, location : Location?, & : -> LLVM::Value) : Nil
+    if @program.has_flag?("lean_unreachable")
+      call trap_fun
+      unreachable
+      return
+    end
+
+    func = crystal_raise_unreachable_type_fun
+    unless func
+      unreachable
+      return
+    end
+
+    call_args = [
+      cast_to_void_pointer(yield),
+      cast_to_void_pointer(build_string_constant(call_name)),
+      location ? cast_to_void_pointer(build_string_constant(@program.location_for_runtime_message(location))) : llvm_context.void_pointer.null,
+    ] of LLVM::Value
+    call func, call_args
+    unreachable
+  end
+
+  private def trap_fun : LLVMTypedFunction
+    fetch_typed_fun(@llvm_mod, "llvm.trap") do
+      LLVM::Type.function([] of LLVM::Type, @llvm_context.void)
+    end
+  end
+
   def codegen_call(node, target_def, self_type, call_args)
     body = target_def.body
+
+    # Inlined calls and primitives don't go through `codegen_call_or_invoke`,
+    # so their instructions need the call's debug location set here,
+    # otherwise they are attributed to whatever line was last emitted
+    set_current_debug_location node if @debug.line_numbers?
 
     # Try to inline the call
     if try_inline_call(target_def, body, self_type, call_args)
@@ -452,6 +573,22 @@ class Crystal::CodeGenVisitor
     codegen_call_or_invoke(node, target_def, self_type, func, call_args, target_def.raises?, target_def.type)
   end
 
+  # Whether a call to *target_def*, whose body is *body*, generates the body
+  # in place (see `try_inline_call`). The key of a function covers such a
+  # body (see `IrSkip::KeyWalker`), so both ask here.
+  def self.inlines_body_at_call?(target_def : Def, body : ASTNode) : Bool
+    return false if target_def.is_a?(External)
+
+    case body
+    when Nop, NilLiteral, BoolLiteral, CharLiteral, StringLiteral, NumberLiteral, SymbolLiteral, InstanceVar
+      true
+    when Var
+      body.name == "self"
+    else
+      false
+    end
+  end
+
   # If a method's body is just a simple literal, "self", or an instance variable,
   # we always inline it: less code generated, easier job for LLVM to optimize, and
   # avoid a call in non-release builds.
@@ -461,7 +598,7 @@ class Crystal::CodeGenVisitor
   # Additionally, not inlining instance variable getters changes the semantic
   # a program, so we must always inline these.
   def try_inline_call(target_def, body, self_type, call_args)
-    return false if target_def.is_a?(External)
+    return false unless CodeGenVisitor.inlines_body_at_call?(target_def, body)
 
     case body
     when Nop, NilLiteral, BoolLiteral, CharLiteral, StringLiteral, NumberLiteral, SymbolLiteral
@@ -492,7 +629,9 @@ class Crystal::CodeGenVisitor
   end
 
   def inline_call_return_value(target_def, body)
-    if target_def.type.nil_type?
+    if target_def.type.no_return?
+      unreachable
+    elsif target_def.type.nil_type?
       @last = llvm_nil
     else
       @last = upcast(@last, target_def.type, body.type)
@@ -545,8 +684,8 @@ class Crystal::CodeGenVisitor
             cast2 = cast_to_void_pointer(cast1)
             final_value = alloca abi_return.type
             final_value_casted = cast_to_void_pointer final_value
-            size = @abi.size(abi_return.type)
-            align = @abi.align(abi_return.type)
+            size = abi.size(abi_return.type)
+            align = abi.align(abi_return.type)
             memcpy(final_value_casted, cast2, size_t(size), align, int1(0))
             @last = final_value
           end

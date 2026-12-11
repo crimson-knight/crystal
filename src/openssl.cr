@@ -12,8 +12,8 @@ require "./openssl/error"
 # `OpenSSL::SSL::Socket::Server` for servers.  These classes use a default context, but you can provide
 # your own by supplying an `OpenSSL::SSL::Context`.  For more control, consider subclassing `OpenSSL::SSL::Socket`.
 #
-# Hashing algorithms are provided by classes such as `Digest::SHA256` and `Digest::MD5`.  If you need
-# a different option, you can initialize one using the name of the digest with `OpenSSL::Digest`.
+# Hashing through OpenSSL uses `OpenSSL::Digest.new(name)` with the name of the digest. The stdlib's
+# `Digest::SHA256`, `Digest::MD5` and their siblings no longer use OpenSSL; they run on Beryl.
 # A Hash-based Message Authentication Code (HMAC) can be computed using `HMAC` and specifying a digest
 # `Algorithm`.
 #
@@ -164,3 +164,18 @@ require "./openssl/md5"
 require "./openssl/x509/x509"
 require "./openssl/pkcs5"
 require "./openssl/cipher"
+
+# A program that already required `http/server` gets its TLS listener here; a
+# program that requires `http/server` later gets it from the end of that file.
+{% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Server") && HTTP::Server.has_method?(:bind_tcp) %}
+  require "./http/server/tls"
+  require "./http/server/tls/openssl"
+{% end %}
+
+# A program that already required `http/client` can pass an
+# `OpenSSL::SSL::Context::Client` as `tls`; a program that requires
+# `http/client` later gets it from the end of `http/client.cr`. The check
+# names a method near the end of that file, so the overloads land after it.
+{% if @top_level.has_constant?("HTTP") && HTTP.has_constant?("Client") && HTTP::Client.has_method?(:tls_context_for_connection) %}
+  require "./http/client/tls/openssl"
+{% end %}

@@ -3,14 +3,7 @@ require "../spec_helper"
 require "../../support/fibers"
 
 private def wait_for(&)
-  timeout = {% if flag?(:interpreted) %}
-              # TODO: it's not clear why some interpreter specs
-              # take more than 5 seconds to bind to a server.
-              # See #12429.
-              25.seconds
-            {% else %}
-              5.seconds
-            {% end %}
+  timeout = 5.seconds
   now = Time.instant
 
   until yield
@@ -46,7 +39,7 @@ def run_server(server, &)
     wait_for { server.listening? }
     wait_until_blocked f
 
-    {% if flag?(:preview_mt) %}
+    {% unless flag?(:without_mt) %}
       # avoids fiber synchronization issues in specs, like closing the server
       # before we properly listen, ...
       sleep 1.millisecond
@@ -69,7 +62,7 @@ def run_handler(handler, &)
   IO::Stapled.pipe do |server_io, client_io|
     processor = HTTP::Server::RequestProcessor.new(handler)
     f = spawn do
-      processor.process(server_io, server_io)
+      processor.process(server_io)
     rescue exc
       done.send exc
     else
@@ -84,7 +77,17 @@ def run_handler(handler, &)
       yield client
     ensure
       processor.close
+
+      {% if Fiber.has_constant?(:ExecutionContext) && Crystal::EventLoop.has_constant?(:IoUring) %}
+        # FIXME: flaky workaround to avoid OAuth2::Client specs to fail:
+        #
+        # Error while flushing data to the client (HTTP::Server::ClientError)
+        # Caused by: Closed stream (IO::Error)
+        Fiber.yield
+      {% end %}
+
       server_io.close
+
       if exc = done.receive
         raise exc
       end

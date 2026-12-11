@@ -123,14 +123,18 @@ module Spec
         override_default_formatter(Spec::VerboseFormatter.new(self))
       end
 
-      add_split_filter ENV["SPEC_SPLIT"]?
+      begin
+        add_split_filter ENV["SPEC_SPLIT"]?
+      rescue e : ArgumentError
+        abort("Error: SPEC_SPLIT: #{e.message}")
+      end
 
       {% unless flag?(:wasm32) %}
         # TODO(wasm): Enable this once `Process.on_terminate` is implemented
         Process.on_terminate { abort! }
       {% end %}
 
-      {% if flag?(:execution_context) %}
+      {% if Fiber.has_constant?(:ExecutionContext) %}
         if count = ENV["CRYSTAL_WORKERS"]?.try(&.to_i?)
           Fiber::ExecutionContext.default.resize(count)
         end

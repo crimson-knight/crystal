@@ -59,6 +59,7 @@ describe "ASTNode#to_s" do
   expect_to_s %(macro foo\n  %bar = 1\nend)
   expect_to_s %(macro foo\n  %bar = 1; end)
   expect_to_s %(macro foo\n  %bar{1, x} = 1\nend)
+  expect_to_s %(macro foo\n  %bar{}\nend)
   expect_to_s %({% foo %})
   expect_to_s %({{ foo }})
   expect_to_s %({% if foo %}\n  foo_then\n{% end %})
@@ -123,9 +124,9 @@ describe "ASTNode#to_s" do
 
   # 14216
   expect_to_s "def foo(x, **args, &block : _ -> _)\nend"
-  expect_to_s "def foo(x, **args, &block : (_ -> _))\nend", "def foo(x, **args, &block : _ -> _)\nend"
+  expect_to_s "def foo(x, **args, &block : (_ -> _))\nend"
   expect_to_s "def foo(& : ->)\nend"
-  expect_to_s "def foo(& : (->))\nend", "def foo(& : ->)\nend"
+  expect_to_s "def foo(& : (->))\nend"
   expect_to_s "def foo(x : (T -> U) -> V, *args : (T -> U) -> V, y : (T -> U) -> V, **opts : (T -> U) -> V, & : (T -> U) -> V) : ((T -> U) -> V)\nend"
   expect_to_s "foo(x : (T -> U) -> V, W)"
   expect_to_s "foo[x : (T -> U) -> V, W]"
@@ -175,6 +176,57 @@ describe "ASTNode#to_s" do
   expect_to_s "enum A : B\nend"
   expect_to_s "# doc\ndef foo\nend", emit_doc: true
   expect_to_s "class Foo\n  # doc\n  def foo\n  end\nend", emit_doc: true
+  expect_to_s "# doc\nprivate FOO = 1", emit_doc: true
+  expect_to_s "# doc\n#\n# more doc\nprivate FOO = 1", "# doc\n# \n# more doc\nprivate FOO = 1", emit_doc: true
+  expect_to_s "private FOO = 1", emit_doc: true
+  expect_to_s "# doc\nFOO = 1", emit_doc: true
+  expect_to_s "# doc\nprivate def foo\nend", emit_doc: true
+  expect_to_s "class Foo\n  # doc\n  private FOO = 1\nend", emit_doc: true
+  expect_to_s "class Foo\n  # doc\n  protected def foo\n  end\nend", emit_doc: true
+  expect_to_s "# doc\nprivate class Foo\n  # inner doc\n  private def foo\n  end\nend", emit_doc: true
+
+  expect_to_s "# doc\nprivate private def foo\nend", emit_doc: true
+
+  it "writes the wrapped expression's doc before the visibility keyword" do
+    expression = Def.new("foo")
+    expression.doc = "doc"
+    node = VisibilityModifier.new(Visibility::Private, expression)
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("# doc\nprivate def foo\nend")
+  end
+
+  it "writes the wrapped expression's doc when the visibility modifier's doc is empty" do
+    expression = Def.new("foo")
+    expression.doc = "doc"
+    node = VisibilityModifier.new(Visibility::Private, expression)
+    node.doc = ""
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("# doc\nprivate def foo\nend")
+  end
+
+  it "writes the visibility modifier's doc once when the wrapped expression has another" do
+    expression = Def.new("foo")
+    expression.doc = "expression doc"
+    node = VisibilityModifier.new(Visibility::Private, expression)
+    node.doc = "modifier doc"
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("# modifier doc\nprivate def foo\nend")
+  end
+
+  it "writes the innermost expression's doc once before nested visibility modifiers" do
+    expression = Def.new("foo")
+    expression.doc = "doc"
+    node = VisibilityModifier.new(Visibility::Private, VisibilityModifier.new(Visibility::Private, expression))
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("# doc\nprivate private def foo\nend")
+  end
+
+  it "writes no doc for nested visibility modifiers without docs" do
+    node = VisibilityModifier.new(Visibility::Private, VisibilityModifier.new(Visibility::Private, Def.new("foo")))
+
+    String.build { |io| node.to_s(io, emit_doc: true) }.should eq("private private def foo\nend")
+  end
+
   expect_to_s "foo[x, y, a: 1, b: 2]"
   expect_to_s "foo[x, y, a: 1, b: 2] = z"
   expect_to_s %(@[Foo(1, 2, a: 1, b: 2)])
@@ -223,6 +275,16 @@ describe "ASTNode#to_s" do
   expect_to_s %q("#{(1 + 2)}")
   expect_to_s %({(1 + 2) => (3 + 4)})
   expect_to_s %([(1 + 2)] of Int32)
+
+  # Typed constant declarations (#13443)
+  expect_to_s "FOO : Int64 = 123"
+  expect_to_s "FOO : String = \"hey\""
+  expect_to_s %(class Bar\n  CONST : Int32 = 1\nend)
+  expect_to_s %(module Mod\n  NESTED : Float64 = 3.14\nend)
+  expect_to_s "PAIR : Tuple(Int32, String) = {1, \"x\"}"
+  expect_to_s "TYPED : ::Int32 = -5"
+  expect_to_s "::FOO : Int64 = 123"
+  expect_to_s "::Foo::BAR : Int64 = 123"
   expect_to_s %(foo(1, (2 + 3), bar: (4 + 5)))
   expect_to_s %(if (1 + 2\n3)\n  4\nend)
   expect_to_s "%x(whoami)", "`whoami`"

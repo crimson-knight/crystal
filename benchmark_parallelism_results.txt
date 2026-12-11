@@ -1,0 +1,26 @@
+==================================================================
+   Crystal Incremental Compiler - Parallelism Benchmark Results
+==================================================================
+
+  Compiler:     Crystal 1.20.0 [d597126ac] (2026-04-16)
+  Date:         2026-04-22 10:10:01
+  Machine:      arm64, 10 cores
+  Runs/config:  1 (best of N)
+
+==================================================================
+
+  Target              T=1,SEQ  T=1,PAR  T=2,PAR  T=4,PAR  T=8,PAR    1->4x    1->8x
+  --------------------------------------------------------------------------------
+  havlak               3814ms   4331ms   4053ms   3770ms   3609ms    1.01x    1.06x
+
+  --------------------------------------------------------------------------------
+
+  Target: havlak
+    Threads=1, Parse=SEQ:       3814ms
+    Threads=1, Parse=PAR:       4331ms
+    Threads=2, Parse=PAR:       4053ms
+    Threads=4, Parse=PAR:       3770ms  (default)
+    Threads=8, Parse=PAR:       3609ms
+    Speedup (1T,SEQ -> 4T,PAR): 1.01x
+
+==================================================================

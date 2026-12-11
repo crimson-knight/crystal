@@ -118,7 +118,7 @@ class Crystal::ABI::X86_64 < Crystal::ABI
       i = off // 8
       e = (off + t_size + 7) // 8
       while i < e
-        unify(cls, ix + 1, RegClass::Memory)
+        unify(cls, ix + i, RegClass::Memory)
         i += 1
       end
       return
@@ -212,10 +212,14 @@ class Crystal::ABI::X86_64 < Crystal::ABI
       cls[i] = newv
     when newv == RegClass::NoClass
       return
-    when cls[i] == RegClass::Memory, newv == RegClass::Memory
+    when cls[i] == RegClass::Memory
       return
-    when cls[i] == RegClass::Int, newv == RegClass::Int
+    when newv == RegClass::Memory
+      cls[i] = newv
+    when cls[i] == RegClass::Int
       return
+    when newv == RegClass::Int
+      cls[i] = newv
     when cls[i] == RegClass::X87,
          cls[i] == RegClass::X87Up,
          cls[i] == RegClass::ComplexX87,
@@ -278,9 +282,10 @@ class Crystal::ABI::X86_64 < Crystal::ABI
   def has_misaligned_fields?(type : LLVM::Type, offset : Int = 0) : Bool
     case type.kind
     when LLVM::Type::Kind::Struct
-      return false unless type.packed_struct?
       type.struct_element_types.each do |elem|
+        offset = align_offset(offset, elem) unless type.packed_struct?
         return true unless offset.divisible_by?(align(elem))
+        return true if has_misaligned_fields?(elem, offset)
         offset += size(elem)
       end
       false
@@ -301,7 +306,7 @@ class Crystal::ABI::X86_64 < Crystal::ABI
       # misaligned fields, then `size(elem) % align(elem) == 0` must be true,
       # meaning array indices have no effect on element alignment.
       elem = type.element_type
-      has_misaligned_fields?(elem) || type.array_size > 1 && has_misaligned_fields?(elem, size(elem))
+      has_misaligned_fields?(elem, offset) || type.array_size > 1 && has_misaligned_fields?(elem, offset + size(elem))
     else
       false
     end

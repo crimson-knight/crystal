@@ -41,6 +41,13 @@ module Crystal
 
         value_size = {(max_size + (max_alignment - 1)) // max_alignment, 1_u64}.max
         llvm_value_type = @llvm_context.int(max_alignment * 8).array(value_size)
+        if align_of(llvm_value_type) < max_alignment
+          # Before LLVM 18, i128 is only 8-aligned on x86_64, so a union with
+          # a SIMD vector (16-aligned) would get an 8-aligned slot while the
+          # vector's loads and stores promise 16. A vector of 64-bit integers
+          # of the same size has the vector alignment on every LLVM version.
+          llvm_value_type = @llvm_context.int64.vector(max_alignment // 8).array(value_size)
+        end
 
         [@llvm_context.int32, llvm_value_type]
       end
@@ -75,8 +82,20 @@ module Crystal
     def store_in_union(union_type, union_pointer, value_type, value)
       struct_type = llvm_type(union_type)
       store type_id(value, value_type), union_type_id(struct_type, union_pointer)
-      casted_value_ptr = cast_to_pointer(union_value(struct_type, union_pointer), value_type)
-      store value, casted_value_ptr
+      union_value_ptr = union_value(struct_type, union_pointer)
+      store value, cast_to_pointer(union_value_ptr, value_type)
+
+      if union_type.has_inner_pointers?
+        value_size = @llvm_typer.size_of(llvm_type(value_type))
+        union_value_size = @llvm_typer.size_of(struct_type.struct_element_types[1])
+
+        if value_size < union_value_size
+          # source value is smaller than destination union value,
+          # zero the remaining bytes so we don't keep pointer references
+          pointer = gep(llvm_type(@program.int8), cast_to_void_pointer(union_value_ptr), size_t(value_size))
+          memset(pointer, int8(0), size_t(union_value_size - value_size))
+        end
+      end
     end
 
     def store_bool_in_union(target_type, union_pointer, value)
@@ -153,6 +172,20 @@ module Crystal
       else
         # Otherwise, the type ID and the value must be stored separately
         store_union_in_union to_type, to_pointer, from_type, from_pointer
+      end
+
+      if to_type.has_inner_pointers?
+        struct_type = llvm_type(to_type)
+        to_size = @llvm_typer.size_of(struct_type.struct_element_types[1])
+        from_size = @llvm_typer.size_of(llvm_type(from_type).struct_element_types[1])
+
+        if from_size < to_size
+          # source union is smaller than destination union,
+          # zero the remaining bytes so we don't keep pointer references
+          value_ptr = union_value(struct_type, to_pointer)
+          pointer = gep(llvm_type(@program.int8), cast_to_void_pointer(value_ptr), size_t(from_size))
+          memset(pointer, int8(0), size_t(to_size - from_size))
+        end
       end
     end
 

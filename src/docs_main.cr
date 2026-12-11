@@ -6,8 +6,18 @@ require "./annotations"
 require "./compiler/crystal/macros"
 
 require "./*"
-require "./big/**"
-require "./compress/**"
+# `src/big/pure/` (the default build) and `src/big/gmp/` (`-Duse_gmp`) define
+# the same big types, so the docs load the entry file, which picks one.
+require "./big"
+require "./big/json"
+require "./big/yaml"
+# Compress::Deflate has two backends (compress/deflate/lib_z and
+# compress/deflate/mica) that define the same classes; the entry files choose
+# one with `flag?(:use_libz)`, so the docs load them rather than a `**` glob.
+require "./compress/deflate"
+require "./compress/gzip"
+require "./compress/zlib"
+require "./compress/zip"
 require "./crypto/**"
 require "./crystal/syntax_highlighter/*"
 require "./digest/**"

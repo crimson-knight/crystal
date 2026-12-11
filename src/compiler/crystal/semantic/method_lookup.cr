@@ -51,12 +51,14 @@ require "../types"
 # multidispatch. However, we do need to analyze it to check if there's an ambiguity.
 
 module Crystal
-  record NamedArgumentType, name : String, type : Type do
+  record NamedArgumentType, name : String, type : Type, loc : Location? = nil do
     def self.from_args(named_args : Array(NamedArgument)?, with_autocast = false)
       named_args.try &.map do |named_arg|
-        new(named_arg.name, named_arg.value.type(with_autocast: with_autocast))
+        new(named_arg.name, named_arg.value.type(with_autocast: with_autocast), named_arg.location)
       end
     end
+
+    def_equals_and_hash name, type
   end
 
   record CallSignature,
@@ -312,7 +314,7 @@ module Crystal
             end
 
             matched_named_arg_types ||= [] of NamedArgumentType
-            matched_named_arg_types << NamedArgumentType.new(named_arg.name, match_arg_type)
+            matched_named_arg_types << NamedArgumentType.new(named_arg.name, match_arg_type, named_arg.loc)
           else
             # If there's a double splat it's OK, the named arg will be put there
             if a_def.double_splat
@@ -331,7 +333,7 @@ module Crystal
               end
 
               matched_named_arg_types ||= [] of NamedArgumentType
-              matched_named_arg_types << NamedArgumentType.new(named_arg.name, match_arg_type)
+              matched_named_arg_types << NamedArgumentType.new(named_arg.name, match_arg_type, named_arg.loc)
 
               found_unmatched_named_arg = true
               next
@@ -426,6 +428,12 @@ module Crystal
       matches = base_type_matches.matches
       changes = nil
 
+      # The matches of each subtype, in the order the subtypes are visited.
+      # They go before the matches found so far (see below); putting them
+      # together once, at the end, copies each match once instead of once
+      # per later subtype.
+      matches_by_subtype = nil
+
       # Traverse all subtypes
       instance_type.subtypes(base_type).each do |subtype|
         next if is_new && subtype.is_a?(GenericClassInstanceType) && subtype.abstract?
@@ -515,11 +523,20 @@ module Crystal
           else
             # We need to insert the matches before the previous ones
             # because subtypes are more specific matches
-            if matches
-              subtype_matches_matches.concat matches
-            end
-            matches = subtype_matches_matches
+            (matches_by_subtype ||= [] of Array(Match)) << subtype_matches_matches
           end
+        end
+      end
+
+      if matches_by_subtype
+        if matches.nil? && matches_by_subtype.size == 1
+          matches = matches_by_subtype.first
+        else
+          size = matches_by_subtype.sum(&.size) + (matches.try(&.size) || 0)
+          all_matches = Array(Match).new(size)
+          matches_by_subtype.reverse_each { |subtype_matches| all_matches.concat(subtype_matches) }
+          all_matches.concat(matches) if matches
+          matches = all_matches
         end
       end
 

@@ -65,12 +65,40 @@ module Crystal
     # If `true`, doc comments are attached to types and methods.
     property? wants_doc = false
 
+    # The files of this program's macro expansions. Locations refer to a
+    # file by its index in a table that holds it weakly, so the program
+    # keeps the files alive for as long as it lives.
+    getter virtual_files = [] of VirtualFile
+
+    # Where the text of this program's macro expansions is kept (see
+    # `MacroSourceStore`), opened on the first expansion.
+    getter(macro_source_store : MacroSourceStore?) { MacroSourceStore.open }
+
     # If `true`, error messages can be colorized
     property? color = true
 
     # All required files. The set stores absolute files. This way
     # files loaded by `require` nodes are only processed once.
     getter requires = Set(String).new
+
+    # Pre-parsed ASTs from parallel file parsing (Phase 3).
+    # Maps absolute filename to parsed (but not yet normalized) AST.
+    # Used by require_file in semantic_visitor.cr to skip re-parsing
+    # files that were already parsed during the parallel parse phase.
+    property pre_parsed_files : Hash(String, ASTNode)? = nil
+
+    # What this program's build read, for a build server that keeps the
+    # typed program for the next build (see `InferReuse::SourceRecord`).
+    property infer_reuse_record : InferReuse::SourceRecord? = nil
+
+    # Collects the typed defs that type inference creates while a build
+    # server types an edit again (see `InferReuse::Retyper`).
+    property infer_reuse_new_typed_defs : Array(Def)? = nil
+
+    # How many instances of generic types (including tuples and procs) this
+    # program made, so that a build server can tell whether re-typing an edit
+    # needed a new one.
+    property generic_instance_count = 0
 
     # All created unions in a program, indexed by an array of opaque
     # ids of each type in the union. The array (the key) is sorted
@@ -83,7 +111,13 @@ module Crystal
 
     # A String pool to avoid creating the same strings over and over.
     # This pool is passed to the parser, macro expander, etc.
-    getter string_pool = StringPool.new
+    property string_pool = StringPool.new
+
+    # File-level dependency graph for incremental compilation.
+    # Maps user_file => Set(provider_files): which files each file depends on
+    # for type definitions and method calls. Populated during semantic analysis
+    # when Call#instantiate resolves method calls across file boundaries.
+    getter file_dependencies = Hash(String, Set(String)).new { |h, k| h[k] = Set(String).new }
 
     record ConstSliceInfo, name : String, element_type : NumberKind, args : Array(ASTNode) do
       def to_bytes : Bytes
@@ -153,10 +187,35 @@ module Crystal
 
     getter predefined_constants = Array(Const).new
 
-    property compiler : Compiler?
+    {% if flag?(:without_llvm) %}
+      # Frontend-only builds have no Compiler instance (that class needs the
+      # LLVM backend); incremental-compilation checks treat this as disabled.
+      def compiler : Nil
+        nil
+      end
+    {% else %}
+      property compiler : Compiler?
+    {% end %}
+
+    # The output of each shell command a macro runs (backticks or `system`),
+    # by the exact command text, from a target profile. A command found here
+    # is not run. Lets a compiler without subprocesses (WASI) check a program
+    # for a target whose std library asks `pkg-config` for library versions.
+    property macro_shell_answers_by_command : Hash(String, String)? = nil
+
+    # When set, each macro shell command that succeeds is stored here with its
+    # output, to record a target profile (see `FrontendTargetProfile`).
+    property recorded_macro_shell_output_by_command : Hash(String, String)? = nil
+
+    {% unless flag?(:without_llvm) %}
+      # Read only by codegen (fun.cr); a frontend-only build has no Compiler.
+      property optimization_mode = Compiler::OptimizationMode::O0
+    {% end %}
 
     def initialize
       super(self, self, "main")
+
+      VirtualFile.current_program_files = @virtual_files
 
       # Every crystal program comes with some predefined types that we initialize here,
       # like Object, Value, Reference, etc.
@@ -200,6 +259,9 @@ module Crystal
 
       types["Float32"] = @float32 = FloatType.new self, self, "Float32", float, 4, 9
       types["Float64"] = @float64 = FloatType.new self, self, "Float64", float, 8, 10
+
+      types["Float32x4"] = @float32x4 = SimdVectorType.new self, self, "Float32x4", value, float32, 4
+      types["Int32x4"] = @int32x4 = SimdVectorType.new self, self, "Int32x4", value, int32, 4
 
       types["Symbol"] = @symbol = SymbolType.new self, self, "Symbol", value, 4
       types["Pointer"] = pointer = @pointer = PointerType.new self, self, "Pointer", value, ["T"]
@@ -279,8 +341,10 @@ module Crystal
       types["ThreadLocal"] = @thread_local_annotation = AnnotationType.new self, self, "ThreadLocal"
       types["Deprecated"] = @deprecated_annotation = AnnotationType.new self, self, "Deprecated"
       types["Experimental"] = @experimental_annotation = AnnotationType.new self, self, "Experimental"
-
-      define_crystal_constants
+      types["TargetFeature"] = @target_feature_annotation = AnnotationType.new self, self, "TargetFeature"
+      types["TypeOnce"] = @type_once_annotation = AnnotationType.new self, self, "TypeOnce"
+      types["Override"] = @override_annotation = AnnotationType.new self, self, "Override"
+      types["TypeBound"] = @type_bound_annotation = AnnotationType.new self, self, "TypeBound"
 
       # definition in `macros/types.cr`
       define_macro_types
@@ -299,6 +363,38 @@ module Crystal
     # Returns a `CrystalPath` for this program.
     getter(crystal_path) { CrystalPath.new(codegen_target: codegen_target) }
 
+    # *location* as it reads in a message the compiled program prints: a
+    # failed cast, an unreachable type, code that has no type. On wasm32 the
+    # file is written relative to the `CRYSTAL_PATH` entry or the working
+    # directory it sits in, or by its name alone, so a module carries no
+    # absolute path of the machine that built it (wasm32 never decodes a
+    # backtrace, so nothing needs the full path). Elsewhere it is the full
+    # location, as in a backtrace.
+    def location_for_runtime_message(location : Location) : String
+      expanded_location = location.expanded_location
+      return "" unless expanded_location
+
+      filename = expanded_location.filename
+      return expanded_location.to_s unless has_flag?("wasm32") && filename.is_a?(String)
+
+      "#{portable_source_filename(filename)}:#{expanded_location.line_number}:#{expanded_location.column_number}"
+    end
+
+    # *filename* relative to the deepest `CRYSTAL_PATH` entry that holds it,
+    # else relative to the working directory, else its base name.
+    private def portable_source_filename(filename : String) : String
+      list_of_source_roots = crystal_path.entries.map { |entry| File.expand_path(entry) }
+      list_of_source_roots.sort_by!(&.size).reverse!
+      list_of_source_roots.each do |source_root|
+        if relative_filename = filename.lchop?(File.join(source_root, ""))
+          return relative_filename
+        end
+      end
+
+      relative_filename = Crystal.relative_filename(filename)
+      ::Path[relative_filename].absolute? ? File.basename(filename) : relative_filename
+    end
+
     # Returns a `Var` that has `Nil` as a type.
     # This variable is bound to other nodes in the semantic phase for things
     # that need to be nilable, for example to a variable that's only declared
@@ -306,7 +402,7 @@ module Crystal
     getter(nil_var) { Var.new("<nil_var>", nil_type) }
 
     # Defines a predefined constant in the Crystal module, such as BUILD_DATE and VERSION.
-    private def define_crystal_constants
+    def define_crystal_constants
       if build_commit = Crystal::Config.build_commit
         build_commit_const = define_crystal_string_constant "BUILD_COMMIT", build_commit
       else
@@ -347,19 +443,39 @@ module Crystal
       define_crystal_string_constant "VERSION", Crystal::Config.version, <<-MD
         The version of the Crystal compiler.
         MD
-      define_crystal_string_constant "LLVM_VERSION", LLVM.version, <<-MD
+      define_crystal_string_constant "LLVM_VERSION", Crystal::Config.llvm_version, <<-MD
         The version of LLVM used by the Crystal compiler.
         MD
       define_crystal_string_constant "HOST_TRIPLE", Crystal::Config.host_target.to_s, <<-MD
         The LLVM target triple of the host system (the machine that the compiler runs on).
         MD
-      define_crystal_string_constant "TARGET_TRIPLE", Crystal::Config.host_target.to_s, <<-MD
+      define_crystal_string_constant "TARGET_TRIPLE", codegen_target.to_s, <<-MD
         The LLVM target triple of the target system (the machine that the compiler builds for).
+        MD
+      define_string_array_constant "USER_FLAGS", user_flags, <<-MD
+        The flags provided by the user via the `-D` command line argument.
+        MD
+      define_string_array_constant "ALL_FLAGS", flags, <<-MD
+        The combined flags of the user and the program, including the target triple and the user flags.
         MD
     end
 
     private def define_crystal_string_constant(name, value, doc = nil)
       define_crystal_constant name, StringLiteral.new(value).tap(&.set_type(string)), doc
+    end
+
+    private def define_constant(name, value, doc = nil) : Const
+      crystal.types[name] = const = Const.new self, crystal, name, value
+      const.doc = doc
+      const
+    end
+
+    private def define_string_array_constant(name, ary, doc = nil) : Const
+      node = ArrayLiteral.map(ary) { |item| StringLiteral.new(item) }
+      if ary.empty?
+        node.of = Path.global("String")
+      end
+      define_constant(name, node, doc: doc)
     end
 
     private def define_crystal_nil_constant(name, doc = nil)
@@ -375,10 +491,11 @@ module Crystal
       const
     end
 
-    property(target_machine : LLVM::TargetMachine) { codegen_target.to_target_machine }
+    {% unless flag?(:without_llvm) %}
+      property(target_machine : LLVM::TargetMachine) { codegen_target.to_target_machine }
+    {% end %}
 
     def codegen_target=(@codegen_target : Codegen::Target) : Codegen::Target
-      crystal.types["TARGET_TRIPLE"].as(Const).value.as(StringLiteral).value = codegen_target.to_s
       @codegen_target
     end
 
@@ -450,6 +567,24 @@ module Crystal
         types.sort_by! &.opaque_id
         opaque_ids = types.map(&.opaque_id)
         unions[opaque_ids] ||= make_union_type(types, opaque_ids)
+      end
+    end
+
+    # Makes the parts of a program loaded from a type-inference snapshot
+    # (`InferPersist`) that a snapshot can not hold: the default blocks of
+    # two hashes, and the keys of `#unions`, which are object ids sorted by
+    # value and so differ in the loading process.
+    def adopt_after_snapshot : Nil
+      temp_vars = Hash(String, Int32).new { |hash, prefix| hash[prefix] = 1 }
+      temp_vars.merge!(@temp_vars)
+      @temp_vars = temp_vars
+      file_dependencies = Hash(String, Set(String)).new { |hash, key| hash[key] = Set(String).new }
+      file_dependencies.merge!(@file_dependencies)
+      @file_dependencies = file_dependencies
+      list_of_unions = @unions.values
+      @unions.clear
+      list_of_unions.each do |union|
+        @unions[union.union_types.map(&.opaque_id).sort!] = union
       end
     end
 
@@ -537,6 +672,34 @@ module Crystal
       recorded_requires << RecordedRequire.new(filename, relative_to)
     end
 
+    # A glob require (`require "./models/**"`) and the files it found, in
+    # order. An incremental build finds them again to tell a new or removed
+    # file, which no fingerprint of the files it found can show.
+    record GlobRequire, filename : String, relative_to : String, list_of_found_filenames : Array(String) do
+      include JSON::Serializable
+    end
+    getter list_of_glob_requires = [] of GlobRequire
+
+    def record_glob_require(filename : String, relative_to : String?, list_of_found_filenames : Array(String)) : Nil
+      return unless relative_to
+      return unless filename.ends_with?("/*") || filename.ends_with?("/**")
+
+      glob_require = GlobRequire.new(filename, relative_to, list_of_found_filenames)
+      list_of_glob_requires << glob_require unless list_of_glob_requires.includes?(glob_require)
+    end
+
+    # A program a macro ran (`run`) and its arguments. An incremental build
+    # compiles again when a file such a program can read changed (see
+    # `InferReuse::ProgramRunInputs`).
+    record MacroProgramRun, filename : String, list_of_arguments : Array(String) do
+      include JSON::Serializable
+    end
+    getter set_of_macro_program_runs = Set(MacroProgramRun).new
+
+    def record_macro_program_run(filename : String, list_of_arguments : Array(String)) : Nil
+      set_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments)
+    end
+
     def run_requires(node : Require, filenames, &) : Nil
       dependency_printer = compiler.try(&.dependency_printer)
 
@@ -560,12 +723,13 @@ module Crystal
     end
 
     {% for name in %w(object no_return value number reference void nil bool char int int8 int16 int32 int64 int128
-                     uint8 uint16 uint32 uint64 uint128 float float32 float64 string symbol pointer enumerable indexable
+                     uint8 uint16 uint32 uint64 uint128 float float32 float64 float32x4 int32x4 string symbol pointer enumerable indexable
                      array static_array exception tuple named_tuple proc union enum range slice regex crystal
-                     packed_annotation thread_local_annotation no_inline_annotation
+                     packed_annotation thread_local_annotation no_inline_annotation target_feature_annotation
                      always_inline_annotation naked_annotation returns_twice_annotation
                      raises_annotation primitive_annotation call_convention_annotation
-                     flags_annotation link_annotation extern_annotation deprecated_annotation experimental_annotation) %}
+                     flags_annotation link_annotation extern_annotation deprecated_annotation experimental_annotation
+                     type_once_annotation override_annotation type_bound_annotation) %}
       def {{name.id}}
         @{{name.id}}.not_nil!
       end

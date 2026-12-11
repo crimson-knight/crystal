@@ -1,0 +1,35 @@
+require "openssl"
+require "http/client"
+require "http/server/tls"
+require "./ssl"
+
+# An OpenSSL server context and an `HTTP::Client` context that skips
+# verification. The client context is always Beryl's. The specs that need
+# an OpenSSL server on purpose (one held to TLS 1.2, `bind_tls` with an
+# `OpenSSL::SSL::Context::Server`) use this pair.
+def http_tls_context_pair : {OpenSSL::SSL::Context::Server, HTTP::Client::TLSClientContext}
+  server_context, _ = ssl_context_pair
+  {server_context, insecure_http_client_context}
+end
+
+# A Beryl server context of the type `HTTP::Server#bind_tls` and `tls://`
+# URIs take, and an `HTTP::Client` context that skips verification.
+def http_server_tls_context_pair : {HTTP::Server::TLSServerContext, HTTP::Client::TLSClientContext}
+  {http_server_tls_context, insecure_http_client_context}
+end
+
+private def http_server_tls_context : HTTP::Server::TLSServerContext
+  context = HTTP::Server::TLSServerContext.new
+  context.certificate_chain = datapath("openssl", "openssl.crt")
+  context.private_key = datapath("openssl", "openssl.key")
+  context
+end
+
+# Wraps *tcp_server* in Beryl's TLS server, for `HTTP::Server#bind`.
+def http_tls_server(tcp_server : TCPServer, context : HTTP::Server::TLSServerContext) : Socket::Server
+  Crystal::Beryl::TLS::Server.new(tcp_server, context)
+end
+
+private def insecure_http_client_context : HTTP::Client::TLSClientContext
+  HTTP::Client::TLSClientContext.insecure
+end

@@ -341,9 +341,7 @@ struct Pointer(T)
   # ptr2.to_s # => "Pointer(Int32).null"
   # ```
   def to_s(io : IO) : Nil
-    io << "Pointer("
-    io << T.to_s
-    io << ')'
+    io << {{ @type.name.stringify }}
     if address == 0
       io << ".null"
     else
@@ -436,7 +434,9 @@ struct Pointer(T)
       self
     {% else %}
       {% if Number::Primitive.union_types.includes?(T) %}
-        if value == 0
+        # Clearing writes all zero bits, which is 0.0 but not -0.0, so a float
+        # zero only takes this path when its sign bit is clear.
+        if value == 0 {% if T < Float %} && value.sign_bit > 0 {% end %}
           clear(count)
           return self
         end
@@ -500,6 +500,14 @@ struct Pointer(T)
     Pointer(T).new((self.address &+ (boundary &- 1)) & (&-boundary))
   end
 
+  # :nodoc:
+  #
+  # This definition is required for the invalid `Pointer.new` method to not get
+  # documented. This will never be called, the compiler will fail to compile.
+  def initialize
+    raise "can't create instance of a pointer type"
+  end
+
   # Returns a pointer whose memory address is zero. This doesn't allocate memory.
   #
   # When calling a C function you can also pass `nil` instead of constructing a
@@ -540,6 +548,9 @@ struct Pointer(T)
   # # ...
   # ptr[9] # => 0
   # ```
+  #
+  # If the memory can't be allocated (out of memory), the program aborts with
+  # an error message written to the standard error.
   def self.malloc(size : Int = 1)
     if size < 0
       raise ArgumentError.new("Negative Pointer#malloc size")
@@ -564,7 +575,8 @@ struct Pointer(T)
     ptr = Pointer(T).malloc(size)
 
     {% if Number::Primitive.union_types.includes?(T) %}
-      return ptr if value.zero?
+      # Fresh memory is all zero bits: 0.0, but not -0.0.
+      return ptr if value.zero? {% if T < Float %} && value.sign_bit > 0 {% end %}
     {% elsif T < Pointer %}
       return ptr if value.null?
     {% end %}

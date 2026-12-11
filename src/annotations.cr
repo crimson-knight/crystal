@@ -90,3 +90,132 @@ end
 # ```
 annotation Experimental
 end
+
+# The annotation allows to assume special CPU model/features for a method.
+#
+# It is similar to the `--cpu` and `--mattr` build arguments, but where the
+# scope is limited to the annotated `def` or `fun`. It allows to compile a single
+# executable, yet allow some optimized functions that will only run when
+# available, such as specific SIMD instructions for example.
+#
+# CPU feature and model selections only accept values valid for the current
+# target platform architecture.
+#
+# It is a semantic error to call a method with a feature requirement that is
+# invalid for the current target architecture. Calls typically require macro
+# guard clauses on top of runtime feature tests.
+#
+# For example:
+#
+# ```
+# {% if flag?(:x86_64) %}
+#   @[TargetFeature("+avx2")]
+#   private def foo_avx2
+#   end
+#
+#   private def cpu_supports_avx2?
+#   end
+# {% end %}
+#
+# private def foo_portable
+# end
+#
+# def foo
+#   {% if flag?(:x86_64) %}
+#     return foo_avx2 if cpu_supports_avx2?
+#   {% end %}
+#   foo_portable
+# end
+# ```
+#
+# WARNING: When a method has been compiled with a feature and that feature is
+# not supported at runtime, calling this method will result in an illegal
+# instruction, and is undefined behaviour.
+annotation TargetFeature
+end
+
+# Types a method once, against the types its signature declares, instead of
+# once per combination of receiver and argument types that calls it.
+#
+# ```
+# abstract class Record
+#   @[TypeOnce]
+#   def touch(by : Record) : Bool
+#     # typed once, with `self` and `by` as `Record+`
+#     by.id != id
+#   end
+# end
+# ```
+#
+# Every parameter needs a type restriction and the method needs a return
+# type. The method can't have free variables (`forall`), a splat, a `yield`
+# or macro expressions in its body, and can't be `abstract` or `initialize`.
+# A parameter restricted to a class, to a class passed as a value
+# (`Record.class`) or to a union is typed as declared; `self` is typed as the
+# class that declares the method (or, for a method of a module, the topmost
+# class that includes it) and its subclasses. The body is checked against
+# those types and its calls dispatch at run time.
+#
+# A compiler without this feature builds the same code unchanged once the
+# annotation is declared: `annotation TypeOnce; end`.
+annotation TypeOnce
+end
+
+# Declares the bound of a type parameter of a generic class: every type
+# argument the program passes for it is a class that inherits from the bound.
+#
+# ```
+# @[TypeBound(Model, Record)]
+# class Query(Model)
+#   @[TypeOnce]
+#   def table : String
+#     Model.table_name # Model is read at run time, typed as Record+.class
+#   end
+# end
+# ```
+#
+# A typed-once method of such a class (`@[TypeOnce]`, or a fully typed method
+# of a strict file) is typed once for every instance whose argument is within
+# the bound, instead of once per instance. The method may use the bounded
+# parameter as a value (`Model.table_name`, `Model.new`), not as a type
+# (`Array(Model)`, `as(Model)`), and may read only instance variables whose
+# type does not depend on it. A method that cannot be typed once for every
+# instance keeps one copy per instance and gets a warning naming what to
+# change.
+#
+# A compiler without this feature builds the same code unchanged once the
+# annotation is declared: `annotation TypeBound; end`.
+annotation TypeBound
+end
+
+# Marks a `def` that is meant to replace an earlier definition of the same
+# method in the same type, or to override a method the type inherits.
+#
+# ```
+# class Greeter
+#   def greet
+#     "hello"
+#   end
+# end
+#
+# class Greeter
+#   @[Override]
+#   def greet
+#     "HELLO"
+#   end
+# end
+# ```
+#
+# A marked def that replaces and overrides nothing is an error. In a strict
+# file (first line `# crystal: strict`, or `require "strict"`), an unmarked
+# def with the name and argument types of an earlier definition in the same
+# type, or of an inherited method, is an error too. Every method follows
+# that rule, `initialize`, `to_s`, `==` and `hash` included. A def with the
+# same name and different argument types is a new overload and needs no
+# mark.
+#
+# A compiler without this feature builds the same code unchanged once the
+# annotation is declared: `annotation Override; end` (the `strict` shard
+# does it).
+annotation Override
+end

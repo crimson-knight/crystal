@@ -7,12 +7,19 @@ require "./semantic/*"
 # - top level: declare classes, modules, macros, defs and other top-level stuff
 # - new methods: create `new` methods for every `initialize` method
 # - type declarations: process type declarations like `@x : Int32`
-# - check abstract defs: check that abstract defs are implemented
-# - class_vars_initializers (ClassVarsInitializerVisitor): process initializers like `@@x = 1`
+# - check abstract defs: check that abstract defs are implemented (PARALLEL under preview_mt)
+# - restrictions augmenter: augment method type restrictions
 # - instance_vars_initializers (InstanceVarsInitializerVisitor): process initializers like `@x = 1`
+# - class_vars_initializers (ClassVarsInitializerVisitor): process initializers like `@@x = 1`
 # - main: process "main" code, calls and method bodies (the whole program).
 # - cleanup: remove dead code and other simplifications
-# - check recursive structs (RecursiveStructChecker): check that structs are not recursive (impossible to codegen)
+# - check recursive structs (RecursiveStructChecker): check that structs are not recursive (PARALLEL under preview_mt)
+#
+# Parallelism status: AbstractDefChecker and RecursiveStructChecker are parallelized
+# under `preview_mt` (Phase 5). All other sub-phases are sequential. The MainVisitor
+# (sub-phase 8) is the primary bottleneck (~40-50% of compile time) and requires
+# research-grade architectural changes to parallelize (see IC_PHASE_7_SEMANTIC.md).
+# See `SemanticPhaseCoordinator` for detailed parallelism analysis of each sub-phase.
 
 class Crystal::Program
   # Runs semantic analysis on the given node, returning a node
@@ -36,13 +43,19 @@ class Crystal::Program
     processor.check_non_nilable_class_vars_without_initializers
 
     result = @progress_tracker.stage("Semantic (main)") do
+      drop_lazy_def_bodies
       visit_main(node, process_finished_hooks: true, cleanup: cleanup, visitor: main_visitor)
     end
+    MemoryCensus.report(self, result, "Semantic (main)") if MemoryCensus.enabled?
+    report_lazy_def_bodies
+    GenericTypeOnce.check_assumptions(self)
+    GenericTypeOnce::Probe.report(self)
 
     @progress_tracker.stage("Semantic (cleanup)") do
       cleanup_types
       cleanup_files
     end
+    MemoryCensus.report_owner_shapes(self, result) if MemoryCensus.enabled?
 
     @progress_tracker.stage("Semantic (recursive struct check)") do
       RecursiveStructChecker.new(self).run
@@ -60,14 +73,16 @@ class Crystal::Program
     new_expansions = @progress_tracker.stage("Semantic (top level)") do
       visitor = TopLevelVisitor.new(self)
 
-      # This is mainly for the interpreter so that vars are populated
-      # for macro calls.
-      # For compiled Crystal this should have no effect because we always
-      # use a new MainVisitor which will have no vars.
+      # Copies the vars of a MainVisitor passed in by the caller, so macro
+      # calls at the top level can see them. No caller passes one now, so
+      # main_visitor is the default new MainVisitor with no vars, and this
+      # copy does nothing.
       visitor.vars = main_visitor.vars.dup unless main_visitor.vars.empty?
 
       node.accept visitor
+      infer_reuse_record.try &.declarations_complete = true
       visitor.process_finished_hooks
+      StrictDefChecker.new(self).run
       visitor.new_expansions
     end
     @progress_tracker.stage("Semantic (new)") do

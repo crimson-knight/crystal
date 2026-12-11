@@ -134,8 +134,9 @@ class Socket
           if zone_id = zone.to_i?
             raise Error.new("Invalid IPv6 link-local zone index '#{zone}' in address '#{address}'") unless zone_id.positive?
           else
-            zone_id = LibC.if_nametoindex(zone).to_i
-            raise Error.new("IPv6 link-local zone interface '#{zone}' not found (in address '#{address}')") unless zone_id.positive?
+            zone_id = Crystal::System::Socket.network_interface_to_index(zone) do |os_error|
+              raise Error.from_os_error("IPv6 link-local zone interface '#{zone}' not found (in address '#{address}')", os_error)
+            end.to_i
           end
         end
         addr = v6(v6_fields, port.to_u16!, zone_id)
@@ -352,7 +353,12 @@ class Socket
       end
 
       if need_v4
-        x0, x1, x2, x3 = parse_v4_fields?(Slice.new(ptr, finish - ptr)) || return nil
+        slice = Slice.new(ptr, finish - ptr)
+        if suffix = slice.index('%'.ord.to_u8!)
+          zone_slice = slice[suffix..] + 1
+          slice = slice[0, suffix]
+        end
+        x0, x1, x2, x3 = parse_v4_fields?(slice) || return nil
         fields[6] = x0.to_u16! << 8 | x1
         fields[7] = x2.to_u16! << 8 | x3
       end
@@ -785,23 +791,12 @@ class Socket
     # This helper method exists to look up the interface name based on the
     # associated zone_id property.
     def link_local_interface : String | Nil
-      {% unless LibC.has_method?(:if_nametoindex) %}
-        raise NotImplementedError.new "Socket::Address.link_local_interface"
-      {% end %}
       return nil if @zone_id.zero?
       return nil unless (@family == Socket::Family::INET6 && link_local?)
-      buf = uninitialized StaticArray(UInt8, LibC::IF_NAMESIZE)
-      result = LibC.if_indextoname(@zone_id, buf)
-      if result.null?
-        message = "Failed to look up interface name for index #{@zone_id}"
-        {% if flag?(:windows) %}
-          # In windows it is not possible to determine an error code here
-          raise Error.new(message)
-        {% else %}
-          raise Error.from_errno(message)
-        {% end %}
+
+      Crystal::System::Socket.network_interface_from_index(@zone_id) do |os_error|
+        raise Error.from_os_error("Failed to look up interface name for index #{@zone_id}", os_error)
       end
-      String.new(buf.to_unsafe)
     end
 
     protected def self.endian_swap(x : Int::Primitive) : Int::Primitive
@@ -857,7 +852,7 @@ class Socket
     # Creates an `UNIXSocket` from the internal OS representation.
     def self.from(sockaddr : LibC::Sockaddr*, addrlen) : UNIXAddress
       {% if flag?(:wasm32) %}
-        raise NotImplementedError.new "Socket::UNIXAddress.from"
+        raise NotImplementedError.new "Socket::UNIXAddress.from: UNIX sockets are not available on the WASM target. WASI does not support UNIX domain sockets."
       {% else %}
         new(sockaddr.as(LibC::SockaddrUn*), addrlen.to_i)
       {% end %}
@@ -866,7 +861,7 @@ class Socket
     # :ditto:
     def self.from(sockaddr : LibC::Sockaddr*) : UNIXAddress
       {% if flag?(:wasm32) %}
-        raise NotImplementedError.new "Socket::UNIXAddress.from"
+        raise NotImplementedError.new "Socket::UNIXAddress.from: UNIX sockets are not available on the WASM target. WASI does not support UNIX domain sockets."
       {% else %}
         sockaddr = sockaddr.as(LibC::SockaddrUn*)
 
@@ -902,7 +897,7 @@ class Socket
       raise Socket::Error.new("Invalid UNIX address: missing path") if unix_path.empty?
 
       {% if flag?(:wasm32) %}
-        raise NotImplementedError.new "Socket::UNIXAddress.parse"
+        raise NotImplementedError.new "Socket::UNIXAddress.parse: UNIX sockets are not available on the WASM target. WASI does not support UNIX domain sockets."
       {% else %}
         UNIXAddress.new(unix_path)
       {% end %}
@@ -929,7 +924,7 @@ class Socket
 
     def to_unsafe : LibC::Sockaddr*
       {% if flag?(:wasm32) %}
-        raise NotImplementedError.new "Socket::UNIXAddress#to_unsafe"
+        raise NotImplementedError.new "Socket::UNIXAddress#to_unsafe: UNIX sockets are not available on the WASM target. WASI does not support UNIX domain sockets."
       {% else %}
         sockaddr = Pointer(LibC::SockaddrUn).malloc
         sockaddr.value.sun_family = family

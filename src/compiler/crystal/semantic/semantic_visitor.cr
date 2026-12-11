@@ -43,6 +43,8 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     filename = node.string
     relative_to = location.try &.original_filename
 
+    @program.record_strict_require(filename, relative_to)
+
     # Remember that the program depends on this require
     @program.record_require(filename, relative_to)
 
@@ -67,7 +69,10 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       node.raise "#{message}\n\n#{notes.join("\n")}"
     end
 
+    @program.infer_reuse_record.try &.add_require(filename, relative_to, filenames)
+
     if filenames
+      @program.record_glob_require(filename, relative_to, filenames)
       nodes = Array(ASTNode).new(filenames.size)
 
       @program.run_requires(node, filenames) do |filename|
@@ -85,19 +90,81 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   private def require_file(node : Require, filename : String)
-    parser = @program.new_parser(File.read(filename))
-    parser.filename = filename
-    parser.wants_doc = @program.wants_doc?
-    begin
-      parsed_nodes = parser.parse
-      parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
-      # We must type the node immediately, in case a file requires another
-      # *before* one of the files in `filenames`
-      parsed_nodes.accept self
-    rescue ex : CodeError
-      node.raise "while requiring \"#{node.string}\"", ex
-    rescue ex
-      raise Error.new "while requiring \"#{node.string}\"", ex
+    # Check pre-parsed files first (from parallel parsing, Phase 3).
+    # These were parsed during the Parse stage and stored on the program.
+    if pre_parsed = @program.pre_parsed_files.try(&.[filename]?)
+      begin
+        parsed_nodes = pre_parsed.clone # MUST clone - semantic mutates AST
+        parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
+        parsed_nodes.accept self
+        return FileNode.new(parsed_nodes, filename)
+      rescue ex : CodeError
+        node.raise "while requiring \"#{node.string}\"", ex
+      rescue ex
+        raise Error.new "while requiring \"#{node.string}\"", ex
+      end
+    end
+
+    if (compiler = @program.compiler) && compiler.incremental?
+      parse_cache = compiler.parse_cache
+      content = @program.read_source(filename)
+      @program.infer_reuse_record.try &.add_source(filename, content)
+      content_hash = Crystal::Digest::MD5.hexdigest(content)
+
+      if cached_ast = parse_cache.get(filename, content_hash)
+        begin
+          parsed_nodes = @program.normalize(cached_ast, inside_exp: inside_exp?)
+          # We must type the node immediately, in case a file requires another
+          # *before* one of the files in `filenames`
+          parsed_nodes.accept self
+          return FileNode.new(parsed_nodes, filename)
+        rescue ex : CodeError
+          node.raise "while requiring \"#{node.string}\"", ex
+        rescue ex
+          raise Error.new "while requiring \"#{node.string}\"", ex
+        end
+      end
+
+      # Cache miss - parse normally and store result
+      parser = @program.new_parser(content)
+      parser.filename = filename
+      parser.wants_doc = @program.wants_doc?
+      begin
+        parsed_nodes = parser.parse
+        parse_cache.store(filename, content_hash, parsed_nodes.clone)
+        parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
+        # We must type the node immediately, in case a file requires another
+        # *before* one of the files in `filenames`
+        parsed_nodes.accept self
+      rescue ex : CodeError
+        node.raise "while requiring \"#{node.string}\"", ex
+      rescue ex
+        raise Error.new "while requiring \"#{node.string}\"", ex
+      end
+    else
+      # Original code path (no incremental compilation)
+      content = @program.read_source(filename)
+      @program.infer_reuse_record.try &.add_source(filename, content)
+      parser = @program.new_parser(content)
+      parser.filename = filename
+      parser.wants_doc = @program.wants_doc?
+      # The bodies of the defs this file declares can be parsed again from
+      # its text once they are let go (see `lazy_def_bodies.cr`).
+      file_inside_exp = inside_exp?
+      lazy_recorder = @program.lazy_def_bodies? ? ReparsableDefBodies.new(@program, filename, content, nil, ->(parsed : ASTNode) { @program.normalize(parsed, inside_exp: file_inside_exp) }) : nil
+      parser.def_body_recorder = lazy_recorder
+      begin
+        parsed_nodes = parser.parse
+        parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
+        lazy_recorder.try &.attach_sources
+        # We must type the node immediately, in case a file requires another
+        # *before* one of the files in `filenames`
+        parsed_nodes.accept self
+      rescue ex : CodeError
+        node.raise "while requiring \"#{node.string}\"", ex
+      rescue ex
+        raise Error.new "while requiring \"#{node.string}\"", ex
+      end
     end
 
     FileNode.new(parsed_nodes, filename)
@@ -105,7 +172,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
   def visit(node : ClassDef)
     check_outside_exp node, "declare class"
-    pushing_type(node.resolved_type) do
+    resolved_type = node.resolved_type?
+    node.raise "can't declare class dynamically" unless resolved_type
+    pushing_type(resolved_type) do
       node.hook_expansions.try &.each &.accept self
       node.body.accept self
     end
@@ -309,6 +378,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     end
 
     return false unless the_macro.is_a?(Macro)
+    check_type_once_macro_call(node, the_macro) if obj.nil?
 
     # If we find a macro outside a def/block and this is not the first pass it means that the
     # macro was defined before we first found this call, so it's an error
@@ -352,11 +422,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
                Parser::ParseMode::Normal
              end
 
-    # We could do Set.new(@vars.keys) but that creates an intermediate array
-    local_vars = Set(String).new(initial_capacity: @vars.size)
-    @vars.each_key { |key| local_vars << key }
-
-    generated_nodes = @program.parse_macro_source(expanded_macro, macro_expansion_pragmas, the_macro, node, local_vars,
+    # The parser asks the variables in scope by name (see
+    # `Program#parse_macro_source`); it is done before they change.
+    generated_nodes = @program.parse_macro_source(expanded_macro, macro_expansion_pragmas, the_macro, node, @vars,
       current_def: @typed_def,
       inside_type: !current_type.is_a?(Program),
       inside_exp: @exp_nest > 0,
@@ -543,6 +611,10 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
   def check_allowed_in_lib(node, type = node.type.instance_type)
     unless type.allowed_in_lib?
+      if vector_type = type.simd_vector_by_value
+        node.raise vector_type.by_value_across_c_boundary_message
+      end
+
       msg = String.build do |msg|
         msg << "only primitive types, pointers, structs, unions, enums and tuples are allowed in lib declarations, not #{type}"
         msg << " (did you mean LibC::Int?)" if type == @program.int

@@ -35,6 +35,57 @@ module Crystal
   # to it (in @meta_vars).
   #
   # Call resolution logic is in `Call#recalculate`, where method lookup is done.
+  #
+  # ## Shared Mutable State Barriers (Parallelism Analysis)
+  #
+  # This visitor is the single largest bottleneck in the compiler (~40-50% of compile
+  # time) but cannot be parallelized without fundamental architectural changes. The
+  # following shared mutable state patterns create data dependencies that prevent
+  # independent parallel execution:
+  #
+  # ### 1. DefInstanceContainer.@def_instances (types.cr:892)
+  # Global cache mapping (Def, argument types) -> instantiated Def. When a Call is
+  # resolved, the matching Def is looked up or instantiated and cached here. Multiple
+  # MainVisitors (created for each method body) read and write this cache. A thread-safe
+  # version would need atomic lookup-or-claim semantics to avoid duplicate instantiation.
+  #
+  # ### 2. ASTNode.@observers / .dependencies (semantic/bindings.cr)
+  # Type propagation binding graph. When a variable's type changes, all observers are
+  # notified and may update their types, which cascades further. This forms an implicit
+  # shared dependency graph that is mutated during type inference. Parallelizing this
+  # would require either message-passing (observers as channels) or a transactional
+  # update model.
+  #
+  # ### 3. Program.unions (program.cr:88)
+  # Cache of union types indexed by sorted opaque IDs. Multiple visitors create union
+  # types concurrently (e.g., when a variable can be Int32 | String). Would need a
+  # concurrent hash map, potentially sharded by key hash to reduce contention.
+  #
+  # ### 4. Program.types (inherited from ModuleType)
+  # The global type hierarchy. While mostly populated during TopLevel, some types
+  # are created during Main (e.g., generic instantiations, virtual types). Concurrent
+  # type creation would need serialization.
+  #
+  # ### 5. Call.@target_defs
+  # Method resolution cache on Call nodes. Populated during `Call#recalculate`.
+  # Since the same Call node is visited by one visitor at a time, this is not
+  # inherently racy, but the lookup into type method tables IS shared state.
+  #
+  # ### 6. Cascading Type Changes
+  # The most fundamental barrier. When method A's return type changes from Int32
+  # to (Int32 | String), every caller of A must be re-checked, their types may
+  # change, and THEIR callers must be re-checked, recursively. This global
+  # wavefront of type updates cannot be partitioned without a dependency graph
+  # that Crystal's whole-program inference does not maintain explicitly.
+  #
+  # ### 7. No Module Boundaries
+  # Crystal has no concept of "compilation units" or "module interfaces" in the
+  # semantic sense. Any type can reference any other type. Any method call can
+  # resolve to any method in the program. This means there are no natural
+  # partition boundaries for distributing work across threads.
+  #
+  # See `SemanticPhaseCoordinator` for the full parallelism status of all
+  # semantic sub-phases and `IC_PHASE_7_SEMANTIC.md` for research approaches.
   class MainVisitor < SemanticVisitor
     ValidGlobalAnnotations   = %w(ThreadLocal)
     ValidClassVarAnnotations = %w(ThreadLocal)
@@ -101,7 +152,8 @@ module Crystal
     @inside_is_a = false
     @in_type_args = 0
 
-    @while_stack = [] of While
+    # Created by the first `while`: most defs have none.
+    @while_stack : Array(While)?
     @type_filters : TypeFilters?
     @needs_type_filters = 0
     @typeof_nest = 0
@@ -112,6 +164,28 @@ module Crystal
 
     # Type filters for `exp` in `!exp`, used after a `while`
     @before_not_type_filters : TypeFilters?
+
+    # The vars this visitor made that stand for a variable at one point of the
+    # code (an assignment, a type filter, the start of a `while`). When the
+    # visitor finishes, the ones that only repeat another node are taken out
+    # of the type-inference edges (see `release_inference_state`).
+    @point_vars : Array(MetaVar)?
+
+    # A visitor that types a lib call looks variables up again whenever that
+    # call is typed again, so it keeps its variables for good.
+    property? keeps_vars = false
+
+    # Has this visitor finished and let go of its variables?
+    getter? vars_released = false
+
+    # Did this visitor reach a block, a proc literal or a proc pointer? Only
+    # those can closure a variable, so only then must a variable keep the
+    # list of its reads and assignments (`MetaVar#add_local_var`).
+    @reached_closure_site = false
+
+    # Did this visitor make the variables of the def it types? Visitors of
+    # blocks and proc literals share those of the def they are in.
+    @owns_def_meta_vars = false
 
     def initialize(program, vars = MetaVars.new, @typed_def = nil, meta_vars = nil)
       super(program, vars)
@@ -125,6 +199,7 @@ module Crystal
       # so the codegen phase knows the cumulative types to do allocas.
       unless meta_vars
         if typed_def = @typed_def
+          @owns_def_meta_vars = true
           meta_vars = typed_def.vars = MetaVars.new
         else
           meta_vars = @program.vars
@@ -189,6 +264,11 @@ module Crystal
 
       case type
       when Const
+        # A predefined constant (`ARGV_UNSAFE`, `Crystal::VERSION`) has a typed
+        # value from the start, so it is marked here: code generation only
+        # initializes the predefined constants the program reads.
+        type.used = true
+
         if !type.value.type? && !type.visited?
           type.visited = true
 
@@ -199,9 +279,20 @@ module Crystal
           type_visitor.inside_constant = true
           type.value.accept type_visitor
 
+          # When the constant was declared with `FOO : T = value`, resolve T
+          # and either autocast a number/symbol literal or assert the value's
+          # inferred type conforms to T.
+          if declared_type_node = type.declared_type
+            declared_type = type_visitor.lookup_type(declared_type_node)
+            check_automatic_cast(type.value, declared_type)
+            value_type = type.value.type
+            unless value_type.implements?(declared_type)
+              declared_type_node.raise "constant #{type} type must be #{declared_type}, not #{value_type}"
+            end
+          end
+
           type.fake_def = const_def
           type.visitor = self
-          type.used = true
 
           program.const_initializers << type
         end
@@ -219,7 +310,17 @@ module Crystal
         #
         # It's different if from a virtual type we do `v.class.new`
         # because the class could be any in the hierarchy.
-        node.type = check_type_in_type_args(type.remove_alias_if_simple).devirtualize
+        if (erased_owner = erased_type_var_owner(lookup_scope, node)) && (virtual = type.remove_alias).is_a?(VirtualType)
+          # A bounded type parameter in a method typed once for every
+          # instance: its value is read from the receiver at run time.
+          node.type = virtual.metaclass
+          node.syntax_replacement = ErasedTypeVar.new(erased_owner, node.names.first, node.type)
+          # Read from `self`: a proc literal or captured block that reads it
+          # captures `self`.
+          check_self_closured
+        else
+          node.type = check_type_in_type_args(type.remove_alias_if_simple).devirtualize
+        end
         node.target_type = type
       when ASTNode
         type.accept self unless type.type?
@@ -361,7 +462,7 @@ module Crystal
     def visit(node : Var)
       var = @vars[node.name]?
       if var
-        if var.type?.is_a?(Program) && node.name == "self"
+        if var.type?.is_a?(Program | FileModule) && node.name == "self"
           node.raise "there's no self in this scope"
         end
 
@@ -450,6 +551,8 @@ module Crystal
         var.var = class_var
         class_var.thread_local = true if thread_local
 
+        node.type = @program.nil
+      when Path
         node.type = @program.nil
       else
         raise "Bug: unexpected var type: #{var.class}"
@@ -775,7 +878,7 @@ module Crystal
         check_mutably_closured(meta_var, simple_var)
       end
 
-      @vars[var_name] = simple_var
+      @vars[var_name] = track_point_var(simple_var)
 
       check_exception_handler_vars var_name, value
 
@@ -863,7 +966,7 @@ module Crystal
         end
 
         if simple_var
-          @vars[var_name] = simple_var
+          @vars[var_name] = track_point_var(simple_var)
 
           check_exception_handler_vars var_name, value
         end
@@ -886,7 +989,7 @@ module Crystal
       # Outside a def is already handled by ClassVarsInitializerVisitor
       # (@exp_nest is 1 if we are at the top level because it was incremented
       # by one since we are inside an Assign)
-      if !@typed_def && (@exp_nest <= 1) && !inside_block?
+      if !@scope && !@typed_def && (@exp_nest <= 1) && !inside_block?
         var = lookup_class_var(target)
         target.var = var
         var.thread_local = true if thread_local
@@ -971,6 +1074,7 @@ module Crystal
 
       # This is the case of a yield when there's a captured block
       if block.fun_literal
+        @typed_def.try(&.block_instance).try(&.shareable=(false))
         block_arg_name = typed_def.block_arg.not_nil!.name
         block_var = Var.new(block_arg_name).at(node)
         call = Call.new(block_var, "call", node.exps).at(node)
@@ -1008,11 +1112,16 @@ module Crystal
 
       node.bind_to block
 
+      if (block_instance = @typed_def.try(&.block_instance)) && block_instance.first_block.same?(block)
+        block_instance.add_yield(node, @program)
+      end
+
       @type_filters = nil
       false
     end
 
     def visit(node : Block)
+      @reached_closure_site = true
       return false if node.visited?
 
       node.visited = true
@@ -1029,8 +1138,10 @@ module Crystal
 
       meta_vars = @meta_vars.dup
 
+      block_arg_vars = nil
       node.args.each do |arg|
-        bind_block_var(node, arg, meta_vars, before_block_vars)
+        block_arg_var = bind_block_var(node, arg, meta_vars, before_block_vars)
+        (block_arg_vars ||= [] of MetaVar) << block_arg_var if @program.release_inference_state?
       end
 
       # If the block has unpacking, like:
@@ -1057,6 +1168,7 @@ module Crystal
       @block_nest += 1
 
       block_visitor = MainVisitor.new(program, before_block_vars, @typed_def, meta_vars)
+      block_visitor.track_point_vars(block_arg_vars)
       block_visitor.yield_vars = @yield_vars
       block_visitor.match_context = @match_context
       block_visitor.untyped_def = @untyped_def
@@ -1086,7 +1198,11 @@ module Crystal
       # Check re-assigned variables and bind them.
       ignored_vars_after_block ||= node.args
       bind_vars block_visitor.vars, node.vars, ignored_vars_after_block
-      bind_vars block_visitor.vars, node.after_vars, ignored_vars_after_block
+      if @program.release_inference_state?
+        bind_vars_after_block block_visitor.vars, node.vars, node.after_vars, ignored_vars_after_block
+      else
+        bind_vars block_visitor.vars, node.after_vars, ignored_vars_after_block
+      end
 
       # Special vars, even if only assigned inside a block,
       # must be inside the def's metavars.
@@ -1096,11 +1212,183 @@ module Crystal
         end
       end
 
+      before_vars = node.vars
       node.vars = meta_vars
 
       node.bind_to node.body
 
+      if @program.release_inference_state?
+        # The visitor first: one that keeps its variables marks them, and
+        # the vars before the block are among them.
+        block_visitor.release_inference_state
+        release_vars_before_block(node, before_vars, meta_vars) if before_vars
+      end
+
       false
+    end
+
+    # A call with a block wraps every variable in scope in a "before" var:
+    # what the block reads, and what a second run of the block could read
+    # after the block assigned it. The block has been typed, once and for
+    # all, so a wrapper the block did not assign only repeats the variable it
+    # wraps. The nodes that read it read that variable from now on.
+    private def release_vars_before_block(node : Block, before_vars : MetaVars, meta_vars : MetaVars) : Nil
+      # A block made from a block argument (`&block`) is made again, from
+      # these same vars, whenever its call is typed again.
+      return if node.call.try(&.before_vars).same?(before_vars)
+
+      before_vars.each do |name, before_var|
+        splice_out_point_var(before_var, meta_vars[name]?)
+      end
+    end
+
+    # Remembers *var* as one to look at when this visitor finishes.
+    private def track_point_var(var : MetaVar) : MetaVar
+      (@point_vars ||= [] of MetaVar) << var if @program.release_inference_state?
+      var
+    end
+
+    protected def track_point_vars(vars : Array(MetaVar)?) : Nil
+      return unless vars
+      if point_vars = @point_vars
+        point_vars.concat(vars)
+      else
+        @point_vars = vars
+      end
+    end
+
+    # Takes *var* out of the type-inference edges when it only repeats one
+    # other node. *meta_var* is the cumulative var of the same variable.
+    private def splice_out_point_var(var : MetaVar, meta_var : MetaVar?) : Nil
+      stats = @program.inference_release_stats
+      unless var.repeats_one_dependency?
+        stats.kept_point_vars += 1
+        return
+      end
+
+      spliced =
+        if var.listed_as_local_var?
+          # If the variable is later captured by a closure and assigned
+          # again, every node listed is bound to the cumulative var. The
+          # nodes that read this var take its place in that list.
+          !meta_var.nil? && meta_var.local_vars? && var.splice_out_of_bindings_leaving_observers_to(meta_var)
+        else
+          var.splice_out_of_bindings
+        end
+
+      if spliced
+        stats.spliced_point_vars += 1
+      else
+        stats.point_vars_left_bound += 1
+      end
+    end
+
+    # Called when this visitor has typed its def, block or proc literal and
+    # will visit nothing more. Type inference goes on reading the nodes it
+    # typed and the edges between them; what only the visit itself used is
+    # let go here:
+    #
+    # * the vars that stood for a variable at one point of the code and only
+    #   repeat another node (the nodes that read them read that node);
+    # * the visitor's variable map and its other working state.
+    #
+    # The visitor itself stays: every call it typed points to it
+    # (`Call#parent_visitor`) and asks it for its def, scope and cumulative
+    # vars when the call is typed again. Two things a call may ask later
+    # need the variables as they were: a block that turns into a proc
+    # literal (it gets them from the block, see `accept_captured_block`) and a
+    # lib call's argument conversions (such a visitor keeps its variables).
+    def release_inference_state : Nil
+      return if @vars_released
+
+      stats = @program.inference_release_stats
+      if keeps_vars?
+        @vars.each_value { |var| var.kept_by_visitor = true }
+        stats.visitors_keeping_vars += 1
+        stats.point_vars_of_keeping_visitors += @point_vars.try(&.size) || 0
+        @point_vars = nil
+        return
+      end
+      stats.released_visitors += 1
+
+      if point_vars = @point_vars
+        # Newest first: a later var often reads an earlier one, and is taken
+        # out before the earlier one hands its readers over.
+        point_vars.reverse_each do |var|
+          splice_out_point_var(var, @meta_vars[var.name]?)
+        end
+        @point_vars = nil
+      end
+
+      release_local_var_lists
+
+      @vars = MetaVars.new
+      @vars_released = true
+      @type_filters = nil
+      @before_not_type_filters = nil
+      @while_vars = nil
+      @while_stack = nil
+      @all_exception_handler_vars = nil
+      @found_self_in_initialize_call = nil
+      @used_ivars_in_calls_in_initialize = nil
+    end
+
+    # The variables a proc literal's def keeps once it is typed and its
+    # visitor released: its own, the ones it closured, `self`, and every
+    # outer variable whose name appears in its body (a block typed late by
+    # this visitor can still look one up by name). The proc literal started
+    # with a copy of every variable of the scope around it; codegen allocates
+    # only its own and the closured ones, and the rest are never read. A long
+    # top-level block with one proc literal per entry, such as Amber's routes,
+    # otherwise keeps a copy per proc literal that grows with each entry: 1.3
+    # GB of hash tables for a 300-resource Amber app.
+    def trim_proc_literal_vars(a_def : Def) : MetaVars
+      meta_vars = @meta_vars
+      body_names = ProcLiteralVarNames.collect(a_def.body)
+      return meta_vars unless body_names
+
+      trimmed = MetaVars.new
+      meta_vars.each do |name, meta_var|
+        if name == "self" || meta_var.belongs_to?(a_def) || meta_var.closured? || body_names.includes?(name)
+          trimmed[name] = meta_var
+        end
+      end
+      @meta_vars = trimmed
+    end
+
+    # A variable of a def is closured only by a block, proc literal or proc
+    # pointer of that def, and the def is not visited again once typed (a
+    # late block or proc literal is typed by the visitor of the def it is
+    # in). So when the def had none, its variables can never become closured,
+    # and the lists of their reads and assignments, kept only to bind them
+    # to the variable if it does, are dropped.
+    private def release_local_var_lists : Nil
+      return if @reached_closure_site
+      return unless @owns_def_meta_vars
+      return unless @program.release_local_var_lists?
+
+      @meta_vars.each_value do |meta_var|
+        next if meta_var.closured?
+        @program.inference_release_stats.dropped_local_var_lists += 1 if meta_var.drop_local_vars
+      end
+    end
+
+    # Types the proc literal that the block of a call was turned into.
+    def accept_captured_block(fun_literal : ProcLiteral, block : Block) : Nil
+      unless @vars_released
+        fun_literal.accept self
+        return
+      end
+
+      # This visitor finished and let go of its variables. The block holds
+      # the ones in scope at its call (or, once typed, the cumulative ones).
+      released_vars = @vars
+      @vars = block.vars.try(&.dup) || @meta_vars.dup
+      begin
+        fun_literal.accept self
+      ensure
+        @vars = released_vars
+      end
     end
 
     def handle_unpacked_block_argument(node, arg, meta_vars, before_block_vars, ignored_vars_after_block)
@@ -1127,6 +1415,7 @@ module Crystal
       before_block_var = new_meta_var(target.name, context: node)
       before_block_var.bind_to(target)
       before_block_vars[target.name] = before_block_var
+      before_block_var
     end
 
     def bind_vars(from_vars, to_vars, ignored = nil)
@@ -1142,7 +1431,32 @@ module Crystal
       end
     end
 
+    # Binds the vars after a block's call to the variables as the block
+    # leaves them, like `bind_vars`, except for a variable the block never
+    # assigned: the block still holds the "before" var it started with, and
+    # that var is bound to nothing but the variable before the call (no
+    # `next` or nil-read added to it; the block is typed once, so nothing
+    # will). Its "after" var would only repeat the variable before the call,
+    # so it stays unbound and `restore_vars_unchanged_by_block` drops it.
+    def bind_vars_after_block(block_vars, before_vars, after_vars, ignored)
+      return unless after_vars
+
+      block_vars.each do |name, block_var|
+        next if ignored.try &.find { |arg| arg.name == name }
+
+        after_var = after_vars[name]?
+        next unless after_var && !after_var.same?(block_var)
+
+        if before_vars && block_var.same?(before_vars[name]?) && block_var.dependencies.size == 1
+          next
+        end
+
+        after_var.bind_to(block_var)
+      end
+    end
+
     def visit(node : ProcLiteral)
+      @reached_closure_site = true
       return false if node.type?
 
       fun_vars = @vars.dup
@@ -1199,6 +1513,10 @@ module Crystal
       block_visitor.is_initialize = @is_initialize
 
       node.def.body.accept block_visitor
+      block_visitor.release_inference_state if @program.release_inference_state?
+      if block_visitor.vars_released? && @program.trims_proc_literal_vars?
+        node.def.vars = block_visitor.trim_proc_literal_vars(node.def)
+      end
 
       false
     end
@@ -1210,6 +1528,7 @@ module Crystal
     end
 
     def visit(node : ProcPointer)
+      @reached_closure_site = true
       obj = node.obj
 
       if obj
@@ -1401,12 +1720,52 @@ module Crystal
 
       recalculate_call(node)
 
+      if after_vars && @program.release_inference_state?
+        restore_vars_unchanged_by_block(node, after_vars)
+      end
+
       check_call_in_initialize node
 
       @type_filters = nil
       @unreachable = true if node.no_returns?
 
       false
+    end
+
+    # A call with a block wraps every variable in scope in an "after" var, so
+    # that what the block assigns reaches the code after the call. A block is
+    # typed once, and by then its assignments, `break`s and `next`s are all
+    # bound. A wrapper they left alone only repeats the variable it wraps, and
+    # nothing but this visitor has seen it, so the variable takes its place
+    # again and the wrapper is dropped.
+    private def restore_vars_unchanged_by_block(node : Call, after_vars : MetaVars) : Nil
+      block = node.block
+      return unless block && block.visited?
+      # A block made from a block argument (`&block`) has no after vars: no
+      # code in it can assign a variable.
+      owns_after_vars = block.after_vars.same?(after_vars)
+      return unless owns_after_vars || block.after_vars.nil?
+
+      unchanged = nil
+      after_vars.each do |name, after_var|
+        next unless @vars[name]?.same?(after_var)
+        next unless after_var.unchanged_wrapper?
+        wrapped = after_var.dependencies.first.as(MetaVar)
+        next if wrapped.notifying_observers?
+        after_var.unbind_from(wrapped)
+        @vars[name] = wrapped
+        @program.inference_release_stats.restored_after_vars += 1
+        (unchanged ||= [] of String) << name
+      end
+      return unless unchanged
+
+      if !owns_after_vars
+        # Nothing else holds this map.
+      elsif unchanged.size == after_vars.size
+        block.after_vars = nil
+      else
+        unchanged.each { |name| after_vars.delete(name) }
+      end
     end
 
     def prepare_call(node)
@@ -1417,6 +1776,7 @@ module Crystal
       end
       node.with_scope = with_scope unless node.obj
       node.parent_visitor = self
+      self.keeps_vars = true if node.scope.is_a?(LibType)
     end
 
     def recalculate_call(node : Call)
@@ -1550,6 +1910,10 @@ module Crystal
     # Fill function literal argument types for C functions
     def check_lib_call(node, obj_type)
       return unless obj_type.is_a?(LibType)
+
+      # See `keeps_vars?`. `Call#recalculate_lib_call` says so too; here it is
+      # known before the arguments are visited.
+      self.keeps_vars = true
 
       # Error quickly if we can't find a fun
       method = obj_type.lookup_first_def(node.name, false)
@@ -1779,7 +2143,7 @@ module Crystal
 
         visited = @visited
 
-        node.target_defs.try &.each do |target_def|
+        node.each_target_def do |target_def|
           if target_def.owner == @scope
             next if visited.try &.includes?(target_def)
 
@@ -1893,6 +2257,7 @@ module Crystal
 
     def end_visit(node : RespondsTo)
       node.type = program.bool
+      program.infer_reuse_record.try &.add_responds_to(node.name)
       if needs_type_filters? && (var = get_expression_var(node.obj))
         @type_filters = TypeFilters.new var, RespondsToTypeFilter.new(node.name)
       end
@@ -2021,7 +2386,7 @@ module Crystal
           # For variables assigned in the then branch but not in the condition,
           # add truthy filters so they're properly narrowed when the && result
           # is used as a condition (#15739)
-          then_vars.each do |name, _|
+          then_vars.each_unless_unchanged_in(cond_vars) do |name, _|
             next if cond_vars.has_key?(name)
             and_filters = TypeFilters.and(and_filters, TypeFilters.truthy_var(name))
           end
@@ -2047,14 +2412,18 @@ module Crystal
     #     before the 'if' and it doesn't appear in one of the branches.
     #   - Don't use the type of a branch that is unreachable (ends with return,
     #     break or with a call that is NoReturn)
+    #
+    # Both branches start from copies of *cond_vars*, so a variable neither
+    # branch changed is the same in both and is skipped without a look
+    # (`MetaVars#each_unless_unchanged_in`).
     def merge_if_vars(node, cond_vars, then_vars, else_vars, before_then_vars, before_else_vars, then_unreachable, else_unreachable)
-      then_vars.each do |name, then_var|
+      then_vars.each_unless_unchanged_in(else_vars) do |name, then_var|
         else_var = else_vars[name]?
 
         merge_if_var(name, node, cond_vars, then_var, else_var, before_then_vars, before_else_vars, then_unreachable, else_unreachable)
       end
 
-      else_vars.each do |name, else_var|
+      else_vars.each_unless_unchanged_in(then_vars) do |name, else_var|
         next if then_vars.has_key?(name)
 
         merge_if_var(name, node, cond_vars, nil, else_var, before_then_vars, before_else_vars, then_unreachable, else_unreachable)
@@ -2145,7 +2514,7 @@ module Crystal
         before_var = MetaVar.new(name)
         before_var.bind_to(var)
         before_var.nil_if_read = var.nil_if_read?
-        @vars[name] = before_var
+        @vars[name] = track_point_var(before_var)
       end
 
       before_cond_vars = @vars.dup
@@ -2159,19 +2528,23 @@ module Crystal
       after_cond_vars = @vars.dup
       @while_vars = after_cond_vars
 
-      filter_vars cond_type_filters
-
       # `node.body` may reset this status, so we capture them in a set
-      # (we don't need the full MetaVars at the moment)
+      # (we don't need the full MetaVars at the moment).
+      #
+      # We capture *before* `filter_vars` because filtering may replace a var
+      # with a fresh MetaVar that drops the `nil_if_read?` flag, even though
+      # the variable could still legitimately be nil on loop exit (#16483).
       after_cond_vars_nil_if_read = Set(String).new
       @vars.each do |name, var|
         after_cond_vars_nil_if_read << name if var.nil_if_read?
       end
 
+      filter_vars cond_type_filters
+
       @type_filters = nil
       @block, old_block = nil, @block
 
-      @while_stack.push node
+      (@while_stack ||= [] of While).push node
 
       with_block_kind :while do
         node.body.accept self
@@ -2181,7 +2554,11 @@ module Crystal
       endless_while = cond.true_literal?
       merge_while_vars endless_while, before_cond_vars_copy, before_cond_vars, after_cond_vars, after_cond_vars_nil_if_read, node.break_vars
 
-      @while_stack.pop
+      # The variables at each `break` have been merged; only whether there
+      # was a `break` matters from here on.
+      node.break_vars.try(&.clear) if @program.release_inference_state?
+
+      @while_stack.try &.pop
       @block = old_block
       @while_vars = old_while_vars
 
@@ -2213,7 +2590,7 @@ module Crystal
           next
         end
 
-        after_while_vars[name] = after_while_var = MetaVar.new(name)
+        after_while_vars[name] = after_while_var = track_point_var(MetaVar.new(name))
 
         # After while's body, bind variables *before* the condition to the
         # ones after the body, because the loop will repeat.
@@ -2249,7 +2626,8 @@ module Crystal
           # the first break is different from the last x, we don't use the
           # latter's type upon exit (but exp2 itself may depend on exp4 if it
           # refers to x).
-          break_var = all_break_vars.try &.dig?(0, name)
+          first_break_vars = all_break_vars.try &.first?
+          break_var = first_break_vars.try &.[name]?
           unless break_var && !break_var.same?(while_var)
             after_while_var.bind_to(while_var)
             if before_cond_var
@@ -2344,7 +2722,7 @@ module Crystal
         existing_var = @vars[name]
         filtered_var = MetaVar.new(name)
         filtered_var.bind_to(existing_var.filtered_by(yield filter))
-        @vars[name] = filtered_var
+        @vars[name] = track_point_var(filtered_var)
       end
     end
 
@@ -2359,7 +2737,7 @@ module Crystal
         block.break.bind_to(node_exp_or_nil_literal(node))
 
         bind_vars @vars, block.after_vars, block.args
-      elsif target_while = @while_stack.last?
+      elsif target_while = @while_stack.try &.last?
         node.target = target_while
 
         break_vars = (target_while.break_vars ||= [] of MetaVars)
@@ -2390,7 +2768,7 @@ module Crystal
 
         bind_vars @vars, block.vars
         bind_vars @vars, block.after_vars, block.args
-      elsif target_while = @while_stack.last?
+      elsif target_while = @while_stack.try &.last?
         node.target = target_while
 
         bind_vars @vars, @while_vars
@@ -3096,13 +3474,7 @@ module Crystal
       node.program = @program
       node.update
 
-      node.elements.each do |element|
-        if element.is_a?(Splat) && (type = element.type?)
-          unless type.is_a?(TupleInstanceType)
-            node.raise "argument to splat must be a tuple, not #{type}"
-          end
-        end
-      end
+      node.validate_splats!
 
       false
     end
@@ -3449,15 +3821,9 @@ module Crystal
     end
 
     def bind_meta_var(var : Var)
-      @meta_vars[var.name].bind_to(var)
-    end
-
-    def bind_meta_var(var : InstanceVar)
-      # Nothing to do
-    end
-
-    def bind_meta_var(var)
-      raise "BUG: trying to bind var or instance var but got #{var}"
+      meta_var = @meta_vars[var.name]
+      meta_var.bind_to(var)
+      meta_var
     end
 
     def bind_initialize_instance_vars(owner)
@@ -3520,7 +3886,7 @@ module Crystal
 
     def lookup_similar_var_name(name)
       Levenshtein.find(name) do |finder|
-        @vars.each_key do |var_name|
+        (vars_released? ? @meta_vars : @vars).each_key do |var_name|
           finder.test(var_name)
         end
       end
@@ -3585,7 +3951,8 @@ module Crystal
     end
 
     def inside_while?
-      !@while_stack.empty?
+      while_stack = @while_stack
+      !while_stack.nil? && !while_stack.empty?
     end
 
     def lookup_class_var(node)
@@ -3652,7 +4019,8 @@ module Crystal
       if meta_var.closured? && meta_var.mutably_closured?
         var.bind_to(meta_var)
       else
-        meta_var.local_vars << var
+        meta_var.add_local_var(var)
+        var.listed_as_local_var = true if var.is_a?(MetaVar)
       end
     end
 

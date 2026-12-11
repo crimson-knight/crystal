@@ -1,10 +1,13 @@
-@[Link(ldflags: "/system/lib64/libdl.so")]
+# `-ldl` finds the NDK sysroot's libdl when linking from another host
+# through the NDK's clang, and the system's when linking on the device. It is
+# given as ldflags, so the host's pkg-config is not asked about `dl`.
+@[Link(ldflags: "-ldl")]
 lib LibC
   RTLD_LAZY    = 0x00001
   RTLD_NOW     = 0x00002
   RTLD_GLOBAL  = 0x00100
   RTLD_LOCAL   =       0
-  RTLD_DEFAULT = Pointer(Void).new(0)
+  RTLD_DEFAULT = Pointer(Void).new(0_u64)
 
   struct DlInfo
     dli_fname : Char*

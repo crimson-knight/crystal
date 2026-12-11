@@ -2,6 +2,9 @@ class Crystal::Program
   @flags : Set(String)?
   @host_flags : Set(String)?
 
+  # Custom flags passed via `-D` command line argument.
+  property user_flags = [] of String
+
   # Returns the flags for this program. By default these
   # are computed from the target triple (for example x86_64,
   # darwin, linux, etc.), but can be overwritten with `flags=`
@@ -19,6 +22,15 @@ class Crystal::Program
   # Returns `true` if *name* is in the program's flags.
   def has_flag?(name : String)
     flags.includes?(name)
+  end
+
+  # Returns `true` if the program's `Regex` runs on the Mica engine, which is
+  # the default: `-Duse_pcre2` selects PCRE2, and `-Duse_pcre` or the env var
+  # `USE_PCRE1` selects the legacy PCRE. Makes the same choice as
+  # `src/regex/engine.cr`; change both together.
+  def uses_mica_regex_engine? : Bool
+    return false if has_flag?("use_pcre2") || has_flag?("use_pcre")
+    ENV.fetch("USE_PCRE1", "").empty?
   end
 
   # Returns the value of a flag in the format `"#{key}=#{value}"`.
@@ -78,7 +90,9 @@ class Crystal::Program
     flags.add "unix" if target.unix?
     flags.add "win32" if target.win32?
 
-    flags.add "darwin" if target.macos?
+    flags.add "darwin" if target.apple?
+    flags.add "ios" if target.ios?
+    flags.add "apple" if target.apple?
     if target.freebsd?
       flags.add "freebsd"
       flags.add "freebsd#{target.freebsd_version}"
@@ -102,9 +116,13 @@ class Crystal::Program
 
     flags.add "bsd" if target.bsd?
 
-    if target.avr? && (cpu = target_machine.cpu.presence)
-      flags.add cpu
-    end
+    {% unless flag?(:without_llvm) %}
+      # The AVR CPU name comes from the LLVM target machine, which does not
+      # exist in frontend-only (without_llvm) builds.
+      if target.avr? && (cpu = target_machine.cpu.presence)
+        flags.add cpu
+      end
+    {% end %}
 
     flags
   end
