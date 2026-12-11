@@ -211,6 +211,10 @@ class Crystal::CodeGenVisitor
             unless const_type.nil_type? || const_type.void?
               store @last, global
             end
+            # Keep non-trivial startup constant initializers out of
+            # `__crystal_main` in single-module builds so LLVM's inliner does
+            # not merge hundreds of constant initializers into one basic block.
+            func.add_attribute LLVM::Attribute::NoInline if @single_module
           end
 
           ret

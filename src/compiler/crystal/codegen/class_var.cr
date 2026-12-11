@@ -170,6 +170,10 @@ class Crystal::CodeGenVisitor
         new_func.func.delete
         nil
       else
+        # Keep startup class-variable initializers out of `__crystal_main` in
+        # single-module builds so LLVM's inliner does not merge them into one
+        # basic block.
+        new_func.func.add_attribute LLVM::Attribute::NoInline if @single_module
         new_func
       end
     end

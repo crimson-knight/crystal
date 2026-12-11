@@ -134,9 +134,10 @@ private class MainPartsProgram
     File.touch(program, Time.utc + (@edit_count * 5).seconds)
   end
 
-  def build(*, parts : Bool = true) : Crystal::Compiler
+  def build(*, parts : Bool = true, single_module : Bool = false) : Crystal::Compiler
     compiler = Crystal::Compiler.new
-    compiler.incremental = true
+    compiler.incremental = !single_module
+    compiler.single_module = single_module
     compiler.n_threads = 2
     ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
     with_env("CRYSTAL_MAIN_PART_NODES", "50") do
@@ -231,6 +232,60 @@ describe "Code gen: top-level code in parts" do
       compiler.main_part_outcomes.keys.any?(&.includes?("index")).should be_true, compiler.main_part_outcomes.inspect
       main_parts_program.output.should eq(expected_output(list_of_paths, inserted: true))
       main_parts_program.output(["boom"]).should eq(expected_output(list_of_paths, boom: true, inserted: true))
+    end
+  end
+
+  it "runs a long block of top-level code in parts in single-module mode" do
+    with_main_parts_program("main_parts_single_module") do |main_parts_program|
+      main_parts_program.build(single_module: true)
+      main_parts_program.part_objects.should be_empty
+      main_parts_program.output.should eq(expected_output(main_parts_program.list_of_paths))
+      main_parts_program.output(["boom"]).should eq(expected_output(main_parts_program.list_of_paths, boom: true))
+      main_parts_program.output(["nil"]).should contain("none=2")
+    end
+  end
+
+  it "emits single-module main parts and non-trivial constant/class-var initializers as noinline" do
+    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+      body = Array.new(30) { |i| "  x = x &+ #{i}" }.join("\n")
+      mod = codegen(<<-CRYSTAL, single_module: true)
+        def compute(n : Int32) : Int32
+          n &+ 1
+        end
+
+        def run(&)
+          yield
+        end
+
+        class Holder
+          @@value : Int32 = compute(41)
+
+          def self.value : Int32
+            @@value
+          end
+        end
+
+        DYNAMIC = compute(1)
+        x = DYNAMIC &+ Holder.value
+        run do
+        #{body}
+        end
+        x
+        CRYSTAL
+
+      part_names = [] of String
+      mod.functions.each do |func|
+        part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+      end
+      part_names.should_not be_empty
+      part_names.each do |name|
+        func = mod.functions[name]
+        func.linkage.should eq(LLVM::Linkage::Internal)
+        func.attributes.includes?(LLVM::Attribute::NoInline).should be_true
+      end
+
+      mod.functions["~DYNAMIC:const_init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
+      mod.functions["~Holder::value:init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
     end
   end
 end

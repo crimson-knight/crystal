@@ -30,8 +30,12 @@ class Crystal::CodeGenVisitor
   # class variable and global assignments (those are defined by the main
   # module), type and file bodies, and closures.
   #
-  # Only in builds with one module per type, for targets whose top-level
-  # code needs nothing of the main function's (no Windows, no WebAssembly).
+  # In multi-module builds, each part goes to a module of its own; in
+  # single-module builds (including `--release`), each part is an internal
+  # `noinline` function in the main module so LLVM optimizes the parts
+  # independently and release partitioning can spread them across threads.
+  # Only for targets whose top-level code needs nothing of the main
+  # function's (no Windows, no WebAssembly).
   # `CRYSTAL_MAIN_PARTS=0` turns parts off; `CRYSTAL_MAIN_PART_NODES` sets
   # the size of a part in AST nodes, for measuring;
   # `CRYSTAL_MAIN_PARTS_STATS=1` prints each plan to standard error.
@@ -303,7 +307,7 @@ class Crystal::CodeGenVisitor
   end
 
   private def main_parts_apply? : Bool
-    return false if @single_module || !MainParts.enabled?
+    return false unless MainParts.enabled?
     return false if @program.has_flag?("windows") || @program.has_flag?("wasm32")
 
     fun_address = context.fun.to_unsafe.address
@@ -508,11 +512,15 @@ class Crystal::CodeGenVisitor
   private def codegen_main_part_function(name : String, first_statement : ASTNode, list_of_passed : Array({String, LLVMVar}), list_of_void_names : Array(String), call_site : ASTNode, &) : Nil
     location = first_statement.location
 
-    llvm_mod, llvm_typer = new_module_and_typer(name)
-    module_info = ModuleInfo.new(name, llvm_mod, llvm_typer)
-    module_info.builder = new_builder(module_info)
-    module_info.pin_count = 1
-    @modules[name] = module_info
+    if @single_module
+      module_info = @main_module_info
+    else
+      llvm_mod, llvm_typer = new_module_and_typer(name)
+      module_info = ModuleInfo.new(name, llvm_mod, llvm_typer)
+      module_info.builder = new_builder(module_info)
+      module_info.pin_count = 1
+      @modules[name] = module_info
+    end
     @main_part_count += 1
 
     ended = false
@@ -528,6 +536,10 @@ class Crystal::CodeGenVisitor
         fun_type = LLVM::Type.function(list_of_param_types, llvm_context.void)
         typed_fun = add_typed_fun(module_info, name, fun_type)
         func = typed_fun.func
+        if @single_module
+          func.linkage = LLVM::Linkage::Internal
+          func.add_attribute LLVM::Attribute::NoInline
+        end
         @main_part_fun_addresses << func.to_unsafe.address
         context.fun = func
         context.fun_type = fun_type
