@@ -72,6 +72,91 @@ private def gzip_size(path : String) : Int32
   compressed.size
 end
 
+# The names of the custom sections of the WebAssembly module at *path*, in
+# the order they appear (for example `name` and `.debug_info`).
+private def wasm_custom_section_names(path : String) : Array(String)
+  bytes = File.open(path, &.getb_to_end)
+  names = [] of String
+  position = 8 # the magic number and the version
+  while position < bytes.size
+    id = bytes[position]
+    section_size, position = read_wasm_leb128(bytes, position + 1)
+    if id == 0
+      name_size, name_start = read_wasm_leb128(bytes, position)
+      names << String.new(bytes[name_start, name_size])
+    end
+    position += section_size
+  end
+  names
+end
+
+# The function names the `name` section of the WebAssembly module at *path*
+# holds (its function-names subsection, id 1), or none.
+private def wasm_function_names(path : String) : Array(String)
+  bytes = File.open(path, &.getb_to_end)
+  position = 8 # the magic number and the version
+  while position < bytes.size
+    id = bytes[position]
+    section_size, position = read_wasm_leb128(bytes, position + 1)
+    section_end = position + section_size
+    if id == 0
+      name_size, name_start = read_wasm_leb128(bytes, position)
+      if String.new(bytes[name_start, name_size]) == "name"
+        return wasm_name_section_function_names(bytes, name_start + name_size, section_end)
+      end
+    end
+    position = section_end
+  end
+  [] of String
+end
+
+# The entries of the function-names subsection between *position* and
+# *section_end*, the contents of a `name` section.
+private def wasm_name_section_function_names(bytes : Bytes, position : Int32, section_end : Int32) : Array(String)
+  while position < section_end
+    subsection_id = bytes[position]
+    subsection_size, position = read_wasm_leb128(bytes, position + 1)
+    if subsection_id == 1
+      count, position = read_wasm_leb128(bytes, position)
+      return Array.new(count) do
+        _function_index, position = read_wasm_leb128(bytes, position)
+        name_size, position = read_wasm_leb128(bytes, position)
+        name = String.new(bytes[position, name_size])
+        position += name_size
+        name
+      end
+    end
+    position += subsection_size
+  end
+  [] of String
+end
+
+# The unsigned LEB128 number at *position* in *bytes*, and the position after it.
+private def read_wasm_leb128(bytes : Bytes, position : Int32) : {Int32, Int32}
+  value = 0
+  shift = 0
+  loop do
+    byte = bytes[position]
+    position += 1
+    value |= (byte & 0x7f).to_i32 << shift
+    return {value, position} if byte < 0x80
+    shift += 7
+  end
+end
+
+# Builds fixtures/wasm32-lean-release.cr for wasm32-wasi with fibers and the
+# collector, so every Binaryen step (spill-pointers and asyncify, wasm-merge,
+# translate-to-exnref, -O3) runs, with *extra_flags*, and returns the custom
+# section names of the module.
+private def wasm32_release_custom_sections(output_path : String, extra_flags : Array(String)) : Array(String)
+  build = Process.capture_result([crystal, "build", "--target", "wasm32-wasi", "-Dwithout_mt", "-Dwithout_iconv",
+                                  "-Dwithout_openssl", "-Dwithout_zlib", "--release", *extra_flags,
+                                  "-o", output_path, fixture_path("wasm32-lean-release.cr")],
+    env: {"CRYSTAL_LIBRARY_PATH" => WASM32_LIBRARY_PATH})
+  build.should(be_success)
+  wasm_custom_section_names(output_path)
+end
+
 describe "`crystal build --target wasm32-wasi`" do
   it "accepts --mattr=+simd128 next to the target's own features and emits vector instructions" do
     with_tempfile("wasm32-simd") do |output_path|
@@ -255,6 +340,39 @@ describe "`crystal build --target wasm32-wasi`" do
 
       home = ENV["HOME"]
       printable_strings(program_path).select(&.includes?(home)).should be_empty
+    end
+  end
+
+  it "keeps the function names of a release module through every Binaryen step with --wasm-names" do
+    if reason = missing_wasm32_link_tools
+      pending!("needs a wasm32 toolchain: #{reason}")
+    end
+
+    with_tempfile("wasm32-names.wasm") do |program_path|
+      sections = wasm32_release_custom_sections(program_path, ["--wasm-names"])
+      sections.should contain("name")
+      # DWARF is stripped before Binaryen optimizes, so -O3 runs in full.
+      sections.select(&.starts_with?(".debug")).should be_empty
+
+      # A step without `-g` leaves a `name` section with no function names in
+      # it, so the names themselves are checked: the C entry point, and the
+      # Crystal function behind the fixture's rescued exception.
+      function_names = wasm_function_names(program_path)
+      function_names.should contain("main")
+      function_names.any?(&.starts_with?("*raise<")).should be_true
+    end
+  end
+
+  it "leaves the name section out of a release module without --wasm-names" do
+    if reason = missing_wasm32_link_tools
+      pending!("needs a wasm32 toolchain: #{reason}")
+    end
+
+    with_tempfile("wasm32-default-names.wasm") do |program_path|
+      wasm32_release_custom_sections(program_path, [] of String).should_not contain("name")
+    end
+    with_tempfile("wasm32-debug-names.wasm") do |program_path|
+      wasm32_release_custom_sections(program_path, ["-d"]).should_not contain("name")
     end
   end
 

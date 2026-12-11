@@ -48,6 +48,146 @@ private def modification_times(list_of_filenames : Array(String)) : Hash(String,
   list_of_filenames.to_h { |filename| {filename, File.info(filename).modification_time} }
 end
 
+private INCREMENTAL_COUNTER_SOURCE = <<-CRYSTAL
+  class Counter
+    @@count = 0
+
+    def self.bump : Int32
+      @@count &+= 1
+    end
+
+    def self.count : Int32
+      @@count
+    end
+  end
+
+  CRYSTAL
+
+# A program of four files: main.cr requires a.cr (*first_a*), c.cr (a call
+# of `Holder.show`) and b.cr (*holder_source*, which defines `Holder.show`).
+# Builds it incrementally, writes *second_a* over a.cr and builds again, and
+# returns the output of both builds.
+private def rebuild_after_editing_a(directory : String, holder_source : String, first_a : String, second_a : String,
+                                    requires : String = %(require "./a"\nrequire "./c"\nrequire "./b"\n)) : {String, String}
+  Dir.mkdir_p(directory)
+  a = File.join(directory, "a.cr")
+  program = File.join(directory, "main.cr")
+  executable = File.join(directory, "main")
+  File.write(a, first_a)
+  File.write(File.join(directory, "b.cr"), holder_source)
+  File.write(File.join(directory, "c.cr"), "Holder.show\n")
+  File.write(program, "#{requires}Holder.show\n")
+
+  build_incrementally(program, executable)
+  first_output = Process.capture(executable)
+
+  File.write(a, second_a)
+  File.touch(a, Time.utc + 5.seconds)
+  build_incrementally(program, executable)
+  {first_output, Process.capture(executable)}
+end
+
+private STRUCT_HOLDER_SOURCE = <<-CRYSTAL
+  class Holder
+    @@v = S.new(3)
+
+    def self.show
+      puts "x=\#{@@v.x} count=\#{Counter.count}"
+    end
+  end
+  CRYSTAL
+
+private STATIC_STRUCT_SOURCE = INCREMENTAL_COUNTER_SOURCE + <<-CRYSTAL
+  struct S
+    def initialize(@x : Int32)
+    end
+
+    def x : Int32
+      @x
+    end
+  end
+  CRYSTAL
+
+private DYNAMIC_STRUCT_SOURCE = INCREMENTAL_COUNTER_SOURCE + <<-CRYSTAL
+  struct S
+    def initialize(x : Int32)
+      Counter.bump
+      @x = x &* 10
+    end
+
+    def x : Int32
+      @x
+    end
+  end
+  CRYSTAL
+
+private CONSTANT_HOLDER_SOURCE = <<-CRYSTAL
+  class Holder
+    @@v : Int32 = C
+
+    def self.show
+      puts "x=\#{@@v} count=\#{Counter.count}"
+    end
+  end
+  CRYSTAL
+
+private STATIC_CONSTANT_SOURCE  = INCREMENTAL_COUNTER_SOURCE + "C = 3\n"
+private DYNAMIC_CONSTANT_SOURCE = INCREMENTAL_COUNTER_SOURCE + "def compute : Int32\n  Counter.bump\n  30\nend\n\nC = compute\n"
+
+private POINTER_HOLDER_SOURCE = <<-CRYSTAL
+  NAME = "first"
+
+  class Holder
+    @@name = NAME
+
+    def self.show
+      puts "name=\#{@@name}"
+    end
+  end
+  CRYSTAL
+
+private SET_NAME_SOURCE     = "class Holder\n  def self.set(value : String)\n    @@name = value\n  end\nend\n\nHolder.set(\"second\")\n"
+private POINTER_NAME_SOURCE = "class Holder\n  def self.ptr : Pointer(String)\n    pointerof(@@name)\n  end\nend\n\nHolder.ptr.value = \"second\"\nHolder.ptr\n"
+
+describe "Compiler with --incremental, class var initializers that change in another file" do
+  it "reads a class var through its init function after a struct's initialize stops being static" do
+    with_tempfile("class_var_static_to_dynamic") do |directory|
+      outputs = rebuild_after_editing_a(directory, STRUCT_HOLDER_SOURCE, STATIC_STRUCT_SOURCE, DYNAMIC_STRUCT_SOURCE)
+      outputs.should eq({"x=3 count=0\nx=3 count=0\n", "x=30 count=1\nx=30 count=1\n"})
+    end
+  end
+
+  it "reads a class var as static data after a struct's initialize becomes static" do
+    with_tempfile("class_var_dynamic_to_static") do |directory|
+      outputs = rebuild_after_editing_a(directory, STRUCT_HOLDER_SOURCE, DYNAMIC_STRUCT_SOURCE, STATIC_STRUCT_SOURCE)
+      outputs.should eq({"x=30 count=1\nx=30 count=1\n", "x=3 count=0\nx=3 count=0\n"})
+    end
+  end
+
+  it "follows a primitive constant initializer that stops and starts being static" do
+    with_tempfile("class_var_constant_flips") do |directory|
+      outputs = rebuild_after_editing_a(directory, CONSTANT_HOLDER_SOURCE, STATIC_CONSTANT_SOURCE, DYNAMIC_CONSTANT_SOURCE)
+      outputs.should eq({"x=3 count=0\nx=3 count=0\n", "x=30 count=1\nx=30 count=1\n"})
+    end
+    with_tempfile("class_var_constant_flips_back") do |directory|
+      outputs = rebuild_after_editing_a(directory, CONSTANT_HOLDER_SOURCE, DYNAMIC_CONSTANT_SOURCE, STATIC_CONSTANT_SOURCE)
+      outputs.should eq({"x=30 count=1\nx=30 count=1\n", "x=3 count=0\nx=3 count=0\n"})
+    end
+  end
+
+  it "keeps writes through a pointer another file starts and stops taking" do
+    requires = %(require "./b"\nrequire "./a"\n)
+    with_tempfile("class_var_pointer_added") do |directory|
+      outputs = rebuild_after_editing_a(directory, POINTER_HOLDER_SOURCE, SET_NAME_SOURCE, POINTER_NAME_SOURCE, requires)
+      outputs.should eq({"name=second\n", "name=second\n"})
+    end
+    with_tempfile("class_var_pointer_removed") do |directory|
+      outputs = rebuild_after_editing_a(directory, POINTER_HOLDER_SOURCE, POINTER_NAME_SOURCE, SET_NAME_SOURCE, requires)
+      outputs.should eq({"name=second\n", "name=second\n"})
+    end
+  end
+end
+
 describe "Compiler with --incremental" do
   it "rebuilds a module whose bitcode changes while its size stays the same" do
     with_tempfile("same_size_program") do |directory|

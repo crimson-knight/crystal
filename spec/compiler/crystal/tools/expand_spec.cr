@@ -624,4 +624,27 @@ describe "expand" do
 
     assert_expand_simple code, original: "foo(hello)", expanded: expanded + '\n'
   end
+
+  it "expands a macro with a documented private def into source that parses" do
+    code = <<-CRYSTAL
+    macro foo
+      # Says hello.
+      private def hello
+        "hello"
+      end
+    end
+
+    ‸foo
+    CRYSTAL
+
+    expanded = <<-CRYSTAL
+    # Says hello.
+    private def hello
+      "hello"
+    end
+    CRYSTAL
+
+    assert_expand_simple code, original: "foo", expanded: expanded
+    Parser.new(expanded).parse.should be_a(VisibilityModifier)
+  end
 end

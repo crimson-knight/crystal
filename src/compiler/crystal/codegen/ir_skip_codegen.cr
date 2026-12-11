@@ -321,8 +321,14 @@ class Crystal::CodeGenVisitor
     @ir_skip_walker.try(&.descriptors.type_named?(llvm_name))
   end
 
-  # What a trace remembers of the state of *class_var* when it was read.
+  # What a trace remembers of the state of *class_var* when it was read:
+  # 2 when its initializer is static data (decided from the program, not
+  # from visit order, see `#static_class_var_value`), else whether it reads
+  # without an init flag. A struct's `initialize` in another file can flip
+  # the first, and a replayed read would then take the wrong path.
   private def ir_class_var_state(class_var : MetaTypeVar) : Int32
+    return 2 if static_class_var_value(class_var)
+
     class_var.no_init_flag? ? 1 : 0
   end
 

@@ -161,6 +161,7 @@ private LIST_OF_BUILD_SHAPE_SETTINGS = [
 private LIST_OF_SETTINGS_CHECKED_IN_THE_IDENTITY_ONLY = [
   shape_changing("--static", DEFAULT, configured("--static") { |compiler| compiler.static = true; nil }),
   shape_changing("--dsymutil", DEBUG_WITHOUT_DSYMUTIL, DEBUG_WITH_DSYMUTIL),
+  shape_changing("--wasm-names", DEFAULT, configured("--wasm-names") { |compiler| compiler.wasm_names = true; nil }),
 ]
 
 # No prelude: every row builds it several times. The functions of `Ledger`
