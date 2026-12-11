@@ -45,12 +45,31 @@ case "${runner_environment}" in
     # the build image (FORK_CI_IN_BUILD_IMAGE names it). The checkout
     # is /mnt itself (the runner's work folder links to it), as in
     # the docker command below, so each command runs here directly
-    # with that command's environment and every path matches.
+    # with a clean environment carrying the same named variables Docker
+    # forwards (plus the image's PATH) and every path matches.
     "${SCRIPT_DIR}/check_studio_linux_env.sh" "${expected_image}" "${expected_workspace}"
-    cat > "${runner_temp}/in-image" <<'EOF'
+    escaped_workspace="'${expected_workspace//\'/\'\\\'\'}'"
+    cat > "${runner_temp}/in-image" <<EOF
 #!/bin/sh
-cd /mnt && HOME=/mnt/.ci/home CRYSTAL_CACHE_DIR=/mnt/.ci/cache CRYSTAL_PATH=lib:/mnt/src \
-  TZ=America/New_York exec /bin/sh -c "$1"
+cd ${escaped_workspace} || exit 1
+if [ "\${SPEC_SPLIT_DOTS+set}" = set ]; then
+  exec env -i \\
+    PATH="\$PATH" \\
+    HOME=/mnt/.ci/home \\
+    CRYSTAL_CACHE_DIR=/mnt/.ci/cache \\
+    CRYSTAL_PATH=lib:/mnt/src \\
+    SPEC_SPLIT_DOTS="\$SPEC_SPLIT_DOTS" \\
+    TZ=America/New_York \\
+    /bin/sh -c "\$1"
+else
+  exec env -i \\
+    PATH="\$PATH" \\
+    HOME=/mnt/.ci/home \\
+    CRYSTAL_CACHE_DIR=/mnt/.ci/cache \\
+    CRYSTAL_PATH=lib:/mnt/src \\
+    TZ=America/New_York \\
+    /bin/sh -c "\$1"
+fi
 EOF
     ;;
   github-hosted)

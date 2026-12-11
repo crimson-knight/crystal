@@ -37,7 +37,40 @@ readonly docker_log="${phys_root}/docker.log"
 
 cat > "${phys_root}/bin/docker" <<EOF
 #!/usr/bin/env bash
+set -euo pipefail
 printf '%s\n' "\$*" >> "${docker_log}"
+if [[ "\${1:-}" == "run" ]]; then
+  shift
+  env_args=()
+  while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+      -e)
+        spec="\$2"
+        shift 2
+        if [[ "\${spec}" == *=* ]]; then
+          env_args+=("\${spec}")
+        elif [[ -n "\${!spec+set}" ]]; then
+          env_args+=("\${spec}=\${!spec}")
+        fi
+        ;;
+      -u|-v|-w|--security-opt)
+        shift 2
+        ;;
+      --rm|--init|-t)
+        shift
+        ;;
+      *)
+        # Image name followed by /bin/sh -c <cmd>
+        shift
+        if [[ "\${1:-}" == "/bin/sh" && "\${2:-}" == "-c" ]]; then
+          exec env -i PATH="\${PATH}" "\${env_args[@]}" /bin/sh -c "\$3"
+        fi
+        exit 2
+        ;;
+    esac
+  done
+  exit 2
+fi
 exit 0
 EOF
 chmod +x "${phys_root}/bin/docker"
@@ -198,6 +231,77 @@ expect_refused_no_docker \
   env PATH="${test_path}" RUNNER_ENVIRONMENT="self-hosted" RUNNER_TEMP="" \
     FORK_CI_IN_BUILD_IMAGE="${image}" GITHUB_WORKSPACE="${expected_ws}" \
     "${PREPARE}" "${image}" "${expected_ws}"
+
+# --- Wrapper environment equivalence (self-hosted vs github-hosted) ---
+
+filter_shell_internals() {
+  grep -v -E '^(PWD|SHLVL|_)=' | sort
+}
+
+# expect_env_equivalence DESCRIPTION SPEC_SPLIT_DOTS_MODE (set|unset)
+expect_env_equivalence() {
+  local description="$1" dots_mode="$2"
+  local studio_dir="${phys_root}/eq-studio"
+  local docker_dir="${phys_root}/eq-docker"
+  local studio_env docker_env
+  local -a dots_args=()
+  case_count=$((case_count + 1))
+
+  rm -rf "${studio_dir}" "${docker_dir}" "${docker_log}"
+  mkdir -p "${studio_dir}" "${docker_dir}"
+
+  PATH="${test_path}" RUNNER_ENVIRONMENT="self-hosted" RUNNER_TEMP="${studio_dir}" \
+    FORK_CI_IN_BUILD_IMAGE="${image}" GITHUB_WORKSPACE="${expected_ws}" \
+    "${PREPARE}" "${image}" "${expected_ws}" >/dev/null
+  env -u FORK_CI_IN_BUILD_IMAGE PATH="${test_path}" RUNNER_ENVIRONMENT="github-hosted" \
+    RUNNER_TEMP="${docker_dir}" GITHUB_WORKSPACE="${expected_ws}" \
+    "${PREPARE}" "${image}" "${expected_ws}" >/dev/null
+
+  if [[ "${dots_mode}" == "set" ]]; then
+    dots_args=(SPEC_SPLIT_DOTS=160)
+  else
+    dots_args=(-u SPEC_SPLIT_DOTS)
+  fi
+
+  studio_env="$(env "${dots_args[@]}" \
+    PATH="${test_path}" \
+    GITHUB_WORKSPACE="${expected_ws}" \
+    RUNNER_ENVIRONMENT="self-hosted" \
+    FORK_CI_IN_BUILD_IMAGE="${image}" \
+    ACTIONS_RUNTIME_TOKEN="secret-token" \
+    LEAKED_VAR="should-not-leak" \
+    "${studio_dir}/in-image" 'env' | filter_shell_internals)"
+
+  docker_env="$(env "${dots_args[@]}" \
+    PATH="${test_path}" \
+    BUILD_IMAGE="${image}" \
+    GITHUB_WORKSPACE="${expected_ws}" \
+    RUNNER_ENVIRONMENT="github-hosted" \
+    ACTIONS_RUNTIME_TOKEN="secret-token" \
+    LEAKED_VAR="should-not-leak" \
+    "${docker_dir}/in-image" 'env' | filter_shell_internals)"
+
+  if [[ "${studio_env}" != "${docker_env}" ]]; then
+    echo "FAIL ${description}: environments differ"
+    echo "  studio: ${studio_env}"
+    echo "  docker: ${docker_env}"
+    failure_count=$((failure_count + 1))
+  elif printf '%s\n' "${studio_env}" | grep -q -E '^(GITHUB_WORKSPACE|RUNNER_ENVIRONMENT|FORK_CI_IN_BUILD_IMAGE|ACTIONS_RUNTIME_TOKEN|LEAKED_VAR)='; then
+    echo "FAIL ${description}: runner variables leaked into wrapper environment"
+    failure_count=$((failure_count + 1))
+  elif [[ "${dots_mode}" == "set" ]] && ! printf '%s\n' "${studio_env}" | grep -qx 'SPEC_SPLIT_DOTS=160'; then
+    echo "FAIL ${description}: SPEC_SPLIT_DOTS=160 missing when set"
+    failure_count=$((failure_count + 1))
+  elif [[ "${dots_mode}" == "unset" ]] && printf '%s\n' "${studio_env}" | grep -q '^SPEC_SPLIT_DOTS='; then
+    echo "FAIL ${description}: SPEC_SPLIT_DOTS present when unset"
+    failure_count=$((failure_count + 1))
+  else
+    echo "ok   ${description}: identical clean variable set"
+  fi
+}
+
+expect_env_equivalence "env equivalence: SPEC_SPLIT_DOTS set and runner vars excluded" set
+expect_env_equivalence "env equivalence: SPEC_SPLIT_DOTS unset and runner vars excluded" unset
 
 echo "${case_count} cases, ${failure_count} failed"
 if [[ "${failure_count}" != 0 ]]; then
