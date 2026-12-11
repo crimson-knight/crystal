@@ -19,7 +19,7 @@ By area: 2 work, 6 work partly, 2 are not supported, and 1 (size and startup) is
 
 | Area | Verdict | What decides it |
 |---|---|---|
-| Fibers and concurrency | partly | Only in `--release` builds; at most 510 live fibers; in a browser `sleep` does not wait. |
+| Fibers and concurrency | partly | Only in `--release` builds; about 510 live fibers; in a browser `sleep` does not wait. |
 | Garbage collection and memory | partly | Collects and finalizes; the heap stops near 3.8 GiB with a trap, not an exception. |
 | Exceptions | partly | `raise`/`rescue`/`ensure` work; `backtrace` is empty; stack overflow traps. |
 | Input, output and files | partly | Only inside preopened directories; no `chmod` or `realpath`; the browser shim has no stdin, rename or delete. |
@@ -90,7 +90,7 @@ wasmtime run -W exceptions=y --dir ./data::/data app.wasm
 | `select` with `timeout` | works | works | | `fibers.select_timeout` |
 | `WaitGroup` | works | works | | `fibers.wait_group` |
 | `Mutex#synchronize` across fibers | works | works | | `fibers.mutex` |
-| Many live fibers | partly | partly | Each fiber's stack is 8 MiB of linear memory, which ends at 4 GiB: 510 live fibers fit (both hosts), then `spawn` raises `RuntimeError` ("Cannot allocate new fiber stack ..."). | `crash.many_fibers` |
+| Many live fibers | partly | partly | Each fiber's stack is 8 MiB of linear memory, which ends at 4 GiB: 510 live fibers fit on both hosts (the spec requires at least 500), then `spawn` raises `RuntimeError` ("Cannot allocate new fiber stack ..."). | `crash.many_fibers` |
 | Fibers in a build without `--release` | no | no | The first fiber switch traps (`uninitialized element` under wasmtime, `null function` in Chrome). Build with `--release`; issue #107 tracks it. | `debug.fibers` |
 
 ## Garbage collection and memory

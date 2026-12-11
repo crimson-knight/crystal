@@ -25,7 +25,7 @@ WasmBoundary.observe("exceptions.ensure") do
   list_of_steps = [] of String
   begin
     begin
-      raise "inner"
+      raise RuntimeError.new("inner")
     ensure
       list_of_steps << "ensure"
     end

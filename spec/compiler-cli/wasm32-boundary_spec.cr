@@ -279,10 +279,9 @@ module Wasm32BoundaryProof
   end
 
   # How the compile-time error of a guard program begins: its `# error: ...`
-  # line, else "wasm32-wasi ", the start of every message the target's own
-  # guards give.
+  # line, which every guard program carries.
   private def self.expected_error_of(source : String) : String
-    header_value(source, "error") || "wasm32-wasi "
+    header_value(source, "error") || raise "#{source} has no `# error: ...` line naming the compile-time error it expects"
   end
 
   private def self.header_value(source : String, key : String) : String?
