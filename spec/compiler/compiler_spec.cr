@@ -29,16 +29,26 @@ describe "Compiler" do
   end
 
   describe "dsymutil" do
-    it "is skipped for unoptimized builds and runs for optimized builds" do
+    it "is skipped by default for both unoptimized and optimized builds" do
       compiler = Crystal::Compiler.new
       compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
 
-      compiler.optimization_mode = Crystal::Compiler::OptimizationMode::O2
-      compiler.dsymutil?.should be_true
+      compiler.debug = Crystal::Debug::All
+      compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
+
+      Crystal::Compiler::OptimizationMode.each do |mode|
+        compiler = Crystal::Compiler.new
+        compiler.optimization_mode = mode
+        compiler.dsymutil?.should be_false
+        compiler.writes_dwarf_companion?.should be_false
+      end
 
       compiler = Crystal::Compiler.new
       compiler.release!
-      compiler.dsymutil?.should be_true
+      compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
     end
 
     it "follows an explicit setting" do
@@ -48,15 +58,66 @@ describe "Compiler" do
 
       compiler = Crystal::Compiler.new
       compiler.release!
+      compiler.dsymutil = true
+      compiler.dsymutil?.should be_true
+
+      compiler = Crystal::Compiler.new
+      compiler.release!
       compiler.dsymutil = false
       compiler.dsymutil?.should be_false
     end
 
+    it "writes a .dwarf companion only for native macOS builds with debug info and --dsymutil" do
+      compiler = Crystal::Compiler.new
+      compiler.release!
+      compiler.dsymutil = true
+      {% if flag?(:darwin) %}
+        compiler.writes_dwarf_companion?.should be_true
+      {% else %}
+        compiler.writes_dwarf_companion?.should be_false
+      {% end %}
+
+      compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-unknown-linux-gnu")
+      compiler.dsymutil?.should be_true
+      compiler.writes_dwarf_companion?.should be_false
+
+      compiler.codegen_target = Crystal::Codegen::Target.new("wasm32-unknown-wasi")
+      compiler.writes_dwarf_companion?.should be_false
+
+      compiler = Crystal::Compiler.new
+      compiler.release!
+      compiler.dsymutil = true
+      compiler.cross_compile = true
+      compiler.writes_dwarf_companion?.should be_false
+
+      compiler = Crystal::Compiler.new
+      compiler.release!
+      compiler.dsymutil = true
+      compiler.debug = Crystal::Debug::None
+      compiler.writes_dwarf_companion?.should be_false
+    end
+
     {% if flag?(:darwin) %}
+      it "skips the .dwarf file by default in a release build and writes it with --dsymutil" do
+        with_tempfile("compiler_spec_dsymutil_release", "compiler_spec_dsymutil_release.dwarf") do |path, dwarf_path|
+          Crystal::Command.run ["build", "--release"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_false
+
+          Crystal::Command.run ["build", "--release", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_true
+        end
+      end
+
       it "writes the .dwarf file only when asked for in a development build" do
         # The tempfile helper removes both files afterward.
         with_tempfile("compiler_spec_dsymutil", "compiler_spec_dsymutil.dwarf") do |path, dwarf_path|
           Crystal::Command.run ["build"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_false
+
+          Crystal::Command.run ["build", "--debug"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
           Process.capture(path).should eq("Hello!")
           File.exists?(dwarf_path).should be_false
 
@@ -87,6 +148,13 @@ describe "Compiler" do
           File.exists?(dwarf_path).should be_true
 
           Crystal::Command.run ["build", "--no-debug"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_false
+
+          Crystal::Command.run ["build", "--release", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          File.exists?(dwarf_path).should be_true
+
+          Crystal::Command.run ["build", "--release"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
           Process.capture(path).should eq("Hello!")
           File.exists?(dwarf_path).should be_false
         end

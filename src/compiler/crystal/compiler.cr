@@ -509,19 +509,26 @@ module Crystal
 
     # Whether to run `dsymutil` after linking on macOS. It writes the
     # `<output>.dwarf` file that exception backtraces read file and line
-    # numbers from, and adds about 0.2 s to every build of a mid-size app.
+    # numbers from, and adds about 0.17 s to a release build of a mid-size app.
     #
-    # `nil` (the default) runs it for optimized builds (`--release` or
-    # `-O1` and above) and skips it for unoptimized development builds.
-    # `crystal run`, `crystal spec` and `crystal eval` set it to `true`,
-    # because they run the program right away. Set by `--dsymutil` and
-    # `--no-dsymutil`. Has no effect on other platforms or without debug info.
+    # `nil` (the default) skips it for all `crystal build` builds, including
+    # `--release` and `-O1`..`-O3`/`-Os`/`-Oz`. `crystal run`, `crystal spec`,
+    # `crystal eval`, `crystal play` and `crystal watch --run` set it to
+    # `true`, because they run the program right away. Set by `--dsymutil` and
+    # `--no-dsymutil`. Has no effect on other platforms, for non-macOS targets,
+    # with `--cross-compile`, or without debug info.
     property dsymutil : Bool? = nil
 
-    # Returns whether `dsymutil` runs after linking (see `#dsymutil`).
+    # Returns whether `dsymutil` is enabled for this build (see `#dsymutil`).
     def dsymutil? : Bool
-      dsymutil = @dsymutil
-      dsymutil.nil? ? !optimization_mode.o0? : dsymutil
+      @dsymutil || false
+    end
+
+    # Returns whether this build writes a `.dwarf` companion with `dsymutil`:
+    # only on a macOS host targeting macOS, not cross-compiling, with debug
+    # information enabled and `#dsymutil?` true.
+    def writes_dwarf_companion? : Bool
+      {{ flag?(:darwin) }} && @codegen_target.macos? && !@cross_compile && !debug.none? && dsymutil?
     end
 
     property dependency_printer : DependencyPrinter? = nil
@@ -1293,52 +1300,15 @@ module Crystal
     # Brings `<output>.dwarf` in line with the executable after a build. A
     # fresh link removes the companion an earlier build left, which describes
     # the executable this build replaced; then dsymutil writes a new one when
-    # `#dsymutil?` asks for it and the program has debug information. A build
-    # that reused the executable keeps its companion, or writes the missing
-    # one when asked for.
+    # `#writes_dwarf_companion?` is true. A build that reused the executable
+    # keeps its companion, or writes the missing one when asked for.
     private def update_dwarf_companion(output_filename, *, linked : Bool)
+      return unless @codegen_target.macos?
       dwarf_filename = "#{output_filename}.dwarf"
       File.delete?(dwarf_filename) if linked
-      return if debug.none? || !dsymutil?
+      return unless writes_dwarf_companion?
 
       run_dsymutil(output_filename) unless File.exists?(dwarf_filename)
-    end
-
-    # Whether dsymutil runs in the background after an incremental build
-    # links: the build ends without waiting for the `<output>.dwarf`
-    # companion, which appears a few seconds later. Only when nothing asked
-    # for dsymutil explicitly (`crystal run` and `crystal spec` ask, because
-    # they run the program right away; so does `--dsymutil`).
-    def dwarf_companion_in_background? : Bool
-      @incremental && @dsymutil.nil?
-    end
-
-    # Starts dsymutil for *filename* and returns without waiting for it. It
-    # writes the companion under a temporary name and renames it into place,
-    # so a program never reads a partial file (a program that starts before
-    # then prints its backtraces without file and line). The process keeps
-    # *build_lock*, the locked `compiler.lock` of the cache directory, until
-    # it ends: the next build of the same program waits for it before it
-    # touches the object files dsymutil reads or links a new executable.
-    protected def start_dsymutil_in_background(filename : String, build_lock : IO::FileDescriptor?) : Nil
-      dsymutil = Process.find_executable("dsymutil")
-      return unless dsymutil
-
-      @progress_tracker.stage("dsymutil") do
-        # The script first closes every inherited descriptor but the lock:
-        # a pipe a caller waits on (the build server's status pipe, a
-        # client's socket) must not stay open until dsymutil ends.
-        script = %(for fd in $(ls /dev/fd); do if [ "$fd" -gt 2 ] && [ "$fd" != "$3" ]; then eval "exec $fd>&-"; fi; done 2>/dev/null; ) +
-                 %("$1" --flat -o "$2.dwarf.tmp" "$2" && mv -f "$2.dwarf.tmp" "$2.dwarf" || rm -f "$2.dwarf.tmp")
-        lock_descriptor = build_lock.try(&.fd) || -1
-        build_lock.try &.close_on_exec = false
-        begin
-          Process.new("/bin/sh", ["-c", script, "sh", dsymutil, filename, lock_descriptor.to_s],
-            input: Process::Redirect::Close, output: Process::Redirect::Close, error: Process::Redirect::Close)
-        ensure
-          build_lock.try &.close_on_exec = true
-        end
-      end
     end
 
     protected def run_dsymutil(filename)
@@ -1891,7 +1861,7 @@ module Crystal
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
-        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
+        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << dsymutil?
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
         io << "|wasm_names=" << wasm_names?
@@ -2016,7 +1986,7 @@ module Crystal
       {% unless flag?(:win32) || flag?(:wasm32) %}
         output_filename = File.expand_path(output_filename)
         linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
-        writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
+        writes_dwarf_companion = writes_dwarf_companion?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
         if @incremental
@@ -2068,7 +2038,6 @@ module Crystal
           list_of_warnings: warnings.infos,
           error_on_warnings: warnings.error_on_warnings?,
           list_of_line_patch_checks: @list_of_line_patch_checks,
-          writes_dwarf_companion_in_background: writes_dwarf_companion && dwarf_companion_in_background?,
         )
         handoff_filename = File.join(output_dir, "object-stage-handoff.json")
         File.write(handoff_filename, handoff.to_json)
