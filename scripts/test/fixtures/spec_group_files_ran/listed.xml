@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<testsuite tests="4" skipped="0" errors="0" failures="0" time="2.8542e-5" timestamp="2026-12-11T01:35:21Z" hostname="fixture">
+  <testcase file="/runner/work/crystal/spec/linker_loop_spec.cr" classname="spec.linker_loop_spec" name="linker order runs alone" line="6"/>
+  <testcase file="/runner/work/crystal/spec/linker_loop_spec.cr" classname="spec.linker_loop_spec" name="linker order lays out the functions when lld links" line="9"/>
+  <testcase file="/runner/work/crystal/spec/linker_loop_spec.cr" classname="spec.linker_loop_spec" name="linker order lays out the functions when mold links" line="9"/>
+  <testcase file="/runner/work/crystal/spec/linker_loop_spec.cr" classname="spec.linker_loop_spec" name="linker order lays out the functions when bfd links" line="9"/>
+</testsuite>

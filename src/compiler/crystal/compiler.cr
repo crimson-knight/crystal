@@ -899,8 +899,13 @@ module Crystal
           end
         end
 
-        # And normalize
-        program.normalize(nodes)
+        # And normalize. The normalizer flattens the sources into the
+        # prelude's list, so the list is marked for `skip_file`.
+        normalized_nodes = program.normalize(nodes)
+        if normalized_nodes.is_a?(Expressions)
+          normalized_nodes.holds_the_sources_given_to_the_compiler = true
+        end
+        normalized_nodes
       end
     end
 

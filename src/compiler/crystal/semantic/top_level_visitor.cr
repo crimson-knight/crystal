@@ -875,14 +875,45 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : Expressions)
-    node.expressions.each_with_index do |child, i|
-      child.accept self
-    rescue ex : SkipMacroException
-      @program.macro_expansion_error_hook.try &.call(ex.cause) if ex.is_a? SkipMacroCodeCoverageException
-      node.expressions.delete_at(i..-1)
-      break
+    list_of_expressions = node.expressions
+    index = 0
+    while index < list_of_expressions.size
+      begin
+        list_of_expressions[index].accept self
+        index += 1
+      rescue ex : SkipMacroException
+        @program.macro_expansion_error_hook.try &.call(ex.cause) if ex.is_a? SkipMacroCodeCoverageException
+        end_index =
+          if node.holds_the_sources_given_to_the_compiler?
+            # The sources given after the skipping one are visited next.
+            end_of_skipped_source(list_of_expressions, index)
+          else
+            list_of_expressions.size
+          end
+        list_of_expressions.delete_at(index...end_index)
+      end
     end
     false
+  end
+
+  # Returns the index just past the last expression, from *skip_index* on,
+  # of the source whose `skip_file` was reached at *skip_index*, in the
+  # program's top-level list (the prelude, then each source given to the
+  # compiler, flattened into one list by the normalizer). An expression with
+  # no location goes with the source before it; a skipping expression with no
+  # location ends the whole list, as a `skip_file` does anywhere else.
+  private def end_of_skipped_source(list_of_expressions : Array(ASTNode), skip_index : Int32) : Int32
+    skipped_location = list_of_expressions[skip_index].location
+    return list_of_expressions.size unless skipped_location
+
+    skipped_filename = skipped_location.filename
+    end_index = skip_index + 1
+    while end_index < list_of_expressions.size
+      location = list_of_expressions[end_index].location
+      break if location && location.filename != skipped_filename
+      end_index += 1
+    end
+    end_index
   end
 
   def visit(node : Assign)

@@ -53,8 +53,8 @@ name: Fork CI
 # run is red from the Linux failure. The macOS compiler slices
 # (macos-compiler) also run on a pull request only when it changes native
 # bindings: the macos-compiler-slices job decides from NATIVE_BINDING_PATHS
-# below and from the changed files' C library declarations and platform
-# branches, and spec-slice-coverage requires macOS slices exactly when the
+# below and from the changed files' C library declarations and operating
+# system branches, and spec-slice-coverage requires macOS slices exactly when the
 # decision is run and Linux passed. Every push to incremental-compilation
 # and every workflow_dispatch runs the slices, so each merged change gets the
 # full macOS run as it lands.
@@ -119,13 +119,27 @@ env:
   FORK_SPEC_EXCLUDED: >-
     spec/compiler-cli/crystal-build-android_spec.cr
     spec/compiler-cli/crystal-build-wasm32_spec.cr
+  # Spec files of the incremental group that skip macOS with
+  # `{% skip_file %}` (the release group has none). Every other file of a
+  # group must run every example its spec binary lists, on every platform
+  # (scripts/check_spec_group_files_ran.sh); a file listed here must have no
+  # example on macOS and must be one of the group's files.
+  INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
+    spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
+  # Examples of the release group that may be pending in the Linux build
+  # image, one per line as "SPEC_FILE: FULL NAME" (the name the JUnit report
+  # gives): the image has no mold, so the release_units order example for
+  # mold is pending there. Its lld and bfd siblings, which share its line,
+  # must still run.
+  RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
+    spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
   # The native bindings: code that differs by platform or talks to C or the
   # operating system, where macOS can break while Linux passes. A pull
   # request runs the macOS compiler slices only when it changes one of these
-  # files, or a src/ Crystal file that declares a C library or a C-ABI entry
-  # point (`lib`, `@[Link`, `@[CallConvention`, `fun`, `asm(`) or branches on
-  # a platform macOS shares (`flag?(:darwin)`, :macos, :apple, :bsd, :unix,
-  # `has_flag?("darwin")`, `.macos?`, `.apple?`);
+  # files, or a src/ Crystal file macOS arm64 compiles that declares a C
+  # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
+  # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`);
   # scripts/choose_macos_compiler_slices.sh finds those itself.
   # Pure standard library and compiler semantic changes skip them; Linux
   # runs every slice on every pull request, and the push runs macOS.
@@ -335,11 +349,16 @@ jobs:
         # amber-lsp builds src/docs_main.cr for its standard library lookup.
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 45
         env:
           SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ matrix.part == 'release' && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
         run: |
           set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
           shopt -s nullglob
@@ -365,7 +384,12 @@ jobs:
           "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
           # Standard input is empty, as on a runner without a terminal: the specs'
           # compilers, build servers and programs never read the terminal.
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose < /dev/null"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null"
+          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null"
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -800,11 +824,16 @@ jobs:
             exit 1
           fi
 
+      - name: Test the spec group check on fixture reports
+        if: matrix.part == 'release' || matrix.part == 'incremental'
+        run: scripts/test/check_spec_group_files_ran_test.sh
+
       - name: Compiler specs (${{ matrix.part }})
         if: matrix.part == 'release' || matrix.part == 'incremental'
         timeout-minutes: 50
         env:
           SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
         run: |
           set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
           shopt -s nullglob
@@ -830,7 +859,12 @@ jobs:
           bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
           # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
           # the specs that run .build/crystal themselves.
-          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose < /dev/null
+          .build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null
+          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null
+          # A run that stops registering examples part way still exits 0, so
+          # every spec file the group built must have run every example the
+          # binary lists for it.
+          scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
