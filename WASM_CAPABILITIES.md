@@ -1,5 +1,10 @@
 # Crystal WebAssembly Capabilities Reference
 
+> [!IMPORTANT]
+> [WASM.md](WASM.md) is the tested map of what works on wasm32: every row has a
+> proof that `spec/compiler-cli/wasm32-boundary_spec.cr` runs again. Where this
+> file and WASM.md differ, WASM.md is right.
+
 **Version**: Alpha 0.1.0
 **Target**: `wasm32-wasi` (WASI Preview 1)
 **Crystal**: master HEAD (post-1.19.1)

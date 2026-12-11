@@ -11,6 +11,7 @@ lib LibC
   SO_ERROR       =  4
   SO_KEEPALIVE   =  9
   SO_LINGER      = 13
+  SO_PEERCRED    = 17
   SO_RCVBUF      =  8
   SO_REUSEADDR   =  2
   SO_REUSEPORT   = 15
@@ -62,6 +63,13 @@ lib LibC
     cmsg_level : Int
     cmsg_type : Int
     cmsg_data : Char[0]
+  end
+
+  # The credentials of a Unix socket's peer (`getsockopt` with `SO_PEERCRED`).
+  struct Ucred
+    pid : PidT
+    uid : UidT
+    gid : GidT
   end
 
   struct Linger

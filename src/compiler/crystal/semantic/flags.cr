@@ -116,6 +116,12 @@ class Crystal::Program
 
     flags.add "bsd" if target.bsd?
 
+    # WASI has no threads, so a wasm32-wasi program always runs every fiber
+    # on the one thread: without this flag the standard library chooses
+    # execution contexts, which the WASI event loop cannot host, and a plain
+    # `--target wasm32-wasi` build does not compile (WASM.md, Build).
+    flags.add "without_mt" if target.wasi?
+
     {% unless flag?(:without_llvm) %}
       # The AVR CPU name comes from the LLVM target machine, which does not
       # exist in frontend-only (without_llvm) builds.

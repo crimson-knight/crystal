@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "json"
+require "file_utils"
 
 # Builds with the build server on (`CRYSTAL_INFER_REUSE=1`) and its
 # verification on: every build that reuses the kept typed program also types
@@ -710,6 +711,71 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         report["reason"].as_s.should contain("which the program has")
       ensure
         project.stop_servers
+      end
+    end
+  end
+end
+
+# Yields a new TMPDIR for one build, short enough that the build server's
+# socket stays in it (a Unix socket address holds about 100 bytes), and
+# removes it afterwards.
+private def with_build_server_tmpdir(&)
+  tmpdir = File.join(Dir.tempdir, "c#{Random::Secure.hex(3)}")
+  Dir.mkdir(tmpdir, 0o700)
+  begin
+    yield tmpdir
+  ensure
+    FileUtils.rm_rf(tmpdir)
+  end
+end
+
+private def build_server_env(project : InferReuseProject, tmpdir : String, idle_seconds : Int32) : Hash(String, String)
+  {
+    "CRYSTAL_CACHE_DIR"                 => File.join(project.directory, "cache"),
+    "CRYSTAL_INFER_REUSE"               => "1",
+    "CRYSTAL_INFER_SERVER_IDLE_SECONDS" => idle_seconds.to_s,
+    "TMPDIR"                            => tmpdir,
+  }
+end
+
+describe "`crystal build --incremental` with the build server's private folder" do
+  it "builds without the build server, with a warning, when the build server's folder lets other users in" do
+    with_build_server_tmpdir do |tmpdir|
+      folder = File.join(tmpdir, "crystal-infer-#{LibC.getuid}")
+      Dir.mkdir(folder)
+      File.chmod(folder, 0o777)
+      with_project("infer-reuse-open-folder") do |project|
+        result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"],
+          env: build_server_env(project, tmpdir, 120), chdir: project.directory)
+        result.should be_success
+        result.error.should contain("Warning: building without the build server: #{folder} is not a private folder of this user (other users have access to it (mode 777))")
+        Process.capture_result(File.join(project.directory, "app")).output.should eq("Hello world\n11\n0\n")
+        Dir.children(folder).should be_empty
+      end
+    end
+  end
+
+  it "keeps its socket, pid file and log at mode 0600 in a folder of mode 0700, and deletes all three when it has been idle" do
+    with_build_server_tmpdir do |tmpdir|
+      folder = File.join(tmpdir, "crystal-infer-#{LibC.getuid}")
+      with_project("infer-reuse-private-files") do |project|
+        result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"],
+          env: build_server_env(project, tmpdir, 1), chdir: project.directory)
+        result.should be_success
+        (File.info(folder, follow_symlinks: false).permissions.value & 0o777).should eq(0o700)
+
+        list_of_names = Dir.children(folder)
+        socket_name = list_of_names.find(&.ends_with?(".sock")) || fail("no socket in #{folder}: #{list_of_names}")
+        {socket_name, "#{socket_name}.pid", "#{socket_name}.log"}.each do |name|
+          path = File.join(folder, name)
+          (File.info(path, follow_symlinks: false).permissions.value & 0o777).should eq(0o600)
+        end
+
+        deadline = Time.instant + 30.seconds
+        until Dir.children(folder).empty?
+          fail "the idle build server left #{Dir.children(folder)} in #{folder}" if Time.instant > deadline
+          sleep 200.milliseconds
+        end
       end
     end
   end
