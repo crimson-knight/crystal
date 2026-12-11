@@ -284,6 +284,7 @@ end
 private def build_partitioned_program_with(directory, label, source = PARTITION_RECORDS_PROGRAM, *,
                                            release_units = 4, n_threads = 8, release_partition_workers : Int32? = nil,
                                            release_partition_fibers : Bool? = nil,
+                                           memory_budget : Crystal::MemoryBudget? = Crystal::MemoryBudget.parse("64G"),
                                            & : Crystal::Compiler ->) : Crystal::Compiler
   program = File.join(directory, "program.cr")
   File.write(program, source)
@@ -296,6 +297,7 @@ private def build_partitioned_program_with(directory, label, source = PARTITION_
   compiler.n_threads = n_threads
   compiler.release_partition_workers = release_partition_workers
   compiler.release_partition_fibers = release_partition_fibers
+  compiler.memory_budget = memory_budget if memory_budget
   compiler.debug = Crystal::Debug::None
   yield compiler
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
@@ -613,11 +615,12 @@ describe "Compiler release partition workers" do
           unit_pool.outstanding_job_count.should eq(0)
 
           # Surviving 2 threads still accept and finish jobs without wedging.
-          followup = WaitGroup.new
+          followup = WaitGroup.new(1)
           completed = Channel(Int32).new(2)
           2.times do |index|
             unit_pool.run(followup) { completed.send(index) }
           end
+          followup.done
           followup.wait
           [completed.receive, completed.receive].sort.should eq([0, 1])
           unit_pool.thread_count.should eq(2)
@@ -661,6 +664,122 @@ describe "Compiler release partition workers" do
           end
         end
       end
+    end
+  {% end %}
+
+  {% unless flag?(:without_mt) %}
+    it "rolls back the wait group and waits for started fibers when fiber creation raises partway through a wave" do
+      # Wave level: 2 fibers start, 3rd fiber launch raises; both started
+      # fibers finish cleanly before the error propagates.
+      compiler = Crystal::Compiler.new
+      launch_count = 0
+      started = Channel(Nil).new(2)
+      release = Channel(Nil).new(2)
+      completed_count = Atomic(Int32).new(0)
+      aborted = false
+      compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) do
+        launch_count += 1
+        if launch_count >= 3
+          2.times { started.receive }
+          raise RuntimeError.new("simulated fiber creation failure")
+        end
+        ::spawn(&body)
+        nil
+      end
+
+      expect_raises(RuntimeError, "simulated fiber creation failure") do
+        Crystal::Compiler.run_worker_wave(4, -> do
+          aborted = true
+          2.times { release.send(nil) }
+          nil
+        end) do |workers|
+          compiler.spawn_partition_fiber(workers) do
+            started.send(nil)
+            release.receive
+            completed_count.add(1)
+          end
+        end
+      end
+      aborted.should be_true
+      completed_count.get.should eq(2)
+
+      # Compiler level: starting the 3rd fiber of a 4-partition build raises;
+      # already-started Wave 1 fibers finish before plan/partition disposal,
+      # and a follow-up fibers build succeeds.
+      with_tempfile("release_partition_fiber_partial_start_failure") do |directory|
+        Dir.mkdir_p(directory)
+        compiler_launches = 0
+        active_fibers = Atomic(Int32).new(0)
+        started_fibers = Atomic(Int32).new(0)
+        FileUtils.rm_rf(program_cache_directory(directory))
+        expect_raises(RuntimeError, "simulated partition fiber failure") do
+          build_partitioned_program_with(directory, "failed_fibers", release_units: 4, n_threads: 4, release_partition_fibers: true) do |each_compiler|
+            each_compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) do
+              compiler_launches += 1
+              raise RuntimeError.new("simulated partition fiber failure") if compiler_launches >= 3
+              started_fibers.add(1)
+              active_fibers.add(1)
+              ::spawn do
+                begin
+                  body.call
+                ensure
+                  active_fibers.sub(1)
+                end
+              end
+              nil
+            end
+          end
+        end
+        started_fibers.get.should eq(2)
+        active_fibers.get.should eq(0)
+
+        FileUtils.rm_rf(program_cache_directory(directory))
+        recovered = build_partitioned_program_with(directory, "recovered_fibers", release_units: 4, n_threads: 4, release_partition_fibers: true) { }
+        unit_with_partitions(recovered).partition_count.should eq(4)
+        Process.capture(executable_of(directory, "recovered_fibers")).should eq(PARTITION_RECORDS_OUTPUT)
+      end
+    end
+
+    it "holds the wave wait group sentinel so immediate worker completion during registration never wakes early" do
+      compiler = Crystal::Compiler.new
+      200.times do
+        pending = Channel(Int32).new(8)
+        8.times { |index| pending.send(index) }
+        pending.close
+        processed = Atomic(Int32).new(0)
+        Crystal::Compiler.run_worker_wave(8) do |workers|
+          compiler.spawn_partition_fiber(workers) do
+            while pending.receive?
+              processed.add(1)
+            end
+          end
+        end
+        processed.get.should eq(8)
+      end
+
+      {% if Fiber.has_constant?(:ExecutionContext) %}
+        pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4)
+        begin
+          200.times do
+            pending = Channel(Int32).new(4)
+            4.times { |index| pending.send(index) }
+            pending.close
+            processed = Atomic(Int32).new(0)
+            Crystal::Compiler.run_worker_wave(4) do |workers|
+              pool.run(workers) do
+                while pending.receive?
+                  processed.add(1)
+                end
+              end
+            end
+            processed.get.should eq(4)
+            pool.outstanding_job_count.should eq(0)
+          end
+          pool.thread_count.should be <= 4
+        ensure
+          pool.close
+        end
+      {% end %}
     end
   {% end %}
 end

@@ -2338,6 +2338,57 @@ module Crystal
     end
 
     {% unless flag?(:without_mt) %}
+      # :nodoc:
+      property release_partition_fiber_spawner : Proc(Proc(Nil), Nil)? = nil
+
+      # :nodoc:
+      #
+      # Runs *worker_count* workers through the block, holding a registration
+      # sentinel of 1 on the `WaitGroup` until every worker has been registered
+      # so fast workers cannot drop the counter to 0 mid-registration. When
+      # registration raises, invokes *on_abort* before releasing the sentinel
+      # and waiting for any already-started workers.
+      def self.run_worker_wave(worker_count : Int32, on_abort : Proc(Nil)? = nil,
+                               & : WaitGroup ->) : Nil
+        workers = WaitGroup.new(1)
+        begin
+          worker_count.times do
+            yield workers
+          end
+        rescue ex
+          on_abort.call if on_abort
+          raise ex
+        ensure
+          workers.done
+          workers.wait
+        end
+      end
+
+      # :nodoc:
+      #
+      # Spawns *block* as a fiber tracked by *workers*, rolling back
+      # `workers.done` if fiber creation raises so `workers.wait` cannot hang.
+      def spawn_partition_fiber(workers : WaitGroup, &block : ->) : Nil
+        workers.add
+        begin
+          wrapped = -> do
+            begin
+              block.call
+            ensure
+              workers.done
+            end
+          end
+          if spawner = @release_partition_fiber_spawner
+            spawner.call(wrapped)
+          else
+            ::spawn(&wrapped)
+          end
+        rescue ex
+          workers.done
+          raise ex
+        end
+      end
+
       {% if Fiber.has_constant?(:ExecutionContext) %}
         # :nodoc:
         #
@@ -4330,27 +4381,23 @@ module Crystal
           list_of_partitions.each { |partition| pending_partitions.send(partition) }
           pending_partitions.close
 
-          workers = WaitGroup.new
-          begin
-            worker_count.times do
-              start_partition_worker(workers, use_fibers) do
-                while partition = pending_partitions.receive?
-                  begin
-                    block.call(partition)
-                  rescue ex
-                    partition.failure = ex
-                  end
-                end
-              end
-            end
-          rescue ex
+          drain_pending = -> do
             # Drain any unstarted partitions so already-started workers finish
             # their current partition and exit instead of starting more work.
             while pending_partitions.receive?
             end
-            raise ex
-          ensure
-            workers.wait
+          end
+
+          Compiler.run_worker_wave(worker_count, drain_pending) do |workers|
+            start_partition_worker(workers, use_fibers) do
+              while partition = pending_partitions.receive?
+                begin
+                  block.call(partition)
+                rescue ex
+                  partition.failure = ex
+                end
+              end
+            end
           end
         end
 
@@ -4370,7 +4417,7 @@ module Crystal
               return
             end
           {% end %}
-          workers.spawn(&block)
+          compiler.spawn_partition_fiber(workers, &block)
         end
       {% end %}
 
