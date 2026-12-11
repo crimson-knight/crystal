@@ -257,6 +257,9 @@ jobs:
       - name: Test the runner choice
         run: scripts/test/choose_linux_runner_test.sh
 
+      - name: Test the Studio Linux environment check
+        run: scripts/test/check_studio_linux_env_test.sh
+
       - name: Choose the runners for this event
         id: choose
         env:
@@ -304,14 +307,7 @@ jobs:
             # is /mnt itself (the runner's work folder links to it), as in
             # the docker command below, so each command runs here directly
             # with that command's environment and every path matches.
-            if [ "$FORK_CI_IN_BUILD_IMAGE" != "$BUILD_IMAGE" ]; then
-              echo "::error::this runner's VM is made from $FORK_CI_IN_BUILD_IMAGE, and this workflow wants $BUILD_IMAGE"
-              exit 1
-            fi
-            if [ "$(cd "$GITHUB_WORKSPACE" && pwd -P)" != /mnt ]; then
-              echo "::error::the checkout ($GITHUB_WORKSPACE) is not /mnt on this runner"
-              exit 1
-            fi
+            scripts/check_studio_linux_env.sh "$BUILD_IMAGE" /mnt
             cat > "$RUNNER_TEMP/in-image" <<'EOF'
           #!/bin/sh
           cd /mnt && HOME=/mnt/.ci/home CRYSTAL_CACHE_DIR=/mnt/.ci/cache CRYSTAL_PATH=lib:/mnt/src \
