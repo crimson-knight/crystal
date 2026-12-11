@@ -13,7 +13,9 @@
 #                       longer, shorter or in another case than
 #                       crimson-knight/crystal; any event while
 #                       FORK_CI_MACOS_RUNNER is `hosted` (in any case, with
-#                       surrounding spaces) or any value other than `studio`
+#                       leading or trailing spaces) or any value other than
+#                       `studio`, including values one step from it, and with
+#                       a warning for an unknown value
 #
 # Run it from anywhere: scripts/test/choose_macos_runner_test.sh
 
@@ -70,6 +72,20 @@ expect_runner "${hosted}" "an own-branch pull request while FORK_CI_MACOS_RUNNER
 expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is Hosted" "${own}" push "" "Hosted"
 expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is 'hosted '" "${own}" push "" "hosted "
 expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is an unknown value" "${own}" push "" "github"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is one character past studio" "${own}" push "" "studiox"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is a prefix of studio" "${own}" push "" "stud"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is studio with a space inside" "${own}" push "" "stu dio"
+expect_runner "${hosted}" "a push while FORK_CI_MACOS_RUNNER is hosted with a space inside" "${own}" push "" "ho sted"
+
+# An unknown value also leaves a warning in the job log.
+case_count=$((case_count + 1))
+warning_output="$(REPOSITORY="${own}" EVENT_NAME=push HEAD_REPOSITORY="" RUNNER_SETTING="studiox" "${CHOOSE}" 2>&1 >/dev/null)"
+if [[ "${warning_output}" == *"::warning::FORK_CI_MACOS_RUNNER is 'studiox'"* ]]; then
+  echo "ok   an unknown FORK_CI_MACOS_RUNNER value prints a warning"
+else
+  echo "FAIL an unknown FORK_CI_MACOS_RUNNER value prints a warning: stderr was '${warning_output}'"
+  failure_count=$((failure_count + 1))
+fi
 
 for event_name in push workflow_dispatch; do
   expect_runner "${hosted}" "a ${event_name} on a repository named one character longer" "${own}x" "${event_name}" "" ""

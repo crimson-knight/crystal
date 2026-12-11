@@ -12,7 +12,7 @@
 #     for every event while the repository variable FORK_CI_MACOS_RUNNER is
 #     set to anything other than `studio` (the switch that sends all macOS
 #     jobs back to GitHub's runners without a change to this file; `hosted`
-#     is the value to use, and its case and surrounding spaces do not matter)
+#     is the value to use; its case and leading or trailing spaces do not matter)
 #
 # When the Studio is down, macOS jobs that already chose it stay queued until
 # a Studio slot takes them (GitHub drops a job queued for 24 hours). To move
@@ -21,7 +21,7 @@
 # choice is made again.
 #
 # The Studio runner's job-started hook (in the runner's own folder, out of a
-# job's reach; kept in the private remote_sync_vault repository at
+# job's reach; kept in the private remote_sync_vault folder at
 # scripts/ci_runner/studio_crystal_runner/studio/bin/job-started.sh, installed
 # on the Studio with sha256
 # f1773c6386380f5661ed5bb77ac5936f3d0366a7272e6f54bd5ac6f5f71a889a as of
@@ -52,8 +52,11 @@ readonly hosted_runner='"macos-26"'
 repository="${REPOSITORY:-}"
 event_name="${EVENT_NAME:-}"
 head_repository="${HEAD_REPOSITORY:-}"
-# Lowercased, with surrounding spaces removed, so `Hosted` or `hosted ` work.
-runner_setting="$(printf '%s' "${RUNNER_SETTING:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+# Lowercased, with leading and trailing whitespace removed, so `Hosted` or
+# `hosted ` work; whitespace inside the value stays, so `ho sted` is unknown.
+runner_setting="$(printf '%s' "${RUNNER_SETTING:-}" | tr '[:upper:]' '[:lower:]')"
+runner_setting="${runner_setting#"${runner_setting%%[![:space:]]*}"}"
+runner_setting="${runner_setting%"${runner_setting##*[![:space:]]}"}"
 
 choose() {
   local runner="$1" reason="$2"
