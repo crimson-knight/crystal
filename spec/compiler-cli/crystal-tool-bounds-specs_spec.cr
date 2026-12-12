@@ -1,9 +1,25 @@
 require "./spec_helper"
 
+private def run_boundary_specs(fixture : String, examples : Int32) : String
+  with_tempfile("edges.cr", "edges_spec.cr") do |source, output|
+    File.write(source, fixture)
+    capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+    run = capture_result_within([crystal, "spec", output, "--no-color", "--verbose"])
+    run.should(be_success).output.should contain("#{examples} examples, 0 failures, 0 errors, 0 pending")
+    run.output
+  end
+end
+
 describe "crystal tool bounds-specs" do
   describe "#run" do
     it "advertises the tool" do
       Process.capture_result(crystal, "tool", "--help").should(be_success).output.should contain("bounds-specs")
+    end
+
+    it "explains the two output choices" do
+      help = Process.capture_result(crystal, "tool", "bounds-specs", "--help").should(be_success).output
+      help.should contain("FILE [-o FILE_spec.cr] [--openapi FILE.json]")
+      help.should contain("Specify at least one of -o or --openapi")
     end
 
     context "at the boundary" do
@@ -17,12 +33,79 @@ describe "crystal tool bounds-specs" do
     end
 
     context "just past the boundary" do
+      it "refuses two sources before writing either output" do
+        with_tempfile("one.cr", "two.cr", "two_spec.cr", "two.json") do |first, second, output, schema|
+          File.write(first, "@[Bounds(x: 1..1)]\ndef one(x : Int32)\nend")
+          File.write(second, "@[Bounds(x: 1..1)]\ndef two(x : Int32)\nend")
+          result = capture_result_within([crystal, "tool", "bounds-specs", first, second, "-o", output, "--openapi", schema])
+          result.should(be_failure(1)).error.should eq("Error: expected one Crystal source file\n")
+          File.exists?(output).should be_false
+          File.exists?(schema).should be_false
+        end
+      end
+
+      it "refuses two paths that expand to the same destination before writing" do
+        with_tempfile("same.cr", "same_spec.cr") do |source, output|
+          File.write(source, "@[Bounds(x: 1..1)]\ndef same(x : Int32)\nend")
+          equivalent = "#{File.dirname(output)}/./#{File.basename(output)}"
+          result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", equivalent])
+          result.should(be_failure(1)).error.should eq("Error: choose distinct outputs\n")
+          File.exists?(output).should be_false
+        end
+      end
+
       it "refuses a missing source" do
         result = Process.capture_result(crystal, "tool", "bounds-specs")
         result.status.success?.should be_false
         result.should(be_failure).error.should contain("expected one Crystal source file")
       end
     end
+  end
+
+  it "executes both Int128 extremes, an Int128 enum nonmember and UInt64::MAX" do
+    run = run_boundary_specs(<<-CRYSTAL, 15)
+      @[Bounds(number: #{Int128::MIN}_i128..#{Int128::MAX}_i128, returns: #{Int128::MIN}_i128..#{Int128::MAX}_i128)]
+      def wide(number : Int128) : Int128
+        number
+      end
+
+      @[Bounds(choice: [1])]
+      def select_one(choice : Int128)
+        raise ArgumentError.new unless choice == 1
+      end
+
+      @[Bounds(limit: #{UInt64::MAX}_u64..#{UInt64::MAX}_u64)]
+      def maximum(limit : UInt64)
+        raise ArgumentError.new unless limit == UInt64::MAX
+      end
+      CRYSTAL
+    run.should contain("accepts number = #{Int128::MIN}_i128")
+    run.should contain("accepts number = #{Int128::MAX}_i128")
+    run.should contain("refuses choice = #{Int128::MIN}_i128")
+    run.should contain("accepts limit = #{UInt64::MAX}_u64")
+    run.should contain("refuses limit = #{UInt64::MAX - 1}_u64")
+  end
+
+  it "executes calls and compiler probes with quoted external names" do
+    run = run_boundary_specs(<<-'CRYSTAL', 12)
+      @[Bounds(count: 1..1, size: 2..2)]
+      def read_items("item-count" count : Int32, "item\"size" size : Int32)
+        raise ArgumentError.new unless count == 1 && size == 2
+      end
+      CRYSTAL
+    run.should contain("refuses missing count")
+    run.should contain("refuses the wrong type for size")
+  end
+
+  it "checks only the result when a String parameter is named returns" do
+    run = run_boundary_specs(<<-CRYSTAL, 1)
+      @[Bounds(returns: 1..3)]
+      def measured_size(returns : String) : Int32
+        returns.size
+      end
+      CRYSTAL
+    run.should contain("checks the return value")
+    run.should_not contain("refuses")
   end
 
   it "runs the generated cases and catches an implementation accepting the next value" do

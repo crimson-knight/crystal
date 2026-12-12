@@ -104,6 +104,27 @@ describe Crystal::BoundsAnnotation do
       checked_bound("String?", ":nilable").nullable?.should be_true
     end
 
+    ["Nil", "Object", "Value", "Int32 | String | Nil"].each do |type|
+      it "accepts :nilable for #{type}" do
+        checked_bound(type, ":nilable").nullable?.should be_true
+      end
+
+      it "rejects :non_nil for #{type}" do
+        expect_raises(Crystal::TypeException, "'value' is :nilable according to its type") do
+          checked_bound(type, ":non_nil")
+        end
+      end
+    end
+
+    it "checks a Nil result through an alias" do
+      assert_no_errors "alias Nothing = Nil\n@[Bounds(returns: :nilable)]\ndef empty : Nothing\nend"
+      assert_error "alias Nothing = Nil\n@[Bounds(returns: :non_nil)]\ndef empty : Nothing\nend", "'returns' is :nilable"
+    end
+
+    it "still requires a single value type for numeric ranges" do
+      expect_raises(Crystal::TypeException, "single type") { checked_bound("Int32 | String | Nil", "1..2") }
+    end
+
     context "at the boundary" do
       it "accepts false as the only alternative" do
         checked_bound("Bool", "[false]").list_of_values.should eq([false])
