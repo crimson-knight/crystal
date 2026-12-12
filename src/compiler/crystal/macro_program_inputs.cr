@@ -85,8 +85,8 @@ module Crystal
           if expected_hash.nil?
             return "macro read_file? input #{filename} now exists" if File.exists?(filename)
           else
-            info = File.info?(filename)
-            return "macro read_file input #{filename} is missing" unless info && info.file?
+            input_info = File.info?(filename)
+            return "macro read_file input #{filename} is missing" unless input_info && input_info.file?
             return "macro read_file input #{filename} changed" unless IncrementalCache.hash_file(filename, hash_buffer) == expected_hash
           end
         rescue ex : IO::Error
@@ -222,7 +222,7 @@ module Crystal
     # open. Any other failure to inspect the path leaves the observations
     # unusable.
     private def observe_argument(path : String, buffer : Bytes) : Nil
-      if File.directory?(path)
+      if File.info?(path).try(&.directory?)
         observe_folder(path, true, buffer)
       else
         observe_folder(File.dirname(path), false, buffer)
@@ -282,9 +282,9 @@ module Crystal
     # renamed or replaced by another kind of entry changes it; the content of
     # each regular file is compared through its own fingerprint.
     def self.read_listing(folder : String, recursive : Bool, list_of_excluded_paths : Array(String)) : {String, Array(String)}?
-      info = File.info?(folder)
-      unless info && info.directory?
-        return {IncrementalCache.content_hash(info ? "not a folder" : "no folder"), [] of String}
+      folder_info = File.info?(folder)
+      unless folder_info && folder_info.directory?
+        return {IncrementalCache.content_hash(folder_info ? "not a folder" : "no folder"), [] of String}
       end
 
       walk = FolderWalk.new(recursive, list_of_excluded_paths)
@@ -299,7 +299,8 @@ module Crystal
 
     # Walks a folder for `MacroProgramInputs.read_listing`. Symbolic links
     # are listed with their target and not followed into folders; a link to
-    # a regular file also counts that file as an input.
+    # a regular file also counts that file as an input. Unresolved links,
+    # directory links and special files make the observation incomplete.
     private class FolderWalk
       getter list_of_entries = [] of String
       getter list_of_files = [] of String

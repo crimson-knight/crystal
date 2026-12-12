@@ -612,9 +612,14 @@ module Crystal
       return unless @incremental || @records_source_digests
 
       expanded = File.expand_path(filename)
-      return if @macro_read_files.has_key?(expanded)
-
-      @macro_read_files[expanded] = content ? IncrementalCache.content_hash(content) : nil
+      digest = content ? IncrementalCache.content_hash(content) : nil
+      if @macro_read_files.has_key?(expanded) && @macro_read_files[expanded] != digest
+        # Two expansions saw different contents. No single file can
+        # reproduce both observations, even after a restore.
+        @macro_read_files[expanded] = ""
+      else
+        @macro_read_files[expanded] = digest
+      end
     end
 
     # Records the result of a macro `file_exists?` check.
@@ -622,8 +627,9 @@ module Crystal
       return unless @incremental || @records_source_digests
 
       expanded = File.expand_path(filename)
-      return if @macro_file_checks.has_key?(expanded)
-
+      if @macro_file_checks.has_key?(expanded) && @macro_file_checks[expanded] != exists
+        @macro_read_files[expanded] = ""
+      end
       @macro_file_checks[expanded] = exists
     end
 
@@ -647,6 +653,8 @@ module Crystal
       record.existence_by_checked_file.each do |filename, exists|
         record_macro_file_check(filename, exists)
       end
+      # A blocked record cannot certify a later early skip either.
+      @parsed_source_digests.clear if record.blocked_reason
     end
 
     # The paths a listing of macro program inputs leaves out
@@ -774,7 +782,7 @@ module Crystal
         cached_data = @current_cached_data
 
         if cached_data && !cached_data.file_fingerprints.empty?
-          any_changed = source.any? { |s| !cached_data.file_fingerprints.has_key?(s.filename) }
+          any_changed = source.any? { |entry| !cached_data.file_fingerprints.has_key?(entry.filename) }
           any_changed ||= IncrementalCache.any_file_changed?(
             cached_data.file_fingerprints,
             precomputed_digests: @parsed_source_digests,
@@ -2762,6 +2770,11 @@ module Crystal
       macro_program_inputs = cached_data.macro_program_inputs
       unless macro_program_inputs
         return "the cache records no usable content hashes for the inputs of macro programs"
+      end
+      list_of_runs.each do |run|
+        unless macro_program_inputs.inputs_by_program.has_key?(run.filename) && macro_program_inputs.fingerprint_by_filename.has_key?(run.filename)
+          return "the cache has incomplete observations for #{run.filename}"
+        end
       end
       macro_program_inputs.reason_changed(@parsed_source_digests, n_threads, program)
     end

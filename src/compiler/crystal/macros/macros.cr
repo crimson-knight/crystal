@@ -406,7 +406,6 @@ class Crystal::Program
       host_compiler.debug = Crystal::Debug::None
     end
   end
-  {% end %}
 
   # Compares the complete source set and its contents. A packaged seed also
   # has an installation timestamp contract (see `#seeded_macro_run`).
@@ -431,9 +430,9 @@ class Crystal::Program
     required_files.to_a.sort!.each_with_index do |required_file, index|
       recorded = sources[index]
       return unless recorded.filename == required_file
-      info = File.info(required_file)
-      return unless info.file? && info.size == recorded.byte_size
-      return if seed && info.modification_time.to_unix != recorded.epoch
+      source_info = File.info(required_file)
+      return unless source_info.file? && source_info.size == recorded.byte_size
+      return if seed && source_info.modification_time.to_unix != recorded.epoch
       return unless recorded.content_hash == IncrementalCache.hash_file(required_file, buffer)
     end
 
@@ -442,4 +441,5 @@ class Crystal::Program
   rescue IO::Error | JSON::Error | CrystalPath::NotFoundError
     nil
   end
+  {% end %}
 end

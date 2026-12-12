@@ -277,7 +277,7 @@ module Crystal
     def self.fingerprint(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : FileFingerprint
       check_hash_buffer(buffer)
       File.open(filename, "rb") do |file|
-        info = file.info
+        file_info = file.info
         total_bytes = 0_i64
         digest = {% if LibLLVM::IS_LT_150 %}
                    hasher = Crystal::Digest::SHA256.new
@@ -297,7 +297,7 @@ module Crystal
 
         FileFingerprint.new(
           filename: filename,
-          mtime_epoch: info.modification_time.to_unix_ms,
+          mtime_epoch: file_info.modification_time.to_unix_ms,
           content_hash: digest,
           byte_size: total_bytes,
         )
@@ -335,11 +335,11 @@ module Crystal
         end
 
         begin
-          info = File.info(fp.filename)
-          return true unless info.file?
-          return true if info.size != fp.byte_size
+          file_info = File.info(fp.filename)
+          return true unless file_info.file?
+          return true if file_info.size != fp.byte_size
 
-          if info.modification_time.to_unix_ms != fp.mtime_epoch
+          if file_info.modification_time.to_unix_ms != fp.mtime_epoch
             stat_changed << fp
           else
             stat_unchanged << fp
@@ -645,7 +645,7 @@ module Crystal
       return false unless filename
 
       receiver_prefix = if (recv = node.receiver)
-                          "#{recv.to_s}."
+                          "#{recv}."
                         else
                           ""
                         end
