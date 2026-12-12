@@ -2,13 +2,19 @@ require "./protocol"
 require "../certificates"
 
 module Crystal::Beryl::TLS
-  # The Commercial National Security Algorithm Suite 2.0 profile for TLS 1.3
-  # (draft-becker-cnsa2-tls-profile-07): the one cipher suite, key exchange
-  # group and signature scheme it names, and the rule its certificates meet.
+  # Negotiation rules aligned with the Commercial National Security Algorithm
+  # Suite 2.0 (CNSA 2.0) algorithm choices for TLS 1.3
+  # (`draft-becker-cnsa2-tls-profile-07`): the one cipher suite, key exchange
+  # group and signature scheme it names, and the algorithm checks on every
+  # certificate presented on the wire.
   #
-  # `Context#require_cnsa_2_profile` applies it to a context. Meeting this
-  # profile's negotiation rules is not a validation: use in a national
-  # security system also needs validated modules, which Beryl is not.
+  # `Context#require_cnsa_2_profile` applies these rules to a context.
+  # Certification and formal validation (such as FIPS 140 or NSS accreditation)
+  # are outside Beryl's scope: this switch enforces algorithm and negotiation
+  # rules only. Cryptographic verification of certificate chains, path
+  # building to a trust anchor, and the trust anchor's own key and signature
+  # (when not sent on the wire) stay with the context's `CertificateVerifier`
+  # and `TrustStore`.
   module Cnsa2Profile
     # §7.1: TLS_AES_256_GCM_SHA384, and no other suite.
     CIPHER_SUITE = CipherSuite::TLS_AES_256_GCM_SHA384
@@ -18,10 +24,13 @@ module Crystal::Beryl::TLS
     # signature_algorithms_cert, CertificateRequest and CertificateVerify.
     SIGNATURE_SCHEME = SignatureScheme::MlDsa87
 
-    # Returns why *list_of_certificates* (a chain as sent: the leaf first)
-    # does not meet §8.4 and §8.5, or nil when it does: the leaf's key is
-    # ML-DSA-87, since it signs CertificateVerify, and every certificate is
-    # signed with ML-DSA-87.
+    # Returns why *list_of_certificates* (a chain as sent on the wire, leaf
+    # first) does not meet §8.4 and §8.5, or nil when it does: the leaf's key
+    # is ML-DSA-87, since it signs CertificateVerify, and every certificate
+    # presented in the chain carries an ML-DSA-87 signature algorithm.
+    # Verifying those signatures cryptographically, building the path to a
+    # trust anchor, and checking the trust anchor itself stay with the
+    # context's `CertificateVerifier`.
     def self.chain_violation(list_of_certificates : Array(Certificates::Certificate)) : String?
       leaf = list_of_certificates.first? || return "no certificate was presented"
       unless leaf.subject_public_key_info.verification_key.is_a?(Crypto::V1::MLDSA87::VerificationKey)

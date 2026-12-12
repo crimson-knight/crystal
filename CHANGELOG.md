@@ -9,7 +9,7 @@
   one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.2:
   the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
   gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
-  regenerated from Beryl v0.2.11. `scripts/vendor_crystal_mica.cr` and
+  regenerated from Beryl v0.2.12. `scripts/vendor_crystal_mica.cr` and
   `scripts/vendor_beryl.rb` take a tag, stop unless it is the pinned tag
   object, resolves to the pinned commit and tree, and its release tarball
   (`git archive --format=tar.gz --prefix=NAME-VERSION/`) has the pinned
@@ -24,6 +24,21 @@
   (`-Dmica_generic_kernels` forces the generic bodies), and the UTF-16 and
   CJK legacy encoders and decoders take faster paths. From the newer Beryl:
   `Crystal::Beryl::TLS::Socket#close_write` and `#write_closed?`.
+
+- **Beryl 0.2.12** fixes AES-CTR counter wrap and wipes writable AES-CBC
+  output on decryption failure. TLS adds secp384r1 as the last default
+  group and warns on `crystal.beryl.tls` for each connection using a
+  classical group. ALPN setters now reject empty names and names over
+  255 bytes at configuration time. Verifier subclasses that previously
+  inherited a trust-anchor declaration must now explicitly declare it
+  for the CNSA 2.0 profile. Malformed P-256 share diagnostics now include
+  the required length of 65 bytes. The alert remains `illegal_parameter`.
+  `TLS::Socket#io` exposes the underlying transport even before acceptance.
+  Tests can now supply `instant_source` for the chain verification budget
+  and `now_unix_milliseconds` for server ticket issuance and resumption.
+  CBC size calculations now raise `ArgumentError` for invalid counts and
+  `MessageTooLong` for output exceeding the slice size limit.
+  See the [fork integration guide](doc/http_tls_opt_in.md#beryl-0212-in-the-fork).
 
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch
