@@ -76,6 +76,40 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe "#encrypt" do
+      it "wraps the full 128-bit counter and resumes at byte two of the zero block" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCTR.new(key)
+        maximum = Bytes.new(16_u8, 0xff_u8)
+        zeros = Bytes.new(32_u8)
+        # Independent AES-128 encryptions of the all-ones and all-zero counters.
+        last_block = "3c441f32ce07822364d7a2990e50bb13".hexbytes
+        zero_block = "c6a13b37878f5b826f4f8162a1c8d879".hexbytes
+        ciphertext = cipher.encrypt(zeros, initial_counter_block: maximum)
+        ciphertext[0_u8, 16_u8].should eq last_block
+        ciphertext[16_u8, 16_u8].should eq zero_block
+
+        stream = cipher.start_encryption(initial_counter_block: maximum)
+        counter = stream.@counter_block
+        keystream = stream.@keystream_block
+        counter.should eq maximum
+        stream.@keystream_offset.should eq 16_u8
+
+        stream.update(zeros[0_u8, 16_u8]).should eq last_block
+        counter.should eq Bytes.new(16_u8)
+        stream.@keystream_offset.should eq 16_u8
+
+        stream.update(zeros[16_u8, 1_u8]).should eq zero_block[0_u8, 1_u8]
+        one = "00000000000000000000000000000001".hexbytes
+        counter.should eq one
+        keystream.should eq zero_block
+        stream.@keystream_offset.should eq 1_u8
+
+        stream.update(zeros[17_u8, 15_u8]).should eq zero_block[1_u8, 15_u8]
+        counter.should eq one
+        stream.@keystream_offset.should eq 16_u8
+        stream.final.should eq Bytes.empty
+        keystream.should eq Bytes.new(16_u8)
+      end
+
       it "carries from the maximum low word into the high word on the next block" do
         cipher = Crystal::Beryl::Crypto::Compatibility::AESCTR.new(key)
         # Independent AES-128 block encryptions of 2^64 - 1 and 2^64, big endian.
@@ -366,6 +400,52 @@ describe Crystal::Beryl::Crypto::Compatibility do
           end
           recovered_io.to_slice.should eq plaintext
         end
+      end
+    end
+
+    describe "Encryption#update" do
+      it "emits the block on byte 16 and retains byte 17 under both padding modes" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+        plaintext = "000102030405060708090a0b0c0d0e0f1112131415161718191a1b1c1d1e1f20".hexbytes
+        # Independent AES-128-CBC blocks for the key and IV above.
+        first_block = "954f64f2e4e86e9eee82d20216684899".hexbytes
+        second_block = "0c1993631a17cbc657e05f3729f0ae2c".hexbytes
+        {
+          Crystal::Beryl::Crypto::Compatibility::AESCBC::Padding::PKCS7,
+          Crystal::Beryl::Crypto::Compatibility::AESCBC::Padding::None,
+        }.each do |padding|
+          stream = cipher.start_encryption(initialization_vector: initialization_vector, padding: padding)
+          pending = stream.@pending_block
+          chain = stream.@chaining_block
+          stream.@pending_bytesize.should eq 0_u8
+          chain.should eq initialization_vector
+
+          stream.update(plaintext[0_u8, 15_u8]).should eq Bytes.empty
+          stream.@pending_bytesize.should eq 15_u8
+          pending[0_u8, 15_u8].should eq plaintext[0_u8, 15_u8]
+          chain.should eq initialization_vector
+
+          stream.update(plaintext[15_u8, 1_u8]).should eq first_block
+          stream.@pending_bytesize.should eq 0_u8
+          chain.should eq first_block
+
+          stream.update(plaintext[16_u8, 1_u8]).should eq Bytes.empty
+          stream.@pending_bytesize.should eq 1_u8
+          pending[0_u8].should eq 0x11_u8
+          chain.should eq first_block
+
+          stream.update(plaintext[17_u8, 15_u8]).should eq second_block
+          stream.@pending_bytesize.should eq 0_u8
+          chain.should eq second_block
+        end
+      end
+    end
+
+    describe ".output_bytesize_for" do
+      it "accepts Int32::MAX input bytes with an empty pending buffer" do
+        Crystal::Beryl::Crypto::Compatibility::AESCBC::Encryption.output_bytesize_for(0, Int32::MAX).should eq 2_147_483_632_u32
+        Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(0, Int32::MAX, :pkcs7).should eq 2_147_483_632_u32
+        Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(0, Int32::MAX, :none).should eq 2_147_483_632_u32
       end
     end
 
