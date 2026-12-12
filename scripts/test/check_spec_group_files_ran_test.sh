@@ -102,6 +102,15 @@ expect_check 0 "the reports name a file by the path it was given" "spec/a_spec.c
   "${relative}" "${relative}" spec/a_spec.cr
 
 short="$(write_report short "${a}" "${a}")"
+SPEC_GROUP_ALL_EXAMPLES="${listed}" expect_check 0 "a file belongs entirely to the other slice" "spec/sub/b_spec.cr: 0 of 0 examples ran" "" "" \
+  "${short}" "${short}" spec/a_spec.cr spec/sub/b_spec.cr
+SPEC_GROUP_ALL_EXAMPLES="${short}" expect_check 1 "the whole suite omitted a file" "spec/sub/b_spec.cr was built into the spec group" "" "" \
+  "${short}" "${short}" spec/a_spec.cr spec/sub/b_spec.cr
+SPEC_GROUP_ALL_EXAMPLES="${fixture_directory}/absent.xml" expect_check 2 "missing whole-suite report" "wrote no JUnit report" "" "" \
+  "${short}" "${short}" spec/a_spec.cr
+SPEC_GROUP_ALL_EXAMPLES="${listed}" expect_check 1 "one fewer run in this slice" "spec/a_spec.cr: 1 of its 2 examples ran" "" "" \
+  "${short}" "${relative}" spec/a_spec.cr spec/sub/b_spec.cr
+
 expect_check 1 "a file the binary lists no example of" "spec/sub/b_spec.cr was built into the spec group but the spec binary lists no example of it" "" "" \
   "${short}" "${short}" spec/a_spec.cr spec/sub/b_spec.cr
 
