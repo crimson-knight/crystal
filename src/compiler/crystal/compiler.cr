@@ -2577,6 +2577,34 @@ module Crystal
       # :nodoc:
       property release_partition_fiber_spawner : Proc(Proc(Nil), Nil)? = nil
 
+      # A fiber wait can resume the caller on a different OS thread. Join
+      # isolated preparation workers on the calling thread instead, keeping
+      # lane 0 on its original allocator through the handoff. Only isolated
+      # workers may use this join. Fibers need their scheduler free to run.
+      private class ReleasePartitionThreadJoin < WaitGroup
+        @thread_lock = Thread::Mutex.new
+        @completion = Thread::ConditionVariable.new
+
+        def initialize
+          super(1)
+        end
+
+        def done : Nil
+          @thread_lock.synchronize do
+            super
+            @completion.signal if done?
+          end
+        end
+
+        def wait : Nil
+          @thread_lock.synchronize do
+            until done?
+              @completion.wait(@thread_lock)
+            end
+          end
+        end
+      end
+
       # :nodoc:
       #
       # Runs *worker_count* remote workers through the block, holding a
@@ -2587,9 +2615,9 @@ module Crystal
       # When registration raises, invokes *on_abort*, skips *local_worker*, and
       # releases the sentinel before waiting for any already-started workers.
       def self.run_worker_wave(worker_count : UInt32, on_abort : Proc(Nil)? = nil,
-                               local_worker : Proc(Nil)? = nil,
+                               local_worker : Proc(Nil)? = nil, *, join_threads : Bool = false,
                                & : WaitGroup, UInt32 ->) : Nil
-        workers = WaitGroup.new(1)
+        workers = join_threads ? ReleasePartitionThreadJoin.new : WaitGroup.new(1)
         begin
           worker_count.times do |index|
             yield workers, index
@@ -4735,7 +4763,8 @@ module Crystal
             run_lane.call(0_u32)
           end
 
-          Compiler.run_worker_wave(worker_count - 1, drain_pending, local_worker) do |workers, remote_index|
+          join_threads = {{ Fiber.has_constant?(:ExecutionContext) }} && !use_fibers
+          Compiler.run_worker_wave(worker_count - 1, drain_pending, local_worker, join_threads: join_threads) do |workers, remote_index|
             lane = remote_index + 1
             pool_slot_by_lane[lane] = start_partition_worker(workers, use_fibers) do
               run_lane.call(lane)

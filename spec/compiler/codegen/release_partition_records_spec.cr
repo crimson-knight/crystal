@@ -1,5 +1,8 @@
 require "../../spec_helper"
 require "../../support/env"
+{% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
+  require "crystal/system/thread_wait_group"
+{% end %}
 
 # Release builds are split on macOS and Linux hosts only.
 {% skip_file unless flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
@@ -887,13 +890,15 @@ describe "#compile" do
             {"emitted", "reused"}.each do |label|
               prepared = Array(UInt64).new(4, 0_u64)
               finished = Array(UInt64).new(4, 0_u64)
-              remote_done = Channel(Nil).new(3)
+              # Hold the OS thread. A channel receive would let this test
+              # itself move the caller to another scheduler after the join.
+              remote_done = Thread::WaitGroup.new(3)
               caller = 0_u64
               result = build_partitioned_program_with(directory, label, release_partition_fibers: false) do |compiler|
                 compiler.release_partition_thread_pool = pool
                 compiler.on_return_free_malloc_memory = -> do
                   if Fiber::ExecutionContext.current.is_a?(Fiber::ExecutionContext::Isolated)
-                    remote_done.send(nil)
+                    remote_done.done
                   end
                   nil
                 end
@@ -904,7 +909,7 @@ describe "#compile" do
                   when .before_local_finish?
                     caller = Thread.current.object_id
                     # Every remote lane has finished its last chance to steal.
-                    3.times { remote_done.receive }
+                    remote_done.wait
                   when .finished?
                     finished[partition.index] = Thread.current.object_id
                   end
