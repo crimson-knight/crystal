@@ -17,11 +17,11 @@ private class IncrementalProject
     File.write(path, text)
   end
 
-  # Builds `main.cr` and returns the build result and what the program
+  # Builds the given roots and returns the build result and what the program
   # printed (`nil` when the build failed).
-  def build(extra_env : Hash(String, String) = {} of String => String) : {Process::Result, String?}
+  def build(extra_env : Hash(String, String) = {} of String => String, arguments : Array(String) = ["--incremental", "main.cr"]) : {Process::Result, String?}
     env = {"CRYSTAL_CACHE_DIR" => @cache_directory}.merge(extra_env)
-    result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
+    result = capture_result_within([crystal, "build", "--stats", *arguments, "-o", "app"],
       env: env, chdir: @directory)
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed}
@@ -42,8 +42,10 @@ private NO_CHANGES_LINE = "No source changes detected"
 
 # Builds and expects *printed*, compiled again (`rebuilt: true`) or the
 # previous executable kept.
-private def expect_build(project : IncrementalProject, printed : String, *, rebuilt : Bool, extra_env : Hash(String, String) = {} of String => String) : Nil
-  result, actual_printed = project.build(extra_env)
+private def expect_build(project : IncrementalProject, printed : String, *, rebuilt : Bool,
+                         extra_env : Hash(String, String) = {} of String => String,
+                         arguments : Array(String) = ["--incremental", "main.cr"]) : Nil
+  result, actual_printed = project.build(extra_env, arguments)
   result.should be_success
   if rebuilt
     result.output.should_not contain(NO_CHANGES_LINE)
@@ -247,6 +249,97 @@ describe "`crystal build --incremental` without a build server" do
       expect_build(project, "two\n", rebuilt: true, extra_env: env)
       expect_build(project, "two\n", rebuilt: false, extra_env: env)
     end
+  end
+
+  context "when the ordered compilation roots change" do
+    it "drops a removed root even when its file is still present" do
+      with_tempfile("removed-root", "root-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print "a"\n))
+        project.write("other.cr", %(print "b"\n))
+        expect_build(project, "ab", rebuilt: true, arguments: %w[--incremental main.cr other.cr])
+        expect_build(project, "a", rebuilt: true)
+        expect_build(project, "a", rebuilt: false)
+      end
+    end
+
+    it "preserves the order after the first root" do
+      with_tempfile("reordered-roots", "root-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print "a"\n))
+        project.write("b.cr", %(print "b"\n))
+        project.write("c.cr", %(print "c"\n))
+        expect_build(project, "abc", rebuilt: true, arguments: %w[--incremental main.cr b.cr c.cr])
+        expect_build(project, "acb", rebuilt: true, arguments: %w[--incremental main.cr c.cr b.cr])
+        expect_build(project, "acb", rebuilt: false, arguments: %w[--incremental main.cr c.cr b.cr])
+      end
+    end
+
+    it "distinguishes a required file from an explicit root" do
+      with_tempfile("promoted-root", "root-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(require "./other"\nprint "a"\n))
+        project.write("other.cr", %(print "b"\n))
+        expect_build(project, "ba", rebuilt: true)
+        expect_build(project, "ab", rebuilt: true, arguments: %w[--incremental main.cr other.cr])
+        expect_build(project, "ba", rebuilt: true)
+      end
+    end
+  end
+
+  it "recompiles an ordinary generator as a host flag is added and removed" do
+    with_tempfile("host-flags", "host-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %({{ run("./tools/emit") }}\n))
+      project.write("tools/emit.cr", %(print "puts ", {{ flag?(:custom) }}\n))
+      expect_build(project, "false\n", rebuilt: true)
+      expect_build(project, "true\n", rebuilt: true, arguments: %w[--incremental -Dcustom main.cr])
+      expect_build(project, "true\n", rebuilt: false, arguments: %w[--incremental -Dcustom main.cr])
+      expect_build(project, "false\n", rebuilt: true)
+      expect_build(project, "false\n", rebuilt: false)
+    end
+  end
+
+  it "refuses mixed output after two runs restore a sibling file before cache save" do
+    with_tempfile("mixed-runs", "mixed-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %({{ run("./tools/emit", "views/page") }}\n{{ run("./tools/emit", "views/page") }}\n))
+      project.write("views/page", "")
+      project.write("views/layout", "A")
+      project.write("tools/emit.cr", <<-'CRYSTAL')
+        path = File.join(File.dirname(ARGV[0]), "layout")
+        stamp = File.info(path).modification_time
+        text = File.read(path)
+        File.write(path, text == "A" ? "B" : "A")
+        File.utime(stamp, stamp, path)
+        print "print ", text.inspect
+        CRYSTAL
+      layout = File.join(directory, "views/layout")
+      stamp = File.info(layout).modification_time
+      expect_build(project, "AB", rebuilt: true)
+      File.read(layout).should eq("A")
+      File.info(layout).modification_time.should eq(stamp)
+      expect_build(project, "AB", rebuilt: true)
+    end
+  end
+
+  it "keeps a failed optional read of an unrepresentable path nil in both builds" do
+    with_tempfile("optional-nul", "optional-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", <<-'CRYSTAL')
+        puts ({{ read_file?("bad\0path") }}).nil?
+        CRYSTAL
+      expect_build(project, "true\n", rebuilt: true, arguments: ["main.cr"])
+      expect_build(project, "true\n", rebuilt: true)
+      expect_build(project, "true\n", rebuilt: false)
+    end
+  end
+
+  it "type-checks the frontend-only entry point with the backend disabled" do
+    env = {"CRYSTAL_CONFIG_TARGET" => "aarch64-apple-darwin", "CRYSTAL_CONFIG_LLVM_VERSION" => "21.1.8",
+           "LLVM_VERSION" => "21.1.8", "LLVM_TARGETS" => "WebAssembly", "LLVM_LDFLAGS" => ""}
+    result = capture_result_within([crystal, "build", "src/compiler/frontend_main.cr", "--no-codegen", "-Dwithout_llvm"], env: env)
+    result.should be_success
   end
 
   if {{ flag?(:unix) }}
