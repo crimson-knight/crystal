@@ -5,8 +5,8 @@ require "../x86_64_hash_instructions"
 
 module Crystal::Beryl::Crypto::V1
   # The SHA-2 compression function on 64-bit words (FIPS 180-4 §6.4), shared
-  # by SHA-384, SHA-512 and SHA-512/256, which differ only in their initial
-  # state and in how much of the final state they output.
+  # by SHA-384, SHA-512, SHA-512/224 and SHA-512/256, which differ only in
+  # their initial state and in how much of the final state they output.
   abstract class SecureHashWith64BitWords < BlockHashFunction
     # The number of bytes the compression function consumes per step.
     BLOCK_SIZE = 128
@@ -63,10 +63,23 @@ module Crystal::Beryl::Crypto::V1
       IO::ByteFormat::BigEndian.encode(message_bytesize << 3, length_field[8, 8])
     end
 
+    # Writes the first `dst.size` bytes of the state, each word big-endian.
+    # SHA-512/224 ends four bytes into its fourth word, so a last word that
+    # does not fit whole gives its high bytes.
     private def encode_digest(dst : Bytes) : Nil
       (dst.size // 8).times do |word_index|
         IO::ByteFormat::BigEndian.encode(@state[word_index], dst[word_index * 8, 8])
       end
+      tail_bytesize = dst.size % 8
+      return if tail_bytesize == 0
+
+      last_word_storage = uninitialized UInt8[8]
+      last_word = last_word_storage.to_slice
+      IO::ByteFormat::BigEndian.encode(@state[dst.size // 8], last_word)
+      last_word[0, tail_bytesize].copy_to(dst[dst.size - tail_bytesize, tail_bytesize])
+      # The low bytes are state the truncated digest leaves out on purpose
+      # (they would help extend the message); they do not stay on the stack.
+      SecretWiping.wipe(last_word)
     end
 
     # Whether `compress` runs the x86-64 assembly with the vector message

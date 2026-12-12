@@ -57,12 +57,19 @@ module Crystal::Beryl::Certificates
     # The extension identifiers Beryl reads and acts on, or knows to be safe
     # to accept when marked critical: a critical extension outside this set
     # makes the certificate unusable (RFC 5280 §4.2).
+    #
+    # Policy constraints are not in the set: Beryl does not run the
+    # certificate policy processing of RFC 5280 §6.1 that acts on
+    # requireExplicitPolicy and inhibitPolicyMapping, so a critical
+    # policyConstraints extension is refused. Certificate policies are in
+    # it: without policy constraints, and with no initial policy set or
+    # explicit policy asked for, a certificate's policies never decide
+    # whether that processing accepts the path.
     LIST_OF_UNDERSTOOD_EXTENSIONS = [
       ObjectIdentifiers::BASIC_CONSTRAINTS, ObjectIdentifiers::KEY_USAGE, ObjectIdentifiers::EXTENDED_KEY_USAGE,
       ObjectIdentifiers::SUBJECT_ALTERNATIVE_NAME, ObjectIdentifiers::NAME_CONSTRAINTS,
       ObjectIdentifiers::AUTHORITY_KEY_IDENTIFIER, ObjectIdentifiers::SUBJECT_KEY_IDENTIFIER,
-      ObjectIdentifiers::CERTIFICATE_POLICIES, ObjectIdentifiers::POLICY_CONSTRAINTS,
-      ObjectIdentifiers::AUTHORITY_INFORMATION_ACCESS,
+      ObjectIdentifiers::CERTIFICATE_POLICIES, ObjectIdentifiers::AUTHORITY_INFORMATION_ACCESS,
     ]
 
     # Reads the DER certificate in *encoded*. Raises `MalformedCertificate`.

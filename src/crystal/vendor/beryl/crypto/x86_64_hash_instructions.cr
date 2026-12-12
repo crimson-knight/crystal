@@ -29,7 +29,7 @@ module Crystal::Beryl::Crypto
     # `sha256msg2`. *round_constants* names the 64 constants of FIPS 180-4
     # §4.2.2.
     macro compress_sha256_blocks(state_pointer, block_pointer, block_count, round_constants)
-      {% template = "
+      {% template = ["
   mov $0, %r8
   mov $1, %r9
   mov $2, %r10
@@ -53,28 +53,28 @@ module Crystal::Beryl::Crypto
   pshufb %xmm8, %xmm4
   pshufb %xmm8, %xmm5
   pshufb %xmm8, %xmm6
-" %}
+"] %}
       {% for quad in 0...16 %}
         {% words = 3 + quad % 4 %}
         {% next_words = 3 + (quad + 1) % 4 %}
         {% previous_words = 3 + (quad + 3) % 4 %}
-        {% template = template + "  movdqa #{quad * 16}(%rax), %xmm0
+        {% template << "  movdqa #{quad * 16}(%rax), %xmm0
   paddd %xmm#{words}, %xmm0
   sha256rnds2 %xmm0, %xmm1, %xmm2
 " %}
         {% if quad >= 3 && quad <= 14 %}
-          {% template = template + "  movdqa %xmm#{words}, %xmm7
+          {% template << "  movdqa %xmm#{words}, %xmm7
   palignr $$4, %xmm#{previous_words}, %xmm7
   paddd %xmm7, %xmm#{next_words}
   sha256msg2 %xmm#{words}, %xmm#{next_words}
 " %}
         {% end %}
-        {% template = template + "  pshufd $$0x0e, %xmm0, %xmm0\n  sha256rnds2 %xmm0, %xmm2, %xmm1\n" %}
+        {% template << "  pshufd $$0x0e, %xmm0, %xmm0\n  sha256rnds2 %xmm0, %xmm2, %xmm1\n" %}
         {% if quad >= 1 && quad <= 12 %}
-          {% template = template + "  sha256msg1 %xmm#{words}, %xmm#{previous_words}\n" %}
+          {% template << "  sha256msg1 %xmm#{words}, %xmm#{previous_words}\n" %}
         {% end %}
       {% end %}
-      {% template = template + "  paddd %xmm9, %xmm1
+      {% template << "  paddd %xmm9, %xmm1
   paddd %xmm10, %xmm2
   add $$64, %r9
   dec %r10
@@ -91,10 +91,10 @@ module Crystal::Beryl::Crypto
 8:
 " %}
       {% for constant in round_constants.resolve %}
-        {% template = template + "  .long #{constant}\n".gsub(/_u32/, "") %}
+        {% template << "  .long #{constant}\n".gsub(/_u32/, "") %}
       {% end %}
-      {% template = template + "  .quad 0x0405060700010203\n  .quad 0x0c0d0e0f08090a0b\n9:\n" %}
-      asm({{ template }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
+      {% template << "  .quad 0x0405060700010203\n  .quad 0x0c0d0e0f08090a0b\n9:\n" %}
+      asm({{ template.join("") }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
     end
 
     # SHA-1. xmm1 holds a, b, c, d; `sha1rnds4` runs four rounds, taking e
@@ -102,7 +102,7 @@ module Crystal::Beryl::Crypto
     # sixteen message words, renewed four at a time by `sha1msg1` and
     # `sha1msg2`.
     macro compress_sha1_blocks(state_pointer, block_pointer, block_count)
-      {% template = "
+      {% template = ["
   mov $0, %r8
   mov $1, %r9
   mov $2, %r10
@@ -123,29 +123,29 @@ module Crystal::Beryl::Crypto
   pshufb %xmm8, %xmm5
   pshufb %xmm8, %xmm6
   pshufb %xmm8, %xmm7
-" %}
+"] %}
       {% for quad in 0...20 %}
         {% words = 4 + quad % 4 %}
         {% e_now = 2 + quad % 2 %}
         {% e_next = 3 - quad % 2 %}
         {% if quad == 0 %}
-          {% template = template + "  paddd %xmm#{words}, %xmm#{e_now}\n" %}
+          {% template << "  paddd %xmm#{words}, %xmm#{e_now}\n" %}
         {% else %}
-          {% template = template + "  sha1nexte %xmm#{words}, %xmm#{e_now}\n" %}
+          {% template << "  sha1nexte %xmm#{words}, %xmm#{e_now}\n" %}
         {% end %}
-        {% template = template + "  movdqa %xmm1, %xmm#{e_next}\n" %}
+        {% template << "  movdqa %xmm1, %xmm#{e_next}\n" %}
         {% if quad >= 3 && quad <= 18 %}
-          {% template = template + "  sha1msg2 %xmm#{words}, %xmm#{4 + (quad + 1) % 4}\n" %}
+          {% template << "  sha1msg2 %xmm#{words}, %xmm#{4 + (quad + 1) % 4}\n" %}
         {% end %}
-        {% template = template + "  sha1rnds4 $$#{quad // 5}, %xmm#{e_now}, %xmm1\n" %}
+        {% template << "  sha1rnds4 $$#{quad // 5}, %xmm#{e_now}, %xmm1\n" %}
         {% if quad >= 1 && quad <= 16 %}
-          {% template = template + "  sha1msg1 %xmm#{words}, %xmm#{4 + (quad + 3) % 4}\n" %}
+          {% template << "  sha1msg1 %xmm#{words}, %xmm#{4 + (quad + 3) % 4}\n" %}
         {% end %}
         {% if quad >= 2 && quad <= 17 %}
-          {% template = template + "  pxor %xmm#{words}, %xmm#{4 + (quad + 2) % 4}\n" %}
+          {% template << "  pxor %xmm#{words}, %xmm#{4 + (quad + 2) % 4}\n" %}
         {% end %}
       {% end %}
-      {% template = template + "  sha1nexte %xmm10, %xmm2
+      {% template << "  sha1nexte %xmm10, %xmm2
   paddd %xmm9, %xmm1
   add $$64, %r9
   dec %r10
@@ -160,7 +160,7 @@ module Crystal::Beryl::Crypto
   .quad 0x0001020304050607
 9:
 " %}
-      asm({{ template }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
+      asm({{ template.join("") }} :: "r"({{ state_pointer }}), "r"({{ block_pointer }}), "r"({{ block_count }}) : "rax", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "memory", "flags")
     end
 
     # SHA-512 (also SHA-384 and SHA-512/256), in the layout of OpenSSL's
@@ -450,7 +450,11 @@ module Crystal::Beryl::Crypto
             %}
           {% end %}
         {% end %}
-        {% lines = lines + ["add $$128, %rdi", "dec %rbp", "jnz 1b"] %}
+        {%
+          lines << "add $$128, %rdi"
+          lines << "dec %rbp"
+          lines << "jnz 1b"
+        %}
         {% lines << "mov #{saved_state.id}, %rdi" %}
         {% for index in 0...8 %}
           {% lines << "add #{index * 8}(%rdi), %#{names[index].id}" %}
