@@ -191,7 +191,9 @@ module Crystal
 
     def self.cleanup_staging_directories : Nil
       list_of_directories = @@staging_lock.synchronize do
-        @@list_of_staging_directories.dup.tap(&.clear)
+        copied = @@list_of_staging_directories.dup
+        @@list_of_staging_directories.clear
+        copied
       end
       list_of_directories.each { |directory| FileUtils.rm_rf(directory) if Dir.exists?(directory) }
     end
@@ -406,11 +408,8 @@ module Crystal
           )
         end
       when MODE_MULTI_MODULE
-        ir_skip_path = File.join(staging, IrSkip::FILENAME)
-        magic_slice = Bytes.new(IrSkip::MAGIC.bytesize)
-        has_magic = File.open(ir_skip_path, "rb") { |file| file.read_fully?(magic_slice) != nil }
-        unless has_magic && String.new(magic_slice) == IrSkip::MAGIC
-          raise Refusal.new("invalid ir_skip_manifest.bin magic")
+        unless IrSkip::Manifest.load?(staging, nil)
+          raise Refusal.new("invalid ir_skip_manifest.bin")
         end
 
         list_of_stems.each do |stem|
