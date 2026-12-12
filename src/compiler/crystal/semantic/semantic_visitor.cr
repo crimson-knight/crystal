@@ -549,7 +549,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
-  def process_annotations(annotations, *, on_method = false, &) : Nil
+  def process_annotations(annotations : Array(Annotation)?, *, on_method : Bool = false, &) : Nil
     annotations.try &.each do |ann|
       annotation_type = lookup_annotation(ann)
       if !on_method && annotation_type == @program.bounds_annotation

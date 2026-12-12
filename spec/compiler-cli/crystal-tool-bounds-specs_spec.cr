@@ -108,6 +108,17 @@ describe "crystal tool bounds-specs" do
     run.should_not contain("refuses")
   end
 
+  it "accepts only nil for a required Nil parameter" do
+    run = run_boundary_specs(<<-CRYSTAL, 3)
+      @[Bounds(value: :nilable)]
+      def only_nil(value : Nil)
+      end
+      CRYSTAL
+    run.should contain("accepts value = nil")
+    run.should contain("refuses the wrong type for value")
+    run.should contain("refuses missing value")
+  end
+
   it "runs the generated cases and catches an implementation accepting the next value" do
     with_tempfile("bounded.cr", "bounded_spec.cr", "bounded.json") do |source, output, schema|
       fixture = <<-CRYSTAL

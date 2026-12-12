@@ -56,9 +56,10 @@ module Crystal::BoundsSpecs
 
     def self.default(type : Type) : String
       case type
-      when type.program.string then %("x")
-      when type.program.bool   then "false"
-      when type.program.int    then "0"
+      when type.program.nil_type then "nil"
+      when type.program.string   then %("x")
+      when type.program.bool     then "false"
+      when type.program.int      then "0"
       when IntegerType, FloatType
         "#{type}.new(0)"
       else
@@ -81,32 +82,36 @@ module Crystal::BoundsSpecs
     private def literal(value : BoundsAnnotation::Scalar) : String
       return value.inspect if value.is_a?(String) || value.is_a?(Bool)
       type = @bound.value_type
+      # The lexer checks the literal's width before a constructor can convert it.
+      return "#{value}_i128" if type == type.program.int128
+      return "#{value}_u64" if type == type.program.uint64
       return value.to_s if type == type.program.int || type == type.program.int32 || type == type.program.float64
       "#{type}.new(#{value})"
     end
 
     # At most the size of the allowed set plus one distinct candidates.
     private def nonmember(values : Array(BoundsAnnotation::Scalar)) : String?
+      allowed = values.to_set
       type = @bound.value_type
       if type == type.program.string
         candidate = ""
-        while values.includes?(candidate)
+        while allowed.includes?(candidate)
           candidate += "x"
         end
         return candidate.inspect
       elsif type.bool_type?
-        return "true" unless values.includes?(true)
-        return "false" unless values.includes?(false)
+        return "true" unless allowed.includes?(true)
+        return "false" unless allowed.includes?(false)
       elsif @bound.integer?
         number, last = @bound.integer_limits
-        while values.includes?(number)
+        while allowed.includes?(number)
           return if number == last
           number += 1
         end
         return literal(number)
       else
         value = 0.0
-        while values.includes?(value)
+        while allowed.includes?(value)
           value = @bound.next_float(value)
         end
         return literal(value)

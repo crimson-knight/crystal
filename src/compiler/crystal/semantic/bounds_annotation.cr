@@ -43,14 +43,14 @@ module Crystal
     end
 
     def initialize(@field : String, type : Type, rule : ASTNode)
-      @nullable = false
+      @nullable = type.nilable?
       if type.is_a?(UnionType)
         members = type.union_types
-        unless members.size == 2 && members.any?(&.nil_type?)
+        if members.size == 2 && members.any?(&.nil_type?)
+          type = members.first.nil_type? ? members.last : members.first
+        elsif !rule.is_a?(SymbolLiteral)
           rule.raise "@[Bounds] expects a single type with optional Nil for '#{@field}'"
         end
-        @nullable = true
-        type = members.first.nil_type? ? members.last : members.first
       end
       @value_type = type.devirtualize
       if (array = @value_type.as?(GenericClassInstanceType)) && array.generic_type == type.program.array

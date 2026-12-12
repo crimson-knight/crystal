@@ -40,7 +40,7 @@ module Crystal::BoundsSpecs
           @maximum = bound.maximum
         end
       end
-      @type = bound.nullable? ? [kind, "null"] : kind
+      @type = bound.nullable? && kind != "null" ? [kind, "null"] : kind
       if allowed = bound.list_of_values
         values = [] of BoundsAnnotation::Scalar | Nil
         values.concat(allowed)
@@ -51,6 +51,7 @@ module Crystal::BoundsSpecs
 
     def self.scalar_type(type : Type) : String
       case type
+      when type.program.nil_type         then "null"
       when type.program.string           then "string"
       when type.program.bool             then "boolean"
       when IntegerType, type.program.int then "integer"

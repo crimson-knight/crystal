@@ -82,6 +82,11 @@ describe Crystal::BoundsSpecs::Schema do
     end
 
     context "at the boundary" do
+      it "emits a single null type for a Nil-only field" do
+        bounds_generator("@[Bounds(value: :nilable)]\ndef only_nil(value : Nil)\nend")
+          .schemas.to_json.should contain(%("value":{"type":"null"}))
+      end
+
       it "keeps an array of zero items" do
         bounds_generator("@[Bounds(r: 0..0)]\ndef scale(r : Array(Bool))\nend").schemas.to_json.should contain(%("maxItems":0))
       end
@@ -139,6 +144,13 @@ describe Crystal::BoundsSpecs::Samples do
     end
 
     context "at the boundary" do
+      it "finds the first gap after a consecutive prefix of allowed values" do
+        bound_samples("[0, 1, 2, 4]", "UInt8").refused.should eq(["UInt8.new(3)"])
+        bound_samples(%(["", "x", "xx"]), "String").refused.should eq([%("xxx")])
+        bound_samples("[0.0]", "Float64").refused.should eq([0.0.next_float.to_s])
+        bound_samples("[true, false]", "Bool").refused.should be_empty
+      end
+
       it "stops at a type limit" do
         bound_samples("0..254", "UInt8").refused.should eq(["UInt8.new(255)"])
       end

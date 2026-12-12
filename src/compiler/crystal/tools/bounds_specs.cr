@@ -6,7 +6,7 @@ class Crystal::Command
   private def bounds_specs
     output = schema_path = nil
     OptionParser.parse(@options) do |opts|
-      opts.banner = "Usage: crystal tool bounds-specs FILE -o FILE_spec.cr [--openapi FILE.json]"
+      opts.banner = "Usage: crystal tool bounds-specs FILE [-o FILE_spec.cr] [--openapi FILE.json]\nSpecify at least one of -o or --openapi."
       opts.on("-o FILE", "--output=FILE", "Write executable specs to a new file") { |value| output = File.expand_path(value) }
       opts.on("--openapi=FILE", "Write OpenAPI 3.1 schema fragments to a new file") { |value| schema_path = File.expand_path(value) }
       opts.on("-h", "--help", "Show this message") { STDOUT.puts opts; exit }

@@ -43,6 +43,13 @@ temporary files alongside the generated spec. A defaulted argument can be
 omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
 which `crystal spec` sets.
 
+== Upgrade note
+
+Earlier versions allowed applications to define a top-level `Bounds` type.
+The compiler now reserves that name for the built-in annotation. Rename a
+conflicting declaration or move it into a namespace such as `MyApp::Bounds`
+and update its references.
+
 == Options
 
 *-o* _FILE_, *--output*=_FILE_::
