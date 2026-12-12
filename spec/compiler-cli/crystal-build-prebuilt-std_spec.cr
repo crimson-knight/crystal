@@ -12,12 +12,14 @@ private STD_DONOR = <<-CRYSTAL
   CRYSTAL
 
 private def std_build(root : String, label : String, source : String, options : Array(String), units = 4) : Process::Result
-  directory = File.join(root, label)
+  # Keep the recipient path (and thus DWARF) identical across the two
+  # empty-cache builds. The publisher is still a separate program.
+  directory = File.join(root, label == "clean" ? "cached" : label)
   Dir.mkdir_p(directory)
   File.write(File.join(directory, "app.cr"), source)
   capture_result_within([crystal, "build", "app.cr", "--release", "--release-units", units.to_s,
                          "--threads", "2", "--release-partition-workers", "2", "--stats", "--no-color", "-o", "program"] + options,
-    chdir: directory, env: {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache"),
+    chdir: directory, env: {"CRYSTAL_CACHE_DIR" => File.join(root, label, "cache"),
                             "CRYSTAL_PATH"      => "lib:#{File.expand_path("../../src", __DIR__)}"})
 end
 
