@@ -4269,16 +4269,8 @@ module Crystal
         # is true (a straight-through build keeps no record, so it needs no
         # hash).
         def load(plan : LLVM::PartitionPlan, *, hashes : Bool) : Nil
-          context = @context = LLVM::Context.new
-          begin
-            @llvm_mod, @bitcode_hash = plan.load_part(@index, context, hashes: hashes)
-            @read_seconds = (Time.instant - @started_at).total_seconds
-          rescue ex
-            context.dispose
-            @context = nil
-            @llvm_mod = nil
-            raise ex
-          end
+          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index, hashes: hashes)
+          @read_seconds = (Time.instant - @started_at).total_seconds
         end
 
         def llvm_mod : LLVM::Module

@@ -347,8 +347,11 @@ Expected<std::unique_ptr<Module>> LLVMExtMaterializePartitionModule(const Partit
       return call && call->isCallee(&use);
     });
   };
+  const size_t original_function_count = function_roles.size();
   position = 0;
   for (Function &function : module) {
+    if (position >= original_function_count)
+      break;
     uint8_t role = function_roles[position++];
     if (role == PartitionPlan::ImportLocally) {
       // The plan found only direct calls to it in this part, and exports
@@ -983,8 +986,9 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // promoted for that part; other copies are `available_externally`. A global
 // variable used by one part's functions alone lives in that part; a variable
 // referenced only by a single other global variable's initializer lives with
-// its parent; a large constant table lives in the highest-index part that
-// uses it (or the last part); and other shared non-aliased variables are
+// its parent; a large constant table lives in the highest-index non-zero part
+// that uses it (or the last part when only part 0 or no function uses it
+// directly); and other shared non-aliased variables are
 // spread deterministically by name across the parts that use them (preferring
 // parts other than part 0, which holds pinned functions, aliases, and
 // ifuncs). Functions that cannot move (in a comdat, named by an alias,
@@ -1017,6 +1021,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   for (const GlobalAlias &alias : module.aliases())
     if (const GlobalObject *object = alias.getAliaseeObject())
       aliased_objects.insert(object);
+  for (const GlobalIFunc &ifunc : module.ifuncs())
+    if (const Function *resolver = ifunc.getResolverFunction())
+      aliased_objects.insert(resolver);
   auto can_move = [&](const Function &function) {
     return !function.isDeclaration() && !function.hasAvailableExternallyLinkage() &&
            !function.hasComdat() && function.hasName() &&
@@ -1170,8 +1177,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   // - Variables not used directly by any function and referenced by only one
   //   parent variable's initializer follow that parent, avoiding promotions
   //   for entries of large constant tables.
-  // - Large constant tables live in the last part that uses them (or the last
-  //   part overall), keeping them off part 0.
+  // - Large constant tables live in the highest-index non-zero part that uses
+  //   them (or the last part overall when only part 0 or no function uses them
+  //   directly), keeping them off part 0.
   // - Other shared named variables are placed deterministically by name among
   //   the parts that use them (excluding part 0 when another part also uses
   //   them, or across parts 1..parts-1 when unused directly by functions).
@@ -1216,14 +1224,64 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   for (const GlobalIFunc &ifunc : module.ifuncs())
     LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_pinned_variable);
 
+  // A global variable whose initializer directly or transitively references a
+  // COMDAT definition or a discardable (`linkonce` / `linkonce_odr`) definition
+  // stays in that target's partition (part 0 for COMDAT or linkonce globals;
+  // the target function's home part for non-COMDAT linkonce functions) and is
+  // never imported as `available_externally`, so optimization cannot discard
+  // the target when the initializer was its only live reference.
+  DenseMap<const GlobalVariable *, SmallVector<const GlobalVariable *, 4>> referrer_variables_of;
+  DenseMap<const GlobalVariable *, unsigned> anchored_part_of_variable;
+  SmallVector<const GlobalVariable *, 32> anchor_worklist;
+  auto mark_anchored = [&](const GlobalVariable *variable, unsigned part) {
+    auto [entry, inserted] = anchored_part_of_variable.try_emplace(variable, part);
+    if (inserted) {
+      anchor_worklist.push_back(variable);
+    } else if (part == 0 && entry->second != 0) {
+      entry->second = 0;
+      anchor_worklist.push_back(variable);
+    }
+  };
+  for (const GlobalVariable &variable : module.globals()) {
+    if (variable.isDeclaration())
+      continue;
+    if (variable.hasComdat() || variable.hasLinkOnceLinkage())
+      mark_anchored(&variable, 0);
+    if (!variable.hasInitializer())
+      continue;
+    visited.clear();
+    LLVMExtForEachGlobalIn(variable.getInitializer(), visited, [&](GlobalValue *value) {
+      if (value->hasComdat() || (isa<GlobalVariable>(value) && value->hasLinkOnceLinkage()))
+        mark_anchored(&variable, 0);
+      else if (isa<Function>(value) && value->hasLinkOnceLinkage())
+        mark_anchored(&variable, home_of(value));
+      if (auto *child = dyn_cast<GlobalVariable>(value))
+        referrer_variables_of[child].push_back(&variable);
+    });
+  }
+  while (!anchor_worklist.empty()) {
+    const GlobalVariable *current = anchor_worklist.pop_back_val();
+    unsigned part = anchored_part_of_variable.lookup(current);
+    auto entry = referrer_variables_of.find(current);
+    if (entry == referrer_variables_of.end())
+      continue;
+    for (const GlobalVariable *referrer : entry->second)
+      mark_anchored(referrer, part);
+  }
+
   std::vector<GlobalVariable *> deferred_child_variables;
   for (GlobalVariable &variable : module.globals()) {
     if (variable.isDeclaration())
       continue;
-    if (variable.hasComdat() || pinned_variables.contains(&variable) ||
-        aliased_objects.contains(&variable) || variable.hasAppendingLinkage() ||
-        variable.hasAvailableExternallyLinkage() || !variable.hasName()) {
+    if (pinned_variables.contains(&variable) || aliased_objects.contains(&variable) ||
+        variable.hasAppendingLinkage() || variable.hasAvailableExternallyLinkage() ||
+        !variable.hasName()) {
       home_of_value[&variable] = 0;
+      continue;
+    }
+    if (auto anchor_entry = anchored_part_of_variable.find(&variable);
+        anchor_entry != anchored_part_of_variable.end()) {
+      home_of_value[&variable] = anchor_entry->second;
       continue;
     }
     auto using_entry = using_parts_of_variable.find(&variable);
@@ -1460,7 +1518,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
         continue;
       if (home_of(variable) != part) {
         if (!variable->isConstant() || variable->hasAvailableExternallyLinkage() ||
-            variable->hasComdat() || variable->isThreadLocal() ||
+            variable->hasComdat() || variable->hasLinkOnceLinkage() ||
+            anchored_part_of_variable.contains(variable) || variable->isThreadLocal() ||
             large_constant_variables.contains(variable))
           continue;
         imported_constants.insert(variable);
@@ -1630,9 +1689,11 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
 
 // Materializes part `index` of a plan directly into caller-owned context `C`,
 // avoiding an extra bitcode round-trip through `MemoryBuffer` and
-// `LLVMParseBitcodeInContext2`. When `bitcode_hash_out` is non-null, writes
-// the 32-byte BLAKE3 digest of the part's serialized bitcode (identical to
-// `BitcodeHash.of_part` on `LLVMExtPartitionPlanPartBitcode`).
+// `LLVMParseBitcodeInContext2`. `C` must be a fresh `LLVMContext` (as created
+// by `LLVM::PartitionPlan#load_part`) so identified struct names and serialized
+// bitcode match `LLVMExtPartitionPlanPartBitcode`. When `bitcode_hash_out` is
+// non-null, writes the 32-byte BLAKE3 digest of the part's serialized bitcode
+// (identical to `BitcodeHash.of_part` on `LLVMExtPartitionPlanPartBitcode`).
 //
 // Returns null and sets `*error_message` (to be freed with
 // `LLVMDisposeMessage`) on failure.
