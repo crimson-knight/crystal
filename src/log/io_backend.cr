@@ -1,3 +1,5 @@
+# crystal: strict
+
 # A `Log::Backend` that emits to an `IO` (defaults to STDOUT).
 class Log::IOBackend < Log::Backend
   property io : IO
@@ -5,15 +7,16 @@ class Log::IOBackend < Log::Backend
 
   {% if flag?(:wasm32) %}
     # TODO: this constructor must go away once channels are fixed in Windows / WebAssembly
-    def initialize(@io = STDOUT, *, @formatter : Formatter = ShortFormat, dispatcher : Dispatcher::Spec = DispatchMode::Sync)
+    def initialize(@io : IO = STDOUT, *, @formatter : Formatter = ShortFormat, dispatcher : Dispatcher::Spec = DispatchMode::Sync)
       super(dispatcher)
     end
   {% else %}
-    def initialize(@io = STDOUT, *, @formatter : Formatter = ShortFormat, dispatcher : Dispatcher::Spec = DispatchMode::Async)
+    def initialize(@io : IO = STDOUT, *, @formatter : Formatter = ShortFormat, dispatcher : Dispatcher::Spec = DispatchMode::Async)
       super(dispatcher)
     end
   {% end %}
 
+  @[Override]
   def write(entry : Entry) : Nil
     format(entry)
     io.puts

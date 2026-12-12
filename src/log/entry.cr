@@ -1,3 +1,5 @@
+# crystal: strict
+
 # A logging severity level.
 enum Log::Severity
   # Used for tracing the code and trying to find one part of a function specifically.
@@ -40,6 +42,6 @@ struct Log::Entry
   getter data : Metadata
   getter exception : Exception?
 
-  def initialize(@source : String, @severity : Severity, @message : String, @data : Log::Metadata, @exception : Exception?, *, @timestamp = Time.local)
+  def initialize(@source : String, @severity : Severity, @message : String, @data : Log::Metadata, @exception : Exception?, *, @timestamp : Time = Time.local)
   end
 end

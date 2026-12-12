@@ -1,3 +1,5 @@
+# crystal: strict
+
 {% if !flag?(:without_zlib) %}
   require "compress/zlib"
   require "compress/gzip"
@@ -10,6 +12,7 @@
 class HTTP::CompressHandler
   include HTTP::Handler
 
+  @[Override]
   def call(context : HTTP::Server::Context) : Nil
     {% if flag?(:without_zlib) %}
       call_next(context)

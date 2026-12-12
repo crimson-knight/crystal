@@ -1,3 +1,5 @@
+# crystal: strict
+
 # A handler that invokes the next handler and, if that next handler raises
 # an exception, returns with a 500 (Internal Server Error) status code.
 #
@@ -11,9 +13,10 @@
 class HTTP::ErrorHandler
   include HTTP::Handler
 
-  def initialize(@verbose : Bool = false, @log = Log.for("http.server"))
+  def initialize(@verbose : Bool = false, @log : Log = Log.for("http.server"))
   end
 
+  @[Override]
   def call(context : HTTP::Server::Context) : Nil
     call_next(context)
   rescue ex : HTTP::Server::ClientError

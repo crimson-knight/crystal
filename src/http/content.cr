@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "./common"
 
 module HTTP
@@ -13,7 +15,7 @@ module HTTP
       super
     end
 
-    protected def ensure_send_continue
+    protected def ensure_send_continue : Nil
       return unless @expects_continue
       return if @continue_sent
       @io << CONTINUE
@@ -26,26 +28,31 @@ module HTTP
   class FixedLengthContent < IO::Sized
     include Content
 
+    @[Override]
     def read(slice : Bytes) : Int32
       ensure_send_continue
       super
     end
 
+    @[Override]
     def read_byte : UInt8?
       ensure_send_continue
       super
     end
 
+    @[Override]
     def peek : Bytes?
       ensure_send_continue
       super
     end
 
-    def skip(bytes_count) : Nil
+    @[Override]
+    def skip(bytes_count : Int) : Nil
       ensure_send_continue
       super
     end
 
+    @[Override]
     def write(slice : Bytes) : NoReturn
       raise IO::Error.new "Can't write to FixedLengthContent"
     end
@@ -58,26 +65,31 @@ module HTTP
     def initialize(@io : IO)
     end
 
+    @[Override]
     def read(slice : Bytes) : Int32
       ensure_send_continue
       @io.read(slice).to_i32
     end
 
+    @[Override]
     def read_byte : UInt8?
       ensure_send_continue
       @io.read_byte
     end
 
+    @[Override]
     def peek : Bytes?
       ensure_send_continue
       @io.peek
     end
 
+    @[Override]
     def skip(bytes_count : Int) : Nil
       ensure_send_continue
       @io.skip(bytes_count)
     end
 
+    @[Override]
     def write(slice : Bytes) : NoReturn
       raise IO::Error.new "Can't write to UnknownLengthContent"
     end
@@ -112,6 +124,7 @@ module HTTP
       @received_final_chunk = false
     end
 
+    @[Override]
     def read(slice : Bytes) : Int32
       ensure_send_continue
       count = slice.size
@@ -134,6 +147,7 @@ module HTTP
       bytes_read
     end
 
+    @[Override]
     def read_byte : UInt8?
       ensure_send_continue
       next_chunk
@@ -148,6 +162,7 @@ module HTTP
       end
     end
 
+    @[Override]
     def peek : Bytes?
       ensure_send_continue
       next_chunk
@@ -164,6 +179,7 @@ module HTTP
       peek
     end
 
+    @[Override]
     def skip(bytes_count : Int) : Nil
       ensure_send_continue
       if bytes_count <= @chunk_remaining
@@ -176,7 +192,7 @@ module HTTP
 
     # Checks if the last read consumed a chunk and we
     # need to start consuming the next one.
-    private def next_chunk
+    private def next_chunk : Nil
       return if @chunk_remaining > 0 || @received_final_chunk
 
       # As soon as we finish reading a chunk we return,
@@ -195,7 +211,7 @@ module HTTP
     end
 
     # always expect CRLF in chunk framing, reject lone LF
-    private def read_crlf
+    private def read_crlf : Nil
       buf = uninitialized UInt8[2]
       size = @io.read_fully(buf.to_slice)
 
@@ -204,7 +220,7 @@ module HTTP
       end
     end
 
-    private def crlf?(bytes)
+    private def crlf?(bytes : Bytes) : Bool
       bytes.size == 2 &&
         bytes[0] == '\r'.ord &&
         bytes[1] == '\n'.ord
@@ -233,7 +249,7 @@ module HTTP
       end
     end
 
-    private def read_chunk_size_impl(bytes) : {Int32, Int32}
+    private def read_chunk_size_impl(bytes : Bytes) : {Int32, Int32}
       digits = 0
       chunk_size = 0_u32
 
@@ -261,7 +277,7 @@ module HTTP
       {chunk_size.to_i32!, digits}
     end
 
-    private def skip_chunk_ext?(bytes)
+    private def skip_chunk_ext?(bytes : Bytes) : Bool
       # chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
       bytes, bws = skip_whitespace(bytes)
 
@@ -269,7 +285,7 @@ module HTTP
         return false unless byte == ';'.ord
 
         bytes += 1 # consume ';'
-        bytes, bws = skip_whitespace(bytes)
+        bytes, _ = skip_whitespace(bytes)
 
         # chunk-ext-name = token
         name = read_token(bytes)
@@ -281,7 +297,7 @@ module HTTP
         next unless byte == '='.ord
 
         bytes += 1 # consume '='
-        bytes, bws = skip_whitespace(bytes)
+        bytes, _ = skip_whitespace(bytes)
         return false unless byte = bytes.first?
 
         # chunk-ext-val = token / quoted-string
@@ -301,7 +317,7 @@ module HTTP
       !bws
     end
 
-    private def read_token(bytes : Bytes)
+    private def read_token(bytes : Bytes) : Bytes
       bytes.each_with_index do |byte, index|
         if HTTP::VALID_TOKEN_CHAR_MAP.to_unsafe[byte] == 0
           return index > 0 ? bytes[0, index] : Bytes.empty
@@ -310,7 +326,7 @@ module HTTP
       bytes
     end
 
-    private def read_quoted_string(bytes)
+    private def read_quoted_string(bytes : Bytes) : Bytes?
       backslash = false
       bytes += 1 # consume opening quote
 
@@ -331,7 +347,7 @@ module HTTP
       end
     end
 
-    private def skip_whitespace(bytes)
+    private def skip_whitespace(bytes : Bytes) : {Bytes, Bool}
       bws = false
 
       while byte = bytes.first?
@@ -347,7 +363,7 @@ module HTTP
       {bytes, bws}
     end
 
-    private def read_trailer
+    private def read_trailer : Nil
       max_size = @max_headers_size
 
       while true
@@ -368,10 +384,12 @@ module HTTP
       raise IO::Error.new("Invalid HTTP chunked content: invalid trailer")
     end
 
+    @[Override]
     def write(slice : Bytes) : NoReturn
       raise IO::Error.new "Can't write to ChunkedContent"
     end
 
+    @[Override]
     def closed? : Bool
       @received_final_chunk || super
     end

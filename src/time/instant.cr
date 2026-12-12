@@ -1,3 +1,5 @@
+# crystal: strict
+
 # Returns the current reading of the monotonic clock.
 #
 # The execution time of a block can be measured using `.measure`.

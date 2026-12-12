@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "fiber"
 require "channel"
 require "crystal/tracing"

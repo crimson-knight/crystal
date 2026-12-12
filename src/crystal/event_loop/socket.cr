@@ -1,3 +1,5 @@
+# crystal: strict
+
 # This file is only required when sockets are used (`require "crystal/event_loop/socket"` in `src/crystal/system/socket.cr`)
 #
 # It fills `Crystal::EventLoop::Socket` with abstract defs.

@@ -1,3 +1,5 @@
+# crystal: strict
+
 class Fiber
   # :nodoc:
   struct Stack
@@ -7,14 +9,14 @@ class Fiber
     getter? reusable : Bool
 
     # Constructor for thread stacks (main fibers).
-    def initialize(@pointer : Void*, @bottom : Void*, *, @reusable = false)
+    def initialize(@pointer : Void*, @bottom : Void*, *, @reusable : Bool = false)
       # FIXME: sometimes gc/boehm reports weird stack limits on linux (over
       # 2GB) at least, so we always cast to i32 without overflow checks.
       @size = (@bottom - @pointer).to_i32!
     end
 
     # Constructor for fiber stacks.
-    def initialize(@pointer : Void*, @size : Int32, *, @reusable = false)
+    def initialize(@pointer : Void*, @size : Int32, *, @reusable : Bool = false)
       @bottom = @pointer + @size
     end
 

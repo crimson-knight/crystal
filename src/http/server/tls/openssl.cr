@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "openssl"
 require "../../server"
 

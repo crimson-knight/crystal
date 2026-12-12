@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "./float_common"
 require "./fast_table"
 

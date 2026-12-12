@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "../headers"
 require "../status"
 require "../cookie"
@@ -47,7 +49,7 @@ class HTTP::Server
     @cookies : HTTP::Cookies?
 
     # :nodoc:
-    def initialize(@io : IO, @version = "HTTP/1.1")
+    def initialize(@io : IO, @version : String = "HTTP/1.1")
       @headers = Headers.new
       @status = :ok
       @wrote_headers = false
@@ -101,6 +103,7 @@ class HTTP::Server
     end
 
     # See `IO#write(slice)`.
+    @[Override]
     def write(slice : Bytes) : Nil
       return if slice.empty?
 
@@ -113,24 +116,27 @@ class HTTP::Server
     end
 
     # :nodoc:
+    @[Override]
     def read(slice : Bytes) : NoReturn
       raise "Can't read from HTTP::Server::Response"
     end
 
     # Upgrades this response, writing headers and yielding the connection `IO` (a socket) to the given block.
     # This is useful to implement protocol upgrades, such as websockets.
-    def upgrade(&block : IO ->) : Nil
+    def upgrade(&block : IO -> Nil) : Nil
       write_headers
       @upgrade_handler = block
     end
 
     # Flushes the output. This method must be implemented if wrapping the response output.
+    @[Override]
     def flush : Nil
       @output.flush
     end
 
     # Closes this response, writing headers and body if not done yet.
     # This method must be implemented if wrapping the response output.
+    @[Override]
     def close : Nil
       return if closed?
 
@@ -138,12 +144,13 @@ class HTTP::Server
     end
 
     # Returns `true` if this response has been closed.
+    @[Override]
     def closed? : Bool
       @output.closed?
     end
 
     # Sets the status message.
-    def status_message=(status_message : String?) : String
+    def status_message=(status_message : String?) : String?
       check_headers
       @status_message = status_message
     end
@@ -209,14 +216,14 @@ class HTTP::Server
       close
     end
 
-    private def check_headers
+    private def check_headers : Nil
       raise IO::Error.new "Closed stream" if @original_output.closed?
       if wrote_headers?
         raise IO::Error.new("Headers already sent")
       end
     end
 
-    protected def write_headers
+    protected def write_headers : Bool
       @io << @version << ' ' << @status.code << ' ' << status_message << "\r\n"
       headers.each do |name, values|
         values.each do |value|
@@ -227,11 +234,11 @@ class HTTP::Server
       @wrote_headers = true
     end
 
-    protected def wrote_headers?
+    protected def wrote_headers? : Bool
       @wrote_headers
     end
 
-    protected def has_cookies?
+    protected def has_cookies? : Bool
       !@cookies.nil?
     end
 
@@ -244,7 +251,7 @@ class HTTP::Server
       @chunked : Bool
       @io : IO
 
-      def initialize(@io)
+      def initialize(@io : IO)
         @chunked = false
         @closed = false
       end
@@ -258,10 +265,12 @@ class HTTP::Server
         @closed = false
       end
 
+      @[Override]
       private def unbuffered_read(slice : Bytes) : Int32
         raise "Can't read from HTTP::Server::Response"
       end
 
+      @[Override]
       private def unbuffered_write(slice : Bytes) : Nil
         return if slice.empty?
 
@@ -289,10 +298,12 @@ class HTTP::Server
         raise ClientError.new("Error while writing data to the client", ex)
       end
 
+      @[Override]
       def closed? : Bool
         @closed
       end
 
+      @[Override]
       def close : Nil
         return if closed?
 
@@ -315,7 +326,7 @@ class HTTP::Server
         end
       end
 
-      private def ensure_headers_written
+      private def ensure_headers_written : Nil
         unless response.wrote_headers?
           if response.has_cookies?
             response.cookies.add_response_headers(response.headers)
@@ -325,14 +336,17 @@ class HTTP::Server
         end
       end
 
+      @[Override]
       private def unbuffered_close : Nil
         @closed = true
       end
 
+      @[Override]
       private def unbuffered_rewind : Nil
         raise "Can't rewind to HTTP::Server::Response"
       end
 
+      @[Override]
       private def unbuffered_flush : Nil
         @io.flush
       rescue ex : IO::Error

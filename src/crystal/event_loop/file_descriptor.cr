@@ -1,3 +1,5 @@
+# crystal: strict
+
 abstract class Crystal::EventLoop
   module FileDescriptor
     # Opens an unidirectional pipe.

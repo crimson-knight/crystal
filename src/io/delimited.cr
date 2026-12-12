@@ -1,3 +1,5 @@
+# crystal: strict
+
 # An `IO` that wraps another `IO`, and only reads up to the beginning of a
 # specified delimiter.
 #
@@ -45,6 +47,7 @@ class IO::Delimited < IO
     @active_delimiter_buffer = Bytes.empty
   end
 
+  @[Override]
   def read(slice : Bytes) : Int32
     check_open
 
@@ -290,10 +293,12 @@ class IO::Delimited < IO
     read_bytes
   end
 
+  @[Override]
   def write(slice : Bytes) : Nil
     raise IO::Error.new "Can't write to IO::Delimited"
   end
 
+  @[Override]
   def peek : Bytes?
     if @finished
       # It's fine to return this internal buffer because peek
@@ -360,6 +365,7 @@ class IO::Delimited < IO
     end
   end
 
+  @[Override]
   def close : Nil
     return if @closed
     @closed = true

@@ -1,3 +1,5 @@
+# crystal: strict
+
 # Simpler alternative to IO::Memory, dedicated to parse DWARF sections:
 #
 # - always read-only
@@ -7,7 +9,7 @@
 #
 # WARNING: Assumes the program file to be the current system's endianness.
 struct Crystal::DWARF::Reader
-  def self.new(bytes : Bytes)
+  def self.new(bytes : Bytes) : self
     new(bytes.to_unsafe, bytes.size)
   end
 
@@ -15,7 +17,7 @@ struct Crystal::DWARF::Reader
   getter bytesize : Int32
   property pos : Int32
 
-  def initialize(@pointer, @bytesize)
+  def initialize(@pointer : UInt8*, @bytesize : Int32)
     @pos = 0
   end
 
