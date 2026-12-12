@@ -42,8 +42,10 @@ module Crystal::Beryl::Certificates
   # Every certificate on the path must satisfy (the profile that rustls-
   # webpki, Go and x509-limbo apply):
   # - version 3; no unknown critical extension; the authority and subject
-  #   key identifiers, authority information access and policy constraints
-  #   marked as RFC 5280 requires; a non-empty issuer; below the anchor, a
+  #   key identifiers and authority information access non-critical; no
+  #   policy constraints extension (RFC 5280 §4.2.1.11 requires it
+  #   critical, and Beryl does not process a critical one, so it counts as
+  #   unknown); a non-empty issuer; below the anchor, a
   #   serial number that is positive and at most 20 bytes (some Mozilla
   #   roots have a serial number of 0);
   # - inside its validity period at the validation time (anchors included);

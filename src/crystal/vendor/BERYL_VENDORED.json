@@ -1,10 +1,10 @@
 {
   "source": "https://github.com/amberframework/beryl",
-  "tag": "v0.2.10",
-  "tag_object": "95f1ddfe35edb065d9045781baf1a2da5d409872",
-  "commit": "9a21a4b6ec97c81e07bc89ec1089742b19578eb5",
-  "tree": "95187b723dab7cd67823a5ddb38dd6919933370c",
-  "tarball_sha256": "a61b1dcbd43025c3db8e71f58ce7430160e41618c8c7998b58df93a9aa75cf33",
+  "tag": "v0.2.11",
+  "tag_object": "6956b4462cc032b30006b9c0c656205917bc6512",
+  "commit": "643ee8a2051ec7e7e28de3699847043fdbcaa2fa",
+  "tree": "35b2d4a2a0fc22a5dd73594d287b03e5ce215548",
+  "tarball_sha256": "021807d9f29f84f2ce85734b1eb9bfc944aa2f0450683b790d0a8cd833ca6ec6",
   "namespace": "Crystal::Beryl",
   "made_by": "scripts/vendor_beryl.rb, which runs Beryl's scripts/vendor_into.rb at the tag",
   "note": "A pinned copy. Change Beryl in its own repository, then run the script again; edits made here fail the check.",
@@ -26,8 +26,8 @@
     },
     {
       "path": "beryl/certificates/certificate.cr",
-      "sha256": "9de25fd0afaac23fd02f3fed56a4d4c406ff9416d54fc1e688579bea85870d32",
-      "source_sha256": "f057992b1e325d8c6576ec726469bceed904ce90e371554b25b2aa747f99b984"
+      "sha256": "f096ec9bc02da1a6f0bc4c5340027dd8a69663886794cde4e3a3b9295d9d50a9",
+      "source_sha256": "eaa4f3943659e2e271ca1d2e8619a03fb5e127c7fde9eab19e3f15057da26b54"
     },
     {
       "path": "beryl/certificates/certificate_revocation_list.cr",
@@ -36,8 +36,8 @@
     },
     {
       "path": "beryl/certificates/chain_verification.cr",
-      "sha256": "494f05606e1047b1da5649869a1e2cb5d01fc3abd0697ed801c9aa8a247b1f2d",
-      "source_sha256": "c86ea59827b3e9fd9056477c1e8a1bb74fb6dd1537898ae7ceb5139f552a64d5"
+      "sha256": "37e829e1341cf9012c355a3b9162ac9b6e2685cde3b2525789c77c17347ca2d3",
+      "source_sha256": "d984c2cdad146b395cdc9f1361cb64c87bd5e9a569e3d9f10d3598f82b7b148c"
     },
     {
       "path": "beryl/certificates/data/mozilla_root_certificates.pem",
@@ -111,23 +111,28 @@
     },
     {
       "path": "beryl/crypto/armv8_cipher_instructions.cr",
-      "sha256": "377134a4e9cc0ba45b76ccc411d990499efdc8fbe9b1c2b16ea6ac956b14f7c5",
-      "source_sha256": "31bb3760dce1a31bf064e940af0db3d84f3bc06ac7770f28ff04b01cd626e02c"
+      "sha256": "58a604458311cc6956bf64c63cc50a53dfeac39e9c418ba2a014ac25c69f7a0c",
+      "source_sha256": "e0d2c9751dfaae4da205877ce006163f98afceadce275a7b2141327371c6d372"
     },
     {
       "path": "beryl/crypto/armv8_hash_instructions.cr",
-      "sha256": "a5bcddf462e3fd75ead1a25497d1f49af4a7098c722b57d9475a935f80c24ecf",
-      "source_sha256": "259a9f0e98cc53d16896e058f7fbb5302ec15cf65d62ae1a77dc6b680b5dde3b"
+      "sha256": "2b2b900358051c4f2e3a9e3dae5d3fe88bc7a5d051f1ffb5833d22bac0e8435b",
+      "source_sha256": "6d3209375f649a1c9740739c2d38d7718ec8b20dd1667352458db4d72519e7ec"
     },
     {
       "path": "beryl/crypto/compatibility.cr",
-      "sha256": "b7baec09cbc7ac9be2554904820a130c44c4e95c593cd4e9a5e6dd6e72ec98e9",
-      "source_sha256": "6a97d34278672bf7a9e7f9a79fa28f542c77fc5fdf708d41b9ccaf409a384ebb"
+      "sha256": "acc4477788fea302e21fe9623503a45a2d27244b6a458e9fae65b3a790ef81df",
+      "source_sha256": "ce8828dc79085dad0566bb60eab0b39ae2b43533080543efe6cd4cbce4e4531d"
     },
     {
       "path": "beryl/crypto/compatibility/advanced_encryption_standard_in_cipher_block_chaining_mode.cr",
-      "sha256": "8299f938e69d35313b7d11e44059476be9badc612eab82eb32f7e169c9283292",
-      "source_sha256": "32e7ecc348541770753b1423e90014d37891107727a3eb4a41ddc25401e47d23"
+      "sha256": "27ef7b59c85f32a8548d1f01fada1c54bafa08ccd5b320901fad105fdc84a184",
+      "source_sha256": "1f8ba125472248fea691bffd6b2854efd3af931db507102da1a4efd3dd05de2f"
+    },
+    {
+      "path": "beryl/crypto/compatibility/advanced_encryption_standard_in_counter_mode.cr",
+      "sha256": "d040aa71ac891301ead704bf09681ec7cdb478947885a32f093a74696feb838f",
+      "source_sha256": "5149207e41fb7886ce916c9dbbcf3c45ba06f817d19e0aad6ee56a63932b877f"
     },
     {
       "path": "beryl/crypto/compatibility/cipher_block_chaining_with_processor_instructions.cr",
@@ -161,13 +166,13 @@
     },
     {
       "path": "beryl/crypto/declassification.cr",
-      "sha256": "51b86cca5726199ae0f4b8e4f2e7c1f95637b4cac7ee2bade01b940f445bbc17",
-      "source_sha256": "2be49f6a5a3407d8b56dec6987f93014fec1a28a8a8fed56962a76a6db462a8d"
+      "sha256": "4d2db5179fc8a3b3882537b859d0365d52936244863615f2fd7a8adc3f888586",
+      "source_sha256": "cbf2d8db9f6a89ae5d6e26f1066fc9d4ca9558462043f5987d4a3cd13ca5d337"
     },
     {
       "path": "beryl/crypto/error.cr",
-      "sha256": "beed1414451c46426f1a70a97be8a5cc7d969a3f9fcfd2465b0653545ba2a6ee",
-      "source_sha256": "0f7fa982ff59f068fc0235240f9c0a46e317ba023b2055048df65fd89eb5c8bd"
+      "sha256": "663e2f39d7f0995e75090fc633cb01a441e780080cb9b7953240cd6858cf3ef4",
+      "source_sha256": "717f9650c3e1423ba712cc39d31f1bd848c621416ad85612720f28861454884a"
     },
     {
       "path": "beryl/crypto/field_arithmetic.cr",
@@ -236,8 +241,8 @@
     },
     {
       "path": "beryl/crypto/v1.cr",
-      "sha256": "08fa31c703d1508c7d063b0d9745ad83c3f2305f68c3bf7071a32393e374f633",
-      "source_sha256": "a7f2bae96eebb83a9e8446dc58124b32a9595c491ee975375369d0415e3fc780"
+      "sha256": "29af67eb9eb003dac14772e5f0051e18958c963a194060b9f4117e9551fe5976",
+      "source_sha256": "c7ffa500b4f0fe04a70c4023de9fd43a906e1cf4df32015cdf61fa01338c7d48"
     },
     {
       "path": "beryl/crypto/v1/advanced_encryption_standard_in_galois_counter_mode.cr",
@@ -486,13 +491,23 @@
     },
     {
       "path": "beryl/crypto/v1/secure_hash3_function.cr",
-      "sha256": "6fcc4e2f97bd5da09908a27a5982fd62e303fe67b168fdad7235963fab91b7ab",
-      "source_sha256": "0aca929b0fb9553fb03e7d98460f89e254beabc2ad894cb75742823f0372f622"
+      "sha256": "6cfc193a3e0e4d0f5167c9ad2aa6dcf099d9ad1302b978278788262e9032b206",
+      "source_sha256": "7bcd78f9b9e3e3a7b1e9d1ef8938071cdb30af60e42586b52334617bd512eaa9"
+    },
+    {
+      "path": "beryl/crypto/v1/secure_hash3_with_224_bit_digest.cr",
+      "sha256": "4a9bf62fa312390d09f9a5972d5f4432775fd6bb83d3dd4c0d1db6dc09620d17",
+      "source_sha256": "bd057b402cffec71d4ac969795aa6b0ba83af343124823cd83b6ffa280a04905"
     },
     {
       "path": "beryl/crypto/v1/secure_hash3_with_256_bit_digest.cr",
       "sha256": "5e0ad61c2a21ecddd68f2a4d72984923eb854f16c441c222b010855c4f6dbb15",
       "source_sha256": "126ceeb108b06b2f1214f15ec0dea6774219fcab9245ea86209bf23af745ea9c"
+    },
+    {
+      "path": "beryl/crypto/v1/secure_hash3_with_384_bit_digest.cr",
+      "sha256": "c687d3876f3d615b022ca83d79fb0e77ffcaa53f8b7967a7570300075606821c",
+      "source_sha256": "7121a02450e4fa5608722c1d436a903f6da70069d0ecd4c3caef7665d74fe863"
     },
     {
       "path": "beryl/crypto/v1/secure_hash3_with_512_bit_digest.cr",
@@ -525,24 +540,29 @@
       "source_sha256": "aebb6fdcdd39c527f114d5bcada1ddb39bf0a9e2881575f909626f8a3d610bbf"
     },
     {
+      "path": "beryl/crypto/v1/secure_hash_with_512_bit_state_and_224_bit_digest.cr",
+      "sha256": "5e9ff780ef45bbfa092b68cb0fcf6fbeee4a7e3cbdf45d44551a250e719ed81f",
+      "source_sha256": "17e1ed6a316847d66d01e884d97e8a42e785f722ec5c25dac1ead5e6dd350254"
+    },
+    {
       "path": "beryl/crypto/v1/secure_hash_with_512_bit_state_and_256_bit_digest.cr",
       "sha256": "2cee4d07014937e52a5b61e20d4acaeeb6eda39cb5708fde190debcbaa002679",
       "source_sha256": "abd1819eecaf025f8a4e518db3c18adcf1ce8898377669acf3924bb81a77c7ee"
     },
     {
       "path": "beryl/crypto/v1/secure_hash_with_64_bit_words.cr",
-      "sha256": "833ef3eabd2b867176fdb0172f389b2f76a68ef2b3fbcc8af24a20c3ee93be92",
-      "source_sha256": "df67bb63560187d4c4fbae9d5c5863ef2305e6b1612afefaa7c9d7d7d2542a5f"
+      "sha256": "288d502da97609dc1e1576bb6223f5f7d0a188766d7ec2537fa0ebef09746cb9",
+      "source_sha256": "0a59032bc020a39a8b936a1a501d9118e9b89aca72afc997ca27ec6622ee6f7f"
     },
     {
       "path": "beryl/crypto/x86_64_cipher_instructions.cr",
-      "sha256": "be7f4fd0a1a620688964fd4041f1c0e383f690686710ddabf76d59a3fbba86a0",
-      "source_sha256": "6858fd2663093ecae5c2e776e3c70d4e6f1e93b3ad81cde72c97570d2196ac00"
+      "sha256": "eb891d8ac032a5c4d04e164c76c833bb4354e5fe0c30cd48c1bb9de0772c3aaf",
+      "source_sha256": "e3b943c5028b665266bb2f03f4b87040d2a00dbec47e34a1c0b4ddb64a1c490e"
     },
     {
       "path": "beryl/crypto/x86_64_hash_instructions.cr",
-      "sha256": "8a0375892a3912aa40dd35e18fe4af982ce517c46b21b76e3c40c84f721b53f0",
-      "source_sha256": "dfd9bd126260bf5693f38ab021687fa31f753fa905eb7eeefe747f45cdf1c4f8"
+      "sha256": "baa5a909a574034a4d0ed4c3fa5fe00b1a661f172824694d0fe304e39d7d8093",
+      "source_sha256": "f6d4761f199399f85b9b9906bdf78f9e1930c9f76c7382fae8841f2cb5d7b155"
     },
     {
       "path": "beryl/encoding.cr",
@@ -666,8 +686,8 @@
     },
     {
       "path": "beryl/tls/record_layer.cr",
-      "sha256": "126f462260e06d772b2aac9489c66a79eaf08032721853dad9ff3b55e04616fe",
-      "source_sha256": "3bedf7e731460d9e6984399d4f32005950379314105bacabb06dc59804188304"
+      "sha256": "f54f69c223e2071aa5de3db0659bee3531b523e8bff173b752c6f9e0c053efc7",
+      "source_sha256": "856100f3cf91a833c2e719f9e2d85c4c8903881bed9079abfda474354615dddd"
     },
     {
       "path": "beryl/tls/record_protection.cr",
@@ -676,8 +696,8 @@
     },
     {
       "path": "beryl/tls/server_handshake.cr",
-      "sha256": "f6e111d2bdcd0ffaadd730e2fdbbaaa819b16c5730d61d6a1ee15370a26247be",
-      "source_sha256": "4413e81768f0cc80f226496f8bd8e2be6a28d62d6e3e108d62e6d807130b0e8a"
+      "sha256": "7beb4cd18b272a66e986ff4479e96762049dc1305cdeb47d2ae8f602d3a80db2",
+      "source_sha256": "e0a17d0063db77dad13ae8173ad310fa8c8cdce7d120a3b2b51efd0726adc632"
     },
     {
       "path": "beryl/tls/session_ticket.cr",
@@ -686,8 +706,8 @@
     },
     {
       "path": "beryl/tls/socket.cr",
-      "sha256": "415826cc880734713e079b628966a36ae6c7d30449d4a0408e0ca19ae1291385",
-      "source_sha256": "e9cce79a676fd55e399060f9d61ec57699ae34fd5bb279fe9cd9322539fa0e96"
+      "sha256": "af406e30edd561bb9a46f2999a1befefd5ac501a493a514a04a8ce3ec2ff80d4",
+      "source_sha256": "d86921a278e22cc259dd1b69e7a30cfe9bff250834d2f0384d14b85032bdcedc"
     },
     {
       "path": "beryl/tls/transcript_hash.cr",
@@ -696,8 +716,8 @@
     },
     {
       "path": "beryl/version.cr",
-      "sha256": "1e7570caccedae574e57e6e92befdaf30857323f9d08a1c03a93606cadbff026",
-      "source_sha256": "cacbb8e60145e8cfc49e070470c2a3d2d13825875bb3342ba81ded080482fe5c"
+      "sha256": "e4f177907e62833c242141fa72277b61f82d532c379836f72b15460223b27ce2",
+      "source_sha256": "8cacc06f002be91bae78a14802625974850eb1deeef77a44153b31afbf9db15d"
     }
   ]
 }
