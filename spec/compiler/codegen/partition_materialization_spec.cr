@@ -28,6 +28,16 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   property before_prepare : Proc(UInt32, LLVM::Module, Nil)?
   @plan : LLVM::PartitionPlan?
 
+  # The callbacks capture this unit, which retains the plan. Break that
+  # cycle so the collector can reclaim the plan after the example.
+  def detach_observers : Nil
+    if plan = @plan
+      plan.before_native_read = nil
+    end
+    @before_native_read = nil
+    @before_prepare = nil
+  end
+
   def plan : LLVM::PartitionPlan
     @plan || raise "expected a partition plan"
   end
@@ -85,7 +95,11 @@ private def with_partition_unit(*, empty : Bool = false, straight_through : Bool
       mod = context.parse_ir(LLVM::MemoryBuffer.from_file(path))
       compiler.release_partition_workers = 2
       unit = ObservedPartitionUnit.new(compiler, "unit", mod, directory, true, 2)
-      yield unit
+      begin
+        yield unit
+      ensure
+        unit.detach_observers
+      end
     ensure
       context.dispose
     end
@@ -103,7 +117,7 @@ describe Crystal::Compiler::CompilationUnit do
     end
 
     it "releases the plan before preparing the last reader and keeps both modules usable" do
-      with_partition_unit do |unit|
+      completed = with_partition_unit do |unit|
         entered = Channel(Nil).new(1)
         resume = Channel(Nil).new(1)
         released = Channel(Nil).new(1)
@@ -144,11 +158,15 @@ describe Crystal::Compiler::CompilationUnit do
         prepared.should eq(StaticArray[true, true])
         assert_released(unit.plan)
         unit.object_names.each { |path| File.size(path).should be > 0 }
+        unit
       end
+      completed.plan.before_native_read.should be_nil
+      completed.before_native_read.should be_nil
+      completed.before_prepare.should be_nil
     end
 
     it "counts a failed native read and releases the plan without emitting a partial result" do
-      with_partition_unit do |unit|
+      completed = with_partition_unit do |unit|
         unit.compiler.release_partition_workers = 1
         first = true
         unit.before_native_read = ->(index : UInt32) {
@@ -171,7 +189,11 @@ describe Crystal::Compiler::CompilationUnit do
         prepared.should eq({{ !flag?(:without_mt) }})
         assert_released(unit.plan)
         unit.object_names.each { |path| File.exists?(path).should be_false }
+        unit
       end
+      completed.plan.before_native_read.should be_nil
+      completed.before_native_read.should be_nil
+      completed.before_prepare.should be_nil
     end
 
     context "at the boundary" do
