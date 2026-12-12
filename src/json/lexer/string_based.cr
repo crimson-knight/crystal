@@ -34,12 +34,12 @@ class JSON::Lexer::StringBased < JSON::Lexer
       end
     end
 
+    start_pos += 1
+    end_pos = current_pos - 1
     if @expects_object_key
-      start_pos += 1
-      end_pos = current_pos - 1
-      @token.string_value = @string_pool.get(@reader.string.to_unsafe + start_pos, end_pos - start_pos)
+      @token.string_value = @string_pool.get(slice_range(start_pos, end_pos))
     else
-      @token.string_value = string_range(start_pos + 1, current_pos - 1)
+      @token.string_value = string_range(start_pos, end_pos)
     end
   end
 
@@ -55,17 +55,22 @@ class JSON::Lexer::StringBased < JSON::Lexer
   end
 
   def string_range(start_pos : Int, end_pos : Int) : String
-    @reader.string.byte_slice(start_pos, end_pos - start_pos)
+    if string = @reader.string?
+      string.byte_slice(start_pos, end_pos - start_pos)
+    else
+      String.new(slice_range(start_pos, end_pos))
+    end
   end
 
   def slice_range(start_pos : Int, end_pos : Int) : Bytes
-    @reader.string.to_slice[start_pos, end_pos - start_pos]
+    # Both reader constructors keep the input slice, even when there is no String.
+    @reader.@slice[start_pos, end_pos - start_pos]
   end
 
   @[Override]
   private def next_char_no_column_increment : Char
     char = @reader.next_char
-    if char == '\0' && @reader.pos != @reader.string.bytesize
+    if char == '\0' && @reader.has_next?
       unexpected_char
     end
     char
