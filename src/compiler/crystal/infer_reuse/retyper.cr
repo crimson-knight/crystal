@@ -206,7 +206,7 @@ module Crystal::InferReuse
         end
         raise Refusal.new("a macro ran `#{command}`, whose output changed") unless current == output
       end
-      if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again(record))
+      if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again)
         @program_run_reason = reason
         started = Time.instant
         run_programs_again(record.list_of_program_runs)
@@ -263,52 +263,14 @@ module Crystal::InferReuse
     # Why the programs the kept build's macros ran (`run`) must run again,
     # or `nil` when none of them can print anything new.
     #
-    # Running all of them again on every build (7,206 runs of the ECR
-    # processor, 26 s, in an Amber app of 300 resources) only finds a change
-    # when something such a program reads changed: its own source, which
-    # lies in its folder, or the files its arguments name, and what lies
-    # next to them (a template's layout). So they run again only when a file
-    # under the working directory was modified since the sources were last
-    # compared and that file lies in the folder of a macro program, is named
-    # by a program's argument or lies in a folder an argument names, or lies
-    # next to a file an argument names and is no Crystal source the
-    # comparison covers. A program that reads other files, the clock or the
-    # network is not run again for an edit elsewhere;
-    # `CRYSTAL_INFER_REUSE_RUN_PROGRAMS=1` runs every program again, as
-    # before.
-    private def reason_to_run_programs_again(record : SourceRecord) : String?
+    # A touch alone leaves the output reusable. Missing observations,
+    # changed contents and changes to a directory listing require a run.
+    private def reason_to_run_programs_again : String?
       return "CRYSTAL_INFER_REUSE_RUN_PROGRAMS=1" if ENV["CRYSTAL_INFER_REUSE_RUN_PROGRAMS"]? == "1"
 
-      # Every input the kept build observed before its programs ran, by
-      # content: an edit that kept the file's modification time still runs
-      # them again (see `MacroProgramInputs`).
-      macro_program_inputs = program.macro_program_inputs
-      return "the kept build recorded no content of the inputs of its macro programs" unless macro_program_inputs
-      if reason = macro_program_inputs.reason_changed(nil, @kept.compiler.n_threads)
-        return reason
-      end
-
-      working_directory = @request.working_directory
-      changed_files = ChangedFiles.under(working_directory, record.sources_checked_at, list_of_output_paths)
-      return "more than #{ChangedFiles::MAXIMUM_ENTRY_COUNT} entries under #{working_directory}" if changed_files.overflowed?
-      return nil if changed_files.list_of_paths.empty?
-
-      list_of_runs = record.list_of_program_runs.map { |run| {run.filename, run.list_of_arguments} }
-      ProgramRunInputs.new(list_of_runs, working_directory).reason_to_run_again(changed_files.list_of_paths) do |path|
-        record.text_by_filename.has_key?(path)
-      end
-    end
-
-    # The files this build writes, which are modified after every build:
-    # the executable and its debug companion.
-    private def list_of_output_paths : Array(String)
-      argv = @request.argv
-      index = argv.index { |argument| argument == "-o" || argument == "--output" }
-      output = index ? argv[index + 1]? : argv.find(&.starts_with?("--output=")).try(&.lchop("--output="))
-      return [] of String unless output
-
-      path = File.expand_path(output, @request.working_directory)
-      [path, "#{path}.dwarf", "#{path}.dwarf.tmp"]
+      inputs = program.macro_program_inputs
+      return "the kept build recorded no inputs of its macro programs" unless inputs
+      inputs.reason_changed(nil, @kept.compiler.n_threads, program)
     end
 
     # How many programs a macro ran at once while the build is checked, at

@@ -51,6 +51,63 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter unusable_reason : String? = nil
 
+    # The generator itself can expand macros while being compiled. Keep
+    # those observations with its executable and with every caller.
+    getter inputs_by_program = {} of String => MacroProgramInputs
+    getter macro_read_files = {} of String => String?
+    getter macro_file_checks = {} of String => Bool
+    getter list_of_glob_requires = [] of Program::GlobRequire
+
+    # Copies a host compiler's observations before it compiles another tool.
+    def record_compilation(host : Compiler, program : Program) : Nil
+      @macro_read_files = host.macro_read_files.dup
+      @macro_file_checks = host.macro_file_checks.dup
+      @list_of_glob_requires = program.list_of_glob_requires
+    end
+
+    # Checks direct macro observations for both the main and host compilers.
+    def self.reason_files_changed(program : Program, glob_requires : Array(Program::GlobRequire)?,
+                                  macro_read_files : Hash(String, String?)?, macro_file_checks : Hash(String, Bool)?) : String?
+      glob_requires.try &.each do |glob_require|
+        list_of_found_filenames = begin
+          program.find_in_path(glob_require.filename, glob_require.relative_to)
+        rescue CrystalPath::NotFoundError
+          nil
+        end
+        unless list_of_found_filenames == glob_require.list_of_found_filenames
+          return "require \"#{glob_require.filename}\" in #{glob_require.relative_to} finds other files"
+        end
+      end
+
+      if macro_read_files && !macro_read_files.empty?
+        hash_buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
+        macro_read_files.each do |filename, expected_hash|
+          if expected_hash.nil?
+            return "macro read_file? input #{filename} now exists" if File.exists?(filename)
+          else
+            info = File.info?(filename)
+            return "macro read_file input #{filename} is missing" unless info && info.file?
+            return "macro read_file input #{filename} changed" unless IncrementalCache.hash_file(filename, hash_buffer) == expected_hash
+          end
+        rescue ex : IO::Error
+          return "macro read_file input #{filename} could not be read: #{ex.message}"
+        end
+      end
+
+      if macro_file_checks
+        macro_file_checks.each do |filename, existed|
+          exists = begin
+            File.exists?(filename)
+          rescue ex : IO::Error
+            return "macro file_exists? input #{filename} could not be checked: #{ex.message}"
+          end
+          return "macro file_exists? input #{filename} changed" unless exists == existed
+        end
+      end
+
+      nil
+    end
+
     def initialize(@list_of_excluded_paths : Array(String))
     end
 
@@ -58,6 +115,7 @@ module Crystal
     # again (`InferReuse::Retyper#run_programs_again`).
     def clear : Nil
       LOCK.synchronize do
+        @inputs_by_program.clear
         @fingerprint_by_filename.clear
         @tree_listing_by_folder.clear
         @flat_listing_by_folder.clear
@@ -73,10 +131,13 @@ module Crystal
     # argument file. Relative names are relative to *working_directory*.
     # Inputs a previous run already recorded keep their first observation.
     def observe_run(program_filename : String, list_of_arguments : Array(String), working_directory : String,
-                    list_of_sources : Array(Program::RequireWithTimestamp)?) : Nil
+                    list_of_sources : Array(Program::RequireWithTimestamp)?, compile_inputs : MacroProgramInputs? = nil) : Nil
       LOCK.synchronize do
         buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
-        observe_sources(program_filename, list_of_sources)
+        unless @inputs_by_program.has_key?(program_filename)
+          observe_sources(program_filename, list_of_sources)
+          @inputs_by_program[program_filename] = compile_inputs if compile_inputs
+        end
 
         program_path = File.expand_path(program_filename, working_directory)
         observe_folder(File.dirname(program_path), true, buffer)
@@ -90,34 +151,43 @@ module Crystal
     # same, or `nil` when every one does. *precomputed_digests* holds
     # `{content_hash, byte_size}` pairs this process already read from disk;
     # files there are not read again.
-    def reason_changed(precomputed_digests : Hash(String, {String, Int64})? = nil, n_threads : Int32 = 1) : String?
-      LOCK.synchronize do
-        if reason = @unusable_reason
+    def reason_changed(precomputed_digests : Hash(String, {String, Int64})? = nil, n_threads : Int32 = 1, program : Program? = nil) : String?
+      # Validation runs after the workers have joined. A nested generator
+      # has its own observations, so validation never holds the writer lock.
+      if program
+        if reason = MacroProgramInputs.reason_files_changed(program, @list_of_glob_requires, @macro_read_files, @macro_file_checks)
           return reason
         end
-
-        @tree_listing_by_folder.each do |folder, listing_hash|
-          unless listing_hash != UNKNOWN_LISTING && MacroProgramInputs.read_listing(folder, true, @list_of_excluded_paths).try(&.[0]) == listing_hash
-            return "the files under #{folder}, which a macro program can read, changed"
-          end
+      elsif !@list_of_glob_requires.empty? || !@macro_read_files.empty? || !@macro_file_checks.empty?
+        return "the program for checking macro reads is missing"
+      end
+      @inputs_by_program.each_value do |inputs|
+        if reason = inputs.reason_changed(precomputed_digests, n_threads, program)
+          return reason
         end
-
-        @flat_listing_by_folder.each do |folder, listing_hash|
-          unless listing_hash != UNKNOWN_LISTING && MacroProgramInputs.read_listing(folder, false, @list_of_excluded_paths).try(&.[0]) == listing_hash
-            return "the files in #{folder}, which a macro program can read, changed"
-          end
+      end
+      if reason = @unusable_reason
+        return reason
+      end
+      @tree_listing_by_folder.each do |folder, listing_hash|
+        unless listing_hash != UNKNOWN_LISTING && MacroProgramInputs.read_listing(folder, true, @list_of_excluded_paths).try(&.[0]) == listing_hash
+          return "the files under #{folder}, which a macro program can read, changed"
         end
-
-        if !@fingerprint_by_filename.empty? &&
-           IncrementalCache.any_file_changed?(@fingerprint_by_filename, precomputed_digests: precomputed_digests, n_threads: n_threads)
-          return "a file a macro program can read changed"
+      end
+      @flat_listing_by_folder.each do |folder, listing_hash|
+        unless listing_hash != UNKNOWN_LISTING && MacroProgramInputs.read_listing(folder, false, @list_of_excluded_paths).try(&.[0]) == listing_hash
+          return "the files in #{folder}, which a macro program can read, changed"
         end
+      end
+      if !@fingerprint_by_filename.empty? &&
+         IncrementalCache.any_file_changed?(@fingerprint_by_filename, precomputed_digests: precomputed_digests, n_threads: n_threads)
+        return "a file a macro program can read changed"
       end
       nil
     end
 
     private def observe_sources(program_filename : String, list_of_sources : Array(Program::RequireWithTimestamp)?) : Nil
-      unless list_of_sources
+      unless list_of_sources && list_of_sources.any? { |source| source.filename == program_filename }
         @unusable_reason ||= "the sources of macro program #{program_filename} have no recorded content hashes"
         return
       end
@@ -129,7 +199,12 @@ module Crystal
           @unusable_reason ||= "the source #{source.filename} of macro program #{program_filename} has no recorded content hash"
           next
         end
-        next if @fingerprint_by_filename.has_key?(source.filename)
+        if previous = @fingerprint_by_filename[source.filename]?
+          if previous.content_hash != content_hash || previous.byte_size != byte_size
+            @unusable_reason ||= "two macro programs observed different versions of #{source.filename}"
+          end
+          next
+        end
 
         @fingerprint_by_filename[source.filename] = FileFingerprint.new(
           filename: source.filename,
@@ -150,7 +225,6 @@ module Crystal
       if File.directory?(path)
         observe_folder(path, true, buffer)
       else
-        observe_file(path, buffer)
         observe_folder(File.dirname(path), false, buffer)
       end
     rescue ArgumentError
@@ -168,8 +242,11 @@ module Crystal
       return if @fingerprint_by_filename.has_key?(path)
       return if MacroProgramInputs.excluded?(path, @list_of_excluded_paths)
 
-      info = File.info?(path)
-      return unless info && info.file?
+      # A listed file that vanished or changed kind cannot be omitted.
+      unless File.info(path).file?
+        @unusable_reason ||= "a listed macro input changed kind: #{path}"
+        return
+      end
 
       @fingerprint_by_filename[path] = IncrementalCache.fingerprint(path, buffer)
     rescue IO::Error | ArgumentError
@@ -212,10 +289,10 @@ module Crystal
 
       walk = FolderWalk.new(recursive, list_of_excluded_paths)
       walk.run(folder, "")
-      return nil if walk.overflowed?
+      return nil if walk.incomplete?
 
       walk.list_of_entries.sort!
-      {IncrementalCache.content_hash(walk.list_of_entries.join('\n')), walk.list_of_files}
+      {IncrementalCache.content_hash(walk.list_of_entries.join('\0')), walk.list_of_files}
     rescue File::Error | ArgumentError
       nil
     end
@@ -226,7 +303,7 @@ module Crystal
     private class FolderWalk
       getter list_of_entries = [] of String
       getter list_of_files = [] of String
-      getter? overflowed = false
+      getter? incomplete = false
       @entry_count = 0
 
       def initialize(@recursive : Bool, @list_of_excluded_paths : Array(String))
@@ -234,11 +311,11 @@ module Crystal
 
       def run(folder : String, relative_folder : String) : Nil
         Dir.each_child(folder) do |name|
-          return if @overflowed
+          return if @incomplete
 
           @entry_count += 1
           if @entry_count > InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT
-            @overflowed = true
+            @incomplete = true
             return
           end
 
@@ -248,23 +325,30 @@ module Crystal
           relative_path = relative_folder.empty? ? name : File.join(relative_folder, name)
           entry_info = File.info?(path, follow_symlinks: false)
           if entry_info.nil?
-            # Removed while the folder was read: a listing taken again
-            # differs, which is what a change should do.
-            @list_of_entries << "gone #{relative_path}"
+            @incomplete = true
+            return
           elsif entry_info.directory?
-            next unless @recursive
-
             @list_of_entries << "folder #{relative_path}"
-            run(path, relative_path) unless InferReuse::ChangedFiles::SKIPPED_FOLDER_NAMES.includes?(name)
+            if @recursive && !InferReuse::ChangedFiles::SKIPPED_FOLDER_NAMES.includes?(name)
+              run(path, relative_path)
+            end
           elsif entry_info.file?
             @list_of_entries << "file #{relative_path}"
             @list_of_files << path
           elsif entry_info.symlink?
-            @list_of_entries << "link #{relative_path} -> #{File.readlink(path)}"
+            @list_of_entries << "link #{relative_path.bytesize}:#{relative_path}#{File.readlink(path)}"
             target_info = File.info?(path)
-            @list_of_files << path if target_info && target_info.file?
+            if target_info && target_info.file?
+              @list_of_files << path
+            else
+              # A cycle, a dangling link or an unwalked tree has no
+              # complete set of file fingerprints.
+              @incomplete = true
+              return
+            end
           else
-            @list_of_entries << "other #{relative_path}"
+            @incomplete = true
+            return
           end
         end
       end

@@ -595,8 +595,8 @@ module Crystal
 
     # Macro `read_file` / `read_file?` digests and `file_exists?` observations
     # recorded during the current incremental compilation.
-    @macro_read_files = {} of String => String?
-    @macro_file_checks = {} of String => Bool
+    getter macro_read_files = {} of String => String?
+    getter macro_file_checks = {} of String => Bool
 
     # Records the content hash and byte size of a source file parsed during
     # incremental compilation, and returns the content hash for `ParseCache`.
@@ -609,7 +609,7 @@ module Crystal
     # Records the content hash of a file read by a macro (`read_file` /
     # `read_file?`), or `nil` when `read_file?` found no readable file.
     def record_macro_read_file(filename : String, content : String?) : Nil
-      return unless @incremental
+      return unless @incremental || @records_source_digests
 
       expanded = File.expand_path(filename)
       return if @macro_read_files.has_key?(expanded)
@@ -619,7 +619,7 @@ module Crystal
 
     # Records the result of a macro `file_exists?` check.
     def record_macro_file_check(filename : String, exists : Bool) : Nil
-      return unless @incremental
+      return unless @incremental || @records_source_digests
 
       expanded = File.expand_path(filename)
       return if @macro_file_checks.has_key?(expanded)
@@ -740,12 +740,11 @@ module Crystal
 
       # Reset incremental state from previous compilation (watch mode)
       @compilation_skipped = false
-      @sources_checked_at_unix_ms = Time.utc.to_unix_ms
       @link_skipped = false
       @parsed_source_digests.clear
       @macro_read_files.clear
       @macro_file_checks.clear
-      if @incremental || program.infer_reuse_record
+      if @incremental || @records_source_digests || program.infer_reuse_record
         program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
       end
 
@@ -1632,7 +1631,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -2735,50 +2733,16 @@ module Crystal
       end
     end
 
-    @sources_checked_at_unix_ms : Int64?
-
     # Why the program can have changed though no file of the previous
     # compilation did, or `nil`: a glob require finds other files, a file a
     # macro read or checked reads otherwise, or an input of a program its
     # macros ran (`run`) has other content (see `MacroProgramInputs`).
     private def reason_unfingerprinted_inputs_changed(program : Program, cached_data : IncrementalCacheData) : String?
-      cached_data.glob_requires.try &.each do |glob_require|
-        list_of_found_filenames = begin
-          program.find_in_path(glob_require.filename, glob_require.relative_to)
-        rescue CrystalPath::NotFoundError
-          nil
-        end
-        unless list_of_found_filenames == glob_require.list_of_found_filenames
-          return "require \"#{glob_require.filename}\" in #{glob_require.relative_to} finds other files"
-        end
+      if cached_data.working_directory != Dir.current && (cached_data.macro_read_files || cached_data.macro_file_checks)
+        return "the working directory for macro reads changed"
       end
-
-      if macro_read_files = cached_data.macro_read_files
-        hash_buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
-        macro_read_files.each do |filename, expected_hash|
-          begin
-            if expected_hash.nil?
-              return "macro read_file? input #{filename} now exists" if File.exists?(filename)
-            else
-              info = File.info?(filename)
-              return "macro read_file input #{filename} is missing" unless info && info.file?
-              return "macro read_file input #{filename} changed" unless IncrementalCache.hash_file(filename, hash_buffer) == expected_hash
-            end
-          rescue ex : IO::Error
-            return "macro read_file input #{filename} could not be read: #{ex.message}"
-          end
-        end
-      end
-
-      if macro_file_checks = cached_data.macro_file_checks
-        macro_file_checks.each do |filename, existed|
-          exists = begin
-            File.exists?(filename)
-          rescue ex : IO::Error
-            return "macro file_exists? input #{filename} could not be checked: #{ex.message}"
-          end
-          return "macro file_exists? input #{filename} changed" unless exists == existed
-        end
+      if reason = MacroProgramInputs.reason_files_changed(program, cached_data.glob_requires, cached_data.macro_read_files, cached_data.macro_file_checks)
+        return reason
       end
 
       list_of_runs = cached_data.macro_program_runs
@@ -2799,7 +2763,7 @@ module Crystal
       unless macro_program_inputs
         return "the cache records no usable content hashes for the inputs of macro programs"
       end
-      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads)
+      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads, program)
     end
 
     private def print_compilation_skip_stats
@@ -2825,7 +2789,7 @@ module Crystal
       @last_isolated_body_only_count = 0
       return unless signature_tracking?
 
-      new_signatures, _ = extract_file_signatures(program)
+      new_signatures = extract_file_signatures(program)
       @last_file_signatures = new_signatures
 
       return if new_signatures.empty?
@@ -2882,50 +2846,48 @@ module Crystal
 
     # Extract FileTopLevelSignature for each required file by parsing it
     # and running the SignatureExtractor visitor.
-    private def extract_file_signatures(program) : {Hash(String, FileTopLevelSignature), Hash(String, String)}
+    private def extract_file_signatures(program) : Hash(String, FileTopLevelSignature)
       all_signatures = {} of String => FileTopLevelSignature
-      all_contents = {} of String => String
+      retained_sources = program.infer_reuse_record.try(&.text_by_filename)
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = IncrementalCache.content_hash(content)
-
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
-
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
-
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # Re-typed methods belong to the retained text. Even a later edit
+        # during code generation must leave their signatures unchanged.
+        content = retained_sources ? retained_sources[filename]? : File.read(filename)
+        next unless content
+        content_hash = IncrementalCache.content_hash(content)
+        next unless @parsed_source_digests[filename]?.try(&.[0]) == content_hash
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_sigs = extractor.build_signatures
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if sig = file_sigs[filename]?
+          all_signatures[filename] = sig
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue IO::Error | CodeError | InvalidByteSequenceError
+        # Best effort. The main compilation already succeeded.
+        next
       end
 
-      {all_signatures, all_contents}
+      all_signatures
     end
 
     private def save_incremental_cache(program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME)
@@ -2977,7 +2939,7 @@ module Crystal
       set_of_macro_program_runs = program.set_of_macro_program_runs
       macro_program_inputs = program.macro_program_inputs
       unless set_of_macro_program_runs.empty?
-        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads)
+        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads, program)
           macro_program_inputs = nil
         end
       end
@@ -2994,7 +2956,6 @@ module Crystal
         glob_requires: program.list_of_glob_requires.empty? ? nil : program.list_of_glob_requires,
         macro_program_runs: set_of_macro_program_runs.empty? ? nil : set_of_macro_program_runs.to_a,
         working_directory: Dir.current,
-        sources_checked_at_unix_ms: @sources_checked_at_unix_ms,
         build_shape_identity: build_shape_identity,
         macro_program_inputs: set_of_macro_program_runs.empty? ? nil : macro_program_inputs,
         macro_read_files: @macro_read_files.empty? ? nil : @macro_read_files.dup,
