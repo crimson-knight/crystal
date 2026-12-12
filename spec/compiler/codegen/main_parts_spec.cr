@@ -266,8 +266,24 @@ describe "Code gen: top-level code in parts" do
             end
           end
 
+          class SideEffect
+            @@x = 0
+
+            def self.set
+              @@x = 3
+            end
+
+            def self.x
+              @@x
+            end
+          end
+
           DYNAMIC = compute(1)
-          x = DYNAMIC &+ Holder.value
+          LITERAL_AFTER_EFFECT = begin
+            SideEffect.set
+            1 &+ 2
+          end
+          x = DYNAMIC &+ Holder.value &+ LITERAL_AFTER_EFFECT &+ SideEffect.x
           run do
           #{body}
           end
@@ -290,6 +306,7 @@ describe "Code gen: top-level code in parts" do
         {% end %}
 
         mod.functions["~DYNAMIC:const_init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
+        mod.functions["~LITERAL_AFTER_EFFECT:const_init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
         mod.functions["~Holder::value:init"].attributes.includes?(LLVM::Attribute::NoInline).should be_true
       end
     end
@@ -365,6 +382,18 @@ describe "Code gen: top-level code in parts" do
         disabled_result = semantic(build_threshold_source.call(2), inject_primitives: true)
         disabled_mod = disabled_result.program.codegen(disabled_result.node, single_module: true)[""].mod
         collect_part_names.call(disabled_mod).should be_empty
+      end
+    end
+
+    # Upper configuration boundaries: largest safe Int32 multiplication, one past it, and Int32::MAX.
+    largest_safe = Int32::MAX // Crystal::CodeGenVisitor::MainParts::SPLIT_FACTOR
+    [largest_safe, largest_safe + 1, Int32::MAX].each do |configured_nodes|
+      with_env("CRYSTAL_MAIN_PART_NODES", configured_nodes.to_s) do
+        with_env("CRYSTAL_MAIN_PARTS", nil) do
+          large_result = semantic(build_threshold_source.call(2), inject_primitives: true)
+          large_mod = large_result.program.codegen(large_result.node, single_module: true)[""].mod
+          collect_part_names.call(large_mod).should be_empty
+        end
       end
     end
   end

@@ -283,8 +283,8 @@ class Crystal::CodeGenVisitor
           statement.accept scan
           scan
         end
-        total = list_of_scans.sum(&.node_count)
-        return nil if total < part_node_count * SPLIT_FACTOR
+        total = list_of_scans.sum(0_i64, &.node_count.to_i64)
+        return nil if total < part_node_count.to_i64 * SPLIT_FACTOR
 
         plan = new
         current = nil.as(Group?)
@@ -316,7 +316,7 @@ class Crystal::CodeGenVisitor
       end
 
       private def self.ends_part?(head : IrSkip::Digest, statement_node_count : Int32, group_node_count : Int32, part_node_count : Int32) : Bool
-        return true if group_node_count >= part_node_count * MAXIMUM_FACTOR
+        return true if group_node_count.to_i64 >= part_node_count.to_i64 * MAXIMUM_FACTOR
         threshold = BOUNDARY_SCALE.to_u64 * statement_node_count // part_node_count
         head.first % BOUNDARY_SCALE < threshold
       end
