@@ -79,6 +79,203 @@ end
 
 describe Crystal::FrontendIncrementalSession do
   describe "#check" do
+    it "matches a cold check when a changed caller first reaches a changed callee in either order" do
+      with_tempfile("simultaneous-edits") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "app.cr")
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+        forced = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty", forces_full_recheck: true)
+
+        {false, true}.each do |reverse|
+          session = Crystal::FrontendIncrementalSession.new
+          caller = "def caller_428 : Int32\n  1\nend\n"
+          callee = "def callee_428 : Int32\n  2\nend\n"
+          initial = (reverse ? callee + caller : caller + callee) + "caller_428\n"
+          File.write(path, initial)
+          session.check(request).ok?.should be_true
+          edited = initial.sub("  1", "  callee_428").sub("  2", "  \"bad\"")
+          File.write(path, edited)
+          incremental = session.check(request)
+          cold = session.check(forced)
+          cold.status.should eq("error")
+          cold.list_of_diagnostics.last.message.should contain("must return Int32")
+          incremental.status.should eq(cold.status)
+          incremental.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+
+          File.write(path, initial)
+          session.check(request).ok?.should be_true
+          File.write(path, edited.sub("\"bad\"", "3"))
+          valid = session.check(request)
+          valid.mode.should eq("incremental_retype")
+          valid.ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          File.write(path, edited)
+          session.check(request).list_of_diagnostics.last.message.should contain("must return Int32")
+        end
+      end
+    end
+
+    it "detects a previously absent higher-priority require root outside the app" do
+      with_tempfile("absent-root") do |dir|
+        Dir.mkdir_p(dir)
+        root = File.realpath(dir)
+        app = File.join(root, "app")
+        preferred = File.join(root, "preferred")
+        fallback = File.join(root, "fallback")
+        Dir.mkdir_p(app)
+        Dir.mkdir_p(fallback)
+        path = File.join(app, "main.cr")
+        File.write(path, "require \"dep\"\nanswer\n")
+        File.write(File.join(fallback, "empty.cr"), "")
+        File.write(File.join(fallback, "dep.cr"), "def answer : Int32\n  1\nend\n")
+        past = Time.unix(1_600_000_000)
+        {app, fallback}.each { |directory| File.utime(past, past, directory) }
+
+        previous = ENV["CRYSTAL_PATH"]?
+        begin
+          ENV["CRYSTAL_PATH"] = "#{preferred}:#{fallback}"
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          Dir.mkdir_p(preferred)
+          File.write(File.join(preferred, "dep.cr"), "def answer : Int32\n  \"wrong\"\nend\n")
+          session.check(request).refusal_reason.should contain("resolves to different files")
+          cold = session.check(request)
+          cold.mode.should eq("cold_full")
+          cold.list_of_diagnostics.last.message.should contain("must return Int32")
+        ensure
+          ENV["CRYSTAL_PATH"] = previous
+        end
+      end
+    end
+
+    it "compares source bytes when a replacement preserves length, mode and mtime" do
+      with_tempfile("preserved-source") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        source = "def answer : Int32\n  123\nend\nanswer\n"
+        past = Time.unix(1_600_000_000)
+        File.write(path, source)
+        File.utime(past, past, path)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        File.write(path, source.sub("123", "\"x\""))
+        File.utime(past, past, path)
+        result = session.check(request)
+        cold = session.check(Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty", forces_full_recheck: true))
+        cold.list_of_diagnostics.last.message.should contain("must return Int32")
+        result.status.should eq(cold.status)
+        result.list_of_diagnostics.last.should eq(cold.list_of_diagnostics.last)
+      end
+    end
+
+    it "invalidates macro content with the original length and mtime" do
+      with_tempfile("preserved-template") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        template = File.join(dir, "view.ecr")
+        File.write(path, %({% raise "changed" unless read_file(#{template.to_json}) == "one" %}\n))
+        past = Time.unix(1_600_000_000)
+        File.write(template, "one")
+        File.utime(past, past, template)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        File.write(template, "two")
+        File.utime(past, past, template)
+        session.check(request).refusal_reason.should contain("macro-read file")
+        session.check(request).list_of_diagnostics.last.message.should contain("changed")
+      end
+    end
+
+    it "invalidates a target profile with the original length and mtime" do
+      with_tempfile("preserved-profile") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        profile = File.join(dir, "profile.json")
+        File.write(path, "1\n")
+        past = Time.unix(1_600_000_000)
+        text = %({"target":"aarch64-apple-darwin"})
+        File.write(profile, text)
+        File.utime(past, past, profile)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty", target_profile_path: profile)
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        File.write(profile, text.sub("}", "!"))
+        File.utime(past, past, profile)
+        session.check(request).refusal_reason.should eq("target profile content changed")
+        session.check(request).status.should eq("error")
+      end
+    end
+
+    it "keeps location history bounded across growing and shrinking bodies, errors and reset" do
+      with_tempfile("location-history") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        original = "def first_428 : Int32\n  1\nend\ndef second_428 : Int32\n  2\nend\nfirst_428\nsecond_428\n"
+        expanded = original.sub("  1", "  # extra line\n  3")
+        File.write(path, original)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+        session.check(request).ok?.should be_true
+        held = Crystal::Location.new(path, 4, 1)
+        before = Crystal::Location.tables
+        32.times do |index|
+          File.write(path, index.even? ? expanded : original)
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          held.line_number.should eq(4)
+          Crystal::Location.tables.first_index_by_file_index.size.should eq(before.first_index_by_file_index.size)
+        end
+        File.write(path, expanded)
+        session.check(request).ok?.should be_true
+        File.write(path, expanded.sub("  2", "  \"bad\""))
+        diagnostic = session.check(request).list_of_diagnostics.last
+        diagnostic.file.should eq(File.expand_path(path))
+        diagnostic.line.should eq(5)
+        session.reset
+        held.filename.should eq(path)
+        held.line_number.should eq(4)
+        after = Crystal::Location.tables
+        after.first_index_by_file_index.size.should eq(before.first_index_by_file_index.size)
+        after.list_of_files.size.should eq(before.list_of_files.size)
+        after.line_shift_by_file_index.size.should eq(before.line_shift_by_file_index.size)
+        File.write(path, original)
+        session.check(request).mode.should eq("cold_full")
+      end
+    end
+
+    it "replaces retained state on a forced JSON check and drops it on failure" do
+      with_tempfile("force-full") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        request = Crystal::FrontendCheckRequest.from_json(%({"entry_filename":#{path.to_json},"prelude":"empty"}))
+        forced = Crystal::FrontendCheckRequest.from_json(%({"entry_filename":#{path.to_json},"prelude":"empty","force_full":true}))
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(path, "1\n")
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        File.write(path, "def answer : Int32\n  1\nend\nanswer\n")
+        refreshed = session.check(forced)
+        refreshed.ok?.should be_true
+        refreshed.mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+        File.write(path, ")\n")
+        failed = session.check(forced)
+        failed.status.should eq("error")
+        failed.mode.should eq("cold_full")
+        failed.list_of_diagnostics.last.line.should eq(1)
+        File.write(path, "1\n")
+        session.check(request).mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
     it "runs a cold check, skips unchanged files, incrementally re-types method-body edits, and reports line-numbered diagnostics" do
       with_tempfile("incremental-session") do |dir|
         Dir.mkdir_p(File.join(dir, "controllers"))
