@@ -48,9 +48,9 @@ WASMTIME_SHA256="$(verified_frontend_pin wasmtime "$(command -v wasmtime)")"
 NODE_SHA256="$(verified_frontend_pin node "$(command -v node)")"
 export CRYSTAL_WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256
 
-# Keep LLVM partition and Binaryen working sets sequential. The reference
+# Bound the LLVM and Binaryen worker counts to two each. The reference
 # application and other compiler invocations keep their own defaults.
-export CRYSTAL_MEMORY_BUDGET=1600M BINARYEN_CORES=1 GC_FORCE_UNMAP_ON_GCOLLECT=1
+export CRYSTAL_MEMORY_BUDGET=1600M BINARYEN_CORES=2 GC_FORCE_UNMAP_ON_GCOLLECT=1
 prepare_frontend_host "$STAGE"
 
 echo "→ Building native LLVM-free frontend (.build/crystal-frontend) for $HOST_TRIPLE"
@@ -62,7 +62,7 @@ CRYSTAL_CONFIG_LLVM_VERSION="$LLVM_VER" \
 CRYSTAL_CONFIG_PATH="$ROOT/src" \
   ./.build/crystal build src/compiler/frontend_main.cr \
   -o .build/crystal-frontend \
-  -Dwithout_llvm --release --no-debug --threads 2 --error-on-warnings
+  -Dwithout_llvm --release --no-debug --threads 2 --release-partition-workers 2 --error-on-warnings
 
 COMMON_WASM_FLAGS=(
   --target wasm32-wasi
@@ -75,7 +75,7 @@ COMMON_WASM_FLAGS=(
   --no-debug
   --threads 2
   --release-units 16
-  --release-partition-workers 1
+  --release-partition-workers 2
   --stats
   --error-on-warnings
 )
