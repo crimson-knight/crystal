@@ -100,6 +100,13 @@ describe "crystal build --prebuilt-std" do
       larger.error.should contain("prebuilt std: kept utf8")
       expect_std_program(root, "wider")
 
+      # A tight budget can move simplification into a fresh process. The
+      # same live IR must retain its identity across that extra round trip.
+      bounded = std_build(root, "bounded", wider, options + ["--memory-budget", "256M"])
+      bounded.status.success?.should be_true, bounded.error
+      bounded.error.should contain("prebuilt std: kept utf8")
+      expect_std_program(root, "bounded")
+
       {"missing" => ["--prebuilt-std", bundle], "wrong" => ["--prebuilt-std", bundle, "--prebuilt-std-sha256", "0" * 64]}.each do |label, flags|
         rebuilt = std_build(root, label, program, flags)
         rebuilt.status.success?.should be_true, rebuilt.error

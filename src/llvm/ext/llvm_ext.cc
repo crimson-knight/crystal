@@ -1517,15 +1517,15 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
     });
   LLVMExtRecordPromotions(module, list_of_promotions);
 
-  // With LLVM 20 on Linux AArch64, different enclosing programs can
-  // leave different bitcode for byte-identical printed IR. Give only the
+  // On AArch64 the parent program and an intervening bitcode handoff
+  // can change the encoding of otherwise identical IR. Give only the
   // isolated units a context populated from their own live IR. The exact
   // resulting buffer goes to both the cache key and the optimizer.
   std::unique_ptr<LLVMContext> isolated_context;
   std::unique_ptr<Module> isolated;
   if (index >= plan.regular_parts) {
     const Triple target(module.getTargetTriple());
-    if (target.isOSLinux() && target.isAArch64()) {
+    if (target.isAArch64()) {
       std::string ir;
       raw_string_ostream stream(ir);
       module.print(stream, nullptr);
