@@ -545,6 +545,12 @@ describe "Code gen: top-level code in parts" do
     with_env("CRYSTAL_MAIN_PART_NODES", "50") do
       with_env("CRYSTAL_MAIN_PARTS", nil) do
         mod = codegen(<<-CRYSTAL, single_module: true)
+          class Object
+            def not_nil!
+              self
+            end
+          end
+
           def set_match(value : Int32) : Nil
             $~ = value
           end
@@ -561,7 +567,8 @@ describe "Code gen: top-level code in parts" do
             -> { barrier }
             acc
           end
-          $~?
+          v = $~
+          v ? v : 0
           CRYSTAL
         part_names = [] of String
         mod.functions.each do |func|
