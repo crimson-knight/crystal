@@ -187,6 +187,81 @@ private def constant_table_ir(entry_count : Int32) : String
     LLVM
 end
 
+private def part0_only_large_table_ir(entry_count : Int32) : String
+  entries = String.build do |io|
+    entry_count.times do |i|
+      io << "@entry_" << i << " = private constant i32 " << i << "\n"
+    end
+  end
+  elements = Array.new(entry_count) { |i| "ptr @entry_#{i}" }.join(", ")
+
+  <<-LLVM
+    #{entries}
+    @const_table = private constant [#{entry_count} x ptr] [#{elements}]
+
+    define i32 @aaa_root(ptr %slot, i64 %index) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 1
+      %c2 = mul i32 %c1, 3
+      %c3 = sub i32 %c2, 7
+      %c4 = xor i32 %c3, 11
+      %c5 = add i32 %c4, 13
+      %c6 = mul i32 %c5, 17
+      %elem_ptr = getelementptr inbounds [#{entry_count} x ptr], ptr @const_table, i64 0, i64 %index
+      %entry_ptr = load ptr, ptr %elem_ptr
+      %entry_val = load i32, ptr %entry_ptr
+      %out = add i32 %c6, %entry_val
+      ret i32 %out
+    }
+
+    define i32 @zzz_root(ptr %slot, i64 %index) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 2
+      %c2 = mul i32 %c1, 5
+      %c3 = sub i32 %c2, 9
+      %c4 = xor i32 %c3, 13
+      %c5 = add i32 %c4, 15
+      %c6 = mul i32 %c5, 19
+      %c7 = add i32 %c6, 21
+      %c8 = xor i32 %c7, 25
+      ret i32 %c8
+    }
+    LLVM
+end
+
+private def excluded_linkage_ir(global_defs : String, zzz_load_ir : String) : String
+  <<-LLVM
+    #{global_defs}
+    @plain_movable = internal global i32 5
+
+    define i32 @aaa_root(ptr %slot) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 1
+      %c2 = mul i32 %c1, 3
+      %c3 = sub i32 %c2, 7
+      %c4 = xor i32 %c3, 11
+      %c5 = add i32 %c4, 13
+      %c6 = mul i32 %c5, 17
+      ret i32 %c6
+    }
+
+    define i32 @zzz_root(ptr %slot) {
+      %value = load i32, ptr %slot
+      %c1 = add i32 %value, 2
+      %c2 = mul i32 %c1, 5
+      %c3 = sub i32 %c2, 9
+      %c4 = xor i32 %c3, 13
+      %c5 = add i32 %c4, 15
+      %c6 = mul i32 %c5, 19
+      %plain = load i32, ptr @plain_movable
+      #{zzz_load_ir}
+      %t = add i32 %c6, %plain
+      %out = add i32 %t, %loaded
+      ret i32 %out
+    }
+    LLVM
+end
+
 private def three_part_shared_globals_ir(*, include_extra_global : Bool = false) : String
   extra_decl = include_extra_global ? "@extra_shared_zero = global i32 33\n" : ""
   extra_load = include_extra_global ? "  %extra = load i32, ptr @extra_shared_zero\n  %with_extra = add i32 %sum, %extra\n" : ""
@@ -431,7 +506,8 @@ describe LLVM::Module do
       end
     end
 
-    it "copies constant tables up to 32 distinct global references, skips larger tables, keeps their sole-parent children with them, and balances shared globals off part 0" do
+    {% unless LibLLVM::IS_LT_170 %}
+      it "copies constant tables up to 32 distinct global references, skips larger tables, keeps their sole-parent children with them, and balances shared globals off part 0" do
       # Exact edge (32 distinct global references): copied as available_externally.
       edge_context = LLVM::Context.new
       edge_mod = parse_ir_module(edge_context, constant_table_ir(32))
@@ -475,6 +551,290 @@ describe LLVM::Module do
         large_plan.dispose
       end
     end
+
+      it "places a large constant table (>32 refs) used exclusively by part 0 into the last partition along with its sole-parent entries" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, part0_only_large_table_ir(33))
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the part-0-only 33-entry module was not split" unless plan
+        begin
+          first_part = load_part_ir(plan, 0)
+          second_part = load_part_ir(plan, 1)
+
+          first_part.should contain("define i32 @aaa_root(")
+          first_part.should contain("external hidden constant [33 x ptr]")
+          first_part.should_not contain("available_externally hidden constant [33 x ptr]")
+          first_part.should_not contain("@entry_0")
+
+          second_part.should contain("define i32 @zzz_root(")
+          second_part.should contain("hidden constant [33 x ptr]")
+          second_part.should contain("@entry_0 = private constant i32 0")
+          second_part.should contain("@entry_32 = private constant i32 32")
+        ensure
+          plan.dispose
+        end
+      end
+
+      describe "conservative eligibility predicate (excluded linkage kinds and COMDAT stay in part 0)" do
+        {
+          {"linkonce", "@target = linkonce global i32 11\n@holder = global ptr @target", "@target = linkonce global i32 11"},
+          {"linkonce_odr", "@target = linkonce_odr global i32 12\n@holder = global ptr @target", "@target = linkonce_odr global i32 12"},
+          {"weak", "@target = weak global i32 13\n@holder = global ptr @target", "@target = weak global i32 13"},
+          {"weak_odr", "@target = weak_odr global i32 14\n@holder = global ptr @target", "@target = weak_odr global i32 14"},
+          {"common", "@target = common global i32 0\n@holder = global ptr @target", "@target = common global i32 0"},
+          {"comdat", "$group = comdat any\n@target = global i32 16, comdat($group)\n@holder = global ptr @target", "@target = global i32 16, comdat($group)"},
+        }.each do |kind, global_defs, expected_part0_target|
+          it "keeps #{kind} globals and initializers referencing them in part 0 while moving plain globals to part 1" do
+            ir = excluded_linkage_ir(
+              global_defs,
+              "%holder_ptr = load ptr, ptr @holder\n  %loaded = load i32, ptr %holder_ptr"
+            )
+            context = LLVM::Context.new
+            mod = parse_ir_module(context, ir)
+            plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+              local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+            fail "the #{kind} module was not split" unless plan
+            begin
+              first_part = load_part_ir(plan, 0)
+              second_part = load_part_ir(plan, 1)
+
+              first_part.should contain(expected_part0_target)
+              first_part.should contain("@holder = global ptr @target")
+              first_part.should_not contain("@plain_movable")
+
+              second_part.should contain("@plain_movable = internal global i32 5")
+              second_part.should contain("@holder = external global ptr")
+              second_part.should_not contain("@holder = global")
+              second_part.should_not contain("@target")
+            ensure
+              plan.dispose
+            end
+          end
+        end
+
+        it "keeps appending globals in part 0" do
+          ir = excluded_linkage_ir(
+            "@pinned_used = private global i32 1\n@llvm.used = appending global [1 x ptr] [ptr @pinned_used], section \"llvm.metadata\"",
+            "%loaded = load i32, ptr @plain_movable"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the appending module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("@llvm.used = appending global")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should_not contain("@llvm.used")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps available_externally globals in part 0" do
+          ir = excluded_linkage_ir(
+            "@target = available_externally global i32 15",
+            "%loaded = load i32, ptr @target"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the available_externally module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("@target = available_externally global i32 15")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should contain("@target = external global i32")
+            second_part.should_not contain("@target = available_externally")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps initializers referencing extern_weak declarations in part 0" do
+          ir = excluded_linkage_ir(
+            "@ext_weak_sym = extern_weak global i32\n@holder = global ptr @ext_weak_sym",
+            "%holder_ptr = load ptr, ptr @holder\n  %loaded = ptrtoint ptr %holder_ptr to i32"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the extern_weak module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("@ext_weak_sym = extern_weak global i32")
+            first_part.should contain("@holder = global ptr @ext_weak_sym")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should contain("@holder = external global ptr")
+            second_part.should_not contain("@holder = global")
+            second_part.should_not contain("@ext_weak_sym")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps unnamed globals and initializers referencing them in part 0" do
+          ir = excluded_linkage_ir(
+            "@0 = private global i32 17\n@holder = global ptr @0",
+            "%holder_ptr = load ptr, ptr @holder\n  %loaded = load i32, ptr %holder_ptr"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the unnamed-global module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("@holder = global ptr")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should contain("@holder = external global ptr")
+            second_part.should_not contain("@holder = global")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps constant initializers touching a linkonce_odr or weak function in part 0 without available_externally import" do
+          ir = excluded_linkage_ir(
+            "define linkonce_odr i32 @fn_linkonce() {\n  ret i32 9\n}\n@holder = constant ptr @fn_linkonce",
+            "%fn_ptr = load ptr, ptr @holder\n  %loaded = call i32 %fn_ptr()"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the linkonce-function initializer module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("@holder = constant ptr @fn_linkonce")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should contain("@holder = external constant ptr")
+            second_part.should_not contain("available_externally")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps a directly referenced linkonce_odr global with no initializer referrer in part 0 (baseline placement)" do
+          ir = excluded_linkage_ir(
+            "@counter = linkonce_odr global i32 42",
+            "%loaded = load i32, ptr @counter"
+          )
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the direct linkonce_odr module was not split" unless plan
+          begin
+            first_part = load_part_ir(plan, 0)
+            second_part = load_part_ir(plan, 1)
+
+            first_part.should contain("define i32 @aaa_root(")
+            first_part.should contain("@counter = linkonce_odr global i32 42")
+            first_part.should_not contain("@plain_movable")
+
+            second_part.should contain("define i32 @zzz_root(")
+            second_part.should contain("@plain_movable = internal global i32 5")
+            second_part.should contain("@counter = external global i32")
+            second_part.should_not contain("@counter = linkonce_odr")
+          ensure
+            plan.dispose
+          end
+        end
+
+        it "keeps an initializer referencing conflicting discardable functions across partitions in part 0 (baseline placement)" do
+          ir = <<-LLVM
+            @plain_movable = internal global i32 5
+            @fn_table = global [2 x ptr] [ptr @mmm_linkonce, ptr @zzz_linkonce]
+
+            define i32 @aaa_root(ptr %slot) {
+            entry:
+              %a = load i32, ptr %slot
+              %b = add i32 %a, 1
+              %c = mul i32 %b, 3
+              %d = sub i32 %c, 7
+              %e = xor i32 %d, 11
+              %f = add i32 %e, 13
+              %g = mul i32 %f, 17
+              %h = add i32 %g, 19
+              store i32 %h, ptr %slot
+              ret i32 %h
+            }
+
+            define linkonce_odr i32 @mmm_linkonce(ptr %slot) {
+            entry:
+              %a = load i32, ptr %slot
+              %b = add i32 %a, 2
+              %c = mul i32 %b, 5
+              %d = sub i32 %c, 9
+              %e = xor i32 %d, 13
+              %f = add i32 %e, 15
+              %g = mul i32 %f, 19
+              %h = add i32 %g, 23
+              store i32 %h, ptr %slot
+              ret i32 %h
+            }
+
+            define linkonce_odr i32 @zzz_linkonce(ptr %slot) {
+            entry:
+              %a = load i32, ptr %slot
+              %b = add i32 %a, 4
+              %c = mul i32 %b, 7
+              store i32 %c, ptr %slot
+              ret i32 %c
+            }
+
+            define i32 @zzz_root(ptr %slot) {
+            entry:
+              %plain = load i32, ptr @plain_movable
+              %entry_ptr = load ptr, ptr @fn_table
+              %res = call i32 %entry_ptr(ptr %slot)
+              %sum = add i32 %plain, %res
+              ret i32 %sum
+            }
+            LLVM
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ir)
+          plan = mod.plan_partitions(3, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the conflicting discardable anchors module was not split" unless plan
+          begin
+            part0 = load_part_ir(plan, 0)
+            part1 = load_part_ir(plan, 1)
+            part2 = load_part_ir(plan, 2)
+
+            part0.should contain("define i32 @aaa_root(")
+            part0.should contain("@fn_table = global [2 x ptr] [ptr @mmm_linkonce, ptr @zzz_linkonce]")
+            part0.should_not contain("@plain_movable")
+
+            part1.should contain("define linkonce_odr i32 @mmm_linkonce(")
+            part1.should_not contain("@fn_table = global")
+            part1.should_not contain("@plain_movable")
+
+            part2.should contain("define linkonce_odr i32 @zzz_linkonce(")
+            part2.should contain("define i32 @zzz_root(")
+            part2.should contain("@plain_movable = internal global i32 5")
+            part2.should contain("@fn_table = external global [2 x ptr]")
+            part2.should_not contain("@fn_table = global")
+          ensure
+            plan.dispose
+          end
+        end
+      end
 
     it "distributes shared globals across non-zero partitions by deterministic name hash, keeps placement stable across unrelated edits, and resolves reverse-ordered sole-parent chains" do
       # Across 3 partitions (parts 0, 1, 2), FNV-1a places `@shared_gamma` in
@@ -749,5 +1109,16 @@ describe LLVM::Module do
       expect_raises(Exception, "BUG: release partition plan was disposed") { plan.part_bitcode(0) }
       expect_raises(Exception, "BUG: release partition plan was disposed") { plan.load_part(0) }
     end
+    {% else %}
+      it "returns nil on LLVM versions earlier than 17 without modifying the module" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, PARTITIONED_IR)
+        before = mod.to_s
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        plan.should be_nil
+        mod.to_s.should eq(before)
+      end
+    {% end %}
   end
 end
