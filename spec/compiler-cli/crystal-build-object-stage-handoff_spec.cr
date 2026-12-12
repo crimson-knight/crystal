@@ -267,4 +267,35 @@ describe "`crystal build` with the object stage handoff" do
       end
     end
   end
+
+  {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+    it "hands over a partitioned release build under a tight memory budget, cleans scratch bitcode, and reuses partitions" do
+      with_tempfile("handoff-release-partitions-cache") do |cache_dir|
+        with_temp_executable "handoff-release-partitions" do |output_path|
+          first_build = Process.capture_result(
+            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "400M", "--stats",
+            "-o", output_path, fixture_path("multi-type.cr"),
+            env: {"CRYSTAL_CACHE_DIR" => cache_dir}
+          ).should(be_success)
+
+          first_build.output.should contain(HANDOFF_STATS_LINE)
+          first_build.output.should contain("0/2 release partitions of _main kept their .o files")
+          list_of_cache_files(cache_dir, "*.handoff.bc").should be_empty
+          list_of_cache_files(cache_dir, "*.input.bc").should be_empty
+          list_of_cache_files(cache_dir, "*.spill.bc").should be_empty
+          list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
+          Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+
+          second_build = Process.capture_result(
+            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "400M", "--stats",
+            "-o", output_path, fixture_path("multi-type.cr"),
+            env: {"CRYSTAL_CACHE_DIR" => cache_dir}
+          ).should(be_success)
+
+          second_build.output.should contain("2/2 release partitions of _main kept their .o files")
+          Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+        end
+      end
+    end
+  {% end %}
 end

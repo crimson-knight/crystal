@@ -181,7 +181,26 @@ module Crystal
     property codegen_worker_memory_budget_bytes : Int64?
 
     # The memory budget this compilation was given (see `MemoryBudget`).
-    property memory_budget : MemoryBudget?
+    getter memory_budget : MemoryBudget?
+
+    # Whether `#memory_budget` comes from an explicit budget (`--memory-budget`,
+    # `CRYSTAL_MEMORY_BUDGET`, a system container/rlimit limit, or direct
+    # assignment on `Compiler`) rather than the implicit 4 GB default ceiling.
+    property? memory_budget_explicit = false
+
+    def memory_budget=(memory_budget : MemoryBudget?)
+      @memory_budget = memory_budget
+      @memory_budget_explicit = !memory_budget.nil?
+    end
+
+    # :nodoc:
+    property? release_partition_spill : Bool = ENV["CRYSTAL_RELEASE_PARTITION_SPILL"]? != "0"
+
+    # :nodoc:
+    property? release_page_return : Bool = ENV["CRYSTAL_RELEASE_PAGE_RETURN"]? != "0"
+
+    # :nodoc:
+    property? release_batched_simplify : Bool = ENV["CRYSTAL_RELEASE_BATCHED_SIMPLIFY"]? != "0"
 
     # The worker processes that built the object files of the last compilation.
     @last_codegen_worker_pool : CodegenWorkerPool?
@@ -1148,21 +1167,12 @@ module Crystal
       program.ir_skip = ir_skip_session
       @last_ir_skip_stats = ir_skip_session.try(&.stats)
 
-      uses_pre_simplify = is_single_module && @release_partitions && @optimization_mode.o3? &&
-                          @emit_targets.none? && !@cross_compile && !release_module_bitcode? && !ENV["DUMP"]? &&
-                          ENV["CRYSTAL_RAM_LEVER_PRE_SIMPLIFY"]? != "0"
-      pre_simplify_tm = uses_pre_simplify ? create_target_machine : nil
-      llvm_modules = begin
-        @progress_tracker.stage("Codegen (crystal)") do
-          GCTuning.with_ir_generation_divisor do
-            program.codegen node, debug: debug, frame_pointers: frame_pointers,
-              single_module: is_single_module, release_typed_bodies: !shares_typed_program_with_build_server?,
-              module_spill: module_spill, module_segment_instructions: @module_segment_instructions.to_i64,
-              pre_simplify_target_machine: pre_simplify_tm
-          end
+      llvm_modules = @progress_tracker.stage("Codegen (crystal)") do
+        GCTuning.with_ir_generation_divisor do
+          program.codegen node, debug: debug, frame_pointers: frame_pointers,
+            single_module: is_single_module, release_typed_bodies: !shares_typed_program_with_build_server?,
+            module_spill: module_spill, module_segment_instructions: @module_segment_instructions.to_i64
         end
-      ensure
-        pre_simplify_tm.try(&.dispose)
       end
       program.dispatch_prune = nil
       if @progress_tracker.stats?
@@ -1934,7 +1944,7 @@ module Crystal
     # allocates with `malloc`, and the allocator otherwise keeps most of what
     # a disposed context frees for later allocations.
     protected def return_free_malloc_memory_to_os : Nil
-      return if ENV["CRYSTAL_RAM_LEVER_PAGE_RETURN"]? == "0"
+      return unless release_page_return?
       CAllocator.return_free_memory
     end
 
@@ -1942,7 +1952,7 @@ module Crystal
     # generation) and free C allocator pages before a memory-heavy release
     # codegen step begins.
     protected def reclaim_pre_partition_memory : Nil
-      return if ENV["CRYSTAL_RAM_LEVER_PAGE_RETURN"]? == "0"
+      return unless release_page_return?
       return_free_memory_to_os unless shares_typed_program_with_build_server? || @infer_reuse_handoff
       return_free_malloc_memory_to_os
     end
@@ -3082,7 +3092,7 @@ module Crystal
       end
     end
 
-    RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 16_i64
+    RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 8_i64
 
     # :nodoc:
     property? force_release_partition_spill = false
@@ -3099,8 +3109,8 @@ module Crystal
     # active spilled worker holds its own live `LLVM::Context` (`HELD`) plus its
     # pass/emission working set (`WORKING`).
     def minimum_release_partition_ceiling_bytes(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int64
-      part_count = part_count.clamp(1..)
-      share_bytes = (bitcode_bytesize + part_count - 1) // part_count
+      part_count_i64 = part_count.clamp(1..).to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
       spilled_worker_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES +
                              share_bytes * (RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE + RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE)
       footprint_bytes + spilled_worker_bytes
@@ -3111,9 +3121,9 @@ module Crystal
     # active ceiling.
     def release_partitions_fit_in_memory?(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Bool
       return false if @force_release_partition_spill
-      part_count = part_count.clamp(1..)
-      share_bytes = (bitcode_bytesize + part_count - 1) // part_count
-      held_bytes = share_bytes * part_count * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      part_count_i64 = part_count.clamp(1..).to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
+      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
       working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
       limit_bytes = @memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
       limit_bytes - footprint_bytes - held_bytes >= working_bytes
@@ -3131,13 +3141,14 @@ module Crystal
     # frees its `LLVM::Context`, charging each active worker for both its own
     # context and its optimizer scratch (`spilled_worker_bytes`).
     #
-    # Raises `CompilerError` when an active `#memory_budget` ceiling is below
+    # Raises `CompilerError` when an explicit `#memory_budget` ceiling is below
     # `#minimum_release_partition_ceiling_bytes` (even one partition at a time
     # would exceed the ceiling).
     def release_partition_schedule(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : ReleasePartitionSchedule
       part_count = part_count.clamp(1..)
-      share_bytes = (bitcode_bytesize + part_count - 1) // part_count
-      held_bytes = share_bytes * part_count * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      part_count_i64 = part_count.to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
+      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
       working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
       spilled_worker_bytes = working_bytes + share_bytes * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
 
@@ -3155,13 +3166,13 @@ module Crystal
         most_at_a_time = Math.min(most_at_a_time, requested_workers.clamp(1..part_count))
       end
 
-      explicit_budget = @memory_budget
-      limit_bytes = explicit_budget.try(&.bytes)
+      active_budget = @memory_budget
+      limit_bytes = active_budget.try(&.bytes)
       limit_bytes ||= MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
 
       in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
       unless @force_release_partition_spill
-        if in_memory_room_bytes >= working_bytes || ENV["CRYSTAL_RAM_LEVER_SPILL"]? == "0"
+        if in_memory_room_bytes >= working_bytes || !release_partition_spill?
           workers = (in_memory_room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
           return ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: false)
         end
@@ -3169,13 +3180,13 @@ module Crystal
 
       spilled_room_bytes = limit_bytes - footprint_bytes
       if spilled_room_bytes < spilled_worker_bytes
-        if explicit_budget
-          megabyte = 1024_i64 * 1024
+        if active_budget && memory_budget_explicit?
+          megabyte = 1024_i64 * 1024_i64
           minimum_bytes = footprint_bytes + spilled_worker_bytes
-          minimum_mb = (minimum_bytes + megabyte - 1) // megabyte
+          minimum_mb = (minimum_bytes + megabyte - 1_i64) // megabyte
           ceiling_mb = limit_bytes // megabyte
           held_now_mb = footprint_bytes // megabyte
-          one_part_mb = (spilled_worker_bytes + megabyte - 1) // megabyte
+          one_part_mb = (spilled_worker_bytes + megabyte - 1_i64) // megabyte
           raise CompilerError.new(
             "memory ceiling #{ceiling_mb} MB (#{limit_bytes} B) is below the smallest possible release partition set " \
             "of #{minimum_mb} MB (#{minimum_bytes} B: #{held_now_mb} MB already resident + #{one_part_mb} MB for 1 partition)"
@@ -3184,11 +3195,11 @@ module Crystal
         return ReleasePartitionSchedule.new(1, spills_optimized_bitcode: true)
       end
 
-      # Reserve 1/16th of the ceiling when admitting multiple concurrent
-      # spilled workers so above-average partitions do not push peak RSS past
-      # the ceiling.
+      # Reserve 1/8th of the ceiling when admitting multiple concurrent
+      # spilled workers so above-average partitions and per-thread C allocator
+      # arenas do not push peak RSS past the ceiling.
       multi_worker_room_bytes = limit_bytes - (limit_bytes // RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR) - footprint_bytes
-      raw_workers = multi_worker_room_bytes >= 2 * spilled_worker_bytes ? (multi_worker_room_bytes // spilled_worker_bytes) : 1_i64
+      raw_workers = multi_worker_room_bytes >= 2_i64 * spilled_worker_bytes ? (multi_worker_room_bytes // spilled_worker_bytes) : 1_i64
       workers = raw_workers.clamp(1_i64, most_at_a_time.to_i64).to_i32
       ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: true)
     end
@@ -3206,8 +3217,13 @@ module Crystal
     # pile up across the whole module.
     protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
       {% if !LibLLVM::IS_LT_170 %}
-        if ENV["CRYSTAL_RAM_LEVER_PRE_SIMPLIFY"]? != "0"
-          llvm_mod.run_function_passes_in_batches(RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE, target_machine, 512)
+        if release_batched_simplify?
+          llvm_mod.run_function_passes_in_batches(
+            RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE,
+            target_machine,
+            512,
+            release_free_memory: release_page_return?
+          )
           return
         end
       {% end %}
@@ -4162,6 +4178,7 @@ module Crystal
       # local again and removes the ones it no longer uses itself, so the
       # program keeps about the functions of a whole-module build.
       private def compile_parts_and_island_to_objects(island_bitcode : LLVM::MemoryBuffer) : Nil
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
         {% if flag?(:without_mt) %}
           island = IslandModule.new(island_bitcode)
           begin
@@ -4172,6 +4189,7 @@ module Crystal
             emit_object island.llvm_mod, island_object_name
           ensure
             island.dispose
+            compiler.return_free_malloc_memory_to_os if compiler.memory_budget
           end
           compile_optimized_parts
         {% else %}
@@ -4195,6 +4213,7 @@ module Crystal
                 emit_object island.llvm_mod, island_object_name
               ensure
                 island.dispose
+                compiler.return_free_malloc_memory_to_os if compiler.memory_budget
               end
             rescue ex
               island_failure = ex
@@ -4238,15 +4257,28 @@ module Crystal
       # use) are the ones its object was built with keeps that object (see
       # `PartitionObjectRecord`); it takes part in the exchange of names with
       # the names it used when it was optimized.
-      # Simplifies and splits this unit's unoptimized module for a CLI build
-      # that can hand off to `ObjectStage`. When all partitions fit in memory
-      # alongside this process's front-end heap, compiles them directly in place
-      # and returns `nil`. Otherwise writes the unoptimized partition inputs to
-      # disk, disposes of the plan, and returns a `ReleasePartitionsJob` so
-      # `ObjectStage` can `exec` a fresh image (dropping the front-end GC heap
-      # and retained C allocator pages before Wave 1 begins).
+      # Prepares a CLI build's partitioned release unit for `ObjectStage`:
+      #
+      # 1. When Process 1 already holds more than 3/5ths of the ceiling after
+      #    IR generation (for example 3.15 GB on a 50-model app under the 4 GB
+      #    ceiling), streams the unoptimized module to disk and hands off
+      #    *before* function simplification and partition planning so the front
+      #    end's Boehm GC heap (~1.3-1.9 GB) is released first (credit: GPT 6.3
+      #    Astra).
+      # 2. Otherwise simplifies and plans partitions in place; if all
+      #    partitions fit in memory alongside Process 1's heap (as on small and
+      #    1-model apps), compiles them directly with zero `exec` overhead. If
+      #    they do not fit, writes the split partition inputs and hands off to
+      #    a fresh `ObjectStage` image before Wave 1 optimization.
       protected def prepare_release_partitions_for_handoff : ObjectStage::ReleasePartitionsJob?
         update_bitcode_cache unless compiler.straight_through?
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
+
+        limit_bytes = compiler.memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+        if GCTuning.process_memory_bytes > (limit_bytes // 5_i64) * 3_i64
+          return write_unoptimized_module_for_handoff
+        end
+
         plan, split_started_at = simplify_and_plan_partitions
         begin
           if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
@@ -4257,40 +4289,98 @@ module Crystal
             return nil
           end
 
-          list_of_input_filenames = Array(String).new(@part_count)
-          begin
-            @part_count.times do |index|
-              filename = File.join(@output_dir, "#{@name}.p#{index}of#{@part_count}.#{Process.pid}.input.bc")
-              ReleasePartitionScratch.track(filename)
-              buffer = plan.part_bitcode(index)
-              begin
-                File.write(filename, buffer.to_slice)
-              ensure
-                buffer.dispose
-              end
-              list_of_input_filenames << filename
-            end
-          rescue ex
-            list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
-            raise ex
+          write_partition_inputs_for_handoff(plan)
+        ensure
+          plan.dispose
+        end
+      end
+
+      # Runs inside `ObjectStage` after a pre-simplify handoff: simplifies and
+      # splits the unoptimized module in a fresh process that holds no front-end
+      # GC heap. When all partitions fit in memory here (or the C allocator
+      # retained <= 1/5th of the ceiling after disposing the whole-program
+      # context), compiles the partitions directly and returns `nil`. Otherwise
+      # writes the split `.input.bc` files and returns a `ReleasePartitionsJob`
+      # for a second `Process.exec` so retained C allocator slabs are dropped
+      # before Wave 1 begins.
+      protected def simplify_and_split_handed_off_module(job : ObjectStage::ReleasePartitionsJob) : ObjectStage::ReleasePartitionsJob?
+        plan, split_started_at = simplify_and_plan_partitions
+        begin
+          limit_bytes = compiler.memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+          if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes) ||
+             @partition_footprint_bytes <= limit_bytes // 5_i64
+            schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+            compile_partition_waves(schedule, split_started_at,
+              dispose_inputs: -> { plan.dispose },
+              load_input: ->(index : Int32) { plan.part_bitcode(index) })
+            return nil
           end
 
+          write_partition_inputs_for_handoff(plan)
+        ensure
+          plan.dispose
+        end
+      end
+
+      private def write_unoptimized_module_for_handoff : ObjectStage::ReleasePartitionsJob
+        raw_filename = File.join(@output_dir, "#{@name}.#{Process.pid}.handoff.bc")
+        ReleasePartitionScratch.track(raw_filename)
+        begin
+          unless llvm_mod.write_bitcode_to_file(raw_filename) == 0
+            raise CompilerError.new("Could not write release handoff bitcode '#{raw_filename}'")
+          end
+          release_partitioned_module
+          compiler.return_free_malloc_memory_to_os
           ObjectStage::ReleasePartitionsJob.new(
             part_count: @part_count,
             release_partition_workers: compiler.release_partition_workers,
             memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+            memory_budget_explicit: compiler.memory_budget_explicit?,
             bc_flags_changed: @bc_flags_changed,
             no_cache: compiler.no_cache?,
             incremental: compiler.incremental?,
             strips_private_symbols: compiler.codegen_target.linux?,
-            bitcode_bytesize: @partition_bitcode_bytesize,
-            simplification_seconds: @partition_simplification_seconds,
-            split_seconds: @partition_split_seconds,
-            list_of_input_filenames: list_of_input_filenames,
+            unoptimized_bitcode_filename: raw_filename,
           )
-        ensure
-          plan.dispose
+        rescue ex
+          ReleasePartitionScratch.delete(raw_filename)
+          raise ex
         end
+      end
+
+      private def write_partition_inputs_for_handoff(plan : LLVM::PartitionPlan) : ObjectStage::ReleasePartitionsJob
+        list_of_input_filenames = Array(String).new(@part_count)
+        begin
+          @part_count.times do |index|
+            filename = File.join(@output_dir, "#{@name}.p#{index}of#{@part_count}.#{Process.pid}.input.bc")
+            ReleasePartitionScratch.track(filename)
+            buffer = plan.part_bitcode(index)
+            begin
+              File.write(filename, buffer.to_slice)
+            ensure
+              buffer.dispose
+            end
+            list_of_input_filenames << filename
+          end
+        rescue ex
+          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+          raise ex
+        end
+
+        ObjectStage::ReleasePartitionsJob.new(
+          part_count: @part_count,
+          release_partition_workers: compiler.release_partition_workers,
+          memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+          memory_budget_explicit: compiler.memory_budget_explicit?,
+          bc_flags_changed: @bc_flags_changed,
+          no_cache: compiler.no_cache?,
+          incremental: compiler.incremental?,
+          strips_private_symbols: compiler.codegen_target.linux?,
+          bitcode_bytesize: @partition_bitcode_bytesize,
+          simplification_seconds: @partition_simplification_seconds,
+          split_seconds: @partition_split_seconds,
+          list_of_input_filenames: list_of_input_filenames,
+        )
       end
 
       # Compiles pre-split release partition inputs written by
@@ -4621,7 +4711,10 @@ module Crystal
           @list_of_recorded_promotion_names ||= mod.list_of_recorded_promotion_names
           filename = "#{@object_name}.#{Process.pid}.spill.bc"
           ReleasePartitionScratch.track(filename)
-          mod.write_bitcode_to_file(filename)
+          unless mod.write_bitcode_to_file(filename) == 0
+            ReleasePartitionScratch.delete(filename)
+            raise CompilerError.new("Could not write release partition spill bitcode '#{filename}'")
+          end
           @spilled_bitcode_filename = filename
           dispose
         end
@@ -4722,6 +4815,7 @@ module Crystal
       # handed over as bitcode and parsed into an LLVM context of its own,
       # because contexts cannot be shared across threads.
       private def optimize_and_compile_parts
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
         optimize_module llvm_mod
         compile_optimized_parts
       end
@@ -4787,6 +4881,7 @@ module Crystal
         ensure
           bitcode.dispose
           part_context.dispose
+          compiler.return_free_malloc_memory_to_os if compiler.memory_budget
         end
       end
 
@@ -4795,6 +4890,7 @@ module Crystal
         # emit (`--emit obj` from a fresh module) writes the whole module.
         return compile_parts_to_objects if @part_count > 1 && file_name == object_name
 
+        compiler.reclaim_pre_partition_memory if optimize && compiler.single_module? && compiler.memory_budget
         temporary_object_name = self.temporary_object_name
         target_machine = compiler.create_target_machine
         begin

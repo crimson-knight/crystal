@@ -68,21 +68,24 @@ module Crystal
         end
       end
 
-      # Pre-split release partition inputs handed across `Process.exec` when
-      # keeping all optimized partitions beside the front-end heap in the first
-      # compiler process would exceed the RAM ceiling.
+      # Release-partition compilation state handed across `Process.exec` when
+      # simplifying, splitting, or optimizing a single-module release build
+      # alongside the previous stage's heap and retained allocator pages would
+      # push resident memory past the RAM ceiling.
       record ReleasePartitionsJob,
         part_count : Int32,
         release_partition_workers : Int32?,
         memory_budget_bytes : Int64?,
+        memory_budget_explicit : Bool,
         bc_flags_changed : Bool,
         no_cache : Bool,
         incremental : Bool,
         strips_private_symbols : Bool,
-        bitcode_bytesize : Int64,
-        simplification_seconds : Float64,
-        split_seconds : Float64,
-        list_of_input_filenames : Array(String) do
+        unoptimized_bitcode_filename : String? = nil,
+        bitcode_bytesize : Int64 = 0_i64,
+        simplification_seconds : Float64 = 0.0,
+        split_seconds : Float64 = 0.0,
+        list_of_input_filenames : Array(String) = [] of String do
         include JSON::Serializable
       end
 
@@ -97,7 +100,7 @@ module Crystal
         getter list_of_jobs : Array(CodegenWorker::Job)
         getter thread_count : Int32
         getter memory_budget_bytes : Int64
-        getter release_partitions_job : ReleasePartitionsJob? = nil
+        property release_partitions_job : ReleasePartitionsJob? = nil
 
         # The link, run from `output_directory`, and what follows it.
         getter linker_name : String
@@ -264,13 +267,72 @@ module Crystal
         @compiler.no_cache = job.no_cache
         @compiler.incremental = job.incremental
         if budget_bytes = job.memory_budget_bytes
-          @compiler.memory_budget = MemoryBudget.new(budget_bytes)
+          MemoryBudget.new(budget_bytes).apply(@compiler, explicit: job.memory_budget_explicit)
         end
-        unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
-        unit.compile_handed_off_partitions(job)
+
+        unit = if raw_filename = job.unoptimized_bitcode_filename
+                 parsed_module = load_handed_off_unoptimized_module(raw_filename)
+                 candidate_unit = CompilationUnit.new(@compiler, Program.new, "", parsed_module, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+                 if split_job = candidate_unit.simplify_and_split_handed_off_module(job)
+                   hand_off_split_partitions(split_job)
+                   candidate_unit.compile_handed_off_partitions(split_job)
+                 end
+                 candidate_unit
+               else
+                 split_unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+                 split_unit.compile_handed_off_partitions(job)
+                 split_unit
+               end
+
         @kept_every_partition = unit.kept_every_partition?
         @handoff.list_of_unit_summaries[0] = unit.summary unless @handoff.list_of_unit_summaries.empty?
         @progress_tracker.stage_progress += 1
+      end
+
+      private def load_handed_off_unoptimized_module(raw_filename : String) : LLVM::Module
+        ReleasePartitionScratch.track(raw_filename)
+        raw_context = LLVM::Context.new
+        raw_buffer = begin
+          LLVM::MemoryBuffer.from_file(raw_filename)
+        rescue ex
+          raw_context.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+          raise ex
+        end
+        begin
+          LLVM::Module.parse(raw_buffer, raw_context)
+        rescue ex
+          raw_context.dispose
+          raise ex
+        ensure
+          raw_buffer.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+        end
+      end
+
+      # Replaces this process image a second time after simplifying and
+      # splitting a large module when the C allocator retains empty regions from
+      # the whole-program `LLVM::Context` (macOS `xzone malloc`). Returns only
+      # when `Process.exec` fails, in which case compilation continues here.
+      private def hand_off_split_partitions(split_job : ReleasePartitionsJob) : Nil
+        {% unless flag?(:win32) || flag?(:wasm32) %}
+          @handoff.release_partitions_job = split_job
+          handoff_filename = File.join(@handoff.output_directory, "object-stage-handoff.json")
+          File.write(handoff_filename, @handoff.to_json)
+          if build_lock = @build_lock
+            build_lock.close_on_exec = false
+          end
+          STDOUT.flush
+          STDERR.flush
+          begin
+            Process.exec(@handoff.worker_executable, [COMMAND, handoff_filename])
+          rescue IO::Error
+            if build_lock = @build_lock
+              build_lock.close_on_exec = true
+            end
+            File.delete?(handoff_filename)
+          end
+        {% end %}
       end
 
       # The executable is linked: the cache written before the handoff

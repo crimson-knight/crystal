@@ -238,6 +238,7 @@ module Crystal
     # remains below `#tight_heap_bytes`.
     def apply(compiler : Compiler, *, explicit : Bool = true) : Nil
       compiler.memory_budget = self
+      compiler.memory_budget_explicit = explicit
       if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
         compiler.resident_ir_megabytes = resident_ir_megabytes
       end

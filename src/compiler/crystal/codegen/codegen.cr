@@ -158,12 +158,10 @@ module Crystal
 
     def codegen(node, single_module = false, debug = Debug::Default,
                 frame_pointers = FramePointers::Auto, release_typed_bodies = false,
-                module_spill : ModuleSpill? = nil, module_segment_instructions : Int64 = 0_i64,
-                pre_simplify_target_machine : LLVM::TargetMachine? = nil)
+                module_spill : ModuleSpill? = nil, module_segment_instructions : Int64 = 0_i64)
       visitor = CodeGenVisitor.new self, node, single_module: single_module,
         debug: debug, frame_pointers: frame_pointers
       visitor.release_typed_bodies = release_typed_bodies
-      visitor.configure_pre_simplify(pre_simplify_target_machine) if pre_simplify_target_machine
       visitor.release_shared_bodies
       # `DUMP` prints every module when code generation finishes, so they
       # all stay in memory.
@@ -243,43 +241,6 @@ module Crystal
     # to the OS (`CRYSTAL_RELEASED_BODIES_PER_UNMAP` overrides it for
     # measuring; 0 turns these collections off).
     @released_bodies_per_unmap : Int32 = ENV["CRYSTAL_RELEASED_BODIES_PER_UNMAP"]?.try(&.to_i?) || RELEASED_BODIES_PER_UNMAP
-
-    # Optional target machine for incremental local SSA promotion (`sroa` +
-    # `mem2reg` + `simplifycfg`) on completed single-module functions during IR
-    # generation, keeping unoptimized `alloca`/`load`/`store` IR from piling up
-    # across tens of thousands of functions before partition splitting.
-    @pre_simplify_target_machine : LLVM::TargetMachine?
-    @list_of_pending_pre_simplify_functions = [] of LLVM::Function
-    @pre_simplified_batch_count = 0
-
-    PRE_SIMPLIFY_BATCH_FUNCTIONS       = 1024
-    PRE_SIMPLIFY_PIPELINE              = "lower-expect,simplifycfg,sroa<modify-cfg>,mem2reg,simplifycfg"
-    BUDGETED_RELEASED_BODIES_PER_UNMAP = 10_000
-
-    def configure_pre_simplify(target_machine : LLVM::TargetMachine) : Nil
-      @pre_simplify_target_machine = target_machine
-      unless ENV["CRYSTAL_RELEASED_BODIES_PER_UNMAP"]?
-        @released_bodies_per_unmap = BUDGETED_RELEASED_BODIES_PER_UNMAP
-      end
-    end
-
-    protected def flush_pending_pre_simplify_functions(*, force : Bool = false) : Nil
-      target_machine = @pre_simplify_target_machine
-      return unless target_machine
-      return if @list_of_pending_pre_simplify_functions.empty?
-      return if !force && @list_of_pending_pre_simplify_functions.size < PRE_SIMPLIFY_BATCH_FUNCTIONS
-
-      @pre_simplified_batch_count += 1
-      releases_free_memory = force || (@pre_simplified_batch_count % 4 == 0)
-      @main_module_info.mod.run_function_passes_in_batches(
-        PRE_SIMPLIFY_PIPELINE,
-        target_machine,
-        PRE_SIMPLIFY_BATCH_FUNCTIONS,
-        list_of_functions: @list_of_pending_pre_simplify_functions,
-        release_free_memory: releases_free_memory
-      )
-      @list_of_pending_pre_simplify_functions.clear
-    end
 
     # The groups of typed defs that share one function, or `nil` when sharing
     # is off (see `OwnerShapeSharing`).
@@ -711,7 +672,6 @@ module Crystal
       # A `fun` with a body that no Crystal code calls is generated only
       # here, and a deep chain in it defers functions like any other.
       generate_deferred_funs
-      flush_pending_pre_simplify_functions(force: true)
 
       finish_ir_skip
       generate_type_tables

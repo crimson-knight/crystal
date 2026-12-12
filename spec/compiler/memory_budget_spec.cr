@@ -96,15 +96,16 @@ describe Crystal::MemoryBudget do
     expected_multi_room = (in_memory_edge - 1) - ((in_memory_edge - 1) // Crystal::Compiler::RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR) - footprint_bytes
     below_in_memory.worker_count.should eq((expected_multi_room // spilled_worker_bytes).to_i32)
 
-    # Boundary for 2 spilled workers vs 1 spilled worker (with 1/16th ceiling skew reserve):
-    # Find exact limit L where L - L // 16 >= footprint_bytes + 2 * spilled_worker_bytes,
-    # while (L - 1) - (L - 1) // 16 < footprint_bytes + 2 * spilled_worker_bytes.
+    # Boundary for 2 spilled workers vs 1 spilled worker (with ceiling skew reserve):
+    # Find exact limit L where L - L // divisor >= footprint_bytes + 2 * spilled_worker_bytes,
+    # while (L - 1) - (L - 1) // divisor < footprint_bytes + 2 * spilled_worker_bytes.
+    divisor = Crystal::Compiler::RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR
     required_after_reserve = footprint_bytes + 2_i64 * spilled_worker_bytes
-    two_spilled_edge = (required_after_reserve // 15_i64) * 16_i64
-    while two_spilled_edge - (two_spilled_edge // 16_i64) < required_after_reserve
+    two_spilled_edge = (required_after_reserve // (divisor - 1_i64)) * divisor
+    while two_spilled_edge - (two_spilled_edge // divisor) < required_after_reserve
       two_spilled_edge += 1_i64
     end
-    while (two_spilled_edge - 1_i64) - ((two_spilled_edge - 1_i64) // 16_i64) >= required_after_reserve
+    while (two_spilled_edge - 1_i64) - ((two_spilled_edge - 1_i64) // divisor) >= required_after_reserve
       two_spilled_edge -= 1_i64
     end
 
@@ -125,13 +126,23 @@ describe Crystal::MemoryBudget do
     minimum_edge = compiler.minimum_release_partition_ceiling_bytes(8, bitcode_bytes, footprint_bytes)
     minimum_edge.should eq(footprint_bytes + spilled_worker_bytes)
 
-    # One step below the smallest possible partition set: refused with a clear message.
+    # One step below the smallest possible partition set: refused with a clear
+    # message for an explicit budget, while an implicit default ceiling falls
+    # back to 1 spilled worker.
     compiler.memory_budget = Crystal::MemoryBudget.new(minimum_edge - 1)
     error = expect_raises(Crystal::CompilerError, "below the smallest possible release partition set") do
       compiler.release_partition_worker_count(8, bitcode_bytes, footprint_bytes)
     end
     error.message.to_s.should contain("512 MB already resident")
     error.message.to_s.should contain("#{spilled_worker_bytes // megabyte} MB for 1 partition")
+
+    implicit_compiler = Crystal::Compiler.new
+    implicit_compiler.n_threads = 8
+    Crystal::MemoryBudget.new(minimum_edge - 1).apply(implicit_compiler, explicit: false)
+    implicit_compiler.memory_budget_explicit?.should be_false
+    implicit_schedule = implicit_compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes)
+    implicit_schedule.worker_count.should eq(1)
+    implicit_schedule.spills_optimized_bitcode?.should be_true
 
     # At the exact edge: accepted with 1 worker.
     compiler.memory_budget = Crystal::MemoryBudget.new(minimum_edge)
@@ -206,21 +217,34 @@ describe Crystal::MemoryBudget do
     end
 
     it "serializes ObjectStage::ReleasePartitionsJob cleanly across JSON handoff" do
-      job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
+      pre_simplify_job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
         part_count: 8,
         release_partition_workers: 2,
         memory_budget_bytes: 3_000_000_000_i64,
+        memory_budget_explicit: true,
         bc_flags_changed: false,
         no_cache: false,
         incremental: true,
         strips_private_symbols: false,
-        bitcode_bytesize: 136_000_000_i64,
+        unoptimized_bitcode_filename: "/tmp/_main.o3.1234.handoff.bc",
+      )
+      Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(pre_simplify_job.to_json).should eq(pre_simplify_job)
+
+      post_split_job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
+        part_count: 8,
+        release_partition_workers: 2,
+        memory_budget_bytes: 4_000_000_000_i64,
+        memory_budget_explicit: false,
+        bc_flags_changed: false,
+        no_cache: false,
+        incremental: true,
+        strips_private_symbols: false,
+        bitcode_bytesize: 148_897_792_i64,
         simplification_seconds: 1.25,
         split_seconds: 0.75,
         list_of_input_filenames: ["/tmp/p0.input.bc", "/tmp/p1.input.bc"],
       )
-      restored = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(job.to_json)
-      restored.should eq(job)
+      Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(post_split_job.to_json).should eq(post_split_job)
     end
 
     it "compiles a partitioned release program end-to-end when Wave 1 spills bitcode, and refuses an impossible ceiling" do
