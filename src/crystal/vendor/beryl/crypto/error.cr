@@ -53,6 +53,16 @@ module Crystal::Beryl::Crypto
   class TagSizeNotSupported < Error
   end
 
+  # Raised when a block cipher mode without padding is handed a message
+  # that is not a whole number of blocks (16 bytes for AES-CBC).
+  class MessageNotWholeBlocks < Error
+  end
+
+  # Raised when a message encrypted or decrypted in parts is given another
+  # part, or ended again, after its `final`.
+  class StreamEnded < Error
+  end
+
   # Raised when an authenticated cipher is used after `wipe`: its key is
   # gone, and a zeroed key must never seal or open a message.
   class KeyWiped < Error

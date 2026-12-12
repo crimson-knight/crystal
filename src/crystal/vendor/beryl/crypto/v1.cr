@@ -2,8 +2,11 @@ require "./v1/secure_hash_with_224_bit_digest"
 require "./v1/secure_hash_with_256_bit_digest"
 require "./v1/secure_hash_with_384_bit_digest"
 require "./v1/secure_hash_with_512_bit_digest"
+require "./v1/secure_hash_with_512_bit_state_and_224_bit_digest"
 require "./v1/secure_hash_with_512_bit_state_and_256_bit_digest"
+require "./v1/secure_hash3_with_224_bit_digest"
 require "./v1/secure_hash3_with_256_bit_digest"
+require "./v1/secure_hash3_with_384_bit_digest"
 require "./v1/secure_hash3_with_512_bit_digest"
 require "./v1/extendable_output_function_with_128_bit_security"
 require "./v1/extendable_output_function_with_256_bit_security"
@@ -32,8 +35,11 @@ require "./v1/module_lattice_digital_signature_87"
 # | `SHA256` | `SecureHashWith256BitDigest` | FIPS 180-4 |
 # | `SHA384` | `SecureHashWith384BitDigest` | FIPS 180-4 |
 # | `SHA512` | `SecureHashWith512BitDigest` | FIPS 180-4 |
+# | `SHA512_224` | `SecureHashWith512BitStateAnd224BitDigest` | FIPS 180-4 |
 # | `SHA512_256` | `SecureHashWith512BitStateAnd256BitDigest` | FIPS 180-4 |
+# | `SHA3_224` | `SecureHash3With224BitDigest` | FIPS 202 |
 # | `SHA3_256` | `SecureHash3With256BitDigest` | FIPS 202 |
+# | `SHA3_384` | `SecureHash3With384BitDigest` | FIPS 202 |
 # | `SHA3_512` | `SecureHash3With512BitDigest` | FIPS 202 |
 # | `SHAKE128` | `ExtendableOutputFunctionWith128BitSecurity` | FIPS 202 |
 # | `SHAKE256` | `ExtendableOutputFunctionWith256BitSecurity` | FIPS 202 |

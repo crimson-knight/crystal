@@ -467,7 +467,7 @@ module Crystal::Beryl::TLS
       server_name = client_hello.extension(ExtensionType::ServerName).try { |contents| ExtensionCodec.decode_server_name(contents) }
       record_size_limit = client_hello.extension(ExtensionType::RecordSizeLimit).try { |contents| ExtensionCodec.decode_record_size_limit(contents) }
       if limit = record_size_limit
-        @record_layer.largest_outgoing_fragment_bytesize = Math.min(RecordLayer::LARGEST_FRAGMENT_BYTESIZE, limit - 1)
+        @record_layer.largest_outgoing_fragment_bytesize = RecordLayer.largest_fragment_bytesize_within(limit)
       end
       Selection.new(cipher_suite, group, share, alpn_protocol, server_name, record_size_limit)
     end

@@ -9,7 +9,7 @@
   one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.2:
   the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
   gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
-  regenerated from Beryl v0.2.10. `scripts/vendor_crystal_mica.cr` and
+  regenerated from Beryl v0.2.11. `scripts/vendor_crystal_mica.cr` and
   `scripts/vendor_beryl.rb` take a tag, stop unless it is the pinned tag
   object, resolves to the pinned commit and tree, and its release tarball
   (`git archive --format=tar.gz --prefix=NAME-VERSION/`) has the pinned

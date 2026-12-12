@@ -108,7 +108,7 @@ class Crystal::Command
                                            Process.executable_path
                                          end
 
-    compiler.compile sources, output_filename
+    compiler.build sources, output_filename
     report_warnings
     execute output_filename, options, error_on_exit: warnings_fail_on_exit?
   end

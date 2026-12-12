@@ -425,11 +425,23 @@ module Crystal::Beryl::TLS
       # Checked under the lock, so a writer that waited on it while
       # `close_write` sent close_notify sends nothing after it.
       check_write_open
-      if @is_key_update_owed || is_key_worn_out?(slice.size)
-        with_alert_on_failure { send_key_update(outcome, KeyUpdateRequest::UpdateNotRequested) }
-        @is_key_update_owed = false
+      # A slice longer than the records the sending key has left is sealed
+      # in parts, with a KeyUpdate between them (RFC 9846 §5.5).
+      offset = 0
+      loop do
+        record_count_left = record_count_left_under_key
+        if @is_key_update_owed || record_count_left == 0
+          with_alert_on_failure { send_key_update(outcome, KeyUpdateRequest::UpdateNotRequested) }
+          @is_key_update_owed = false
+          record_count_left = record_count_left_under_key
+        end
+        remaining_bytesize = slice.size - offset
+        largest_part_bytesize = Math.min(record_count_left, Int32::MAX.to_u64).to_i64 * @record_layer.largest_outgoing_fragment_bytesize
+        part = slice[offset, Math.min(remaining_bytesize.to_i64, largest_part_bytesize).to_i]
+        with_alert_on_failure { @record_layer.write_application_data(part) }
+        offset += part.size
+        break if offset >= slice.size
       end
-      with_alert_on_failure { @record_layer.write_application_data(slice) }
     end
 
     def unbuffered_flush : Nil
@@ -488,7 +500,7 @@ module Crystal::Beryl::TLS
         # The flight and the ClientHello are sent and read: an idle connection
         # keeps no buffer sized for them.
         @record_layer.release_idle_buffers
-        @record_layer.largest_outgoing_fragment_bytesize = Math.min(RecordLayer::LARGEST_FRAGMENT_BYTESIZE, (outcome.peer_record_size_limit || 16_385) - 1)
+        @record_layer.largest_outgoing_fragment_bytesize = RecordLayer.largest_fragment_bytesize_within(outcome.peer_record_size_limit)
         # Both ends sent record_size_limit, so this end's own limit now holds
         # for what it reads (RFC 8449 §4).
         if outcome.peer_record_size_limit
@@ -577,14 +589,15 @@ module Crystal::Beryl::TLS
       @record_layer.write_protection = protection
     end
 
-    # Whether the sending key would seal more records than
-    # `Limits#largest_record_count_per_key` allows were *bytesize* bytes
-    # written under it (RFC 9846 §5.5).
-    private def is_key_worn_out?(bytesize : Int32) : Bool
+    # How many more records the sending key may seal before
+    # `Limits#largest_record_count_per_key` is reached (RFC 9846 §5.5). The
+    # KeyUpdate that retires the key is the one record sealed past it.
+    private def record_count_left_under_key : UInt64
       protection = @record_layer.write_protection
-      return false unless protection
-      record_count = bytesize // @record_layer.largest_outgoing_fragment_bytesize + 1
-      protection.sequence_number + record_count > @limits.largest_record_count_per_key
+      return @limits.largest_record_count_per_key unless protection
+      sequence_number = protection.sequence_number
+      return 0_u64 if sequence_number >= @limits.largest_record_count_per_key
+      @limits.largest_record_count_per_key - sequence_number
     end
 
     # Wipes the traffic secrets, the exporter and resumption master
