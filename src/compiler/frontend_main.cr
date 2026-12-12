@@ -79,11 +79,15 @@ module Crystal
     # never compiled into the native compiler, so native builds are unaffected.
     MAX_AST_DEPTH = FrontendAstDepth::MAX_AST_DEPTH
 
+    # Validates that *root* does not exceed `MAX_AST_DEPTH` levels, raising
+    # `SyntaxException` against *filename* when it does.
     def self.check_ast_depth(root : ASTNode, filename : String) : Nil
       FrontendAstDepth.check(root, filename)
     end
 
-    def self.run(args = ARGV) : Nil
+    # Parses CLI arguments from *args*, runs the LLVM-free front-end semantic
+    # check, and writes text or JSON diagnostics.
+    def self.run(args : Array(String) = ARGV) : Nil
       target = nil
       prelude = "prelude"
       error_format = "text"
@@ -92,7 +96,7 @@ module Crystal
       defines = [] of String
       filenames = [] of String
       profile_path = nil
-      memory_limit = nil
+      memory_limit : Int64? = nil
       record_profile_path = nil
       excluded_warning_paths = [] of String
 
@@ -105,8 +109,19 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
-        opts.on("--exclude-warnings PATH", "Exclude warnings from path (default: lib)") { |path| excluded_warning_paths << path }
-        opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit = bytes.to_u64 }
+        opts.on("--exclude-warnings PATH", "Exclude warnings from path (replaces default lib/ exclusion)") { |path| excluded_warning_paths << path }
+        opts.on("--memory-limit BYTES", "Most GC heap the check may use (0..#{FrontendMemoryLimit::MAX_BYTES}); past it, exit 3") do |bytes|
+          parsed_limit = bytes.to_i64?
+          if parsed_limit.nil?
+            STDERR.puts "Error: memory_limit_bytes must be between #{FrontendMemoryLimit::MIN_BYTES} and #{FrontendMemoryLimit::MAX_BYTES}, got #{bytes}"
+            exit 1
+          end
+          if limit_error = FrontendMemoryLimit.validation_error(parsed_limit)
+            STDERR.puts "Error: #{limit_error}"
+            exit 1
+          end
+          memory_limit = parsed_limit
+        end
         opts.on("--stats", "Print elapsed time of each phase") { stats = true }
         opts.on("--version", "Show version") do
           puts Config.description
@@ -160,7 +175,26 @@ module Crystal
       end
     end
 
-    def self.analyze(filename, source_code, target, prelude, error_format, color, stats, defines = [] of String, profile : FrontendTargetProfile? = nil, record_profile_path : String? = nil, excluded_warning_paths : Array(String) = [] of String) : Nil
+    # Parses, normalizes, and type-checks *source_code* at *filename* without
+    # code generation.
+    #
+    # By default (`excluded_warning_paths.empty?`), warnings under `lib/`
+    # (including `/lib` entries on `CRYSTAL_PATH`) are excluded to match
+    # `Crystal::Command`; supplying one or more *excluded_warning_paths*
+    # replaces that default with the caller's explicit path exclusions.
+    def self.analyze(
+      filename : String,
+      source_code : String,
+      target : String?,
+      prelude : String,
+      error_format : String,
+      color : Bool,
+      stats : Bool,
+      defines : Array(String) = [] of String,
+      profile : FrontendTargetProfile? = nil,
+      record_profile_path : String? = nil,
+      excluded_warning_paths : Array(String) = [] of String,
+    ) : Nil
       progress_tracker = ProgressTracker.new
       progress_tracker.stats = stats
 

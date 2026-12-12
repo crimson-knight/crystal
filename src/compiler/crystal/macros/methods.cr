@@ -264,85 +264,87 @@ module Crystal
         end
       end
 
-      {% if flag?(:without_llvm) || flag?(:wasm32) %}
+      if ({% if flag?(:without_llvm) || flag?(:wasm32) %}true{% else %}@program.enforce_frontend_ast_depth?{% end %})
         if answer = resolve_shards_version_from_manifest(cmd)
           @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, answer)
           return @last = MacroId.new(answer)
         end
-      {% end %}
+      end
 
       run_macro_system_command(node, cmd)
     end
 
-    {% if flag?(:without_llvm) || flag?(:wasm32) %}
-      # Resolves `shards version [DIR]` directly from the nearest `shard.yml`
-      # in the virtual or local file system so shards invoking `shards version`
-      # at macro time (for example Grant) type-check on WASI regardless of mount
-      # path and without spawning a subprocess.
-      private def resolve_shards_version_from_manifest(cmd : String) : String?
-        stripped = cmd.strip
-        raw_dir = if stripped == "shards version"
-                    Dir.current
-                  elsif stripped.starts_with?("shards version ")
-                    extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
-                  end
-        return nil unless raw_dir
+    # Resolves `shards version [DIR]` directly from the nearest `shard.yml`
+    # in the virtual or local file system so shards invoking `shards version`
+    # at macro time (for example Grant) type-check on WASI and in
+    # `FrontendIncrementalSession` without spawning a subprocess.
+    private def resolve_shards_version_from_manifest(cmd : String) : String?
+      stripped = cmd.strip
+      raw_dir = if stripped == "shards version"
+                  Dir.current
+                elsif stripped.starts_with?("shards version ")
+                  extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
+                end
+      return nil unless raw_dir
 
-        current_dir = File.expand_path(raw_dir)
-        loop do
-          manifest_path = File.join(current_dir, "shard.yml")
-          if File.file?(manifest_path)
-            content = File.read(manifest_path)
-            @program.infer_reuse_record.try &.add_file_read(manifest_path, content)
-            version = parse_top_level_shard_version(content)
-            return version ? "#{version}\n" : nil
-          end
-          parent_dir = File.dirname(current_dir)
-          break if parent_dir == current_dir
-          current_dir = parent_dir
+      current_dir = File.expand_path(raw_dir)
+      loop do
+        manifest_path = File.join(current_dir, "shard.yml")
+        if File.file?(manifest_path)
+          content = File.read(manifest_path)
+          @program.infer_reuse_record.try &.add_file_check(manifest_path, true)
+          @program.infer_reuse_record.try &.add_file_read(manifest_path, content)
+          version = parse_top_level_shard_version(content)
+          return version ? "#{version}\n" : nil
+        else
+          @program.infer_reuse_record.try &.add_file_check(manifest_path, File.exists?(manifest_path))
+          @program.infer_reuse_record.try &.add_file_read(manifest_path, nil)
         end
-        nil
-      rescue IO::Error
-        nil
+        parent_dir = File.dirname(current_dir)
+        break if parent_dir == current_dir
+        current_dir = parent_dir
+      end
+      nil
+    rescue IO::Error
+      nil
+    end
+
+    private def extract_single_shards_path(argument : String) : String?
+      return nil if argument.empty?
+      return nil if argument.each_char.any?(&.in?(';', '|', '&', '$', '`', '<', '>', '\n', '\r'))
+
+      if (argument.starts_with?('"') && argument.ends_with?('"')) ||
+         (argument.starts_with?('\'') && argument.ends_with?('\''))
+        return nil if argument.bytesize < 2
+        unquoted = argument.byte_slice(1, argument.bytesize - 2)
+        return nil if unquoted.includes?('"') || unquoted.includes?('\'')
+        return unquoted.empty? ? nil : unquoted
       end
 
-      private def extract_single_shards_path(argument : String) : String?
-        return nil if argument.empty?
-        return nil if argument.each_char.any?(&.in?(';', '|', '&', '$', '`', '<', '>', '\n', '\r'))
+      return nil if argument.starts_with?('-') || argument.each_char.any?(&.ascii_whitespace?)
+      argument
+    end
 
-        if (argument.starts_with?('"') && argument.ends_with?('"')) ||
-           (argument.starts_with?('\'') && argument.ends_with?('\''))
-          return nil if argument.bytesize < 2
-          unquoted = argument.byte_slice(1, argument.bytesize - 2)
-          return nil if unquoted.includes?('"') || unquoted.includes?('\'')
-          return unquoted.empty? ? nil : unquoted
-        end
+    private def parse_top_level_shard_version(manifest_content : String) : String?
+      manifest_content.each_line do |line|
+        next unless line.starts_with?("version:")
 
-        return nil if argument.starts_with?('-') || argument.each_char.any?(&.ascii_whitespace?)
-        argument
+        raw_value = line.byte_slice("version:".bytesize).strip
+        next if raw_value.empty?
+
+        value = if raw_value.starts_with?('"')
+                  closing = raw_value.index('"', 1)
+                  closing ? raw_value[1...closing] : nil
+                elsif raw_value.starts_with?('\'')
+                  closing = raw_value.index('\'', 1)
+                  closing ? raw_value[1...closing] : nil
+                else
+                  raw_value.split(/[ \t#]/, 2).first
+                end
+        return value if value && !value.empty?
       end
-
-      private def parse_top_level_shard_version(manifest_content : String) : String?
-        manifest_content.each_line do |line|
-          next unless line.starts_with?("version:")
-
-          raw_value = line.byte_slice("version:".bytesize).strip
-          next if raw_value.empty?
-
-          value = if raw_value.starts_with?('"')
-                    closing = raw_value.index('"', 1)
-                    closing ? raw_value[1...closing] : nil
-                  elsif raw_value.starts_with?('\'')
-                    closing = raw_value.index('\'', 1)
-                    closing ? raw_value[1...closing] : nil
-                  else
-                    raw_value.split(/[ \t#]/, 2).first
-                  end
-          return value if value && !value.empty?
-        end
-        nil
-      end
-    {% end %}
+      nil
+    end
 
     {% if flag?(:wasm32) %}
       # WASI has no subprocesses: macro `system`/backticks cannot work.

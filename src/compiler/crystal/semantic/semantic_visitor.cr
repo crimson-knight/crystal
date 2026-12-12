@@ -95,6 +95,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     if pre_parsed = @program.pre_parsed_files.try(&.[filename]?)
       begin
         parsed_nodes = pre_parsed.clone # MUST clone - semantic mutates AST
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         parsed_nodes.accept self
         return FileNode.new(parsed_nodes, filename)
@@ -113,6 +114,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
       if cached_ast = parse_cache.get(filename, content_hash)
         begin
+          FrontendAstDepth.check(cached_ast, filename) if @program.enforce_frontend_ast_depth?
           parsed_nodes = @program.normalize(cached_ast, inside_exp: inside_exp?)
           # We must type the node immediately, in case a file requires another
           # *before* one of the files in `filenames`
@@ -131,6 +133,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       parser.wants_doc = @program.wants_doc?
       begin
         parsed_nodes = parser.parse
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parse_cache.store(filename, content_hash, parsed_nodes.clone)
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         # We must type the node immediately, in case a file requires another
@@ -155,6 +158,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       parser.def_body_recorder = lazy_recorder
       begin
         parsed_nodes = parser.parse
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         lazy_recorder.try &.attach_sources
         # We must type the node immediately, in case a file requires another

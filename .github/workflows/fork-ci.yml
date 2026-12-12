@@ -97,6 +97,8 @@ env:
     spec/compiler/machine_cores_spec.cr
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler-cli/crystal-frontend_spec.cr
+    spec/compiler/frontend/*_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
     spec/compiler/infer_reuse/*_spec.cr
@@ -443,6 +445,8 @@ jobs:
       BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
       WASM_LIBS_VERSION: 0.0.3
       WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      NODE_VERSION: 24.24.0
+      NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
       WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
     defaults:
       run:
@@ -479,9 +483,15 @@ jobs:
           curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
           echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
           tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+
+          curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
+          echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -
+          tar -xJf node.tar.xz "node-v${NODE_VERSION}-linux-x64/bin/node"
+          install -m 755 "node-v${NODE_VERSION}-linux-x64/bin/node" "$GITHUB_WORKSPACE/.ci/tools/bin/node"
           rm -rf "$RUNNER_TEMP/downloads"
 
           "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+          "$GITHUB_WORKSPACE/.ci/tools/bin/node" --version
 
       - name: Prepare the build image
         run: |
@@ -545,6 +555,15 @@ jobs:
         run: |
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -o .build/wasm32_boundary_spec spec/compiler-cli/wasm32-boundary_spec.cr'
           "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_boundary_spec --verbose < /dev/null'
+
+      - name: Build and test the wasm32 frontend command, reactor, WASI filesystem, and asset packer
+        timeout-minutes: 30
+        run: |
+          WASM_LD_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-ld)" | cut -d' ' -f1)"
+          WASM_OPT_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-opt)" | cut -d' ' -f1)"
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi CRYSTAL_CONFIG_LLVM_VERSION=\"\$(llvm-config --version)\" CRYSTAL_CONFIG_PATH=/stdlib CRYSTAL_WASM_LD_SHA256=$WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256=$WASM_OPT_SHA256 bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm $WASM32_FLAGS -Dwithout_llvm -Dfrontend_no_fibers --release --no-debug"
+          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi CRYSTAL_CONFIG_LLVM_VERSION=\"\$(llvm-config --version)\" CRYSTAL_CONFIG_PATH=/stdlib CRYSTAL_WASM_LD_SHA256=$WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256=$WASM_OPT_SHA256 bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm $WASM32_FLAGS -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --no-debug"
+          .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs spec/wasm32/crystal_wasi_fs_spec.mjs spec/wasm32/frontend_reactor_spec.mjs
 
   llvm15-simd:
     # Before LLVM 19 the SIMD float min and max lower to compares and selects

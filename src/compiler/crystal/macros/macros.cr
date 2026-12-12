@@ -94,6 +94,7 @@ class Crystal::Program
     parser.type_nest = 1 if inside_type
     parser.wants_doc = @program.wants_doc?
     generated_node = yield parser
+    FrontendAstDepth.check(generated_node, virtual_file.to_s) if @program.enforce_frontend_ast_depth?
     normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
     lazy_recorder.try &.attach_sources
     normalized_node
@@ -128,11 +129,10 @@ class Crystal::Program
   {% if flag?(:without_llvm) %}
     record MacroRunResult, stdout : String, stderr : String, status : InProcessMacroStatus
 
-    # In a front-end-only (`-Dwithout_llvm`) build there is no LLVM backend
-    # (and on WASI, no subprocess execution). Handle stdlib `ecr/process.cr`
-    # directly in-process via `ECR.process_file`, which is pure Crystal and
-    # unlocks Amber V2 / ECR view type-checking in the browser.
-    def macro_run(filename, args) : MacroRunResult
+    # Executes supported stdlib macro helpers (`ecr/process.cr`) in-process in
+    # LLVM-free front-end builds, rejecting arbitrary external programs with a
+    # descriptive error.
+    def macro_run(filename : String, args : Array(String)) : MacroRunResult
       if args.size == 2 && stdlib_ecr_process_script?(filename)
         template_filename = args[0]
         buffer_name = args[1]
@@ -158,6 +158,9 @@ class Crystal::Program
       infer_reuse_record.try &.add_file_read(template_filename, template_source)
       processed = ::ECR.process_string(template_source, template_filename, buffer_name)
       MacroRunResult.new("#{processed}\n", "", InProcessMacroStatus.new(0))
+    rescue ex : ::ECR::Lexer::SyntaxException
+      error_line = "Syntax error in #{template_filename}:#{ex.line_number}:#{ex.column_number}: #{ex.message}"
+      MacroRunResult.new("", "#{error_line}\n", InProcessMacroStatus.new(1))
     rescue ex : File::Error
       infer_reuse_record.try &.add_file_read(template_filename, nil)
       MacroRunResult.new("", "#{ex.message}\n", InProcessMacroStatus.new(1))
@@ -165,7 +168,9 @@ class Crystal::Program
   {% else %}
     record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
-    def macro_run(filename, args)
+    # Compiles and executes the macro helper program at *filename* with *args*,
+    # caching the compiled binary across invocations within the same build.
+    def macro_run(filename : String, args : Array(String)) : MacroRunResult
       compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
       # Compiling the macro program made its own virtual files the current ones.
       VirtualFile.current_program_files = @program.virtual_files

@@ -9,7 +9,7 @@
 //
 // Only the 22 functions the frontend imports are implemented.
 
-const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
+export const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
 const FILETYPE = { UNKNOWN: 0, CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 4 };
 const OFLAGS = { CREAT: 1, DIRECTORY: 2, EXCL: 4, TRUNC: 8 };
 const FDFLAGS_APPEND = 1;
@@ -90,6 +90,50 @@ export class MemoryFileSystem {
     if (!this.nodes.delete(path)) return false;
     this.touchParent(path);
     return true;
+  }
+
+  renameNode(oldPath, newPath) {
+    oldPath = MemoryFileSystem.normalize(oldPath);
+    newPath = MemoryFileSystem.normalize(newPath);
+    const srcNode = this.nodes.get(oldPath);
+    if (!srcNode) return ERRNO.NOENT;
+
+    const newParentNode = this.nodes.get(MemoryFileSystem.parent(newPath));
+    if (!newParentNode) return ERRNO.NOENT;
+    if (newParentNode.type !== "dir") return ERRNO.NOTDIR;
+
+    if (oldPath === "/" || newPath === "/") return ERRNO.INVAL;
+    if (srcNode.type === "dir" && newPath.startsWith(oldPath + "/")) {
+      return ERRNO.INVAL;
+    }
+    if (oldPath === newPath) return ERRNO.SUCCESS;
+
+    const dstNode = this.nodes.get(newPath);
+    if (dstNode) {
+      if (srcNode.type === "dir") {
+        if (dstNode.type !== "dir") return ERRNO.NOTDIR;
+        if (this.children(newPath).length > 0) return ERRNO.NOTEMPTY;
+      } else if (dstNode.type === "dir") {
+        return ERRNO.ISDIR;
+      }
+    }
+
+    const prefix = oldPath + "/";
+    const movedEntries = [];
+    for (const [key, value] of this.nodes.entries()) {
+      if (key === oldPath || key.startsWith(prefix)) {
+        movedEntries.push([key, newPath + key.slice(oldPath.length), value]);
+      }
+    }
+
+    if (dstNode) this.nodes.delete(newPath);
+    for (const [oldKey] of movedEntries) this.nodes.delete(oldKey);
+    for (const [, targetKey, value] of movedEntries) this.nodes.set(targetKey, value);
+
+    srcNode.mtimeNs = this.nextTickNs();
+    this.touchParent(oldPath);
+    this.touchParent(newPath);
+    return ERRNO.SUCCESS;
   }
 
   readFileBytes(path) {
@@ -440,7 +484,9 @@ export class WasiHost {
         const path = host.resolve(fd, pathPtr, pathLen);
         if (path === null) return ERRNO.BADF;
         if (host.fs.nodes.has(path)) return ERRNO.EXIST;
-        if (!host.fs.nodes.has(MemoryFileSystem.parent(path))) return ERRNO.NOENT;
+        const parentNode = host.fs.nodes.get(MemoryFileSystem.parent(path));
+        if (!parentNode) return ERRNO.NOENT;
+        if (parentNode.type !== "dir") return ERRNO.NOTDIR;
         host.fs.mkdirs(path);
         return ERRNO.SUCCESS;
       },
@@ -470,14 +516,18 @@ export class WasiHost {
         const oldPath = host.resolve(oldFd, oldPathPtr, oldPathLen);
         const newPath = host.resolve(newFd, newPathPtr, newPathLen);
         if (oldPath === null || newPath === null) return ERRNO.BADF;
-        const node = host.fs.nodes.get(oldPath);
-        if (!node) return ERRNO.NOENT;
-        if (!host.fs.nodes.has(MemoryFileSystem.parent(newPath))) return ERRNO.NOENT;
-        const existedAtNew = host.fs.nodes.has(newPath);
-        host.fs.deleteNode(oldPath);
-        node.mtimeNs = host.fs.nextTickNs();
-        host.fs.nodes.set(newPath, node);
-        if (!existedAtNew) host.fs.touchParent(newPath);
+        const errno = host.fs.renameNode(oldPath, newPath);
+        if (errno !== ERRNO.SUCCESS) return errno;
+        if (oldPath !== newPath) {
+          const oldPrefix = oldPath + "/";
+          for (const entry of host.fds.values()) {
+            if ((entry.kind === "dir" || entry.kind === "file") && typeof entry.path === "string") {
+              if (entry.path === oldPath || entry.path.startsWith(oldPrefix)) {
+                entry.path = newPath + entry.path.slice(oldPath.length);
+              }
+            }
+          }
+        }
         return ERRNO.SUCCESS;
       },
 
@@ -488,7 +538,9 @@ export class WasiHost {
         if (node && (oflags & OFLAGS.EXCL) && (oflags & OFLAGS.CREAT)) return ERRNO.EXIST;
         if (!node) {
           if (!(oflags & OFLAGS.CREAT)) return ERRNO.NOENT;
-          if (!host.fs.nodes.has(MemoryFileSystem.parent(path))) return ERRNO.NOENT;
+          const parentNode = host.fs.nodes.get(MemoryFileSystem.parent(path));
+          if (!parentNode) return ERRNO.NOENT;
+          if (parentNode.type !== "dir") return ERRNO.NOTDIR;
           node = host.fs.writeFile(path, new Uint8Array(0));
         }
         if ((oflags & OFLAGS.DIRECTORY) && node.type !== "dir") return ERRNO.NOTDIR;

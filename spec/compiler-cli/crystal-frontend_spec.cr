@@ -25,7 +25,7 @@ private def build_native_frontend(output_path : String) : Nil
 end
 
 describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reactor.cr`)" do
-  it "processes stdlib ECR templates in-process and resolves `shards version` from shard.yml without LLVM" do
+  it "processes stdlib ECR templates in-process, resolves the nearest shard.yml version, and handles malformed and missing ECR cleanly" do
     with_tempfile("crystal-frontend-bin", "amber-like-fixture") do |frontend_bin, app_dir|
       build_native_frontend(frontend_bin)
 
@@ -36,19 +36,27 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
       Dir.mkdir_p(views_dir)
       Dir.mkdir_p(controllers_dir)
 
+      # Both an outer app `shard.yml` (0.0.1) and the nearer shard `shard.yml` (1.4.2) exist;
+      # single-quoted `<<-'CRYSTAL'` preserves literal `#{__DIR__}` inside the generated file.
+      File.write(File.join(app_dir, "shard.yml"), "name: host_app\nversion: 0.0.1\n")
       File.write(File.join(app_dir, "lib", "sample_shard", "shard.yml"), "name: sample_shard\nversion: 1.4.2\n")
-      File.write(File.join(shard_src_dir, "version.cr"), <<-CRYSTAL)
+      File.write(File.join(shard_src_dir, "version.cr"), <<-'CRYSTAL')
         module SampleShard
-          VERSION = {{ `shards version #{__DIR__}`.strip.stringify }}
+          {% begin %}
+            VERSION = {{ `shards version #{__DIR__}`.strip.stringify }}
+          {% end %}
         end
         CRYSTAL
 
-      File.write(File.join(views_dir, "index.ecr"), "<h1><%= SampleShard::VERSION %> - <%= greeting_count %></h1>\n")
+      template_path = File.join(views_dir, "index.ecr")
+      File.write(template_path, "<h1><%= SampleShard::VERSION %> - <%= greeting_count %></h1>\n")
 
       controller_path = File.join(controllers_dir, "home_controller.cr")
-      File.write(controller_path, <<-CRYSTAL)
+      valid_controller_source = <<-CRYSTAL
         require "ecr"
         require "../../lib/sample_shard/src/sample_shard/version"
+
+        {% raise "expected SampleShard::VERSION == 1.4.2, got \#{SampleShard::VERSION}" unless SampleShard::VERSION == "1.4.2" %}
 
         class HomeController
           def greeting_count : Int32
@@ -62,6 +70,7 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
 
         puts HomeController.new.index
         CRYSTAL
+      File.write(controller_path, valid_controller_source)
 
       crystal_path = "#{File.expand_path("src")}:#{File.join(app_dir, "lib")}"
       clean = capture_result_within(
@@ -70,13 +79,16 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
         chdir: app_dir,
       )
       clean.should be_success
+      clean.status.exit_code.should eq(0)
       clean.output.should contain(%("status":"ok"))
       clean.output.should contain(%("warnings":0))
 
-      # Introduce a real type error on line 6 and verify JSON diagnostic line numbers.
+      # Introduce a real type error on line 8 and verify JSON diagnostic line numbers.
       File.write(controller_path, <<-CRYSTAL)
         require "ecr"
         require "../../lib/sample_shard/src/sample_shard/version"
+
+        {% raise "expected SampleShard::VERSION == 1.4.2, got \#{SampleShard::VERSION}" unless SampleShard::VERSION == "1.4.2" %}
 
         class HomeController
           def greeting_count : Int32
@@ -97,34 +109,110 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
         chdir: app_dir,
       )
       failing.status.success?.should be_false
-      failing.error.should contain(%("line":5))
+      failing.status.exit_code.should eq(1)
+      failing.error.should contain(%("line":7))
       failing.error.should contain("must return Int32")
 
-      # Refuses missing ECR template cleanly with exit code 1 instead of crashing.
-      File.write(controller_path, <<-CRYSTAL)
-        require "ecr"
-        require "../../lib/sample_shard/src/sample_shard/version"
+      # Malformed ECR (`<%=` without closing `%>`) converts ECR::Lexer::SyntaxException
+      # into a failed InProcessMacroStatus (exit 1) with template location and message,
+      # then recovers cleanly when the template is fixed.
+      File.write(controller_path, valid_controller_source)
+      File.write(template_path, "<h1><%=")
+      malformed_ecr = capture_result_within(
+        [frontend_bin, "--error-format", "json", controller_path],
+        env: {"CRYSTAL_PATH" => crystal_path},
+        chdir: app_dir,
+      )
+      malformed_ecr.status.success?.should be_false
+      malformed_ecr.status.exit_code.should eq(1)
+      malformed_ecr.error.should contain("Error executing run")
+      malformed_ecr.error.should contain("Syntax error in src/views/index.ecr:1:8")
+      malformed_ecr.error.should contain("Unexpected end of file inside <%=")
 
-        class HomeController
-          def greeting_count : Int32
-            3
-          end
+      File.write(template_path, "<h1><%= SampleShard::VERSION %> - <%= greeting_count %></h1>\n")
+      recovered_ecr = capture_result_within(
+        [frontend_bin, "--error-format", "json", controller_path],
+        env: {"CRYSTAL_PATH" => crystal_path},
+        chdir: app_dir,
+      )
+      recovered_ecr.should be_success
+      recovered_ecr.output.should contain(%("status":"ok"))
 
-          def index : String
-            ECR.render("src/views/index.ecr")
-          end
-        end
-
-        puts HomeController.new.index
-        CRYSTAL
-      File.delete(File.join(views_dir, "index.ecr"))
+      # Missing ECR template returns exit code 1 with the full macro-run diagnostic.
+      File.delete(template_path)
       missing_ecr = capture_result_within(
         [frontend_bin, "--error-format", "json", controller_path],
         env: {"CRYSTAL_PATH" => crystal_path},
         chdir: app_dir,
       )
       missing_ecr.status.success?.should be_false
+      missing_ecr.status.exit_code.should eq(1)
       missing_ecr.error.should contain("Error executing run")
+      missing_ecr.error.should contain("src/views/index.ecr")
+    end
+  end
+
+  it "enforces --memory-limit boundaries (-1, 0, 1 OOM exit 3, UInt32::MAX, 4 GiB) and required-file MAX_AST_DEPTH on cold checks" do
+    with_tempfile("crystal-frontend-limits-bin", "limits-fixture") do |frontend_bin, work_dir|
+      build_native_frontend(frontend_bin)
+      Dir.mkdir_p(work_dir)
+
+      entry_path = File.join(work_dir, "entry.cr")
+      deep_path = File.join(work_dir, "deep.cr")
+      File.write(entry_path, "require \"./deep\"\n")
+      File.write(deep_path, "#{Array.new(128, "true").join(" && ")}\n")
+
+      env = {"CRYSTAL_PATH" => File.expand_path("src")}
+
+      # Below smallest valid (--memory-limit -1): exit 1 with exact range message.
+      below = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--memory-limit", "-1", entry_path],
+        env: env,
+      )
+      below.status.exit_code.should eq(1)
+      below.error.should contain("memory_limit_bytes must be between 0 and 4294967295, got -1")
+
+      # Above largest valid (--memory-limit 4294967296): exit 1 with exact range message.
+      above = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--memory-limit", "4294967296", entry_path],
+        env: env,
+      )
+      above.status.exit_code.should eq(1)
+      above.error.should contain("memory_limit_bytes must be between 0 and 4294967295, got 4294967296")
+
+      # Smallest valid (--memory-limit 0) and largest valid (--memory-limit 4294967295) both pass;
+      # entry.cr also exercises a required file at exact MAX_AST_DEPTH (128).
+      zero_limit = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--error-format", "json", "--memory-limit", "0", entry_path],
+        env: env,
+      )
+      zero_limit.status.exit_code.should eq(0)
+      zero_limit.output.should contain(%("status":"ok"))
+
+      max_limit = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--error-format", "json", "--memory-limit", "4294967295", entry_path],
+        env: env,
+      )
+      max_limit.status.exit_code.should eq(0)
+      max_limit.output.should contain(%("status":"ok"))
+
+      # Smallest positive cap (--memory-limit 1) triggers the OOM handler and exits with status 3.
+      oom = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--memory-limit", "1", entry_path],
+        env: env,
+      )
+      oom.status.exit_code.should eq(3)
+      oom.error.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+
+      # Required file one step deeper than MAX_AST_DEPTH (129 nodes) fails cold check with exact message.
+      File.write(deep_path, "#{Array.new(129, "true").join(" && ")}\n")
+      too_deep = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--error-format", "json", entry_path],
+        env: env,
+      )
+      too_deep.status.exit_code.should eq(1)
+      too_deep.error.should contain("syntax nesting too deep (exceeds 128)")
+      too_deep.error.should contain("deep.cr")
     end
   end
 

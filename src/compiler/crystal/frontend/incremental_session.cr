@@ -11,7 +11,7 @@ module Crystal
     getter target_profile_path : String = ""
     getter prelude : String = "prelude"
     getter list_of_defines : Array(String) = [] of String
-    getter memory_limit_bytes : UInt64 = 0_u64
+    getter memory_limit_bytes : Int64 = 0_i64
     @[JSON::Field(key: "force_full")]
     getter? forces_full_recheck : Bool = false
 
@@ -21,7 +21,7 @@ module Crystal
       @target_profile_path : String = "",
       @prelude : String = "prelude",
       @list_of_defines : Array(String) = [] of String,
-      @memory_limit_bytes : UInt64 = 0_u64,
+      @memory_limit_bytes : Int64 = 0_i64,
       @forces_full_recheck : Bool = false,
     )
     end
@@ -170,6 +170,7 @@ module Crystal
       source_record : InferReuse::SourceRecord,
       entry_filename : String,
       target : String,
+      profile_target : String,
       target_profile_path : String,
       target_profile_content : String?,
       prelude : String,
@@ -184,9 +185,12 @@ module Crystal
     # program when possible unless `request.forces_full_recheck?` is set.
     def check(request : FrontendCheckRequest) : FrontendCheckResponse
       started = Time.instant
-      if request.memory_limit_bytes > 0
-        FrontendMemoryLimit.apply(request.memory_limit_bytes)
+      if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
+        return error_response(request.entry_filename, request.target, "cold_full", started, [
+          FrontendDiagnostic.new(file: request.entry_filename, message: limit_error),
+        ])
       end
+      FrontendMemoryLimit.apply(request.memory_limit_bytes)
 
       if request.entry_filename.empty?
         return error_response("", "", "cold_full", started, [
@@ -214,6 +218,12 @@ module Crystal
       @kept_state = nil
     end
 
+    # Returns the number of replaced definition IDs retained on the kept
+    # `Program` (`0` after each completed LLVM-free incremental edit).
+    def retained_replaced_def_ids_count : Int32
+      @kept_state.try(&.program.infer_reuse_replaced_def_ids.size) || 0
+    end
+
     private def run_full_check(
       expanded_entry : String,
       request : FrontendCheckRequest,
@@ -229,17 +239,12 @@ module Crystal
                   FrontendTargetProfile.from_json(raw_profile)
                 end
       profile_target = profile ? profile.target : ""
-      resolved_target = if !request.target.empty?
-                          request.target
-                        elsif !profile_target.empty?
-                          profile_target
-                        else
-                          Config.host_target.to_s
-                        end
+      resolved_target = resolve_effective_target(request.target, profile_target)
 
       source_code = File.read(expanded_entry)
       progress_tracker = ProgressTracker.new
       program = Program.new
+      program.enforce_frontend_ast_depth = true
       program.filename = expanded_entry
       program.codegen_target = Codegen::Target.new(resolved_target)
       program.color = false
@@ -286,6 +291,7 @@ module Crystal
           source_record: source_record,
           entry_filename: expanded_entry,
           target: program.codegen_target.to_s,
+          profile_target: profile_target,
           target_profile_path: request.target_profile_path,
           target_profile_content: target_profile_content,
           prelude: request.prelude,
@@ -399,6 +405,16 @@ module Crystal
       ])
     end
 
+    private def resolve_effective_target(request_target : String, profile_target : String) : String
+      if !request_target.empty?
+        request_target
+      elsif !profile_target.empty?
+        profile_target
+      else
+        Config.host_target.to_s
+      end
+    end
+
     private def verify_matching_request(
       kept : KeptState,
       expanded_entry : String,
@@ -407,6 +423,7 @@ module Crystal
     ) : Nil
       raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
       raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
+      raise InferReuse::Refusal.new("CRYSTAL_PATH changed") unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
       raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
       if !request.target_profile_path.empty? && !file_unchanged?(request.target_profile_path, kept, now)
         current_profile = File.file?(request.target_profile_path) ? File.read(request.target_profile_path) : nil
@@ -415,7 +432,8 @@ module Crystal
         end
       end
       raise InferReuse::Refusal.new("defines changed") unless request.list_of_defines == kept.list_of_defines
-      if !request.target.empty? && request.target != kept.target
+      effective_target = Codegen::Target.new(resolve_effective_target(request.target, kept.profile_target)).to_s
+      unless effective_target == kept.target
         raise InferReuse::Refusal.new("target changed")
       end
       if blocked = kept.source_record.blocked_reason
@@ -629,13 +647,22 @@ module Crystal
 
       edited_filenames = list_of_edits.map(&.filename).to_set
       defs_by_location = collect_defs_by_location(kept, edited_filenames)
+      missing_names_by_key = {} of {String, Int32, Int32} => String
+      list_of_changed_defs.each do |changed|
+        key = {changed.filename, changed.old_line, changed.old_column}
+        missing_names_by_key[key] = changed.old_def.name unless defs_by_location.has_key?(key)
+      end
+      unless missing_names_by_key.empty?
+        defs_by_location.merge!(find_defs_in_types(program, missing_names_by_key))
+      end
+
       types_before = program.after_inference_types.size
       generic_instances_before = program.generic_instance_count
       class_var_initializers_before = program.class_var_initializers.size
 
       list_of_retypes = list_of_changed_defs.map do |changed|
         key = {changed.filename, changed.old_line, changed.old_column}
-        program_def = defs_by_location[key]? || find_def_in_types(program, changed.old_def.name, key)
+        program_def = defs_by_location[key]?
         unless program_def
           raise InferReuse::Refusal.new("could not locate method '#{changed.old_def.name}' at #{changed.filename}:#{changed.old_line}")
         end
@@ -651,6 +678,10 @@ module Crystal
         record.shift_lines(edit.filename, edit.line_shift)
       end
 
+      name_by_def_id = {} of UInt64 => String
+      list_of_retypes.each { |(program_def, _)| name_by_def_id[program_def.object_id] = program_def.name }
+      instances_by_def_id = collect_instances_by_def_id(program, name_by_def_id)
+
       new_typed_defs = program.infer_reuse_new_typed_defs = [] of Def
       retyped_instances = 0
 
@@ -661,13 +692,16 @@ module Crystal
             raise InferReuse::Refusal.new("normalized node for '#{program_def.name}' is not a Def")
           end
           program_def.body = normalized_node.body
-          instances_of(program, program_def).each do |(container, instance_key, old_typed_def)|
-            retype_instance(program, program_def, container, instance_key, old_typed_def)
-            retyped_instances += 1
+          if list_of_instances = instances_by_def_id[program_def.object_id]?
+            list_of_instances.each do |(container, instance_key, old_typed_def)|
+              retype_instance(program, program_def, container, instance_key, old_typed_def)
+              retyped_instances += 1
+            end
           end
         end
       ensure
         program.infer_reuse_new_typed_defs = nil
+        program.infer_reuse_replaced_def_ids.clear
       end
 
       if list_of_retypes.any? { |(program_def, _)| generic_owner?(program_def.owner) } &&
@@ -765,25 +799,30 @@ module Crystal
       end
     end
 
-    private def find_def_in_types(
+    private def find_defs_in_types(
       program : Program,
-      method_name : String,
-      location_key : {String, Int32, Int32},
-    ) : Def?
+      missing_names_by_key : Hash({String, Int32, Int32}, String),
+    ) : Hash({String, Int32, Int32}, Def)
+      found_by_key = {} of {String, Int32, Int32} => Def
+      target_names = missing_names_by_key.values.to_set
       visited = Set(UInt64).new
       roots = [program] of Type
       program.file_modules.each_value { |file_module| roots << file_module }
-      found_def : Def? = nil
       roots.each do |root|
         each_type(root, visited) do |type|
-          next if found_def
+          next if found_by_key.size == missing_names_by_key.size
           if defs = type.defs
-            if list_of_items = defs[method_name]?
-              list_of_items.each do |item|
-                if item_location = item.def.location
-                  loc_file = item_location.filename
-                  if loc_file.is_a?(String) && {loc_file, item_location.line_number, item_location.column_number} == location_key
-                    found_def = item.def
+            target_names.each do |method_name|
+              if list_of_items = defs[method_name]?
+                list_of_items.each do |item|
+                  if item_location = item.def.location
+                    loc_file = item_location.filename
+                    if loc_file.is_a?(String)
+                      key = {loc_file, item_location.line_number, item_location.column_number}
+                      if missing_names_by_key[key]? == method_name
+                        found_by_key[key] ||= item.def
+                      end
+                    end
                   end
                 end
               end
@@ -791,14 +830,16 @@ module Crystal
           end
         end
       end
-      found_def
+      found_by_key
     end
 
-    private def instances_of(
+    private def collect_instances_by_def_id(
       program : Program,
-      program_def : Def,
-    ) : Array({DefInstanceContainer, DefInstanceKey, Def})
-      list_of_results = [] of {DefInstanceContainer, DefInstanceKey, Def}
+      name_by_def_id : Hash(UInt64, String),
+    ) : Hash(UInt64, Array({DefInstanceContainer, DefInstanceKey, Def}))
+      results_by_id = {} of UInt64 => Array({DefInstanceContainer, DefInstanceKey, Def})
+      return results_by_id if name_by_def_id.empty?
+
       visited = Set(UInt64).new
       roots = [program] of Type
       program.file_modules.each_value { |file_module| roots << file_module }
@@ -807,19 +848,22 @@ module Crystal
           next unless type.is_a?(DefInstanceContainer)
           if def_instances = type.def_instances?
             def_instances.each do |instance_key, typed_def|
-              list_of_results << {type, instance_key, typed_def} if instance_key.def_object_id == program_def.object_id
+              if name_by_def_id.has_key?(instance_key.def_object_id)
+                list_of_entries = results_by_id[instance_key.def_object_id] ||= [] of {DefInstanceContainer, DefInstanceKey, Def}
+                list_of_entries << {type, instance_key, typed_def}
+              end
             end
           end
           if block_instances = type.block_def_instances?
             block_instances.each_key do |instance_key|
-              if instance_key.def_object_id == program_def.object_id
-                raise InferReuse::Refusal.new("method '#{program_def.name}' has block instances")
+              if method_name = name_by_def_id[instance_key.def_object_id]?
+                raise InferReuse::Refusal.new("method '#{method_name}' has block instances")
               end
             end
           end
         end
       end
-      list_of_results
+      results_by_id
     end
 
     private def each_type(type : Type, visited : Set(UInt64), &block : Type ->) : Nil
@@ -917,7 +961,6 @@ module Crystal
       end
 
       list_of_callers.each(&.retarget(old_typed_def, typed_def))
-      program.infer_reuse_replaced_def_ids << old_typed_def.object_id
       if collected_defs = program.infer_reuse_new_typed_defs
         collected_defs << typed_def
       end

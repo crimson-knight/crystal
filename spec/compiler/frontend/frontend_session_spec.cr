@@ -12,6 +12,10 @@ private def build_left_and_chain(operator_count : Int32) : Crystal::ASTNode
   node
 end
 
+private def build_left_and_source(operator_count : Int32) : String
+  Array.new(operator_count + 1, "true").join(" && ")
+end
+
 describe Crystal::FrontendAstDepth do
   describe ".check" do
     it "accepts an AST at MAX_AST_DEPTH and refuses one step deeper" do
@@ -160,6 +164,162 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "refuses reuse when entry_filename changes alone" do
+      with_tempfile("incremental-entry-field") do |dir|
+        Dir.mkdir_p(dir)
+        entry_a = File.join(dir, "a.cr")
+        entry_b = File.join(dir, "b.cr")
+        File.write(entry_a, "1\n")
+        File.write(entry_b, "2\n")
+
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(Crystal::FrontendCheckRequest.new(entry_filename: entry_a, prelude: "empty")).ok?.should be_true
+
+        changed = session.check(Crystal::FrontendCheckRequest.new(entry_filename: entry_b, prelude: "empty"))
+        changed.refused?.should be_true
+        changed.refusal_reason.should eq("entry file changed")
+      end
+    end
+
+    it "refuses reuse when prelude changes alone" do
+      with_tempfile("incremental-prelude-field") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        alt_prelude = File.join(dir, "alt_prelude.cr")
+        File.write(entry_path, "1\n")
+        File.write(alt_prelude, "\n")
+
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(Crystal::FrontendCheckRequest.new(entry_filename: entry_path, prelude: "empty")).ok?.should be_true
+
+        changed = session.check(Crystal::FrontendCheckRequest.new(entry_filename: entry_path, prelude: alt_prelude))
+        changed.refused?.should be_true
+        changed.refusal_reason.should eq("prelude changed")
+      end
+    end
+
+    it "refuses reuse when list_of_defines changes alone" do
+      with_tempfile("incremental-defines-field") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        File.write(entry_path, <<-CRYSTAL)
+          {% if flag?(:custom_mode) %}
+            def active_branch : Int32
+              1
+            end
+          {% else %}
+            def active_branch : String
+              "off"
+            end
+          {% end %}
+          CRYSTAL
+
+        session = Crystal::FrontendIncrementalSession.new
+        warm = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+          list_of_defines: ["custom_mode"],
+        ))
+        warm.ok?.should be_true
+
+        changed = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+          list_of_defines: [] of String,
+        ))
+        changed.refused?.should be_true
+        changed.refusal_reason.should eq("defines changed")
+      end
+    end
+
+    it "refuses reuse when target changes alone, including clearing an explicit target back to profile or host defaults" do
+      with_tempfile("incremental-target-field") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        profile_path = File.join(dir, "darwin_profile.json")
+        File.write(entry_path, <<-CRYSTAL)
+          {% unless flag?(:linux) %}
+            {% raise "expected linux target flag" %}
+          {% end %}
+          CRYSTAL
+        File.write(profile_path, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
+
+        session = Crystal::FrontendIncrementalSession.new
+        explicit_linux = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          target: "x86_64-unknown-linux-gnu",
+          target_profile_path: profile_path,
+          prelude: "empty",
+        )
+        session.check(explicit_linux).ok?.should be_true
+
+        # Clearing `target` to "" resolves `profile_target` ("aarch64-apple-darwin")
+        # instead of keeping "x86_64-unknown-linux-gnu", so reuse must be refused.
+        cleared_to_profile = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          target: "",
+          target_profile_path: profile_path,
+          prelude: "empty",
+        )
+        refused_profile_fallback = session.check(cleared_to_profile)
+        refused_profile_fallback.refused?.should be_true
+        refused_profile_fallback.refusal_reason.should eq("target changed")
+
+        # Follow-up full check proves the darwin profile is now active.
+        darwin_cold = session.check(cleared_to_profile)
+        darwin_cold.ok?.should be_false
+        first_diag = darwin_cold.list_of_diagnostics.first?
+        first_diag.should_not be_nil
+        if diag = first_diag
+          diag.message.should contain("expected linux target flag")
+        end
+
+        # Also test explicit wasm32 target cleared to "" without a profile (falls back to host target).
+        wasm_entry = File.join(dir, "wasm_only.cr")
+        File.write(wasm_entry, "1\n")
+        session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: wasm_entry,
+          target: "wasm32-unknown-wasi",
+          prelude: "empty",
+        )).ok?.should be_true
+
+        cleared_to_host = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: wasm_entry,
+          target: "",
+          prelude: "empty",
+        ))
+        cleared_to_host.refused?.should be_true
+        cleared_to_host.refusal_reason.should eq("target changed")
+      end
+    end
+
+    it "refuses reuse when target_profile_path changes alone" do
+      with_tempfile("incremental-profile-path-field") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        profile_a = File.join(dir, "a.json")
+        profile_b = File.join(dir, "b.json")
+        File.write(entry_path, "1\n")
+        File.write(profile_a, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
+        File.write(profile_b, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
+
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          target_profile_path: profile_a,
+          prelude: "empty",
+        )).ok?.should be_true
+
+        changed = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          target_profile_path: profile_b,
+          prelude: "empty",
+        ))
+        changed.refused?.should be_true
+        changed.refusal_reason.should eq("target profile changed")
+      end
+    end
+
     it "refuses incremental reuse when a target profile is overwritten in place or a wildcard directory gains a file" do
       with_tempfile("incremental-session-profile-and-glob") do |dir|
         models_dir = File.join(dir, "models")
@@ -209,6 +369,331 @@ describe Crystal::FrontendIncrementalSession do
         glob_changed = session.check(request)
         glob_changed.refused?.should be_true
         glob_changed.refusal_reason.should contain("resolves to different files")
+      end
+    end
+
+    it "refuses reuse when CRYSTAL_PATH changes alone and resolves requires from the reordered roots" do
+      with_tempfile("incremental-crystal-path") do |dir|
+        lib_a = File.join(dir, "lib_a")
+        lib_b = File.join(dir, "lib_b")
+        Dir.mkdir_p(lib_a)
+        Dir.mkdir_p(lib_b)
+        entry_path = File.join(dir, "app.cr")
+
+        File.write(File.join(lib_a, "shared_dep.cr"), <<-CRYSTAL)
+          class SharedDep
+            def value : Int32
+              10
+            end
+          end
+          CRYSTAL
+
+        File.write(File.join(lib_b, "shared_dep.cr"), <<-CRYSTAL)
+          class SharedDep
+            def value : String
+              "from_lib_b"
+            end
+          end
+          CRYSTAL
+
+        File.write(entry_path, <<-CRYSTAL)
+          require "shared_dep"
+
+          class Consumer
+            def run : Int32
+              SharedDep.new.value
+            end
+          end
+
+          Consumer.new.run
+          CRYSTAL
+
+        previous_crystal_path = ENV["CRYSTAL_PATH"]?
+        stdlib_src = File.expand_path("src")
+        begin
+          ENV["CRYSTAL_PATH"] = "#{lib_a}:#{lib_b}:#{stdlib_src}"
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+          )
+
+          warm = session.check(request)
+          warm.ok?.should be_true
+          warm.mode.should eq("cold_full")
+
+          ENV["CRYSTAL_PATH"] = "#{lib_b}:#{lib_a}:#{stdlib_src}"
+          refused = session.check(request)
+          refused.refused?.should be_true
+          refused.refusal_reason.should eq("CRYSTAL_PATH changed")
+
+          # Fresh check under the new CRYSTAL_PATH resolves `lib_b/shared_dep.cr` (`String`) and fails `Int32`.
+          rechecked = session.check(request)
+          rechecked.ok?.should be_false
+          leaf_diag = rechecked.list_of_diagnostics.last?
+          leaf_diag.should_not be_nil
+          if diag = leaf_diag
+            diag.message.should contain("must return Int32")
+          end
+        ensure
+          if previous_crystal_path
+            ENV["CRYSTAL_PATH"] = previous_crystal_path
+          else
+            ENV.delete("CRYSTAL_PATH")
+          end
+        end
+      end
+    end
+
+    it "invalidates reuse when a nearer shard.yml is created, modified, or deleted along the manifest lookup path" do
+      with_tempfile("incremental-shard-manifest-path") do |dir|
+        shard_root = File.join(dir, "lib", "example")
+        shard_src = File.join(shard_root, "src")
+        Dir.mkdir_p(shard_src)
+
+        outer_manifest = File.join(dir, "shard.yml")
+        nearer_manifest = File.join(shard_root, "shard.yml")
+        version_file = File.join(shard_src, "version.cr")
+        entry_path = File.join(dir, "app.cr")
+
+        File.write(outer_manifest, "name: host_app\nversion: 0.1.0\n")
+        File.write(version_file, <<-'CRYSTAL')
+          module ExampleShard
+            {% begin %}
+              VERSION = {{ `shards version #{__DIR__}`.strip.stringify }}
+            {% end %}
+          end
+          CRYSTAL
+
+        File.write(entry_path, <<-CRYSTAL)
+          require "./lib/example/src/version"
+          {% raise "resolved_version=\#{ExampleShard::VERSION.id}" unless ExampleShard::VERSION == "0.1.0" %}
+          CRYSTAL
+
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+        )
+
+        initial = session.check(request)
+        initial.ok?.should be_true
+        initial.mode.should eq("cold_full")
+
+        # 1. Creating a nearer `lib/example/shard.yml` must invalidate the negative file check.
+        File.write(nearer_manifest, "name: example\nversion: 2.3.4\n")
+        created_refusal = session.check(request)
+        created_refusal.refused?.should be_true
+
+        after_create = session.check(request)
+        after_create.ok?.should be_false
+        create_diag = after_create.list_of_diagnostics.first?
+        create_diag.should_not be_nil
+        if diag = create_diag
+          diag.message.should contain("resolved_version=2.3.4")
+        end
+
+        # Align assertion with 2.3.4 and re-warm.
+        File.write(entry_path, <<-CRYSTAL)
+          require "./lib/example/src/version"
+          {% raise "resolved_version=\#{ExampleShard::VERSION.id}" unless ExampleShard::VERSION == "2.3.4" %}
+          CRYSTAL
+        session.check(request).ok?.should be_true
+
+        # 2. Modifying the selected nearer `shard.yml` must refuse reuse.
+        File.write(nearer_manifest, "name: example\nversion: 2.3.5\n")
+        modified_refusal = session.check(request)
+        modified_refusal.refused?.should be_true
+
+        after_modify = session.check(request)
+        after_modify.ok?.should be_false
+        modify_diag = after_modify.list_of_diagnostics.first?
+        modify_diag.should_not be_nil
+        if diag = modify_diag
+          diag.message.should contain("resolved_version=2.3.5")
+        end
+
+        # Align assertion with 2.3.5 and re-warm.
+        File.write(entry_path, <<-CRYSTAL)
+          require "./lib/example/src/version"
+          {% raise "resolved_version=\#{ExampleShard::VERSION.id}" unless ExampleShard::VERSION == "2.3.5" %}
+          CRYSTAL
+        session.check(request).ok?.should be_true
+
+        # 3. Deleting the nearer `shard.yml` must refuse reuse and fall back to outer 0.1.0.
+        File.delete(nearer_manifest)
+        deleted_refusal = session.check(request)
+        deleted_refusal.refused?.should be_true
+
+        after_delete = session.check(request)
+        after_delete.ok?.should be_false
+        delete_diag = after_delete.list_of_diagnostics.first?
+        delete_diag.should_not be_nil
+        if diag = delete_diag
+          diag.message.should contain("resolved_version=0.1.0")
+        end
+      end
+    end
+
+    it "validates memory_limit_bytes at smallest valid (0), largest valid (UInt32::MAX), below smallest (-1), and above largest (4 GiB)" do
+      with_tempfile("incremental-memory-limit-bounds") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        File.write(entry_path, "1\n")
+
+        session = Crystal::FrontendIncrementalSession.new
+        begin
+          below = session.check(Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+            memory_limit_bytes: -1_i64,
+          ))
+          below.ok?.should be_false
+          below.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+          below_diag = below.list_of_diagnostics.first?
+          below_diag.should_not be_nil
+          if diag = below_diag
+            diag.message.should eq("memory_limit_bytes must be between 0 and 4294967295, got -1")
+          end
+
+          above = session.check(Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+            memory_limit_bytes: 4_294_967_296_i64,
+          ))
+          above.ok?.should be_false
+          above.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+          above_diag = above.list_of_diagnostics.first?
+          above_diag.should_not be_nil
+          if diag = above_diag
+            diag.message.should eq("memory_limit_bytes must be between 0 and 4294967295, got 4294967296")
+          end
+
+          largest_valid = session.check(Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+            memory_limit_bytes: Crystal::FrontendMemoryLimit::MAX_BYTES,
+          ))
+          largest_valid.ok?.should be_true
+          largest_valid.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_OK)
+
+          smallest_valid_reset = session.check(Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+            memory_limit_bytes: Crystal::FrontendMemoryLimit::MIN_BYTES,
+          ))
+          smallest_valid_reset.ok?.should be_true
+          smallest_valid_reset.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_OK)
+        ensure
+          Crystal::FrontendMemoryLimit.reset
+        end
+      end
+    end
+
+    it "refuses empty and missing entry_filename values with exact diagnostics" do
+      with_tempfile("incremental-entry-validation") do |dir|
+        Dir.mkdir_p(dir)
+        session = Crystal::FrontendIncrementalSession.new
+
+        empty_resp = session.check(Crystal::FrontendCheckRequest.new(entry_filename: "", prelude: "empty"))
+        empty_resp.ok?.should be_false
+        empty_resp.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        empty_diag = empty_resp.list_of_diagnostics.first?
+        empty_diag.should_not be_nil
+        if diag = empty_diag
+          diag.message.should eq("entry_filename is required")
+        end
+
+        missing_path = File.join(dir, "does_not_exist.cr")
+        missing_resp = session.check(Crystal::FrontendCheckRequest.new(entry_filename: missing_path, prelude: "empty"))
+        missing_resp.ok?.should be_false
+        missing_resp.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        missing_diag = missing_resp.list_of_diagnostics.first?
+        missing_diag.should_not be_nil
+        if diag = missing_diag
+          diag.message.should eq("file '#{missing_path}' does not exist")
+        end
+      end
+    end
+
+    it "enforces MAX_AST_DEPTH on required files during cold checks" do
+      with_tempfile("incremental-required-ast-depth") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        deep_path = File.join(dir, "deep.cr")
+        File.write(entry_path, "require \"./deep\"\n")
+
+        # At exact MAX_AST_DEPTH (127 `&&` operators = depth 128): accepted on cold check.
+        File.write(deep_path, "#{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1)}\n")
+        session = Crystal::FrontendIncrementalSession.new
+        at_limit = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+        ))
+        at_limit.ok?.should be_true
+        at_limit.mode.should eq("cold_full")
+
+        # One step deeper (128 `&&` operators = depth 129) in the required file: refused on cold check.
+        session.reset
+        File.write(deep_path, "#{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH)}\n")
+        over_limit = session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+        ))
+        over_limit.ok?.should be_false
+        over_limit.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        over_diag = over_limit.list_of_diagnostics.last?
+        over_diag.should_not be_nil
+        if diag = over_diag
+          diag.file.should eq(File.expand_path(deep_path))
+          diag.message.should contain("syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})")
+        end
+      end
+    end
+
+    it "keeps replaced definition bookkeeping empty and heap size flat across 1,000 consecutive edits" do
+      with_tempfile("incremental-1000-edits") do |dir|
+        Dir.mkdir_p(dir)
+        entry_path = File.join(dir, "app.cr")
+        controller_path = File.join(dir, "controller.cr")
+
+        File.write(entry_path, <<-CRYSTAL)
+          require "./controller"
+          CounterController.new.current
+          CRYSTAL
+
+        File.write(controller_path, "class CounterController\n  def current : Int32\n    0\n  end\nend\n")
+
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+        )
+
+        cold = session.check(request)
+        cold.ok?.should be_true
+        cold.mode.should eq("cold_full")
+        session.retained_replaced_def_ids_count.should eq(0)
+
+        heap_at_100 = 0_u64
+        1.upto(1000) do |step|
+          File.write(controller_path, "class CounterController\n  def current : Int32\n    #{step}\n  end\nend\n")
+          response = session.check(request)
+          response.ok?.should(be_true, "step=#{step} status=#{response.status} mode=#{response.mode} reason=#{response.refusal_reason} diags=#{response.list_of_diagnostics}")
+          response.mode.should eq("incremental_retype")
+          response.retyped_defs_count.should eq(1)
+          session.retained_replaced_def_ids_count.should eq(0)
+
+          if step == 100
+            GC.collect
+            heap_at_100 = GC.stats.heap_size
+          end
+        end
+
+        GC.collect
+        heap_at_1000 = GC.stats.heap_size
+        # 900 full method-body re-types must not cause unbounded heap growth (cap drift at 16 MiB).
+        heap_at_1000.should be <= (heap_at_100 + 16_u64 * 1024_u64 * 1024_u64)
       end
     end
   end
