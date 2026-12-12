@@ -1573,3 +1573,139 @@ describe Crystal::FrontendIncrementalSession do
     end
   end
 end
+
+private def with_retained_session(& : Crystal::FrontendIncrementalSession, Crystal::FrontendCheckRequest, String ->) : Nil
+  with_tempfile("retained-session") do |dir|
+    Dir.mkdir_p(dir)
+    path = File.join(dir, "main.cr")
+    File.write(path, "def answer_428 : Int32\n  1\nend\nanswer_428\n")
+    session = Crystal::FrontendIncrementalSession.new
+    request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+    session.check(request).ok?.should be_true
+    yield session, request, path
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "#retained_location_count" do
+    it "starts without a location table" do
+      Crystal::FrontendIncrementalSession.new.retained_location_count.should eq(0_u32)
+    end
+
+    context "at the boundary of packed columns" do
+      it "keeps inline locations at column 65535 and rebases the first overflow" do
+        with_retained_session do |session, request, path|
+          baseline = session.retained_location_count
+          File.write(path, "def answer_428 : Int32\n#{" " * 65_534}2\nend\nanswer_428\n")
+          session.check(request).mode.should eq("incremental_retype")
+          session.retained_location_count.should eq(baseline)
+          File.write(path, "def answer_428 : Int32\n#{" " * 65_535}3\nend\nanswer_428\n")
+          rebased = session.check(request)
+          rebased.ok?.should be_true
+          rebased.mode.should eq("cold_full")
+          session.retained_location_count.should be > baseline
+          session.check(request).mode.should eq("unchanged")
+          session.reset
+          session.retained_location_count.should eq(0_u32)
+        end
+      end
+    end
+
+    context "just past the boundary of a valid edit" do
+      it "releases the table after the first syntax error" do
+        with_retained_session do |session, request, path|
+          File.write(path, ")")
+          session.check(request).ok?.should be_false
+          session.retained_location_count.should eq(0_u32)
+        end
+      end
+    end
+  end
+
+  describe "#retained_replaced_def_ids_count" do
+    it "starts at zero" do
+      Crystal::FrontendIncrementalSession.new.retained_replaced_def_ids_count.should eq(0_u32)
+    end
+
+    context "at the boundary of one replacement" do
+      it "drops the previous definition as soon as retyping completes" do
+        with_retained_session do |session, request, path|
+          File.write(path, "def answer_428 : Int32\n  2\nend\nanswer_428\n")
+          session.check(request).retyped_defs_count.should eq(1_u32)
+          session.retained_replaced_def_ids_count.should eq(0_u32)
+        end
+      end
+    end
+
+    context "just past the boundary of a valid replacement" do
+      it "discards replacement IDs after a type error" do
+        with_retained_session do |session, request, path|
+          File.write(path, "def answer_428 : Int32\n  true\nend\nanswer_428\n")
+          session.check(request).ok?.should be_false
+          session.retained_replaced_def_ids_count.should eq(0_u32)
+        end
+      end
+    end
+  end
+
+  describe "#retained_cleanup_defs_count" do
+    it "starts empty" do
+      Crystal::FrontendIncrementalSession.new.retained_cleanup_defs_count.should eq(0_u32)
+    end
+
+    context "at the boundary of a retained program" do
+      it "keeps live definitions until reset" do
+        with_retained_session do |session, request, _path|
+          baseline = session.retained_cleanup_defs_count
+          baseline.should be > 0_u32
+          session.check(request).mode.should eq("unchanged")
+          session.retained_cleanup_defs_count.should eq(baseline)
+          session.reset
+          session.retained_cleanup_defs_count.should eq(0_u32)
+        end
+      end
+    end
+
+    context "just past the boundary of body-only edits" do
+      it "drops cleanup definitions on structural refusal" do
+        with_retained_session do |session, request, path|
+          File.write(path, "1\n")
+          session.check(request).ok?.should be_false
+          session.retained_cleanup_defs_count.should eq(0_u32)
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendLocationTable do
+  describe "#file_index" do
+    it "reuses an index for a filename after interning another filename" do
+      table = Crystal::FrontendLocationTable.new
+      first = table.file_index("first.cr")
+      table.file_index("second.cr").should eq(first + 1_u32)
+      table.file_index("first.cr").should eq(first)
+      table.filename_at(first).should eq("first.cr")
+    end
+
+    context "at the boundary of the reserved indexes" do
+      it "keeps the absent filename distinct from the first source" do
+        table = Crystal::FrontendLocationTable.new
+        table.filename_at(1_u32).should be_nil
+        table.file_index("first.cr").should eq(2_u32)
+        table.filename_at(2_u32).should eq("first.cr")
+      end
+    end
+
+    context "just past the boundary of a recorded index" do
+      it "never aliases a missing file or overflow to the previous entry" do
+        table = Crystal::FrontendLocationTable.new
+        first = table.file_index("first.cr")
+        table.filename_at(first + 1_u32).should be_nil
+        table.add_overflow(first, 1, 65_536).should eq(0_u64)
+        table.overflow_at(0_u32).should eq({first, 1, 65_536})
+        expect_raises(IndexError) { table.overflow_at(1_u32) }
+      end
+    end
+  end
+end

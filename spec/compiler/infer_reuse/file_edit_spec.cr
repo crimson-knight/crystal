@@ -132,3 +132,36 @@ describe Crystal::Location::LineShift do
     end
   end
 end
+
+describe Crystal::InferReuse::FileEditComparison do
+  describe "#run" do
+    it "preserves normal version tracking for the build server" do
+      comparison = Crystal::InferReuse::FileEditComparison.new(Crystal::Program.new, "server-428.cr", OLD_TEXT, OLD_TEXT.sub("Hello", "Hi"))
+      comparison.run.list_of_earlier_indexes.empty?.should be_false
+    end
+
+    context "at the boundary of an edit without version tracking" do
+      it "reports a line move without publishing a version or moving a held location" do
+        path = "session-428.cr"
+        held = Crystal::Location.new(path, 6, 1)
+        before = Crystal::Location.tables.first_index_by_file_index.size
+        changed = OLD_TEXT.sub("    \"Hello", "    1\n    \"Hello")
+        comparison = Crystal::InferReuse::FileEditComparison.new(Crystal::Program.new, path, OLD_TEXT, changed)
+        edit = comparison.run(track_versions: false)
+        edit.list_of_earlier_indexes.should be_empty
+        edit.line_shift.apply(6).should eq(7)
+        held.line_number.should eq(6)
+        Crystal::Location.tables.first_index_by_file_index.size.should eq(before)
+      end
+    end
+
+    context "just past the boundary of the method body" do
+      it "refuses changes on the next top-level line without allocating a version" do
+        before = Crystal::Location.tables.first_index_by_file_index.size
+        comparison = Crystal::InferReuse::FileEditComparison.new(Crystal::Program.new, "outside-428.cr", OLD_TEXT, OLD_TEXT.sub("greet(\"x\")", "greet(\"y\")"))
+        expect_raises(Crystal::InferReuse::Refusal, "outside a method body") { comparison.run(track_versions: false) }
+        Crystal::Location.tables.first_index_by_file_index.size.should eq(before)
+      end
+    end
+  end
+end
