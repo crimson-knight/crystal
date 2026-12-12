@@ -561,7 +561,7 @@ describe "Code gen: top-level code in parts" do
             -> { barrier }
             acc
           end
-          $~
+          $~?
           CRYSTAL
         part_names = [] of String
         mod.functions.each do |func|
