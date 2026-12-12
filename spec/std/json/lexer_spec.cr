@@ -86,6 +86,14 @@ private def it_errors_to_lex(string, *, file = __FILE__, line = __LINE__)
 end
 
 describe JSON::Lexer do
+  it "reads a delimited literal from a byte-backed reader" do
+    lexer = JSON::Lexer::StringBased.new("true ".to_slice)
+    lexer.next_token.kind.should eq(JSON::Token::Kind::True)
+  end
+
+  it_lexes_string "\" \"", " "
+  it_errors_to_lex "\"\u001f\""
+  it_errors_to_lex "\" "
   it_lexes "", :EOF, expected_to_s: "<EOF>"
   it_lexes "{", :begin_object
   it_lexes "}", :end_object

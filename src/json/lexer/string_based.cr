@@ -1,6 +1,9 @@
+# crystal: strict
+require "strict"
+
 # :nodoc:
 class JSON::Lexer::StringBased < JSON::Lexer
-  def initialize(string)
+  def initialize(string : String | Bytes)
     super()
     @reader = Char::Reader.new(string)
     @number_start = 0
@@ -11,7 +14,8 @@ class JSON::Lexer::StringBased < JSON::Lexer
   # If we find an escape sequence (\) we can't do that anymore so we
   # go through a slow path where we accumulate everything in a buffer
   # to build the resulting string.
-  private def consume_string
+  @[Override]
+  private def consume_string : String
     start_pos = current_pos
 
     while true
@@ -39,14 +43,14 @@ class JSON::Lexer::StringBased < JSON::Lexer
     end
   end
 
-  private def consume_string_slow_path(start_pos)
+  private def consume_string_slow_path(start_pos : Int32) : String
     consume_string_with_buffer do
       @buffer.write slice_range(start_pos + 1, current_pos)
       @buffer << consume_string_escape_sequence
     end
   end
 
-  private def current_pos
+  private def current_pos : Int32
     @reader.pos
   end
 
@@ -58,7 +62,8 @@ class JSON::Lexer::StringBased < JSON::Lexer
     @reader.string.to_slice[start_pos, end_pos - start_pos]
   end
 
-  private def next_char_no_column_increment
+  @[Override]
+  private def next_char_no_column_increment : Char
     char = @reader.next_char
     if char == '\0' && @reader.pos != @reader.string.bytesize
       unexpected_char
@@ -66,19 +71,23 @@ class JSON::Lexer::StringBased < JSON::Lexer
     char
   end
 
-  private def current_char
+  @[Override]
+  private def current_char : Char
     @reader.current_char
   end
 
-  private def number_start
+  @[Override]
+  private def number_start : Int32
     @number_start = current_pos
   end
 
-  private def append_number_char
+  @[Override]
+  private def append_number_char : Nil
     # Nothing
   end
 
-  private def number_string
+  @[Override]
+  private def number_string : String
     string_range(@number_start, current_pos)
   end
 end

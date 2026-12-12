@@ -1,3 +1,6 @@
+# crystal: strict
+require "strict"
+
 # An `IO` that wraps another `IO`, setting a limit for the number of bytes that can be read.
 #
 # ```
@@ -19,12 +22,13 @@ class IO::Sized < IO
   # Creates a new `IO::Sized` which wraps *io*, and can read a maximum of
   # *read_size* bytes. If *sync_close* is set, calling `#close` calls
   # `#close` on the underlying `IO`.
-  def initialize(@io : IO, read_size : Int, @sync_close = false)
+  def initialize(@io : IO, read_size : Int, @sync_close : Bool = false)
     raise ArgumentError.new "Negative read_size" if read_size < 0
     @closed = false
     @read_remaining = read_size.to_u64
   end
 
+  @[Override]
   def read(slice : Bytes) : Int32
     check_open
 
@@ -34,6 +38,7 @@ class IO::Sized < IO
     bytes_read
   end
 
+  @[Override]
   def read_byte : UInt8?
     check_open
 
@@ -46,6 +51,7 @@ class IO::Sized < IO
     end
   end
 
+  @[Override]
   def peek : Bytes?
     check_open
 
@@ -61,7 +67,8 @@ class IO::Sized < IO
     peek
   end
 
-  def skip(bytes_count) : Nil
+  @[Override]
+  def skip(bytes_count : Int) : Nil
     check_open
 
     if bytes_count <= @read_remaining
@@ -72,10 +79,12 @@ class IO::Sized < IO
     end
   end
 
+  @[Override]
   def write(slice : Bytes) : NoReturn
     raise IO::Error.new "Can't write to IO::Sized"
   end
 
+  @[Override]
   def close : Nil
     return if @closed
     @closed = true

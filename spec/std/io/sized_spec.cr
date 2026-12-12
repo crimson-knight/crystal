@@ -149,6 +149,30 @@ describe "IO::Sized" do
     sized.peek.should eq(Bytes.empty)
   end
 
+  describe "#skip" do
+    it "accepts the exact limit and leaves the next byte for the underlying IO" do
+      source = IO::Memory.new("abc!")
+      sized = IO::Sized.new(source, 3)
+      sized.skip(3_u16)
+      sized.read_remaining.should eq(0_u64)
+      source.gets_to_end.should eq("!")
+    end
+
+    it "rejects one byte past the limit before consuming input" do
+      source = IO::Memory.new("abc!")
+      sized = IO::Sized.new(source, 3)
+      expect_raises(IO::EOFError) { sized.skip(4_i64) }
+      sized.read_remaining.should eq(3_u64)
+      source.pos.should eq(0)
+    end
+
+    it "keeps the remaining count when the underlying byte is missing" do
+      sized = IO::Sized.new(IO::Memory.new, 1)
+      expect_raises(IO::EOFError) { sized.skip(1) }
+      sized.read_remaining.should eq(1_u64)
+    end
+  end
+
   it "skips" do
     io = IO::Memory.new "123456789"
     sized = IO::Sized.new(io, read_size: 6)
