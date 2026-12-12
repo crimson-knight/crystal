@@ -124,6 +124,20 @@ module Crystal
       @current_def = current_def
     end
 
+    # Drops *old_typed_def* from `#@transformed` and pending tables after an
+    # incremental session replaces it with a newly typed `Def`, allowing the
+    # superseded AST subtree to be collected.
+    def forget_replaced_def(old_typed_def : Def) : Nil
+      @transformed.delete(old_typed_def)
+      @pending_callers.delete(old_typed_def)
+      @pending_callees.delete(old_typed_def)
+    end
+
+    # Returns the number of `Def` entries currently retained in `#@transformed`.
+    def transformed_defs_count : Int32
+      @transformed.size
+    end
+
     def after_transform(node)
       case node
       when And, Or, If, RespondsTo, IsA, Assign

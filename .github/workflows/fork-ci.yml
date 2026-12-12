@@ -98,6 +98,7 @@ env:
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-frontend_spec.cr
+    spec/compiler-cli/crystal-run*_spec.cr
     spec/compiler/frontend/*_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
@@ -561,8 +562,26 @@ jobs:
         run: |
           WASM_LD_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-ld)" | cut -d' ' -f1)"
           WASM_OPT_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-opt)" | cut -d' ' -f1)"
-          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi CRYSTAL_CONFIG_LLVM_VERSION=\"\$(llvm-config --version)\" CRYSTAL_CONFIG_PATH=/stdlib CRYSTAL_WASM_LD_SHA256=$WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256=$WASM_OPT_SHA256 bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm $WASM32_FLAGS -Dwithout_llvm -Dfrontend_no_fibers --release --no-debug"
-          "$RUNNER_TEMP/in-image" "CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi CRYSTAL_CONFIG_LLVM_VERSION=\"\$(llvm-config --version)\" CRYSTAL_CONFIG_PATH=/stdlib CRYSTAL_WASM_LD_SHA256=$WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256=$WASM_OPT_SHA256 bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm $WASM32_FLAGS -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --no-debug"
+          "$RUNNER_TEMP/in-image" '
+            set -eu
+            llvm_cfg="$(sh src/llvm/ext/find-llvm-config.sh)"
+            llvm_ver="$("$llvm_cfg" --version)"
+            test -n "$llvm_ver"
+            CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs \
+            CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi \
+            CRYSTAL_CONFIG_LLVM_VERSION="$llvm_ver" \
+            CRYSTAL_CONFIG_PATH=/stdlib \
+            CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
+            CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
+              bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers --release --no-debug
+            CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs \
+            CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi \
+            CRYSTAL_CONFIG_LLVM_VERSION="$llvm_ver" \
+            CRYSTAL_CONFIG_PATH=/stdlib \
+            CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
+            CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
+              bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --no-debug
+          '
           .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs spec/wasm32/crystal_wasi_fs_spec.mjs spec/wasm32/frontend_reactor_spec.mjs
 
   llvm15-simd:

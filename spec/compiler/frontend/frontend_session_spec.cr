@@ -651,7 +651,7 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
-    it "keeps replaced definition bookkeeping empty and heap size flat across 1,000 consecutive edits" do
+    it "keeps replaced definition bookkeeping empty and live heap flat across 1,000 consecutive edits" do
       with_tempfile("incremental-1000-edits") do |dir|
         Dir.mkdir_p(dir)
         entry_path = File.join(dir, "app.cr")
@@ -662,7 +662,7 @@ describe Crystal::FrontendIncrementalSession do
           CounterController.new.current
           CRYSTAL
 
-        File.write(controller_path, "class CounterController\n  def current : Int32\n    0\n  end\nend\n")
+        File.write(controller_path, "class CounterController\n  def base_offset : Int32\n    10\n  end\n\n  def current : Int32\n    base_offset + 0\n  end\nend\n")
 
         session = Crystal::FrontendIncrementalSession.new
         request = Crystal::FrontendCheckRequest.new(
@@ -674,26 +674,31 @@ describe Crystal::FrontendIncrementalSession do
         cold.ok?.should be_true
         cold.mode.should eq("cold_full")
         session.retained_replaced_def_ids_count.should eq(0)
+        baseline_cleanup_defs = session.retained_cleanup_defs_count
 
-        heap_at_100 = 0_u64
+        live_at_100 = 0_u64
         1.upto(1000) do |step|
-          File.write(controller_path, "class CounterController\n  def current : Int32\n    #{step}\n  end\nend\n")
+          File.write(controller_path, "class CounterController\n  def base_offset : Int32\n    10\n  end\n\n  def current : Int32\n    base_offset + #{step}\n  end\nend\n")
           response = session.check(request)
           response.ok?.should(be_true, "step=#{step} status=#{response.status} mode=#{response.mode} reason=#{response.refusal_reason} diags=#{response.list_of_diagnostics}")
           response.mode.should eq("incremental_retype")
           response.retyped_defs_count.should eq(1)
           session.retained_replaced_def_ids_count.should eq(0)
+          session.retained_cleanup_defs_count.should eq(baseline_cleanup_defs)
 
           if step == 100
             GC.collect
-            heap_at_100 = GC.stats.heap_size
+            stats_100 = GC.stats
+            live_at_100 = stats_100.heap_size &- stats_100.free_bytes
           end
         end
 
         GC.collect
-        heap_at_1000 = GC.stats.heap_size
-        # 900 full method-body re-types must not cause unbounded heap growth (cap drift at 16 MiB).
-        heap_at_1000.should be <= (heap_at_100 + 16_u64 * 1024_u64 * 1024_u64)
+        stats_1000 = GC.stats
+        live_at_1000 = stats_1000.heap_size &- stats_1000.free_bytes
+        # Post-GC live bytes (`heap_size - free_bytes`) across 900 full method-body re-types
+        # must remain flat (cap drift at 16 MiB regardless of total Boehm GC arena size).
+        live_at_1000.should be <= (live_at_100 + 16_u64 * 1024_u64 * 1024_u64)
       end
     end
   end

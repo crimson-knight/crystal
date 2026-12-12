@@ -224,6 +224,12 @@ module Crystal
       @kept_state.try(&.program.infer_reuse_replaced_def_ids.size) || 0
     end
 
+    # Returns the number of `Def` instances retained in the kept program's
+    # `CleanupTransformer` deduplication set.
+    def retained_cleanup_defs_count : Int32
+      @kept_state.try(&.program.cleanup_transformer.transformed_defs_count) || 0
+    end
+
     private def run_full_check(
       expanded_entry : String,
       request : FrontendCheckRequest,
@@ -961,9 +967,34 @@ module Crystal
       end
 
       list_of_callers.each(&.retarget(old_typed_def, typed_def))
+      program.cleanup_transformer.forget_replaced_def(old_typed_def)
+      detach_replaced_def_calls(old_typed_def)
       if collected_defs = program.infer_reuse_new_typed_defs
         collected_defs << typed_def
       end
+    end
+
+    private class ReplacedCallDetachVisitor < Visitor
+      def visit(node : ASTNode) : Bool
+        unless node.dependencies.empty?
+          node.unbind_from(node.dependencies.to_a)
+        end
+        true
+      end
+
+      def visit(node : Call) : Bool
+        node.each_target_def do |callee|
+          callee.remove_observer(node)
+        end
+        unless node.dependencies.empty?
+          node.unbind_from(node.dependencies.to_a)
+        end
+        true
+      end
+    end
+
+    private def detach_replaced_def_calls(old_typed_def : Def) : Nil
+      old_typed_def.body.accept(ReplacedCallDetachVisitor.new)
     end
 
     private def generic_owner?(owner : Type) : Bool
