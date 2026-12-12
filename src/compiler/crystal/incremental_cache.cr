@@ -56,11 +56,11 @@ module Crystal
   # Stored in the incremental cache so that subsequent compilations can
   # pre-size hash tables and string pools, reducing rehash overhead.
   record AllocationHints,
-    string_pool_capacity : Int32 = 0,
-    unions_capacity : Int32 = 0,
-    total_types_count : Int32 = 0,
-    total_defs_count : Int32 = 0,
-    module_count : Int32 = 0 do
+    string_pool_capacity : UInt32 = 0_u32,
+    unions_capacity : UInt32 = 0_u32,
+    total_types_count : UInt32 = 0_u32,
+    total_defs_count : UInt64 = 0_u64,
+    module_count : UInt32 = 0_u32 do
     include JSON::Serializable
   end
 
@@ -92,6 +92,10 @@ module Crystal
     getter prelude : String
     getter file_fingerprints : Hash(String, FileFingerprint)
 
+    # Roots in command-line order, including duplicates. Old records have
+    # none and cannot match a build, which always has at least one root.
+    getter list_of_source_roots = [] of String
+
     # Per-file top-level signatures extracted after the TopLevelVisitor pass.
     # Used by Phase 6 signature tracking to determine whether a changed file
     # has only body-level changes (signature identical) or structural changes
@@ -122,16 +126,13 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter glob_requires : Array(Program::GlobRequire)? = nil
 
-    # The programs the macros of the previous compilation ran (`run`), with
-    # their arguments, the folder the compilation ran in, and when it began to
-    # read the sources: a file such a program reads that changed since then
-    # changes the program though no fingerprinted file changed. Nil in an old
-    # cache.
+    # The programs and arguments used by the previous build. Reuse requires
+    # the same working directory and complete, matching content observations.
     @[JSON::Field(emit_null: false)]
     getter macro_program_runs : Array(Program::MacroProgramRun)? = nil
 
-    # The content of every input of those programs, observed before their
-    # first run and compared again when the cache was saved
+    # The content of every input of those programs, observed before each
+    # run and compared again when the cache was saved
     # (`MacroProgramInputs`). Nil when a cache records programs but no
     # usable observations: the next build compiles again.
     @[JSON::Field(emit_null: false)]
@@ -145,6 +146,8 @@ module Crystal
     getter macro_file_checks : Hash(String, Bool)? = nil
     @[JSON::Field(emit_null: false)]
     getter working_directory : String? = nil
+
+    # Legacy timestamp retained for decoding older records only.
     @[JSON::Field(emit_null: false)]
     getter sources_checked_at_unix_ms : Int64? = nil
 
@@ -167,7 +170,8 @@ module Crystal
                    @build_shape_identity : String? = nil,
                    @macro_program_inputs : MacroProgramInputs? = nil,
                    @macro_read_files : Hash(String, String?)? = nil,
-                   @macro_file_checks : Hash(String, Bool)? = nil)
+                   @macro_file_checks : Hash(String, Bool)? = nil,
+                   @list_of_source_roots : Array(String) = [] of String)
     end
   end
 

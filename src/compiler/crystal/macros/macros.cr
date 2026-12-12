@@ -6,17 +6,6 @@ class Crystal::Program
   # Returns a `MacroExpander` to expand macro code into crystal code.
   getter(macro_expander) { MacroExpander.new self }
 
-  # A cache of compiled "macro run" files.
-  # The keys are filenames that were compiled, the values are executable
-  # filenames ready to be run (so they don't need to be compiled twice),
-  # together with the time it took to compile them and whether a previous
-  # compilation was reused.
-  # The elapsed time is only needed for stats. The manifest describes the
-  # sources and macro reads of this particular executable.
-  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
-    manifest : MacroCompilation? = nil
-  property compiled_macros_cache = {} of String => CompiledMacroRun
-
   property interpreted_node_hook : Proc(ASTNode, Bool, Bool, Location?, Nil)? = nil
   property macro_expanded_hook : Proc(Nil)? = nil
   property macro_expansion_error_hook : Proc(::Exception?, Nil)? = nil
@@ -130,7 +119,7 @@ class Crystal::Program
       # made while it runs cannot be recorded as the input of its output.
       if inputs = macro_program_inputs
         manifest = compiled_macro_run.manifest
-        inputs.observe_run(filename, args, Dir.current, manifest.try(&.list_of_sources), manifest.try(&.inputs))
+        inputs.observe_run(filename, args, Dir.current, manifest.list_of_sources, manifest.inputs)
       end
 
       out_io = IO::Memory.new
@@ -139,6 +128,13 @@ class Crystal::Program
       MacroRunResult.new(out_io.to_s, err_io.to_s, $?)
     end
   {% end %}
+
+  {% unless flag?(:without_llvm) %}
+  # A generator executable and its required provenance, indexed by source
+  # filename for the lifetime of this compilation. Elapsed time is for stats.
+  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
+    manifest : MacroCompilation
+  property compiled_macros_cache = {} of String => CompiledMacroRun
 
   # A file a macro run program was compiled from: its modification time in
   # whole seconds, and the content hash and byte size of the text the
@@ -152,11 +148,15 @@ class Crystal::Program
   # The effective sources and compile-time inputs of a generator. Older
   # caches hold just an array of timestamps, so decoding them fails closed.
   record MacroCompilation, list_of_sources : Array(RequireWithTimestamp), inputs : MacroProgramInputs,
-    executable_hash : String, working_directory : String do
+    executable_hash : String, working_directory : String, host_build_identity : String,
+    compiler_identity : String, list_of_flags : Array(String) do
     include JSON::Serializable
   end
 
-  {% unless flag?(:without_llvm) %}
+  # Returns the generator executable with the manifest of its compilation.
+  # Reuse requires matching host settings, compiler, sources, macro inputs
+  # and executable bytes. Explicit seed writes always rebuild the generator
+  # and refresh its installation metadata.
   def macro_compile(filename : String) : CompiledMacroRun
     time = Time.instant
 
@@ -214,7 +214,8 @@ class Crystal::Program
 
     inputs = result.program.macro_program_inputs || raise Error.new("Missing macro compiler observations")
     inputs.record_compilation(host, result.program)
-    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(executable_path), Dir.current)
+    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(executable_path),
+      Dir.current, host.build_shape_identity, generator_compiler_identity, host.flags.dup)
     File.open(requires_path, "w") do |file|
       manifest.to_json(file)
     end
@@ -408,6 +409,16 @@ class Crystal::Program
     end
   end
 
+  # The IR cache shares its executable hash with generators. LLVM versions
+  # before 15 cannot supply that hash, so use the seed identity there.
+  private def generator_compiler_identity : String
+    {% if LibLLVM::IS_LT_150 %}
+      macro_run_compiler_identity || raise Error.new("Missing generator compiler identity")
+    {% else %}
+      IrSkip.compiler_identity
+    {% end %}
+  end
+
   # Compares the complete source set and its contents. A packaged seed also
   # has an installation timestamp contract (see `#seeded_macro_run`).
   private def reusable_previous_compilation(filename : String, executable_path : String, recorded_requires_path : String, requires_path : String,
@@ -415,6 +426,10 @@ class Crystal::Program
     return unless File.exists?(executable_path) && File.exists?(recorded_requires_path) && File.exists?(requires_path)
 
     manifest = MacroCompilation.from_json(File.read(requires_path))
+    host = host_compiler
+    return unless manifest.list_of_flags == host.flags
+    return unless manifest.compiler_identity == generator_compiler_identity
+    return unless seed || manifest.host_build_identity == host.build_shape_identity
     return unless seed || manifest.working_directory == Dir.current
     return if manifest.inputs.reason_changed(program: self)
 

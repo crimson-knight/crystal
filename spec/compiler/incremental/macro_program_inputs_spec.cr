@@ -176,12 +176,54 @@ describe Crystal::MacroProgramInputs do
     end
 
     context "just past the boundary with inconsistent or missing source evidence" do
-      it "keeps the first observation of an input when a later run observes it again" do
+      it "keeps the first observation and refuses the conflict through restoration and reload" do
         with_inputs("first_observation") do |directory, inputs|
           layout = File.join(directory, "views", "layout.txt")
+          tool = File.join(directory, "tools", "render.cr")
+          first = inputs.fingerprint_by_filename[layout]
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should be_nil
           write_keeping_mtime(layout, "LAYOUT\n")
-          inputs.observe_run(File.join(directory, "tools", "render.cr"), ["views/page.txt", "partials"], directory, [compiled_source(File.join(directory, "tools", "render.cr"))])
-          inputs.reason_changed.should_not be_nil
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.fingerprint_by_filename[layout].should eq(first)
+          reason = "macro runs observed different contents of #{layout}"
+          inputs.reason_changed.should eq(reason)
+          write_keeping_mtime(layout, "layout\n")
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should eq(reason)
+          Crystal::MacroProgramInputs.from_json(inputs.to_json).reason_changed.should eq(reason)
+        end
+      end
+
+      it "retains a conflicting listing after the added entry disappears" do
+        with_inputs("restored_listing") do |directory, inputs|
+          tool = File.join(directory, "tools", "render.cr")
+          folder = File.join(directory, "partials")
+          first = inputs.tree_listing_by_folder[folder]
+          path = File.join(folder, "nested", "extra")
+          Dir.mkdir(path)
+          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)])
+          reason = "macro runs observed different listings of #{folder}"
+          inputs.tree_listing_by_folder[folder].should eq(first)
+          inputs.reason_changed.should eq(reason)
+          Dir.delete(path)
+          inputs.reason_changed.should eq(reason)
+          inputs.clear
+          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should be_nil
+        end
+      end
+
+      it "refuses a second compilation with missing source evidence" do
+        with_tempfile("lost_source") do |directory|
+          tool = File.join(directory, "tools", "render.cr")
+          write_file(tool, "print 1")
+          inputs = Crystal::MacroProgramInputs.new([] of String)
+          manifest = Crystal::MacroProgramInputs.new([] of String)
+          inputs.observe_run(tool, [] of String, directory, [compiled_source(tool)], manifest)
+          inputs.reason_changed.should be_nil
+          inputs.observe_run(tool, [] of String, directory, nil, manifest)
+          inputs.reason_changed.should eq("the sources of macro program #{tool} have no recorded content hashes")
         end
       end
 
@@ -285,6 +327,62 @@ describe Crystal::MacroProgramInputs do
         Dir.mkdir("a")
         Dir.mkdir("b")
         Crystal::MacroProgramInputs.read_listing(".", true, [] of String).should_not eq(first)
+      end
+    end
+
+    context "at the boundary of the shared traversal budget" do
+      it "counts the folder and its last accepted child, then refuses the next nested entry" do
+        with_tempfile("walk_limit") do |directory|
+          tool = File.join(directory, "tools", "emit.cr")
+          folder = File.join(directory, "data")
+          nested = File.join(folder, "nested")
+          last = File.join(nested, "last")
+          extra = File.join(nested, "extra")
+          write_file(tool, "print 1")
+          Dir.mkdir_p(nested)
+          inputs = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 2_u32)
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should be_nil
+          inputs.fingerprint_by_filename.has_key?(last).should be_false
+          inputs.clear
+          write_file(last, "")
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should be_nil
+          inputs.fingerprint_by_filename[last].byte_size.should eq(0_u64)
+          accepted = inputs.tree_listing_by_folder[folder]
+          accepted.should_not eq(Crystal::MacroProgramInputs::UNKNOWN_LISTING)
+
+          # The only top-level entry is nested. The third entry always
+          # crosses the shared limit in the recursive call.
+          write_file(extra, "")
+          Crystal::MacroProgramInputs.read_listing(folder, true, [] of String, 2_u32).should be_nil
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.tree_listing_by_folder[folder].should eq(Crystal::MacroProgramInputs::UNKNOWN_LISTING)
+          inputs.fingerprint_by_filename.has_key?(extra).should be_false
+          reason = "the files under #{folder}, which a macro program can read, changed"
+          inputs.reason_changed.should eq(reason)
+          File.delete(extra)
+          inputs.reason_changed.should eq(reason)
+          inputs.clear
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.tree_listing_by_folder[folder].should eq(accepted)
+          inputs.reason_changed.should be_nil
+        end
+      end
+
+      it "accepts an empty walk at zero and only the supported upper limit" do
+        with_tempdir("zero_walk") do
+          Crystal::MacroProgramInputs.read_listing(".", false, [] of String, 0_u32).should_not be_nil
+          File.write("first", "")
+          Crystal::MacroProgramInputs.read_listing(".", false, [] of String, 0_u32).should be_nil
+          Crystal::MacroProgramInputs.read_listing(".", false, [] of String, 1_u32).should_not be_nil
+        end
+        Crystal::MacroProgramInputs.read_listing(".", true, [] of String, 200_001_u32).should be_nil
+        Crystal::MacroProgramInputs::MAXIMUM_ENTRY_COUNT.should eq(200_000_u32)
+        Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_000_u32).reason_changed.should be_nil
+        expect_raises(ArgumentError, "Macro folder limit exceeds 200000") do
+          Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_001_u32)
+        end
       end
     end
 

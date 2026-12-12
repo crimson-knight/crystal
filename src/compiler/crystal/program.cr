@@ -700,11 +700,11 @@ module Crystal
       set_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments)
     end
 
-    # The content of everything the programs this program's macros ran can
-    # read, observed before each run (`MacroProgramInputs`); `nil` when no
-    # later build compares it (neither an incremental build nor one the
-    # build server keeps).
-    property macro_program_inputs : MacroProgramInputs? = nil
+    {% unless flag?(:without_llvm) %}
+      # Inputs observed before each macro program runs, when a later
+      # incremental build or the build server can reuse the result.
+      property macro_program_inputs : MacroProgramInputs? = nil
+    {% end %}
 
     def run_requires(node : Require, filenames, &) : Nil
       dependency_printer = compiler.try(&.dependency_printer)

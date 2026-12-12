@@ -7,7 +7,7 @@ module Crystal
   # folder trees its arguments name, and the files next to an argument file
   # (a template's layout), together with the listing of every such folder.
   #
-  # Each input is observed before the first run that can read it
+  # Each input is observed before each run that can read it
   # (`#observe_run`) and compared again when the build saves its incremental
   # cache (`#reason_changed`). An input that changed in between leaves the
   # cache without a usable record, so the next build compiles again instead
@@ -35,7 +35,7 @@ module Crystal
     getter list_of_excluded_paths : Array(String)
 
     # The content hash of every file a macro program can read, observed
-    # before the first run that can read it.
+    # before each run that can read it.
     getter fingerprint_by_filename = {} of String => FileFingerprint
 
     # The listing hash of every folder whose whole tree a macro program can
@@ -122,7 +122,15 @@ module Crystal
       nil
     end
 
-    def initialize(@list_of_excluded_paths : Array(String))
+    MAXIMUM_ENTRY_COUNT = InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT.to_u32
+
+    # A smaller walk budget can exercise the boundary on a small tree.
+    # Cache data can never raise the limit used for validation.
+    @[JSON::Field(ignore: true)]
+    @maximum_entry_count = MAXIMUM_ENTRY_COUNT
+
+    def initialize(@list_of_excluded_paths : Array(String), *, @maximum_entry_count : UInt32 = MAXIMUM_ENTRY_COUNT)
+      raise ArgumentError.new("Macro folder limit exceeds #{MAXIMUM_ENTRY_COUNT}") if @maximum_entry_count > MAXIMUM_ENTRY_COUNT
     end
 
     # Forgets every observation, before the build server runs the programs
@@ -146,14 +154,20 @@ module Crystal
     # compilation read; `nil` when it did not record them), its folder tree,
     # every file and folder tree an argument names, and the files next to an
     # argument file. Relative names are relative to *working_directory*.
-    # Inputs a previous run already recorded keep their first observation.
+    # A conflicting observation permanently disqualifies this build, even
+    # when the next run restores the first version before the cache is saved.
     def observe_run(program_filename : String, list_of_arguments : Array(String), working_directory : String,
                     list_of_sources : Array(Program::RequireWithTimestamp)?, compile_inputs : MacroProgramInputs? = nil) : Nil
       LOCK.synchronize do
         buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
-        unless @inputs_by_program.has_key?(program_filename)
-          observe_sources(program_filename, list_of_sources)
-          @inputs_by_program[program_filename] = compile_inputs if compile_inputs
+        observe_sources(program_filename, list_of_sources)
+        if previous = @inputs_by_program[program_filename]?
+          # The in-memory cache supplies the same manifest for every run.
+          unless compile_inputs && previous.same?(compile_inputs)
+            @unusable_reason ||= "the compilation of macro program #{program_filename} changed between runs"
+          end
+        elsif compile_inputs
+          @inputs_by_program[program_filename] = compile_inputs
         end
 
         program_path = MacroProgramInputs.input_path(program_filename, working_directory)
@@ -257,7 +271,6 @@ module Crystal
     # which every argument file adds. A file that exists but cannot be read
     # gets a fingerprint that matches nothing.
     private def observe_file(path : String, buffer : Bytes) : Nil
-      return if @fingerprint_by_filename.has_key?(path)
       return if MacroProgramInputs.excluded?(path, @list_of_excluded_paths)
 
       # A listed file that vanished or changed kind cannot be omitted.
@@ -266,18 +279,29 @@ module Crystal
         return
       end
 
-      @fingerprint_by_filename[path] = IncrementalCache.fingerprint(path, buffer)
+      current = IncrementalCache.fingerprint(path, buffer)
+      if previous = @fingerprint_by_filename[path]?
+        if previous.content_hash != current.content_hash || previous.byte_size != current.byte_size
+          @unusable_reason ||= "macro runs observed different contents of #{path}"
+        end
+      else
+        @fingerprint_by_filename[path] = current
+      end
     rescue IO::Error | ArgumentError
       @fingerprint_by_filename[path] = FileFingerprint.new(filename: path, mtime_epoch: 0_i64, content_hash: "", byte_size: 0_u64)
     end
 
     private def observe_folder(folder : String, recursive : Bool, buffer : Bytes) : Nil
       listings = recursive ? @tree_listing_by_folder : @flat_listing_by_folder
-      return if listings.has_key?(folder)
-
-      if listing = MacroProgramInputs.read_listing(folder, recursive, @list_of_excluded_paths)
+      if listing = MacroProgramInputs.read_listing(folder, recursive, @list_of_excluded_paths, @maximum_entry_count)
         listing_hash, list_of_files = listing
-        listings[folder] = listing_hash
+        if previous = listings[folder]?
+          if previous != listing_hash
+            @unusable_reason ||= "macro runs observed different listings of #{folder}"
+          end
+        else
+          listings[folder] = listing_hash
+        end
         list_of_files.each { |path| observe_file(path, buffer) }
       else
         listings[folder] = UNKNOWN_LISTING
@@ -299,13 +323,15 @@ module Crystal
     # (and a symbolic link with its target), so a file added, removed,
     # renamed or replaced by another kind of entry changes it; the content of
     # each regular file is compared through its own fingerprint.
-    def self.read_listing(folder : String, recursive : Bool, list_of_excluded_paths : Array(String)) : {String, Array(String)}?
+    def self.read_listing(folder : String, recursive : Bool, list_of_excluded_paths : Array(String),
+                          maximum_entry_count : UInt32 = MAXIMUM_ENTRY_COUNT) : {String, Array(String)}?
+      return nil if maximum_entry_count > MAXIMUM_ENTRY_COUNT
       folder_info = File.info?(folder)
       unless folder_info && folder_info.directory?
         return {IncrementalCache.content_hash(folder_info ? "not a folder" : "no folder"), [] of String}
       end
 
-      walk = FolderWalk.new(recursive, list_of_excluded_paths)
+      walk = FolderWalk.new(recursive, list_of_excluded_paths, maximum_entry_count)
       walk.run(folder, "")
       return nil if walk.incomplete?
 
@@ -325,18 +351,18 @@ module Crystal
       getter? incomplete = false
       @entry_count = 0_u32
 
-      def initialize(@recursive : Bool, @list_of_excluded_paths : Array(String))
+      def initialize(@recursive : Bool, @list_of_excluded_paths : Array(String), @maximum_entry_count : UInt32)
       end
 
       def run(folder : String, relative_folder : String) : Nil
         Dir.each_child(folder) do |name|
           return if @incomplete
 
-          @entry_count += 1_u32
-          if @entry_count > InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT
+          if @entry_count >= @maximum_entry_count
             @incomplete = true
             return
           end
+          @entry_count += 1_u32
 
           path = File.join(folder, name)
           next if MacroProgramInputs.excluded?(path, @list_of_excluded_paths)

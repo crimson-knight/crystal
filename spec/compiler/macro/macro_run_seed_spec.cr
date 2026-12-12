@@ -43,6 +43,39 @@ private def new_program(flags = [] of String)
   program
 end
 
+describe "Program#macro_compile with an ordinary cache" do
+  it "requires the host settings, separate flags and compiler identity on each reuse" do
+    with_tempfile("ordinary_manifest") do |directory|
+      Dir.mkdir_p(directory)
+      tool = File.join(directory, "emit.cr")
+      File.write(tool, %(print "current"\n))
+      first = new_program.macro_compile(tool)
+      first.reused.should be_false
+      path = File.join(File.dirname(first.filename), "requires")
+      new_program.macro_compile(tool).reused.should be_true
+
+      %w[compiler_identity host_build_identity list_of_flags].each do |field|
+        original = File.read(path)
+        damaged = original.sub(%("#{field}":), %("missing_#{field}":))
+        damaged.should_not eq(original)
+        File.write(path, damaged)
+        repaired = new_program.macro_compile(tool)
+        repaired.reused.should be_false
+        Process.capture(repaired.filename).should eq("current")
+        new_program.macro_compile(tool).reused.should be_true
+      end
+
+      manifest = Crystal::Program::MacroCompilation.from_json(File.read(path))
+      File.write(path, manifest.copy_with(compiler_identity: "other").to_json)
+      new_program.macro_compile(tool).reused.should be_false
+      manifest = Crystal::Program::MacroCompilation.from_json(File.read(path))
+      File.write(path, manifest.copy_with(host_build_identity: "other").to_json)
+      new_program.macro_compile(tool).reused.should be_false
+      new_program.macro_compile(tool).reused.should be_true
+    end
+  end
+end
+
 describe "Program#macro_compile with a macro run seed" do
   it "runs the seeded program instead of compiling it into an empty cache" do
     with_seeded_macro_run do |tool, seeded_executable|

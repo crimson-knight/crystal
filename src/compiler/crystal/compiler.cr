@@ -657,6 +657,7 @@ module Crystal
     # snapshot) takes them from the texts that program was typed from
     # (`#adopt_source_record`).
     getter parsed_source_digests = {} of String => {String, UInt32}
+    @list_of_source_roots = [] of String
 
     # Whether a compilation that is not incremental also records
     # `#parsed_source_digests`: a macro run program's compiler does, so its
@@ -884,6 +885,7 @@ module Crystal
       # Reset incremental state from previous compilation (watch mode)
       @compilation_skipped = false
       @link_skipped = false
+      @list_of_source_roots = source.map(&.filename)
       @parsed_source_digests.clear
       @macro_read_files.clear
       @macro_file_checks.clear
@@ -917,7 +919,8 @@ module Crystal
         cached_data = @current_cached_data
 
         if cached_data && !cached_data.file_fingerprints.empty?
-          any_changed = source.any? { |entry| !cached_data.file_fingerprints.has_key?(entry.filename) }
+          any_changed = cached_data.list_of_source_roots != @list_of_source_roots
+          any_changed ||= source.any? { |entry| !cached_data.file_fingerprints.has_key?(entry.filename) }
           any_changed ||= IncrementalCache.any_file_changed?(
             cached_data.file_fingerprints,
             precomputed_digests: @parsed_source_digests,
@@ -1129,7 +1132,8 @@ module Crystal
         if hints = @current_cached_data.try(&.allocation_hints)
           # Pre-size the string pool (add 25% headroom)
           if hints.string_pool_capacity > 8
-            capacity = (hints.string_pool_capacity * 5 // 4).clamp(8, 1_000_000)
+            # Bound the cached count before adding 25% headroom.
+            capacity = hints.string_pool_capacity.clamp(8_u32, 800_000_u32).to_i32 * 5 // 4
             program.string_pool = StringPool.new(capacity)
           end
         end
@@ -3142,11 +3146,11 @@ module Crystal
 
       # Capture allocation sizing hints from the current compilation
       hints = AllocationHints.new(
-        string_pool_capacity: program.string_pool.size,
-        unions_capacity: program.unions.size,
+        string_pool_capacity: program.string_pool.size.to_u32,
+        unions_capacity: program.unions.size.to_u32,
         total_types_count: count_all_types(program),
         total_defs_count: count_all_defs(program),
-        module_count: @last_modules_total || 1,
+        module_count: @last_modules_total.to_u32,
       )
 
       # Capture file-level dependencies (convert Set to sorted Array for JSON)
@@ -3176,6 +3180,7 @@ module Crystal
         flags: @flags.dup,
         prelude: @prelude,
         file_fingerprints: fingerprints,
+        list_of_source_roots: @list_of_source_roots,
         file_signatures: @last_file_signatures,
         allocation_hints: hints,
         file_dependencies: file_deps,
@@ -3191,17 +3196,18 @@ module Crystal
       IncrementalCache.save(output_dir, data, cache_filename)
     end
 
-    private def count_all_types(program : Program) : Int32
-      count = 0
-      program.types.each_value { |_| count += 1 }
+    private def count_all_types(program : Program) : UInt32
+      count = 0_u32
+      program.types.each_value { |_| count += 1_u32 }
       count
     end
 
-    private def count_all_defs(program : Program) : Int32
-      count = 0
+    # The sum of one collection size per type can exceed a single UInt32.
+    private def count_all_defs(program : Program) : UInt64
+      count = 0_u64
       program.types.each_value do |type|
         if type.responds_to?(:def_instances)
-          count += type.def_instances.size
+          count += type.def_instances.size.to_u64
         end
       end
       count

@@ -330,8 +330,12 @@ module Crystal
           @program.compiler.try &.record_macro_read_file(filename, content)
           @last = StringLiteral.new(content)
         rescue ex
-          @program.infer_reuse_record.try &.add_file_read(filename, nil)
-          @program.compiler.try &.record_macro_read_file(filename, nil)
+          # A NUL can never name a file. Trying to construct a path for it
+          # here would raise again before an optional read could return nil.
+          unless filename.includes?('\0')
+            @program.infer_reuse_record.try &.add_file_read(filename, nil)
+            @program.compiler.try &.record_macro_read_file(filename, nil)
+          end
           node.raise ex.to_s unless nilable
           @last = NilLiteral.new
         end

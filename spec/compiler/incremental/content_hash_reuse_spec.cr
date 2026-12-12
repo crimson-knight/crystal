@@ -242,6 +242,11 @@ describe "#compile_configure_program" do
         entry_hash = original_data.file_fingerprints[program].content_hash
         entry_hash.should_not be_empty
 
+        original_data.list_of_source_roots.should eq([program])
+        File.write(cache_file, original_json.sub("list_of_source_roots", "legacy_roots"))
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        build_incremental(program, executable).compilation_skipped?.should be_true
+
         # Case 1: empty content_hash (what incremental-9 cold builds wrote).
         File.write(cache_file, original_json.sub(entry_hash, ""))
         build_incremental(program, executable).compilation_skipped?.should be_false
@@ -719,6 +724,30 @@ describe Crystal::FileFingerprint do
     end
     expect_raises(JSON::ParseException, /byte_size/) do
       Crystal::FileFingerprint.from_json(encoded.sub("byte_size", "other"))
+    end
+  end
+end
+
+describe Crystal::AllocationHints do
+  it "treats missing hints as zero and round trips the largest collection and aggregate counts" do
+    Crystal::AllocationHints.from_json("{}").should eq(Crystal::AllocationHints.new)
+    hints = Crystal::AllocationHints.new(UInt32::MAX, UInt32::MAX, UInt32::MAX, UInt64::MAX, UInt32::MAX)
+    Crystal::AllocationHints.from_json(hints.to_json).should eq(hints)
+  end
+
+  it "rejects each negative or overflowing count independently" do
+    zero = Crystal::AllocationHints.new.to_json
+    %w[string_pool_capacity unions_capacity total_types_count module_count].each do |key|
+      {"-1", "4294967296"}.each do |invalid|
+        expect_raises(JSON::ParseException, /UInt32/) do
+          Crystal::AllocationHints.from_json(zero.sub(%("#{key}":0), %("#{key}":#{invalid})))
+        end
+      end
+    end
+    {"-1", "18446744073709551616"}.each do |invalid|
+      expect_raises(JSON::ParseException, /UInt64/) do
+        Crystal::AllocationHints.from_json(zero.sub(%("total_defs_count":0), %("total_defs_count":#{invalid})))
+      end
     end
   end
 end
