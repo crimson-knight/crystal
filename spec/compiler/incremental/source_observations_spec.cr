@@ -5,14 +5,14 @@ describe Crystal::Compiler do
     it "returns the cached digest" do
       compiler = Crystal::Compiler.new
       digest = compiler.record_parsed_source_content("source.cr", "a")
-      compiler.parsed_source_digests["source.cr"].should eq({digest, 1_i64})
+      compiler.parsed_source_digests["source.cr"].should eq({digest, 1_u32})
     end
 
     context "at the boundary of an empty source" do
       it "records zero bytes" do
         compiler = Crystal::Compiler.new
         compiler.record_parsed_source_content("empty.cr", "")
-        compiler.parsed_source_digests["empty.cr"].should eq({Crystal::IncrementalCache.content_hash(""), 0_i64})
+        compiler.parsed_source_digests["empty.cr"].should eq({Crystal::IncrementalCache.content_hash(""), 0_u32})
       end
     end
 
@@ -157,14 +157,14 @@ describe Crystal::SemanticVisitor do
   describe "#visit" do
     it "records the source a host compiler required" do
       observe_required_file("VALUE = 1") do |pair|
-        pair.should eq({Crystal::IncrementalCache.content_hash("VALUE = 1"), 9_i64})
+        pair.should eq({Crystal::IncrementalCache.content_hash("VALUE = 1"), 9_u32})
       end
     end
 
     context "at the boundary of a required empty file" do
       it "keeps its digest" do
         observe_required_file("") do |pair|
-          pair.should eq({Crystal::IncrementalCache.content_hash(""), 0_i64})
+          pair.should eq({Crystal::IncrementalCache.content_hash(""), 0_u32})
         end
       end
     end

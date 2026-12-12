@@ -74,7 +74,7 @@ module Crystal
     filename : String,
     mtime_epoch : Int64,
     content_hash : String,
-    byte_size : Int64 do
+    byte_size : UInt64 do
     include JSON::Serializable
   end
 
@@ -182,10 +182,10 @@ module Crystal
     PENDING_CACHE_FILENAME = "incremental_cache.pending.json"
 
     # Buffer size for streaming file hashes without per-file heap allocations.
-    HASH_BUFFER_SIZE = 65_536
+    HASH_BUFFER_SIZE = 65_536_u32
 
     # Minimum number of files to hash before fanning out across worker fibers.
-    PARALLEL_HASH_THRESHOLD = 32
+    PARALLEL_HASH_THRESHOLD = 32_u8
 
     # Computes the content hash of *bytes*, tagged with the algorithm name so
     # records from older cache formats (empty string or untagged MD5) never
@@ -216,28 +216,28 @@ module Crystal
       raise ArgumentError.new("The hash buffer is empty: a read into it returns no bytes") if buffer.empty?
     end
 
-    private def self.hash_file_with_size(filename : String, buffer : Bytes) : {String, Int64}
+    private def self.hash_file_with_size(filename : String, buffer : Bytes) : {String, UInt64}
       check_hash_buffer(buffer)
-      File.open(filename, "rb") do |file|
-        total_bytes = 0_i64
-        digest = {% if LibLLVM::IS_LT_150 %}
-                   hasher = Crystal::Digest::SHA256.new
-                   while (bytes_read = file.read(buffer)) > 0
-                     total_bytes += bytes_read
-                     hasher.update(buffer[0, bytes_read])
-                   end
-                   "sha256:#{hasher.final.hexstring}"
-                 {% else %}
-                   hasher = LLVM::Blake3.new
-                   while (bytes_read = file.read(buffer)) > 0
-                     total_bytes += bytes_read
-                     hasher.update(buffer[0, bytes_read])
-                   end
-                   "blake3:#{hasher.hexfinal}"
-                 {% end %}
+      File.open(filename, "rb") { |file| hash_stream(file, buffer) }
+    end
 
-        {digest, total_bytes}
+    # A streamed macro input can exceed the maximum size of a Crystal String.
+    private def self.hash_stream(file : File, buffer : Bytes) : {String, UInt64}
+      total_bytes = 0_u64
+      hasher = {% if LibLLVM::IS_LT_150 %}
+                 Crystal::Digest::SHA256.new
+               {% else %}
+                 LLVM::Blake3.new
+               {% end %}
+      while (bytes_read = file.read(buffer)) > 0
+        total_bytes += bytes_read.to_u64
+        hasher.update(buffer[0, bytes_read])
       end
+      {% if LibLLVM::IS_LT_150 %}
+        {"sha256:#{hasher.final.hexstring}", total_bytes}
+      {% else %}
+        {"blake3:#{hasher.hexfinal}", total_bytes}
+      {% end %}
     end
 
     # Load cache data from disk. Returns nil if missing, corrupt, or
@@ -278,22 +278,7 @@ module Crystal
       check_hash_buffer(buffer)
       File.open(filename, "rb") do |file|
         file_info = file.info
-        total_bytes = 0_i64
-        digest = {% if LibLLVM::IS_LT_150 %}
-                   hasher = Crystal::Digest::SHA256.new
-                   while (bytes_read = file.read(buffer)) > 0
-                     total_bytes += bytes_read
-                     hasher.update(buffer[0, bytes_read])
-                   end
-                   "sha256:#{hasher.final.hexstring}"
-                 {% else %}
-                   hasher = LLVM::Blake3.new
-                   while (bytes_read = file.read(buffer)) > 0
-                     total_bytes += bytes_read
-                     hasher.update(buffer[0, bytes_read])
-                   end
-                   "blake3:#{hasher.hexfinal}"
-                 {% end %}
+        digest, total_bytes = hash_stream(file, buffer)
 
         FileFingerprint.new(
           filename: filename,
@@ -317,8 +302,8 @@ module Crystal
     # (`false`) is returned only after the content hash of every file matches.
     def self.any_file_changed?(
       fingerprints : Hash(String, FileFingerprint),
-      precomputed_digests : Hash(String, {String, Int64})? = nil,
-      n_threads : Int32 = 1,
+      precomputed_digests : Hash(String, {String, UInt32})? = nil,
+      n_threads : UInt32 = 1_u32,
     ) : Bool
       return true if fingerprints.empty?
 
@@ -372,25 +357,25 @@ module Crystal
       false
     end
 
-    private def self.any_content_hash_mismatch?(list_of_fingerprints : Array(FileFingerprint), n_threads : Int32) : Bool
+    private def self.any_content_hash_mismatch?(list_of_fingerprints : Array(FileFingerprint), n_threads : UInt32) : Bool
       {% unless flag?(:without_mt) %}
-        worker_count = {n_threads, list_of_fingerprints.size}.min
-        if worker_count > 1 && list_of_fingerprints.size >= PARALLEL_HASH_THRESHOLD
-          mismatch = Atomic(Int32).new(0)
-          next_index = Atomic(Int32).new(0)
-          count = list_of_fingerprints.size
+        count = list_of_fingerprints.size.to_u32
+        worker_count = {n_threads, count}.min
+        if worker_count > 1 && count >= PARALLEL_HASH_THRESHOLD
+          mismatch = Atomic(Bool).new(false)
+          next_index = Atomic(UInt32).new(0_u32)
           wg = WaitGroup.new
 
           worker_count.times do
             wg.spawn do
               buffer = Bytes.new(HASH_BUFFER_SIZE)
               loop do
-                break if mismatch.get(:relaxed) != 0
-                index = next_index.add(1, :relaxed)
+                break if mismatch.get(:relaxed)
+                index = next_index.add(1_u32, :relaxed)
                 break if index >= count
 
                 unless file_content_matches?(list_of_fingerprints[index], buffer)
-                  mismatch.set(1, :relaxed)
+                  mismatch.set(true, :relaxed)
                   break
                 end
               end
@@ -398,7 +383,7 @@ module Crystal
           end
 
           wg.wait
-          return mismatch.get(:acquire) != 0
+          return mismatch.get(:acquire)
         end
       {% end %}
 
@@ -414,7 +399,7 @@ module Crystal
     def self.changed_files(
       old_data : IncrementalCacheData,
       current_files : Set(String),
-      precomputed_digests : Hash(String, {String, Int64})? = nil,
+      precomputed_digests : Hash(String, {String, UInt32})? = nil,
     ) : Set(String)
       changed = Set(String).new
       buffer = Bytes.new(HASH_BUFFER_SIZE)

@@ -472,7 +472,7 @@ describe ".any_file_changed?" do
       Dir.mkdir_p(directory)
       buf_size = Crystal::IncrementalCache::HASH_BUFFER_SIZE
 
-      [buf_size, buf_size + 1].each do |size|
+      [buf_size - 1_u32, buf_size, buf_size + 1_u32].each do |size|
         path = File.join(directory, "chunk_#{size}.cr")
         bytes = Bytes.new(size, 'a'.ord.to_u8)
         File.write(path, bytes)
@@ -484,11 +484,14 @@ describe ".any_file_changed?" do
         Crystal::IncrementalCache.any_file_changed?(fps).should be_false
 
         # Flip byte at index 0, last byte of first chunk (buf_size - 1), and final byte (size - 1).
-        [0, buf_size - 1, size - 1].uniq.each do |offset|
+        [0_u32, buf_size - 1_u32, size - 1_u32].uniq.each do |offset|
+          next if offset >= size
           mutated = bytes.dup
           mutated[offset] = 'b'.ord.to_u8
           write_preserving_mtime(path, mutated)
           Crystal::IncrementalCache.any_file_changed?(fps).should be_true
+          write_preserving_mtime(path, bytes)
+          Crystal::IncrementalCache.any_file_changed?(fps).should be_false
         end
       end
     end
@@ -513,7 +516,7 @@ describe ".any_file_changed?" do
 
           # Every recorded mtime still matches, so all files form one batch:
           # from the threshold on, worker fibers hash it.
-          Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_false
+          Crystal::IncrementalCache.any_file_changed?(fps, n_threads: UInt32::MAX).should be_false
 
           # A same-size edit with restored mtime at the first and at the last
           # position of the batch is found; restoring the content reuses again.
@@ -686,7 +689,7 @@ describe ".changed_files" do
     it "uses the bytes already parsed" do
       with_hash_sample do |path, digest|
         data = Crystal::IncrementalCacheData.new("1.0", "host", [] of String, "empty", {path => Crystal::IncrementalCache.fingerprint(path)})
-        bytes = File.size(path)
+        bytes = File.size(path).to_u32
         File.delete(path)
         Crystal::IncrementalCache.changed_files(data, Set{path}, {path => {digest, bytes}}).should be_empty
       end
@@ -697,8 +700,25 @@ describe ".changed_files" do
     it "rejects the precomputed pair" do
       with_hash_sample do |path, digest|
         data = Crystal::IncrementalCacheData.new("1.0", "host", [] of String, "empty", {path => Crystal::IncrementalCache.fingerprint(path)})
-        Crystal::IncrementalCache.changed_files(data, Set{path}, {path => {digest, File.size(path) + 1}}).should_not be_empty
+        Crystal::IncrementalCache.changed_files(data, Set{path}, {path => {digest, File.size(path).to_u32 + 1_u32}}).should_not be_empty
       end
+    end
+  end
+end
+
+describe Crystal::FileFingerprint do
+  it "accepts the last unsigned byte count and rejects overflow, negative and missing counts" do
+    fingerprint = Crystal::FileFingerprint.new("input", -1_i64, "hash", UInt64::MAX)
+    encoded = fingerprint.to_json
+    Crystal::FileFingerprint.from_json(encoded).should eq(fingerprint)
+    expect_raises(JSON::ParseException, /UInt64/) do
+      Crystal::FileFingerprint.from_json(encoded.sub("18446744073709551615", "18446744073709551616"))
+    end
+    expect_raises(JSON::ParseException, /UInt64/) do
+      Crystal::FileFingerprint.from_json(encoded.sub("18446744073709551615", "-1"))
+    end
+    expect_raises(JSON::ParseException, /byte_size/) do
+      Crystal::FileFingerprint.from_json(encoded.sub("byte_size", "other"))
     end
   end
 end

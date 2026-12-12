@@ -16,7 +16,7 @@ end
 private def compiled_source(path : String) : Crystal::Program::RequireWithTimestamp
   content = File.read(path)
   Crystal::Program::RequireWithTimestamp.new(path, File.info(path).modification_time.to_unix,
-    Crystal::IncrementalCache.content_hash(content), content.bytesize.to_i64)
+    Crystal::IncrementalCache.content_hash(content), content.bytesize.to_u32)
 end
 
 # A project with a macro program in `tools/`, which takes `views/page.txt`
@@ -41,6 +41,57 @@ private def with_inputs(name : String, &)
 end
 
 describe Crystal::MacroProgramInputs do
+  describe ".input_path" do
+    it "keeps an absolute input rooted where the caller opened it" do
+      path = File.join(Dir.current, "actual", "..", "message")
+      Crystal::MacroProgramInputs.input_path(path, Dir.current).should eq(path) if {{ flag?(:unix) }}
+    end
+
+    it "keeps the empty filename distinct from the working directory" do
+      Crystal::MacroProgramInputs.input_path("", Dir.current).should eq("")
+    end
+
+    it "anchors an ordinary missing input at the working directory" do
+      Crystal::MacroProgramInputs.input_path("missing", Dir.current).should eq(File.join(Dir.current, "missing"))
+    end
+  end
+
+  describe "#clear" do
+    it "discards earlier observations and records the first run after a reset" do
+      with_inputs("reset_inputs") do |directory, inputs|
+        host = Crystal::Compiler.new
+        host.records_source_digests = true
+        host.record_macro_read_file("absent", nil)
+        host.record_macro_file_check("absent", false)
+        inputs.record_compilation(host, Crystal::Program.new)
+        tool = File.join(directory, "tools", "render.cr")
+        layout = File.join(directory, "views", "layout.txt")
+        original = inputs.fingerprint_by_filename[layout]
+        inputs.macro_read_files.has_key?(File.expand_path("absent")).should be_true
+        inputs.macro_file_checks[File.expand_path("absent")].should be_false
+        inputs.observe_run(tool, [] of String, directory, nil)
+        inputs.unusable_reason.should_not be_nil
+
+        inputs.clear
+        inputs.unusable_reason.should be_nil
+        inputs.macro_read_files.should be_empty
+        inputs.macro_file_checks.should be_empty
+        inputs.fingerprint_by_filename.should be_empty
+        inputs.flat_listing_by_folder.should be_empty
+        inputs.tree_listing_by_folder.should be_empty
+        inputs.inputs_by_program.should be_empty
+        inputs.list_of_excluded_paths.should eq([File.join(directory, "views", "app")])
+
+        write_keeping_mtime(layout, "LAYOUT\n")
+        inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+        inputs.fingerprint_by_filename[layout].content_hash.should_not eq(original.content_hash)
+        inputs.reason_changed.should be_nil
+        write_keeping_mtime(layout, "layout\n")
+        inputs.reason_changed.should_not be_nil
+      end
+    end
+  end
+
   describe "#observe_run" do
     it "finds a same-size edit with restored mtime in each kind of input" do
       {
@@ -290,6 +341,20 @@ describe Crystal::MacroProgramInputs do
           inputs.reason_changed(program: program).should_not be_nil
         end
       end
+    end
+  end
+end
+
+describe Crystal::Program::RequireWithTimestamp do
+  it "decodes the largest source byte count and rejects larger and negative counts" do
+    source = Crystal::Program::RequireWithTimestamp.new("a.cr", -1_i64, "digest", UInt32::MAX)
+    encoded = source.to_json
+    Crystal::Program::RequireWithTimestamp.from_json(encoded).should eq(source)
+    expect_raises(JSON::ParseException, /UInt32/) do
+      Crystal::Program::RequireWithTimestamp.from_json(encoded.sub("4294967295", "4294967296"))
+    end
+    expect_raises(JSON::ParseException, /UInt32/) do
+      Crystal::Program::RequireWithTimestamp.from_json(encoded.sub("4294967295", "-1"))
     end
   end
 end

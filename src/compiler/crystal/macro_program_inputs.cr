@@ -62,7 +62,21 @@ module Crystal
     def record_compilation(host : Compiler, program : Program) : Nil
       @macro_read_files = host.macro_read_files.dup
       @macro_file_checks = host.macro_file_checks.dup
-      @list_of_glob_requires = program.list_of_glob_requires
+      @list_of_glob_requires = program.list_of_glob_requires.dup
+    end
+
+    # Keeps the path the operating system opens. On POSIX, walking up from
+    # a symbolic link visits the target's parent. Lexically removing both
+    # components can select an unrelated file, even for an absent input.
+    def self.input_path(filename : String, working_directory : String) : String
+      return filename if filename.empty?
+      {% if flag?(:unix) %}
+        if filename.includes?("..")
+          return filename if ::Path.new(filename).absolute?
+          return File.join(working_directory, filename)
+        end
+      {% end %}
+      File.expand_path(filename, working_directory)
     end
 
     # Checks direct macro observations for both the main and host compilers.
@@ -115,6 +129,9 @@ module Crystal
     # again (`InferReuse::Retyper#run_programs_again`).
     def clear : Nil
       LOCK.synchronize do
+        @macro_read_files.clear
+        @macro_file_checks.clear
+        @list_of_glob_requires.clear
         @inputs_by_program.clear
         @fingerprint_by_filename.clear
         @tree_listing_by_folder.clear
@@ -139,12 +156,13 @@ module Crystal
           @inputs_by_program[program_filename] = compile_inputs if compile_inputs
         end
 
-        program_path = File.expand_path(program_filename, working_directory)
+        program_path = MacroProgramInputs.input_path(program_filename, working_directory)
         observe_folder(File.dirname(program_path), true, buffer)
         list_of_arguments.each do |argument|
           # Path.new rejects NUL before File.info? can inspect the path.
           next if argument.includes?('\0')
-          observe_argument(File.expand_path(argument, working_directory), buffer)
+          path = argument.empty? ? working_directory : MacroProgramInputs.input_path(argument, working_directory)
+          observe_argument(path, buffer)
         end
       end
     end
@@ -153,7 +171,7 @@ module Crystal
     # same, or `nil` when every one does. *precomputed_digests* holds
     # `{content_hash, byte_size}` pairs this process already read from disk;
     # files there are not read again.
-    def reason_changed(precomputed_digests : Hash(String, {String, Int64})? = nil, n_threads : Int32 = 1, program : Program? = nil) : String?
+    def reason_changed(precomputed_digests : Hash(String, {String, UInt32})? = nil, n_threads : UInt32 = 1_u32, program : Program? = nil) : String?
       # Validation runs after the workers have joined. A nested generator
       # has its own observations, so validation never holds the writer lock.
       if program
@@ -212,7 +230,7 @@ module Crystal
           filename: source.filename,
           mtime_epoch: source.epoch * 1000,
           content_hash: content_hash,
-          byte_size: byte_size,
+          byte_size: byte_size.to_u64,
         )
       end
     end
@@ -250,7 +268,7 @@ module Crystal
 
       @fingerprint_by_filename[path] = IncrementalCache.fingerprint(path, buffer)
     rescue IO::Error | ArgumentError
-      @fingerprint_by_filename[path] = FileFingerprint.new(filename: path, mtime_epoch: 0_i64, content_hash: "", byte_size: 0_i64)
+      @fingerprint_by_filename[path] = FileFingerprint.new(filename: path, mtime_epoch: 0_i64, content_hash: "", byte_size: 0_u64)
     end
 
     private def observe_folder(folder : String, recursive : Bool, buffer : Bytes) : Nil
@@ -305,7 +323,7 @@ module Crystal
       getter list_of_entries = [] of String
       getter list_of_files = [] of String
       getter? incomplete = false
-      @entry_count = 0
+      @entry_count = 0_u32
 
       def initialize(@recursive : Bool, @list_of_excluded_paths : Array(String))
       end
@@ -314,7 +332,7 @@ module Crystal
         Dir.each_child(folder) do |name|
           return if @incomplete
 
-          @entry_count += 1
+          @entry_count += 1_u32
           if @entry_count > InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT
             @incomplete = true
             return

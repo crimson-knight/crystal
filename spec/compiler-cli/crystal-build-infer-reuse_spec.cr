@@ -7,7 +7,7 @@ private struct SavedSources
   include JSON::Serializable
   getter file_fingerprints : Hash(String, Fingerprint)
 
-  record Fingerprint, content_hash : String, byte_size : Int64 do
+  record Fingerprint, content_hash : String, byte_size : UInt64 do
     include JSON::Serializable
   end
 end

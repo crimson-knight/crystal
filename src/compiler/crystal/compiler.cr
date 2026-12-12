@@ -656,7 +656,7 @@ module Crystal
     # A build that reuses a typed program (the build server, a type-inference
     # snapshot) takes them from the texts that program was typed from
     # (`#adopt_source_record`).
-    getter parsed_source_digests = {} of String => {String, Int64}
+    getter parsed_source_digests = {} of String => {String, UInt32}
 
     # Whether a compilation that is not incremental also records
     # `#parsed_source_digests`: a macro run program's compiler does, so its
@@ -672,7 +672,7 @@ module Crystal
     # incremental compilation, and returns the content hash for `ParseCache`.
     def record_parsed_source_content(filename : String, content : String) : String
       digest = IncrementalCache.content_hash(content)
-      @parsed_source_digests[filename] = {digest, content.bytesize.to_i64}
+      @parsed_source_digests[filename] = {digest, content.bytesize.to_u32}
       digest
     end
 
@@ -681,7 +681,7 @@ module Crystal
     def record_macro_read_file(filename : String, content : String?) : Nil
       return unless @incremental || @records_source_digests
 
-      expanded = File.expand_path(filename)
+      expanded = MacroProgramInputs.input_path(filename, Dir.current)
       digest = content ? IncrementalCache.content_hash(content) : nil
       if @macro_read_files.has_key?(expanded) && @macro_read_files[expanded] != digest
         # Two expansions saw different contents. No single file can
@@ -696,7 +696,7 @@ module Crystal
     def record_macro_file_check(filename : String, exists : Bool) : Nil
       return unless @incremental || @records_source_digests
 
-      expanded = File.expand_path(filename)
+      expanded = MacroProgramInputs.input_path(filename, Dir.current)
       if @macro_file_checks.has_key?(expanded) && @macro_file_checks[expanded] != exists
         @macro_read_files[expanded] = ""
       end
@@ -921,7 +921,7 @@ module Crystal
           any_changed ||= IncrementalCache.any_file_changed?(
             cached_data.file_fingerprints,
             precomputed_digests: @parsed_source_digests,
-            n_threads: n_threads,
+            n_threads: n_threads.to_u32,
           )
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data).nil?
           # The same sources built with other settings are another build.
@@ -1227,7 +1227,7 @@ module Crystal
                   parsed = parser.parse
                   mutex.synchronize do
                     result[filename] = parsed
-                    @parsed_source_digests[filename] ||= {digest, content.bytesize.to_i64}
+                    @parsed_source_digests[filename] ||= {digest, content.bytesize.to_u32}
                     program.infer_reuse_record.try &.add_source(filename, content)
                   end
                 rescue
@@ -1245,7 +1245,7 @@ module Crystal
           filenames.each do |filename|
             begin
               content = File.read(filename)
-              @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_i64}
+              @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_u32}
               program.infer_reuse_record.try &.add_source(filename, content)
               parser = program.new_parser(content)
               parser.filename = filename
@@ -1261,7 +1261,7 @@ module Crystal
         filenames.each do |filename|
           begin
             content = File.read(filename)
-            @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_i64}
+            @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_u32}
             program.infer_reuse_record.try &.add_source(filename, content)
             parser = program.new_parser(content)
             parser.filename = filename
@@ -2989,7 +2989,7 @@ module Crystal
           return "the cache has incomplete observations for #{run.filename}"
         end
       end
-      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads, program)
+      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads.to_u32, program)
     end
 
     private def print_compilation_skip_stats
@@ -3072,7 +3072,7 @@ module Crystal
 
     # Extract FileTopLevelSignature for each required file by parsing it
     # and running the SignatureExtractor visitor.
-    private def extract_file_signatures(program) : Hash(String, FileTopLevelSignature)
+    private def extract_file_signatures(program : Program) : Hash(String, FileTopLevelSignature)
       all_signatures = {} of String => FileTopLevelSignature
       retained_sources = program.infer_reuse_record.try(&.text_by_filename)
 
@@ -3116,7 +3116,7 @@ module Crystal
       all_signatures
     end
 
-    private def save_incremental_cache(program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME)
+    private def save_incremental_cache(program : Program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME) : Nil
       # Each source is recorded with the content hash of the text this
       # compilation read for it, never with what the file holds now: an edit
       # made after the file was read must make the next build compile again.
@@ -3131,12 +3131,12 @@ module Crystal
         rescue IO::Error
           0_i64
         end
-        content_hash, byte_size = @parsed_source_digests[filename]? || {"", 0_i64}
+        content_hash, byte_size = @parsed_source_digests[filename]? || {"", 0_u32}
         fingerprints[filename] = FileFingerprint.new(
           filename: filename,
           mtime_epoch: mtime_epoch,
           content_hash: content_hash,
-          byte_size: byte_size,
+          byte_size: byte_size.to_u64,
         )
       end
 
@@ -3165,7 +3165,7 @@ module Crystal
       set_of_macro_program_runs = program.set_of_macro_program_runs
       macro_program_inputs = program.macro_program_inputs
       unless set_of_macro_program_runs.empty?
-        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads, program)
+        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads.to_u32, program)
           macro_program_inputs = nil
         end
       end

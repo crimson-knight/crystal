@@ -145,7 +145,7 @@ class Crystal::Program
   # compilation read (`nil` in a record from an older compiler, which is
   # never reused).
   record RequireWithTimestamp, filename : String, epoch : Int64,
-    content_hash : String? = nil, byte_size : Int64? = nil do
+    content_hash : String? = nil, byte_size : UInt32? = nil do
     include JSON::Serializable
   end
 
@@ -157,7 +157,7 @@ class Crystal::Program
   end
 
   {% unless flag?(:without_llvm) %}
-  def macro_compile(filename)
+  def macro_compile(filename : String) : CompiledMacroRun
     time = Time.instant
 
     # Ordinary builds share the cached generator across invocations.
@@ -281,7 +281,7 @@ class Crystal::Program
   # cold-cache compile of the ECR helper (0.7 s on an Apple M4) in every
   # clean build of an app that renders ECR templates. Returns the seeded
   # executable with the sources it was built from.
-  private def seeded_macro_run(filename) : {String, MacroCompilation}?
+  private def seeded_macro_run(filename : String) : {String, MacroCompilation}?
     return unless default_macro_run_settings?
 
     seed_dir = macro_run_seed_directory(filename)
@@ -410,7 +410,7 @@ class Crystal::Program
 
   # Compares the complete source set and its contents. A packaged seed also
   # has an installation timestamp contract (see `#seeded_macro_run`).
-  private def reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path,
+  private def reusable_previous_compilation(filename : String, executable_path : String, recorded_requires_path : String, requires_path : String,
                                             *, seed : Bool = false) : MacroCompilation?
     return unless File.exists?(executable_path) && File.exists?(recorded_requires_path) && File.exists?(requires_path)
 
