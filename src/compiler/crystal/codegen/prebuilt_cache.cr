@@ -1,3 +1,4 @@
+require "io/sized"
 require "crystal/digest/sha256"
 require "file_utils"
 require "sync/mutex"
@@ -48,15 +49,17 @@ module Crystal
   # - `"multi_module"`: per-type incremental object modules (`<unit>.{o,hash}`,
   #   `stable_numbering.json`, and `ir_skip_manifest.bin`, omitting `.bc` files).
   #
-  # Every cache bundle is treated as a pinned dependency: its manifest pins the
-  # compiler version, compiler executable SHA-256, build-shape flags SHA-256,
+  # The caller supplies the trusted SHA-256 of the canonical manifest independently.
+  # The manifest pins the compiler version, commit, binary, LLVM version, flags,
   # target triple, and `shard.lock` SHA-256, and pins every payload file by
   # SHA-256. Any mismatch or parse/IO error fails closed before touching the
   # recipient cache directory, so the caller rebuilds cleanly from source.
   class PrebuiltCache
+    # Reports an unusable bundle. The build falls back to local compilation.
     class Refusal < Exception
     end
 
+    # Describes the exact compiler and project that can consume these objects.
     struct Key
       include JSON::Serializable
       include JSON::Serializable::Strict
@@ -66,6 +69,8 @@ module Crystal
       getter flags_sha256 : String
       getter target_triple : String
       getter shard_lock_sha256 : String
+      getter compiler_commit : String
+      getter llvm_version : String
 
       def initialize(
         @compiler_version : String,
@@ -73,18 +78,24 @@ module Crystal
         @flags_sha256 : String,
         @target_triple : String,
         @shard_lock_sha256 : String,
+        @compiler_commit : String,
+        @llvm_version : String,
       )
       end
 
+      # Raises Refusal at the first incompatible setting.
       def verify(expected : Key) : Nil
         raise Refusal.new("compiler version mismatch") unless compiler_version == expected.compiler_version
+        raise Refusal.new("compiler commit mismatch") unless compiler_commit == expected.compiler_commit
+        raise Refusal.new("LLVM version mismatch") unless llvm_version == expected.llvm_version
+        raise Refusal.new("target triple mismatch") unless target_triple == expected.target_triple
         raise Refusal.new("compiler SHA256 mismatch") unless compiler_sha256 == expected.compiler_sha256
         raise Refusal.new("flags mismatch") unless flags_sha256 == expected.flags_sha256
-        raise Refusal.new("target triple mismatch") unless target_triple == expected.target_triple
         raise Refusal.new("shard.lock mismatch") unless shard_lock_sha256 == expected.shard_lock_sha256
       end
     end
 
+    # Pins one flat payload filename to the SHA-256 of its bytes.
     struct Entry
       include JSON::Serializable
       include JSON::Serializable::Strict
@@ -96,12 +107,13 @@ module Crystal
       end
     end
 
+    # Records the ordered, complete set of payloads for one build mode.
     struct Manifest
       include JSON::Serializable
       include JSON::Serializable::Strict
 
       getter format_version : Int32
-      getter mode : String = MODE_RELEASE_PARTITIONS
+      getter mode : String
       getter key : Key
       getter list_of_files : Array(Entry)
 
@@ -114,10 +126,12 @@ module Crystal
       end
     end
 
-    FORMAT_VERSION          = 1
+    FORMAT_VERSION          = 2
     MANIFEST                = "manifest.json"
     PORTABLE_PATHS_MARKER   = "portable_paths"
     MAX_MANIFEST_BYTES      = 4_194_304
+    MAX_FILE_BYTES          = 64 * 1024 * 1024
+    MAX_BUNDLE_BYTES        = 512 * 1024 * 1024
     MODE_RELEASE_PARTITIONS = "release_partitions"
     MODE_MULTI_MODULE       = "multi_module"
 
@@ -138,10 +152,25 @@ module Crystal
     )
     end
 
+    # Hashes one regular file, rejecting symlinks and replacements.
     def self.sha256(path : String) : String
-      info = File.info(path, follow_symlinks: false)
-      raise Refusal.new("expected a regular file: #{path}") unless info.file?
-      File.open(path, "rb") { |file| Crystal::Digest::SHA256.hexdigest(file) }
+      with_file(path) { |file, _| Crystal::Digest::SHA256.hexdigest(file) }
+    end
+
+    # Compare the opened descriptor with the original directory entry. Bound
+    # reads separately, since a file can grow without changing its identity.
+    protected def self.with_file(path : String, &)
+      original = File.info(path, follow_symlinks: false)
+      raise Refusal.new("expected a regular file: #{path}") unless original.file?
+      File.open(path, "rb") do |file|
+        raise Refusal.new("file replaced: #{path}") unless original.same_file?(file.info)
+        result = yield file, original.size
+        current = File.info(path, follow_symlinks: false)
+        unless original.same_file?(current) && original.size == current.size && original.modification_time == current.modification_time
+          raise Refusal.new("file changed: #{path}")
+        end
+        result
+      end
     end
 
     # Normalizes paths inside the compiler's own installation folder so that a
@@ -170,14 +199,24 @@ module Crystal
       list_of_partition_stems.flat_map { |stem| ["#{stem}#{@object_extension}", "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}"] }
     end
 
-    private def regular_file(path : String) : File::Info
-      metadata = File.info(path, follow_symlinks: false)
-      raise Refusal.new("expected a regular file: #{path}") unless metadata.file? && metadata.size > 0
-      metadata
+    private def copy_payload(source : String, staging : String, filename : String, available : Int64) : Int64
+      PrebuiltCache.with_file(File.join(source, filename)) do |file, size|
+        raise Refusal.new("empty file: #{filename}") if size == 0
+        raise Refusal.new("oversized file: #{filename}") if size > MAX_FILE_BYTES
+        raise Refusal.new("oversized bundle") if size > available
+        output = File.join(staging, filename)
+        raise Refusal.new("duplicate cache filename") if File.exists?(output, follow_symlinks: false)
+        File.open(output, "wb") do |copy|
+          unless IO.copy(file, copy, size) == size && file.read_byte.nil?
+            raise Refusal.new("file changed: #{filename}")
+          end
+        end
+        size
+      end
     end
 
     private def valid_flat_filename?(filename : String) : Bool
-      return false if filename.empty? || filename == "." || filename == ".." || filename == MANIFEST
+      return false if filename.bytesize > 255 || filename.empty? || filename == "." || filename == ".." || filename == MANIFEST
       !filename.includes?('/') && !filename.includes?('\\') && !filename.includes?('\0')
     end
 
@@ -189,6 +228,7 @@ module Crystal
     @@staging_lock = Sync::Mutex.new
     @@cleanup_handlers_installed = false
 
+    # :nodoc:
     def self.cleanup_staging_directories : Nil
       list_of_directories = @@staging_lock.synchronize do
         copied = @@list_of_staging_directories.dup
@@ -198,6 +238,7 @@ module Crystal
       list_of_directories.each { |directory| FileUtils.rm_rf(directory) if Dir.exists?(directory) }
     end
 
+    # :nodoc:
     def self.register_staging_directory(directory : String) : Nil
       @@staging_lock.synchronize do
         unless @@cleanup_handlers_installed
@@ -209,16 +250,23 @@ module Crystal
       end
     end
 
+    # :nodoc:
     def self.unregister_staging_directory(directory : String) : Nil
       @@staging_lock.synchronize { @@list_of_staging_directories.delete(directory) }
     end
 
-    private def publish(destination : String, & : String ->) : Nil
+    private def publish(destination : String, replacing : File::Info? = nil, & : String ->) : Nil
       staging = File.join(File.dirname(destination), ".prebuilt-#{Random::Secure.hex(16)}")
+      Dir.mkdir(staging, 0o700)
       PrebuiltCache.register_staging_directory(staging)
       begin
-        Dir.mkdir(staging, 0o700)
         yield staging
+        if replacing
+          current = File.info(destination, follow_symlinks: false)
+          raise Refusal.new("local cache changed") unless replacing.same_file?(current) && Dir.empty?(destination)
+        elsif File.exists?(destination, follow_symlinks: false)
+          raise Refusal.new("destination already exists")
+        end
         File.rename(staging, destination)
       ensure
         PrebuiltCache.unregister_staging_directory(staging)
@@ -226,68 +274,92 @@ module Crystal
       end
     end
 
-    def export(source : String, destination : String) : Nil
+    # Publishes the completed build to a new directory under an existing
+    # parent. The caller holds compiler.lock and supplies the linked roster.
+    # Raises Refusal for stale, incomplete or oversized input.
+    def export(source : String, destination : String, list_of_object_names : Array(String) = [] of String,
+               *, include_numbering : Bool = true) : Nil
       raise Refusal.new("destination already exists") if File.exists?(destination, follow_symlinks: false)
       bc_flags_path = File.join(source, @bc_flags_basename)
-      raise Refusal.new("local flags mismatch") unless File.file?(bc_flags_path) && File.read(bc_flags_path).strip == @bc_flags.strip
+      PrebuiltCache.with_file(bc_flags_path) do |file, size|
+        raise Refusal.new("local flags mismatch") unless size == @bc_flags.bytesize && IO::Sized.new(file, size).gets_to_end == @bc_flags
+      end
 
-      list_of_export_filenames =
-        case @mode
-        when MODE_RELEASE_PARTITIONS
-          export_filenames_for_release_partitions(source)
-        when MODE_MULTI_MODULE
-          export_filenames_for_multi_module(source)
-        else
-          raise Refusal.new("unsupported prebuilt cache mode: #{@mode}")
-        end
+      filenames = case @mode
+                  when MODE_RELEASE_PARTITIONS
+                    list = list_of_partition_pair_filenames
+                    if include_numbering && File.file?(File.join(source, StableNumbering::FILENAME))
+                      list << StableNumbering::FILENAME
+                    end
+                    list
+                  when MODE_MULTI_MODULE
+                    export_filenames_for_multi_module(list_of_object_names)
+                  else
+                    raise Refusal.new("unsupported prebuilt cache mode: #{@mode}")
+                  end
+      _, stems = validate_manifest_roster(filenames)
 
       publish(destination) do |staging|
-        list_of_entries = list_of_export_filenames.map do |filename|
-          source_path = File.join(source, filename)
-          regular_file(source_path)
-          copied_path = File.join(staging, filename)
-          File.copy(source_path, copied_path)
-          Entry.new(filename, PrebuiltCache.sha256(copied_path))
+        available = MAX_BUNDLE_BYTES.to_i64
+        list_of_entries = filenames.map do |filename|
+          available -= copy_payload(source, staging, filename, available)
+          Entry.new(filename, PrebuiltCache.sha256(File.join(staging, filename)))
         end
-        manifest = Manifest.new(FORMAT_VERSION, @mode, @key, list_of_entries)
-        File.write(File.join(staging, MANIFEST), manifest.to_json)
+        encoded = Manifest.new(FORMAT_VERSION, @mode, @key, list_of_entries).to_json
+        raise Refusal.new("oversized manifest") if encoded.bytesize > MAX_MANIFEST_BYTES
+        verify_staged_files(staging, filenames, stems, source)
+        File.write(File.join(staging, MANIFEST), encoded)
       end
     end
 
-    def seed(source : String, destination : String) : Int32
+    # Seeds an existing empty directory from read-only *source*. Checks the
+    # independent *pin* before decoding and hashes private copies before use.
+    # Returns the number of candidates. Refusal, IO and JSON errors leave
+    # the destination untouched.
+    def seed(source : String, destination : String, pin : String?) : Int32
+      unless pin && pin.matches?(/\A[0-9a-f]{64}\z/)
+        raise Refusal.new("expected a trusted manifest SHA256")
+      end
+      recipient = File.info(destination, follow_symlinks: false)
+      raise Refusal.new("invalid local cache") unless recipient.directory?
       raise Refusal.new("local cache already populated") unless Dir.empty?(destination)
       raise Refusal.new("invalid cache directory") unless File.info(source, follow_symlinks: false).directory?
+      if File.realpath(destination).starts_with?("#{File.realpath(source)}/")
+        raise Refusal.new("overlapping cache directories")
+      end
 
-      manifest_path = File.join(source, MANIFEST)
-      raise Refusal.new("oversized manifest") if regular_file(manifest_path).size > MAX_MANIFEST_BYTES
-      encoded = File.read(manifest_path)
+      encoded = PrebuiltCache.with_file(File.join(source, MANIFEST)) do |file, size|
+        raise Refusal.new("empty manifest") if size == 0
+        raise Refusal.new("oversized manifest") if size > MAX_MANIFEST_BYTES
+        IO::Sized.new(file, MAX_MANIFEST_BYTES + 1).gets_to_end
+      end
+      raise Refusal.new("oversized manifest") if encoded.bytesize > MAX_MANIFEST_BYTES
+      raise Refusal.new("manifest SHA256 mismatch") unless Crystal::Digest::SHA256.hexdigest(encoded) == pin
+      raise Refusal.new("invalid manifest encoding") unless encoded.valid_encoding?
       manifest = Manifest.from_json(encoded)
-      # Canonical round-trip excludes duplicate JSON members and trailing bytes.
       raise Refusal.new("noncanonical manifest") unless manifest.to_json == encoded
       raise Refusal.new("format version mismatch") unless manifest.format_version == FORMAT_VERSION
       raise Refusal.new("cache mode mismatch") unless manifest.mode == @mode
       manifest.key.verify(@key)
 
-      list_of_manifest_filenames = manifest.list_of_files.map(&.filename)
-      unless Dir.children(source).sort == (list_of_manifest_filenames + [MANIFEST]).sort
-        raise Refusal.new("cache roster mismatch")
+      filenames = manifest.list_of_files.map(&.filename)
+      seeded_unit_count, stems = validate_manifest_roster(filenames)
+      remaining = filenames.to_set
+      remaining << MANIFEST
+      Dir.each_child(source) do |child|
+        raise Refusal.new("cache roster mismatch") unless remaining.delete(child)
       end
-      seeded_unit_count, list_of_unit_stems = validate_manifest_roster(list_of_manifest_filenames)
+      raise Refusal.new("cache roster mismatch") unless remaining.empty?
 
-      publish(destination) do |staging|
+      publish(destination, recipient) do |staging|
+        available = MAX_BUNDLE_BYTES.to_i64
         manifest.list_of_files.each do |entry|
-          original = File.join(source, entry.filename)
-          regular_file(original)
-          copied = File.join(staging, entry.filename)
-          File.copy(original, copied)
-          unless PrebuiltCache.sha256(copied) == entry.sha256
+          available -= copy_payload(source, staging, entry.filename, available)
+          unless PrebuiltCache.sha256(File.join(staging, entry.filename)) == entry.sha256
             raise Refusal.new("SHA256 mismatch for #{entry.filename}")
           end
         end
-
-        # Only after every file in the private staging directory has passed its
-        # SHA-256 check do we parse records and rebind local object stamps.
-        verify_and_rebind_staged_files(staging, list_of_manifest_filenames, list_of_unit_stems)
+        verify_staged_files(staging, filenames, stems)
         File.write(File.join(staging, @bc_flags_basename), @bc_flags)
         File.write(File.join(staging, PORTABLE_PATHS_MARKER), "1\n")
       end
@@ -295,49 +367,13 @@ module Crystal
       seeded_unit_count
     end
 
-    private def export_filenames_for_release_partitions(source : String) : Array(String)
-      list_of_partition_stems.each do |stem|
-        record_path = File.join(source, "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}")
-        object_path = File.join(source, "#{stem}#{@object_extension}")
-        record = PartitionObjectRecord.read?(record_path)
-        unless record && record.describes?(record.bitcode_hash, object_path)
-          raise Refusal.new("missing or stale partition #{stem}")
-        end
-      end
-      filenames = list_of_partition_pair_filenames
-      stable_path = File.join(source, StableNumbering::FILENAME)
-      if File.file?(stable_path) && File.size(stable_path) > 0
-        filenames << StableNumbering::FILENAME
-      end
-      filenames
-    end
-
-    private def export_filenames_for_multi_module(source : String) : Array(String)
-      stable_path = File.join(source, StableNumbering::FILENAME)
-      ir_skip_path = File.join(source, IrSkip::FILENAME)
-      regular_file(stable_path)
-      regular_file(ir_skip_path)
-
-      list_of_stems = [] of String
-      Dir.each_child(source) do |child|
-        next unless stem = child.rchop?(CachedObjectRecord::FILE_EXTENSION)
-        next if stem.empty?
-        record_path = File.join(source, child)
-        object_name = "#{stem}#{@object_extension}"
-        object_path = File.join(source, object_name)
-        next unless File.file?(object_path)
-        record = CachedObjectRecord.read?(record_path)
-        unless record && record.describes_objects?([object_path])
-          raise Refusal.new("missing or stale cached object #{stem}")
-        end
-        list_of_stems << stem
-      end
-      raise Refusal.new("no cached object modules to export") if list_of_stems.empty?
-      list_of_stems.sort!
-
+    private def export_filenames_for_multi_module(list_of_object_names : Array(String)) : Array(String)
+      raise Refusal.new("no cached object modules to export") if list_of_object_names.empty?
       filenames = [StableNumbering::FILENAME, IrSkip::FILENAME]
-      list_of_stems.each do |stem|
-        filenames << "#{stem}#{@object_extension}"
+      list_of_object_names.sort.each do |object_name|
+        stem = object_name.rchop?(@object_extension)
+        raise Refusal.new("module roster mismatch") unless stem
+        filenames << object_name
         filenames << "#{stem}#{CachedObjectRecord::FILE_EXTENSION}"
       end
       filenames
@@ -381,10 +417,11 @@ module Crystal
       end
     end
 
-    private def verify_and_rebind_staged_files(
+    private def verify_staged_files(
       staging : String,
       list_of_filenames : Array(String),
       list_of_stems : Array(String),
+      exporting_from : String? = nil,
     ) : Nil
       if list_of_filenames.includes?(StableNumbering::FILENAME)
         StableNumbering.from_json(File.read(File.join(staging, StableNumbering::FILENAME)))
@@ -396,6 +433,12 @@ module Crystal
           record_path = File.join(staging, "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}")
           object_path = File.join(staging, "#{stem}#{@object_extension}")
           record = PartitionObjectRecord.from_json(File.read(record_path))
+          if exporting_from
+            unless record.describes?(record.bitcode_hash, File.join(exporting_from, File.basename(object_path)))
+              raise Refusal.new("missing or stale partition #{stem}")
+            end
+            next
+          end
           unless record.object_stamp.byte_size == File.size(object_path)
             raise Refusal.new("object size mismatch for #{stem}")
           end
@@ -416,6 +459,12 @@ module Crystal
           record_path = File.join(staging, "#{stem}#{CachedObjectRecord::FILE_EXTENSION}")
           object_path = File.join(staging, "#{stem}#{@object_extension}")
           record = CachedObjectRecord.from_json(File.read(record_path))
+          if exporting_from
+            unless record.describes_objects?([File.join(exporting_from, File.basename(object_path))])
+              raise Refusal.new("missing or stale cached object #{stem}")
+            end
+            next
+          end
           unless record.list_of_object_stamps.size == 1 && record.list_of_object_stamps[0].byte_size == File.size(object_path)
             raise Refusal.new("object size mismatch for #{stem}")
           end

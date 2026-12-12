@@ -207,6 +207,20 @@ module Crystal
     class Maps
       getter maps_by_filename : Hash(String, LineMap?)
 
+      # Runtime messages use absolute paths even with portable DWARF. Keep a
+      # separate lookup so a short relative path never matches a suffix of
+      # another message, or patches the same message twice.
+      property runtime_paths : Hash(String, String)?
+
+      # Lists the runtime string and corresponding line-map key for each edit.
+      def each_message_path(& : String, String ->) : Nil
+        if paths = @runtime_paths
+          paths.each { |absolute, key| yield absolute, key }
+        else
+          @maps_by_filename.each_key { |key| yield key, key }
+        end
+      end
+
       def initialize(@maps_by_filename = {} of String => LineMap?)
       end
 

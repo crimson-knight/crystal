@@ -205,16 +205,16 @@ module Crystal
         return nil unless salt.nil? || recorded_salt == salt
 
         manifest = new(recorded_salt)
-        read_int(io).times do
+        read_count(io, 8).times do
           unit = read_unit(io)
           manifest.units_by_name[unit.name] = unit
         end
-        read_int(io).times do
+        read_count(io, 8).times do
           filename = read_string(io)
-          line_count = read_int(io)
-          raise ArgumentError.new("negative line count") if line_count < 0
+          line_count = read_count(io, 8)
           manifest.source_lines_by_filename[filename] = Array(UInt64).new(line_count) { io.read_bytes(UInt64, IO::ByteFormat::LittleEndian) }
         end
+        return nil unless io.pos == io.size
         manifest
       rescue IO::Error | ArgumentError
         # A manifest that cannot be read only costs this build its skips.
@@ -274,19 +274,19 @@ module Crystal
         end
       end
 
-      private def self.read_unit(io : IO) : RecordedUnit
+      private def self.read_unit(io : IO::Memory) : RecordedUnit
         name = read_string(io)
         late_generated = read_byte(io) == 1_u8
         instruction_count = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-        list_of_part_hashes = Array(String).new(read_int(io)) { read_string(io) }
-        list_of_part_fun_counts = Array(Int32).new(read_int(io)) { read_int(io) }
-        list_of_funs = Array(RecordedFun).new(read_int(io)) do
+        list_of_part_hashes = Array(String).new(read_count(io, 4)) { read_string(io) }
+        list_of_part_fun_counts = Array(Int32).new(read_count(io, 4)) { read_int(io) }
+        list_of_funs = Array(RecordedFun).new(read_count(io, 57)) do
           fun_name = read_string(io)
           code_key = read_digest(io)
           line_key = read_digest(io)
           line_key_without_columns = read_digest(io)
           replayable = read_byte(io) == 1_u8
-          list_of_trace_entries = Array(TraceEntry).new(read_int(io)) do
+          list_of_trace_entries = Array(TraceEntry).new(read_count(io, 10)) do
             kind = TraceKind.from_value(read_byte(io))
             subject_index = read_int(io)
             detail = read_int(io)
@@ -311,11 +311,15 @@ module Crystal
         io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
       end
 
-      private def self.read_string(io : IO) : String
-        bytesize = read_int(io)
-        raise ArgumentError.new("negative string size") if bytesize < 0
+      # Check encoded lengths against the remaining bytes before allocating.
+      private def self.read_count(io : IO::Memory, minimum_bytes : Int32) : Int32
+        count = read_int(io)
+        raise ArgumentError.new("invalid manifest count") if count < 0 || count > (io.size - io.pos) // minimum_bytes
+        count
+      end
 
-        io.read_string(bytesize)
+      private def self.read_string(io : IO::Memory) : String
+        io.read_string(read_count(io, 1))
       end
 
       private def write_int(io : IO, value : Int32) : Nil
@@ -656,7 +660,6 @@ module Crystal
       # layout is made of, with whether that type's own layout is part of
       # it. Returns false for a kind of type that is not known here.
       private def describe_members(type : Type, hasher : Hasher, & : Type, Bool ->) : Bool
-        yield_member = ->(member : Type) { }
         case type
         when NilType, BoolType, CharType, IntegerType, FloatType, SimdVectorType, SymbolType, NoReturnType, VoidType, LibType
           # The name says everything.
@@ -905,7 +908,9 @@ module Crystal
 
         @code.mix(mangled_name)
         # A def whose owner nothing creates gets a stub (see `DispatchPrune`).
-        @code.mix(@dispatch_prune.try(&.stubs?(typed_def)) || false)
+        stubbed = @dispatch_prune.try(&.stubs?(typed_def)) || false
+        @code.mix(stubbed)
+        mix_runtime_filename(typed_def.location) if stubbed
         mix_type(self_type)
         begin
           if typed_def.is_a?(External)
@@ -1395,8 +1400,18 @@ module Crystal
         false
       end
 
+      # Native runtime diagnostics embed the expanded absolute filename even
+      # when DWARF uses relative paths. Line and column remain position keys.
+      private def mix_runtime_filename(location : Location?) : Nil
+        return unless @program.portable_cache_paths? && location
+        if expanded = location.expanded_location
+          mix(expanded.filename.as?(String))
+        end
+      end
+
       def visit(node : Cast | NilableCast) : Bool
         enter(node)
+        mix_runtime_filename(node.location) if node.is_a?(Cast) && !node.upcast?
         mix_type(node.obj.type?)
         to_type = node.to.type?
         mix_type(to_type)
@@ -1494,7 +1509,11 @@ module Crystal
 
         return unless target_defs.size > 1
 
-        target_defs.each { |target_def| mix(dispatch_prune.prunes?(node, target_def)) }
+        target_defs.each do |target_def|
+          pruned = dispatch_prune.prunes?(node, target_def)
+          mix(pruned)
+          mix_runtime_filename(node.location) if pruned
+        end
       end
 
       # What the call *node* reads from *target_def*, one of its target defs.

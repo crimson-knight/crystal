@@ -12,6 +12,39 @@ We're only listing the most relevant changes here that could have a relevant imp
 The [changelogs](./doc/changelogs/README.md) contain more information about all changes in
 a specific release.
 
+## Opting in to a prebuilt scaffold cache
+
+Ordinary builds keep their existing behavior. Re-export prototype bundles with
+a compiler built with the full 40-character `CRYSTAL_CONFIG_BUILD_COMMIT`.
+The compiler also checks its executable SHA-256, version, LLVM version, target
+triple, effective flags and the SHA-256 of the project root's nonempty
+`shard.lock`. Run both commands from their respective project roots.
+
+```sh
+crystal-alpha build src/app.cr -O3 -Drelease --incremental --export-prebuilt-cache /tmp/new-bundle
+crystal-alpha build src/app.cr -O3 -Drelease --incremental --stats \
+  --prebuilt-cache /opt/scaffolds/app --prebuilt-cache-sha256 "$TRUSTED_MANIFEST_SHA256"
+```
+
+Export needs a new directory under an existing parent. Publish the printed
+manifest digest in the trusted build recipe separately from the download.
+A bundle contains executable code. Obtain the pin from the publisher through
+a trusted channel and verify the archive before unpacking it. Keep the
+bundle read-only, separate from the compiler's writable cache and outputs.
+
+The directory and digest can also be set with `CRYSTAL_PREBUILT_CACHE` and
+`CRYSTAL_PREBUILT_CACHE_SHA256`. Each explicit CLI value wins over its
+environment variable. Use matching native partitioned `--release` builds or
+incremental multi-module builds. A missing pin, incompatible or damaged
+bundle, unsupported mode or populated local program cache prints the reason
+and continues with ordinary compilation. Export errors stop the command.
+A verified seed supplies candidates. See `--stats` for actual reuse.
+
+A successful incremental export or import leaves a `portable_paths` marker in
+the local program cache. Later incremental edits keep relative debug paths
+without another import. Use a fresh `CRYSTAL_CACHE_DIR` with both options and
+environment variables unset to return to ordinary absolute debug paths.
+
 ## Crystal 1.13
 
 - `CRYSTAL_LIBRARY_RPATH` and the `preview_win32_delay_load` feature flag have

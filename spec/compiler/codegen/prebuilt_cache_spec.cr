@@ -15,7 +15,7 @@ private def with_release_prebuilt_cache(with_stable_numbering : Bool = true, & :
       numbering.type_ids_by_stable_key["String"] = 1
       numbering.save("local")
     end
-    key = Crystal::PrebuiltCache::Key.new("1.22.3", "a" * 64, "b" * 64, "aarch64-apple-macosx26.5", "c" * 64)
+    key = Crystal::PrebuiltCache::Key.new("1.22.3", "a" * 64, "b" * 64, "aarch64-apple-macosx26.5", "c" * 64, "d" * 40, "21.1.8")
     cache = Crystal::PrebuiltCache.new(key, 2, "settings", Crystal::PrebuiltCache::MODE_RELEASE_PARTITIONS, "bc_flags.o3", ".o")
     cache.export("local", "bundle")
     yield cache
@@ -46,24 +46,145 @@ private def with_multi_module_prebuilt_cache(& : Crystal::PrebuiltCache ->) : Ni
       File.write(hash_path, record.to_json)
     end
 
-    key = Crystal::PrebuiltCache::Key.new("1.22.3", "a" * 64, "b" * 64, "aarch64-apple-macosx26.5", "c" * 64)
+    key = Crystal::PrebuiltCache::Key.new("1.22.3", "a" * 64, "b" * 64, "aarch64-apple-macosx26.5", "c" * 64, "d" * 40, "21.1.8")
     cache = Crystal::PrebuiltCache.new(key, 1, "mm-settings", Crystal::PrebuiltCache::MODE_MULTI_MODULE, "bc_flags.o3", ".o")
-    cache.export("local", "bundle")
+    cache.export("local", "bundle", %w(Framework.o3.o Stdlib.o3.o))
     yield cache
   end
 end
 
+private def prebuilt_pin : String
+  Crystal::PrebuiltCache.sha256("bundle/manifest.json")
+end
+
 private def refuse_prebuilt(cache : Crystal::PrebuiltCache, reason : String) : Nil
-  expect_raises(Crystal::PrebuiltCache::Refusal, reason) { cache.seed("bundle", "recipient") }
+  expect_raises(Crystal::PrebuiltCache::Refusal, reason) { cache.seed("bundle", "recipient", prebuilt_pin) }
   Dir.empty?("recipient").should be_true
   Dir.children(".").sort.should eq(%w(bundle local recipient))
 end
 
 describe Crystal::PrebuiltCache do
+  describe "publisher pin and bounds" do
+    it "refuses a replacement object even when the supplier updates its manifest hash" do
+      with_release_prebuilt_cache do |cache|
+        original = prebuilt_pin
+        path = "bundle/_main.o3.p1of2.o"
+        old_hash = Crystal::PrebuiltCache.sha256(path)
+        File.write(path, "object9")
+        manifest = "bundle/manifest.json"
+        File.write(manifest, File.read(manifest).sub(old_hash, Crystal::PrebuiltCache.sha256(path)))
+        prebuilt_pin.should_not eq(original)
+        expect_raises(Crystal::PrebuiltCache::Refusal, "manifest SHA256 mismatch") { cache.seed("bundle", "recipient", original) }
+        Dir.empty?("recipient").should be_true
+        Dir.children(".").sort.should eq(%w(bundle local recipient))
+      end
+    end
+
+    it "requires exactly 64 lowercase hexadecimal digits from the caller" do
+      with_release_prebuilt_cache do |cache|
+        {nil, "", "a" * 63, "a" * 65, "X" * 64, prebuilt_pin + "\n"}.each do |pin|
+          expect_raises(Crystal::PrebuiltCache::Refusal, "expected a trusted manifest SHA256") { cache.seed("bundle", "recipient", pin) }
+          Dir.empty?("recipient").should be_true
+        end
+        cache.seed("bundle", "recipient", prebuilt_pin).should eq(2)
+      end
+    end
+
+    it "exports and imports exactly MAX_MANIFEST_BYTES and rejects one more byte in both directions" do
+      with_release_prebuilt_cache do |cache|
+        limit = Crystal::PrebuiltCache::MAX_MANIFEST_BYTES
+        key = cache.key
+        padding = limit - File.size("bundle/manifest.json").to_i
+        {0, 1}.each do |extra|
+          padded = Crystal::PrebuiltCache::Key.new(key.compiler_version + "x" * (padding + extra),
+            key.compiler_sha256, key.flags_sha256, key.target_triple, key.shard_lock_sha256, key.compiler_commit, key.llvm_version)
+          candidate = Crystal::PrebuiltCache.new(padded, 2, "settings")
+          if extra == 0
+            candidate.export("local", "exact")
+            File.size("exact/manifest.json").should eq(limit)
+            candidate.seed("exact", "recipient", Crystal::PrebuiltCache.sha256("exact/manifest.json")).should eq(2)
+          else
+            expect_raises(Crystal::PrebuiltCache::Refusal, "oversized manifest") { candidate.export("local", "oversized") }
+            File.exists?("oversized").should be_false
+            Dir.mkdir("empty")
+            File.write("exact/manifest.json", File.read("exact/manifest.json").sub("1.22.3", "1.22.3x"))
+            File.size("exact/manifest.json").should eq(limit + 1)
+            expect_raises(Crystal::PrebuiltCache::Refusal, "oversized manifest") do
+              candidate.seed("exact", "empty", Crystal::PrebuiltCache.sha256("exact/manifest.json"))
+            end
+            Dir.empty?("empty").should be_true
+            Dir.glob(".prebuilt-*").should be_empty
+          end
+        end
+      end
+    end
+
+    it "refuses an empty manifest, malformed JSON and invalid UTF-8 before publication" do
+      with_release_prebuilt_cache do |cache|
+        path = "bundle/manifest.json"
+        File.write(path, "")
+        refuse_prebuilt(cache, "empty manifest")
+        File.write(path, "{")
+        expect_raises(JSON::ParseException, "Expected") { cache.seed("bundle", "recipient", prebuilt_pin) }
+        Dir.empty?("recipient").should be_true
+        File.write(path, Bytes[0xff])
+        refuse_prebuilt(cache, "invalid manifest encoding")
+      end
+    end
+
+    it "refuses an empty object and a missing object separately" do
+      with_release_prebuilt_cache do |cache|
+        path = "bundle/_main.o3.p0of2.o"
+        File.write(path, "")
+        refuse_prebuilt(cache, "empty file: _main.o3.p0of2.o")
+        File.delete(path)
+        refuse_prebuilt(cache, "cache roster mismatch")
+      end
+    end
+
+    it "rejects a forged length in authenticated IR metadata before allocation" do
+      with_multi_module_prebuilt_cache do |cache|
+        path = "bundle/#{Crystal::IrSkip::FILENAME}"
+        old_hash = Crystal::PrebuiltCache.sha256(path)
+        File.write(path, Bytes[0xff, 0xff, 0xff, 0x7f])
+        manifest = "bundle/manifest.json"
+        File.write(manifest, File.read(manifest).sub(old_hash, Crystal::PrebuiltCache.sha256(path)))
+        refuse_prebuilt(cache, "invalid ir_skip_manifest.bin")
+      end
+    end
+
+    it "accepts one pair of one-byte payload and record, excluding unlinked modules" do
+      with_multi_module_prebuilt_cache do |cache|
+        File.write("local/Framework.o3.o", "x")
+        stamp = Crystal::CachedObjectRecord::FileStamp.of?("local/Framework.o3.o") || raise "missing stamp"
+        File.write("local/Framework.o3.hash", Crystal::CachedObjectRecord.new("module", [stamp]).to_json)
+        cache.export("local", "one", ["Framework.o3.o"])
+        cache.seed("one", "recipient", Crystal::PrebuiltCache.sha256("one/manifest.json")).should eq(1)
+        File.read("recipient/Framework.o3.o").should eq("x")
+        Dir.glob("one/Stdlib*").should be_empty
+      end
+    end
+
+    it "rejects zero pairs on export and import and a stale linked object" do
+      with_multi_module_prebuilt_cache do |cache|
+        expect_raises(Crystal::PrebuiltCache::Refusal, "no cached object modules") { cache.export("local", "zero", [] of String) }
+        File.write("local/Framework.o3.o", "changed")
+        expect_raises(Crystal::PrebuiltCache::Refusal, "missing or stale cached object Framework") do
+          cache.export("local", "stale", ["Framework.o3.o"])
+        end
+        path = "bundle/manifest.json"
+        manifest = Crystal::PrebuiltCache::Manifest.from_json(File.read(path))
+        manifest.list_of_files.pop(4).each { |entry| File.delete("bundle/#{entry.filename}") }
+        File.write(path, manifest.to_json)
+        refuse_prebuilt(cache, "module roster mismatch")
+      end
+    end
+  end
+
   describe "release_partitions mode" do
     it "seeds partition objects and stable_numbering.json and rebinds their stamps" do
       with_release_prebuilt_cache do |cache|
-        seeded = cache.seed("bundle", "recipient")
+        seeded = cache.seed("bundle", "recipient", prebuilt_pin)
         seeded.should eq(2)
         File.read("recipient/bc_flags.o3").should eq("settings")
         File.file?("recipient/#{Crystal::PrebuiltCache::PORTABLE_PATHS_MARKER}").should be_true
@@ -83,7 +204,7 @@ describe Crystal::PrebuiltCache do
 
     it "also seeds non-incremental release partition bundles without stable_numbering.json" do
       with_release_prebuilt_cache(with_stable_numbering: false) do |cache|
-        seeded = cache.seed("bundle", "recipient")
+        seeded = cache.seed("bundle", "recipient", prebuilt_pin)
         seeded.should eq(2)
         File.exists?("recipient/#{Crystal::StableNumbering::FILENAME}").should be_false
         2.times do |index|
@@ -96,6 +217,8 @@ describe Crystal::PrebuiltCache do
 
     {
       {"compiler_version", "compiler version"},
+      {"compiler_commit", "compiler commit"},
+      {"llvm_version", "LLVM version"},
       {"compiler_sha256", "compiler SHA256"},
       {"flags_sha256", "flags"},
       {"target_triple", "target triple"},
@@ -114,7 +237,7 @@ describe Crystal::PrebuiltCache do
         with_release_prebuilt_cache do |cache|
           path = "bundle/manifest.json"
           File.write(path, File.read(path).sub(/"#{field}":"[^"]*",?/, "").sub(",}", "}"))
-          expect_raises(JSON::ParseException, field) { cache.seed("bundle", "recipient") }
+          expect_raises(JSON::ParseException, field) { cache.seed("bundle", "recipient", prebuilt_pin) }
           Dir.empty?("recipient").should be_true
         end
       end
@@ -146,7 +269,7 @@ describe Crystal::PrebuiltCache do
     it "refuses a missing manifest" do
       with_release_prebuilt_cache do |cache|
         File.delete("bundle/manifest.json")
-        expect_raises(File::Error, "manifest.json") { cache.seed("bundle", "recipient") }
+        expect_raises(File::Error, "manifest.json") { cache.seed("bundle", "recipient", "a" * 64) }
         Dir.empty?("recipient").should be_true
       end
     end
@@ -176,11 +299,11 @@ describe Crystal::PrebuiltCache do
           File.write(path, encoded.sub("_main.o3.p1of2.o", replacement))
           refuse_prebuilt(cache, "roster mismatch")
         end
-        File.write(path, encoded.sub(%("format_version":1), %("format_version":2)))
+        File.write(path, encoded.sub(%("format_version":2), %("format_version":3)))
         refuse_prebuilt(cache, "format version mismatch")
         File.write(path, encoded.sub(%("mode":"release_partitions"), %("mode":"multi_module")))
         refuse_prebuilt(cache, "cache mode mismatch")
-        File.write(path, encoded.sub("{", %({"format_version":1,)))
+        File.write(path, encoded.sub("{", %({"format_version":2,)))
         refuse_prebuilt(cache, "noncanonical manifest")
       end
     end
@@ -188,7 +311,7 @@ describe Crystal::PrebuiltCache do
     it "keeps existing local files intact when local cache is already populated" do
       with_release_prebuilt_cache do |cache|
         File.write("recipient/bc_flags.o3", "local")
-        expect_raises(Crystal::PrebuiltCache::Refusal, "populated") { cache.seed("bundle", "recipient") }
+        expect_raises(Crystal::PrebuiltCache::Refusal, "populated") { cache.seed("bundle", "recipient", prebuilt_pin) }
         File.read("recipient/bc_flags.o3").should eq("local")
       end
     end
@@ -210,7 +333,7 @@ describe Crystal::PrebuiltCache do
       with_multi_module_prebuilt_cache do |cache|
         Dir.children("bundle").any?(&.ends_with?(".bc")).should be_false
         Dir.children("bundle").includes?("incremental_cache.json").should be_false
-        seeded = cache.seed("bundle", "recipient")
+        seeded = cache.seed("bundle", "recipient", prebuilt_pin)
         seeded.should eq(2)
         File.read("recipient/bc_flags.o3").should eq("mm-settings")
         File.file?("recipient/#{Crystal::PrebuiltCache::PORTABLE_PATHS_MARKER}").should be_true

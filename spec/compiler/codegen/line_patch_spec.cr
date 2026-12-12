@@ -184,6 +184,40 @@ describe "Code gen: patching the lines of modules whose source only moved" do
     end
   end
 
+  it "keeps recipient backtraces and cast locations after a prebuilt seed and a shifted macro call" do
+    with_tempfile("prebuilt-line-patch") do |root|
+      Dir.mkdir_p(root)
+      parent = File.realpath(root)
+      donor = LinePatchProgram.new(File.join(parent, "donor"))
+      recipient = LinePatchProgram.new(File.join(parent, "recipient"))
+      bundle = File.join(parent, "bundle")
+      local = donor.cache_directory
+      File.write(File.join(local, Crystal::PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n")
+      Dir.cd(donor.directory) { donor.build }
+      link = Crystal::LinkRecord.read?(local) || raise "missing donor link"
+      flags = File.read(File.join(local, "bc_flags.o0"))
+      key = Crystal::PrebuiltCache::Key.new("test", "a" * 64, "b" * 64, "native", "c" * 64, "d" * 40, "21.1.8")
+      cache = Crystal::PrebuiltCache.new(key, 1, flags, Crystal::PrebuiltCache::MODE_MULTI_MODULE, "bc_flags.o0")
+      cache.export(local, bundle, link.list_of_object_names)
+      pin = Crystal::PrebuiltCache.sha256(File.join(bundle, "manifest.json"))
+      cache.seed(bundle, recipient.cache_directory, pin).should be > 0
+
+      Dir.cd(recipient.directory) do
+        seeded, _ = recipient.build
+        seeded.skipped_units.should be > 0
+        recipient.output.should eq(EXPECTED_OUTPUT)
+        expect_exact_backtrace(recipient)
+        recipient.error_output("cast").should_not contain(donor.directory)
+        recipient.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Inserted.\n")
+        shifted, _ = recipient.build
+        patched?(shifted, "Model").should be_true
+        shifted.shifted_functions.should be > 0
+        recipient.output.should eq(EXPECTED_OUTPUT)
+        expect_exact_backtrace(recipient)
+      end
+    end
+  end
+
   it "keeps the object of a module shifted down and patches its lines" do
     with_line_patch_program("line_patch_down") do |line_patch_program|
       line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Added one.\n# Added two.\n# Added three.\n")
