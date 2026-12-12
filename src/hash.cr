@@ -179,7 +179,7 @@ class Hash(K, V)
   # - 1 means `Pointer(UInt8)`
   # - 2 means `Pointer(UInt16)`
   # - 4 means `Pointer(UInt32)`
-  @indices_bytesize : Int8
+  @indices_bytesize : UInt8
 
   # The size of `@indices` given as a power of 2.
   # For example if it's 4 it means 2**4 so size 16.
@@ -201,7 +201,7 @@ class Hash(K, V)
     @size = 0
     @deleted_count = 0
     @block = nil
-    @indices_bytesize = 1
+    @indices_bytesize = 1_u8
   end
 
   # Creates a new empty `Hash` with a *block* for handling missing keys.
@@ -221,7 +221,7 @@ class Hash(K, V)
   # of the internal buffer in case of growth. If the number of elements
   # a hash will hold is known, the hash should be initialized with that
   # capacity for improved performance. Otherwise, the default is 8.
-  # Inputs lower than 8 are ignored.
+  # Inputs lower than 8 are ignored. The maximum capacity is 2**27 entries.
   def initialize(block : (Hash(K, V), K -> V)? = nil, *, initial_capacity = nil)
     initial_capacity = (initial_capacity || 0).to_i32
 
@@ -231,21 +231,11 @@ class Hash(K, V)
       @entries = Pointer(Entry(K, V)).null
       @indices = Pointer(UInt8).null
       @indices_size_pow2 = 0
-      @indices_bytesize = 1
+      @indices_bytesize = 1_u8
     else
-      # Translate initial capacity to the nearest power of 2, but keep it a minimum of 8.
-      if initial_capacity < 8
-        initial_entries_size = 8
-      elsif initial_capacity > 2**30
-        initial_entries_size = Int32::MAX
-      else
-        initial_entries_size = Math.pw2ceil(initial_capacity)
-      end
-
-      # Because we always keep indice_size >= entries_size * 2
-      initial_indices_size = initial_entries_size.to_u64 * 2
-
-      @entries = malloc_entries(initial_entries_size)
+      @indices_size_pow2 = Crystal::HashIndices.initial_power(initial_capacity)
+      initial_indices_size = indices_size
+      @entries = malloc_entries(entries_capacity)
 
       # Check if we can avoid allocating the `@indices` buffer for
       # small hashes.
@@ -254,10 +244,8 @@ class Hash(K, V)
         @indices = Crystal::HashIndices.malloc_indices(initial_indices_size, @indices_bytesize)
       else
         @indices = Pointer(UInt8).null
-        @indices_bytesize = 1
+        @indices_bytesize = 1_u8
       end
-
-      @indices_size_pow2 = initial_indices_size.bit_length.to_u8 - 1
     end
 
     @size = 0
@@ -300,7 +288,7 @@ class Hash(K, V)
   # of the internal buffer in case of growth. If the number of elements
   # a hash will hold is known, the hash should be initialized with that
   # capacity for improved performance. Otherwise, the default is 8.
-  # Inputs lower than 8 are ignored.
+  # Inputs lower than 8 are ignored. The maximum capacity is 2**27 entries.
   def self.new(initial_capacity = nil, &block : (Hash(K, V), K -> V))
     new block, initial_capacity: initial_capacity
   end
@@ -334,7 +322,7 @@ class Hash(K, V)
   # of the internal buffer in case of growth. If the number of elements
   # a hash will hold is known, the hash should be initialized with that
   # capacity for improved performance. Otherwise, the default is 8.
-  # Inputs lower than 8 are ignored.
+  # Inputs lower than 8 are ignored. The maximum capacity is 2**27 entries.
   def self.new(default_value : V, initial_capacity = nil)
     new(initial_capacity: initial_capacity) { default_value }
   end
@@ -353,7 +341,7 @@ class Hash(K, V)
     # Empty hash table so only initialize entries for now
     if @entries.null?
       @indices_size_pow2 = 3
-      @entries = malloc_entries(4)
+      @entries = malloc_entries(4_u32)
     end
 
     hash = key_hash(key)
@@ -396,9 +384,9 @@ class Hash(K, V)
         # If we reached the maximum in `@entries` it's time to resize
         if entries_full?
           resize
-          # We have to fit the hash into an index in `@indices` again, and try again
-          index = Crystal::HashIndices.fit_in_indices(hash, @indices_size_pow2)
-          next
+          # The key is absent, but growth can change the mask and compaction
+          # can move the cluster. Start again in the rebuilt table.
+          index = Crystal::HashIndices.empty_index(@indices, @indices_bytesize, hash, @indices_size_pow2)
         end
 
         # We have free space: store the index and then insert the entry
@@ -558,8 +546,9 @@ class Hash(K, V)
     # have many deleted elements.
     if @deleted_count < @size
       # First grow `@entries`
+      new_power = Crystal::HashIndices.checked_power(@indices_size_pow2 + 1_u8)
       realloc_entries(indices_size)
-      double_indices_size
+      @indices_size_pow2 = new_power
 
       # If we didn't have `@indices` and we still don't have 16 entries
       # we keep doing linear scans (not using `@indices`)
@@ -569,7 +558,7 @@ class Hash(K, V)
 
       # Otherwise, we must either start using `@indices`
       # or grow the ones we had.
-      size = indices_size.to_u64
+      size = indices_size
       @indices_bytesize = Crystal::HashIndices.indices_bytesize(size)
       @indices = Crystal::HashIndices.resize(@indices, size, @indices_bytesize)
     end
@@ -608,10 +597,7 @@ class Hash(K, V)
       if has_indices
         # Then we try to find an empty index slot
         # (we should find one now that we have more space)
-        index = Crystal::HashIndices.fit_in_indices(entry_hash, @indices_size_pow2)
-        until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == -1
-          index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
-        end
+        index = Crystal::HashIndices.empty_index(@indices, @indices_bytesize, entry_hash, @indices_size_pow2)
         Crystal::HashIndices.set_index(@indices, @indices_bytesize, index, new_entry_index)
       end
 
@@ -630,21 +616,6 @@ class Hash(K, V)
 
     # Both resize and rehash now have a dense prefix of live entries.
     @deleted_count = 0
-  end
-
-  # After this it's 1 << 28, and with entries being Int32
-  # (4 bytes) it's 1 << 30 of actual bytesize and the
-  # next value would be 1 << 31 which overflows `Int32`.
-  private MAXIMUM_INDICES_SIZE = 1 << 28
-
-  # Doubles the value of `@indices_size` but first checks
-  # whether the maximum hash size is reached.
-  private def double_indices_size : Nil
-    if indices_size == MAXIMUM_INDICES_SIZE
-      raise "Maximum Hash size reached"
-    end
-
-    @indices_size_pow2 += 1
   end
 
   # Implementation of clearing the hash table.
@@ -733,7 +704,7 @@ class Hash(K, V)
   # Marks `@indices` at `index` as empty. Might also adjust subsequent index
   # slots to ensure empty indices never appear before the natural position of
   # any used index, in case of previous hash collisions.
-  private def delete_index(index) : Nil
+  private def delete_index(index : UInt32) : Nil
     # https://en.wikipedia.org/w/index.php?title=Open_addressing&oldid=1188919190#Example_pseudocode
     i = index
     Crystal::HashIndices.set_index(@indices, @indices_bytesize, i, -1)
@@ -760,8 +731,8 @@ class Hash(K, V)
   end
 
   # Returns the capacity of `@indices`.
-  protected def indices_size
-    1 << @indices_size_pow2
+  protected def indices_size : UInt32
+    1_u32 << @indices_size_pow2
   end
 
   # Returns the entry in `@entries` at `index`.
@@ -776,8 +747,8 @@ class Hash(K, V)
 
   # Returns the index into `@indices` for an existing *entry_index* into
   # `@entries`.
-  private def index_for_entry_index(entry_index)
-    index = Crystal::HashIndices.fit_in_indices(get_entry(entry_index).hash, @indices_size_pow2)
+  private def index_for_entry_index(entry_index : UInt32) : UInt32
+    index = Crystal::HashIndices.fit_in_indices(get_entry(entry_index.to_i32!).hash, @indices_size_pow2)
     until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == entry_index
       index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
     end
@@ -847,11 +818,11 @@ class Hash(K, V)
   end
 
   # Allocates `size` number of entries for `@entries`.
-  private def malloc_entries(size)
+  private def malloc_entries(size : UInt32) : Pointer(Entry(K, V))
     Pointer(Entry(K, V)).malloc(size)
   end
 
-  private def realloc_entries(size)
+  private def realloc_entries(size : UInt32) : Nil
     @entries = @entries.realloc(size)
   end
 
@@ -890,8 +861,8 @@ class Hash(K, V)
   end
 
   # Returns the capacity of `@entries`.
-  protected def entries_capacity
-    indices_size // 2
+  protected def entries_capacity : UInt32
+    indices_size >> 1
   end
 
   # Computes the hash of a key.
@@ -1549,7 +1520,7 @@ class Hash(K, V)
     else
       each_entry_with_index do |entry, index|
         if yield(entry.key, entry.value)
-          delete_index(index_for_entry_index(index))
+          delete_index(index_for_entry_index(index.to_u32))
           delete_entry_and_update_counts(index)
         end
       end
@@ -1886,7 +1857,7 @@ class Hash(K, V)
   def shift(&)
     first_entry = first_entry?
     if first_entry
-      delete_index(index_for_entry_index(@first)) unless @indices.null?
+      delete_index(index_for_entry_index(@first.to_u32)) unless @indices.null?
       delete_entry_and_update_counts(@first)
       {first_entry.key, first_entry.value}
     else
@@ -2211,35 +2182,61 @@ end
 # Buckets hold one-based entry indices, independent of the key and value types.
 # Keep these operations outside Hash(K, V) so all specializations share them.
 module Crystal::HashIndices
-  # The power-of-two bucket count makes the low bits the bucket index.
   @[AlwaysInline]
-  def self.fit_in_indices(value : UInt32, size_pow2 : UInt8) : Int32
-    (value & ((1_u32 << size_pow2) - 1)).to_i32!
+  def self.fit_in_indices(value : UInt32, size_pow2 : UInt8) : UInt32
+    value & ((1_u32 << size_pow2) &- 1_u32)
   end
 
-  # Probe indices are nonnegative and the bucket count is at most 2**28.
+  # The last bucket advances to zero under the same mask.
   @[AlwaysInline]
-  def self.next_index(index : Int32, size_pow2 : UInt8) : Int32
-    fit_in_indices((index + 1).to_u32!, size_pow2)
+  def self.next_index(index : UInt32, size_pow2 : UInt8) : UInt32
+    fit_in_indices(index &+ 1_u32, size_pow2)
+  end
+end
+
+module Crystal::HashIndices
+  # Four-byte buckets at power 28 take 2**30 bytes. Check both allocation
+  # paths before touching either buffer, keeping this branch out of probes.
+  def self.checked_power(power : UInt8) : UInt8
+    raise OverflowError.new("Maximum Hash size reached") if power > 28
+    power
+  end
+
+  # Negative capacity hints still select the minimum. Round up to a power
+  # of two and reserve twice as many buckets as entries.
+  def self.initial_power(capacity : Int32) : UInt8
+    return 4_u8 if capacity <= 8
+    checked_power((capacity - 1).bit_length.to_u8 + 1_u8)
+  end
+
+  # Rebuilding only places distinct entries. Share the whole collision loop
+  # across key and value types, including the insertion that triggered resize.
+  @[NoInline]
+  def self.empty_index(indices : UInt8*, width : UInt8, hash : UInt32, size_pow2 : UInt8) : UInt32
+    index = fit_in_indices(hash, size_pow2)
+    until get_index(indices, width, index) == -1
+      index = next_index(index, size_pow2)
+    end
+    index
   end
 
   # The entry capacity is half the bucket count, and zero means empty.
-  def self.indices_bytesize(size : UInt64) : Int8
+  def self.indices_bytesize(size : UInt32) : UInt8
     case
     when size <= 256
-      1_i8
+      1_u8
     when size <= 65_536
-      2_i8
+      2_u8
     else
-      4_i8
+      4_u8
     end
   end
 
-  def self.malloc_indices(size : UInt64, width : Int8) : UInt8*
+  def self.malloc_indices(size : UInt32, width : UInt8) : UInt8*
     Pointer(UInt8).malloc(size * width)
   end
 
-  def self.resize(indices : UInt8*, size : UInt64, width : Int8) : UInt8*
+  def self.resize(indices : UInt8*, size : UInt32, width : UInt8) : UInt8*
     if indices.null?
       malloc_indices(size, width)
     else
@@ -2247,19 +2244,19 @@ module Crystal::HashIndices
     end
   end
 
-  def self.copy_indices(indices : UInt8*, size : Int32, width : Int8) : UInt8*
-    copy = malloc_indices(size.to_u64, width)
-    copy.copy_from(indices, size.to_u64 * width)
+  def self.copy_indices(indices : UInt8*, size : UInt32, width : UInt8) : UInt8*
+    copy = malloc_indices(size, width)
+    copy.copy_from(indices, size * width)
     copy
   end
 
-  def self.clear_indices(indices : UInt8*, size : Int32, width : Int8) : Nil
-    indices.clear(size.to_u64 * width)
+  def self.clear_indices(indices : UInt8*, size : UInt32, width : UInt8) : Nil
+    indices.clear(size * width)
   end
 
   # Returns the entry index, or -1 for an empty bucket.
   @[AlwaysInline]
-  def self.get_index(indices : UInt8*, width : Int8, index : Int32) : Int32
+  def self.get_index(indices : UInt8*, width : UInt8, index : UInt32) : Int32
     value = case width
             when 1
               indices[index].to_i32!
@@ -2272,7 +2269,7 @@ module Crystal::HashIndices
   end
 
   @[AlwaysInline]
-  def self.set_index(indices : UInt8*, width : Int8, index : Int32, value : Int32) : Nil
+  def self.set_index(indices : UInt8*, width : UInt8, index : UInt32, value : Int32) : Nil
     value += 1
     case width
     when 1

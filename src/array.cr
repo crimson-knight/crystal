@@ -654,12 +654,13 @@ class Array(T)
     start, count = normalize_start_and_count(start, count) { return nil }
     return Array(T).new if count == 0
 
-    # Normalization bounds both values by the array's Int32 size. Keep wider
-    # caller types out of buffer allocation and copying after that check.
-    offset = start.to_i32
-    length = count.to_i32
-    Array(T).build(length) do |buffer|
-      buffer.copy_from(@buffer + offset, length)
+    # Clip before narrowing, including for counts larger than UInt32::MAX.
+    # Use the existing Int32 array size and native pointer offset at the
+    # call boundaries so each element type reuses its allocation and copy.
+    offset = start.to_u32
+    length = count.to_u32
+    Array(T).build(length.to_i32!) do |buffer|
+      buffer.copy_from(@buffer + offset.to_i64, length.to_i32!)
       length
     end
   end
