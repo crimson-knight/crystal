@@ -276,6 +276,14 @@ module Crystal
 
     @default_partition_ceiling_bytes : Int64?
 
+    # Hands off before simplification when the compiler's own reserve
+    # consumes the entire ceiling, even if current RSS is low or unknown.
+    def needs_raw_partition_handoff?(resident_bytes : UInt64) : Bool
+      limit_bytes = release_partition_ceiling_bytes
+      MemoryBudget::OBJECT_STAGE_RESERVE_BYTES >= limit_bytes ||
+        resident_bytes > (limit_bytes // 5_i64) * 3_i64
+    end
+
     # The worker processes that built the object files of the last compilation.
     @last_codegen_worker_pool : CodegenWorkerPool?
 
@@ -784,7 +792,16 @@ module Crystal
     private def build_with_cache(source : Source | Array(Source), output_filename : String) : Nil
       source = [source] unless source.is_a?(Array)
       outcome = prepare_front_end_for_build(source, output_filename)
-      clear_front_end_stack_residue if outcome.front_end_released?
+      if outcome.front_end_released?
+        # An embedded build has no worker process to take over the heap.
+        # Collect here, before the linker and partition dispatch frames can
+        # reuse stale front-end stack slots as conservative GC roots.
+        if @codegen_worker_executable
+          clear_front_end_stack_residue
+        else
+          return_free_memory_to_os
+        end
+      end
       finish_compilation(outcome, source, output_filename)
     end
 
@@ -809,7 +826,7 @@ module Crystal
 
     # Runs front-end analysis and IR generation in a stack frame of its own so
     # that `program`, `node`, `llvm_modules`, and `CodeGenVisitor` leave the
-    # stack before `return_free_memory_to_os` runs in `finish_compilation`.
+    # stack before `return_free_memory_to_os` runs.
     @[NoInline]
     private def prepare_front_end_for_build(source : Array(Source), output_filename : String) : FrontEndOutcome
       prepare_front_end(source, output_filename, keep_result: false) { }
@@ -965,7 +982,7 @@ module Crystal
         begin
           if (units = outcome.units) && (link_context = outcome.link_context) && (output_dir = outcome.output_dir)
             codegen_objects_and_link(link_context, retained_program, outcome.macro_run_stats, units, output_filename, output_dir,
-              release_front_end_memory: outcome.front_end_released?)
+              release_front_end_memory: outcome.front_end_released? && !@codegen_worker_executable.nil?)
           end
 
           if @incremental && retained_program
@@ -4454,7 +4471,8 @@ module Crystal
       # the names it used when it was optimized.
       # Prepares a CLI build's partitioned release unit for `ObjectStage`:
       #
-      # 1. When Process 1 already holds more than 3/5ths of the ceiling after
+      # 1. When the ceiling leaves no room beyond the compiler's reserve,
+      #    or Process 1 already holds more than 3/5ths of the ceiling after
       #    IR generation (for example 3.15 GB on a 50-model app under the 4 GB
       #    ceiling), streams the unoptimized module to disk and hands off
       #    *before* function simplification and partition planning so the front
@@ -4468,8 +4486,7 @@ module Crystal
         update_bitcode_cache unless compiler.straight_through?
         compiler.reclaim_pre_partition_memory if compiler.memory_budget
 
-        limit_bytes = compiler.release_partition_ceiling_bytes
-        if GCTuning.process_memory_bytes > (limit_bytes // 5_i64) * 3_i64
+        if compiler.needs_raw_partition_handoff?(GCTuning.process_memory_bytes.to_u64)
           return write_unoptimized_module_for_handoff
         end
 

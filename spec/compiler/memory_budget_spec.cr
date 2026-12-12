@@ -643,6 +643,35 @@ describe Crystal::Compiler do
     end
   end
 
+  describe "#needs_raw_partition_handoff?" do
+    it "hands off at the minimum even with the 110 MiB resident on Linux" do
+      compiler = Crystal::Compiler.new
+      compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+      compiler.needs_raw_partition_handoff?(115_343_360_u64).should be_true
+    end
+
+    context "at the boundary" do
+      it "reserves the minimum even without a live reading and accepts an exact three-fifths share above it" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES)
+        compiler.needs_raw_partition_handoff?(0_u64).should be_true
+        compiler.memory_budget = Crystal::MemoryBudget.new(4_000_000_000_i64)
+        compiler.needs_raw_partition_handoff?(2_400_000_000_u64).should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "uses live pressure one byte above the reserve and hands off one byte above the share" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES + 1)
+        compiler.needs_raw_partition_handoff?(0_u64).should be_false
+        compiler.memory_budget = Crystal::MemoryBudget.new(4_000_000_000_i64)
+        compiler.needs_raw_partition_handoff?(2_400_000_001_u64).should be_true
+        compiler.needs_raw_partition_handoff?(UInt64::MAX).should be_true
+      end
+    end
+  end
+
   describe "#release_partitions_fit_in_memory?" do
     it "accounts for all held modules and one working set" do
       compiler = Crystal::Compiler.new
