@@ -50,6 +50,13 @@ the local program cache. Later incremental edits keep relative debug paths
 without another import. Use a fresh `CRYSTAL_CACHE_DIR` with both options and
 environment variables unset to return to ordinary absolute debug paths.
 
+On macOS, portable debug links set `ZERO_AR_DATE=1` for the linker so
+copying an object cannot change its timestamp in the executable's debug
+map. For a byte comparison, build at identical recipient paths with an
+empty local cache in both runs. Use a fresh export as the clean control
+for portable debug builds. With `--no-debug`, an ordinary clean build
+also gives a matching control.
+
 ## Crystal 1.13
 
 - `CRYSTAL_LIBRARY_RPATH` and the `preview_win32_delay_load` feature flag have

@@ -9,6 +9,24 @@ private def scaffold_pin(bundle : String) : String
   scaffold_sha(File.join(bundle, "manifest.json"))
 end
 
+{% if flag?(:darwin) %}
+  # A clean export selects the same portable debug paths as a seed. Build at
+  # the same paths with a fresh cache so the only variable is object reuse.
+  private def expect_identical_portable_link(app : String, cache : String, output : String, args : Array(String)) : Nil
+    path = File.join(app, output)
+    seeded = scaffold_sha(path)
+    File.rename(path, "#{path}.seeded")
+    File.rename(cache, "#{cache}-seeded")
+    bundle = "#{cache}-export"
+    clean = capture_result_within(args + ["--export-prebuilt-cache", bundle],
+      env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_PREBUILT_CACHE" => nil, "ZERO_AR_DATE" => nil}, chdir: app)
+    clean.status.success?.should be_true
+    clean.error.should contain("exported manifest SHA256 #{scaffold_pin(bundle)}")
+    clean.error.should_not contain("verified and seeded")
+    scaffold_sha(path).should eq(seeded)
+  end
+{% end %}
+
 private def scaffold_snapshot(bundle : String)
   Dir.children(bundle).sort.map do |filename|
     path = File.join(bundle, filename)
@@ -378,6 +396,28 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
     end
 
     context "at the boundary for matching builds" do
+      {% if flag?(:darwin) %}
+        it "links identical portable debug executables across multi-module object handoff" do
+          with_tempfile("prebuilt-multi-debug") do |root|
+            donor = File.join(root, "donor")
+            recipient = File.join(root, "recipient")
+            bundle = File.join(root, "bundle")
+            cache = File.join(root, "import-cache")
+            {donor, recipient}.each { |app| write_scaffold_fixture(app, app_entry: "app.cr", greeting: "stock") }
+            args = [crystal, "build", "src/app.cr", "-o", "app", "-O3", "-Drelease", "--incremental", "--stats"]
+            export = capture_result_within(args + ["--export-prebuilt-cache", bundle],
+              env: {"CRYSTAL_CACHE_DIR" => File.join(root, "export-cache")}, chdir: donor)
+            export.status.success?.should be_true
+            seeded = capture_result_within(args + ["--prebuilt-cache", bundle, "--prebuilt-cache-sha256", scaffold_pin(bundle)],
+              env: {"CRYSTAL_CACHE_DIR" => cache, "ZERO_AR_DATE" => nil}, chdir: recipient)
+            seeded.status.success?.should be_true
+            seeded.error.should contain("verified and seeded")
+            expect_framework_reuse(seeded.output, bundle, cache)
+            expect_identical_portable_link(recipient, cache, "app", args)
+          end
+        end
+      {% end %}
+
       it "keeps both partitions on a matching plain release with debug lines across roots" do
         with_tempfile("prebuilt-plain-release") do |root|
           donor = File.join(root, "donor")
@@ -394,6 +434,9 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
           seeded.error.should contain("verified and seeded 2 partitions")
           seeded.output.should contain("2/2 release partitions")
           capture_result_within([File.join(recipient, "app")], chdir: recipient).output.strip.should eq("[framework:stock:5]")
+          {% if flag?(:darwin) %}
+            expect_identical_portable_link(recipient, File.join(root, "import-cache"), "app", args)
+          {% end %}
         end
       end
     end

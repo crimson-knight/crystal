@@ -1792,7 +1792,15 @@ module Crystal
           link_flags += " -mmacosx-version-min=#{macos_version}"
         end
 
-        {DEFAULT_LINKER, %(#{DEFAULT_LINKER} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)}), object_names}
+        command = %(#{DEFAULT_LINKER} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)})
+        # Darwin's N_OSO records otherwise capture each object's modification
+        # time. An imported copy and a newly compiled object can have identical
+        # bytes but different times. Keep this in the recorded command so the
+        # object-stage handoff and in-process link use the same policy.
+        if @portable_paths && program.codegen_target.macos? && !debug.none?
+          command = "ZERO_AR_DATE=1 #{command}"
+        end
+        {DEFAULT_LINKER, command, object_names}
       end
     end
 
