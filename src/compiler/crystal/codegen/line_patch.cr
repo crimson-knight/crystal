@@ -228,15 +228,22 @@ module Crystal
         @maps_by_filename.empty?
       end
 
+      # A DWARF file table can omit the compilation directory for a root
+      # file. The portable source key always spells that directory as ".".
+      private def source_key(filename : String) : String
+        return filename unless @runtime_paths && !filename.includes?('/')
+        "./#{filename}"
+      end
+
       # Whether *filename* changed.
       def changed?(filename : String) : Bool
-        @maps_by_filename.has_key?(filename)
+        @maps_by_filename.has_key?(source_key(filename))
       end
 
       # The map of a changed *filename*: `nil` for a file whose lines moved
       # in unknown ways.
       def map_of?(filename : String) : LineMap?
-        @maps_by_filename[filename]?
+        @maps_by_filename[source_key(filename)]?
       end
 
       # A digest of every map, for the hash of a patched object.

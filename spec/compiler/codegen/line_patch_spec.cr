@@ -184,6 +184,22 @@ describe "Code gen: patching the lines of modules whose source only moved" do
     end
   end
 
+  it "resolves a portable top-level file with and without DWARF's current directory" do
+    old = {"./model.cr" => [1_u64, 2_u64]}
+    current = {"./model.cr" => [3_u64, 1_u64, 2_u64]}
+    maps = Crystal::LinePatch::Maps.compute(old, current)
+    maps.changed?("model.cr").should be_false
+    maps.runtime_paths = {"/recipient/model.cr" => "./model.cr"}
+    {"model.cr", "./model.cr"}.each do |path|
+      maps.changed?(path).should be_true
+      line_map = maps.map_of?(path) || raise "missing portable line map"
+      line_map.map?(2).should eq(3)
+    end
+    maps.changed?("other/model.cr").should be_false
+    maps.changed?("unknown.cr").should be_false
+    maps.map_of?("unknown.cr").should be_nil
+  end
+
   it "keeps recipient backtraces and cast locations after a prebuilt seed and a shifted macro call" do
     with_tempfile("prebuilt-line-patch") do |root|
       Dir.mkdir_p(root)
