@@ -7,7 +7,7 @@ module Crystal
   # `a rescue b...`, `Int32****...`) would otherwise trap the ~1 MB browser VM
   # call stack later in normalize or semantic visitors.
   module FrontendAstDepth
-    MAX_AST_DEPTH = 128
+    MAX_AST_DEPTH = 128_u8
 
     private class DepthVisitor < Visitor
       @depth : UInt8 = 0_u8

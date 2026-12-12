@@ -134,8 +134,8 @@ module Crystal
     end
 
     # Returns the number of `Def` entries currently retained in `#@transformed`.
-    def transformed_defs_count : Int32
-      @transformed.size
+    def transformed_defs_count : UInt32
+      @transformed.size.to_u32
     end
 
     def after_transform(node)

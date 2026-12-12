@@ -1,4 +1,5 @@
 require "json"
+require "crystal/digest/sha256"
 
 module Crystal
   # Typed JSON request consumed by `FrontendIncrementalSession` and the WASI
@@ -16,6 +17,8 @@ module Crystal
     @[JSON::Field(key: "force_full")]
     getter? forces_full_recheck : Bool = false
 
+    # Defaults to the host target and prelude. Empty warning exclusions
+    # suppress library warnings. A forced check replaces the retained program.
     def initialize(
       @entry_filename : String = "",
       @target : String = "",
@@ -34,16 +37,17 @@ module Crystal
     include JSON::Serializable
 
     getter file : String = ""
-    getter line : Int32? = nil
-    getter column : Int32? = nil
-    getter size : Int32? = nil
+    getter line : UInt32? = nil
+    getter column : UInt32? = nil
+    getter size : UInt32? = nil
     getter message : String = ""
 
+    # Describes an error with optional source coordinates and span.
     def initialize(
       @file : String = "",
-      @line : Int32? = nil,
-      @column : Int32? = nil,
-      @size : Int32? = nil,
+      @line : UInt32? = nil,
+      @column : UInt32? = nil,
+      @size : UInt32? = nil,
       @message : String = "",
     )
     end
@@ -61,20 +65,21 @@ module Crystal
     getter mode : String = "cold_full"
     getter entry_filename : String = ""
     getter target : String = ""
-    getter warnings_count : Int32 = 0
-    getter retyped_defs_count : Int32 = 0
-    getter elapsed_milliseconds : Int64 = 0_i64
+    getter warnings_count : UInt32 = 0_u32
+    getter retyped_defs_count : UInt32 = 0_u32
+    getter elapsed_milliseconds : UInt64 = 0_u64
     getter refusal_reason : String = ""
     getter list_of_diagnostics : Array(FrontendDiagnostic) = [] of FrontendDiagnostic
 
+    # Defaults to a successful cold check with zero counts and no diagnostics.
     def initialize(
       @status : String = "ok",
       @mode : String = "cold_full",
       @entry_filename : String = "",
       @target : String = "",
-      @warnings_count : Int32 = 0,
-      @retyped_defs_count : Int32 = 0,
-      @elapsed_milliseconds : Int64 = 0_i64,
+      @warnings_count : UInt32 = 0_u32,
+      @retyped_defs_count : UInt32 = 0_u32,
+      @elapsed_milliseconds : UInt64 = 0_u64,
       @refusal_reason : String = "",
       @list_of_diagnostics : Array(FrontendDiagnostic) = [] of FrontendDiagnostic,
     )
@@ -164,11 +169,15 @@ module Crystal
       end
     end
 
-    # :nodoc:
-    record FileStamp,
-      byte_size : Int64,
-      modification_time : Time,
-      permissions : File::Permissions
+    # MemoryFileSystem assigns a unique generation on every write, including
+    # equal-length replacements. Native files have no such guarantee.
+    {% if flag?(:wasm32) %}
+      private alias FileStamp = Time
+    {% else %}
+      private alias FileStamp = Bytes
+    {% end %}
+
+    private alias BodyRead = InferReuse::SourceRecord::DefBodyRead
 
     private record KeptState,
       program : Program,
@@ -178,11 +187,11 @@ module Crystal
       target : String,
       profile_target : String,
       target_profile_path : String,
-      target_profile_content : String?,
       prelude : String,
       list_of_defines : Array(String),
       list_of_excluded_warning_paths : Array(String),
       crystal_path_env : String?,
+      body_reads_by_filename : Hash(String, Array(BodyRead)),
       file_stamp_by_filename : Hash(String, FileStamp),
       dir_mtime_by_dirname : Hash(String, Time)
 
@@ -192,6 +201,7 @@ module Crystal
     # program when possible unless `request.forces_full_recheck?` is set.
     def check(request : FrontendCheckRequest) : FrontendCheckResponse
       started = Time.instant
+      reset if request.forces_full_recheck?
       if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
         return error_response(request.entry_filename, request.target, "cold_full", started, [
           FrontendDiagnostic.new(file: request.entry_filename, message: limit_error),
@@ -214,7 +224,7 @@ module Crystal
       end
 
       kept = @kept_state
-      if kept && !request.forces_full_recheck?
+      if kept
         return run_incremental_check(kept, expanded_entry, request, started)
       end
 
@@ -228,14 +238,14 @@ module Crystal
 
     # Returns the number of replaced definition IDs retained on the kept
     # `Program` (`0` after each completed LLVM-free incremental edit).
-    def retained_replaced_def_ids_count : Int32
-      @kept_state.try(&.program.infer_reuse_replaced_def_ids.size) || 0
+    def retained_replaced_def_ids_count : UInt32
+      @kept_state.try(&.program.infer_reuse_replaced_def_ids.size.to_u32) || 0_u32
     end
 
     # Returns the number of `Def` instances retained in the kept program's
     # `CleanupTransformer` deduplication set.
-    def retained_cleanup_defs_count : Int32
-      @kept_state.try(&.program.cleanup_transformer.transformed_defs_count) || 0
+    def retained_cleanup_defs_count : UInt32
+      @kept_state.try(&.program.cleanup_transformer.transformed_defs_count) || 0_u32
     end
 
     private def run_full_check(
@@ -301,10 +311,10 @@ module Crystal
       end
 
       typed_root = program.semantic(node)
-      warnings_count = program.warnings.infos.size
+      warnings_count = program.warnings.infos.size.to_u32
 
       if warnings_count == 0 && source_record.blocked_reason.nil?
-        file_stamps = collect_file_stamps(source_record, request.target_profile_path)
+        file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
         dir_mtimes = collect_directory_mtimes(program, source_record, expanded_entry)
         @kept_state = KeptState.new(
           program: program,
@@ -314,11 +324,11 @@ module Crystal
           target: program.codegen_target.to_s,
           profile_target: profile_target,
           target_profile_path: request.target_profile_path,
-          target_profile_content: target_profile_content,
           prelude: request.prelude,
           list_of_defines: request.list_of_defines.dup,
           list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
           crystal_path_env: ENV["CRYSTAL_PATH"]?,
+          body_reads_by_filename: index_body_reads(source_record),
           file_stamp_by_filename: file_stamps,
           dir_mtime_by_dirname: dir_mtimes,
         )
@@ -330,7 +340,7 @@ module Crystal
         entry_filename: expanded_entry,
         target: program.codegen_target.to_s,
         warnings_count: warnings_count,
-        retyped_defs_count: 0,
+        retyped_defs_count: 0_u32,
         elapsed_milliseconds: elapsed_ms_since(started),
       )
     rescue ex : CodeError
@@ -352,11 +362,10 @@ module Crystal
       program = kept.program
       VirtualFile.current_program_files = program.virtual_files
 
-      now = Time.utc
       list_of_read_diagnostics = [] of FrontendDiagnostic
-      verify_matching_request(kept, expanded_entry, request, now, list_of_read_diagnostics)
-      list_of_modified_files = collect_modified_files(kept, now, list_of_read_diagnostics)
-      macro_read_refusal = verify_macro_read_files(kept, now, list_of_read_diagnostics)
+      verify_matching_request(kept, expanded_entry, request, list_of_read_diagnostics)
+      list_of_modified_files = collect_modified_files(kept, list_of_read_diagnostics)
+      macro_read_refusal = verify_macro_read_files(kept, list_of_read_diagnostics)
 
       unless list_of_read_diagnostics.empty?
         @kept_state = nil
@@ -367,15 +376,15 @@ module Crystal
         raise InferReuse::Refusal.new(refusal_reason)
       end
 
-      verify_macro_inputs_unchanged(kept, now)
+      verify_macro_inputs_unchanged(kept)
       if list_of_modified_files.empty?
         return FrontendCheckResponse.new(
           status: "ok",
           mode: "unchanged",
           entry_filename: expanded_entry,
           target: kept.target,
-          warnings_count: program.warnings.infos.size,
-          retyped_defs_count: 0,
+          warnings_count: program.warnings.infos.size.to_u32,
+          retyped_defs_count: 0_u32,
           elapsed_milliseconds: elapsed_ms_since(started),
         )
       end
@@ -390,21 +399,32 @@ module Crystal
       end
 
       list_of_edits = list_of_modified_files.map do |(filename, old_text, new_text)|
-        edit = InferReuse::FileEdit.compare(program, filename, old_text, new_text)
+        edit = InferReuse::FileEditComparison.new(program, filename, old_text, new_text).run(track_versions: false)
         unless edit.bodies_only?
           raise InferReuse::Refusal.new("#{filename} added or removed methods")
         end
         edit
       end
 
-      retyped_count = apply_method_body_edits(kept, list_of_edits)
+      # A line move needs a new location map. Rebuild the private program
+      # instead of shifting live locations in other sessions and retaining
+      # every earlier version globally. Same-line edits stay incremental.
+      if list_of_edits.any? { |edit| !edit.line_shift.identity? }
+        return run_full_check(expanded_entry, request, started)
+      end
+
+      simultaneous = list_of_edits.size > 1 || list_of_edits.first.list_of_changed_defs.size > 1
+      retyped_count = begin
+        apply_method_body_edits(kept, list_of_edits)
+      rescue ex : CodeError | InferReuse::Refusal
+        # A previously reachable instance can become dead, and the path to
+        # an error may change. Only the new call graph can decide either.
+        raise ex unless simultaneous
+        return run_full_check(expanded_entry, request, started)
+      end
       list_of_modified_files.each do |(filename, _old_text, new_text)|
         kept.source_record.add_source(filename, new_text)
-        if updated_stamp = read_file_stamp(filename)
-          kept.file_stamp_by_filename[filename] = updated_stamp
-        else
-          kept.file_stamp_by_filename.delete(filename)
-        end
+        kept.file_stamp_by_filename[filename] = file_stamp(filename, new_text)
       end
 
       FrontendCheckResponse.new(
@@ -412,7 +432,7 @@ module Crystal
         mode: "incremental_retype",
         entry_filename: expanded_entry,
         target: kept.target,
-        warnings_count: program.warnings.infos.size,
+        warnings_count: program.warnings.infos.size.to_u32,
         retyped_defs_count: retyped_count,
         elapsed_milliseconds: elapsed_ms_since(started),
       )
@@ -457,17 +477,15 @@ module Crystal
       kept : KeptState,
       expanded_entry : String,
       request : FrontendCheckRequest,
-      now : Time,
       list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Nil
       raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
       raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
       raise InferReuse::Refusal.new("CRYSTAL_PATH changed") unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
       raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
-      if !request.target_profile_path.empty? && !file_unchanged?(request.target_profile_path, kept, now)
+      unless request.target_profile_path.empty?
         begin
-          current_profile = File.read(request.target_profile_path)
-          unless current_profile == kept.target_profile_content
+          if read_changed_file(request.target_profile_path, kept)
             raise InferReuse::Refusal.new("target profile content changed")
           end
         rescue ex : IO::Error
@@ -489,36 +507,32 @@ module Crystal
 
     private def verify_macro_read_files(
       kept : KeptState,
-      now : Time,
       list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : String?
       refusal_reason : String? = nil
       kept.source_record.content_by_read_file.each do |filename, expected_content|
-        if expected_content && file_unchanged?(filename, kept, now)
+        begin
+          changed = if File.file?(filename)
+                      expected_content.nil? || !read_changed_file(filename, kept).nil?
+                    else
+                      !expected_content.nil?
+                    end
+        rescue ex : IO::Error
+          list_of_read_diagnostics << file_read_diagnostic(filename, ex)
           next
         end
-        current_content = if File.file?(filename)
-                            begin
-                              File.read(filename)
-                            rescue ex : IO::Error
-                              list_of_read_diagnostics << file_read_diagnostic(filename, ex)
-                              next
-                            end
-                          else
-                            nil
-                          end
-        unless current_content == expected_content
+        if changed
           refusal_reason ||= "macro-read file #{filename} changed"
         end
       end
       refusal_reason
     end
 
-    private def verify_macro_inputs_unchanged(kept : KeptState, now : Time) : Nil
+    private def verify_macro_inputs_unchanged(kept : KeptState) : Nil
       record = kept.source_record
       program = kept.program
 
-      unless directories_unchanged?(kept, now)
+      unless directories_unchanged?(kept)
         record.list_of_requires.each do |result|
           found = begin
             program.find_in_path(result.filename, result.relative_to)
@@ -598,25 +612,18 @@ module Crystal
 
     private def collect_modified_files(
       kept : KeptState,
-      now : Time,
       list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Array({String, String, String})
       record = kept.source_record
       list_of_modified = [] of {String, String, String}
       record.text_by_filename.each do |filename, old_text|
-        next if file_unchanged?(filename, kept, now)
         new_text = begin
-          File.read(filename)
+          read_changed_file(filename, kept)
         rescue ex : IO::Error
           list_of_read_diagnostics << file_read_diagnostic(filename, ex)
           next
         end
-        if new_text == old_text
-          if refreshed_stamp = read_file_stamp(filename)
-            kept.file_stamp_by_filename[filename] = refreshed_stamp
-          end
-          next
-        end
+        next unless new_text
         list_of_modified << {filename, old_text, new_text}
       end
       list_of_modified
@@ -628,35 +635,34 @@ module Crystal
       FrontendDiagnostic.new(file: filename, message: message)
     end
 
-    private def read_file_stamp(filename : String) : FileStamp?
-      file_info = File.info?(filename)
-      return nil unless file_info && file_info.type.file?
-      mtime = file_info.modification_time
-      return nil if mtime == Time.unix(0)
-      FileStamp.new(byte_size: file_info.size, modification_time: mtime, permissions: file_info.permissions)
+    private def file_stamp(filename : String, contents : String) : FileStamp
+      {% if flag?(:wasm32) %}
+        File.info(filename).modification_time
+      {% else %}
+        Crystal::Digest::SHA256.digest(contents)
+      {% end %}
     end
 
-    private def file_unchanged?(filename : String, kept : KeptState, now : Time) : Bool
+    # Uses the actual bytes read by the parser as the native baseline. Read
+    # once per check so a replacement between hashing and parsing cannot race.
+    private def read_changed_file(filename : String, kept : KeptState) : String?
       expected = kept.file_stamp_by_filename[filename]?
-      return false unless expected
-      current = read_file_stamp(filename)
-      return false unless current && current == expected
-      # Re-read files modified within 2 seconds of wall-clock `now` on native
-      # filesystems so two same-size writes inside a coarse kernel tick never
-      # alias. WASI MemoryFileSystem stamps live near 1970-01-01 + monotonic ms.
-      (now - current.modification_time).total_seconds.abs >= 2.0
+      {% if flag?(:wasm32) %}
+        generation = File.info(filename).modification_time
+        return nil if generation == expected && generation != Time.unix(0)
+      {% end %}
+      contents = File.read(filename)
+      {% unless flag?(:wasm32) %}
+        return nil if file_stamp(filename, contents) == expected
+      {% end %}
+      contents
     end
 
-    private def directories_unchanged?(kept : KeptState, now : Time) : Bool
-      return false unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
+    private def directories_unchanged?(kept : KeptState) : Bool
       return false if kept.dir_mtime_by_dirname.empty?
-
       kept.dir_mtime_by_dirname.each do |dirname, expected_mtime|
-        info = File.info?(dirname)
-        return false unless info && info.type.directory?
-        current_mtime = info.modification_time
-        return false unless current_mtime == expected_mtime
-        return false if (now - current_mtime).total_seconds.abs < 2.0
+        directory_info = File.info?(dirname)
+        return false unless directory_info && directory_info.type.directory? && directory_info.modification_time == expected_mtime
       end
       true
     end
@@ -664,22 +670,17 @@ module Crystal
     private def collect_file_stamps(
       source_record : InferReuse::SourceRecord,
       target_profile_path : String,
+      target_profile_content : String?,
     ) : Hash(String, FileStamp)
       stamps = {} of String => FileStamp
-      source_record.text_by_filename.each_key do |filename|
-        if stamp = read_file_stamp(filename)
-          stamps[filename] = stamp
-        end
+      source_record.text_by_filename.each do |filename, text|
+        stamps[filename] = file_stamp(filename, text)
       end
-      source_record.content_by_read_file.each_key do |filename|
-        if stamp = read_file_stamp(filename)
-          stamps[filename] = stamp
-        end
+      source_record.content_by_read_file.each do |filename, text|
+        stamps[filename] = file_stamp(filename, text) if text
       end
-      if !target_profile_path.empty?
-        if stamp = read_file_stamp(target_profile_path)
-          stamps[target_profile_path] = stamp
-        end
+      if target_profile_content
+        stamps[target_profile_path] = file_stamp(target_profile_path, target_profile_content)
       end
       stamps
     end
@@ -689,6 +690,11 @@ module Crystal
       source_record : InferReuse::SourceRecord,
       expanded_entry : String,
     ) : Hash(String, Time)
+      # A native directory timestamp can be restored just like a file's.
+      # Only the reactor's monotonic VFS can skip require resolution.
+      {% unless flag?(:wasm32) %}
+        return {} of String => Time
+      {% end %}
       cache_env = ENV["CRYSTAL_CACHE_DIR"]?
       excluded_cache_dir = cache_env && !cache_env.empty? ? File.expand_path(cache_env) : nil
       roots = Set(String).new
@@ -721,10 +727,9 @@ module Crystal
         if cache_dir = excluded_cache_dir
           next if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
         end
-        info = File.info?(dir, follow_symlinks: false)
-        return {} of String => Time if info && info.type.symlink?
-        next unless info && info.type.directory?
-        mtime = info.modification_time
+        directory_info = File.info?(dir, follow_symlinks: false)
+        return {} of String => Time unless directory_info && directory_info.type.directory?
+        mtime = directory_info.modification_time
         return {} of String => Time if mtime == Time.unix(0)
         mtimes[dir] = mtime
         begin
@@ -743,19 +748,33 @@ module Crystal
       mtimes
     end
 
+    private def index_body_reads(record : InferReuse::SourceRecord) : Hash(String, Array(BodyRead))
+      by_filename = record.list_of_def_body_reads.group_by(&.filename)
+      by_filename.each_value { |reads| reads.sort_by!(&.last_line) }
+      by_filename
+    end
+
     private def apply_method_body_edits(
       kept : KeptState,
       list_of_edits : Array(InferReuse::FileEdit),
-    ) : Int32
+    ) : UInt32
       program = kept.program
       record = kept.source_record
+      read_count = record.list_of_def_body_reads.size.to_u32
 
       list_of_edits.each do |edit|
-        record.list_of_def_body_reads.each do |read|
-          next unless read.filename == edit.filename
+        if reads = kept.body_reads_by_filename[edit.filename]?
           edit.list_of_changed_defs.each do |changed|
-            next if read.last_line < changed.old_line || changed.old_last_line + 1 < read.first_line
-            raise InferReuse::Refusal.new("a macro inspected method '#{read.name}'")
+            first_overlap = reads.bsearch_index { |read| read.last_line >= changed.old_line }
+            next unless first_overlap
+            index = first_overlap.to_u32
+            while index < reads.size
+              read = reads[index]
+              if read.first_line <= changed.old_last_line + 1
+                raise InferReuse::Refusal.new("a macro inspected method '#{read.name}'")
+              end
+              index += 1_u32
+            end
           end
         end
         if line_reads = record.line_reads_by_filename[edit.filename]?
@@ -768,7 +787,7 @@ module Crystal
       end
 
       list_of_changed_defs = list_of_edits.flat_map(&.list_of_changed_defs)
-      return 0 if list_of_changed_defs.empty?
+      return 0_u32 if list_of_changed_defs.empty?
 
       edited_filenames = list_of_edits.map(&.filename).to_set
       defs_by_location = collect_defs_by_location(kept, edited_filenames)
@@ -781,9 +800,9 @@ module Crystal
         defs_by_location.merge!(find_defs_in_types(program, missing_names_by_key))
       end
 
-      types_before = program.after_inference_types.size
-      generic_instances_before = program.generic_instance_count
-      class_var_initializers_before = program.class_var_initializers.size
+      types_before = program.after_inference_types.size.to_u32
+      generic_instances_before = program.generic_instance_count.to_u32
+      class_var_initializers_before = program.class_var_initializers.size.to_u32
 
       list_of_retypes = list_of_changed_defs.map do |changed|
         key = {changed.filename, changed.old_line, changed.old_column}
@@ -798,17 +817,12 @@ module Crystal
         {program_def, changed}
       end
 
-      list_of_edits.each do |edit|
-        edit.shift_program_lines
-        record.shift_lines(edit.filename, edit.line_shift)
-      end
-
       name_by_def_id = {} of UInt64 => String
       list_of_retypes.each { |(program_def, _)| name_by_def_id[program_def.object_id] = program_def.name }
       instances_by_def_id = collect_instances_by_def_id(program, name_by_def_id)
 
       new_typed_defs = program.infer_reuse_new_typed_defs = [] of Def
-      retyped_instances = 0
+      retyped_instances = 0_u32
 
       begin
         list_of_retypes.each do |(program_def, changed)|
@@ -817,10 +831,15 @@ module Crystal
             raise InferReuse::Refusal.new("normalized node for '#{program_def.name}' is not a Def")
           end
           program_def.body = normalized_node.body
+        end
+        # Inference can instantiate another edited method for the first
+        # time. Publish all bodies first so those instances are born current.
+        # Only instances from the old graph need explicit replacement.
+        list_of_retypes.each do |(program_def, _)|
           if list_of_instances = instances_by_def_id[program_def.object_id]?
             list_of_instances.each do |(container, instance_key, old_typed_def)|
               retype_instance(program, program_def, container, instance_key, old_typed_def)
-              retyped_instances += 1
+              retyped_instances += 1_u32
             end
           end
         end
@@ -846,6 +865,10 @@ module Crystal
         raise InferReuse::Refusal.new("re-typing produced warnings")
       end
 
+      if record.list_of_def_body_reads.size != read_count
+        kept.body_reads_by_filename.clear
+        kept.body_reads_by_filename.merge!(index_body_reads(record))
+      end
       retyped_instances
     end
 
@@ -1125,7 +1148,7 @@ module Crystal
       checked_type.is_a?(GenericClassInstanceType) && program.erased_type_vars_by_instance.has_key?(checked_type.object_id)
     end
 
-    private def finish_new_types(program : Program, types_before : Int32) : Nil
+    private def finish_new_types(program : Program, types_before : UInt32) : Nil
       transformer = program.cleanup_transformer
       program.after_inference_types.each_with_index do |type, index|
         next if index < types_before
@@ -1161,8 +1184,8 @@ module Crystal
       )
     end
 
-    private def elapsed_ms_since(started : Time::Instant) : Int64
-      (Time.instant - started).total_milliseconds.round.to_i64
+    private def elapsed_ms_since(started : Time::Instant) : UInt64
+      (Time.instant - started).total_milliseconds.round.to_u64
     end
   end
 end

@@ -5,7 +5,7 @@ require "../../../src/compiler/crystal/frontend/memory_limit"
 require "../../../src/compiler/crystal/frontend/ast_depth"
 require "../../../src/compiler/crystal/frontend/incremental_session"
 
-private def build_left_and_chain(operator_count : Int32) : Crystal::ASTNode
+private def build_left_and_chain(operator_count : UInt8) : Crystal::ASTNode
   node : Crystal::ASTNode = Crystal::BoolLiteral.new(true)
   operator_count.times do
     node = Crystal::And.new(node, Crystal::BoolLiteral.new(true))
@@ -13,8 +13,8 @@ private def build_left_and_chain(operator_count : Int32) : Crystal::ASTNode
   node
 end
 
-private def build_left_and_source(operator_count : Int32) : String
-  Array.new(operator_count + 1, "true").join(" && ")
+private def build_left_and_source(operator_count : UInt8) : String
+  Array.new(operator_count.to_u16 + 1_u16, "true").join(" && ")
 end
 
 private def build_balanced_and_tree(depth : UInt8) : Crystal::ASTNode
@@ -36,10 +36,10 @@ describe Crystal::FrontendAstDepth do
       it "accepts a single leaf and trees at exact MAX_AST_DEPTH" do
         Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/edge.cr").should be_nil
 
-        at_limit_and = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1)
+        at_limit_and = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1_u8)
         Crystal::FrontendAstDepth.check(at_limit_and, "/app/edge.cr").should be_nil
 
-        at_limit_chain = build_single_chain((Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1).to_u16)
+        at_limit_chain = build_single_chain((Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1_u8).to_u16)
         Crystal::FrontendAstDepth.check(at_limit_chain, "/app/edge.cr").should be_nil
       end
 
@@ -72,6 +72,49 @@ describe Crystal::FrontendAstDepth do
         expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})") do
           Crystal::FrontendAstDepth.check(deep_chain, "/app/deep.cr")
         end
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendCheckResponse do
+  it "round trips the largest counts, coordinates and elapsed time and supplies zero defaults" do
+    empty = Crystal::FrontendCheckResponse.from_json("{}")
+    empty.warnings_count.should eq(0_u32)
+    empty.retyped_defs_count.should eq(0_u32)
+    empty.elapsed_milliseconds.should eq(0_u64)
+
+    response = Crystal::FrontendCheckResponse.from_json(%({"warnings_count":4294967295,"retyped_defs_count":4294967295,"elapsed_milliseconds":18446744073709551615}))
+    response.warnings_count.should eq(UInt32::MAX)
+    response.retyped_defs_count.should eq(UInt32::MAX)
+    response.elapsed_milliseconds.should eq(UInt64::MAX)
+    Crystal::FrontendCheckResponse.from_json(response.to_json).should eq(response)
+
+    diagnostic = Crystal::FrontendDiagnostic.from_json(%({"line":4294967295,"column":4294967295,"size":4294967295}))
+    diagnostic.line.should eq(UInt32::MAX)
+    diagnostic.column.should eq(UInt32::MAX)
+    diagnostic.size.should eq(UInt32::MAX)
+    Crystal::FrontendDiagnostic.from_json("{}").line.should be_nil
+  end
+
+  it "rejects each negative or overflowing field independently" do
+    {"warnings_count", "retyped_defs_count"}.each do |field|
+      {"-1", "4294967296"}.each do |value|
+        expect_raises(JSON::ParseException, "UInt32") do
+          Crystal::FrontendCheckResponse.from_json(%({"#{field}":#{value}}))
+        end
+      end
+    end
+    {"line", "column", "size"}.each do |field|
+      {"-1", "4294967296"}.each do |value|
+        expect_raises(JSON::ParseException, "UInt32") do
+          Crystal::FrontendDiagnostic.from_json(%({"#{field}":#{value}}))
+        end
+      end
+    end
+    {"-1", "18446744073709551616"}.each do |value|
+      expect_raises(JSON::ParseException, "UInt64") do
+        Crystal::FrontendCheckResponse.from_json(%({"elapsed_milliseconds":#{value}}))
       end
     end
   end
@@ -264,6 +307,10 @@ describe Crystal::FrontendIncrementalSession do
         refreshed = session.check(forced)
         refreshed.ok?.should be_true
         refreshed.mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+        invalid = Crystal::FrontendCheckRequest.from_json(%({"entry_filename":#{path.to_json},"prelude":"empty","force_full":true,"memory_limit_bytes":-1}))
+        session.check(invalid).status.should eq("error")
+        session.check(request).mode.should eq("cold_full")
         session.check(request).mode.should eq("unchanged")
         File.write(path, ")\n")
         failed = session.check(forced)
@@ -868,7 +915,7 @@ describe Crystal::FrontendIncrementalSession do
         File.write(entry_path, "require \"./deep\"\n")
 
         # At exact MAX_AST_DEPTH (127 `&&` operators = depth 128): accepted on cold check.
-        File.write(deep_path, "#{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1)}\n")
+        File.write(deep_path, "#{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1_u8)}\n")
         session = Crystal::FrontendIncrementalSession.new
         at_limit = session.check(Crystal::FrontendCheckRequest.new(
           entry_filename: entry_path,
@@ -921,6 +968,7 @@ describe Crystal::FrontendIncrementalSession do
           session.retained_replaced_def_ids_count.should eq(0)
           baseline_cleanup_defs = session.retained_cleanup_defs_count
 
+          baseline_locations = Crystal::Location.tables
           live_at_100 = 0_u64
           1.upto(1000) do |step|
             File.write(controller_path, "class CounterController\n  def base_offset : Int32\n    10\n  end\n\n  def current : Int32\n    base_offset + #{step}\n  end\nend\n")
@@ -942,6 +990,9 @@ describe Crystal::FrontendIncrementalSession do
           end
 
           3.times { GC.collect }
+          final_locations = Crystal::Location.tables
+          final_locations.list_of_files.size.should eq(baseline_locations.list_of_files.size)
+          final_locations.first_index_by_file_index.size.should eq(baseline_locations.first_index_by_file_index.size)
           stats_1000 = GC.stats
           live_at_1000 = stats_1000.heap_size &- stats_1000.free_bytes
           # Post-finalizer live bytes (`heap_size - free_bytes`) across 900 full
@@ -1175,7 +1226,7 @@ describe Crystal::FrontendIncrementalSession do
             {% for i in 0...ops %}true && {% end %}true
           end
 
-          emit_chain(#{Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1})
+          emit_chain(#{Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1_u8})
           CRYSTAL
 
         macro_session = Crystal::FrontendIncrementalSession.new
@@ -1224,15 +1275,15 @@ describe Crystal::FrontendIncrementalSession do
         warm.ok?.should be_true
         warm.mode.should eq("cold_full")
 
-        # Exact MAX_AST_DEPTH inside ClassDef + Def (`MAX_AST_DEPTH - 3` `&&` operators = depth 128) retypes cleanly.
-        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 3)}\n  end\nend\n")
+        # Exact MAX_AST_DEPTH inside ClassDef + Def (`MAX_AST_DEPTH - 3_u8` `&&` operators = depth 128) retypes cleanly.
+        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 3_u8)}\n  end\nend\n")
         edit_at_limit = edit_session.check(edit_request)
         edit_at_limit.ok?.should be_true
         edit_at_limit.mode.should eq("incremental_retype")
         edit_at_limit.retyped_defs_count.should eq(1)
 
-        # One step deeper (`MAX_AST_DEPTH - 2` `&&` operators = depth 129) fails incremental parse with exact message.
-        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 2)}\n  end\nend\n")
+        # One step deeper (`MAX_AST_DEPTH - 2_u8` `&&` operators = depth 129) fails incremental parse with exact message.
+        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 2_u8)}\n  end\nend\n")
         edit_over_limit = edit_session.check(edit_request)
         edit_over_limit.ok?.should be_false
         edit_over_limit.mode.should eq("incremental_retype")
