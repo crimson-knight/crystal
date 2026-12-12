@@ -770,21 +770,16 @@ module Crystal
       finish_compilation(outcome, source, output_filename)
     end
 
-    # Zeroes 16 KiB of dead stack frames left below this frame by
-    # `prepare_front_end_for_build` so Boehm's conservative stack scan does not
-    # pin `Program` or the AST through stale stack words. Passing each frame's
-    # buffer to the opaque external C symbol `LibGC.is_heap_ptr` after the
-    # recursive call prevents LLVM from eliminating the `memset` or folding the
-    # recursion into a single frame at `-O3`, without relying on
-    # `GC_clear_stack` (which is throttled to 1-in-13 calls in threaded bdwgc
-    # and can have its bzero optimized away in distro builds).
+    # Clears 16 KiB below the caller before Boehm scans for conservative
+    # roots. One contiguous buffer also covers the gaps between recursive
+    # frames where stale pointers to the released front end can survive.
+    # The volatile store and opaque call keep the buffer live through LLVM.
     @[NoInline]
-    private def clear_front_end_stack_residue(depth : Int32 = 8) : Nil
+    private def clear_front_end_stack_residue : Nil
       {% unless flag?(:gc_none) || flag?(:wasm32) %}
-        buffer = uninitialized StaticArray(UInt64, 256)
+        buffer = uninitialized StaticArray(UInt64, 2048)
         ptr = buffer.to_unsafe.as(Void*)
         Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
-        clear_front_end_stack_residue(depth - 1) if depth > 1
         LibGC.is_heap_ptr(ptr)
       {% end %}
     end
