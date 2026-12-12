@@ -1,0 +1,373 @@
+// node --test spec/wasm32/frontend_reactor_spec.mjs
+//
+// End-to-end integration and boundary tests exercising the compiled WASI
+// reactor (`.build/crystal-frontend-reactor.wasm`) through `WasiHost.instantiateReactor`
+// and the one-shot WASI command (`.build/crystal-frontend.wasm`) through `WasiHost.run`.
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { ERRNO, MemoryFileSystem, WasiHost } from "../../samples/wasm/frontend/crystal_wasi.mjs";
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const reactorWasmPath = process.env.CRYSTAL_FRONTEND_REACTOR_WASM
+  || join(repoRoot, ".build", "crystal-frontend-reactor.wasm");
+const commandWasmPath = process.env.CRYSTAL_FRONTEND_COMMAND_WASM
+  || join(repoRoot, ".build", "crystal-frontend.wasm");
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function includeCompilerOrLlvmPath(relPath) {
+  if (relPath === "llvm" || relPath === "llvm/enums" || relPath.startsWith("llvm/enums/")) {
+    return true;
+  }
+  if (
+    relPath === "compiler"
+    || relPath === "compiler/crystal"
+    || relPath === "compiler/crystal/syntax"
+    || relPath.startsWith("compiler/crystal/syntax/")
+    || relPath === "compiler/crystal/syntax.cr"
+    || relPath === "compiler/crystal/error.cr"
+    || relPath === "compiler/crystal/exception.cr"
+    || relPath === "compiler/crystal/util.cr"
+    || relPath === "compiler/crystal/warnings.cr"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectStdlibFiles() {
+  const srcRoot = join(repoRoot, "src");
+  const files = [];
+  function walk(relDir) {
+    const absDir = relDir ? join(srcRoot, relDir) : srcRoot;
+    for (const entry of readdirSync(absDir)) {
+      const relPath = relDir ? `${relDir}/${entry}` : entry;
+      if ((relPath === "compiler" || relPath === "llvm" || relPath.startsWith("compiler/") || relPath.startsWith("llvm/"))
+          && !includeCompilerOrLlvmPath(relPath)) {
+        continue;
+      }
+      const absPath = join(srcRoot, relPath);
+      const st = statSync(absPath);
+      if (st.isDirectory()) {
+        walk(relPath);
+      } else if (entry.endsWith(".cr") || entry.endsWith(".ecr")) {
+        files.push([`/stdlib/${relPath}`, readFileSync(absPath)]);
+      }
+    }
+  }
+  walk("");
+  return files;
+}
+
+const STDLIB_ENTRIES = collectStdlibFiles();
+
+let cachedReactorModule = null;
+function getReactorModule() {
+  assert.ok(existsSync(reactorWasmPath), `compiled reactor wasm missing at ${reactorWasmPath}`);
+  if (!cachedReactorModule) {
+    cachedReactorModule = new WebAssembly.Module(readFileSync(reactorWasmPath));
+  }
+  return cachedReactorModule;
+}
+
+let cachedCommandModule = null;
+function getCommandModule() {
+  assert.ok(existsSync(commandWasmPath), `compiled command wasm missing at ${commandWasmPath}`);
+  if (!cachedCommandModule) {
+    cachedCommandModule = new WebAssembly.Module(readFileSync(commandWasmPath));
+  }
+  return cachedCommandModule;
+}
+
+async function createReactorHarness() {
+  const fs = new MemoryFileSystem();
+  fs.mkdirs("/cache");
+  fs.mkdirs("/work");
+  fs.mkdirs("/stdlib");
+  for (const [vfsPath, bytes] of STDLIB_ENTRIES) {
+    fs.writeFile(vfsPath, new Uint8Array(bytes));
+  }
+
+  let stdoutText = "";
+  let stderrText = "";
+  const host = new WasiHost({
+    args: ["crystal-frontend-reactor.wasm"],
+    env: {
+      CRYSTAL_PATH: "/stdlib:/work/lib",
+      CRYSTAL_CACHE_DIR: "/cache",
+    },
+    fs,
+    stdout: chunk => { stdoutText += decoder.decode(chunk, { stream: true }); },
+    stderr: chunk => { stderrText += decoder.decode(chunk, { stream: true }); },
+  });
+
+  const reactor = await host.instantiateReactor(getReactorModule());
+
+  function writeText(path, text) {
+    fs.writeFile(path, encoder.encode(text));
+  }
+
+  function runCheck(requestPayload) {
+    const raw = typeof requestPayload === "string"
+      ? requestPayload
+      : JSON.stringify(requestPayload);
+    writeText("/cache/request.json", raw);
+    const exitCode = reactor.instance.exports.crystal_frontend_check();
+    const responseJson = fs.readFileText("/cache/response.json");
+    assert.notEqual(responseJson, null, "expected /cache/response.json to be written");
+    return { exitCode, response: JSON.parse(responseJson) };
+  }
+
+  function resetSession() {
+    reactor.instance.exports.crystal_frontend_reset();
+  }
+
+  return {
+    fs,
+    host,
+    reactor,
+    writeText,
+    runCheck,
+    resetSession,
+    getStdout: () => stdoutText,
+    getStderr: () => stderrText,
+  };
+}
+
+test("WASI reactor golden lifecycle: ECR + shards version, unchanged skip, incremental edit, type-error rollback via restoreMemory, VFS subtree rename, and crystal_frontend_reset", async () => {
+  const { fs, reactor, writeText, runCheck, resetSession } = await createReactorHarness();
+
+  // Outer /work/shard.yml (0.0.1) vs nearer /work/lib/sample_shard/shard.yml (1.4.2)
+  writeText("/work/shard.yml", "name: host_app\nversion: 0.0.1\n");
+  writeText("/work/lib/sample_shard/shard.yml", "name: sample_shard\nversion: 1.4.2\n");
+  writeText(
+    "/work/lib/sample_shard/src/sample_shard/version.cr",
+    "module SampleShard\n  {% begin %}\n    VERSION = {{ `shards version #{__DIR__}`.strip.stringify }}\n  {% end %}\nend\n",
+  );
+  writeText("/work/views/home/index.ecr", "<h1><%= SampleShard::VERSION %>: <%= count %></h1>\n");
+
+  const makeController = bodyExpr => [
+    'require "ecr"',
+    'require "sample_shard/version"',
+    '{% raise "wrong version #{SampleShard::VERSION}" unless SampleShard::VERSION == "1.4.2" %}',
+    "",
+    "class HomeController",
+    "  def count : Int32",
+    `    ${bodyExpr}`,
+    "  end",
+    "",
+    "  def render_home : String",
+    '    ECR.render("/work/views/home/index.ecr")',
+    "  end",
+    "end",
+    "",
+    "HomeController.new.render_home",
+    "",
+  ].join("\n");
+
+  writeText("/work/app.cr", makeController("1"));
+  const request = {
+    entry_filename: "/work/app.cr",
+    prelude: "prelude",
+    list_of_defines: ["use_pcre2"],
+  };
+
+  // 1. Cold full check with ECR + `shards version`
+  const cold = runCheck(request);
+  assert.equal(cold.exitCode, 0, JSON.stringify(cold.response));
+  assert.equal(cold.response.status, "ok");
+  assert.equal(cold.response.mode, "cold_full");
+  assert.equal(cold.response.warnings_count, 0);
+
+  const cleanCheckpoint = reactor.snapshotMemory();
+
+  // 2. Unchanged skip
+  const unchanged = runCheck(request);
+  assert.equal(unchanged.exitCode, 0);
+  assert.equal(unchanged.response.mode, "unchanged");
+  assert.equal(unchanged.response.retyped_defs_count, 0);
+
+  // 3. Valid incremental method-body edit
+  writeText("/work/app.cr", makeController("42"));
+  const edited = runCheck(request);
+  assert.equal(edited.exitCode, 0);
+  assert.equal(edited.response.status, "ok");
+  assert.equal(edited.response.mode, "incremental_retype");
+  assert.equal(edited.response.retyped_defs_count, 1);
+
+  // 4. Incremental type error -> restore clean linear-memory checkpoint -> fast incremental recovery
+  writeText("/work/app.cr", makeController('"not_an_int"'));
+  const typeErr = runCheck(request);
+  assert.equal(typeErr.exitCode, 1);
+  assert.equal(typeErr.response.status, "error");
+  assert.equal(typeErr.response.mode, "incremental_retype");
+  const leafDiag = typeErr.response.list_of_diagnostics.at(-1);
+  assert.ok(leafDiag);
+  assert.equal(leafDiag.file, "/work/app.cr");
+  assert.equal(leafDiag.line, 6);
+  assert.match(leafDiag.message, /must return Int32/);
+
+  reactor.restoreMemory(cleanCheckpoint);
+  writeText("/work/app.cr", makeController("99"));
+  const recovered = runCheck(request);
+  assert.equal(recovered.exitCode, 0, JSON.stringify(recovered.response));
+  assert.equal(recovered.response.status, "ok");
+  assert.equal(recovered.response.mode, "incremental_retype");
+
+  // 5. VFS directory subtree rename (`/work/views` -> `/work/templates`) leaves no orphaned `/work/views/home/index.ecr`
+  // and forces reuse refusal when checked against the retained program.
+  assert.equal(fs.renameNode("/work/views", "/work/templates"), ERRNO.SUCCESS);
+  const afterRename = runCheck(request);
+  assert.equal(afterRename.exitCode, 2);
+  assert.equal(afterRename.response.status, "refused");
+
+  // Restore `/work/views` and prove `crystal_frontend_reset` forces `cold_full`.
+  assert.equal(fs.renameNode("/work/templates", "/work/views"), ERRNO.SUCCESS);
+  const rewarmed = runCheck(request);
+  assert.equal(rewarmed.exitCode, 0);
+  assert.equal(rewarmed.response.mode, "cold_full");
+
+  resetSession();
+  const afterExplicitReset = runCheck(request);
+  assert.equal(afterExplicitReset.exitCode, 0);
+  assert.equal(afterExplicitReset.response.mode, "cold_full");
+});
+
+test("WASI reactor breaking input boundaries: malformed JSON, empty entry, memory_limit_bytes edges, OOM exit 3, malformed ECR, and required-file cold MAX_AST_DEPTH", async () => {
+  const { fs, writeText, runCheck, resetSession } = await createReactorHarness();
+
+  // 1. Malformed request JSON -> structured reactor_fault response (exit 1), never an unhandled WASI trap.
+  const brokenJson = runCheck("{");
+  assert.equal(brokenJson.exitCode, 1);
+  assert.equal(brokenJson.response.status, "error");
+  assert.equal(brokenJson.response.mode, "reactor_fault");
+  assert.ok(brokenJson.response.list_of_diagnostics.length > 0);
+
+  // 2. Empty entry_filename -> exact error diagnostic.
+  const emptyEntry = runCheck({ entry_filename: "", prelude: "empty" });
+  assert.equal(emptyEntry.exitCode, 1);
+  assert.equal(emptyEntry.response.status, "error");
+  assert.equal(emptyEntry.response.list_of_diagnostics[0].message, "entry_filename is required");
+
+  // 3. memory_limit_bytes boundaries: -1 (below), 4294967296 (4 GiB above), 4294967295 (largest valid), 0 (smallest valid / reset).
+  writeText("/work/tiny.cr", "1\n");
+
+  const belowLimit = runCheck({ entry_filename: "/work/tiny.cr", prelude: "empty", memory_limit_bytes: -1 });
+  assert.equal(belowLimit.exitCode, 1);
+  assert.equal(
+    belowLimit.response.list_of_diagnostics[0].message,
+    "memory_limit_bytes must be between 0 and 4294967295, got -1",
+  );
+
+  const aboveLimit = runCheck({ entry_filename: "/work/tiny.cr", prelude: "empty", memory_limit_bytes: 4294967296 });
+  assert.equal(aboveLimit.exitCode, 1);
+  assert.equal(
+    aboveLimit.response.list_of_diagnostics[0].message,
+    "memory_limit_bytes must be between 0 and 4294967295, got 4294967296",
+  );
+
+  const maxLimit = runCheck({ entry_filename: "/work/tiny.cr", prelude: "empty", memory_limit_bytes: 4294967295 });
+  assert.equal(maxLimit.exitCode, 0);
+  assert.equal(maxLimit.response.status, "ok");
+
+  const zeroReset = runCheck({ entry_filename: "/work/tiny.cr", prelude: "empty", memory_limit_bytes: 0 });
+  assert.equal(zeroReset.exitCode, 0);
+  assert.equal(zeroReset.response.status, "ok");
+
+  // 4. Smallest positive memory cap (`--memory-limit 1`) on WASI command module exits with code 3 and exact OOM message.
+  {
+    const oomFs = new MemoryFileSystem();
+    oomFs.mkdirs("/cache");
+    oomFs.mkdirs("/stdlib");
+    oomFs.writeFile("/work/tiny.cr", encoder.encode("1\n"));
+    let oomStderr = "";
+    const oomHost = new WasiHost({
+      args: ["crystal-frontend.wasm", "--prelude=empty", "--memory-limit", "1", "/work/tiny.cr"],
+      env: { CRYSTAL_PATH: "/stdlib", CRYSTAL_CACHE_DIR: "/cache" },
+      fs: oomFs,
+      stdout: () => {},
+      stderr: chunk => { oomStderr += decoder.decode(chunk, { stream: true }); },
+    });
+    const oomCode = await oomHost.run(getCommandModule());
+    assert.equal(oomCode, 3);
+    assert.match(oomStderr, /Error: out of memory: the type check needs more than the memory limit \(--memory-limit\)/);
+  }
+
+  // 5. Malformed ECR (`<h1><%=`) inside WASI reactor returns structured error and recovers on next check.
+  resetSession();
+  writeText("/work/bad_view.ecr", "<h1><%=");
+  writeText(
+    "/work/ecr_entry.cr",
+    'require "ecr"\nclass ViewBox\n  def render : String\n    ECR.render("/work/bad_view.ecr")\n  end\nend\nViewBox.new.render\n',
+  );
+  const badEcr = runCheck({
+    entry_filename: "/work/ecr_entry.cr",
+    prelude: "prelude",
+    list_of_defines: ["use_pcre2"],
+  });
+  assert.equal(badEcr.exitCode, 1);
+  assert.equal(badEcr.response.status, "error");
+  const ecrMessage = badEcr.response.list_of_diagnostics.map(d => d.message).join("\n");
+  assert.match(ecrMessage, /Syntax error in \/work\/bad_view\.ecr:1:8/);
+  assert.match(ecrMessage, /Unexpected end of file inside <%=/);
+
+  writeText("/work/bad_view.ecr", "<h1>Fixed</h1>\n");
+  const fixedEcr = runCheck({
+    entry_filename: "/work/ecr_entry.cr",
+    prelude: "prelude",
+    list_of_defines: ["use_pcre2"],
+  });
+  assert.equal(fixedEcr.exitCode, 0, JSON.stringify(fixedEcr.response));
+  assert.equal(fixedEcr.response.status, "ok");
+
+  // 6. Cold-check MAX_AST_DEPTH boundary (128 accepted, 129 refused) in a required file.
+  resetSession();
+  writeText("/work/depth_entry.cr", 'require "./depth_required"\n');
+  writeText("/work/depth_required.cr", `${Array(128).fill("true").join(" && ")}\n`);
+  const depthAtEdge = runCheck({ entry_filename: "/work/depth_entry.cr", prelude: "empty" });
+  assert.equal(depthAtEdge.exitCode, 0, JSON.stringify(depthAtEdge.response));
+
+  resetSession();
+  writeText("/work/depth_required.cr", `${Array(129).fill("true").join(" && ")}\n`);
+  const depthOverEdge = runCheck({ entry_filename: "/work/depth_entry.cr", prelude: "empty" });
+  assert.equal(depthOverEdge.exitCode, 1);
+  const leafDepthDiag = depthOverEdge.response.list_of_diagnostics.at(-1);
+  assert.ok(leafDepthDiag);
+  assert.equal(leafDepthDiag.file, "/work/depth_required.cr");
+  assert.match(leafDepthDiag.message, /syntax nesting too deep \(exceeds 128\)/);
+});
+
+test("WASI reactor sustains 1,000 consecutive incremental edits with flat WebAssembly linear memory", async () => {
+  const { host, writeText, runCheck } = await createReactorHarness();
+
+  writeText("/work/loop_entry.cr", 'require "./loop_controller"\nLoopController.new.step\n');
+  writeText("/work/loop_controller.cr", "class LoopController\n  def step : Int32\n    0\n  end\nend\n");
+
+  const req = { entry_filename: "/work/loop_entry.cr", prelude: "empty" };
+  const cold = runCheck(req);
+  assert.equal(cold.exitCode, 0);
+  assert.equal(cold.response.mode, "cold_full");
+
+  let bytesAt100 = 0;
+  for (let i = 1; i <= 1000; i++) {
+    writeText("/work/loop_controller.cr", `class LoopController\n  def step : Int32\n    ${i}\n  end\nend\n`);
+    const res = runCheck(req);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.response.mode, "incremental_retype");
+    assert.equal(res.response.retyped_defs_count, 1);
+    if (i === 100) {
+      bytesAt100 = host.memory.buffer.byteLength;
+    }
+  }
+
+  const bytesAt1000 = host.memory.buffer.byteLength;
+  // Linear memory across 900 sustained re-types must stay flat (at most 16 MiB drift).
+  assert.ok(
+    bytesAt1000 <= bytesAt100 + 16 * 1024 * 1024,
+    `expected flat linear memory across 1,000 edits (at 100: ${bytesAt100}, at 1000: ${bytesAt1000})`,
+  );
+});

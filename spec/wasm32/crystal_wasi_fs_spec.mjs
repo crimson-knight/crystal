@@ -1,0 +1,320 @@
+// node --test spec/wasm32/crystal_wasi_fs_spec.mjs
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fsNode from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as crystalWasi from "../../samples/wasm/frontend/crystal_wasi.mjs";
+import { ERRNO, MemoryFileSystem, WasiHost } from "../../samples/wasm/frontend/crystal_wasi.mjs";
+
+const SPEC_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SPEC_DIR, "../..");
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function makeWasiSyscallHarness() {
+  const fs = new MemoryFileSystem();
+  const host = new WasiHost({
+    args: ["test"],
+    env: {},
+    fs,
+    stdout: () => {},
+    stderr: () => {},
+  });
+  host.memory = new WebAssembly.Memory({ initial: 2 });
+  const syscalls = host.imports.wasi_snapshot_preview1;
+  let scratch = 256;
+
+  function writePath(text) {
+    const bytes = encoder.encode(text);
+    const ptr = scratch;
+    host.bytes().set(bytes, ptr);
+    scratch += bytes.length + 8;
+    return [ptr, bytes.length];
+  }
+
+  function openDir(path) {
+    const [ptr, len] = writePath(path);
+    const fdOut = scratch;
+    scratch += 8;
+    const err = syscalls.path_open(3, 0, ptr, len, 2 /* OFLAGS.DIRECTORY */, 0n, 0n, 0, fdOut);
+    assert.equal(err, ERRNO.SUCCESS);
+    return host.view().getUint32(fdOut, true);
+  }
+
+  function openFile(path) {
+    const [ptr, len] = writePath(path);
+    const fdOut = scratch;
+    scratch += 8;
+    const err = syscalls.path_open(3, 0, ptr, len, 0, 0n, 0n, 0, fdOut);
+    assert.equal(err, ERRNO.SUCCESS);
+    return host.view().getUint32(fdOut, true);
+  }
+
+  function renamePath(oldPath, newPath) {
+    const [oldPtr, oldLen] = writePath(oldPath);
+    const [newPtr, newLen] = writePath(newPath);
+    return syscalls.path_rename(3, oldPtr, oldLen, 3, newPtr, newLen);
+  }
+
+  function readDirNames(dirFd) {
+    const bufPtr = 8192;
+    const bufLen = 4096;
+    const usedPtr = 8184;
+    const err = syscalls.fd_readdir(dirFd, bufPtr, bufLen, 0n, usedPtr);
+    assert.equal(err, ERRNO.SUCCESS);
+    const used = host.view().getUint32(usedPtr, true);
+    const names = [];
+    let offset = 0;
+    while (offset + 24 <= used) {
+      const nameLen = host.view().getUint32(bufPtr + offset + 16, true);
+      const nameBytes = host.bytes().subarray(bufPtr + offset + 24, bufPtr + offset + 24 + nameLen);
+      names.push(decoder.decode(nameBytes));
+      offset += 24 + nameLen;
+    }
+    return names;
+  }
+
+  return { fs, host, openDir, openFile, renamePath, readDirNames };
+}
+
+test("path_rename moves an entire directory subtree atomically, updates open descriptors, and advances both parent timestamps", () => {
+  const { fs, host, openDir, openFile, renamePath, readDirNames } = makeWasiSyscallHarness();
+
+  fs.mkdirs("/app/src");
+  fs.mkdirs("/app/dest");
+  fs.writeFile("/app/src/views/layout.ecr", encoder.encode("<main><%= content %></main>"));
+  fs.writeFile("/app/src/views/home/index.ecr", encoder.encode("<h1>Hello</h1>"));
+  fs.writeFile("/app/src/views/shared/_nav.ecr", encoder.encode("<nav>Links</nav>"));
+
+  const viewsDirFd = openDir("/app/src/views");
+  const nestedDirFd = openDir("/app/src/views/home");
+  const openTemplateFd = openFile("/app/src/views/home/index.ecr");
+
+  const oldParentMtimeBefore = fs.nodes.get("/app/src").mtimeNs;
+  const newParentMtimeBefore = fs.nodes.get("/app/dest").mtimeNs;
+  const dirMtimeBefore = fs.nodes.get("/app/src/views").mtimeNs;
+
+  assert.equal(renamePath("/app/src/views", "/app/dest/templates"), ERRNO.SUCCESS);
+
+  // Every descendant moved to the new prefix; no orphaned keys remain under `/app/src/views`.
+  assert.equal(fs.readFileText("/app/dest/templates/layout.ecr"), "<main><%= content %></main>");
+  assert.equal(fs.readFileText("/app/dest/templates/home/index.ecr"), "<h1>Hello</h1>");
+  assert.equal(fs.readFileText("/app/dest/templates/shared/_nav.ecr"), "<nav>Links</nav>");
+  assert.deepEqual(fs.children("/app/dest/templates"), ["home", "layout.ecr", "shared"]);
+  assert.deepEqual(fs.children("/app/dest/templates/home"), ["index.ecr"]);
+
+  for (const key of fs.nodes.keys()) {
+    assert.ok(!key.startsWith("/app/src/views"), `orphaned key remained after rename: ${key}`);
+  }
+  assert.deepEqual(fs.children("/app/src"), []);
+
+  // Directory node and both parent directories advanced their monotonic mtimeNs timestamps.
+  assert.ok(fs.nodes.get("/app/dest/templates").mtimeNs > dirMtimeBefore);
+  assert.ok(fs.nodes.get("/app/src").mtimeNs > oldParentMtimeBefore);
+  assert.ok(fs.nodes.get("/app/dest").mtimeNs > newParentMtimeBefore);
+
+  // Open directory and file descriptors now point at the moved paths and enumerate moved children.
+  assert.equal(host.fds.get(viewsDirFd).path, "/app/dest/templates");
+  assert.equal(host.fds.get(nestedDirFd).path, "/app/dest/templates/home");
+  assert.equal(host.fds.get(openTemplateFd).path, "/app/dest/templates/home/index.ecr");
+  assert.deepEqual(readDirNames(viewsDirFd), [".", "..", "home", "layout.ecr", "shared"]);
+  assert.deepEqual(readDirNames(nestedDirFd), [".", "..", "index.ecr"]);
+});
+
+test("path_rename rejects self-descendant and root moves without mutating the filesystem", () => {
+  const { fs, renamePath } = makeWasiSyscallHarness();
+  fs.writeFile("/app/views/home/index.ecr", encoder.encode("ok"));
+
+  const snapshotKeysBefore = [...fs.nodes.keys()].sort();
+  const parentMtimeBefore = fs.nodes.get("/app").mtimeNs;
+
+  assert.equal(renamePath("/app/views", "/app/views/sub"), ERRNO.INVAL);
+  assert.equal(renamePath("/app/views", "/app/views/home/nested"), ERRNO.INVAL);
+  assert.equal(renamePath("/", "/copy"), ERRNO.INVAL);
+  assert.equal(renamePath("/app/views", "/"), ERRNO.INVAL);
+
+  assert.deepEqual([...fs.nodes.keys()].sort(), snapshotKeysBefore);
+  assert.equal(fs.readFileText("/app/views/home/index.ecr"), "ok");
+  assert.equal(fs.nodes.get("/app").mtimeNs, parentMtimeBefore);
+});
+
+test("path_rename enforces destination type and emptiness constraints before mutating and permits valid replacements", () => {
+  const { fs, renamePath } = makeWasiSyscallHarness();
+
+  fs.writeFile("/app/dir_src/child.ecr", encoder.encode("child"));
+  fs.writeFile("/app/file_src.cr", encoder.encode("new_file_body"));
+  fs.writeFile("/app/existing_file.cr", encoder.encode("old_file_body"));
+  fs.writeFile("/app/nonempty_dir/keep.cr", encoder.encode("keep"));
+  fs.mkdirs("/app/empty_dir");
+
+  // Incompatible collisions fail atomically without touching source or target.
+  assert.equal(renamePath("/app/dir_src", "/app/existing_file.cr"), ERRNO.NOTDIR);
+  assert.equal(renamePath("/app/file_src.cr", "/app/nonempty_dir"), ERRNO.ISDIR);
+  assert.equal(renamePath("/app/dir_src", "/app/nonempty_dir"), ERRNO.NOTEMPTY);
+  assert.equal(renamePath("/app/missing", "/app/target"), ERRNO.NOENT);
+  assert.equal(renamePath("/app/file_src.cr", "/app/no_such_parent/out.cr"), ERRNO.NOENT);
+  assert.equal(renamePath("/app/file_src.cr", "/app/existing_file.cr/under_file.cr"), ERRNO.NOTDIR);
+
+  assert.equal(fs.readFileText("/app/dir_src/child.ecr"), "child");
+  assert.equal(fs.readFileText("/app/existing_file.cr"), "old_file_body");
+  assert.equal(fs.readFileText("/app/nonempty_dir/keep.cr"), "keep");
+
+  // Replacing an existing file with a file succeeds and advances parent mtimeNs.
+  const parentBeforeFileReplace = fs.nodes.get("/app").mtimeNs;
+  assert.equal(renamePath("/app/file_src.cr", "/app/existing_file.cr"), ERRNO.SUCCESS);
+  assert.equal(fs.readFileBytes("/app/file_src.cr"), null);
+  assert.equal(fs.readFileText("/app/existing_file.cr"), "new_file_body");
+  assert.ok(fs.nodes.get("/app").mtimeNs > parentBeforeFileReplace);
+
+  // Replacing an existing empty directory with a directory subtree succeeds.
+  const parentBeforeDirReplace = fs.nodes.get("/app").mtimeNs;
+  assert.equal(renamePath("/app/dir_src", "/app/empty_dir"), ERRNO.SUCCESS);
+  assert.equal(fs.nodes.has("/app/dir_src"), false);
+  assert.equal(fs.readFileText("/app/empty_dir/child.ecr"), "child");
+  assert.ok(fs.nodes.get("/app").mtimeNs > parentBeforeDirReplace);
+});
+
+// Minimal 52-byte WASI reactor module exporting `memory` (initial: 1 page, max: 4 pages)
+// and `_initialize` (`() -> ()`).
+const MINIMAL_REACTOR_WASM = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x03, 0x02, 0x01, 0x00,
+  0x05, 0x04, 0x01, 0x01, 0x01, 0x04,
+  0x07, 0x18, 0x02,
+  0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  0x0b, 0x5f, 0x69, 0x6e, 0x69, 0x74, 0x69, 0x61, 0x6c, 0x69, 0x7a, 0x65, 0x00, 0x00,
+  0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+]);
+
+test("WasiHost.instantiateReactor restoreMemory zeroes grown tail pages after linear-memory growth", async () => {
+  const host = new WasiHost({
+    args: ["reactor-test"],
+    env: {},
+    fs: new MemoryFileSystem(),
+    stdout: () => {},
+    stderr: () => {},
+  });
+  const module = new WebAssembly.Module(MINIMAL_REACTOR_WASM);
+  const reactor = await host.instantiateReactor(module);
+  const memory = reactor.instance.exports.memory;
+
+  const initialBytes = new Uint8Array(memory.buffer);
+  assert.equal(initialBytes.byteLength, 65536);
+  initialBytes.set([0x11, 0x22, 0x33, 0x44], 0);
+  initialBytes[65535] = 0x7f;
+
+  const snapshot = reactor.snapshotMemory();
+  assert.equal(snapshot.byteLength, 65536);
+
+  // Simulate an aborted incremental check that grew linear memory by 2 pages
+  // and dirtied both the original page and the newly grown pages.
+  memory.grow(2);
+  const grownBytes = new Uint8Array(memory.buffer);
+  assert.equal(grownBytes.byteLength, 196608);
+  grownBytes.fill(0xff, 0, 16);
+  grownBytes.fill(0xaa, 65536);
+
+  reactor.restoreMemory(snapshot);
+
+  const restored = new Uint8Array(memory.buffer);
+  assert.deepEqual([...restored.subarray(0, 4)], [0x11, 0x22, 0x33, 0x44]);
+  assert.equal(restored[65535], 0x7f);
+  assert.equal(restored[65536], 0);
+  assert.equal(restored[131072], 0);
+  assert.equal(restored[196607], 0);
+  for (let i = 65536; i < restored.byteLength; i++) {
+    if (restored[i] !== 0) {
+      assert.fail(`expected grown tail byte at offset ${i} to be zeroed, got 0x${restored[i].toString(16)}`);
+    }
+  }
+});
+
+test("restoreLinearMemory computes 65536 pages at the 4 GiB boundary without 32-bit shift wrap", () => {
+  assert.equal(typeof crystalWasi.restoreLinearMemory, "function");
+
+  const FOUR_GIB = 4_294_967_296;
+  let grownDelta = 0;
+  const smallMemory = {
+    buffer: new ArrayBuffer(65536),
+    grow(delta) {
+      grownDelta = delta;
+      throw new RangeError("stop-after-page-delta-check");
+    },
+  };
+  assert.throws(
+    () => crystalWasi.restoreLinearMemory(smallMemory, { byteLength: FOUR_GIB }),
+    /stop-after-page-delta-check/,
+  );
+  assert.equal(grownDelta, 65535);
+});
+
+test("scripts/build_wasm_frontend.sh quotes its Python heredoc, escapes quote/backslash metadata via env, and verifies frontend_reactor_spec.mjs", () => {
+  const scriptPath = path.join(REPO_ROOT, "scripts", "build_wasm_frontend.sh");
+  const scriptText = fsNode.readFileSync(scriptPath, "utf8");
+
+  assert.equal(
+    /<<\s*PY\b/.test(scriptText),
+    false,
+    "expected scripts/build_wasm_frontend.sh to avoid unquoted <<PY heredocs",
+  );
+  assert.match(scriptText, /frontend_reactor_spec\.mjs/);
+
+  // Extract the manifest-writer command block ending at `.build/wasm-build-manifest.json` .. `PY`
+  // and execute it with quotes and backslashes in BOOTSTRAP_VERSION_LINE.
+  const lines = scriptText.split("\n");
+  const startIndex = lines.findIndex((line) => line.includes(".build/wasm-build-manifest.json") && line.includes("python3"));
+  assert.notEqual(startIndex, -1, "could not locate manifest-writer python3 invocation");
+  // Include any contiguous preceding variable-assignment continuation lines (`VAR=... \`).
+  let blockStart = startIndex;
+  while (blockStart > 0 && lines[blockStart - 1].trimEnd().endsWith("\\")) {
+    blockStart--;
+  }
+  const endIndex = lines.findIndex((line, idx) => idx > startIndex && line.trim() === "PY");
+  assert.notEqual(endIndex, -1, "could not locate closing PY heredoc marker");
+  const manifestBlock = lines.slice(blockStart, endIndex + 1).join("\n");
+
+  const tmpDir = fsNode.mkdtempSync(path.join(os.tmpdir(), "wasm-manifest-heredoc-"));
+  try {
+    const stubBin = path.join(tmpDir, "bin");
+    const buildDir = path.join(tmpDir, ".build");
+    fsNode.mkdirSync(stubBin, { recursive: true });
+    fsNode.mkdirSync(buildDir, { recursive: true });
+    for (const tool of ["wasmtime", "wasm-opt"]) {
+      const toolPath = path.join(stubBin, tool);
+      fsNode.writeFileSync(toolPath, `#!/usr/bin/env bash\necho "${tool} stub 1.0"\n`, { mode: 0o755 });
+    }
+
+    const trickyVersion = 'Crystal 1.22.3 ("quoted"\\build)';
+    const result = spawnSync("bash", ["-euo", "pipefail", "-c", manifestBlock], {
+      cwd: tmpDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${stubBin}:${path.dirname(process.execPath)}:${process.env.PATH || ""}`,
+        BROTLI_PRODUCED: "0",
+        SOURCE_TREE_STAMP: "stamp-123",
+        OPT_LEVEL: "--release",
+        ACTUAL_BOOTSTRAP_SHA256: "boot-sha",
+        BOOTSTRAP_VERSION_LINE: trickyVersion,
+        BUILT_HOST_BIN_SHA256: "host-sha",
+        LLVM_CONFIG_SHA256: "llvm-sha",
+        LLVM_VER: "21.1.8",
+        CRYSTAL_WASM_LD_SHA256: "ld-sha",
+        CRYSTAL_WASM_OPT_SHA256: "opt-sha",
+        WASMTIME_SHA256: "wt-sha",
+        NODE_SHA256: "node-sha",
+        GIT_HEAD_SHA: "deadbeef",
+      },
+    });
+    assert.equal(result.status, 0, `manifest writer failed:\n${result.stderr}`);
+    const parsed = JSON.parse(fsNode.readFileSync(path.join(buildDir, "wasm-build-manifest.json"), "utf8"));
+    assert.equal(parsed.tools.bootstrap_crystal_version, trickyVersion);
+  } finally {
+    fsNode.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

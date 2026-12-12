@@ -100,6 +100,11 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Enforces `FrontendAstDepth.check` on every parsed source and macro
+    # expansion before normalization. Enabled automatically in LLVM-free
+    # builds and in `FrontendIncrementalSession`.
+    property? enforce_frontend_ast_depth : Bool = {{ flag?(:without_llvm) }}
+
     # All created unions in a program, indexed by an array of opaque
     # ids of each type in the union. The array (the key) is sorted
     # by this opaque id.

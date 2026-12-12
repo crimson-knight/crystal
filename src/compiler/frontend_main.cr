@@ -59,6 +59,7 @@ require "./crystal/frontend/type_layout"
 require "./crystal/frontend/patches"
 require "./crystal/frontend/target_profile"
 require "./crystal/frontend/memory_limit"
+require "./crystal/frontend/ast_depth"
 
 Log.setup_from_env(default_level: :warn, default_sources: "crystal.*")
 
@@ -76,48 +77,17 @@ module Crystal
     # right after parse, so such input degrades to a clean SyntaxException
     # instead of an uncatchable VM call-stack trap. Frontend-only: this file is
     # never compiled into the native compiler, so native builds are unaffected.
-    MAX_AST_DEPTH = 128
+    MAX_AST_DEPTH = FrontendAstDepth::MAX_AST_DEPTH
 
-    # One-level child collector: `visit` returns false so `accept` never
-    # descends past the immediate children. This lets check_ast_depth below
-    # enumerate a node's direct children WITHOUT the native recursion an
-    # ordinary Visitor/`accept` walk would incur (which is exactly what would
-    # trap on a deep AST).
-    private class ChildCollector < Visitor
-      getter children = [] of ASTNode
-
-      def visit(node : ASTNode)
-        @children << node
-        false
-      end
-    end
-
-    # Iterative (explicit-stack) max-depth check. Raises SyntaxException — the
-    # same exception the parser raises for "syntax nesting too deep", caught by
-    # `run`'s `rescue Crystal::CodeError` and emitted as an exit-1 diagnostic —
-    # if any node is nested deeper than MAX_AST_DEPTH. Never recurses natively,
-    # so it cannot itself trap on the very input it guards against. Bails at the
-    # first over-deep node (does not walk the whole tree).
+    # Validates that *root* does not exceed `MAX_AST_DEPTH` levels, raising
+    # `SyntaxException` against *filename* when it does.
     def self.check_ast_depth(root : ASTNode, filename : String) : Nil
-      stack = [{root, 1}]
-      until stack.empty?
-        node, depth = stack.pop
-        if depth > MAX_AST_DEPTH
-          loc = node.location
-          raise SyntaxException.new(
-            "syntax nesting too deep (exceeds #{MAX_AST_DEPTH})",
-            loc.try(&.line_number) || 1,
-            loc.try(&.column_number) || 1,
-            loc.try(&.filename).try(&.to_s) || filename,
-          )
-        end
-        collector = ChildCollector.new
-        node.accept_children(collector)
-        collector.children.each { |child| stack.push({child, depth + 1}) }
-      end
+      FrontendAstDepth.check(root, filename)
     end
 
-    def self.run(args = ARGV) : Nil
+    # Parses CLI arguments from *args*, runs the LLVM-free front-end semantic
+    # check, and writes text or JSON diagnostics.
+    def self.run(args : Array(String) = ARGV) : Nil
       target = nil
       prelude = "prelude"
       error_format = "text"
@@ -126,8 +96,9 @@ module Crystal
       defines = [] of String
       filenames = [] of String
       profile_path = nil
-      memory_limit = nil
+      memory_limit : Int64? = nil
       record_profile_path = nil
+      excluded_warning_paths = [] of String
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: crystal-frontend [options] file.cr\n\nOptions:"
@@ -138,7 +109,19 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
-        opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit = bytes.to_u64 }
+        opts.on("--exclude-warnings PATH", "Exclude warnings from path (replaces default lib/ exclusion)") { |path| excluded_warning_paths << path }
+        opts.on("--memory-limit BYTES", "Most GC heap the check may use (0..#{FrontendMemoryLimit::MAX_BYTES}); past it, exit 3") do |bytes|
+          parsed_limit = bytes.to_i64?
+          if parsed_limit.nil?
+            STDERR.puts "Error: memory_limit_bytes must be between #{FrontendMemoryLimit::MIN_BYTES} and #{FrontendMemoryLimit::MAX_BYTES}, got #{bytes}"
+            exit 1
+          end
+          if limit_error = FrontendMemoryLimit.validation_error(parsed_limit)
+            STDERR.puts "Error: #{limit_error}"
+            exit 1
+          end
+          memory_limit = parsed_limit
+        end
         opts.on("--stats", "Print elapsed time of each phase") { stats = true }
         opts.on("--version", "Show version") do
           puts Config.description
@@ -172,7 +155,7 @@ module Crystal
       target ||= profile.try(&.target)
 
       begin
-        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path)
+        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path, excluded_warning_paths)
       rescue ex : Crystal::CodeError
         ex.color = color
         if error_format == "json"
@@ -192,7 +175,26 @@ module Crystal
       end
     end
 
-    def self.analyze(filename, source_code, target, prelude, error_format, color, stats, defines = [] of String, profile : FrontendTargetProfile? = nil, record_profile_path : String? = nil) : Nil
+    # Parses, normalizes, and type-checks *source_code* at *filename* without
+    # code generation.
+    #
+    # By default (`excluded_warning_paths.empty?`), warnings under `lib/`
+    # (including `/lib` entries on `CRYSTAL_PATH`) are excluded to match
+    # `Crystal::Command`; supplying one or more *excluded_warning_paths*
+    # replaces that default with the caller's explicit path exclusions.
+    def self.analyze(
+      filename : String,
+      source_code : String,
+      target : String?,
+      prelude : String,
+      error_format : String,
+      color : Bool,
+      stats : Bool,
+      defines : Array(String) = [] of String,
+      profile : FrontendTargetProfile? = nil,
+      record_profile_path : String? = nil,
+      excluded_warning_paths : Array(String) = [] of String,
+    ) : Nil
       progress_tracker = ProgressTracker.new
       progress_tracker.stats = stats
 
@@ -205,6 +207,18 @@ module Crystal
       program.user_flags.concat(defines)
       program.flags.concat(defines)
       profile.try &.apply(program)
+      if excluded_warning_paths.empty?
+        program.warnings.exclude_lib_path = true
+        program.crystal_path.entries.each do |entry|
+          expanded_entry = File.expand_path(entry)
+          if File.basename(expanded_entry) == "lib"
+            program.warnings.exclude_path(expanded_entry)
+          end
+        end
+      else
+        program.warnings.exclude_lib_path = false
+        excluded_warning_paths.each { |path| program.warnings.exclude_path(path) }
+      end
       # Crystal::VERSION and its peers (Crystal 1.22 defines them once the
       # target and the flags are known, not when the program is made).
       program.define_crystal_constants

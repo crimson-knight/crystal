@@ -23,9 +23,12 @@ mounts = mounts.reject do |arg|
 end
 abort "usage: build_bundle.rb <out.json> <mount>=<dir> ..." if out.nil? || mounts.empty?
 
-SKIPPED_DIRECTORIES = %w[compiler spec .git .build node_modules].freeze
+SKIPPED_DIRECTORIES = %w[compiler spec samples examples benchmarks docs .git .build node_modules .amber .minecart tmp].freeze
+BUNDLED_EXTENSIONS = %w[.cr .ecr .html .js .css .json .yml .pem .dat].freeze
+BUNDLED_FILENAMES = %w[shard.yml VERSION SOURCE_DATE_EPOCH].freeze
 
 files = {}
+dirs = []
 mounts.each do |pair|
   mount, directory = pair.split("=", 2)
   directory = File.expand_path(directory)
@@ -33,19 +36,50 @@ mounts.each do |pair|
     files[mount] = File.read(directory, encoding: "UTF-8")
     next
   end
+  dirs << mount unless dirs.include?(mount)
   Find.find(directory) do |path|
     if File.directory?(path)
-      Find.prune if path != directory && SKIPPED_DIRECTORIES.include?(File.basename(path))
+      if path != directory && SKIPPED_DIRECTORIES.include?(File.basename(path))
+        Find.prune
+      else
+        rel_dir = path.delete_prefix(directory).sub(%r{\A/}, "")
+        guest_dir = rel_dir.empty? ? mount : (mount == "/" ? "/#{rel_dir}" : File.join(mount, rel_dir))
+        dirs << guest_dir unless dirs.include?(guest_dir)
+      end
       next
     end
-    next unless path.end_with?(".cr")
+    base = File.basename(path)
+    ext = File.extname(path)
+    next unless BUNDLED_EXTENSIONS.include?(ext) || BUNDLED_FILENAMES.include?(base)
 
     relative = path.delete_prefix(directory + "/")
-    files[File.join(mount, relative)] = File.read(path, encoding: "UTF-8")
+    target_path = mount == "/" ? "/#{relative}" : File.join(mount, relative)
+    files[target_path] = File.read(path, encoding: "UTF-8")
+  end
+
+  # When mounting the Crystal standard library, keep `compiler/crystal/syntax`
+  # and its four lightweight support files so `crystal/syntax_highlighter`
+  # (required by Amber V2's exception page) resolves in-browser.
+  if File.file?(File.join(directory, "prelude.cr"))
+    %w[syntax.cr error.cr exception.cr util.cr warnings.cr].each do |helper|
+      src_file = File.join(directory, "compiler", "crystal", helper)
+      next unless File.file?(src_file)
+      guest = mount == "/" ? "/compiler/crystal/#{helper}" : File.join(mount, "compiler", "crystal", helper)
+      files[guest] = File.read(src_file, encoding: "UTF-8")
+    end
+    syntax_dir = File.join(directory, "compiler", "crystal", "syntax")
+    if File.directory?(syntax_dir)
+      guest_syntax_dir = mount == "/" ? "/compiler/crystal/syntax" : File.join(mount, "compiler", "crystal", "syntax")
+      dirs << guest_syntax_dir unless dirs.include?(guest_syntax_dir)
+      Dir.children(syntax_dir).sort.each do |entry|
+        next unless entry.end_with?(".cr")
+        files[File.join(guest_syntax_dir, entry)] = File.read(File.join(syntax_dir, entry), encoding: "UTF-8")
+      end
+    end
   end
 end
 
-bundle = { "files" => files }
+bundle = { "dirs" => dirs.sort, "files" => files }
 bundle["crystal_path"] = crystal_path if crystal_path
 bundle["default_args"] = default_args if default_args
 File.write(out, JSON.generate(bundle))

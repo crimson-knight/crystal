@@ -398,26 +398,32 @@ module Crystal
       {linker, link_args}
     end
 
-    PKG_CONFIG_PATH = Process.find_executable("pkg-config")
+    {% unless flag?(:wasm32) %}
+      PKG_CONFIG_PATH = Process.find_executable("pkg-config")
+    {% end %}
 
     # Returns the result of running `pkg-config mod` but returns nil if
     # pkg-config is not installed, or the module does not exist.
     private def pkg_config(mod, static = false) : String?
-      return unless pkg_config_path = PKG_CONFIG_PATH
-      return unless (Process.run(pkg_config_path, {mod}).success? rescue nil)
-
-      args = ["--libs"]
-      args << "--static" if static
-      args << mod
-
-      process = Process.new(pkg_config_path, args, input: :close, output: :pipe, error: :inherit)
-      flags = process.output.gets_to_end.chomp
-      status = process.wait
-      if status.success?
-        flags
-      else
+      {% if flag?(:wasm32) %}
         nil
-      end
+      {% else %}
+        return unless pkg_config_path = PKG_CONFIG_PATH
+        return unless (Process.run(pkg_config_path, {mod}).success? rescue nil)
+
+        args = ["--libs"]
+        args << "--static" if static
+        args << mod
+
+        process = Process.new(pkg_config_path, args, input: :close, output: :pipe, error: :inherit)
+        flags = process.output.gets_to_end.chomp
+        status = process.wait
+        if status.success?
+          flags
+        else
+          nil
+        end
+      {% end %}
     end
 
     # Returns every @[Link] annotation in the program parsed as `LinkAnnotation`
