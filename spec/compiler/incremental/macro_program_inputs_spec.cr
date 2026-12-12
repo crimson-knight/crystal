@@ -41,6 +41,38 @@ private def with_inputs(name : String, &)
 end
 
 describe Crystal::MacroProgramInputs do
+  describe ".new" do
+    it "uses the standard walk budget when none is specified" do
+      inputs = Crystal::MacroProgramInputs.new([] of String)
+      inputs.reason_changed.should be_nil
+      Crystal::MacroProgramInputs::MAXIMUM_ENTRY_COUNT.should eq(200_000_u32)
+    end
+
+    context "at the boundary of the supported entry count" do
+      it "accepts a full budget and a zero budget" do
+        with_tempfile("budget") do |directory|
+          tool = File.join(directory, "emit.cr")
+          write_file(tool, "print 1")
+          full = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_000_u32)
+          full.observe_run(tool, [] of String, directory, [compiled_source(tool)])
+          full.reason_changed.should be_nil
+          empty = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 0_u32)
+          empty.observe_run(tool, [] of String, directory, [compiled_source(tool)])
+          empty.tree_listing_by_folder[directory].should eq(Crystal::MacroProgramInputs::UNKNOWN_LISTING)
+          empty.reason_changed.should eq("the files under #{directory}, which a macro program can read, changed")
+        end
+      end
+    end
+
+    context "just past the boundary of the supported entry count" do
+      it "refuses an extra entry before opening a directory" do
+        expect_raises(ArgumentError, "Macro folder limit exceeds 200000") do
+          Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_001_u32)
+        end
+      end
+    end
+  end
+
   describe ".input_path" do
     it "anchors an ordinary missing input at the working directory" do
       Crystal::MacroProgramInputs.input_path("missing", Dir.current).should eq(File.join(Dir.current, "missing"))
@@ -370,7 +402,7 @@ describe Crystal::MacroProgramInputs do
         end
       end
 
-      it "accepts an empty walk at zero and only the supported upper limit" do
+      it "accepts an empty walk at zero and refuses a budget above the supported maximum" do
         with_tempdir("zero_walk") do
           Crystal::MacroProgramInputs.read_listing(".", false, [] of String, 0_u32).should_not be_nil
           File.write("first", "")
@@ -378,11 +410,6 @@ describe Crystal::MacroProgramInputs do
           Crystal::MacroProgramInputs.read_listing(".", false, [] of String, 1_u32).should_not be_nil
         end
         Crystal::MacroProgramInputs.read_listing(".", true, [] of String, 200_001_u32).should be_nil
-        Crystal::MacroProgramInputs::MAXIMUM_ENTRY_COUNT.should eq(200_000_u32)
-        Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_000_u32).reason_changed.should be_nil
-        expect_raises(ArgumentError, "Macro folder limit exceeds 200000") do
-          Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_001_u32)
-        end
       end
     end
 
