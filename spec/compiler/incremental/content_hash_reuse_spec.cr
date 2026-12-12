@@ -573,9 +573,21 @@ describe ".any_file_changed?" do
 end
 
 describe ".content_hash" do
-  it "tags identical strings and bytes alike, including the empty file" do
-    Crystal::IncrementalCache.content_hash("").should eq(Crystal::IncrementalCache.content_hash(Bytes.empty))
-    Crystal::IncrementalCache.content_hash("a").should_not eq(Crystal::IncrementalCache.content_hash(""))
+  it "hashes the same text and byte slice identically" do
+    Crystal::IncrementalCache.content_hash("abc").should eq(Crystal::IncrementalCache.content_hash("abc".to_slice))
+  end
+
+  context "at the boundary with zero bytes" do
+    it "has a tagged digest even for an empty input" do
+      Crystal::IncrementalCache.content_hash("").should eq(Crystal::IncrementalCache.content_hash(Bytes.empty))
+      Crystal::IncrementalCache.content_hash("").should_not be_empty
+    end
+  end
+
+  context "just past the boundary after adding a single zero byte" do
+    it "distinguishes a zero byte from an empty slice" do
+      Crystal::IncrementalCache.content_hash("\0").should_not eq(Crystal::IncrementalCache.content_hash(""))
+    end
   end
 end
 

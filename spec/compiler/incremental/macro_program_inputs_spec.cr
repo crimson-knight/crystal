@@ -41,119 +41,250 @@ private def with_inputs(name : String, &)
 end
 
 describe Crystal::MacroProgramInputs do
-  it "finds a same-size edit with restored mtime in each kind of input" do
-    {
-      "tools/render.cr", "tools/helper.cr", "views/page.txt", "views/layout.txt",
-      "partials/a.txt", "partials/nested/b.txt",
-    }.each do |relative_path|
-      with_inputs("edit_#{relative_path.gsub('/', '_')}") do |directory, inputs|
-        path = File.join(directory, relative_path)
-        original = File.read(path)
-        edited = original.upcase
-        edited.bytesize.should eq(original.bytesize)
+  describe "#observe_run" do
+    it "finds a same-size edit with restored mtime in each kind of input" do
+      {
+        "tools/render.cr", "tools/helper.cr", "views/page.txt", "views/layout.txt",
+        "partials/a.txt", "partials/nested/b.txt",
+      }.each do |relative_path|
+        with_inputs("edit_#{relative_path.gsub('/', '_')}") do |directory, inputs|
+          path = File.join(directory, relative_path)
+          original = File.read(path)
+          edited = original.upcase
+          edited.bytesize.should eq(original.bytesize)
 
-        write_keeping_mtime(path, edited)
-        inputs.reason_changed.should_not be_nil
+          write_keeping_mtime(path, edited)
+          inputs.reason_changed.should_not be_nil
 
-        write_keeping_mtime(path, original)
+          write_keeping_mtime(path, original)
+          inputs.reason_changed.should be_nil
+        end
+      end
+    end
+
+    it "ignores an argument no file can be named after, and compares the files of a valid one" do
+      with_tempfile("unnameable") do |directory|
+        tool = File.join(directory, "tools", "render.cr")
+        write_file(tool, %(puts "render"\n))
+        inputs = Crystal::MacroProgramInputs.new([] of String)
+        inputs.observe_run(tool, ["x" * 4096, "nul\0byte"], directory, [compiled_source(tool)])
         inputs.reason_changed.should be_nil
+      end
+    end
+
+    context "at the boundary with an absent argument" do
+      it "finds an argument file that appears in a folder that did not exist" do
+        with_tempfile("missing_folder") do |directory|
+          tool = File.join(directory, "tools", "render.cr")
+          write_file(tool, %(puts "render"\n))
+          inputs = Crystal::MacroProgramInputs.new([] of String)
+          inputs.observe_run(tool, ["data/input.txt"], directory, [compiled_source(tool)])
+          inputs.reason_changed.should be_nil
+
+          write_file(File.join(directory, "data", "input.txt"), "late\n")
+          inputs.reason_changed.should_not be_nil
+        end
+      end
+    end
+
+    context "just past the boundary with inconsistent or missing source evidence" do
+      it "keeps the first observation of an input when a later run observes it again" do
+        with_inputs("first_observation") do |directory, inputs|
+          layout = File.join(directory, "views", "layout.txt")
+          write_keeping_mtime(layout, "LAYOUT\n")
+          inputs.observe_run(File.join(directory, "tools", "render.cr"), ["views/page.txt", "partials"], directory, [compiled_source(File.join(directory, "tools", "render.cr"))])
+          inputs.reason_changed.should_not be_nil
+        end
+      end
+
+      it "is unusable when a program's sources have no recorded content hash" do
+        with_tempfile("no_source_hash") do |directory|
+          tool = File.join(directory, "tools", "render.cr")
+          write_file(tool, %(puts "render"\n))
+          inputs = Crystal::MacroProgramInputs.new([] of String)
+          inputs.observe_run(tool, [] of String, directory, nil)
+          inputs.reason_changed.should_not be_nil
+
+          without_hash = Crystal::MacroProgramInputs.new([] of String)
+          without_hash.observe_run(tool, [] of String, directory, [Crystal::Program::RequireWithTimestamp.new(tool, 0_i64)])
+          without_hash.reason_changed.should_not be_nil
+        end
       end
     end
   end
 
-  it "keeps a file whose modification time alone changed" do
-    with_inputs("touch") do |directory, inputs|
-      File.touch(File.join(directory, "views", "layout.txt"), Time.utc + 1.hour)
-      File.touch(File.join(directory, "partials", "nested", "b.txt"), Time.utc - 1.day)
-      inputs.reason_changed.should be_nil
+  describe "#reason_changed" do
+    it "survives a round trip through the incremental cache" do
+      with_inputs("json") do |directory, inputs|
+        copy = Crystal::MacroProgramInputs.from_json(inputs.to_json)
+        copy.reason_changed.should be_nil
+        write_keeping_mtime(File.join(directory, "views", "layout.txt"), "LAYOUT\n")
+        copy.reason_changed.should_not be_nil
+      end
     end
-  end
 
-  it "finds a file added with an old modification time to a folder it reads" do
-    {"views/other.txt", "partials/c.txt", "partials/nested/deeper/d.txt", "tools/extra.cr"}.each do |relative_path|
-      with_inputs("add_#{relative_path.gsub('/', '_')}") do |directory, inputs|
-        path = File.join(directory, relative_path)
-        write_file(path, "new\n")
-        File.utime(Time.utc - 1.day, Time.utc - 1.day, path)
-        inputs.reason_changed.should_not be_nil
+    it "finds a file added with an old modification time to a folder it reads" do
+      {"views/other.txt", "partials/c.txt", "partials/nested/deeper/d.txt", "tools/extra.cr"}.each do |relative_path|
+        with_inputs("add_#{relative_path.gsub('/', '_')}") do |directory, inputs|
+          path = File.join(directory, relative_path)
+          write_file(path, "new\n")
+          File.utime(Time.utc - 1.day, Time.utc - 1.day, path)
+          inputs.reason_changed.should_not be_nil
 
-        File.delete(path)
-        Dir.delete(File.dirname(path)) if relative_path.includes?("deeper")
-        inputs.reason_changed.should be_nil
+          File.delete(path)
+          Dir.delete(File.dirname(path)) if relative_path.includes?("deeper")
+          inputs.reason_changed.should be_nil
+        end
+      end
+    end
+
+    context "at the boundary when the input bytes still match" do
+      it "keeps a file whose modification time alone changed" do
+        with_inputs("touch") do |directory, inputs|
+          File.touch(File.join(directory, "views", "layout.txt"), Time.utc + 1.hour)
+          File.touch(File.join(directory, "partials", "nested", "b.txt"), Time.utc - 1.day)
+          inputs.reason_changed.should be_nil
+        end
+      end
+
+      it "keeps the excluded output out of the listings" do
+        with_inputs("excluded") do |directory, inputs|
+          File.write(File.join(directory, "views", "app"), "another executable\n")
+          inputs.reason_changed.should be_nil
+        end
+      end
+    end
+
+    context "just past the boundary after removing a file" do
+      it "finds a removed input and a folder in place of a file" do
+        with_inputs("remove") do |directory, inputs|
+          layout = File.join(directory, "views", "layout.txt")
+          File.delete(layout)
+          inputs.reason_changed.should_not be_nil
+
+          Dir.mkdir(layout)
+          inputs.reason_changed.should_not be_nil
+        end
       end
     end
   end
 
-  it "finds a removed input and a folder in place of a file" do
-    with_inputs("remove") do |directory, inputs|
-      layout = File.join(directory, "views", "layout.txt")
-      File.delete(layout)
-      inputs.reason_changed.should_not be_nil
+  describe ".excluded?" do
+    it "excludes the output itself" do
+      Crystal::MacroProgramInputs.excluded?("app", ["app"]).should be_true
+    end
 
-      Dir.mkdir(layout)
-      inputs.reason_changed.should_not be_nil
+    context "at the boundary of an excluded subtree" do
+      it "excludes its immediate child" do
+        Crystal::MacroProgramInputs.excluded?(File.join("cache", "db"), ["cache"]).should be_true
+      end
+    end
+
+    context "just past the boundary with a shared prefix" do
+      it "keeps the neighboring input" do
+        Crystal::MacroProgramInputs.excluded?("app.cr", ["app"]).should be_false
+      end
     end
   end
 
-  it "keeps the excluded output out of the listings" do
-    with_inputs("excluded") do |directory, inputs|
-      File.write(File.join(directory, "views", "app"), "another executable\n")
-      inputs.reason_changed.should be_nil
+  describe ".read_listing" do
+    it "distinguishes a newline in one name from two separate names" do
+      with_tempdir("listing_names") do
+        Dir.mkdir("a\nfolder b")
+        first = Crystal::MacroProgramInputs.read_listing(".", true, [] of String)
+        first.should_not be_nil
+        Dir.delete("a\nfolder b")
+        Dir.mkdir("a")
+        Dir.mkdir("b")
+        Crystal::MacroProgramInputs.read_listing(".", true, [] of String).should_not eq(first)
+      end
+    end
+
+    context "at the boundary of an empty directory" do
+      it "distinguishes an empty directory from an absent one" do
+        with_tempfile("listing_empty") do |folder|
+          missing = Crystal::MacroProgramInputs.read_listing(folder, true, [] of String)
+          Dir.mkdir(folder)
+          Crystal::MacroProgramInputs.read_listing(folder, true, [] of String).should_not eq(missing)
+        end
+      end
+    end
+
+    context "just past the boundary of a walkable tree" do
+      it "refuses an unresolved directory link" do
+        with_tempdir("listing_link") do
+          File.symlink("missing", "link")
+          Crystal::MacroProgramInputs.read_listing(".", true, [] of String).should be_nil
+        end
+      end
     end
   end
 
-  it "finds an argument file that appears in a folder that did not exist" do
-    with_tempfile("missing_folder") do |directory|
-      tool = File.join(directory, "tools", "render.cr")
-      write_file(tool, %(puts "render"\n))
+  describe ".reason_files_changed" do
+    it "checks a saved Boolean against the current file" do
+      with_tempfile("present") do |path|
+        File.write(path, "")
+        Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, nil, {path => true}).should be_nil
+      end
+    end
+
+    context "at the boundary of an absent optional input" do
+      it "accepts continued absence" do
+        with_tempfile("optional") do |path|
+          reads = {path => nil} of String => String?
+          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, reads, nil).should be_nil
+        end
+      end
+    end
+
+    context "just past the boundary when the absent input becomes empty" do
+      it "refuses reuse" do
+        with_tempfile("appeared") do |path|
+          reads = {path => nil} of String => String?
+          File.write(path, "")
+          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, reads, nil).should_not be_nil
+        end
+      end
+    end
+  end
+
+  describe "#record_compilation" do
+    it "copies reads before another generator reuses the host compiler" do
+      host = Crystal::Compiler.new
+      host.records_source_digests = true
+      host.record_macro_read_file("config", "one")
       inputs = Crystal::MacroProgramInputs.new([] of String)
-      inputs.observe_run(tool, ["data/input.txt"], directory, [compiled_source(tool)])
-      inputs.reason_changed.should be_nil
-
-      write_file(File.join(directory, "data", "input.txt"), "late\n")
-      inputs.reason_changed.should_not be_nil
+      inputs.record_compilation(host, Crystal::Program.new)
+      host.macro_read_files.clear
+      inputs.macro_read_files[File.expand_path("config")].should eq(Crystal::IncrementalCache.content_hash("one"))
     end
-  end
 
-  it "keeps the first observation of an input when a later run observes it again" do
-    with_inputs("first_observation") do |directory, inputs|
-      layout = File.join(directory, "views", "layout.txt")
-      write_keeping_mtime(layout, "LAYOUT\n")
-      inputs.observe_run(File.join(directory, "tools", "render.cr"), ["views/page.txt", "partials"], directory, [compiled_source(File.join(directory, "tools", "render.cr"))])
-      inputs.reason_changed.should_not be_nil
+    context "at the boundary with a negative file check" do
+      it "retains false after serialization" do
+        host = Crystal::Compiler.new
+        host.records_source_digests = true
+        host.record_macro_file_check("flag", false)
+        inputs = Crystal::MacroProgramInputs.new([] of String)
+        inputs.record_compilation(host, Crystal::Program.new)
+        copy = Crystal::MacroProgramInputs.from_json(inputs.to_json)
+        copy.macro_file_checks[File.expand_path("flag")].should be_false
+      end
     end
-  end
 
-  it "is unusable when a program's sources have no recorded content hash" do
-    with_tempfile("no_source_hash") do |directory|
-      tool = File.join(directory, "tools", "render.cr")
-      write_file(tool, %(puts "render"\n))
-      inputs = Crystal::MacroProgramInputs.new([] of String)
-      inputs.observe_run(tool, [] of String, directory, nil)
-      inputs.reason_changed.should_not be_nil
-
-      without_hash = Crystal::MacroProgramInputs.new([] of String)
-      without_hash.observe_run(tool, [] of String, directory, [Crystal::Program::RequireWithTimestamp.new(tool, 0_i64)])
-      without_hash.reason_changed.should_not be_nil
-    end
-  end
-
-  it "ignores an argument no file can be named after, and compares the files of a valid one" do
-    with_tempfile("unnameable") do |directory|
-      tool = File.join(directory, "tools", "render.cr")
-      write_file(tool, %(puts "render"\n))
-      inputs = Crystal::MacroProgramInputs.new([] of String)
-      inputs.observe_run(tool, ["x" * 4096, "nul\0byte"], directory, [compiled_source(tool)])
-      inputs.reason_changed.should be_nil
-    end
-  end
-
-  it "survives a round trip through the incremental cache" do
-    with_inputs("json") do |directory, inputs|
-      copy = Crystal::MacroProgramInputs.from_json(inputs.to_json)
-      copy.reason_changed.should be_nil
-      write_keeping_mtime(File.join(directory, "views", "layout.txt"), "LAYOUT\n")
-      copy.reason_changed.should_not be_nil
+    context "just past the boundary with conflicting reads" do
+      it "refuses a restored value" do
+        with_tempfile("inconsistent") do |path|
+          File.write(path, "one")
+          host = Crystal::Compiler.new
+          host.records_source_digests = true
+          host.record_macro_read_file(path, "one")
+          host.record_macro_read_file(path, "two")
+          inputs = Crystal::MacroProgramInputs.new([] of String)
+          program = Crystal::Program.new
+          inputs.record_compilation(host, program)
+          inputs.reason_changed(program: program).should_not be_nil
+        end
+      end
     end
   end
 end
