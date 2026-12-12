@@ -1971,9 +1971,9 @@ module Crystal
       if no_cache? || straight_through? || no_codegen? || cross_compile? || !emit_targets.none?
         raise PrebuiltCache::Refusal.new("requires a cacheable native build")
       end
-      is_partitioned_release = single_module? && release_partitions_for?(release_units)
-      is_incremental_multi_module = !single_module? && incremental?
-      unless is_partitioned_release || is_incremental_multi_module
+      partitioned_release = single_module? && release_partitions_for?(release_units)
+      incremental_multi_module = !single_module? && incremental?
+      unless partitioned_release || incremental_multi_module
         raise PrebuiltCache::Refusal.new("requires a partitioned release build or an incremental multi-module build")
       end
 
@@ -1988,8 +1988,8 @@ module Crystal
           raw
         end
       end
-      mode = is_partitioned_release ? PrebuiltCache::MODE_RELEASE_PARTITIONS : PrebuiltCache::MODE_MULTI_MODULE
-      parts = is_partitioned_release ? release_units : 1
+      mode = partitioned_release ? PrebuiltCache::MODE_RELEASE_PARTITIONS : PrebuiltCache::MODE_MULTI_MODULE
+      parts = partitioned_release ? release_units : 1
       bc_flags_value = current_bc_flags(parts)
       bc_flags_base = "bc_flags#{optimization_mode.suffix}"
       # Hash every build-shape setting with toolchain install paths normalized.
