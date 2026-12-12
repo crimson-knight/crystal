@@ -1,0 +1,12 @@
+# Platform, executable, release, SHA-256 of the uncompressed executable.
+# Darwin pins cover the arm64 agent-crystal bottle, Studio LLVM and the
+# signed-off tools from wasm32-tools.sh. Linux pins cover Fork CI's SDK and
+# Binaryen binaries extracted from the SHA-256 checked release archives.
+Darwin-arm64 agent-crystal 1.22.3-incremental-9 d2d0cfc22aedb20dce04a281652ddb027c5f790642ac84afbf16fd8ad582bafd
+Darwin-arm64 llvm-config 21.1.8 8e2a4ad7ee26224fb2df34e6e749811f42a7f5db48913f7fef01e5589d387956
+Darwin-arm64 wasm-ld 34.0 f3f36480cec4c76cd996e7e7624c811d18f92d63dc81fd224c0f757a7f4c3377
+Darwin-arm64 wasm-opt 126 5e3b0a5db682df73c0fa72dd4faa41c33bb0e2e6b10eca2ed45ac1b45ef3507b
+Darwin-arm64 wasmtime 41.0.3 a4186b69e01f02bdbd0afeb41b60f5ebbd07861956c7118221f4b4da41e163cb
+Darwin-arm64 node 24.24.0 83f766c7d54f39f0f8f99bf6ae4364c1db505399c2fb270155d3d975d2789c37
+Linux-x86_64 wasm-ld 34.0 ec1daef61bc84256bf7c4a8491b3ea9abcc7163d9aaf6aa8e8bc6faa18f99043
+Linux-x86_64 wasm-opt 126 b97349bf2682f030850c2287edd3b073e4cb15373951e9a19231d874d69360fd

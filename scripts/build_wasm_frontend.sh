@@ -17,135 +17,38 @@ mkdir -p .build
 export CRYSTAL_CACHE_DIR="${CRYSTAL_CACHE_DIR:-$ROOT/.build/crystal-cache}"
 mkdir -p "$CRYSTAL_CACHE_DIR"
 
-export WASM32_TOOLS_DIR="${WASM32_TOOLS_DIR:-$ROOT/.wasm32-tools}"
-scripts/wasm32-tools.sh
-eval "$(scripts/wasm32-tools.sh --env)"
-
-sha256_of() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | cut -d' ' -f1
-  else
-    sha256sum "$1" | cut -d' ' -f1
-  fi
-}
-
-realpath_py() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
-}
-
-WASM_LD_REAL="$(realpath_py "$(command -v wasm-ld)")"
-WASM_OPT_REAL="$(realpath_py "$(command -v wasm-opt)")"
-WASMTIME_REAL="$(realpath_py "$(command -v wasmtime)")"
-NODE_REAL="$(realpath_py "$(command -v node)")"
-
-export CRYSTAL_WASM_LD_SHA256="$(sha256_of "$WASM_LD_REAL")"
-export CRYSTAL_WASM_OPT_SHA256="$(sha256_of "$WASM_OPT_REAL")"
-WASMTIME_SHA256="$(sha256_of "$WASMTIME_REAL")"
-NODE_SHA256="$(sha256_of "$NODE_REAL")"
-
-if [ -z "${LLVM_CONFIG:-}" ]; then
-  for candidate in /opt/homebrew/opt/llvm@21/bin/llvm-config /opt/homebrew/opt/llvm/bin/llvm-config; do
-    if [ -x "$candidate" ]; then
-      export LLVM_CONFIG="$candidate"
-      break
-    fi
-  done
-fi
-
-if [ -z "${LLVM_CONFIG:-}" ] || [ ! -x "$LLVM_CONFIG" ]; then
-  echo "Error: LLVM_CONFIG is required and must reference an executable llvm-config" >&2
-  exit 1
-fi
-export PATH="$(dirname "$LLVM_CONFIG"):$PATH"
-
-# Pinned default arm64 macOS agent-crystal bottle (`v1.22.3-incremental-9`).
-DEFAULT_AGENT_CRYSTAL_BIN="/opt/homebrew/opt/agent-crystal/libexec/agent-crystal-bin"
-DEFAULT_AGENT_CRYSTAL_SHA256="d2d0cfc22aedb20dce04a281652ddb027c5f790642ac84afbf16fd8ad582bafd"
-DEFAULT_AGENT_CRYSTAL_VERSION="Crystal 1.22.3"
-
-if [ -n "${HOST_CRYSTAL:-}" ]; then
-  if [ -z "${HOST_CRYSTAL_SHA256:-}" ] || [ -z "${HOST_CRYSTAL_VERSION_PREFIX:-}" ]; then
-    echo "Error: custom HOST_CRYSTAL requires both HOST_CRYSTAL_SHA256 and HOST_CRYSTAL_VERSION_PREFIX" >&2
-    exit 1
-  fi
-  EXPECTED_BOOTSTRAP_SHA256="$HOST_CRYSTAL_SHA256"
-  EXPECTED_BOOTSTRAP_VERSION="$HOST_CRYSTAL_VERSION_PREFIX"
-else
-  HOST_CRYSTAL="$DEFAULT_AGENT_CRYSTAL_BIN"
-  EXPECTED_BOOTSTRAP_SHA256="${HOST_CRYSTAL_SHA256:-$DEFAULT_AGENT_CRYSTAL_SHA256}"
-  EXPECTED_BOOTSTRAP_VERSION="${HOST_CRYSTAL_VERSION_PREFIX:-$DEFAULT_AGENT_CRYSTAL_VERSION}"
-fi
-
-if [ ! -x "$HOST_CRYSTAL" ]; then
-  echo "Error: approved bootstrap compiler not found at $HOST_CRYSTAL (bare 'crystal' fallback is disabled)" >&2
-  exit 1
-fi
-
-HOST_CRYSTAL_REAL="$(realpath_py "$HOST_CRYSTAL")"
-ACTUAL_BOOTSTRAP_SHA256="$(sha256_of "$HOST_CRYSTAL_REAL")"
-if [ "$ACTUAL_BOOTSTRAP_SHA256" != "$EXPECTED_BOOTSTRAP_SHA256" ]; then
-  echo "Error: bootstrap compiler SHA-256 mismatch for $HOST_CRYSTAL_REAL: expected $EXPECTED_BOOTSTRAP_SHA256, got $ACTUAL_BOOTSTRAP_SHA256" >&2
-  exit 1
-fi
-
+# shellcheck source=wasm_frontend_host.sh
+source "$ROOT/scripts/wasm_frontend_host.sh"
+HOST_CRYSTAL="${HOST_CRYSTAL:-/opt/homebrew/opt/agent-crystal/libexec/agent-crystal-bin}"
+export LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm@21/bin/llvm-config}"
+ACTUAL_BOOTSTRAP_SHA256="$(verified_frontend_pin agent-crystal "$HOST_CRYSTAL")"
+LLVM_CONFIG_SHA256="$(verified_frontend_pin llvm-config "$LLVM_CONFIG")"
 BOOTSTRAP_VERSION_LINE="$("$HOST_CRYSTAL" --version | head -n 1)"
-case "$BOOTSTRAP_VERSION_LINE" in
-  "$EXPECTED_BOOTSTRAP_VERSION"*) ;;
-  *)
-    echo "Error: bootstrap compiler version mismatch: expected prefix '$EXPECTED_BOOTSTRAP_VERSION', got '$BOOTSTRAP_VERSION_LINE'" >&2
-    exit 1
-    ;;
-esac
-
-HOST_TRIPLE="$("$LLVM_CONFIG" --host-target)"
 LLVM_VER="$("$LLVM_CONFIG" --version)"
-LLVM_CONFIG_REAL="$(realpath_py "$LLVM_CONFIG")"
-LLVM_CONFIG_SHA256="$(sha256_of "$LLVM_CONFIG_REAL")"
-
-SOURCE_TREE_STAMP="$(python3 - "$ACTUAL_BOOTSTRAP_SHA256" "$LLVM_VER" "$LLVM_CONFIG_SHA256" <<'PY'
-import hashlib, os, sys
-
-digest = hashlib.sha256()
-for extra in sys.argv[1:]:
-    digest.update(extra.encode("utf-8") + b"\0")
-
-paths = ["Makefile"]
-for dirpath, dirnames, filenames in os.walk("src"):
-    dirnames.sort()
-    for name in sorted(filenames):
-        paths.append(os.path.join(dirpath, name))
-
-for rel in paths:
-    if os.path.isfile(rel):
-        digest.update(rel.encode("utf-8") + b"\0")
-        with open(rel, "rb") as handle:
-            digest.update(hashlib.sha256(handle.read()).digest())
-
-print(digest.hexdigest())
-PY
-)"
-
-STAMP_FILE="$ROOT/.build/.crystal-host.stamp"
-NEED_HOST_REBUILD=1
-if [ -x "$ROOT/.build/crystal" ] && [ -f "$STAMP_FILE" ]; then
-  CURRENT_HOST_BIN_SHA256="$(sha256_of "$ROOT/.build/crystal")"
-  EXPECTED_STAMP="$SOURCE_TREE_STAMP $CURRENT_HOST_BIN_SHA256"
-  if [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" = "$EXPECTED_STAMP" ]; then
-    NEED_HOST_REBUILD=0
-  fi
-fi
-
-if [ "$NEED_HOST_REBUILD" -eq 1 ]; then
-  echo "→ Building host fork compiler (.build/crystal) using verified $HOST_CRYSTAL ($ACTUAL_BOOTSTRAP_SHA256) and $LLVM_CONFIG"
-  make crystal LLVM_CONFIG="$LLVM_CONFIG" CRYSTAL="$HOST_CRYSTAL" threads=8
-  BUILT_HOST_BIN_SHA256="$(sha256_of "$ROOT/.build/crystal")"
-  printf '%s %s\n' "$SOURCE_TREE_STAMP" "$BUILT_HOST_BIN_SHA256" > "$STAMP_FILE"
-else
-  BUILT_HOST_BIN_SHA256="$(sha256_of "$ROOT/.build/crystal")"
-  echo "→ Reusing verified .build/crystal ($BUILT_HOST_BIN_SHA256) matching source stamp $SOURCE_TREE_STAMP"
-fi
-
+[[ "$BOOTSTRAP_VERSION_LINE" == "Crystal 1.22.3 "* && "$LLVM_VER" == "21.1.8" ]] || {
+  echo "Unexpected bootstrap or LLVM version" >&2
+  exit 1
+}
+HOST_TRIPLE="$("$LLVM_CONFIG" --host-target)"
 NATIVE_LIB_PATH="${CRYSTAL_LIBRARY_PATH:-/opt/homebrew/lib}"
+STAGE="$(mktemp -d "$ROOT/.build/frontend.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+
+# Share only the approved archives. The executables and libraries always
+# come from a fresh extraction, even when a legacy cache has .sha256 markers.
+export WASM32_ARCHIVE_CACHE="${WASM32_TOOLS_DIR:-$ROOT/.wasm32-tools}/archives"
+export WASM32_TOOLS_DIR="$STAGE/tools"
+scripts/wasm32-tools.sh
+tools="$WASM32_TOOLS_DIR"
+export CRYSTAL_SPEC_WASM32_LIBS="$tools/wasm-libs"
+export PATH="$tools/binaryen/bin:$tools/wasmtime:$tools/wasm-ld:$tools/node/bin:$(dirname "$LLVM_CONFIG"):$PATH"
+CRYSTAL_WASM_LD_SHA256="$(verified_frontend_pin wasm-ld "$(command -v wasm-ld)")"
+CRYSTAL_WASM_OPT_SHA256="$(verified_frontend_pin wasm-opt "$(command -v wasm-opt)")"
+WASMTIME_SHA256="$(verified_frontend_pin wasmtime "$(command -v wasmtime)")"
+NODE_SHA256="$(verified_frontend_pin node "$(command -v node)")"
+export CRYSTAL_WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256
+
+prepare_frontend_host "$STAGE"
 
 echo "→ Building native LLVM-free frontend (.build/crystal-frontend) for $HOST_TRIPLE"
 CRYSTAL_PATH="$ROOT/src" \
@@ -156,7 +59,7 @@ CRYSTAL_CONFIG_LLVM_VERSION="$LLVM_VER" \
 CRYSTAL_CONFIG_PATH="$ROOT/src" \
   ./.build/crystal build src/compiler/frontend_main.cr \
   -o .build/crystal-frontend \
-  -Dwithout_llvm --release --no-debug
+  -Dwithout_llvm --release --no-debug --threads 2 --error-on-warnings
 
 COMMON_WASM_FLAGS=(
   --target wasm32-wasi
@@ -167,6 +70,8 @@ COMMON_WASM_FLAGS=(
   -Dwithout_openssl
   -Dwithout_zlib
   --no-debug
+  --threads 2
+  --error-on-warnings
 )
 
 build_wasm_module() {
@@ -191,8 +96,7 @@ build_wasm_module() {
 OPT_LEVEL="--release"
 build_wasm_module src/compiler/frontend_main.cr .build/crystal-frontend.wasm --release
 
-SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wasm-frontend-smoke.XXXXXX")"
-trap 'rm -rf "$SMOKE_DIR"' EXIT
+SMOKE_DIR="$STAGE/smoke"
 mkdir -p "$SMOKE_DIR/work" "$SMOKE_DIR/cache"
 printf 'def add(a : Int32, b : Int32) : Int32\n  a + b\nend\n\nputs add(1, 2)\n' > "$SMOKE_DIR/work/ok.cr"
 printf 'def add(a : Int32, b : Int32) : Int32\n  a + b\nend\n\nputs add(1, "bad")\n' > "$SMOKE_DIR/work/bad.cr"
@@ -226,7 +130,9 @@ grep -q '"line":5' "$SMOKE_DIR/bad.err"
 build_wasm_module src/compiler/frontend_reactor.cr .build/crystal-frontend-reactor.wasm -Dwithout_main "$OPT_LEVEL"
 
 echo "→ Verifying WASI command and reactor modules with Node test suite"
-node --test \
+node --test --test-concurrency=1 \
+  spec/wasm32/build_bundle_spec.mjs \
+  spec/wasm32/frontend_build_spec.mjs \
   spec/wasm32/pack_assets_spec.mjs \
   spec/wasm32/crystal_wasi_fs_spec.mjs \
   spec/wasm32/frontend_reactor_spec.mjs

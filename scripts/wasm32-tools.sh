@@ -83,18 +83,32 @@ fetch() {
   local name=$1 url=$2 sha256=$3 tar_flags=$4
   shift 4
   local destination="$tools/$name"
-  if [ "$(cat "$destination/.sha256" 2>/dev/null)" = "$sha256" ]; then
+  if [ -z "${WASM32_ARCHIVE_CACHE:-}" ] && [ "$(cat "$destination/.sha256" 2>/dev/null)" = "$sha256" ]; then
     return
   fi
   rm -rf "$destination" "$destination.download"
   mkdir -p "$destination.download"
-  curl --fail --silent --show-error --location --output "$destination.download/archive" "$url"
+  # The frontend uses a private destination and a shared archive cache.
+  # Copy first, then authenticate exactly the bytes that tar will consume.
+  local cache="${WASM32_ARCHIVE_CACHE:-}"
+  if [ -n "$cache" ] && [ -f "$cache/$sha256" ]; then
+    cp "$cache/$sha256" "$destination.download/archive"
+  else
+    curl --fail --silent --show-error --location --retry 2 --output "$destination.download/archive" "$url"
+  fi
   local actual
   actual="$(sha256_of "$destination.download/archive")"
   if [ "$actual" != "$sha256" ]; then
     echo "$name: SHA-256 mismatch for $url: expected $sha256, got $actual" >&2
     rm -rf "$destination.download"
     exit 1
+  fi
+  if [ -n "$cache" ] && [ ! -e "$cache/$sha256" ]; then
+    mkdir -p "$cache"
+    local staged_archive
+    staged_archive="$(mktemp "$cache/.archive.XXXXXX")"
+    cp "$destination.download/archive" "$staged_archive"
+    mv -f "$staged_archive" "$cache/$sha256"
   fi
   mkdir -p "$destination.download/unpacked"
   tar "$tar_flags" "$destination.download/archive" -C "$destination.download/unpacked" "$@"

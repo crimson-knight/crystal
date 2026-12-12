@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repo = fileURLToPath(new URL("../..", import.meta.url));
+const helper = join(repo, "scripts/wasm_frontend_host.sh");
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "frontend build-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function run(script, env = {}) {
+    return spawnSync("bash", ["-euo", "pipefail", "-c", 'source "$HELPER"\n' + script], {
+      cwd: root, env: { ...process.env, HELPER: helper, ...env }, encoding: "utf8",
+    });
+  }
+  return { root, run };
+}
+
+test("the committed tool pins reject a replaced executable despite a valid cached marker", t => {
+  const { root, run } = fixture(t);
+  const fake = join(root, "untrusted");
+  const marker = join(root, ".sha256");
+  writeFileSync(fake, "#!/bin/sh\ntouch executed\n", { mode: 0o755 });
+  writeFileSync(marker, "3f1e1379894944531501a8ccc6b59c57f0c7a00fc136dd933f8a6b0c53515a88\n");
+  for (const tool of ["llvm-config", "agent-crystal", "wasm-ld", "wasm-opt", "wasmtime", "node"]) {
+    const result = run('frontend_platform=Darwin-arm64\nverified_frontend_pin "$TOOL" "$CANDIDATE"', {
+      TOOL: tool, CANDIDATE: fake, HOST_CRYSTAL_SHA256: digest(readFileSync(fake)),
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /SHA-256 mismatch/);
+    assert.equal(existsSync(join(root, "executed")), false);
+  }
+  const missing = run("frontend_platform=Darwin-arm64\nverified_frontend_pin wasm-opt missing");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Missing executable/);
+  const unknown = run("verified_frontend_pin unknown-tool untrusted");
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Missing or ambiguous pin/);
+});
+
+test("frontend extraction refuses corrupted archive bytes before using an old marker", t => {
+  const { root, run } = fixture(t);
+  const archive = process.platform === "darwin"
+    ? "3f1e1379894944531501a8ccc6b59c57f0c7a00fc136dd933f8a6b0c53515a88"
+    : process.arch === "arm64"
+      ? "4013cbcee8928abca015884e3f89d01804f6e1d9f40a4ea01dcdd0aba3e609f5"
+      : "e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76";
+  const tools = join(root, "tools");
+  mkdirSync(join(tools, "binaryen-release"), { recursive: true });
+  writeFileSync(join(tools, "binaryen-release", ".sha256"), archive);
+  writeFileSync(join(root, archive), "replaced");
+  const result = run('bash "$FETCH"', {
+    FETCH: join(repo, "scripts/wasm32-tools.sh"), WASM32_ARCHIVE_CACHE: root, WASM32_TOOLS_DIR: tools,
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /binaryen-release: SHA-256 mismatch/);
+});
+
+test("a newer stale compiler is replaced only by a fresh bootstrap output carrying the source stamp", t => {
+  const { root, run } = fixture(t);
+  for (const dir of [".build", "lib", "src"]) mkdirSync(join(root, dir));
+  const output = join(root, ".build/crystal");
+  const stamp = join(root, ".build/.crystal-host.stamp");
+  writeFileSync(join(root, "Makefile"), "llvm_ext:\n\t@true\ncrystal:\n\t@exit 19\n");
+  writeFileSync(join(root, "src/VERSION"), "1.22.3\n");
+  writeFileSync(join(root, "src/SOURCE_DATE_EPOCH"), "1700000000\n");
+  const source = join(root, "src/input.cr");
+  writeFileSync(source, "1\n");
+  const stale = "#!/bin/sh\ntouch stale-ran\nexit 23\n";
+  writeFileSync(output, stale, { mode: 0o755 });
+  utimesSync(output, 2000000000, 2000000000);
+  writeFileSync(stamp, "obsolete " + digest(stale));
+  const bootstrap = [
+    "#!/bin/bash", "set -eu", 'echo build >> "$ROOT/calls"',
+    '[[ "$PWD" == "$stage/host" && "$1" == build && "$3" == -o ]]',
+    'case "$TEST_MODE" in missing) exit 0 ;; wrong) CRYSTAL_CONFIG_BUILD_COMMIT=wrong ;; esac',
+    'echo "#!/bin/sh" > "$4"',
+    'echo "echo \\"Crystal 1.22.3 [$CRYSTAL_CONFIG_BUILD_COMMIT]\\"" >> "$4"',
+    'chmod +x "$4"',
+  ].join("\n");
+  writeFileSync(join(root, "bootstrap"), bootstrap, { mode: 0o755 });
+  function build(mode) {
+    return run([
+      'export ROOT="$PWD" HOST_CRYSTAL="$PWD/bootstrap" LLVM_CONFIG=/usr/bin/false NATIVE_LIB_PATH="$PWD/lib"',
+      'export stage="$(mktemp -d "$PWD/.build/scoped.XXXXXX")"',
+      'prepare_frontend_host "$stage"',
+    ].join("\n"), { TEST_MODE: mode, ACTUAL_BOOTSTRAP_SHA256: digest(bootstrap), LLVM_CONFIG_SHA256: "fixture" });
+  }
+  for (const [mode, message] of [["missing", /did not produce/], ["wrong", /stamp mismatch/]]) {
+    const failure = build(mode);
+    assert.equal(failure.status, 1, failure.stderr);
+    assert.match(failure.stderr, message);
+    assert.equal(readFileSync(output, "utf8"), stale);
+    assert.equal(readFileSync(stamp, "utf8"), "obsolete " + digest(stale));
+  }
+  const fresh = build("fresh");
+  assert.equal(fresh.status, 0, fresh.stderr);
+  const [sourceHash, binaryHash] = readFileSync(stamp, "utf8").trim().split(" ");
+  assert.match(sourceHash, /^[a-f0-9]{64}$/);
+  assert.equal(binaryHash, digest(readFileSync(output)));
+  assert.ok(readFileSync(output, "utf8").includes(sourceHash));
+  assert.equal(existsSync(join(root, "stale-ran")), false);
+  assert.match(build("missing").stdout, /Reusing verified host/);
+  writeFileSync(output, stale);
+  assert.match(build("missing").stderr, /did not produce/);
+  assert.equal(build("fresh").status, 0);
+  writeFileSync(source, "2\n");
+  assert.equal(build("fresh").status, 0);
+  assert.ok(!readFileSync(stamp, "utf8").includes(sourceHash));
+});

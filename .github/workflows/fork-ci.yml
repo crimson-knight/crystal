@@ -560,10 +560,12 @@ jobs:
       - name: Build and test the wasm32 frontend command, reactor, WASI filesystem, and asset packer
         timeout-minutes: 30
         run: |
-          WASM_LD_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-ld)" | cut -d' ' -f1)"
-          WASM_OPT_SHA256="$(sha256sum "$(readlink -f .ci/tools/bin/wasm-opt)" | cut -d' ' -f1)"
+          source scripts/wasm_frontend_host.sh
+          WASM_LD_SHA256="$(verified_frontend_pin wasm-ld .ci/tools/bin/wasm-ld)"
+          WASM_OPT_SHA256="$(verified_frontend_pin wasm-opt .ci/tools/bin/wasm-opt)"
           "$RUNNER_TEMP/in-image" '
             set -eu
+            export PATH=/mnt/.ci/tools/bin:$PATH
             llvm_cfg="$(sh src/llvm/ext/find-llvm-config.sh)"
             llvm_ver="$("$llvm_cfg" --version)"
             test -n "$llvm_ver"
@@ -582,7 +584,14 @@ jobs:
             CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
               bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --no-debug
           '
-          .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs spec/wasm32/crystal_wasi_fs_spec.mjs spec/wasm32/frontend_reactor_spec.mjs
+
+      - name: Generate the browser bundle with build_bundle.rb and run it through the WASI reactor
+        timeout-minutes: 10
+        run: |
+          .ci/tools/bin/node --test --test-concurrency=1 \
+            spec/wasm32/build_bundle_spec.mjs spec/wasm32/frontend_build_spec.mjs \
+            spec/wasm32/pack_assets_spec.mjs spec/wasm32/crystal_wasi_fs_spec.mjs \
+            spec/wasm32/frontend_reactor_spec.mjs
 
   llvm15-simd:
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
