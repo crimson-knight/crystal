@@ -199,6 +199,7 @@ env:
     scripts/choose_macos_compiler_slices.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
+    scripts/check_macos_compiler_links.sh
     scripts/check_spec_group_files_ran.sh
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
@@ -800,7 +801,14 @@ jobs:
           PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" pkg-config --modversion libssl
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
+          # The shared compiler's run path resolves to this job's pinned LLVM.
+          mkdir -p "$GITHUB_WORKSPACE/.ci/llvm"
+          ln -s "$(brew --prefix llvm@21)/lib/libLLVM.dylib" "$GITHUB_WORKSPACE/.ci/llvm/libLLVM.dylib"
+
       - *test-compiler-install
+
+      - name: Test the macOS compiler link check
+        run: scripts/test/check_macos_compiler_links_test.sh
 
       - name: Build the compiler from this branch
         run: |
@@ -814,6 +822,21 @@ jobs:
         run: |
           touch src/compiler/crystal.cr
           make crystal release=1 stats=1 FLAGS=--no-debug
+          bin/crystal --version
+
+      - name: Make the release compiler portable across macOS runners
+        run: |
+          set -euo pipefail
+          # Homebrew embeds the producer's prefix. Rewrite and sign once,
+          # before hashing, so every slice can run the same bytes.
+          llvm="$(otool -L .build/crystal | awk '$1 ~ /\/libLLVM\.dylib$/ { print $1 }')"
+          install_name_tool -change "${llvm:?missing LLVM load path}" @rpath/libLLVM.dylib \
+            -add_rpath @executable_path/../.ci/llvm .build/crystal
+          codesign --force --sign - .build/crystal
+          codesign --verify .build/crystal
+          links="$(otool -L .build/crystal)"
+          echo "$links"
+          scripts/check_macos_compiler_links.sh <<< "$links"
           bin/crystal --version
 
       - name: Publish the compiler SHA-256
@@ -866,6 +889,7 @@ jobs:
           make llvm_ext
           scripts/install_fork_compiler.sh
           make -q .build/crystal
+          echo "$EXPECTED_SHA256  .build/crystal" | shasum -a 256 -c -
           bin/crystal --version
 
       - name: Standard library specs
