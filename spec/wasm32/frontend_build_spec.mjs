@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -64,7 +64,8 @@ test("frontend extraction refuses corrupted archive bytes before using an old ma
 
 test("a newer stale compiler is replaced only by a fresh bootstrap output carrying the source stamp", t => {
   const { root, run } = fixture(t);
-  for (const dir of [".build", "lib", "src"]) mkdirSync(join(root, dir));
+  for (const dir of [".build", "bin", "lib", "src"]) mkdirSync(join(root, dir));
+  copyFileSync(join(repo, "bin/crystal"), join(root, "bin/crystal"));
   const output = join(root, ".build/crystal");
   const stamp = join(root, ".build/.crystal-host.stamp");
   writeFileSync(join(root, "Makefile"), "llvm_ext:\n\t@true\ncrystal:\n\t@exit 19\n");

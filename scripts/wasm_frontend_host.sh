@@ -48,7 +48,7 @@ def include(path, label):
         with open(path, "rb") as source:
             digest.update(hashlib.sha256(source.read()).digest())
 
-for path in ["Makefile", *sys.argv[3:]]:
+for path in ["Makefile", "bin/crystal", *sys.argv[3:]]:
     include(path, os.path.basename(path))
 for root in ["src", "lib"]:
     for directory, dirs, files in os.walk(root):
@@ -62,8 +62,8 @@ PY
 }
 
 # A cached compiler has to match both the build inputs and its stamped bytes.
-# A miss builds directly with the approved bootstrap in a fresh tree. The
-# repository wrapper could otherwise prefer the stale compiler under .build.
+# A miss runs the wrapper in a fresh tree with only the approved bootstrap
+# available. The original checkout may already have an unrelated .build/crystal.
 prepare_frontend_host() {
   local stage="$1" output="$ROOT/.build/crystal" stamp="$ROOT/.build/.crystal-host.stamp"
   local version
@@ -77,7 +77,8 @@ prepare_frontend_host() {
   fi
 
   echo "→ Building host with $HOST_CRYSTAL for $SOURCE_TREE_STAMP"
-  mkdir "$stage/host"
+  mkdir -p "$stage/host/bin" "$stage/host/spec"
+  cp bin/crystal "$stage/host/bin/"
   cp -R Makefile lib src "$stage/host/"
   (
     cd "$stage/host"
@@ -86,7 +87,7 @@ prepare_frontend_host() {
     export CRYSTAL_CONFIG_BUILD_COMMIT="$SOURCE_TREE_STAMP" CRYSTAL_CACHE_DIR="$stage/cache"
     export SOURCE_DATE_EPOCH="$(cat src/SOURCE_DATE_EPOCH)"
     make -B llvm_ext LLVM_CONFIG="$LLVM_CONFIG" CRYSTAL="$HOST_CRYSTAL"
-    "$HOST_CRYSTAL" build src/compiler/crystal.cr -o "$stage/crystal" \
+    CRYSTAL="$HOST_CRYSTAL" ./bin/crystal build src/compiler/crystal.cr -o "$stage/crystal" \
       -Dstrict_multi_assign -Dpreview_overload_order -Dwithout_libxml2 \
       -Dwithout_openssl -Dwithout_zlib --threads 2 --no-debug --error-on-warnings
   )
