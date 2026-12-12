@@ -71,6 +71,32 @@ describe "crystal build --prebuilt-std" do
       explicit.error.should_not contain("kept utf8")
       expect_std_program(root, "explicit")
 
+      # A real replacement still calls the original implementation. The
+      # executable must return the replacement's value even on a valid input.
+      replacement = program + <<-CRYSTAL
+        module Crystal::Mica::Core::UTF8
+          def self.first_invalid_offset(bytes : Bytes) : Int32?
+            previous_def || 42
+          end
+        end
+        CRYSTAL
+      replaced = std_build(root, "replacement", replacement, options)
+      replaced.status.success?.should be_true, replaced.error
+      replaced.error.should contain("utf8 reopened or overridden")
+      replaced.error.should_not contain("kept utf8")
+      output = capture_result_within([File.join(root, "replacement", "program"), "abc"])
+      output.status.success?.should be_true
+      output.output.should contain("42\n")
+
+      # Requiring HTTP changes the program type table and the constants
+      # reachable from it. Its dead constant expressions cannot be allowed
+      # to pollute the validation unit's hash.
+      wider = "require \"http/server\"\n" + program + "puts HTTP::Server.name\n"
+      larger = std_build(root, "wider", wider, options)
+      larger.status.success?.should be_true, larger.error
+      larger.error.should contain("prebuilt std: kept utf8")
+      expect_std_program(root, "wider")
+
       {"missing" => ["--prebuilt-std", bundle], "wrong" => ["--prebuilt-std", bundle, "--prebuilt-std-sha256", "0" * 64]}.each do |label, flags|
         rebuilt = std_build(root, label, program, flags)
         rebuilt.status.success?.should be_true, rebuilt.error
