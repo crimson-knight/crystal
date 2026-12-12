@@ -1,7 +1,9 @@
 require "../../spec_helper"
+require "socket"
 require "../../../../src/crystal/vendor/beryl"
 
 private alias TLS = Crystal::Beryl::TLS
+private alias P256 = Crystal::Beryl::Crypto::V1::P256
 private alias P384 = Crystal::Beryl::Crypto::V1::P384
 
 private class CustomWebVerifier < TLS::WebPkiVerifier
@@ -85,6 +87,54 @@ describe TLS::CertificateVerifier do
 end
 
 describe TLS::Socket do
+  describe "#io" do
+    it "returns the wrapped IO itself" do
+      io = IO::Memory.new
+      socket = TLS::Socket::Server.new(io, TLS::Context::Server.new, accept: false)
+      begin
+        socket.io.should be(io)
+      ensure
+        socket.close
+      end
+    end
+
+    context "at the boundary before the first TLS record" do
+      it "exposes the original TCP transport for deadlines before accepting a handshake" do
+        TCPServer.open("127.0.0.1", 0) do |listener|
+          TCPSocket.open("127.0.0.1", listener.local_address.port) do
+            listener.accept do |tcp|
+              tcp.read_timeout = 2.seconds
+              socket = TLS::Socket::Server.new(tcp, TLS::Context::Server.new, accept: false)
+              begin
+                transport = socket.io
+                transport.should be(tcp)
+                fail "expected a TCP transport" unless transport.is_a?(TCPSocket)
+                transport.read_timeout = 30.seconds
+                tcp.read_timeout.should eq 30.seconds
+                socket.read_timeout.should eq 30.seconds
+                socket.@outcome.should be_nil
+              ensure
+                socket.close
+              end
+            end
+          end
+        end
+      end
+    end
+
+    context "just past the boundary of the socket lifetime" do
+      it "continues to return the same transport after closing it with sync_close" do
+        io = IO::Memory.new
+        socket = TLS::Socket::Server.new(io, TLS::Context::Server.new, sync_close: true, accept: false)
+        socket.close
+        socket.io.should be(io)
+        socket.io.closed?.should be_true
+        error = expect_raises(IO::Error) { socket.io.read_byte }
+        error.message.should eq "Closed stream"
+      end
+    end
+  end
+
   it "logs up to 253 bytes of the server name and cuts longer names at a UTF-8 boundary" do
     limit = "a" * 253
     TLS::Socket.server_name_for_log("").should eq ""
@@ -92,6 +142,60 @@ describe TLS::Socket do
     TLS::Socket.server_name_for_log(limit + "b").should eq limit + "..."
     prefix = "a" * 252
     TLS::Socket.server_name_for_log(prefix + "é").should eq prefix + "..."
+  end
+end
+
+describe TLS::Secp256r1Exchange do
+  describe "#shared_secret" do
+    # SEC 2 section 2.4.2, scalar one and the uncompressed generator G.
+    scalar = Bytes.new(32)
+    scalar[31] = 1_u8
+    generator_x = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    generator_y = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    share = "04#{generator_x}#{generator_y}".hexbytes
+
+    it "sends G and agrees on the x coordinate of the peer's 65-byte point 2G" do
+      exchange = TLS::Secp256r1Exchange.new(P256::PrivateKey.new(scalar))
+      exchange.public_key_bytes.should eq share
+      peer_x = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
+      peer_y = "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
+      exchange.shared_secret("04#{peer_x}#{peer_y}".hexbytes).should eq peer_x.hexbytes
+    end
+
+    context "at the boundary of the required 65-byte encoding" do
+      it "accepts the uncompressed generator" do
+        exchange = TLS::Secp256r1Exchange.new(P256::PrivateKey.new(scalar))
+        exchange.shared_secret(share).should eq generator_x.hexbytes
+      end
+    end
+
+    context "just past the boundary of a valid uncompressed point" do
+      wrong_prefix = share.dup
+      wrong_prefix[0] = 2_u8
+      {
+        "a missing share"                  => Bytes.empty,
+        "a 64-byte share"                  => share[0, 64],
+        "a 66-byte share"                  => share + Bytes[0],
+        "a compressed tag on a full share" => wrong_prefix,
+        "the SEC 1 point at infinity"      => Bytes[0],
+      }.each do |description, invalid|
+        it "refuses #{description}" do
+          exchange = TLS::Secp256r1Exchange.new(P256::PrivateKey.new(scalar))
+          error = expect_raises(TLS::Error) { exchange.shared_secret(invalid) }
+          error.alert_description.should eq TLS::AlertDescription::IllegalParameter
+          error.message.should eq "a secp256r1 share that is not an uncompressed point of 65 bytes"
+        end
+      end
+
+      it "refuses the correctly framed off-curve point (0, 0)" do
+        exchange = TLS::Secp256r1Exchange.new(P256::PrivateKey.new(scalar))
+        point = Bytes.new(65)
+        point[0] = 4_u8
+        error = expect_raises(TLS::Error) { exchange.shared_secret(point) }
+        error.alert_description.should eq TLS::AlertDescription::IllegalParameter
+        error.message.should eq "a secp256r1 share off the curve: the bytes do not encode a P-256 public key"
+      end
+    end
   end
 end
 

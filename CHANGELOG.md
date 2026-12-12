@@ -31,7 +31,14 @@
   classical group. ALPN setters now reject empty names and names over
   255 bytes at configuration time. Verifier subclasses that previously
   inherited a trust-anchor declaration must now explicitly declare it
-  for the CNSA 2.0 profile. See the [fork integration guide](doc/http_tls_opt_in.md#beryl-0212-in-the-fork).
+  for the CNSA 2.0 profile. Malformed P-256 share diagnostics now include
+  the required length of 65 bytes. The alert remains `illegal_parameter`.
+  `TLS::Socket#io` exposes the underlying transport even before acceptance.
+  Tests can now supply `instant_source` for the chain verification budget
+  and `now_unix_milliseconds` for server ticket issuance and resumption.
+  CBC size calculations now raise `ArgumentError` for invalid counts and
+  `MessageTooLong` for output exceeding the slice size limit.
+  See the [fork integration guide](doc/http_tls_opt_in.md#beryl-0212-in-the-fork).
 
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch
