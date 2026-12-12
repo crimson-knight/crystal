@@ -195,7 +195,11 @@ describe Crystal::PrebuiltStd::Dependencies do
       it "permits a digest implementation in its original source" do
         name = "*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress_with_portable_code<Slice(UInt8)>:Nil"
         location = Crystal::Location.new("/std/crystal/vendor/beryl/crypto/compatibility/secure_hash_algorithm_1.cr", 1, 1)
-        StdBundle::Dependencies.new("/std/").label_for(name, location).should eq("sha1")
+        analysis = StdBundle::Dependencies.new("/std/")
+        analysis.label_for(name, location).should eq("sha1")
+        analysis.label_for(name.sub("@", "~at~"), location).should eq("sha1")
+        analysis.label_for(name.sub("@", "~at"), location).should be_nil
+        analysis.label_for(name.sub("@", ""), location).should be_nil
       end
     end
 

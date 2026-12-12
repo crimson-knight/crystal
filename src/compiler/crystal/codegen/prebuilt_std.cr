@@ -184,6 +184,11 @@ module Crystal
         end
       end
 
+      # Def#mangled_name uses the ELF escape on Linux so the linker sees
+      # one ordinary symbol instead of a versioned symbol.
+      SHA1_PREFIX     = "*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress_with_portable_code<"
+      ELF_SHA1_PREFIX = SHA1_PREFIX.gsub('@', Crystal::ELF_AT_SIGN_ESCAPE)
+
       def label_for(mangled : String, location : Location?) : String?
         # The source and receiver both have to match. Generic extensions,
         # the app's own specializations and synthetic helpers stay local.
@@ -192,7 +197,7 @@ module Crystal
           if mangled.matches?(/\A\*Crystal::Mica::Core::UTF8::(valid_from\?|valid_in_two_streams\?|finish_stream\?)</)
             "utf8"
           end
-        elsif mangled.starts_with?("*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress_with_portable_code<")
+        elsif mangled.starts_with?(SHA1_PREFIX) || mangled.starts_with?(ELF_SHA1_PREFIX)
           return unless location.try(&.original_filename) == "#{@prefix}crystal/vendor/beryl/crypto/compatibility/secure_hash_algorithm_1.cr"
           "sha1"
         end
