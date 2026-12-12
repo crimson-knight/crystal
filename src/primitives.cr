@@ -26,30 +26,9 @@ class Object
   @[Primitive(:class)]
   def class
   end
-
-  # :nodoc:
-  @[Primitive(:object_crystal_type_id)]
-  def crystal_type_id : Int32
-  end
 end
 
 class Reference
-  # Returns a `UInt64` that uniquely identifies this object.
-  #
-  # The returned value is the memory address of this object.
-  #
-  # ```
-  # string = "hello"
-  # string.object_id # => 4460249568
-  #
-  # pointer = Pointer(String).new(string.object_id)
-  # string2 = pointer.as(String)
-  # string2.object_id == string.object_id # => true
-  # ```
-  @[Primitive(:object_id)]
-  def object_id : UInt64
-  end
-
   # Performs basic initialization so that the given *address* is ready for use
   # as an object's instance data. Returns *address* cast to `self`'s type.
   #
@@ -151,13 +130,6 @@ struct Struct
   {% end %}
 end
 
-class Class
-  # :nodoc:
-  @[Primitive(:class_crystal_instance_type_id)]
-  def crystal_instance_type_id : Int32
-  end
-end
-
 struct Bool
   # Returns `true` if `self` is equal to *other*.
   @[Primitive(:binary)]
@@ -233,6 +205,47 @@ struct Symbol
 end
 
 struct Pointer(T)
+  # The primitive diagnoses a missing element type on the receiver.
+  # Resolving T in a return annotation would fail before that diagnostic.
+
+  # Allocates `size * sizeof(T)` bytes from the system's heap initialized
+  # to zero and returns a pointer to the first byte from that memory.
+  # The memory is allocated by the `GC`, so when there are
+  # no pointers to this memory, it will be automatically freed.
+  #
+  # ```
+  # # Allocate memory for an Int32: 4 bytes
+  # ptr = Pointer(Int32).malloc(1_u64)
+  # ptr.value # => 0
+  #
+  # # Allocate memory for 10 Int32: 40 bytes
+  # ptr = Pointer(Int32).malloc(10_u64)
+  # ptr[0] # => 0
+  # # ...
+  # ptr[9] # => 0
+  # ```
+  #
+  # The implementation uses `GC.malloc` if the compiler is aware that the
+  # allocated type contains inner address pointers. See
+  # `Crystal::Macros::TypeNode#has_inner_pointers?` for details.
+  #
+  # To override this implicit behavior, `GC.malloc` and `GC.malloc_atomic`
+  # can be used directly instead.
+  @[Primitive(:pointer_malloc)]
+  def self.malloc(size : UInt64)
+  end
+
+  # Returns a pointer that points to the given memory address.
+  # This doesn't allocate memory.
+  #
+  # ```
+  # ptr = Pointer(Int32).new(5678_u64)
+  # ptr.address # => 5678
+  # ```
+  @[Primitive(:pointer_new)]
+  def self.new(address : UInt64)
+  end
+
   # Sets the value pointed by this pointer.
   #
   # ```
@@ -462,3 +475,4 @@ end
 {% end %}
 
 require "./primitives/pointer"
+require "./primitives/identity"

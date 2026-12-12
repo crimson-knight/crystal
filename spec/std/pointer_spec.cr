@@ -397,7 +397,8 @@ describe "Pointer" do
     p1.value.should eq(10)
 
     reset p1, p2
-    p1.copy_to(p2, 1)
+    copied : Pointer(Int32 | String) = p1.copy_to(p2, 1)
+    copied.should eq(p2)
     p2.value.should eq(10)
 
     # p2.copy_to(p1, 10) # invalid
@@ -411,7 +412,8 @@ describe "Pointer" do
     p1.value.should eq(10)
 
     reset p1, p2
-    p1.move_to(p2, 1)
+    moved : Pointer(Int32 | String) = p1.move_to(p2, 1)
+    moved.should eq(p2)
     p2.value.should eq(10)
 
     # p2.move_to(p1, 10) # invalid

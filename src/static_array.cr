@@ -72,15 +72,6 @@ struct StaticArray(T, N)
     array
   end
 
-  # Creates a new static array filled with the given value.
-  #
-  # ```
-  # StaticArray(Int32, 3).new(42) # => StaticArray[42, 42, 42]
-  # ```
-  def self.new(value : T)
-    new { value }
-  end
-
   # Disallow creating an uninitialized StaticArray with new.
   # If this is desired, one can use `array = uninitialized ...`
   # which makes it clear that it's unsafe.
@@ -120,7 +111,7 @@ struct StaticArray(T, N)
   end
 
   @[AlwaysInline]
-  def unsafe_put(index : Int, value : T)
+  def unsafe_put(index : Int, value : T) : T
     to_unsafe[index] = value
   end
 

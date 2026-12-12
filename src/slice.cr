@@ -55,43 +55,6 @@ struct Slice(T)
   # Returns `true` if this slice cannot be written to.
   getter? read_only : Bool
 
-  # Creates a slice to the given *pointer*, bounded by the given *size*. This
-  # method does not allocate heap memory.
-  #
-  # ```
-  # ptr = Pointer.malloc(9) { |i| ('a'.ord + i).to_u8 }
-  #
-  # slice = Slice.new(ptr, 3)
-  # slice.size # => 3
-  # slice      # => Bytes[97, 98, 99]
-  #
-  # String.new(slice) # => "abc"
-  # ```
-  def initialize(@pointer : Pointer(T), size : Int, *, @read_only = false)
-    @size = size.to_i32
-  end
-
-  # Allocates `size * sizeof(T)` bytes of heap memory initialized to zero
-  # and returns a slice pointing to that memory.
-  #
-  # The memory is allocated by the `GC`, so when there are
-  # no pointers to this memory, it will be automatically freed.
-  #
-  # Only works for primitive integers and floats (`UInt8`, `Int32`, `Float64`, etc.)
-  #
-  # ```
-  # slice = Slice(UInt8).new(3)
-  # slice # => Bytes[0, 0, 0]
-  # ```
-  def self.new(size : Int, *, read_only = false)
-    {% unless Number::Primitive.union_types.includes?(T) %}
-      {% raise "Can only use primitive integers and floats with Slice.new(size), not #{T}" %}
-    {% end %}
-
-    pointer = Pointer(T).malloc(size)
-    new(pointer, size, read_only: read_only)
-  end
-
   # Allocates `size * sizeof(T)` bytes of heap memory initialized to the value
   # returned by the block (which is invoked once with each index in the range `0...size`)
   # and returns a slice pointing to that memory.
@@ -105,21 +68,6 @@ struct Slice(T)
   # ```
   def self.new(size : Int, *, read_only = false, &)
     pointer = Pointer.malloc(size) { |i| yield i }
-    new(pointer, size, read_only: read_only)
-  end
-
-  # Allocates `size * sizeof(T)` bytes of heap memory initialized to *value*
-  # and returns a slice pointing to that memory.
-  #
-  # The memory is allocated by the `GC`, so when there are
-  # no pointers to this memory, it will be automatically freed.
-  #
-  # ```
-  # slice = Slice.new(3, 10)
-  # slice # => Slice[10, 10, 10]
-  # ```
-  def self.new(size : Int, value : T, *, read_only = false)
-    pointer = Pointer(T).malloc(size, value)
     new(pointer, size, read_only: read_only)
   end
 
@@ -144,31 +92,6 @@ struct Slice(T)
     copy = self.class.new(pointer, size)
     copy.copy_from(self)
     copy
-  end
-
-  # Creates an empty slice.
-  #
-  # ```
-  # slice = Slice(UInt8).empty
-  # slice.size # => 0
-  # ```
-  def self.empty : self
-    new(Pointer(T).null, 0)
-  end
-
-  # Returns a new slice that is *offset* elements apart from this slice.
-  #
-  # ```
-  # slice = Slice.new(5) { |i| i + 10 }
-  # slice # => Slice[10, 11, 12, 13, 14]
-  #
-  # slice2 = slice + 2
-  # slice2 # => Slice[12, 13, 14]
-  # ```
-  def +(offset : Int) : Slice(T)
-    check_size(offset)
-
-    Slice.new(@pointer + offset, @size - offset, read_only: @read_only)
   end
 
   # Returns a new slice that has `self`'s elements followed by *other*'s
@@ -206,13 +129,6 @@ struct Slice(T)
     Slice.new(buf, total_size)
   end
 
-  # Returns the additive identity of this type.
-  #
-  # This is an empty slice.
-  def self.additive_identity : self
-    self.new(0)
-  end
-
   # :inherit:
   #
   # Raises if this slice is read-only.
@@ -222,113 +138,8 @@ struct Slice(T)
     super
   end
 
-  # Returns a new slice that starts at *start* elements from this slice's start,
-  # and of exactly *count* size.
-  #
-  # Negative *start* is added to `#size`, thus it's treated as index counting
-  # from the end of the array, `-1` designating the last element.
-  #
-  # Raises `ArgumentError` if *count* is negative.
-  # Returns `nil` if the new slice falls outside this slice.
-  #
-  # ```
-  # slice = Slice.new(5) { |i| i + 10 }
-  # slice # => Slice[10, 11, 12, 13, 14]
-  #
-  # slice[1, 3]?   # => Slice[11, 12, 13]
-  # slice[1, 33]?  # => nil
-  # slice[-3, 2]?  # => Slice[12, 13]
-  # slice[-3, 10]? # => nil
-  # ```
-  def []?(start : Int, count : Int) : Slice(T)?
-    # we skip the calculated count because the subslice must contain exactly
-    # *count* elements
-    start, _ = Indexable.normalize_start_and_count(start, count, size) { return }
-    return unless count <= @size - start
-
-    Slice.new(@pointer + start, count, read_only: @read_only)
-  end
-
-  # Returns a new slice that starts at *start* elements from this slice's start,
-  # and of exactly *count* size.
-  #
-  # Negative *start* is added to `#size`, thus it's treated as index counting
-  # from the end of the array, `-1` designating the last element.
-  #
-  # Raises `ArgumentError` if *count* is negative.
-  # Raises `IndexError` if the new slice falls outside this slice.
-  #
-  # ```
-  # slice = Slice.new(5) { |i| i + 10 }
-  # slice # => Slice[10, 11, 12, 13, 14]
-  #
-  # slice[1, 3]   # => Slice[11, 12, 13]
-  # slice[1, 33]  # raises IndexError
-  # slice[-3, 2]  # => Slice[12, 13]
-  # slice[-3, 10] # raises IndexError
-  # ```
-  def [](start : Int, count : Int) : Slice(T)
-    self[start, count]? || raise IndexError.new
-  end
-
-  # Returns a new slice with the elements in the given range.
-  #
-  # Negative indices count backward from the end of the slice (`-1` is the last
-  # element). Additionally, an empty slice is returned when the starting index
-  # for an element range is at the end of the slice.
-  #
-  # Returns `nil` if the new slice falls outside this slice.
-  #
-  # ```
-  # slice = Slice.new(5) { |i| i + 10 }
-  # slice # => Slice[10, 11, 12, 13, 14]
-  #
-  # slice[1..3]?  # => Slice[11, 12, 13]
-  # slice[1..33]? # => nil
-  # ```
-  def []?(range : Range)
-    start, count = Indexable.range_to_index_and_count(range, size) || return nil
-    self[start, count]?
-  end
-
-  # Returns a new slice with the elements in the given range.
-  #
-  # The first element in the returned slice is `self[range.begin]` followed
-  # by the next elements up to index `range.end` (or `self[range.end - 1]` if
-  # the range is exclusive).
-  # If there are fewer elements in `self`, the returned slice is shorter than
-  # `range.size`.
-  #
-  # ```
-  # a = Slice["a", "b", "c", "d", "e"]
-  # a[1..3] # => Slice["b", "c", "d"]
-  # ```
-  #
-  # Negative indices count backward from the end of the slice (`-1` is the last
-  # element). Additionally, an empty slice is returned when the starting index
-  # for an element range is at the end of the slice.
-  #
-  # Raises `IndexError` if the new slice falls outside this slice.
-  #
-  # ```
-  # slice = Slice.new(5) { |i| i + 10 }
-  # slice # => Slice[10, 11, 12, 13, 14]
-  #
-  # slice[1..3]  # => Slice[11, 12, 13]
-  # slice[1..33] # raises IndexError
-  # ```
-  def [](range : Range) : Slice(T)
-    start, count = Indexable.range_to_index_and_count(range, size) || raise IndexError.new
-    self[start, count]
-  end
-
   @[AlwaysInline]
-  def unsafe_fetch(index : Int) : T
-    @pointer[index]
-  end
-
-  @[AlwaysInline]
-  def unsafe_put(index : Int, value : T)
+  def unsafe_put(index : Int, value : T) : T
     @pointer[index] = value
   end
 
@@ -338,70 +149,6 @@ struct Slice(T)
   def update(index : Int, & : T -> _) : T
     check_writable
     super { |elem| yield elem }
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def swap(index0 : Int, index1 : Int) : self
-    check_writable
-    super
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def reverse! : self
-    check_writable
-    super
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def shuffle!(random : Random? = nil) : self
-    check_writable
-    super
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def rotate!(n : Int = 1) : self
-    check_writable
-
-    return self if size == 0
-    n %= size
-
-    if n == 0
-    elsif n == 1
-      tmp = self[0]
-      @pointer.move_from(@pointer + n, size - n)
-      self[-1] = tmp
-    elsif n == (size - 1)
-      tmp = self[-1]
-      (@pointer + size - n).move_from(@pointer, n)
-      self[0] = tmp
-    elsif n <= SMALL_SLICE_SIZE
-      tmp_buffer = uninitialized T[SMALL_SLICE_SIZE]
-      tmp_buffer.to_unsafe.copy_from(@pointer, n)
-      @pointer.move_from(@pointer + n, size - n)
-      (@pointer + size - n).copy_from(tmp_buffer.to_unsafe, n)
-    elsif size - n <= SMALL_SLICE_SIZE
-      tmp_buffer = uninitialized T[SMALL_SLICE_SIZE]
-      tmp_buffer.to_unsafe.copy_from(@pointer + n, size - n)
-      (@pointer + size - n).move_from(@pointer, n)
-      @pointer.copy_from(tmp_buffer.to_unsafe, size - n)
-    elsif n <= size // 2
-      tmp = self[...n].dup
-      @pointer.move_from(@pointer + n, size - n)
-      (@pointer + size - n).copy_from(tmp.to_unsafe, n)
-    else
-      tmp = self[n..].dup
-      (@pointer + size - n).move_from(@pointer, n)
-      @pointer.copy_from(tmp.to_unsafe, size - n)
-    end
-    self
   end
 
   private SMALL_SLICE_SIZE = 16 # same as Array::SMALL_ARRAY_SIZE
@@ -443,35 +190,6 @@ struct Slice(T)
   # :inherit:
   #
   # Raises if this slice is read-only.
-  def fill(value : T) : self
-    check_writable
-
-    to_unsafe.fill(size, value)
-
-    self
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def fill(value : T, start : Int, count : Int) : self
-    # since `#[]` requires exactly *count* elements but we allow fewer here, we
-    # must normalize the indices beforehand
-    start, count = normalize_start_and_count(start, count)
-    self[start, count].fill(value)
-    self
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
-  def fill(value : T, range : Range) : self
-    fill(value, *Indexable.range_to_index_and_count(range, size) || raise IndexError.new)
-  end
-
-  # :inherit:
-  #
-  # Raises if this slice is read-only.
   def fill(*, offset : Int = 0, & : Int32 -> T) : self
     check_writable
     super { |i| yield i }
@@ -491,88 +209,6 @@ struct Slice(T)
   def fill(range : Range, & : Int32 -> T) : self
     check_writable
     super(range) { |i| yield i }
-  end
-
-  def copy_from(source : Pointer(T), count) : Nil
-    check_writable
-    check_size(count)
-
-    @pointer.copy_from(source, count)
-  end
-
-  def copy_to(target : Pointer(T), count) : Nil
-    check_size(count)
-
-    @pointer.copy_to(target, count)
-  end
-
-  # Copies the contents of this slice into *target*.
-  #
-  # Raises `IndexError` if the destination slice cannot fit the data being transferred
-  # e.g. `dest.size < self.size`.
-  #
-  # ```
-  # src = Slice['a', 'a', 'a']
-  # dst = Slice['b', 'b', 'b', 'b', 'b']
-  # src.copy_to dst
-  # dst             # => Slice['a', 'a', 'a', 'b', 'b']
-  # dst.copy_to src # raises IndexError
-  # ```
-  def copy_to(target : self) : Nil
-    target.check_writable
-    raise IndexError.new if target.size < size
-
-    @pointer.copy_to(target.to_unsafe, size)
-  end
-
-  # Copies the contents of *source* into this slice.
-  #
-  # Raises `IndexError` if the destination slice cannot fit the data being transferred.
-  @[AlwaysInline]
-  def copy_from(source : self) : Nil
-    source.copy_to(self)
-  end
-
-  def move_from(source : Pointer(T), count) : Nil
-    check_writable
-    check_size(count)
-
-    @pointer.move_from(source, count)
-  end
-
-  def move_to(target : Pointer(T), count) : Nil
-    @pointer.move_to(target, count)
-  end
-
-  # Moves the contents of this slice into *target*. *target* and `self` may
-  # overlap; the copy is always done in a non-destructive manner.
-  #
-  # Raises `IndexError` if the destination slice cannot fit the data being transferred
-  # e.g. `dest.size < self.size`.
-  #
-  # ```
-  # src = Slice['a', 'a', 'a']
-  # dst = Slice['b', 'b', 'b', 'b', 'b']
-  # src.move_to dst
-  # dst             # => Slice['a', 'a', 'a', 'b', 'b']
-  # dst.move_to src # raises IndexError
-  # ```
-  #
-  # See also: `Pointer#move_to`.
-  def move_to(target : self) : Nil
-    target.check_writable
-    raise IndexError.new if target.size < size
-
-    @pointer.move_to(target.to_unsafe, size)
-  end
-
-  # Moves the contents of *source* into this slice. *source* and `self` may
-  # overlap; the copy is always done in a non-destructive manner.
-  #
-  # Raises `IndexError` if the destination slice cannot fit the data being transferred.
-  @[AlwaysInline]
-  def move_from(source : self) : Nil
-    source.move_to(self)
   end
 
   def inspect(io : IO) : Nil
@@ -795,10 +431,6 @@ struct Slice(T)
     ((c < 10 ? 48_u8 : 87_u8) + c)
   end
 
-  def bytesize : Int32
-    sizeof(T) * size
-  end
-
   # Combined comparison operator.
   #
   # Returns a negative number, `0`, or a positive number depending on
@@ -858,25 +490,6 @@ struct Slice(T)
     {% end %}
   end
 
-  # Returns `true` if `self` and *other* point to the same memory, i.e. pointer
-  # and size are identical.
-  #
-  # ```
-  # slice = Slice[1, 2, 3]
-  # slice.same?(slice)           # => true
-  # slice == Slice[1, 2, 3]      # => false
-  # slice.same?(slice + 1)       # => false
-  # (slice + 1).same?(slice + 1) # => true
-  # slice.same?(slice[0, 2])     # => false
-  # ```
-  def same?(other : self) : Bool
-    to_unsafe == other.to_unsafe && size == other.size
-  end
-
-  def to_slice : self
-    self
-  end
-
   def to_s(io : IO) : Nil
     if T == UInt8
       io << "Bytes["
@@ -893,55 +506,6 @@ struct Slice(T)
   def pretty_print(pp) : Nil
     prefix = T == UInt8 ? "Bytes[" : "Slice["
     pp.list(prefix, self, "]")
-  end
-
-  def to_a
-    Array(T).build(@size) do |pointer|
-      pointer.copy_from(@pointer, @size)
-      @size
-    end
-  end
-
-  # Returns this slice's pointer.
-  #
-  # ```
-  # slice = Slice.new(3, 10)
-  # slice.to_unsafe[0] # => 10
-  # ```
-  def to_unsafe : Pointer(T)
-    @pointer
-  end
-
-  # Returns a new instance with all elements sorted based on the return value of
-  # their comparison method `T#<=>` (see `Comparable#<=>`), using a stable sort algorithm.
-  #
-  # ```
-  # a = Slice[3, 1, 2]
-  # a.sort # => Slice[1, 2, 3]
-  # a      # => Slice[3, 1, 2]
-  # ```
-  #
-  # See `#sort!` for details on the sorting mechanism.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def sort : self
-    dup.sort!
-  end
-
-  # Returns a new instance with all elements sorted based on the return value of
-  # their comparison method `T#<=>` (see `Comparable#<=>`), using an unstable sort algorithm.
-  #
-  # ```
-  # a = Slice[3, 1, 2]
-  # a.unstable_sort # => Slice[1, 2, 3]
-  # a               # => Slice[3, 1, 2]
-  # ```
-  #
-  # See `Indexable::Mutable#unstable_sort!` for details on the sorting mechanism.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def unstable_sort : self
-    dup.unstable_sort!
   end
 
   # Returns a new instance with all elements sorted based on the comparator in the
@@ -988,76 +552,6 @@ struct Slice(T)
     dup.unstable_sort!(&block)
   end
 
-  # Sorts all elements in `self` based on the return value of the comparison
-  # method `T#<=>` (see `Comparable#<=>`), using a stable sort algorithm.
-  #
-  # ```
-  # slice = Slice[3, 1, 2]
-  # slice.sort!
-  # slice # => Slice[1, 2, 3]
-  # ```
-  #
-  # This sort operation modifies `self`. See `#sort` for a non-modifying option
-  # that allocates a new instance.
-  #
-  # The sort mechanism is implemented as [*merge sort*](https://en.wikipedia.org/wiki/Merge_sort).
-  # It is stable, which is typically a good default.
-  #
-  # Stability means that two elements which compare equal (i.e. `a <=> b == 0`)
-  # keep their original relation. Stable sort guarantees that `[a, b].sort!`
-  # always results in `[a, b]` (given they compare equal). With unstable sort,
-  # the result could also be `[b, a]`.
-  #
-  # If stability is expendable, `#unstable_sort!` provides a performance
-  # advantage over stable sort. As an optimization, if `T` is any primitive
-  # integer type, `Char`, any enum type, any `Pointer` instance, `Symbol`, or
-  # `Time::Span`, then an unstable sort is automatically used.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def sort! : self
-    # If two values `x, y : T` have the same binary representation whenever they
-    # compare equal, i.e. `x <=> y == 0` implies
-    # `pointerof(x).memcmp(pointerof(y), 1) == 0`, then swapping the two values
-    # is a no-op and therefore a stable sort isn't required
-    {% if T.union_types.size == 1 && (T <= Int::Primitive || T <= Char || T <= Enum || T <= Pointer || T <= Symbol || T <= Time::Span) %}
-      unstable_sort!
-    {% else %}
-      Slice.merge_sort!(self)
-
-      self
-    {% end %}
-  end
-
-  # Sorts all elements in `self` based on the return value of the comparison
-  # method `T#<=>` (see `Comparable#<=>`), using an unstable sort algorithm..
-  #
-  # ```
-  # slice = Slice[3, 1, 2]
-  # slice.unstable_sort!
-  # slice # => Slice[1, 2, 3]
-  # ```
-  #
-  # This sort operation modifies `self`. See `#unstable_sort` for a non-modifying
-  # option that allocates a new instance.
-  #
-  # The sort mechanism is implemented as [*introsort*](https://en.wikipedia.org/wiki/Introsort).
-  # It does not guarantee stability between equally comparing elements.
-  # This offers higher performance but may be unexpected in some situations.
-  #
-  # Stability means that two elements which compare equal (i.e. `a <=> b == 0`)
-  # keep their original relation. Stable sort guarantees that `[a, b].sort!`
-  # always results in `[a, b]` (given they compare equal). With unstable sort,
-  # the result could also be `[b, a]`.
-  #
-  # If stability is necessary, use  `#sort!` instead.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def unstable_sort! : self
-    Slice.intro_sort!(to_unsafe, size)
-
-    self
-  end
-
   # Sorts all elements in `self` based on the comparator in the given block, using
   # a stable sort algorithm.
   #
@@ -1096,7 +590,7 @@ struct Slice(T)
       {% raise "Expected block to return Int32 or Nil, not #{U}.\nThe block is supposed to be a custom comparison operation, compatible with `Comparable#<=>`.\nDid you mean to use `#sort_by!`?" %}
     {% end %}
 
-    Slice.merge_sort!(self, block)
+    Slice(T).merge_sort!(self, block)
 
     self
   end
@@ -1139,7 +633,7 @@ struct Slice(T)
       {% raise "Expected block to return Int32 or Nil, not #{U}.\nThe block is supposed to be a custom comparison operation, compatible with `Comparable#<=>`.\nDid you mean to use `#unstable_sort_by!`?" %}
     {% end %}
 
-    Slice.intro_sort!(to_unsafe, size, block)
+    Slice(T).intro_sort!(to_unsafe, size, block)
 
     self
   end
@@ -1241,18 +735,12 @@ struct Slice(T)
       super hasher
     {% end %}
   end
-
-  protected def check_writable
-    raise "Can't write to read-only Slice" if @read_only
-  end
-
-  private def check_size(count : Int)
-    unless 0 <= count <= size
-      raise IndexError.new
-    end
-  end
 end
 
 # A convenient alias for the most common slice type,
 # a slice of bytes, used for example in `IO#read` and `IO#write`.
 alias Bytes = Slice(UInt8)
+
+require "./slice/storage"
+
+require "./slice/sort/ordering"

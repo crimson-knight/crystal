@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "./lib_crypto"
 
 # Binds the OpenSSL MD5 hash functions.

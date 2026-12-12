@@ -213,7 +213,7 @@ struct Pointer(T)
   # ptr = Pointer(Int32).null
   # ptr.address # => 0
   # ```
-  def self.null : Pointer(T)
+  def self.null : self
     new 0_u64
   end
 
@@ -224,7 +224,7 @@ struct Pointer(T)
   # ptr.address # => 5678
   # ```
   @[Deprecated("Call `.new(UInt64)` directly instead")]
-  def self.new(address : Int) : Pointer(T)
+  def self.new(address : Int) : self
     new address.to_u64!
   end
 
@@ -247,11 +247,184 @@ struct Pointer(T)
   #
   # If the memory can't be allocated (out of memory), the program aborts with
   # an error message written to the standard error.
-  def self.malloc(size : Int = 1) : Pointer(T)
+  def self.malloc(size : Int = 1) : self
     if size < 0
       raise ArgumentError.new("Negative Pointer#malloc size")
     end
 
     malloc(size.to_u64)
+  end
+
+  # Returns `-1`, `0` or `1` depending on whether this pointer's address is less, equal or greater than *other*'s address,
+  # respectively.
+  def <=>(other : self) : Int32
+    address <=> other.address
+  end
+
+  # Returns a pointer with the address of this pointer
+  # aligned downwards to the next given byte *boundary*.
+  #
+  # INFO: This method requires the given parameter to be a power of 2
+  #
+  # INFO: This method aligns on byte boundaries, not sizeof(T) boundaries
+  #
+  # ```
+  # ptr = Pointer(Void).new(0x30_u64)
+  # ptr.align_down(16) # => Pointer(Void)@0x30
+  # ptr.align_down(32) # => Pointer(Void)@0x20
+  # ```
+  @[AlwaysInline]
+  def align_down(boundary : UInt64) : Pointer(T)
+    Pointer(T).new(self.address & (&-boundary))
+  end
+
+  # Returns a pointer with the address of this pointer
+  # aligned upwards to the next given byte *boundary*.
+  #
+  # INFO: This method requires the given parameter to be a power of 2
+  #
+  # INFO: This method aligns on byte boundaries, not sizeof(T) boundaries
+  #
+  # ```
+  # ptr = Pointer(Void).new(0x30_u64)
+  # ptr.align_up(16) # => Pointer(Void)@0x30
+  # ptr.align_up(32) # => Pointer(Void)@0x40
+  # ```
+  @[AlwaysInline]
+  def align_up(boundary : UInt64) : Pointer(T)
+    Pointer(T).new((self.address &+ (boundary &- 1)) & (&-boundary))
+  end
+
+  # Returns a `Slice` that points to this pointer and is bounded by the given *size*.
+  #
+  # ```
+  # ptr = Pointer.malloc(6) { |i| i + 10 } # [10, 11, 12, 13, 14, 15]
+  # slice = ptr.to_slice(4)                # => Slice[10, 11, 12, 13]
+  # slice.class                            # => Slice(Int32)
+  # ```
+  def to_slice(size : Int) : Slice(T)
+    Slice.new(self, size)
+  end
+
+  # Clears (sets to "zero" bytes) a number of values pointed by this pointer.
+  #
+  # ```
+  # ptr = Pointer.malloc(6) { |i| i + 10 } # [10, 11, 12, 13, 14, 15]
+  # ptr.clear(3)
+  # ptr.to_slice(6) # => Slice[0, 0, 0, 13, 14, 15]
+  # ```
+  def clear(count : Int = 1) : Nil
+    Intrinsics.memset(self.as(Void*), 0_u8, bytesize(count), false)
+  end
+
+  def clone : self
+    self
+  end
+
+  {% if flag?(:bits64) %}
+    private alias ByteCount = UInt64
+  {% else %}
+    private alias ByteCount = UInt32
+  {% end %}
+
+  private def bytesize(count : Int) : ByteCount
+    if sizeof(ByteCount) == 4 && count > UInt32::MAX
+      raise ArgumentError.new("Given count is bigger than UInt32::MAX")
+    end
+
+    ByteCount.new(count) * sizeof(T)
+  end
+
+  # Copies *count* elements from `self` into *target*.
+  # If `self` and *target* overlap, behavior is undefined.
+  # Use `#move_to` if they overlap (slower but always works).
+  #
+  # ```
+  # ptr1 = Pointer.malloc(4) { |i| i + 1 }
+  # ptr2 = Pointer.malloc(4) { |i| i + 11 }
+  #
+  # ptr1.to_slice(4) # => Slice[1, 2, 3, 4]
+  # ptr2.to_slice(4) # => Slice[11, 12, 13, 14]
+  #
+  # # ptr1 -> [1,  2,  3,  4]
+  # #          ^---^           <- copy this
+  # # ptr2 -> [11, 12, 13, 14]
+  # #          ^---^           <- here
+  # ptr1.copy_to(ptr2, 2)
+  # ptr2.to_slice(4) # => Slice[1, 2, 13, 14]
+  # ```
+  def copy_to(target : Pointer, count : Int) : Pointer
+    target.copy_from_impl(self, count)
+  end
+
+  # Copies *count* elements from `self` into *target*.
+  # *target* and `self` may overlap; the copy is always done in a non-destructive manner.
+  #
+  # ```
+  # ptr1 = Pointer.malloc(4) { |i| i + 1 }
+  # ptr1.to_slice(4) # => Slice[1, 2, 3, 4]
+  # #                              ^-- ptr2
+  # ptr2 = ptr1 + 1
+  #
+  # # [1, 2, 3, 4]
+  # #  ^-----^       <- copy this
+  # #     ^------^   <- here
+  # ptr1.move_to(ptr2, 3)
+  #
+  # ptr1.to_slice(4) # => Slice[1, 1, 2, 3]
+  # ```
+  def move_to(target : Pointer, count : Int) : Pointer
+    target.move_from_impl(self, count)
+  end
+
+  # Replaces *count* elements in `self` with *value*. Returns `self`.
+  #
+  # ```
+  # ptr = Pointer(Int32).malloc(5) { |i| i }
+  # ptr.to_slice(5) # => Slice[0, 1, 2, 3, 4]
+  # ptr.fill(3, 0)
+  # ptr.to_slice(5) # => Slice[0, 0, 0, 0, 4]
+  # ```
+  def fill(count : Int, value : T) : self
+    {% if T == UInt8 %}
+      Intrinsics.memset(self.as(Void*), value, count, false)
+      self
+    {% else %}
+      {% if Number::Primitive.union_types.includes?(T) %}
+        # Clearing writes all zero bits, which is 0.0 but not -0.0, so a float
+        # zero only takes this path when its sign bit is clear.
+        if value == 0 {% if T < Float %} && value.sign_bit > 0 {% end %}
+          clear(count)
+          return self
+        end
+      {% end %}
+
+      fill(count) { value }
+    {% end %}
+  end
+
+  # Allocates `size * sizeof(T)` bytes from the system's heap initialized
+  # to *value* and returns a pointer to the first byte from that memory.
+  # The memory is allocated by the `GC`, so when there are
+  # no pointers to this memory, it will be automatically freed.
+  #
+  # ```
+  # # An Int32 occupies 4 bytes, so here we are requesting 8 bytes
+  # # initialized to the number 42
+  # ptr = Pointer.malloc(2, 42)
+  # ptr[0] # => 42
+  # ptr[1] # => 42
+  # ```
+  def self.malloc(size : Int, value : T) : Pointer(T)
+    ptr = Pointer(T).malloc(size)
+
+    {% if Number::Primitive.union_types.includes?(T) %}
+      # Fresh memory is all zero bits: 0.0, but not -0.0.
+      return ptr if value.zero? {% if T < Float %} && value.sign_bit > 0 {% end %}
+    {% elsif T < Pointer %}
+      return ptr if value.null?
+    {% end %}
+
+    ptr.fill(size, value)
   end
 end

@@ -1,3 +1,5 @@
+# crystal: strict
+
 module Crystal::BigNum
   # :nodoc:
   #
@@ -402,11 +404,13 @@ module Crystal::BigNum
 
     # The value in *base* (2 to 36, lowercase digits), as `mpq_get_str`:
     # the numerator, then `/` and the denominator unless it is 1.
+    @[Override]
     def to_s(base : Int = 10) : String
       String.build { |io| to_s(io, base) }
     end
 
     # :ditto:
+    @[Override]
     def to_s(io : IO, base : Int = 10) : Nil
       @numerator.to_s(io, base)
       unless integer?
@@ -415,6 +419,7 @@ module Crystal::BigNum
       end
     end
 
+    @[Override]
     def inspect(io : IO) : Nil
       to_s(io)
     end

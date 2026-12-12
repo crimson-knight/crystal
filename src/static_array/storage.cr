@@ -69,4 +69,13 @@ struct StaticArray(T, N)
   def to_unsafe : Pointer(T)
     pointerof(@buffer)
   end
+
+  # Creates a new static array filled with the given value.
+  #
+  # ```
+  # StaticArray(Int32, 3).new(42) # => StaticArray[42, 42, 42]
+  # ```
+  def self.new(value : T) : self
+    new { value }
+  end
 end

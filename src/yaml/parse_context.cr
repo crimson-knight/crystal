@@ -9,11 +9,6 @@
 # - `record_anchor` must be invoked after an instance is created and
 #   before its members are deserialized.
 class YAML::ParseContext
-  def initialize
-    # Recorded anchors: anchor => {boxed object, crystal_type_id}
-    @anchors = {} of String => {Void*, Int32}
-  end
-
   # Associates an object with an anchor.
   def record_anchor(node, object : T) : Nil forall T
     if anchor = node.anchor
@@ -37,21 +32,6 @@ class YAML::ParseContext
       yield Box(T).unbox(ptr)
     end
   end
-
-  private def read_alias_impl(node, expected_crystal_type_id, raise_on_alias)
-    if node.is_a?(YAML::Nodes::Alias)
-      value = @anchors[node.anchor]?
-
-      if value
-        box, crystal_type_id = value
-        if crystal_type_id == expected_crystal_type_id
-          return box
-        end
-      end
-
-      raise("Error deserializing alias") if raise_on_alias
-    end
-
-    nil
-  end
 end
+
+require "./parse_context/anchors"

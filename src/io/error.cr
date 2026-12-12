@@ -15,12 +15,6 @@ class IO
     protected def self.build_message(message, *, target) : String
       "#{message} (#{target})"
     end
-
-    def initialize(message : String? = nil, cause : Exception? = nil, *, target = nil)
-      @target = target.try(&.to_s)
-
-      super message, cause
-    end
   end
 
   # Raised when an `IO` operation times out.
@@ -33,8 +27,7 @@ class IO
   end
 
   class EOFError < Error
-    def initialize(message = "End of file reached")
-      super(message)
-    end
   end
 end
+
+require "./error/construction"

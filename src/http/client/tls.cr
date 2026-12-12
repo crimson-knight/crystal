@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "crystal/vendor/beryl"
 
 class HTTP::Client

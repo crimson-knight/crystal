@@ -17,6 +17,7 @@ class JSON::Lexer::StringBased < JSON::Lexer
   @[Override]
   private def consume_string : String
     start_pos = current_pos
+    skip_ascii_prefix
 
     while true
       case next_char
@@ -37,9 +38,30 @@ class JSON::Lexer::StringBased < JSON::Lexer
     start_pos += 1
     end_pos = current_pos - 1
     if @expects_object_key
-      @token.string_value = @string_pool.get(slice_range(start_pos, end_pos))
+      # The reader reached both quotes within the same input slice. The pool
+      # can use the bytes between them directly for either reader constructor.
+      @token.string_value = @string_pool.get(@reader.@slice.to_unsafe + start_pos, end_pos - start_pos)
     else
       @token.string_value = string_range(start_pos, end_pos)
+    end
+  end
+
+  # A printable ASCII byte advances both the byte offset and the column by
+  # one. Leave the closing quote, escapes, controls and UTF-8 to next_char.
+  private def skip_ascii_prefix : Nil
+    bytes = @reader.@slice
+    first = current_pos + 1
+    cursor = first
+    while cursor < bytes.size
+      byte = bytes[cursor]
+      break unless 0x20_u8 <= byte < 0x80_u8
+      break if byte == 0x22_u8 || byte == 0x5C_u8
+      cursor += 1
+    end
+
+    if cursor > first
+      @reader.pos = cursor - 1
+      @column_number += cursor - first
     end
   end
 

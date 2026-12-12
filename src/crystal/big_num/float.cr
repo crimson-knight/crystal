@@ -1,3 +1,5 @@
+# crystal: strict
+
 module Crystal::BigNum
   # :nodoc:
   #
@@ -1063,6 +1065,7 @@ module Crystal::BigNum
       new(negative ? -count : count, exponent, precision, limbs)
     end
 
+    @[Override]
     def inspect(io : IO) : Nil
       io << "Float(size=" << @size << ", exponent=" << @exponent << ", precision=" << @precision << ", limbs="
       limbs.reverse_each.join(io, ':') { |limb, inner| limb.to_s(inner, 16) }

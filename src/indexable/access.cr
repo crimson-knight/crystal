@@ -53,4 +53,28 @@ module Indexable(T)
   def empty? : Bool
     size == 0
   end
+
+  # Returns the last element of `self` if it's not empty, or raises `IndexError`.
+  #
+  # ```
+  # ([1, 2, 3]).last   # => 3
+  # ([] of Int32).last # raises IndexError
+  # ```
+  def last : T
+    last { raise IndexError.new }
+  end
+
+  # Returns the last element of `self` if it's not empty, or `nil`.
+  #
+  # ```
+  # ([1, 2, 3]).last?   # => 3
+  # ([] of Int32).last? # => nil
+  # ```
+  def last? : T?
+    last { nil }
+  end
+
+  private def check_index_out_of_bounds(index : Int) : Int
+    check_index_out_of_bounds(index) { raise IndexError.new }
+  end
 end

@@ -803,16 +803,6 @@ module Indexable(T)
     find(offset: offset) { |i| yield i } || raise Enumerable::NotFoundError.new
   end
 
-  # Returns the last element of `self` if it's not empty, or raises `IndexError`.
-  #
-  # ```
-  # ([1, 2, 3]).last   # => 3
-  # ([] of Int32).last # raises IndexError
-  # ```
-  def last : T
-    last { raise IndexError.new }
-  end
-
   # Returns the last element of `self` if it's not empty, or the given block's value.
   #
   # ```
@@ -821,16 +811,6 @@ module Indexable(T)
   # ```
   def last(&)
     size == 0 ? yield : unsafe_fetch(size - 1)
-  end
-
-  # Returns the last element of `self` if it's not empty, or `nil`.
-  #
-  # ```
-  # ([1, 2, 3]).last?   # => 3
-  # ([] of Int32).last? # => nil
-  # ```
-  def last? : T?
-    last { nil }
   end
 
   # Same as `#each`, but works in reverse.
@@ -942,10 +922,6 @@ module Indexable(T)
   # ```
   def values_at(*indexes : Int)
     indexes.map { |index| self[index] }
-  end
-
-  private def check_index_out_of_bounds(index)
-    check_index_out_of_bounds(index) { raise IndexError.new }
   end
 
   private def check_index_out_of_bounds(index, &)

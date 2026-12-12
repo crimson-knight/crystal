@@ -135,6 +135,55 @@ describe JSON::Lexer do
     lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
   end
 
+  it "pools empty, escaped, and multibyte keys up to the closing quote at EOF" do
+    input = %( "" "é" "\\u00e9" "é")
+    {input, "a#{input}b".to_slice[1, input.bytesize]}.each do |source|
+      lexer = JSON::Lexer::StringBased.new(source)
+      lexer.next_token_expect_object_key.string_value.should eq("")
+      key = lexer.next_token_expect_object_key.string_value
+      key.should eq("é")
+      lexer.next_token_expect_object_key.string_value.should be(key)
+      lexer.next_token_expect_object_key.string_value.should be(key)
+      lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
+    end
+  end
+
+  it "requires the closing quote in the input slice before pooling a key" do
+    bytes = %("é").to_slice
+    { {1, 2}, {bytes.size - 1, 3} }.each do |length, column|
+      lexer = JSON::Lexer::StringBased.new(bytes[0, length])
+      error = expect_raises(JSON::ParseException) { lexer.next_token_expect_object_key }
+      error.message.should eq("Unterminated string at line 1, column #{column}")
+    end
+  end
+
+  it "counts a plain prefix once before a quote, a multibyte character, or an escape" do
+    {"", " ", "!\x7F", "abc", "prefix" * 32}.each do |prefix|
+      { {"", ""}, {"é", "é"}, {"\\t", "\t"}, {"\\\"", "\""}, {"\\u00e9", "é"} }.each do |suffix, decoded|
+        text = %("#{prefix}#{suffix}",1)
+        {text, "x#{text}y".to_slice[1, text.bytesize]}.each do |input|
+          lexer = JSON::Lexer::StringBased.new(input)
+          lexer.next_token_expect_object_key.string_value.should eq(prefix + decoded)
+          comma = lexer.next_token
+          comma.kind.should eq(JSON::Token::Kind::Comma)
+          comma.column_number.should eq(prefix.size + suffix.size + 3)
+        end
+      end
+    end
+  end
+
+  it "reports the first control byte or missing closing quote after plain text" do
+    {"\x1f", "\0", ""}.each do |ending|
+      text = %("abc#{ending})
+      {text, "x#{text}\"".to_slice[1, text.bytesize]}.each do |input|
+        lexer = JSON::Lexer::StringBased.new(input)
+        error = expect_raises(JSON::ParseException) { lexer.next_token }
+        error.line_number.should eq(1)
+        error.column_number.should eq(5)
+      end
+    end
+  end
+
   it "rejects a truncated literal at the end of a byte slice" do
     lexer = JSON::Lexer::StringBased.new("true".to_slice[0, 3])
     error = expect_raises(JSON::ParseException) { lexer.next_token }

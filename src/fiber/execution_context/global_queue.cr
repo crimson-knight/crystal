@@ -1,3 +1,5 @@
+# crystal: strict
+
 # The queue is a port of Go's `globrunq*` functions, distributed under a
 # BSD-like license:
 # <https://cs.opensource.google/go/go/+/release-branch.go1.23:LICENSE>

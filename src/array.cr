@@ -90,73 +90,6 @@ class Array(T)
   # why we chose to include this value, because with it we can optimize
   # `shift` to let Array be used as a queue/deque.
 
-  # Creates a new empty `Array`.
-  def initialize
-    @size = 0
-    @capacity = 0
-    @buffer = Pointer(T).null
-  end
-
-  # Creates a new empty `Array` backed by a buffer that is initially
-  # `initial_capacity` big.
-  #
-  # The *initial_capacity* is useful to avoid unnecessary reallocations
-  # of the internal buffer in case of growth. If you have an estimate
-  # of the maximum number of elements an array will hold, the array should
-  # be initialized with that capacity for improved performance.
-  #
-  # ```
-  # ary = Array(Int32).new(5)
-  # ary.size # => 0
-  # ```
-  def initialize(initial_capacity : Int)
-    if initial_capacity < 0
-      raise ArgumentError.new("Negative array size: #{initial_capacity}")
-    end
-
-    @size = 0
-    @capacity = initial_capacity.to_i
-    if initial_capacity == 0
-      @buffer = Pointer(T).null
-    else
-      @buffer = Pointer(T).malloc(initial_capacity)
-    end
-  end
-
-  # Creates a new `Array` of the given *size* filled with the same *value* in each position.
-  #
-  # ```
-  # Array.new(3, 'a') # => ['a', 'a', 'a']
-  # ```
-  #
-  # WARNING: The initial value is filled into the array as-is. It gets neither
-  # duplicated nor cloned. For types with reference semantics this means every
-  # item will point to the *same* object.
-  #
-  # ```
-  # ary = Array.new(3, [1])
-  # ary # => [[1], [1], [1]]
-  # ary[0][0] = 2
-  # ary # => [[2], [2], [2]]
-  # ```
-  #
-  # * `.new(Int, & : Int32 -> T)` is an alternative that allows using a
-  #   different initial value for each position.
-  def initialize(size : Int, value : T)
-    if size < 0
-      raise ArgumentError.new("Negative array size: #{size}")
-    end
-
-    @size = size.to_i
-    @capacity = size.to_i
-
-    if size == 0
-      @buffer = Pointer(T).null
-    else
-      @buffer = Pointer(T).malloc(size, value)
-    end
-  end
-
   # Creates a new `Array` of the given *size* and invokes the given block once
   # for each index of `self`, assigning the block's value in that index.
   #
@@ -194,34 +127,12 @@ class Array(T)
     ary
   end
 
-  # :nodoc:
-  #
-  # This method is used by LiteralExpander to efficiently create an Array
-  # instance from a literal.
-  def self.unsafe_build(capacity : Int) : self
-    ary = Array(T).new(capacity)
-    ary.size = capacity
-    ary
-  end
-
   # Returns the number of elements in the array.
   #
   # ```
   # [:foo, :bar].size # => 2
   # ```
   getter size : Int32
-
-  # Equality. Returns `true` if each element in `self` is equal to each
-  # corresponding element in *other*.
-  #
-  # ```
-  # ary = [1, 2, 3]
-  # ary == [1, 2, 3] # => true
-  # ary == [2, 3]    # => false
-  # ```
-  def ==(other : Array) : Bool
-    equals?(other) { |x, y| x == y }
-  end
 
   def ==(other) : Bool
     false
@@ -335,13 +246,6 @@ class Array(T)
     end
   end
 
-  # Returns the additive identity of this type.
-  #
-  # This is an empty array.
-  def self.additive_identity : self
-    self.new
-  end
-
   # Difference. Returns a new `Array` that is a copy of `self`, removing any items
   # that appear in *other*. The order of `self` is preserved.
   #
@@ -398,16 +302,6 @@ class Array(T)
       (buffer + n).copy_from(buffer, new_size - n)
       new_size
     end
-  end
-
-  # Append. Alias for `push`.
-  #
-  # ```
-  # a = [1, 2]
-  # a << 3 # => [1,2,3]
-  # ```
-  def <<(value : T) : self
-    push(value)
   end
 
   # Replaces a subrange with a single value. All elements in the range
@@ -563,123 +457,9 @@ class Array(T)
     self[*Indexable.range_to_index_and_count(range, size) || raise IndexError.new] = values
   end
 
-  # Returns all elements that are within the given range.
-  #
-  # The first element in the returned array is `self[range.begin]` followed
-  # by the next elements up to index `range.end` (or `self[range.end - 1]` if
-  # the range is exclusive).
-  # If there are fewer elements in `self`, the returned array is shorter than
-  # `range.size`.
-  #
-  # ```
-  # a = ["a", "b", "c", "d", "e"]
-  # a[1..3] # => ["b", "c", "d"]
-  # # range.end > array.size
-  # a[3..7] # => ["d", "e"]
-  # ```
-  #
-  # Open ended ranges are clamped at the start and end of the array, respectively.
-  #
-  # ```
-  # # open ended ranges
-  # a[2..] # => ["c", "d", "e"]
-  # a[..2] # => ["a", "b", "c"]
-  # ```
-  #
-  # Negative range values are added to `self.size`, thus they are treated as
-  # indices counting from the end of the array, `-1` designating the last element.
-  #
-  # ```
-  # # negative indices, both ranges are equivalent for `a`
-  # a[1..3]   # => ["b", "c", "d"]
-  # a[-4..-2] # => ["b", "c", "d"]
-  # # Mixing negative and positive indices, both ranges are equivalent for `a`
-  # a[1..-2] # => ["b", "c", "d"]
-  # a[-4..3] # => ["b", "c", "d"]
-  # ```
-  #
-  # Raises `IndexError` if the start index is out of range (`range.begin >
-  # self.size || range.begin < -self.size`). If `range.begin == self.size` an
-  # empty array is returned. If `range.begin > range.end`, an empty array is
-  # returned.
-  #
-  # ```
-  # # range.begin > array.size
-  # a[6..10] # raise IndexError
-  # # range.begin == array.size
-  # a[5..10] # => []
-  # # range.begin > range.end
-  # a[3..1]   # => []
-  # a[-2..-4] # => []
-  # a[-2..1]  # => []
-  # a[3..-4]  # => []
-  # ```
-  def [](range : Range) : Array(T)
-    self[*Indexable.range_to_index_and_count(range, size) || raise IndexError.new]
-  end
-
-  # Like `#[](Range)`, but returns `nil` if `range.begin` is out of range.
-  #
-  # ```
-  # a = ["a", "b", "c", "d", "e"]
-  # a[6..10]? # => nil
-  # a[6..]?   # => nil
-  # ```
-  def []?(range : Range) : Array(T)?
-    self[*Indexable.range_to_index_and_count(range, size) || return nil]?
-  end
-
-  # Returns count or less (if there aren't enough) elements starting at the
-  # given start index.
-  #
-  # Negative *start* is added to `self.size`, thus it's treated as
-  # index counting from the end of the array, `-1` designating the last element.
-  #
-  # Raises `IndexError` if *start* index is out of bounds.
-  # Raises `ArgumentError` if *count* is negative.
-  #
-  # ```
-  # a = ["a", "b", "c", "d", "e"]
-  # a[-3, 3] # => ["c", "d", "e"]
-  # a[1, 2]  # => ["b", "c"]
-  # a[5, 1]  # => []
-  # a[6, 1]  # raises IndexError
-  # ```
-  def [](start : Int, count : Int) : Array(T)
-    self[start, count]? || raise IndexError.new
-  end
-
-  # Like `#[](Int, Int)` but returns `nil` if the *start* index is out of range.
-  def []?(start : Int, count : Int) : Array(T)?
-    start, count = normalize_start_and_count(start, count) { return nil }
-    return Array(T).new if count == 0
-
-    Array(T).build(count) do |buffer|
-      buffer.copy_from(@buffer + start, count)
-      count
-    end
-  end
-
   @[AlwaysInline]
-  def unsafe_fetch(index : Int) : T
-    @buffer[index]
-  end
-
-  @[AlwaysInline]
-  def unsafe_put(index : Int, value : T)
+  def unsafe_put(index : Int, value : T) : T
     @buffer[index] = value
-  end
-
-  # Removes all elements from `self`.
-  #
-  # ```
-  # a = ["a", "b", "c", "d", "e"]
-  # a.clear # => []
-  # ```
-  def clear : self
-    @buffer.clear(@size)
-    @size = 0
-    self
   end
 
   # Returns a new `Array` that has `self`'s elements cloned.
@@ -722,58 +502,6 @@ class Array(T)
     compact_map &.itself
   end
 
-  # Removes all `nil` elements from `self` and returns `self`.
-  #
-  # ```
-  # ary = ["a", nil, "b", nil, "c"]
-  # ary.compact!
-  # ary # => ["a", "b", "c"]
-  # ```
-  def compact! : self
-    reject! &.nil?
-  end
-
-  # Appends the elements of *other* to `self`, and returns `self`.
-  #
-  # ```
-  # ary = ["a", "b"]
-  # ary.concat(["c", "d"])
-  # ary # => ["a", "b", "c", "d"]
-  # ```
-  def concat(other : Indexable) : self
-    other_size = other.size
-
-    resize_if_cant_insert(other_size)
-
-    insert_elements_at(other, @size)
-
-    @size += other_size
-
-    self
-  end
-
-  # :ditto:
-  def concat(other : Enumerable) : self
-    left_before_resize = remaining_capacity - @size
-    len = @size
-    buf = @buffer + len
-    other.each do |elem|
-      if left_before_resize == 0
-        increase_capacity
-        left_before_resize = remaining_capacity - len
-        buf = @buffer + len
-      end
-      buf.value = elem
-      buf += 1
-      len += 1
-      left_before_resize -= 1
-    end
-
-    @size = len
-
-    self
-  end
-
   # Removes all items from `self` that are equal to *obj*.
   #
   # Returns the last found element that was equal to *obj*,
@@ -789,94 +517,6 @@ class Array(T)
   # ```
   def delete(obj) : T?
     internal_delete { |e| e == obj }[1]
-  end
-
-  # Removes the element at *index*, returning that element.
-  # Raises `IndexError` if *index* is out of range.
-  #
-  # ```
-  # a = ["ant", "bat", "cat", "dog"]
-  # a.delete_at(2)  # => "cat"
-  # a               # => ["ant", "bat", "dog"]
-  # a.delete_at(99) # raises IndexError
-  # ```
-  def delete_at(index : Int) : T
-    index = check_index_out_of_bounds index
-
-    # Deleting the first element is the same as a shift
-    if index == 0
-      return shift_when_not_empty
-    end
-
-    elem = @buffer[index]
-    (@buffer + index).move_from(@buffer + index + 1, size - index - 1)
-    @size -= 1
-    (@buffer + @size).clear
-    elem
-  end
-
-  # Removes all elements within the given *range*.
-  # Returns an array of the removed elements with the original order of `self` preserved.
-  # Raises `IndexError` if the index is out of range.
-  #
-  # ```
-  # a = ["ant", "bat", "cat", "dog"]
-  # a.delete_at(1..2)    # => ["bat", "cat"]
-  # a                    # => ["ant", "dog"]
-  # a.delete_at(99..100) # raises IndexError
-  # ```
-  def delete_at(range : Range) : self
-    delete_at(*Indexable.range_to_index_and_count(range, size) || raise IndexError.new)
-  end
-
-  # Removes *count* elements from `self` starting at *start*.
-  # If the size of `self` is less than *count*, removes values to the end of the array without error.
-  # Returns an array of the removed elements with the original order of `self` preserved.
-  # Raises `IndexError` if *start* is out of range.
-  #
-  # ```
-  # a = ["ant", "bat", "cat", "dog"]
-  # a.delete_at(1, 2)  # => ["bat", "cat"]
-  # a                  # => ["ant", "dog"]
-  # a.delete_at(99, 1) # raises IndexError
-  # ```
-  def delete_at(start : Int, count : Int) : self
-    start, count = normalize_start_and_count(start, count)
-
-    val = self[start, count]
-    (@buffer + start).move_from(@buffer + start + count, size - start - count)
-    @size -= count
-    (@buffer + @size).clear(count)
-    val
-  end
-
-  # :ditto:
-  @[Deprecated("Use `#delete_at(start, count)` instead")]
-  def delete_at(*, index start : Int, count : Int) : self
-    delete_at(start, count)
-  end
-
-  # Returns a new `Array` that has exactly `self`'s elements.
-  # That is, it returns a shallow copy of `self`.
-  #
-  # Use `#clone` if you want a deep copy.
-  #
-  # ```
-  # ary = [[1, 2], [3, 4]]
-  # ary2 = ary.dup
-  # ary[0][0] = 5
-  # ary  # => [[5, 2], [3, 4]]
-  # ary2 # => [[5, 2], [3, 4]]
-  #
-  # ary2 << [7, 8]
-  # ary  # => [[5, 2], [3, 4]]
-  # ary2 # => [[5, 2], [3, 4], [7, 8]]
-  # ```
-  def dup : Array(T)
-    Array(T).build(@size) do |buffer|
-      buffer.copy_from(@buffer, size)
-      size
-    end
   end
 
   # Yields each index of `self`, starting at *start*, to the given block and then assigns
@@ -919,168 +559,6 @@ class Array(T)
     fill(start, count) { |i| yield i }
   end
 
-  # :inherit:
-  def fill(value : T) : self
-    # enable memset optimization
-    to_unsafe_slice.fill(value)
-    self
-  end
-
-  # Replaces every element in `self`, starting at *start*, with the given *value*. Returns `self`.
-  #
-  # Negative values of *start* count from the end of the array.
-  #
-  # ```
-  # a = [1, 2, 3, 4, 5]
-  # a.fill(9, 2) # => [1, 2, 9, 9, 9]
-  # ```
-  @[Deprecated("Use `fill(value, start..)` instead")]
-  def fill(value : T, start : Int) : self
-    fill(value, start..)
-  end
-
-  # :ditto:
-  @[Deprecated("Use `fill(value, start..)` instead")]
-  def fill(value : T, *, from start : Int) : self
-    fill(value, start..)
-  end
-
-  # Replaces *count* or less (if there aren't enough) elements starting at the
-  # given *start* index with *value*. Returns `self`.
-  #
-  # Negative values of *start* count from the end of the container.
-  #
-  # Raises `IndexError` if the *start* index is out of range.
-  #
-  # Raises `ArgumentError` if *count* is negative.
-  #
-  # ```
-  # array = [1, 2, 3, 4, 5]
-  # array.fill(9, 2, 2) # => [1, 2, 9, 9, 5]
-  # array               # => [1, 2, 9, 9, 5]
-  # ```
-  def fill(value : T, start : Int, count : Int) : self
-    to_unsafe_slice.fill(value, start, count)
-    self
-  end
-
-  # :ditto:
-  @[Deprecated("Use `#fill(value, start, count)` instead")]
-  def fill(value : T, *, from start : Int, count : Int) : self
-    fill(value, start, count)
-  end
-
-  # Replaces every element in *range* with *value*. Returns `self`.
-  #
-  # Negative values of *from* count from the end of the array.
-  #
-  # ```
-  # a = [1, 2, 3, 4, 5]
-  # a.fill(9, 2..3) # => [1, 2, 9, 9, 5]
-  # ```
-  def fill(value : T, range : Range) : self
-    to_unsafe_slice.fill(value, range)
-    self
-  end
-
-  # Returns the first *n* elements of the array.
-  #
-  # ```
-  # [1, 2, 3].first(2) # => [1, 2]
-  # [1, 2, 3].first(4) # => [1, 2, 3]
-  # ```
-  def first(n : Int) : Array(T)
-    self[0, n]
-  end
-
-  # Insert *object* before the element at *index* and shifting successive elements, if any.
-  # Returns `self`.
-  #
-  # Negative values of *index* count from the end of the array.
-  #
-  # ```
-  # a = ["a", "b", "c"]
-  # a.insert(0, "x")  # => ["x", "a", "b", "c"]
-  # a.insert(2, "y")  # => ["x", "a", "y", "b", "c"]
-  # a.insert(-1, "z") # => ["x", "a", "y", "b", "c", "z"]
-  # ```
-  def insert(index : Int, object : T) : self
-    if index == 0
-      return unshift(object)
-    end
-
-    if index < 0
-      index += size + 1
-    end
-
-    unless 0 <= index <= size
-      raise IndexError.new
-    end
-
-    check_needs_resize
-    (@buffer + index + 1).move_from(@buffer + index, size - index)
-    @buffer[index] = object
-
-    @size += 1
-
-    self
-  end
-
-  # Inserts all of the elements from *other* before the element at *index*.
-  #
-  # This method shifts the element currently at *index* (if any) and any
-  # subsequent elements to the right, increasing their indices. If the value
-  # of *index* is negative, counting starts from the end of the array.
-  # For example, `-1` indicates insertion after the last element, `-2` before
-  # the last element.
-  #
-  # Raises `IndexError` if the *index* is out of bounds.
-  #
-  # ```
-  # fruits = ["Apple"]
-  # newFruits = ["Dragonfruit", "Elderberry"]
-  #
-  # fruits.insert_all(1, newFruits)             # => ["Apple", "Dragonfruit", "Elderberry"]
-  # fruits.insert_all(-3, ["Banana", "Cherry"]) # => ["Apple", "Banana", "Cherry", "Dragonfruit", "Elderberry"]
-  #
-  # fruits.insert_all(6, ["invalid"])  # raises IndexError
-  # fruits.insert_all(-7, ["indices"]) # raises IndexError
-  # ```
-  def insert_all(index : Int, other : Indexable) : self
-    other_size = other.size
-
-    return self if other_size == 0
-
-    if index < 0
-      index += size + 1
-    end
-
-    unless 0 <= index <= size
-      raise IndexError.new
-    end
-
-    resize_if_cant_insert(other_size)
-    (@buffer + index).move_to(@buffer + index + other_size, @size - index)
-
-    insert_elements_at(other, index)
-
-    @size += other_size
-
-    self
-  end
-
-  private def insert_elements_at(other : Array | Slice | StaticArray, index : Int) : Nil
-    (@buffer + index).copy_from(other.to_unsafe, other.size)
-  end
-
-  private def insert_elements_at(other : Deque, index : Int) : Nil
-    ptr = @buffer + index
-    Deque.half_slices(other) do |slice|
-      ptr.copy_from(slice.to_unsafe, slice.size)
-      ptr += slice.size
-    end
-  end
-
   private def insert_elements_at(other, index : Int) : Nil
     appender = (@buffer + index).appender
     other.each do |elem|
@@ -1090,25 +568,6 @@ class Array(T)
 
   def inspect(io : IO) : Nil
     to_s io
-  end
-
-  # Returns the last *n* elements of the array.
-  #
-  # ```
-  # [1, 2, 3].last(2) # => [2, 3]
-  # [1, 2, 3].last(4) # => [1, 2, 3]
-  # ```
-  def last(n : Int) : Array(T)
-    if n < @size
-      self[@size - n, n]
-    else
-      dup
-    end
-  end
-
-  # :nodoc:
-  protected def size=(size : Int)
-    @size = size.to_i
   end
 
   # Optimized version of `Enumerable#map`.
@@ -1219,24 +678,6 @@ class Array(T)
     Array.new(size) { |i| yield @buffer[i], offset + i }
   end
 
-  # Returns an `Array` with the first *count* elements removed
-  # from the original array.
-  #
-  # If *count* is bigger than the number of elements in the array, returns an empty array.
-  #
-  # ```
-  # [1, 2, 3, 4, 5, 6].skip(3) # => [4, 5, 6]
-  # ```
-  def skip(count : Int) : Array(T)
-    raise ArgumentError.new("Attempt to skip negative size") if count < 0
-
-    new_size = Math.max(size - count, 0)
-    Array(T).build(new_size) do |buffer|
-      buffer.copy_from(to_unsafe + count, new_size)
-      new_size
-    end
-  end
-
   # Returns a new `Array` that is a one-dimensional flattening of `self` (recursively).
   #
   # That is, for every element that is an array or an iterator, extract its elements into the new array.
@@ -1280,14 +721,6 @@ class Array(T)
     Indexable.each_cartesian(arrays, reuse: reuse) { |r| yield r }
   end
 
-  def repeated_permutations(size : Int = self.size) : Array(Array(T))
-    ary = [] of Array(T)
-    each_repeated_permutation(size) do |a|
-      ary << a
-    end
-    ary
-  end
-
   def each_repeated_permutation(size : Int = self.size, reuse = false, &) : Nil
     n = self.size
     return if size != 0 && n == 0
@@ -1298,21 +731,6 @@ class Array(T)
     else
       Indexable.each_cartesian(Array.new(size, self), reuse: reuse) { |r| yield r }
     end
-  end
-
-  # Removes the last value from `self`, at index *size - 1*.
-  # This method returns the removed value.
-  # Raises `IndexError` if array is of 0 size.
-  #
-  # ```
-  # a = ["a", "b", "c"]
-  # a.pop # => "c"
-  # a     # => ["a", "b"]
-  # ```
-  #
-  # See also: `#truncate`.
-  def pop : T
-    pop { raise IndexError.new }
   end
 
   # Removes the last value from `self`.
@@ -1343,44 +761,6 @@ class Array(T)
     end
   end
 
-  # Removes the last *n* values from `self`, at index *size - 1*.
-  # This method returns an array of the removed values, with the original order preserved.
-  #
-  # If *n* is greater than the size of `self`, all values will be removed from `self`
-  # without raising an error.
-  #
-  # ```
-  # a = ["a", "b", "c"]
-  # a.pop(2) # => ["b", "c"]
-  # a        # => ["a"]
-  #
-  # a = ["a", "b", "c"]
-  # a.pop(4) # => ["a", "b", "c"]
-  # a        # => []
-  # ```
-  #
-  # See also: `#truncate`.
-  def pop(n : Int) : Array(T)
-    if n < 0
-      raise ArgumentError.new("Can't pop negative count")
-    end
-
-    n = Math.min(n, @size)
-    ary = Array(T).new(n) { |i| @buffer[@size - n + i] }
-
-    @size -= n
-    (@buffer + @size).clear(n)
-
-    ary
-  end
-
-  # Like `pop`, but returns `nil` if `self` is empty.
-  #
-  # See also: `#truncate`.
-  def pop? : T?
-    pop { nil }
-  end
-
   # Returns an `Array` of all ordered combinations of elements taken from each
   # of `self` and *ary* as `Tuple`s.
   # Traversal of elements starts from *ary*.
@@ -1395,27 +775,6 @@ class Array(T)
   @[Deprecated("Use `Indexable#each_cartesian(*others : Indexable, &block)` instead")]
   def product(enumerable : Enumerable, &)
     self.each { |a| enumerable.each { |b| yield a, b } }
-  end
-
-  # Append. Pushes one value to the end of `self`, given that the type of the value is *T*
-  # (which might be a single type or a union of types).
-  # This method returns `self`, so several calls can be chained.
-  # See `pop` for the opposite effect.
-  #
-  # ```
-  # a = ["a", "b"]
-  # a.push("c") # => ["a", "b", "c"]
-  # a.push(1)   # Errors, because the array only accepts String.
-  #
-  # a = ["a", "b"] of (Int32 | String)
-  # a.push("c") # => ["a", "b", "c"]
-  # a.push(1)   # => ["a", "b", "c", 1]
-  # ```
-  def push(value : T) : self
-    check_needs_resize
-    @buffer[@size] = value
-    @size += 1
-    self
   end
 
   # Append multiple values. The same as `push`, but takes an arbitrary number
@@ -1433,83 +792,6 @@ class Array(T)
     end
     @size += values.size
     self
-  end
-
-  # Replaces the contents of `self` with the contents of *other*.
-  # This resizes the Array to a greater capacity but does not free memory if the given array is smaller.
-  #
-  # ```
-  # a1 = [1, 2, 3]
-  # a1.replace([1])
-  # a1                    # => [1]
-  # a1.remaining_capacity # => 3
-  # a2 = [1]
-  # a2.replace([1, 2, 3])
-  # a2 # => [1, 2, 3]
-  # ```
-  def replace(other : Array) : self
-    if other.size > @capacity
-      reset_buffer_to_root_buffer
-      resize_to_capacity(calculate_new_capacity(other.size))
-    elsif other.size > remaining_capacity
-      shift_buffer_by(remaining_capacity - other.size)
-    elsif other.size < @size
-      (@buffer + other.size).clear(@size - other.size)
-    end
-
-    @buffer.copy_from(other.to_unsafe, other.size)
-    @size = other.size
-    self
-  end
-
-  # Returns an array with all the elements in the collection reversed.
-  #
-  # ```
-  # a = [1, 2, 3]
-  # a.reverse # => [3, 2, 1]
-  # ```
-  def reverse : Array(T)
-    Array(T).new(size) { |i| @buffer[size - i - 1] }
-  end
-
-  # :inherit:
-  def rotate!(n : Int = 1) : self
-    to_unsafe_slice.rotate!(n)
-    self
-  end
-
-  # Returns an array with all the elements shifted to the left `n` times.
-  #
-  # ```
-  # a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-  # a.rotate    # => [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]
-  # a.rotate(1) # => [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]
-  # a.rotate(3) # => [3, 4, 5, 6, 7, 8, 9, 0, 1, 2]
-  # a           # => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-  # ```
-  def rotate(n = 1) : Array(T)
-    return self if size == 0
-    n %= size
-    return self if n == 0
-    res = Array(T).new(size)
-    res.to_unsafe.copy_from(@buffer + n, size - n)
-    (res.to_unsafe + size - n).copy_from(@buffer, n)
-    res.size = size
-    res
-  end
-
-  # Removes the first value of `self`, at index 0. This method returns the removed value.
-  # If the array is empty, it raises `IndexError`.
-  #
-  # ```
-  # a = ["a", "b", "c"]
-  # a.shift # => "a"
-  # a       # => ["b", "c"]
-  # ```
-  #
-  # See also: `#truncate`.
-  def shift : T
-    shift { raise IndexError.new }
   end
 
   # Removes the first value of `self`, at index 0, or otherwise invokes the given block.
@@ -1531,116 +813,6 @@ class Array(T)
     else
       shift_when_not_empty
     end
-  end
-
-  # Internal implementation of shift when we are sure the array is not empty
-  private def shift_when_not_empty
-    value = @buffer[0]
-    @size -= 1
-    @buffer.clear(1)
-
-    if empty?
-      reset_buffer_to_root_buffer
-    else
-      shift_buffer_by(1)
-    end
-
-    value
-  end
-
-  # Removes the first *n* values of `self`, starting at index 0.
-  # This method returns an array of the removed values.
-  #
-  # If *n* is greater than the size of `self`, all values will be removed from `self`
-  # without raising an error.
-  #
-  # ```
-  # a = ["a", "b", "c"]
-  # a.shift # => "a"
-  # a       # => ["b", "c"]
-  #
-  # a = ["a", "b", "c"]
-  # a.shift(4) # => ["a", "b", "c"]
-  # a          # => []
-  # ```
-  #
-  # See also: `#truncate`.
-  def shift(n : Int) : Array(T)
-    if n < 0
-      raise ArgumentError.new("Can't shift negative count")
-    end
-
-    n = Math.min(n, @size)
-    ary = Array(T).new(n) { |i| @buffer[i] }
-
-    @size -= n
-
-    @buffer.clear(n)
-
-    if empty?
-      reset_buffer_to_root_buffer
-    else
-      shift_buffer_by(n)
-    end
-
-    ary
-  end
-
-  # Removes the first value of `self`, at index 0. This method returns the removed value.
-  # If the array is empty, it returns `nil` without raising any error.
-  #
-  # ```
-  # a = ["a", "b"]
-  # a.shift? # => "a"
-  # a        # => ["b"]
-  # a.shift? # => "b"
-  # a        # => []
-  # a.shift? # => nil
-  # a        # => []
-  # ```
-  #
-  # See also: `#truncate`.
-  def shift? : T?
-    shift { nil }
-  end
-
-  # Returns a new instance with all elements in the collection randomized.
-  #
-  # See `Indexable::Mutable#shuffle!` for details.
-  def shuffle(random : Random? = nil) : Array(T)
-    dup.shuffle!(random)
-  end
-
-  # Returns a new instance with all elements sorted based on the return value of
-  # their comparison method `T#<=>` (see `Comparable#<=>`), using a stable sort algorithm.
-  #
-  # ```
-  # a = [3, 1, 2]
-  # a.sort # => [1, 2, 3]
-  # a      # => [3, 1, 2]
-  # ```
-  #
-  # See `Indexable::Mutable#sort!` for details on the sorting mechanism.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def sort : Array(T)
-    dup.sort!
-  end
-
-  # Returns a new instance with all elements sorted based on the return value of
-  # their comparison method `T#<=>` (see `Comparable#<=>`), using an unstable sort algorithm.
-  #
-  # ```
-  # a = [3, 1, 2]
-  # a.unstable_sort # => [1, 2, 3]
-  # a               # => [3, 1, 2]
-  # ```
-  #
-  # See `Indexable::Mutable#unstable_sort!` for details on the sorting mechanism.
-  #
-  # Raises `ArgumentError` if the comparison between any two elements returns `nil`.
-  def unstable_sort : Array(T)
-    dup.unstable_sort!
   end
 
   # Returns a new instance with all elements sorted based on the comparator in the
@@ -1685,18 +857,6 @@ class Array(T)
     {% end %}
 
     dup.unstable_sort!(&block)
-  end
-
-  # :inherit:
-  def sort! : Array(T)
-    to_unsafe_slice.sort!
-    self
-  end
-
-  # :inherit:
-  def unstable_sort! : self
-    to_unsafe_slice.unstable_sort!
-    self
   end
 
   # :inherit:
@@ -1778,10 +938,6 @@ class Array(T)
     self
   end
 
-  def to_a : self
-    self
-  end
-
   # Prints a nicely readable and concise string representation of this array
   # to *io*.
   #
@@ -1802,19 +958,6 @@ class Array(T)
       pp.list("[", self, "]")
     end
     pp.text "[...]" unless executed
-  end
-
-  # Returns a pointer to the internal buffer where `self`'s elements are stored.
-  #
-  # This method is **unsafe** because it returns a pointer, and the pointed might eventually
-  # not be that of `self` if the array grows and its internal buffer is reallocated.
-  #
-  # ```
-  # ary = [1, 2, 3]
-  # ary.to_unsafe[0] # => 1
-  # ```
-  def to_unsafe : Pointer(T)
-    @buffer
   end
 
   # Assumes that `self` is an array of arrays and transposes the rows and columns.
@@ -1840,75 +983,6 @@ class Array(T)
     end
   end
 
-  # Removes all elements except the *count* or less (if there aren't enough)
-  # elements starting at the given *start* index. Returns `self`.
-  #
-  # Negative values of *start* count from the end of the array.
-  #
-  # Raises `IndexError` if the *start* index is out of range.
-  #
-  # Raises `ArgumentError` if *count* is negative.
-  #
-  # ```
-  # a = [0, 1, 4, 9, 16, 25]
-  # a.truncate(2, 3) # => [4, 9, 16]
-  # a                # => [4, 9, 16]
-  # ```
-  #
-  # See also: `#pop`, `#shift`.
-  def truncate(start : Int, count : Int) : self
-    start, count = normalize_start_and_count(start, count)
-
-    if count == 0
-      clear
-      reset_buffer_to_root_buffer
-    else
-      @buffer.clear(start)
-      (@buffer + start + count).clear(size - start - count)
-      @size = count
-      shift_buffer_by(start)
-    end
-
-    self
-  end
-
-  # Removes all elements except those within the given *range*. Returns `self`.
-  #
-  # ```
-  # a = [0, 1, 4, 9, 16, 25]
-  # a.truncate(1..-3) # => [1, 4, 9]
-  # a                 # => [1, 4, 9]
-  # ```
-  def truncate(range : Range) : self
-    truncate(*Indexable.range_to_index_and_count(range, size) || raise IndexError.new)
-  end
-
-  # Returns a new `Array` by removing duplicate values in `self`.
-  #
-  # ```
-  # a = ["a", "a", "b", "b", "c"]
-  # a.uniq # => ["a", "b", "c"]
-  # a      # => [ "a", "a", "b", "b", "c" ]
-  # ```
-  def uniq : Array(T)
-    if size <= 1
-      return dup
-    end
-
-    # Heuristic: for a small array it's faster to do a linear scan
-    # than creating a Set to find out duplicates.
-    if size <= SMALL_ARRAY_SIZE
-      ary = Array(T).new
-      each do |elem|
-        ary << elem unless ary.includes?(elem)
-      end
-      return ary
-    end
-
-    # Convert the Array into a Set and then ask for its values
-    to_set.to_a
-  end
-
   # Returns a new `Array` by removing duplicate values in `self`, using the block's
   # value for comparison.
   #
@@ -1924,31 +998,6 @@ class Array(T)
       hash = to_lookup_hash { |elem| yield elem }
       hash.values
     end
-  end
-
-  # Removes duplicate elements from `self`. Returns `self`.
-  #
-  # ```
-  # a = ["a", "a", "b", "b", "c"]
-  # a.uniq! # => ["a", "b", "c"]
-  # a       # => ["a", "b", "c"]
-  # ```
-  def uniq! : self
-    if size <= 1
-      return self
-    end
-
-    # Heuristic: for small arrays we do a linear scan, which is usually
-    # faster than creating an intermediate Hash.
-    if size <= SMALL_ARRAY_SIZE
-      # We simply delete elements we've seen before
-      internal_delete do |elem, index|
-        (0...index).any? { |subindex| elem == to_unsafe[subindex] }
-      end
-      return self
-    end
-
-    uniq! &.itself
   end
 
   # Removes duplicate elements from `self`, using the block's value for comparison. Returns `self`.
@@ -1980,29 +1029,6 @@ class Array(T)
     end
 
     (@buffer + @size).clear(removed)
-
-    self
-  end
-
-  # Prepend. Adds *object* to the beginning of `self`, given that the type of the value is *T*
-  # (which might be a single type or a union of types).
-  # This method returns `self`, so several calls can be chained.
-  # See `shift` for the opposite effect.
-  #
-  # ```
-  # a = ["a", "b"]
-  # a.unshift("c") # => ["c", "a", "b"]
-  # a.unshift(1)   # Errors, because the array only accepts String.
-  #
-  # a = ["a", "b"] of (Int32 | String)
-  # a.unshift("c") # => ["c", "a", "b"]
-  # a.unshift(1)   # => [1, "c", "a", "b"]
-  # ```
-  def unshift(object : T) : self
-    check_needs_resize_for_unshift
-    shift_buffer_by(-1)
-    @buffer.value = object
-    @size += 1
 
     self
   end
@@ -2071,3 +1097,7 @@ class Array(T)
 end
 
 require "./array/buffer"
+
+require "./array/storage"
+
+require "./array/operations"

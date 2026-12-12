@@ -1,3 +1,5 @@
+# crystal: strict
+
 module Crystal::BigNum
   {% if flag?(:bits64) %}
     # :nodoc:
