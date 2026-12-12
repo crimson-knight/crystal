@@ -284,4 +284,255 @@ module Crystal
       true
     end
   end
+
+  abstract class Type
+    # :nodoc:
+    def release_after_codegen_references : Nil
+    end
+  end
+
+  module DefInstanceContainer
+    # :nodoc:
+    def release_def_instances_after_codegen : Nil
+      @def_instances = nil
+    end
+  end
+
+  module InstanceVarContainer
+    # :nodoc:
+    def release_instance_vars_after_codegen : Nil
+      @instance_vars = nil
+    end
+  end
+
+  module ClassVarContainer
+    # :nodoc:
+    def release_class_vars_after_codegen : Nil
+      @class_vars = nil
+    end
+  end
+
+  module InstanceVarInitializerContainer
+    # :nodoc:
+    def release_instance_vars_initializers_after_codegen : Nil
+      @instance_vars_initializers = nil
+    end
+  end
+
+  module GenericType
+    # :nodoc:
+    def release_generic_type_after_codegen : Nil
+      @generic_types = nil
+      @type_parameters = nil
+    end
+  end
+
+  abstract class NamedType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @types = nil
+      @locations = nil
+    end
+  end
+
+  abstract class ModuleType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @defs = nil
+      @macros = nil
+      @hooks = nil
+      @parents = nil
+    end
+  end
+
+  class NonGenericModuleType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @including_types = nil
+    end
+  end
+
+  class FileModule
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @vars = nil
+    end
+  end
+
+  class GenericModuleType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @including_types = nil
+    end
+  end
+
+  abstract class GenericInstanceType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @parents = nil
+      @generic_parents = nil
+      @type_vars.clear
+    end
+  end
+
+  class GenericClassInstanceType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @metaclass = nil
+    end
+  end
+
+  class GenericModuleInstanceType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @including_types = nil
+    end
+  end
+
+  abstract class ClassType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @subclasses.clear
+      @superclass = nil
+      @metaclass = nil
+    end
+  end
+
+  class NamedTupleType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @instantiations.clear
+    end
+  end
+
+  abstract class UnionType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @union_types.clear
+      @parents = nil
+      @metaclass = nil
+    end
+  end
+
+  class VirtualType
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @metaclass = nil
+    end
+  end
+
+  class Const
+    # :nodoc:
+    def release_after_codegen_references : Nil
+      super
+      @value = Nop.new
+      @declared_type = nil
+      @fake_def = nil
+      @visitor = nil
+    end
+  end
+
+  class Program
+    # Severs outgoing references across the typed program graph right after
+    # `Codegen (crystal)` when the caller discards `Program` and the AST.
+    #
+    # Boehm GC scans stacks and registers conservatively, so a single stale
+    # pointer on a background fiber's stack (for example, `signal-loop` after
+    # handling `SIGCHLD` from a macro run) pointing into any `Type`, `Def`, or
+    # `Program` would otherwise keep the entire front-end graph alive. Clearing
+    # top-level tables and per-type edges turns any conservative false hit into
+    # an isolated object so the collector can reclaim and unmap the front-end
+    # heap deterministically before LLVM optimizes and emits object files.
+    #
+    # Must only be called when nothing will read this `Program` again.
+    def release_after_codegen : Nil
+      visited = Set(UInt64).new
+      release_type_graph(self, visited)
+      @file_modules.each_value { |file_module| release_type_graph(file_module, visited) }
+      @unions.each_value { |union_type| release_type_graph(union_type, visited) }
+
+      @file_modules.clear
+      @unions.clear
+      @vars = MetaVars.new
+      @virtual_files.clear
+      @symbols.clear
+      @requires.clear
+      @file_dependencies.clear
+      @splat_expansions.clear
+      @after_inference_types.clear
+      @const_slices.clear
+      @const_initializers.clear
+      @class_var_initializers.clear
+      @predefined_constants.clear
+      @compiled_macros_cache.clear
+      @temp_vars.clear
+      @macro_types.clear
+      @finished_hooks.clear
+      @declared_defs_to_check.clear
+      @erased_type_vars_by_instance.clear
+      @erased_instances_without_subclasses.clear
+      @refused_erased_instances.clear
+      @generic_bounds.clear
+      @generic_type_once_scans.clear
+      @generic_type_once_warned.clear
+      @type_once_union_forwards.clear
+      @strict_files.clear
+      @strict_directories.clear
+      @strict_marker_by_file.clear
+      @pre_parsed_files = nil
+      @last_inference_edge_releaser = nil
+      @macro_source_store = nil
+      @cleanup_transformer = nil
+      @literal_expander = nil
+      @nil_var = nil
+      @instantiation_records = nil
+      @strict_tool_recorder = nil
+      @source_overrides = nil
+      {% unless flag?(:without_llvm) %}
+        @dispatch_prune = nil
+        @ir_skip = nil
+        @owner_shape_walk_cache = nil
+        @stable_numbering = nil
+        @llvm_id = nil
+        @compiler = nil
+        @infer_reuse_replaced_def_ids.clear
+      {% end %}
+      @string_pool = StringPool.new
+    end
+
+    private def release_type_graph(type : Type, visited : Set(UInt64)) : Nil
+      return unless visited.add?(type.object_id)
+
+      if type.is_a?(GenericType)
+        type.each_instantiated_type { |instance| release_type_graph(instance, visited) }
+      end
+      type.types?.try &.each_value { |nested| release_type_graph(nested, visited) }
+      release_type_graph(type.metaclass, visited) unless type.metaclass?
+      if virtual_type = type.existing_virtual_type
+        release_type_graph(virtual_type, visited)
+      end
+      if type.is_a?(ClassType)
+        type.subclasses.each { |sub| release_type_graph(sub, visited) }
+      end
+
+      type.release_def_instances_after_codegen if type.is_a?(DefInstanceContainer)
+      type.release_instance_vars_after_codegen if type.is_a?(InstanceVarContainer)
+      type.release_class_vars_after_codegen if type.is_a?(ClassVarContainer)
+      type.release_instance_vars_initializers_after_codegen if type.is_a?(InstanceVarInitializerContainer)
+      type.release_generic_type_after_codegen if type.is_a?(GenericType)
+      type.release_after_codegen_references
+    end
+  end
 end
