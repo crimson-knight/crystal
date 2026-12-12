@@ -71,12 +71,26 @@ describe Crystal::PrebuiltCache do
     end
 
     context "at the boundary for the partition count" do
+      it "accepts the last count that fits the digest budget without allocating its roster" do
+        with_release_prebuilt_cache do |cache|
+          Crystal::PrebuiltCache.new(cache.key, 32_768, "settings").partition_count.should eq(32_768)
+        end
+      end
+
       it "supports two release partitions" do
         with_release_prebuilt_cache { |cache| cache.partition_count.should eq(2) }
       end
     end
 
     context "just past the boundary for the partition count" do
+      it "refuses the first impossible count at construction" do
+        with_release_prebuilt_cache do |cache|
+          expect_raises(Crystal::PrebuiltCache::Refusal, "oversized manifest") do
+            Crystal::PrebuiltCache.new(cache.key, 32_769, "settings")
+          end
+        end
+      end
+
       it "rejects one release partition and counts too large for any manifest" do
         with_release_prebuilt_cache do |cache|
           expect_raises(Crystal::PrebuiltCache::Refusal, "at least two release partitions") do
@@ -180,6 +194,39 @@ describe Crystal::PrebuiltCache do
   end
 
   describe ".check_export_destination" do
+    {% if flag?(:darwin) %}
+      context "at the boundary of a companion name" do
+        it "permits a distinct sibling" do
+          with_tempdir { Crystal::PrebuiltCache.check_export_destination("app.dwarf.tmp2", "app").should be_nil }
+        end
+      end
+
+      context "just past the boundary of a companion name" do
+        it "reserves companion paths through an alias and a parent component" do
+          with_tempdir do
+            Dir.mkdir_p("local/nested")
+            File.symlink("local/nested", "alias")
+            {"app.dwarf", "app.dwarf.tmp", "APP.DWARF"}.each do |filename|
+              expect_raises(Crystal::PrebuiltCache::Refusal, "destination is a DWARF companion") do
+                Crystal::PrebuiltCache.check_export_destination("alias/../#{filename}", "local/app")
+              end
+            end
+          end
+        end
+
+        it "protects a supplied directory named for a companion" do
+          with_tempdir do
+            {"app.dwarf", "app.dwarf.tmp"}.each do |directory|
+              Dir.mkdir(directory)
+              expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+                Crystal::PrebuiltCache.check_read_only_root(directory, "local", "app", nil)
+              end
+            end
+          end
+        end
+      end
+    {% end %}
+
     it "allows a fresh name in the working directory" do
       with_release_prebuilt_cache do
         Crystal::PrebuiltCache.check_export_destination("fresh", "app")
@@ -266,6 +313,47 @@ describe Crystal::PrebuiltCache do
   end
 
   describe "#export" do
+    context "at the boundary of a flat filename" do
+      it "round trips a module whose hash filename is exactly 255 bytes" do
+        with_multi_module_prebuilt_cache do |cache|
+          stem = "a" * 250
+          "#{stem}.hash".bytesize.should eq(255)
+          File.rename("local/Framework.o3.o", "local/#{stem}.o")
+          File.rename("local/Framework.o3.hash", "local/#{stem}.hash")
+          pin = cache.export("local", "long", ["#{stem}.o"])
+          cache.seed("long", "recipient", pin).should eq(1)
+          File.read("recipient/#{stem}.o").should eq("mm-object-0")
+          File.file?("recipient/#{stem}.hash").should be_true
+        end
+      end
+    end
+
+    context "just past the boundary of a flat filename" do
+      it "refuses a 256-byte name on either route before opening any payload" do
+        with_multi_module_prebuilt_cache do |cache|
+          stem = "a" * 249 + "é"
+          "#{stem}.hash".bytesize.should eq(256)
+          expect_raises(Crystal::PrebuiltCache::Refusal, "cache roster mismatch") do
+            cache.export("local", "long", ["#{stem}.o"])
+          end
+          path = "bundle/manifest.json"
+          File.write(path, File.read(path).gsub("Framework.o3", stem))
+          prebuilt_refusal(cache).should eq("cache roster mismatch")
+        end
+      end
+
+      it "refuses a missing module stem and a missing extension" do
+        with_multi_module_prebuilt_cache do |cache|
+          {".o", "unit"}.each do |filename|
+            expect_raises(Crystal::PrebuiltCache::Refusal, "module roster mismatch") do
+              cache.export("local", "out", [filename])
+            end
+            File.exists?("out").should be_false
+          end
+        end
+      end
+    end
+
     it "exports .o, .hash, stable_numbering.json, and ir_skip_manifest.bin while omitting .bc and local incremental_cache.json" do
       with_multi_module_prebuilt_cache do |cache|
         Dir.children("bundle").any?(&.ends_with?(".bc")).should be_false

@@ -86,6 +86,52 @@ end
 
 describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
   describe "#run" do
+    {% unless flag?(:win32) %}
+      context "at the boundary of cache discovery" do
+        it "uses the first usable root even when a later default points into the bundle" do
+          with_tempfile("prebuilt-discovery-safe") do |root|
+            write_scaffold_fixture(root, app_entry: "main.cr", greeting: "safe")
+            bundle = File.join(root, "bundle")
+            Dir.mkdir(bundle)
+            cache = File.join(root, "cache")
+            result = capture_result_within(
+              [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--prebuilt-cache", bundle],
+              env: {"CRYSTAL_CACHE_DIR" => cache, "XDG_CACHE_HOME" => bundle, "CRYSTAL_PREBUILT_CACHE_SHA256" => nil}, chdir: root)
+            result.status.success?.should be_true
+            result.error.should contain("expected a trusted manifest SHA256")
+            Dir.empty?(bundle).should be_true
+            Dir.empty?(cache).should be_false
+            capture_result_within([File.join(root, "out")], chdir: root).output.strip.should eq("[framework:safe:4]")
+          end
+        end
+      end
+
+      context "just past the boundary of cache discovery" do
+        {"explicit", "xdg", "home", "fallback"}.each do |route|
+          it "protects the bundle before creating the #{route} cache directory" do
+            with_tempfile("prebuilt-discovery") do |root|
+              write_scaffold_fixture(root, app_entry: "main.cr", greeting: "unsafe")
+              bundle = File.join(root, "bundle")
+              Dir.mkdir(bundle)
+              File.write(File.join(bundle, "manifest.json"), "unchanged")
+              before = scaffold_snapshot(bundle)
+              local = route == "explicit" ? File.join(bundle, "cache") : nil
+              local = File.join(root, "shard.lock") if route == "fallback"
+              env = {"CRYSTAL_CACHE_DIR" => local, "XDG_CACHE_HOME" => route == "home" ? nil : bundle, "HOME" => bundle}
+              result = capture_result_within(
+                [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--prebuilt-cache", bundle],
+                env: env, chdir: root)
+              result.status.success?.should be_false
+              result.error.should contain("unsafe prebuilt cache: prebuilt cache overlaps a writable build path")
+              Dir.children(bundle).should eq(["manifest.json"])
+              scaffold_snapshot(bundle).should eq(before)
+              File.exists?(File.join(root, "out")).should be_false
+            end
+          end
+        end
+      end
+    {% end %}
+
     it "exports only the current link after an ordinary build with unchanged inputs and output" do
       with_tempfile("prebuilt-transition") do |root|
         app = File.join(root, "app")
@@ -129,6 +175,82 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
     end
 
     context "just past the boundary for export inputs" do
+      {% if flag?(:darwin) %}
+        {"out.dwarf", "out.dwarf.tmp"}.each do |destination|
+          it "reserves #{destination} before linking or publishing a bundle" do
+            with_tempfile("prebuilt-companion") do |root|
+              write_scaffold_fixture(root, app_entry: "main.cr", greeting: "early")
+              result = capture_result_within(
+                [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--export-prebuilt-cache", destination],
+                env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
+              result.status.success?.should be_false
+              result.error.should contain("can't export prebuilt cache: destination is a DWARF companion")
+              Dir.children(root).sort.should eq(%w(lib shard.lock src))
+            end
+          end
+        end
+      {% end %}
+
+      {"--export-prebuilt-cache", "--prebuilt-cache"}.each do |option|
+        it "rejects impossible release counts before parsing the source for #{option}" do
+          with_tempfile("prebuilt-count") do |root|
+            write_scaffold_fixture(root, app_entry: "main.cr", greeting: "early")
+            # A regression stops at the parser, before a huge allocation.
+            File.write(File.join(root, "src/main.cr"), "def (")
+            {"32769", Int32::MAX.to_s}.each do |count|
+              result = capture_result_within(
+                [crystal, "build", "src/main.cr", "-o", "out", "--release", "--release-units", count, option, "bundle"],
+                env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
+              result.status.success?.should be_false
+              result.error.should contain("oversized manifest")
+              result.error.should_not contain("syntax error")
+              Dir.children(root).sort.should eq(%w(lib shard.lock src))
+            end
+          end
+        end
+      end
+
+      {false, true}.each do |warm|
+        it "refuses multi-module export with IR skipping disabled and a #{warm ? "populated" : "fresh"} cache" do
+          with_tempfile("prebuilt-no-skip") do |root|
+            write_scaffold_fixture(root, app_entry: "main.cr", greeting: "early")
+            cache = File.join(root, "cache")
+            args = [crystal, "build", "src/main.cr", "-o", "out", "--incremental"]
+            previous = if warm
+                         first = capture_result_within(args, env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_IR_SKIP" => "1"}, chdir: root)
+                         first.status.success?.should be_true
+                         File.rename(File.join(root, "out"), File.join(root, "previous"))
+                         old = Dir.glob("#{cache}/*/ir_skip_manifest.bin").first
+                         {old, scaffold_sha(old)}
+                       end
+            result = capture_result_within(args + ["--export-prebuilt-cache", "bundle"],
+              env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_IR_SKIP" => "0"}, chdir: root)
+            result.status.success?.should be_false
+            result.error.should contain("multi-module prebuilt cache requires IR skipping")
+            File.exists?(File.join(root, "out")).should be_false
+            File.exists?(File.join(root, "bundle")).should be_false
+            Dir.glob("#{cache}/*/portable_paths").should be_empty
+            if previous
+              scaffold_sha(previous[0]).should eq(previous[1])
+            else
+              Dir.glob("#{cache}/*/ir_skip_manifest.bin").should be_empty
+            end
+          end
+        end
+      end
+
+      it "keeps the export separate from the cache subject to cleanup" do
+        with_tempfile("prebuilt-export-root") do |root|
+          write_scaffold_fixture(root, app_entry: "main.cr", greeting: "early")
+          result = capture_result_within(
+            [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--export-prebuilt-cache", "cache"],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
+          result.status.success?.should be_false
+          result.error.should contain("export destination overlaps the writable cache")
+          Dir.children(root).sort.should eq(%w(lib shard.lock src))
+        end
+      end
+
       it "refuses an unusable export destination before compiling or writing the executable" do
         with_tempfile("prebuilt-export-destination") do |root|
           app = File.join(root, "app")

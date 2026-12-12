@@ -167,6 +167,16 @@ private def expect_exact_backtrace(line_patch_program : LinePatchProgram) : Nil
   cast_message.should contain("Cast from String to Int32 failed, at #{line_patch_program.directory}/model.cr:#{cast_line}:")
 end
 
+private def expect_macro_backtrace(recipient : LinePatchProgram, donor : LinePatchProgram, line : Int32) : Nil
+  {% if flag?(:darwin) || flag?(:linux) %}
+    recipient.line_of("model.cr", "define_reader answer, 42").should eq(line)
+    trace = recipient.error_output("macro")
+    trace.should contain("raised inside generated answer")
+    trace.should contain("./model.cr:#{line}:3 in 'answer'")
+    trace.should_not contain(donor.directory)
+  {% end %}
+end
+
 # Stop at the public configuration callback. The skip decision immediately
 # after it needs the effective state, including the exact marker contents.
 private def portable_configuration(marker : String?, incremental : Bool = true) : {Bool, String}
@@ -412,10 +422,12 @@ describe "Code gen: patching the lines of modules whose source only moved" do
         cache.seed(bundle, recipient.cache_directory, pin).should be > 0
 
         Dir.cd(recipient.directory) do
+          macro_line = recipient.line_of("model.cr", "define_reader answer, 42")
           seeded, _ = recipient.build
           seeded.skipped_units.should be > 0
           recipient.output.should eq(EXPECTED_OUTPUT)
           expect_exact_backtrace(recipient)
+          expect_macro_backtrace(recipient, donor, macro_line)
           recipient.error_output("cast").should_not contain(donor.directory)
           recipient.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Inserted.\n")
           shifted, _ = recipient.build
@@ -423,6 +435,7 @@ describe "Code gen: patching the lines of modules whose source only moved" do
           shifted.shifted_functions.should be > 0
           recipient.output.should eq(EXPECTED_OUTPUT)
           expect_exact_backtrace(recipient)
+          expect_macro_backtrace(recipient, donor, macro_line + 1)
         end
       end
     end
