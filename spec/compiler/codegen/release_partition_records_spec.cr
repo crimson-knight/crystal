@@ -278,23 +278,39 @@ describe "Compiler#release_module_bitcode?" do
   end
 end
 
-private def build_partitioned_program_with(directory, label, source = PARTITION_RECORDS_PROGRAM, *,
-                                           release_units = 4, n_threads = 8, release_partition_workers : Int32? = nil,
+private alias PartitionStage = Crystal::Compiler::ReleasePartitionStage
+private alias TrackedPartition = Crystal::Compiler::CompilationUnit::ReleasePartition
+
+private def disposed_partition?(partition : TrackedPartition, context : LLVM::Context) : Bool
+  context.@disposed && partition.@context.nil? && partition.@llvm_mod.nil?
+end
+
+private class UnprintablePartitionError < Exception
+  getter? attempted = false
+
+  def inspect_with_backtrace(io : IO) : Nil
+    @attempted = true
+    raise RuntimeError.new("simulated formatter failure")
+  end
+end
+
+private def build_partitioned_program_with(directory : String, label : String, *,
+                                           release_units : UInt8 = 4, n_threads : UInt8 = 8, release_partition_workers : UInt8? = nil,
                                            release_partition_fibers : Bool? = nil,
-                                           memory_budget : Crystal::MemoryBudget? = Crystal::MemoryBudget.parse("64G"),
                                            & : Crystal::Compiler ->) : Crystal::Compiler
+  source = PARTITION_RECORDS_PROGRAM
   program = File.join(directory, "program.cr")
   File.write(program, source)
   Dir.mkdir_p(File.join(directory, label))
 
   compiler = Crystal::Compiler.new
   compiler.release!
-  compiler.release_units = release_units
+  compiler.release_units = release_units.to_i
   compiler.release_islands = false
-  compiler.n_threads = n_threads
-  compiler.release_partition_workers = release_partition_workers
+  compiler.n_threads = n_threads.to_i
+  compiler.release_partition_workers = release_partition_workers.try(&.to_i)
   compiler.release_partition_fibers = release_partition_fibers
-  compiler.memory_budget = memory_budget if memory_budget
+  compiler.memory_budget = Crystal::MemoryBudget.parse("64G")
   compiler.debug = Crystal::Debug::None
   yield compiler
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
@@ -396,6 +412,94 @@ describe "Compiler release partition workers" do
 
   {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
     describe Crystal::Compiler::ReleasePartitionThreadPool do
+      it "compiles at the maximum cap, defaults to that cap, and rejects its successor before allocating a thread" do
+        pool = Crystal::Compiler::ReleasePartitionThreadPool.new(64)
+        begin
+          Crystal::Compiler::ReleasePartitionThreadPool.new.maximum_thread_count.should eq(64_u8)
+          pool.maximum_thread_count.should eq(64_u8)
+          expect_raises(ArgumentError, "at most 64") { Crystal::Compiler::ReleasePartitionThreadPool.new(65) }
+          expect_raises(ArgumentError, "at most 64") { Crystal::Compiler::ReleasePartitionThreadPool.new(Int32::MAX) }
+          pool.thread_count.should eq(0)
+          with_tempfile("release_partition_maximum_cap") do |directory|
+            Dir.mkdir_p(directory)
+            result = build_partitioned_program_with(directory, "maximum", release_units: 2, release_partition_fibers: false) do |compiler|
+              compiler.release_partition_thread_pool = pool
+            end
+            unit_with_partitions(result).partition_worker_count.should eq(2)
+            pool.thread_count.should eq(1)
+            pool.outstanding_job_count.should eq(0)
+            Process.capture(executable_of(directory, "maximum")).should eq(PARTITION_RECORDS_OUTPUT)
+          end
+        ensure
+          pool.close
+        end
+      end
+
+      it "keeps the same worker available after the job and its exception formatter both raise" do
+        pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
+        begin
+          failure = UnprintablePartitionError.new
+          workers = WaitGroup.new
+          threads = Channel(UInt64).new(2)
+          slot = pool.run(workers) do
+            threads.send(Thread.current.object_id)
+            raise failure
+          end
+          workers.wait
+          failure.attempted?.should be_true
+          pool.thread_count.should eq(1)
+          pool.outstanding_job_count.should eq(0)
+          pool.run(workers) { threads.send(Thread.current.object_id) }.should eq(slot)
+          workers.wait
+          threads.receive.should eq(threads.receive)
+          pool.outstanding_job_count.should eq(0)
+        ensure
+          pool.close
+        end
+      end
+
+      it "closes admission during a job, balances rejected work, drains and retires the last worker" do
+        exited = Channel(Nil).new(1)
+        pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1) do |name, body|
+          Fiber::ExecutionContext::Isolated.new(name) do
+            body.call
+            exited.send(nil)
+          end
+          nil
+        end
+        release = Channel(Nil).new
+        started = Channel(Nil).new(1)
+        completed = Channel(Bool).new(1)
+        accepted = WaitGroup.new
+        rejected = WaitGroup.new
+        begin
+          pool.thread_count.should eq(0)
+          pool.run(accepted) do
+            started.send(nil)
+            release.receive?
+            completed.send(true)
+          end.should eq(0)
+          started.receive
+          pool.outstanding_job_count.should eq(1)
+          pool.close
+          pool.close
+          expect_raises(Channel::ClosedError, "Channel is closed") { pool.run(rejected) { raise "closed pool ran a job" } }
+          rejected.wait
+          pool.thread_count.should eq(1)
+          pool.outstanding_job_count.should eq(1)
+          release.close
+          accepted.wait
+          completed.receive.should be_true
+          exited.receive
+          pool.outstanding_job_count.should eq(0)
+          pool.thread_count.should eq(0)
+          expect_raises(Channel::ClosedError) { pool.run { raise "retired worker ran a job" } }
+        ensure
+          release.close
+          pool.close
+        end
+      end
+
       it "rejects caps below 1 and enforces one under the cap, at the cap, and one over the cap" do
         expect_raises(ArgumentError, "at least 1") { Crystal::Compiler::ReleasePartitionThreadPool.new(0) }
         expect_raises(ArgumentError, "at least 1") { Crystal::Compiler::ReleasePartitionThreadPool.new(-1) }
@@ -486,7 +590,7 @@ describe "Compiler release partition workers" do
           wave1_started = Channel(Nil).new(3)
           wave1_release = Channel(Nil).new(3)
           wave1_threads = Array(UInt64).new(3, 0_u64)
-          wave1_slots = Array(Int32).new(3, -1)
+          wave1_slots = Array(UInt8).new(3, UInt8::MAX)
           wave1_done = WaitGroup.new(1)
           3.times do |index|
             wave1_slots[index] = pool.run(wave1_done) do
@@ -499,13 +603,13 @@ describe "Compiler release partition workers" do
           3.times { wave1_release.send(nil) }
           wave1_done.done
           wave1_done.wait
-          wave1_slots.sort.should eq([0, 1, 2])
+          wave1_slots.sort.should eq([0_u8, 1_u8, 2_u8])
           wave1_threads.uniq.size.should eq(3)
 
           wave2_threads = Array(UInt64).new(3, 0_u64)
           wave2_done = WaitGroup.new(1)
           [2, 0, 1].each do |index|
-            slot = pool.run(wave2_done, preferred_slot: wave1_slots[index]) do
+            slot = pool.run(wave2_done, preferred_slot: wave1_slots[index].to_i) do
               wave2_threads[index] = Thread.current.object_id
             end
             slot.should eq(wave1_slots[index])
@@ -655,14 +759,58 @@ describe "Compiler release partition workers" do
         end
       end
 
+      it "leaves a delayed caller its own partition through emission and reuse" do
+        with_tempfile("release_partition_delayed_caller") do |directory|
+          Dir.mkdir_p(directory)
+          pool = Crystal::Compiler::ReleasePartitionThreadPool.new(3)
+          begin
+            {"emitted", "reused"}.each do |label|
+              prepared = Array(UInt64).new(4, 0_u64)
+              finished = Array(UInt64).new(4, 0_u64)
+              remote_done = Channel(Nil).new(3)
+              caller = 0_u64
+              result = build_partitioned_program_with(directory, label, release_partition_fibers: false) do |compiler|
+                compiler.release_partition_thread_pool = pool
+                compiler.on_return_free_malloc_memory = -> do
+                  if Fiber::ExecutionContext.current.is_a?(Fiber::ExecutionContext::Isolated)
+                    remote_done.send(nil)
+                  end
+                  nil
+                end
+                compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+                  case stage
+                  when .loaded?
+                    prepared[partition.index] = Thread.current.object_id
+                  when .before_local_finish?
+                    caller = Thread.current.object_id
+                    # Every remote lane has finished its last chance to steal.
+                    3.times { remote_done.receive }
+                  when .finished?
+                    finished[partition.index] = Thread.current.object_id
+                  end
+                  nil
+                end
+              end
+              unit_with_partitions(result).reused_partition_count.should eq(label == "emitted" ? 0 : 4)
+              prepared.uniq.size.should eq(4)
+              prepared.first.should eq(caller)
+              finished.should eq(prepared)
+              pool.outstanding_job_count.should eq(0)
+            end
+          ensure
+            pool.close
+          end
+        end
+      end
+
       it "returns freed C-allocator memory after pre-split, on each Wave 2 worker, and after partition disposal" do
         with_tempfile("release_partition_page_return") do |directory|
           Dir.mkdir_p(directory)
           pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4)
           begin
             # 4 workers (calling thread + 3 pool threads): 1 post-split + 4 Wave 2 workers + 1 post-plan = 6 calls.
-            total_calls = Atomic(Int32).new(0)
-            isolated_calls = Atomic(Int32).new(0)
+            total_calls = Atomic(UInt8).new(0_u8)
+            isolated_calls = Atomic(UInt8).new(0_u8)
             FileUtils.rm_rf(program_cache_directory(directory))
             build_partitioned_program_with(directory, "page_return_mt", release_units: 4, n_threads: 4, release_partition_fibers: false) do |compiler|
               compiler.release_partition_thread_pool = pool
@@ -678,8 +826,8 @@ describe "Compiler release partition workers" do
             isolated_calls.get.should eq(3)
 
             # 1 worker (calling thread only): 1 post-split + 1 Wave 2 worker + 1 post-plan = 3 calls, 0 isolated.
-            single_total = Atomic(Int32).new(0)
-            single_isolated = Atomic(Int32).new(0)
+            single_total = Atomic(UInt8).new(0_u8)
+            single_isolated = Atomic(UInt8).new(0_u8)
             FileUtils.rm_rf(program_cache_directory(directory))
             build_partitioned_program_with(directory, "page_return_1w", release_units: 4, n_threads: 1, release_partition_fibers: false) do |compiler|
               compiler.release_partition_thread_pool = pool
@@ -701,7 +849,7 @@ describe "Compiler release partition workers" do
 
       it "does not inflate counters or wedge live workers when thread creation raises partway through a wave" do
         # Pool level: 2 threads start, 3rd raises.
-        started_threads = 0
+        started_threads = 0_u8
         unit_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4) do |name, body|
           started_threads += 1
           raise RuntimeError.new("simulated thread creation failure") if started_threads >= 3
@@ -735,9 +883,9 @@ describe "Compiler release partition workers" do
 
           # Surviving 2 threads still accept and finish jobs without wedging.
           followup = WaitGroup.new(1)
-          completed = Channel(Int32).new(2)
+          completed = Channel(UInt8).new(2)
           2.times do |index|
-            unit_pool.run(followup) { completed.send(index) }
+            unit_pool.run(followup) { completed.send(index.to_u8) }
           end
           followup.done
           followup.wait
@@ -754,7 +902,7 @@ describe "Compiler release partition workers" do
         # 3-worker build (calling thread + 2 surviving threads) reuses them.
         with_tempfile("release_partition_pool_partial_start_failure") do |directory|
           Dir.mkdir_p(directory)
-          compiler_starts = 0
+          compiler_starts = 0_u8
           compiler_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4) do |name, body|
             compiler_starts += 1
             raise RuntimeError.new("simulated partition thread failure") if compiler_starts >= 3
@@ -762,7 +910,7 @@ describe "Compiler release partition workers" do
             nil
           end
           begin
-            page_returns = Atomic(Int32).new(0)
+            page_returns = Atomic(UInt8).new(0_u8)
             FileUtils.rm_rf(program_cache_directory(directory))
             expect_raises(RuntimeError, "simulated partition thread failure") do
               build_partitioned_program_with(directory, "failed", release_units: 4, n_threads: 4, release_partition_fibers: false) do |compiler|
@@ -793,15 +941,139 @@ describe "Compiler release partition workers" do
     end
   {% end %}
 
+  it "releases the plan after its last reader and disposes each context before writing, on reuse and on failed emission" do
+    with_tempfile("release_partition_context_lifetime") do |directory|
+      Dir.mkdir_p(directory)
+      {"emit", "reuse", "fail"}.each do |label|
+        FileUtils.rm_rf(program_cache_directory(directory)) if label == "fail"
+        contexts = Array(LLVM::Context?).new(2, nil)
+        stages = Array.new(2) { [] of PartitionStage }
+        disposed = Array.new(2) { [] of Bool }
+        plan_states = [] of Bool
+        plans = [] of LLVM::PartitionPlan
+        observe = ->(compiler : Crystal::Compiler) do
+          compiler.on_release_partition_plan = ->(plan : LLVM::PartitionPlan) do
+            plans << plan
+            plan_states << plan.@disposed
+            nil
+          end
+          compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+            index = partition.index
+            plan = plans.first
+            if stage.loaded?
+              contexts[index] = partition.@context
+              plan_states << plan.@disposed
+            elsif stage.emitting? || stage.reusing?
+              plan_states << plan.@disposed
+            end
+            unless stage.before_local_finish?
+              context = contexts[index] || raise "missing partition context"
+              stages[index] << stage
+              disposed[index] << disposed_partition?(partition, context)
+              if stage.emitting? && label == "fail" && index == 0
+                # Force the real object rename to fail after LLVM emission.
+                Dir.mkdir_p(partition.object_name)
+              end
+            end
+            nil
+          end
+          nil
+        end
+
+        if label == "fail"
+          expect_raises(File::Error, "Error renaming file") do
+            build_partitioned_program_with(directory, label, release_units: 2, n_threads: 1, &observe)
+          end
+          stages[0].should eq([PartitionStage::Loaded, PartitionStage::Emitting, PartitionStage::Finished, PartitionStage::Cleaned])
+          disposed[0].should eq([false, false, true, true])
+          disposed.each { |states| states.last.should be_true }
+        else
+          result = build_partitioned_program_with(directory, label, release_units: 2, n_threads: 1, &observe)
+          unit_with_partitions(result).reused_partition_count.should eq(label == "emit" ? 0 : 2)
+          2.times do |index|
+            if label == "emit"
+              stages[index].should eq([PartitionStage::Loaded, PartitionStage::Emitting, PartitionStage::WritingRecord, PartitionStage::Finished, PartitionStage::Cleaned])
+              disposed[index].should eq([false, false, true, true, true])
+            else
+              stages[index].should eq([PartitionStage::Loaded, PartitionStage::Reusing, PartitionStage::Finished, PartitionStage::Cleaned])
+              disposed[index].should eq([false, false, true, true])
+            end
+          end
+          {% if flag?(:without_mt) %}
+            plan_states.should eq([false, false, false, true, true])
+          {% else %}
+            plan_states.should eq([false, false, true, true, true])
+          {% end %}
+        end
+      end
+    end
+  end
+
   {% unless flag?(:without_mt) %}
+    it "joins a partially emitted second wave before disposing abandoned partitions and recovers" do
+      with_tempfile("release_partition_finish_abort") do |directory|
+        Dir.mkdir_p(directory)
+        launches = 0_u8
+        emitted = Channel(Nil).new(1)
+        release = Channel(Nil).new(1)
+        contexts = Array(LLVM::Context?).new(4, nil)
+        cleaned = Array(Bool).new(4, false)
+        finished = Array(Bool).new(4, false)
+        cleanup_saw_completion = false
+        expect_raises(RuntimeError, "simulated second wave launch failure") do
+          build_partitioned_program_with(directory, "aborted", release_partition_fibers: true) do |compiler|
+            compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) do
+              launches += 1
+              if launches == 5
+                # Three prepare launches and one finish launch succeeded.
+                emitted.receive
+                release.send(nil)
+                raise RuntimeError.new("simulated second wave launch failure")
+              end
+              ::spawn(&body)
+              nil
+            end
+            compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+              index = partition.index
+              case stage
+              when .loaded?
+                contexts[index] = partition.@context
+              when .writing_record?
+                if index == 1
+                  emitted.send(nil)
+                  release.receive
+                end
+              when .finished?
+                finished[index] = true
+              when .cleaned?
+                context = contexts[index] || raise "partition was never loaded"
+                cleaned[index] = disposed_partition?(partition, context)
+                cleanup_saw_completion = finished[1] if index == 0
+              end
+              nil
+            end
+          end
+        end
+        launches.should eq(5)
+        cleanup_saw_completion.should be_true
+        finished.should eq([false, true, false, false])
+        cleaned.should eq([true, true, true, true])
+        partition_record_count(directory).should eq(1)
+        recovered = build_partitioned_program_with(directory, "recovered", release_partition_fibers: true) { }
+        unit_with_partitions(recovered).reused_partition_count.should eq(1)
+        partition_record_count(directory).should eq(4)
+        Process.capture(executable_of(directory, "recovered")).should eq(PARTITION_RECORDS_OUTPUT)
+      end
+    end
+
     it "rolls back the wait group and waits for started fibers when fiber creation raises partway through a wave" do
       # Wave level: 2 fibers start, 3rd fiber launch raises; both started
       # fibers finish cleanly before the error propagates.
       compiler = Crystal::Compiler.new
-      launch_count = 0
+      launch_count = 0_u8
       started = Channel(Nil).new(2)
       release = Channel(Nil).new(2)
-      completed_count = Atomic(Int32).new(0)
+      completed_count = Atomic(UInt8).new(0_u8)
       aborted = false
       compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) do
         launch_count += 1
@@ -849,9 +1121,10 @@ describe "Compiler release partition workers" do
       # and a follow-up fibers build succeeds.
       with_tempfile("release_partition_fiber_partial_start_failure") do |directory|
         Dir.mkdir_p(directory)
-        compiler_launches = 0
-        active_fibers = Atomic(Int32).new(0)
-        started_fibers = Atomic(Int32).new(0)
+        compiler_launches = 0_u8
+        wrappers_done = WaitGroup.new(2)
+        active_fibers = Atomic(UInt8).new(0_u8)
+        started_fibers = Atomic(UInt8).new(0_u8)
         FileUtils.rm_rf(program_cache_directory(directory))
         expect_raises(RuntimeError, "simulated partition fiber failure") do
           build_partitioned_program_with(directory, "failed_fibers", release_units: 4, n_threads: 4, release_partition_fibers: true) do |each_compiler|
@@ -865,6 +1138,7 @@ describe "Compiler release partition workers" do
                   body.call
                 ensure
                   active_fibers.sub(1)
+                  wrappers_done.done
                 end
               end
               nil
@@ -872,6 +1146,7 @@ describe "Compiler release partition workers" do
           end
         end
         started_fibers.get.should eq(2)
+        wrappers_done.wait
         active_fibers.get.should eq(0)
 
         FileUtils.rm_rf(program_cache_directory(directory))
@@ -884,10 +1159,10 @@ describe "Compiler release partition workers" do
     it "holds the wave wait group sentinel so immediate worker completion during registration never wakes early" do
       compiler = Crystal::Compiler.new
       200.times do
-        pending = Channel(Int32).new(8)
-        8.times { |index| pending.send(index) }
+        pending = Channel(UInt8).new(8)
+        8.times { |index| pending.send(index.to_u8) }
         pending.close
-        processed = Atomic(Int32).new(0)
+        processed = Atomic(UInt8).new(0_u8)
         Crystal::Compiler.run_worker_wave(8) do |workers|
           compiler.spawn_partition_fiber(workers) do
             while pending.receive?
@@ -902,10 +1177,10 @@ describe "Compiler release partition workers" do
         pool = Crystal::Compiler::ReleasePartitionThreadPool.new(4)
         begin
           200.times do
-            pending = Channel(Int32).new(4)
-            4.times { |index| pending.send(index) }
+            pending = Channel(UInt8).new(4)
+            4.times { |index| pending.send(index.to_u8) }
             pending.close
-            processed = Atomic(Int32).new(0)
+            processed = Atomic(UInt8).new(0_u8)
             Crystal::Compiler.run_worker_wave(4) do |workers|
               pool.run(workers) do
                 while pending.receive?
