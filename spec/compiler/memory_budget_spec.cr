@@ -171,6 +171,39 @@ describe Crystal::MemoryBudget do
   end
 
   describe ".default_ceiling and .for_command" do
+    it "accepts the smallest ceiling and rejects smaller, empty, malformed and overflowing values" do
+      Crystal::MemoryBudget.parse_ceiling("256M").bytes.should eq(Crystal::MemoryBudget::MINIMUM_BYTES)
+      ["262143K", "", "0", "-1", "unlimited", "8589934592G"].each do |size|
+        expect_raises(Crystal::Error, "Invalid --memory-ceiling #{size.inspect}") do
+          Crystal::MemoryBudget.parse_ceiling(size)
+        end
+      end
+    end
+
+    it "replaces automatic sizing in either direction while retaining user and system bounds" do
+      high = Crystal::MemoryBudget.parse_ceiling("8G")
+      low = Crystal::MemoryBudget.parse_ceiling("1G")
+      system = Crystal::MemoryBudget.parse("2G")
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: high).bytes.should eq(8 * GIBIBYTE)
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: low).bytes.should eq(GIBIBYTE)
+      Crystal::MemoryBudget.for_command(low, PHYSICAL, system, ceiling: high).should eq(low)
+      Crystal::MemoryBudget.for_command(high, PHYSICAL, system, ceiling: high).should eq(system)
+      Crystal::MemoryBudget.for_command(high, PHYSICAL, nil, ceiling: low).should eq(low)
+    end
+
+    it "disables automatic scheduling with none while preserving independent limits" do
+      disabled = Crystal::MemoryBudget.parse_ceiling("none")
+      limit = Crystal::MemoryBudget.parse("2G")
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, limit, ceiling: disabled).should eq(limit)
+      Crystal::MemoryBudget.for_command(limit, PHYSICAL, nil, ceiling: disabled).should eq(limit)
+      compiler = Crystal::Compiler.new
+      compiler.n_threads = 8
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: disabled).apply(compiler)
+      compiler.release_partition_worker_count(8, GIBIBYTE, 4 * GIBIBYTE).should eq(8)
+      compiler.codegen_worker_memory_budget_bytes.should be_nil
+      Crystal::GCTuning.tight_heap_bytes.should eq(0)
+    end
+
     it "uses the decimal cap when the RAM reading is missing or unusable" do
       [nil, 0_i64, -1_i64].each do |physical|
         Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(4_000_000_000_i64)
@@ -279,6 +312,24 @@ describe Crystal::MemoryBudget do
         list_of_input_filenames: ["/tmp/p0.input.bc", "/tmp/p1.input.bc"],
       )
       Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(post_split_job.to_json).should eq(post_split_job)
+    end
+
+    it "cleans both handoff representations when preparation raises before exec" do
+      with_tempfile("failed-handoff") do |directory|
+        Dir.mkdir_p(directory)
+        raw = File.join(directory, "raw.handoff.bc")
+        split = File.join(directory, "part.input.bc")
+        [raw, split].each { |path| File.write(path, "partial") }
+        job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
+          part_count: 1, release_partition_workers: nil, memory_budget_bytes: nil,
+          memory_budget_explicit: false, bc_flags_changed: false, no_cache: false,
+          incremental: false, strips_private_symbols: false,
+          unoptimized_bitcode_filename: raw, list_of_input_filenames: [split])
+        expect_raises(IO::Error, "handoff write failed") do
+          job.with_scratch_cleanup { raise IO::Error.new("handoff write failed") }
+        end
+        Dir.glob(File.join(directory, "*.bc")).should be_empty
+      end
     end
 
     it "reloads raw bitcode when exec fails before simplification and removes all scratch files" do

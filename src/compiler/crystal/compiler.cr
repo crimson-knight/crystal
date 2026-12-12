@@ -188,19 +188,23 @@ module Crystal
     # assignment on `Compiler`) rather than the implicit 4 GB default ceiling.
     property? memory_budget_explicit = false
 
-    def memory_budget=(memory_budget : MemoryBudget?)
-      @memory_budget = memory_budget
+    # Assigns an explicit budget, or restores automatic scheduling with nil.
+    def memory_budget=(memory_budget : MemoryBudget?) : MemoryBudget?
       @memory_budget_explicit = !memory_budget.nil?
+      @memory_budget = memory_budget
     end
 
+    # Shares a single system-limit probe across partition planning and emission
+    # for callers that construct the compiler directly.
     # :nodoc:
-    property? release_partition_spill : Bool = ENV["CRYSTAL_RELEASE_PARTITION_SPILL"]? != "0"
+    def release_partition_ceiling_bytes : Int64
+      if budget = @memory_budget
+        return budget.bytes
+      end
+      @default_partition_ceiling_bytes ||= MemoryBudget.default_ceiling_bytes
+    end
 
-    # :nodoc:
-    property? release_page_return : Bool = ENV["CRYSTAL_RELEASE_PAGE_RETURN"]? != "0"
-
-    # :nodoc:
-    property? release_batched_simplify : Bool = ENV["CRYSTAL_RELEASE_BATCHED_SIMPLIFY"]? != "0"
+    @default_partition_ceiling_bytes : Int64?
 
     # The worker processes that built the object files of the last compilation.
     @last_codegen_worker_pool : CodegenWorkerPool?
@@ -363,12 +367,6 @@ module Crystal
     RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 24_i64
     RELEASE_PARTITION_BASE_MEMORY_BYTES              = 16_i64 * 1024 * 1024
 
-    # Without a memory budget, the share of the machine's memory (in parts:
-    # 3 of 4) that a release build's partitions may fill together with what
-    # the compiler already holds.
-    RELEASE_PARTITION_PHYSICAL_MEMORY_NUMERATOR   = 3
-    RELEASE_PARTITION_PHYSICAL_MEMORY_DENOMINATOR = 4
-
     # The passes that simplify each function of a release build's program
     # module before it is split into partitions (see `#release_partitions?`):
     # the function-local simplification that `default<O3>` begins with
@@ -386,6 +384,7 @@ module Crystal
                                                   "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)"
                                                 {% end %}
 
+    # Specifies the function passes for the bounded LLVM analysis cache.
     RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE = {% if LibLLVM::IS_LT_190 %}
                                                            "lower-expect,simplifycfg,sroa<modify-cfg>,early-cse,mem2reg,instcombine<max-iterations=1>,simplifycfg"
                                                          {% else %}
@@ -718,17 +717,15 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            begin
-              info = File.info(fp.filename)
-              if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
-                any_changed = true
-                break
-              end
-            rescue IO::Error
-              # File no longer exists — treat as changed
+            info = File.info(fp.filename)
+            if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
               any_changed = true
               break
             end
+          rescue IO::Error
+            # File no longer exists — treat as changed
+            any_changed = true
+            break
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
@@ -1572,7 +1569,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -1768,11 +1764,13 @@ module Crystal
              units.size == 1 && !dump_ll? && @emit_targets.none? && units.first.keeps_partition_records_only?
             handled_by_release_partitions = true
             if release_partitions_job = units.first.prepare_release_partitions_for_handoff
-              finish_ir_skip_session(output_dir, units)
-              hand_off_object_stage(program, units, [] of CodegenWorker::Job, @n_threads, worker_executable,
-                output_filename, output_dir, object_names, stage_started_at, build_lock,
-                release_partitions_job: release_partitions_job)
-              units.first.compile_handed_off_partitions(release_partitions_job)
+              release_partitions_job.with_scratch_cleanup do
+                finish_ir_skip_session(output_dir, units)
+                hand_off_object_stage(program, units, [] of CodegenWorker::Job, @n_threads, worker_executable,
+                  output_filename, output_dir, object_names, stage_started_at, build_lock,
+                  release_partitions_job: release_partitions_job)
+                units.first.resume_release_partitions(release_partitions_job) { }
+              end
             end
             @progress_tracker.stage_progress += 1
           end
@@ -1944,7 +1942,6 @@ module Crystal
     # allocates with `malloc`, and the allocator otherwise keeps most of what
     # a disposed context frees for later allocations.
     protected def return_free_malloc_memory_to_os : Nil
-      return unless release_page_return?
       CAllocator.return_free_memory
     end
 
@@ -1952,7 +1949,6 @@ module Crystal
     # generation) and free C allocator pages before a memory-heavy release
     # codegen step begins.
     protected def reclaim_pre_partition_memory : Nil
-      return unless release_page_return?
       return_free_memory_to_os unless shares_typed_program_with_build_server? || @infer_reuse_handoff
       return_free_malloc_memory_to_os
     end
@@ -2835,42 +2831,41 @@ module Crystal
       all_contents = {} of String => String
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
+        content = File.read(filename)
+        all_contents[filename] = content
+        content_hash = Crystal::Digest::MD5.hexdigest(content)
 
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
 
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_sigs = extractor.build_signatures
 
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if sig = file_sigs[filename]?
+          all_signatures[filename] = sig
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue
+        # If a file can't be read/parsed, skip it.
+        # This is best-effort; the main compilation already succeeded.
+
       end
 
       {all_signatures, all_contents}
@@ -2881,25 +2876,23 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        begin
-          if !cold_build && pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info(filename)
-            content_hash = Crystal::Digest::MD5.hexdigest(content)
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: info.modification_time.to_unix_ms,
-              content_hash: content_hash,
-              byte_size: info.size,
-            )
-          elsif cold_build
-            fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename)
-          end
-        rescue IO::Error
-          # File may have been deleted between compilation and cache save
+        if !cold_build && pre_read && (content = pre_read[filename]?)
+          # Reuse content already read during signature extraction
+          info = File.info(filename)
+          content_hash = Crystal::Digest::MD5.hexdigest(content)
+          fingerprints[filename] = FileFingerprint.new(
+            filename: filename,
+            mtime_epoch: info.modification_time.to_unix_ms,
+            content_hash: content_hash,
+            byte_size: info.size,
+          )
+        elsif cold_build
+          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
+        else
+          fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
+      rescue IO::Error
+        # File may have been deleted between compilation and cache save
       end
 
       # Capture allocation sizing hints from the current compilation
@@ -3092,11 +3085,13 @@ module Crystal
       end
     end
 
+    # Reserves one eighth of the ceiling for allocator and partition size variation.
     RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 8_i64
 
     # :nodoc:
     property? force_release_partition_spill = false
 
+    # Describes concurrent workers and whether optimized bitcode spills to disk.
     record ReleasePartitionSchedule, worker_count : Int32, spills_optimized_bitcode : Bool do
       def spills_optimized_bitcode? : Bool
         @spills_optimized_bitcode
@@ -3125,7 +3120,7 @@ module Crystal
       share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
       held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
       working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
-      limit_bytes = @memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+      limit_bytes = release_partition_ceiling_bytes
       limit_bytes - footprint_bytes - held_bytes >= working_bytes
     end
 
@@ -3167,12 +3162,11 @@ module Crystal
       end
 
       active_budget = @memory_budget
-      limit_bytes = active_budget.try(&.bytes)
-      limit_bytes ||= MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+      limit_bytes = release_partition_ceiling_bytes
 
       in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
       unless @force_release_partition_spill
-        if in_memory_room_bytes >= working_bytes || !release_partition_spill?
+        if in_memory_room_bytes >= working_bytes
           workers = (in_memory_room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
           return ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: false)
         end
@@ -3217,17 +3211,8 @@ module Crystal
     # pile up across the whole module.
     protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
       {% if !LibLLVM::IS_LT_170 %}
-        if release_batched_simplify?
-          llvm_mod.run_function_passes_in_batches(
-            RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE,
-            target_machine,
-            512,
-            release_free_memory: release_page_return?
-          )
-          return
-        end
-      {% end %}
-      {% unless LibLLVM::IS_LT_130 %}
+        llvm_mod.run_function_passes_in_batches(RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE, target_machine)
+      {% elsif !LibLLVM::IS_LT_130 %}
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
         end
@@ -4274,7 +4259,7 @@ module Crystal
         update_bitcode_cache unless compiler.straight_through?
         compiler.reclaim_pre_partition_memory if compiler.memory_budget
 
-        limit_bytes = compiler.memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+        limit_bytes = compiler.release_partition_ceiling_bytes
         if GCTuning.process_memory_bytes > (limit_bytes // 5_i64) * 3_i64
           return write_unoptimized_module_for_handoff
         end
@@ -4295,7 +4280,44 @@ module Crystal
         end
       end
 
-      # Runs inside `ObjectStage` after a pre-simplify handoff: simplifies and
+      # Both an exec replacement and its in-process fallback consume the
+      # same job. Only the replacement attempts another exec after splitting.
+      protected def resume_release_partitions(job : ObjectStage::ReleasePartitionsJob, &) : Nil
+        if raw_filename = job.unoptimized_bitcode_filename
+          @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
+          if split_job = simplify_and_split_handed_off_module
+            split_job.with_scratch_cleanup do
+              yield split_job
+              compile_handed_off_partitions(split_job)
+            end
+          end
+        else
+          compile_handed_off_partitions(job)
+        end
+      end
+
+      private def load_handed_off_unoptimized_module(raw_filename : String) : LLVM::Module
+        ReleasePartitionScratch.track(raw_filename)
+        raw_context = LLVM::Context.new
+        raw_buffer = begin
+          LLVM::MemoryBuffer.from_file(raw_filename)
+        rescue ex
+          raw_context.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+          raise ex
+        end
+        begin
+          LLVM::Module.parse(raw_buffer, raw_context)
+        rescue ex
+          raw_context.dispose
+          raise ex
+        ensure
+          raw_buffer.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+        end
+      end
+
+      # After a pre-simplify handoff, simplifies and
       # splits the unoptimized module in a fresh process that holds no front-end
       # GC heap. When all partitions fit in memory here (or the C allocator
       # retained <= 1/5th of the ceiling after disposing the whole-program
@@ -4303,10 +4325,10 @@ module Crystal
       # writes the split `.input.bc` files and returns a `ReleasePartitionsJob`
       # for a second `Process.exec` so retained C allocator slabs are dropped
       # before Wave 1 begins.
-      protected def simplify_and_split_handed_off_module(job : ObjectStage::ReleasePartitionsJob) : ObjectStage::ReleasePartitionsJob?
+      private def simplify_and_split_handed_off_module : ObjectStage::ReleasePartitionsJob?
         plan, split_started_at = simplify_and_plan_partitions
         begin
-          limit_bytes = compiler.memory_budget.try(&.bytes) || MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
+          limit_bytes = compiler.release_partition_ceiling_bytes
           if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes) ||
              @partition_footprint_bytes <= limit_bytes // 5_i64
             schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
@@ -4353,6 +4375,7 @@ module Crystal
         begin
           @part_count.times do |index|
             filename = File.join(@output_dir, "#{@name}.p#{index}of#{@part_count}.#{Process.pid}.input.bc")
+            list_of_input_filenames << filename
             ReleasePartitionScratch.track(filename)
             buffer = plan.part_bitcode(index)
             begin
@@ -4360,7 +4383,6 @@ module Crystal
             ensure
               buffer.dispose
             end
-            list_of_input_filenames << filename
           end
         rescue ex
           list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
@@ -4386,7 +4408,7 @@ module Crystal
       # Compiles pre-split release partition inputs written by
       # `#prepare_release_partitions_for_handoff`, removing every input file on
       # completion or error.
-      protected def compile_handed_off_partitions(job : ObjectStage::ReleasePartitionsJob) : Nil
+      private def compile_handed_off_partitions(job : ObjectStage::ReleasePartitionsJob) : Nil
         job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.track(filename) }
         @partition_bitcode_bytesize = job.bitcode_bytesize
         @partition_simplification_seconds = job.simplification_seconds

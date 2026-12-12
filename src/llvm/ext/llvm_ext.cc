@@ -1603,10 +1603,11 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
                                            char **error_message) {
   *error_message = nullptr;
 #if LLVM_VERSION_MAJOR >= 17
-  (void)M;
   TargetMachine *target_machine = reinterpret_cast<TargetMachine *>(TM);
-  if (batch_size == 0)
-    batch_size = 512;
+  if (batch_size == 0) {
+    *error_message = strdup("batch_size must be at least 1, got 0");
+    return 0;
+  }
 
   PassBuilder PB(target_machine);
   LoopAnalysisManager LAM;

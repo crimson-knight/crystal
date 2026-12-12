@@ -301,10 +301,16 @@ module Crystal
           return usage[8].to_i64
         end
       {% elsif flag?(:linux) %}
-        status = File.read("/proc/self/status") rescue nil
-        if status
-          resident = status.match(/^VmRSS:\s+(\d+)/m).try(&.[1].to_i64) || 0_i64
-          return resident * 1024
+        begin
+          status = File.read("/proc/self/status")
+        rescue ex : File::Error
+          STDERR.puts "Could not read /proc/self/status for compiler RSS: #{ex.message}"
+          return 0_i64
+        end
+        if match = status.match(/^VmRSS:[ \t]+(\d+)[ \t]+kB$/)
+          if kilobytes = match[1].to_i64?
+            return kilobytes * 1024 if kilobytes <= Int64::MAX // 1024
+          end
         end
       {% end %}
       0_i64

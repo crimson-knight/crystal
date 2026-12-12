@@ -87,6 +87,17 @@ module Crystal
         split_seconds : Float64 = 0.0,
         list_of_input_filenames : Array(String) = [] of String do
         include JSON::Serializable
+
+        # A successful exec transfers ownership to the next image. On a
+        # local return or error this image still owns any remaining files.
+        def with_scratch_cleanup(&) : Nil
+          yield
+        ensure
+          if raw_filename = unoptimized_bitcode_filename
+            ReleasePartitionScratch.delete(raw_filename)
+          end
+          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+        end
       end
 
       # Everything the end of the build needs from the compiler that
@@ -270,44 +281,12 @@ module Crystal
           MemoryBudget.new(budget_bytes).apply(@compiler, explicit: job.memory_budget_explicit)
         end
 
-        unit = if raw_filename = job.unoptimized_bitcode_filename
-                 parsed_module = load_handed_off_unoptimized_module(raw_filename)
-                 candidate_unit = CompilationUnit.new(@compiler, Program.new, "", parsed_module, @handoff.output_directory, job.bc_flags_changed, job.part_count)
-                 if split_job = candidate_unit.simplify_and_split_handed_off_module(job)
-                   hand_off_split_partitions(split_job)
-                   candidate_unit.compile_handed_off_partitions(split_job)
-                 end
-                 candidate_unit
-               else
-                 split_unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
-                 split_unit.compile_handed_off_partitions(job)
-                 split_unit
-               end
+        unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+        unit.resume_release_partitions(job) { |split_job| hand_off_split_partitions(split_job) }
 
         @kept_every_partition = unit.kept_every_partition?
         @handoff.list_of_unit_summaries[0] = unit.summary unless @handoff.list_of_unit_summaries.empty?
         @progress_tracker.stage_progress += 1
-      end
-
-      private def load_handed_off_unoptimized_module(raw_filename : String) : LLVM::Module
-        ReleasePartitionScratch.track(raw_filename)
-        raw_context = LLVM::Context.new
-        raw_buffer = begin
-          LLVM::MemoryBuffer.from_file(raw_filename)
-        rescue ex
-          raw_context.dispose
-          ReleasePartitionScratch.delete(raw_filename)
-          raise ex
-        end
-        begin
-          LLVM::Module.parse(raw_buffer, raw_context)
-        rescue ex
-          raw_context.dispose
-          raise ex
-        ensure
-          raw_buffer.dispose
-          ReleasePartitionScratch.delete(raw_filename)
-        end
       end
 
       # Replaces this process image a second time after simplifying and

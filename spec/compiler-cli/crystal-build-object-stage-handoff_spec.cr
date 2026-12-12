@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../support/env"
 
 private MULTI_TYPE_OUTPUT = <<-OUTPUT
   circle 3.14
@@ -22,6 +23,29 @@ private def list_of_cache_files(cache_dir, pattern) : Array(String)
 end
 
 describe "`crystal build` with the object stage handoff" do
+  it "requires a valid size or none for --memory-ceiling" do
+    missing = Process.capture_result(crystal, "build", "--memory-ceiling").should(be_failure)
+    missing.error.should contain("Missing option: --memory-ceiling")
+    invalid = Process.capture_result(crystal, "build", "--memory-ceiling", "262143K").should(be_failure)
+    invalid.error.should contain("Invalid --memory-ceiling")
+  end
+
+  it "shares a lowered ceiling with workers and respects legacy budgets in either order" do
+    with_tempfile("ceiling-cache") do |cache_dir|
+      with_temp_executable "ceiling" do |output_path|
+        with_env("CRYSTAL_MEMORY_BUDGET": "512M") do
+          build_with_four_threads("multi-type.cr", output_path, cache_dir, "--memory-ceiling", "8G")
+            .should(be_success).output.should contain("budget 256 MB")
+          build_with_four_threads("multi-type.cr", output_path, cache_dir, "--memory-budget", "1G", "--memory-ceiling", "256M", "--no-cache")
+            .should(be_success).output.should contain("budget 128 MB")
+          build_with_four_threads("multi-type.cr", output_path, cache_dir, "--memory-ceiling", "none", "--memory-budget", "1G", "--no-cache")
+            .should(be_success).output.should contain("budget 768 MB")
+        end
+        Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+      end
+    end
+  end
+
   it "builds, links and reports from the process that takes over, and the program runs" do
     with_tempfile("handoff-cache") do |cache_dir|
       with_temp_executable "handoff" do |output_path|

@@ -241,6 +241,8 @@ class LLVM::Module
                                      *,
                                      list_of_functions : Array(Function)? = nil,
                                      release_free_memory : Bool = true) : Nil
+    raise ArgumentError.new("batch_size must be at least 1, got #{batch_size}") if batch_size < 1
+
     error_message = Pointer(LibC::Char).null
     succeeded = if list_of_functions
                   return if list_of_functions.empty?
