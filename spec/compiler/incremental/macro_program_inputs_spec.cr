@@ -42,17 +42,24 @@ end
 
 describe Crystal::MacroProgramInputs do
   describe ".input_path" do
-    it "keeps an absolute input rooted where the caller opened it" do
-      path = File.join(Dir.current, "actual", "..", "message")
-      Crystal::MacroProgramInputs.input_path(path, Dir.current).should eq(path) if {{ flag?(:unix) }}
-    end
-
-    it "keeps the empty filename distinct from the working directory" do
-      Crystal::MacroProgramInputs.input_path("", Dir.current).should eq("")
-    end
-
     it "anchors an ordinary missing input at the working directory" do
       Crystal::MacroProgramInputs.input_path("missing", Dir.current).should eq(File.join(Dir.current, "missing"))
+    end
+
+    context "at the boundary of an absolute path" do
+      it "keeps the operating system's parent traversal" do
+        path = File.join(Dir.current, "actual", "..", "message")
+        expected = {{ flag?(:unix) }} ? path : File.expand_path(path)
+        Crystal::MacroProgramInputs.input_path(path, Dir.current).should eq(expected)
+      end
+    end
+
+    context "just past the boundary with an empty filename" do
+      it "keeps it distinct from the working directory" do
+        path = Crystal::MacroProgramInputs.input_path("", Dir.current)
+        path.should eq("")
+        File.exists?(path).should be_false
+      end
     end
   end
 
@@ -88,6 +95,31 @@ describe Crystal::MacroProgramInputs do
         inputs.reason_changed.should be_nil
         write_keeping_mtime(layout, "layout\n")
         inputs.reason_changed.should_not be_nil
+      end
+    end
+
+    context "at the boundary with an already empty record" do
+      it "keeps the exclusions through repeated resets" do
+        inputs = Crystal::MacroProgramInputs.new(["app"])
+        inputs.clear
+        inputs.clear
+        inputs.list_of_excluded_paths.should eq(["app"])
+        inputs.reason_changed.should be_nil
+      end
+    end
+
+    context "just past the boundary when the new run has no manifest" do
+      it "refuses the missing evidence even for the previous tool" do
+        with_inputs("reset_manifest") do |directory, inputs|
+          tool = File.join(directory, "tools", "render.cr")
+          manifest = Crystal::MacroProgramInputs.new([] of String)
+          inputs.observe_run(tool, [] of String, directory, [compiled_source(tool)], manifest)
+          inputs.inputs_by_program[tool].should be(manifest)
+          inputs.clear
+          inputs.inputs_by_program.should be_empty
+          inputs.observe_run(tool, [] of String, directory, nil)
+          inputs.reason_changed.should_not be_nil
+        end
       end
     end
   end
