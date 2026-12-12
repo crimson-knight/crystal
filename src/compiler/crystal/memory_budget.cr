@@ -234,20 +234,23 @@ module Crystal
     # Lowers the settings of *compiler* that are above what this budget
     # allows, and tells the collector about the budget. When *explicit* is
     # `false` (the unflagged 4 GB default ceiling on a machine with plenty of
-    # RAM), small builds keep the front-end allocation floor while their heap
-    # remains below `#tight_heap_bytes`.
+    # RAM), multi-module builds keep the default 512 MB resident-IR spill
+    # threshold and small builds keep the front-end allocation floor while
+    # their heap remains below `#tight_heap_bytes`.
     def apply(compiler : Compiler, *, explicit : Bool = true) : Nil
       compiler.memory_budget = self
       compiler.memory_budget_explicit = explicit
-      if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
-        compiler.resident_ir_megabytes = resident_ir_megabytes
+      keeps_unflagged_defaults = !explicit && @bytes >= DEFAULT_CEILING_BYTES
+      unless keeps_unflagged_defaults
+        if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
+          compiler.resident_ir_megabytes = resident_ir_megabytes
+        end
       end
       worker_bytes = compiler.codegen_worker_memory_budget_bytes
       if worker_bytes.nil? || worker_bytes > object_stage_bytes
         compiler.codegen_worker_memory_budget_bytes = object_stage_bytes
       end
-      keeps_floor = !explicit && @bytes >= DEFAULT_CEILING_BYTES
-      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR, keeps_front_end_floor: keeps_floor)
+      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR, keeps_front_end_floor: keeps_unflagged_defaults)
     end
   end
 end

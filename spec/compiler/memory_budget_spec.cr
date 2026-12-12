@@ -199,14 +199,16 @@ describe Crystal::MemoryBudget do
       Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.parse("8G"), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
     end
 
-    it "keeps the front-end allocation floor under the unflagged 4 GB default ceiling while heap is small" do
+    it "keeps the front-end allocation floor and default 512 MB resident-IR limit under the unflagged 4 GB default ceiling" do
       compiler = Crystal::Compiler.new
       Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).apply(compiler, explicit: false)
       Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+      compiler.resident_ir_megabytes.should eq(Crystal::Compiler::DEFAULT_RESIDENT_IR_MEGABYTES)
 
       explicit_compiler = Crystal::Compiler.new
       Crystal::MemoryBudget.parse("2G").apply(explicit_compiler, explicit: true)
       Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+      explicit_compiler.resident_ir_megabytes.should eq(64)
     end
   end
 

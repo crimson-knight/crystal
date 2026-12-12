@@ -273,7 +273,7 @@ describe "`crystal build` with the object stage handoff" do
       with_tempfile("handoff-release-partitions-cache") do |cache_dir|
         with_temp_executable "handoff-release-partitions" do |output_path|
           first_build = Process.capture_result(
-            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "400M", "--stats",
+            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
             "-o", output_path, fixture_path("multi-type.cr"),
             env: {"CRYSTAL_CACHE_DIR" => cache_dir}
           ).should(be_success)
@@ -287,7 +287,7 @@ describe "`crystal build` with the object stage handoff" do
           Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
 
           second_build = Process.capture_result(
-            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "400M", "--stats",
+            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
             "-o", output_path, fixture_path("multi-type.cr"),
             env: {"CRYSTAL_CACHE_DIR" => cache_dir}
           ).should(be_success)
