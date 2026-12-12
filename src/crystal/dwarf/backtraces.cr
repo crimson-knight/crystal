@@ -81,10 +81,8 @@ module Crystal
           each_function_name(abbrev_indexes) do |low_pc, high_pc, name_ptr|
             # we take advantage that DWARF strings are always NULL terminated to
             # only save the pointer and reduce the table's size by 25%
-            unless name_ptr.null?
-              slice[size] = {low_pc, high_pc, name_ptr}
-              size += 1
-            end
+            slice[size] = {low_pc, high_pc, name_ptr}
+            size += 1
           end
 
           size

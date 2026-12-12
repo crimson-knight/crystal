@@ -393,12 +393,15 @@ describe Crystal::DWARF::Reader do
       expect_raises(OverflowError, "ULEB128 value overflows UInt64") { reader.read_uleb128_u64 }
     end
 
-    it "raises IO::EOFError on truncated encodings" do
+    it "raises IO::EOFError on empty or truncated encodings" do
+      reader = Crystal::DWARF::Reader.new(Bytes.empty)
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
+
       reader = Crystal::DWARF::Reader.new(Bytes[0x80])
-      expect_raises(IO::EOFError) { reader.read_uleb128_u64 }
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
 
       reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
-      expect_raises(IO::EOFError) { reader.read_uleb128_u64 }
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
     end
   end
 end

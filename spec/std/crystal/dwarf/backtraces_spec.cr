@@ -225,6 +225,58 @@ describe Crystal::DWARF::Backtraces do
         backtraces.lookup_function_name(wide_end).should be_nil
       end
     {% end %}
+
+    it "handles final address calculation at LibC::SizeT::MAX and rejects overflow" do
+      write_uleb128_u64 = ->(io : IO, value : UInt64) do
+        loop do
+          byte = (value & 0x7f_u64).to_u8
+          value >>= 7
+          byte |= 0x80_u8 if value != 0
+          io.write_byte(byte)
+          break if value == 0
+        end
+      end
+
+      build_udata_subprogram = ->(low_pc : LibC::SizeT, high_pc_offset : UInt64, name : String) do
+        abbrev_io = IO::Memory.new
+        write_abbrev_entry(abbrev_io, 1_u32, Crystal::DWARF::DW_TAG_subprogram.to_u32, false, [
+          {Crystal::DWARF::DW_AT_low_pc.to_u32, Crystal::DWARF::DW_FORM_addr},
+          {Crystal::DWARF::DW_AT_high_pc.to_u32, Crystal::DWARF::DW_FORM_udata},
+          {Crystal::DWARF::DW_AT_name.to_u32, Crystal::DWARF::DW_FORM_string},
+        ])
+        write_uleb128(abbrev_io, 0_u32)
+
+        body_io = IO::Memory.new
+        write_uleb128(body_io, 1_u32)
+        write_addr(body_io, low_pc)
+        write_uleb128_u64.call(body_io, high_pc_offset)
+        body_io.write(name.to_slice)
+        body_io.write_byte(0_u8)
+
+        backtraces = Crystal::DWARF::Backtraces.new
+        backtraces.debug_abbrev = abbrev_io.to_slice
+        backtraces.debug_info = write_dwarf4_cu(body_io.to_slice)
+        backtraces
+      end
+
+      # Largest representable final PC: low_pc + offset == LibC::SizeT::MAX
+      max_valid = build_udata_subprogram.call(LibC::SizeT.new(0x1000), LibC::SizeT::MAX.to_u64 - 0x1000_u64, "max_pc_fn")
+      max_valid.build_caches
+      max_valid.lookup_function_name(LibC::SizeT.new(0x0fff)).should be_nil
+      max_valid.lookup_function_name(LibC::SizeT.new(0x1000)).should eq("max_pc_fn".to_slice)
+      max_valid.lookup_function_name(LibC::SizeT::MAX - 1).should eq("max_pc_fn".to_slice)
+      max_valid.lookup_function_name(LibC::SizeT::MAX).should be_nil
+
+      # First overflowing addition: 1 + LibC::SizeT::MAX overflows LibC::SizeT
+      overflow_add = build_udata_subprogram.call(LibC::SizeT.new(1), LibC::SizeT::MAX.to_u64, "overflow_add_fn")
+      expect_raises(OverflowError, "Arithmetic overflow") { overflow_add.build_caches }
+
+      {% unless flag?(:bits64) %}
+        # 32-bit native-width conversion overflow: UInt32::MAX + 1 does not fit in 32-bit LibC::SizeT
+        overflow_narrow = build_udata_subprogram.call(LibC::SizeT.new(0), UInt32::MAX.to_u64 + 1_u64, "overflow_narrow_fn")
+        expect_raises(OverflowError, "Arithmetic overflow") { overflow_narrow.build_caches }
+      {% end %}
+    end
   end
 
   describe "Crystal::DWARF::Info#read_uint64_attribute" do
@@ -245,9 +297,26 @@ describe Crystal::DWARF::Backtraces do
         overflow_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata)
       end
 
+      empty_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, Bytes.empty, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") do
+        empty_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata)
+      end
+
       truncated_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
-      expect_raises(IO::EOFError) do
+      expect_raises(IO::EOFError, "End of file reached") do
         truncated_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_udata)
+      end
+
+      data16_valid = IO::Memory.new
+      data16_valid.write_bytes(UInt64::MAX.to_u128, IO::ByteFormat::SystemEndian)
+      data16_valid_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, data16_valid.to_slice, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      data16_valid_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_data16).should eq(UInt64::MAX)
+
+      data16_overflow = IO::Memory.new
+      data16_overflow.write_bytes(UInt64::MAX.to_u128 + 1_u128, IO::ByteFormat::SystemEndian)
+      data16_overflow_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, data16_overflow.to_slice, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(OverflowError, "Arithmetic overflow") do
+        data16_overflow_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_data16)
       end
     end
   end
