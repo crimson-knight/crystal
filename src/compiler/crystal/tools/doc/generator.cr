@@ -336,6 +336,11 @@ class Crystal::Doc::Generator
       string += "\n\n" + annotations
     end
     markdown = render_markdown(context, string)
+    # The sanitizer trims the text node just before the inline parameter name.
+    # Restore the separator only in the annotation headings we emit.
+    if context.is_a?(Method) && markdown.includes?("(parameter<code>")
+      markdown = markdown.gsub(/<p>(DEPRECATED|EXPERIMENTAL)\(parameter<code>/, "<p>\\1(parameter <code>")
+    end
     generate_flags markdown
   end
 
