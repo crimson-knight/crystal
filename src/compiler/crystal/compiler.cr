@@ -4632,7 +4632,8 @@ module Crystal
       end
 
       private def run_partition_waves(plan : LLVM::PartitionPlan, list_of_partitions : Array(ReleasePartition),
-                                      &finish : ReleasePartition -> Nil) : Nil
+                                      &on_finish : ReleasePartition -> Nil) : Nil
+        finish = on_finish
         {% if flag?(:without_mt) %}
           list_of_partitions.each do |partition|
             partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
