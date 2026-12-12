@@ -170,27 +170,40 @@ describe Crystal::MemoryBudget do
     compiler.release_partition_worker_count(2, 1024 * megabyte, 200 * megabyte).should eq(2)
   end
 
-  describe ".default_ceiling and .for_command" do
-    it "accepts the smallest ceiling and rejects smaller, empty, malformed and overflowing values" do
-      Crystal::MemoryBudget.parse_ceiling("256M").bytes.should eq(Crystal::MemoryBudget::MINIMUM_BYTES)
-      ["262143K", "", "0", "-1", "unlimited", "8589934592G"].each do |size|
-        expect_raises(Crystal::Error, "Invalid --memory-ceiling #{size.inspect}") do
-          Crystal::MemoryBudget.parse_ceiling(size)
-        end
+  describe ".parse_ceiling" do
+    it "parses binary units and the disabled value" do
+      Crystal::MemoryBudget.parse_ceiling("8G").bytes.should eq(8_i64 * GIBIBYTE)
+      Crystal::MemoryBudget.parse_ceiling("none").bytes.should eq(Int64::MAX)
+    end
+
+    context "at the boundary" do
+      it "accepts 256 MiB" do
+        Crystal::MemoryBudget.parse_ceiling("256M").bytes.should eq(Crystal::MemoryBudget::MINIMUM_BYTES)
       end
     end
 
+    context "just past the boundary" do
+      it "rejects smaller, empty, malformed and overflowing values" do
+        ["262143K", "", "0", "-1", "unlimited", "8589934592G"].each do |size|
+          expect_raises(Crystal::Error, "Invalid --memory-ceiling #{size.inspect}") do
+            Crystal::MemoryBudget.parse_ceiling(size)
+          end
+        end
+      end
+    end
+  end
+
+  describe ".for_command" do
     it "replaces automatic sizing in either direction while retaining user and system bounds" do
       high = Crystal::MemoryBudget.parse_ceiling("8G")
       low = Crystal::MemoryBudget.parse_ceiling("1G")
       system = Crystal::MemoryBudget.parse("2G")
-      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: high).bytes.should eq(8 * GIBIBYTE)
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: high).bytes.should eq(8_i64 * GIBIBYTE)
       Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: low).bytes.should eq(GIBIBYTE)
       Crystal::MemoryBudget.for_command(low, PHYSICAL, system, ceiling: high).should eq(low)
       Crystal::MemoryBudget.for_command(high, PHYSICAL, system, ceiling: high).should eq(system)
       Crystal::MemoryBudget.for_command(high, PHYSICAL, nil, ceiling: low).should eq(low)
     end
-
     it "disables automatic scheduling with none while preserving independent limits" do
       disabled = Crystal::MemoryBudget.parse_ceiling("none")
       limit = Crystal::MemoryBudget.parse("2G")
@@ -199,43 +212,34 @@ describe Crystal::MemoryBudget do
       compiler = Crystal::Compiler.new
       compiler.n_threads = 8
       Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: disabled).apply(compiler)
-      compiler.release_partition_worker_count(8, GIBIBYTE, 4 * GIBIBYTE).should eq(8)
+      compiler.release_partition_worker_count(8, GIBIBYTE, 4_i64 * GIBIBYTE).should eq(8)
       compiler.codegen_worker_memory_budget_bytes.should be_nil
       Crystal::GCTuning.tight_heap_bytes.should eq(0)
     end
 
-    it "uses the decimal cap when the RAM reading is missing or unusable" do
-      [nil, 0_i64, -1_i64].each do |physical|
-        Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(4_000_000_000_i64)
-        Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(4_000_000_000_i64)
+    context "at the boundary" do
+      it "allows a requested budget flag to lower the ceiling, never raise it" do
+        default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
+        Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+        Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap - 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap - 1)
+        Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+        Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap + 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+        Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.parse("8G"), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
       end
     end
 
-    it "floors both byte and budget results for small system and physical limits" do
-      minimum = Crystal::MemoryBudget::MINIMUM_BYTES
-      [minimum - 1, minimum, minimum + 1].each do |limit|
-        system = Crystal::MemoryBudget.new(limit)
-        expected = Math.max(limit, minimum)
-        Crystal::MemoryBudget.default_ceiling_bytes(PHYSICAL, system).should eq(expected)
-        Crystal::MemoryBudget.default_ceiling(PHYSICAL, system).bytes.should eq(expected)
+    context "just past the boundary" do
+      it "refuses an extra byte above a system limit even with a raised ceiling" do
+        limit = Crystal::MemoryBudget.new(GIBIBYTE)
+        larger = Crystal::MemoryBudget.new(GIBIBYTE + 1)
+        resolved = Crystal::MemoryBudget.for_command(nil, PHYSICAL, limit, ceiling: larger)
+        resolved.should_not eq(larger)
+        resolved.should eq(limit)
       end
-      physical = (minimum // 3) * 4
-      Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(minimum)
-      Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(minimum)
-      Crystal::MemoryBudget.default_ceiling_bytes(physical + 4, nil).should eq(minimum + 2)
     end
+  end
 
-    it "tightens resident IR and suppresses the floor one byte below the unflagged cap" do
-      compiler = Crystal::Compiler.new
-      cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
-      Crystal::MemoryBudget.new(cap).apply(compiler, explicit: false)
-      compiler.resident_ir_megabytes.should eq(256)
-      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
-      Crystal::MemoryBudget.new(cap - 1).apply(compiler, explicit: false)
-      compiler.resident_ir_megabytes.should eq(119)
-      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
-    end
-
+  describe ".default_ceiling" do
     it "caps the default ceiling at min(4 GB, 3/4 of physical RAM, system limit)" do
       default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
       # Smallest physical memory whose 3/4 share reaches default_cap:
@@ -255,15 +259,56 @@ describe Crystal::MemoryBudget do
       Crystal::MemoryBudget.default_ceiling(16_i64 * GIBIBYTE, container_limit).bytes.should eq(2_i64 * GIBIBYTE)
     end
 
-    it "allows a requested budget flag to lower the ceiling, never raise it" do
-      default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
-      Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
-      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap - 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap - 1)
-      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
-      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap + 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
-      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.parse("8G"), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+    context "at the boundary" do
+      it "preserves the exact minimum" do
+        limit = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES)
+        Crystal::MemoryBudget.default_ceiling(PHYSICAL, limit).should eq(limit)
+      end
     end
 
+    context "just past the boundary" do
+      it "rejects a system budget one byte too small" do
+        limit = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES - 1)
+        Crystal::MemoryBudget.default_ceiling(PHYSICAL, limit).should_not eq(limit)
+      end
+    end
+  end
+
+  describe ".default_ceiling_bytes" do
+    it "uses the decimal cap when the RAM reading is missing or unusable" do
+      [nil, 0_i64, -1_i64].each do |physical|
+        Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(4_000_000_000_i64)
+        Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(4_000_000_000_i64)
+      end
+    end
+
+    context "at the boundary" do
+      it "floors both byte and budget results for small system and physical limits" do
+        minimum = Crystal::MemoryBudget::MINIMUM_BYTES
+        [minimum - 1, minimum, minimum + 1].each do |limit|
+          system = Crystal::MemoryBudget.new(limit)
+          expected = Math.max(limit, minimum)
+          Crystal::MemoryBudget.default_ceiling_bytes(PHYSICAL, system).should eq(expected)
+          Crystal::MemoryBudget.default_ceiling(PHYSICAL, system).bytes.should eq(expected)
+        end
+        physical = (minimum // 3) * 4
+        Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(minimum)
+        Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(minimum)
+        Crystal::MemoryBudget.default_ceiling_bytes(physical + 4, nil).should eq(minimum + 2)
+      end
+    end
+
+    context "just past the boundary" do
+      it "discards zero physical memory without dropping a valid system cap" do
+        limit = Crystal::MemoryBudget.new(GIBIBYTE)
+        bytes = Crystal::MemoryBudget.default_ceiling_bytes(0_i64, limit)
+        bytes.should_not eq(0)
+        bytes.should eq(GIBIBYTE)
+      end
+    end
+  end
+
+  describe "#apply" do
     it "keeps the front-end allocation floor and default 256 MB resident-IR limit under the unflagged 4 GB default ceiling" do
       compiler = Crystal::Compiler.new
       Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).apply(compiler, explicit: false)
@@ -274,6 +319,29 @@ describe Crystal::MemoryBudget do
       Crystal::MemoryBudget.parse("2G").apply(explicit_compiler, explicit: true)
       Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
       explicit_compiler.resident_ir_megabytes.should eq(64)
+    end
+
+    context "at the boundary" do
+      it "respects the exact resident IR allowance" do
+        compiler = Crystal::Compiler.new
+        budget = Crystal::MemoryBudget.new(Crystal::MemoryBudget::DEFAULT_CEILING_BYTES)
+        compiler.resident_ir_megabytes = budget.resident_ir_megabytes
+        budget.apply(compiler)
+        compiler.resident_ir_megabytes.should eq(119)
+      end
+    end
+
+    context "just past the boundary" do
+      it "tightens resident IR and suppresses the floor one byte below the unflagged cap" do
+        compiler = Crystal::Compiler.new
+        cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
+        Crystal::MemoryBudget.new(cap).apply(compiler, explicit: false)
+        compiler.resident_ir_megabytes.should eq(256)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+        Crystal::MemoryBudget.new(cap - 1).apply(compiler, explicit: false)
+        compiler.resident_ir_megabytes.should eq(119)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+      end
     end
   end
 
@@ -312,24 +380,6 @@ describe Crystal::MemoryBudget do
         list_of_input_filenames: ["/tmp/p0.input.bc", "/tmp/p1.input.bc"],
       )
       Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(post_split_job.to_json).should eq(post_split_job)
-    end
-
-    it "cleans both handoff representations when preparation raises before exec" do
-      with_tempfile("failed-handoff") do |directory|
-        Dir.mkdir_p(directory)
-        raw = File.join(directory, "raw.handoff.bc")
-        split = File.join(directory, "part.input.bc")
-        [raw, split].each { |path| File.write(path, "partial") }
-        job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
-          part_count: 1, release_partition_workers: nil, memory_budget_bytes: nil,
-          memory_budget_explicit: false, bc_flags_changed: false, no_cache: false,
-          incremental: false, strips_private_symbols: false,
-          unoptimized_bitcode_filename: raw, list_of_input_filenames: [split])
-        expect_raises(IO::Error, "handoff write failed") do
-          job.with_scratch_cleanup { raise IO::Error.new("handoff write failed") }
-        end
-        Dir.glob(File.join(directory, "*.bc")).should be_empty
-      end
     end
 
     it "reloads raw bitcode when exec fails before simplification and removes all scratch files" do
@@ -537,4 +587,139 @@ describe Crystal::VirtualFile do
     file.source.should eq("")
     file.source_in_heap.should be_nil
   end
+end
+
+describe Crystal::Compiler do
+  describe "#memory_budget=" do
+    it "marks an assigned budget explicit" do
+      compiler = Crystal::Compiler.new
+      compiler.memory_budget = Crystal::MemoryBudget.parse("1G")
+      compiler.memory_budget_explicit?.should be_true
+    end
+
+    context "at the boundary" do
+      it "uses the smallest budget for partition planning" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+        compiler.release_partition_ceiling_bytes.should eq(Crystal::MemoryBudget::MINIMUM_BYTES)
+      end
+    end
+
+    context "just past the boundary" do
+      it "restores automatic sizing when cleared" do
+        compiler = Crystal::Compiler.new
+        automatic = compiler.release_partition_ceiling_bytes
+        compiler.memory_budget = Crystal::MemoryBudget.parse("8G")
+        compiler.memory_budget = nil
+        compiler.memory_budget_explicit?.should be_false
+        compiler.release_partition_ceiling_bytes.should eq(automatic)
+      end
+    end
+  end
+
+  describe "#release_partitions_fit_in_memory?" do
+    it "accounts for all held modules and one working set" do
+      compiler = Crystal::Compiler.new
+      compiler.memory_budget = Crystal::MemoryBudget.parse("1G")
+      compiler.release_partitions_fit_in_memory?(2, 1024_i64, 0_i64).should be_true
+    end
+
+    context "at the boundary" do
+      it "admits an exact fit" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(16_i64 * 1024 * 1024 + 88)
+        compiler.release_partitions_fit_in_memory?(2, 2_i64, 0_i64).should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "spills when an additional byte is already resident" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(16_i64 * 1024 * 1024 + 88)
+        compiler.release_partitions_fit_in_memory?(2, 2_i64, 1_i64).should be_false
+      end
+    end
+  end
+
+  describe "#release_partition_schedule" do
+    it "bounds concurrency by the requested worker count" do
+      compiler = Crystal::Compiler.new
+      compiler.n_threads = 4
+      compiler.memory_budget = Crystal::MemoryBudget.parse("1G")
+      compiler.release_partition_workers = 2
+      compiler.release_partition_schedule(4, 100_i64, 0_i64).worker_count.should eq(2)
+    end
+
+    context "at the boundary" do
+      it "admits exactly one spilled worker" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(16_i64 * 1024 * 1024 + 64)
+        schedule = compiler.release_partition_schedule(2, 2_i64, 0_i64)
+        schedule.worker_count.should eq(1)
+        schedule.spills_optimized_bitcode?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a one-byte shortfall even with the old spill switch set" do
+        with_env("CRYSTAL_RELEASE_PARTITION_SPILL": "0") do
+          compiler = Crystal::Compiler.new
+          compiler.memory_budget = Crystal::MemoryBudget.new(16_i64 * 1024 * 1024 + 63)
+          expect_raises(Crystal::CompilerError, "below the smallest possible release partition set") do
+            compiler.release_partition_schedule(2, 2_i64, 0_i64)
+          end
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::Compiler::ObjectStage::ReleasePartitionsJob do
+  describe "#with_scratch_cleanup" do
+    it "removes a raw input after a local return" do
+      with_tempfile("raw.handoff.bc") do |raw|
+        File.write(raw, "pending")
+        job = scratch_job(raw, [] of String)
+        job.with_scratch_cleanup { File.read(raw).should eq("pending") }
+        File.exists?(raw).should be_false
+      end
+    end
+
+    context "at the boundary" do
+      it "allows the consumer to remove the final input first" do
+        with_tempfile("part.input.bc") do |part|
+          File.write(part, "pending")
+          scratch_job(nil, [part]).with_scratch_cleanup { File.delete?(part).should be_true }
+          File.exists?(part).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "cleans each handoff representation and propagates preparation failures" do
+        with_tempfile("failed-handoff") do |directory|
+          Dir.mkdir_p(directory)
+          raw = File.join(directory, "raw.handoff.bc")
+          split = File.join(directory, "part.input.bc")
+          [scratch_job(raw, [] of String), scratch_job(nil, [split])].each do |job|
+            expect_raises(IO::Error, "handoff write failed") do
+              job.with_scratch_cleanup do
+                File.write(job.unoptimized_bitcode_filename || split, "partial")
+                raise IO::Error.new("handoff write failed")
+              end
+            end
+            Dir.glob(File.join(directory, "*.bc")).should be_empty
+          end
+        end
+      end
+    end
+  end
+end
+
+private def scratch_job(raw : String?, list_of_inputs : Array(String))
+  Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
+    part_count: 1, release_partition_workers: nil, memory_budget_bytes: nil,
+    memory_budget_explicit: false, bc_flags_changed: false, no_cache: false,
+    incremental: false, strips_private_symbols: false,
+    unoptimized_bitcode_filename: raw, list_of_input_filenames: list_of_inputs)
 end

@@ -717,8 +717,8 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            info = File.info(fp.filename)
-            if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
+            file_info = File.info(fp.filename)
+            if file_info.modification_time.to_unix_ms != fp.mtime_epoch || file_info.size != fp.byte_size
               any_changed = true
               break
             end
@@ -2862,10 +2862,10 @@ module Crystal
             has_top_level_macro_calls: false,
           )
         end
-      rescue
-        # If a file can't be read/parsed, skip it.
-        # This is best-effort; the main compilation already succeeded.
-
+      rescue ex : IO::Error | SyntaxException | InvalidByteSequenceError
+        # A source may change after compilation. In that case the next
+        # build must recompute the missing signature.
+        STDERR.puts "Could not cache the signature of #{filename}: #{ex.message}" if verbose?
       end
 
       {all_signatures, all_contents}
@@ -2878,13 +2878,13 @@ module Crystal
       program.requires.each do |filename|
         if !cold_build && pre_read && (content = pre_read[filename]?)
           # Reuse content already read during signature extraction
-          info = File.info(filename)
+          file_info = File.info(filename)
           content_hash = Crystal::Digest::MD5.hexdigest(content)
           fingerprints[filename] = FileFingerprint.new(
             filename: filename,
-            mtime_epoch: info.modification_time.to_unix_ms,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
             content_hash: content_hash,
-            byte_size: info.size,
+            byte_size: file_info.size,
           )
         elsif cold_build
           fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
@@ -4317,9 +4317,8 @@ module Crystal
         end
       end
 
-      # After a pre-simplify handoff, simplifies and
-      # splits the unoptimized module in a fresh process that holds no front-end
-      # GC heap. When all partitions fit in memory here (or the C allocator
+      # Simplifies and splits the reloaded module in the replacement image
+      # or the original process after a failed exec. When all partitions fit in memory here (or the C allocator
       # retained <= 1/5th of the ceiling after disposing the whole-program
       # context), compiles the partitions directly and returns `nil`. Otherwise
       # writes the split `.input.bc` files and returns a `ReleasePartitionsJob`
@@ -4415,6 +4414,9 @@ module Crystal
         @partition_split_seconds = job.split_seconds
         @partition_footprint_bytes = GCTuning.process_memory_bytes
         begin
+          unless job.list_of_input_filenames.size == @part_count
+            raise CompilerError.new("Expected #{@part_count} release partition inputs, got #{job.list_of_input_filenames.size}")
+          end
           schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, Time.instant,
             dispose_inputs: -> { job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) } },
@@ -4746,7 +4748,7 @@ module Crystal
         def reload_if_spilled : Nil
           return if @llvm_mod
 
-          filename = @spilled_bitcode_filename || raise "BUG: release partition #{@index} was neither resident nor spilled"
+          filename = @spilled_bitcode_filename || raise CompilerError.new("Release partition #{@index} was neither resident nor spilled")
           bitcode = LLVM::MemoryBuffer.from_file(filename)
           context = @context = LLVM::Context.new
           @llvm_mod = IslandModule.parse(bitcode, context)
