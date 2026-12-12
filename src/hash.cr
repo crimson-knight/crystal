@@ -386,7 +386,7 @@ class Hash(K, V)
     end
 
     # Fit the hash value into an index in `@indices`
-    index = fit_in_indices(hash)
+    index = Crystal::HashIndices.fit_in_indices(hash, @indices_size_pow2)
 
     while true
       entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, index)
@@ -397,7 +397,7 @@ class Hash(K, V)
         if entries_full?
           resize
           # We have to fit the hash into an index in `@indices` again, and try again
-          index = fit_in_indices(hash)
+          index = Crystal::HashIndices.fit_in_indices(hash, @indices_size_pow2)
           next
         end
 
@@ -415,7 +415,7 @@ class Hash(K, V)
         return entry
       else
         # Otherwise we have to keep looking...
-        index = next_index(index)
+        index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
       end
     end
   end
@@ -450,7 +450,7 @@ class Hash(K, V)
     end
 
     # Fit hash into `@indices` size
-    index = fit_in_indices(hash)
+    index = Crystal::HashIndices.fit_in_indices(hash, @indices_size_pow2)
     while true
       entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, index)
 
@@ -468,7 +468,7 @@ class Hash(K, V)
         return entry
       else
         # If it doesn't, check the next index...
-        index = next_index(index)
+        index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
       end
     end
   end
@@ -508,7 +508,7 @@ class Hash(K, V)
     hash = key_hash(key)
 
     # Fit hash into `@indices` size
-    index = fit_in_indices(hash)
+    index = Crystal::HashIndices.fit_in_indices(hash, @indices_size_pow2)
     while true
       entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, index)
 
@@ -524,7 +524,7 @@ class Hash(K, V)
         return entry, entry_index
       else
         # Nope, move on to the next slot
-        index = next_index(index)
+        index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
       end
     end
   end
@@ -608,9 +608,9 @@ class Hash(K, V)
       if has_indices
         # Then we try to find an empty index slot
         # (we should find one now that we have more space)
-        index = fit_in_indices(entry_hash)
+        index = Crystal::HashIndices.fit_in_indices(entry_hash, @indices_size_pow2)
         until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == -1
-          index = next_index(index)
+          index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
         end
         Crystal::HashIndices.set_index(@indices, @indices_bytesize, index, new_entry_index)
       end
@@ -740,12 +740,12 @@ class Hash(K, V)
 
     j = i
     while true
-      j = next_index(j)
+      j = Crystal::HashIndices.next_index(j, @indices_size_pow2)
       entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, j)
       break if entry_index == -1
 
       entry = get_entry(entry_index)
-      k = fit_in_indices(entry.hash)
+      k = Crystal::HashIndices.fit_in_indices(entry.hash, @indices_size_pow2)
 
       if i <= j
         next if i < k && k <= j
@@ -777,9 +777,9 @@ class Hash(K, V)
   # Returns the index into `@indices` for an existing *entry_index* into
   # `@entries`.
   private def index_for_entry_index(entry_index)
-    index = fit_in_indices(get_entry(entry_index).hash)
+    index = Crystal::HashIndices.fit_in_indices(get_entry(entry_index).hash, @indices_size_pow2)
     until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == entry_index
-      index = next_index(index)
+      index = Crystal::HashIndices.next_index(index, @indices_size_pow2)
     end
     index
   end
@@ -858,20 +858,6 @@ class Hash(K, V)
   # Marks all existing entries as deleted
   private def clear_entries
     @entries.clear(entries_capacity)
-  end
-
-  # Computes the next index in `@indices`, needed when an index is not empty.
-  private def next_index(index : Int32) : Int32
-    fit_in_indices(index + 1)
-  end
-
-  # Fits a value inside the range of `@indices`
-  private def fit_in_indices(value) : Int32
-    # We avoid doing modulo (`%` or `remainder`) because it's much
-    # slower than `<<` + `-` + `&`.
-    # For example if `@indices_size_pow2` is 8 then `indices_size`
-    # will be 256 (1 << 8) and the mask we use is 0xFF, which is 256 - 1.
-    (value & ((1_u32 << @indices_size_pow2) - 1)).to_i32!
   end
 
   # Returns the first `Entry` or `nil` if non exists.
@@ -2225,6 +2211,18 @@ end
 # Buckets hold one-based entry indices, independent of the key and value types.
 # Keep these operations outside Hash(K, V) so all specializations share them.
 module Crystal::HashIndices
+  # The power-of-two bucket count makes the low bits the bucket index.
+  @[AlwaysInline]
+  def self.fit_in_indices(value : UInt32, size_pow2 : UInt8) : Int32
+    (value & ((1_u32 << size_pow2) - 1)).to_i32!
+  end
+
+  # Probe indices are nonnegative and the bucket count is at most 2**28.
+  @[AlwaysInline]
+  def self.next_index(index : Int32, size_pow2 : UInt8) : Int32
+    fit_in_indices((index + 1).to_u32!, size_pow2)
+  end
+
   # The entry capacity is half the bucket count, and zero means empty.
   def self.indices_bytesize(size : UInt64) : Int8
     case

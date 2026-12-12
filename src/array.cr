@@ -654,9 +654,13 @@ class Array(T)
     start, count = normalize_start_and_count(start, count) { return nil }
     return Array(T).new if count == 0
 
-    Array(T).build(count) do |buffer|
-      buffer.copy_from(@buffer + start, count)
-      count
+    # Normalization bounds both values by the array's Int32 size. Keep wider
+    # caller types out of buffer allocation and copying after that check.
+    offset = start.to_i32
+    length = count.to_i32
+    Array(T).build(length) do |buffer|
+      buffer.copy_from(@buffer + offset, length)
+      length
     end
   end
 
