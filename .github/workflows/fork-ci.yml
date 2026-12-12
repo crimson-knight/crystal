@@ -566,6 +566,7 @@ jobs:
           "$RUNNER_TEMP/in-image" '
             set -eu
             export PATH=/mnt/.ci/tools/bin:$PATH
+            export CRYSTAL_MEMORY_BUDGET=1600M BINARYEN_CORES=1 GC_FORCE_UNMAP_ON_GCOLLECT=1
             llvm_cfg="$(sh src/llvm/ext/find-llvm-config.sh)"
             llvm_ver="$("$llvm_cfg" --version)"
             test -n "$llvm_ver"
@@ -575,14 +576,14 @@ jobs:
             CRYSTAL_CONFIG_PATH=/stdlib \
             CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
             CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
-              bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers --release --no-debug
+              bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers --release --release-units 16 --release-partition-workers 1 --threads 2 --no-debug
             CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs \
             CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi \
             CRYSTAL_CONFIG_LLVM_VERSION="$llvm_ver" \
             CRYSTAL_CONFIG_PATH=/stdlib \
             CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
             CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
-              bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --no-debug
+              bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --release-units 16 --release-partition-workers 1 --threads 2 --no-debug
           '
 
       - name: Generate the browser bundle with build_bundle.rb and run it through the WASI reactor

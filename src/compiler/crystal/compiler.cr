@@ -1277,6 +1277,9 @@ module Crystal
         return 1 unless target.wasi? && target.architecture == "wasm32" &&
                         program.has_flag?("frontend_no_fibers") && program.has_flag?("without_llvm") &&
                         !release_units_follow_machine? && release_partitions_for?(release_units)
+        # LLVM checks the triple before accepting the WASI exception tag.
+        # The ordinary unit setup assigns it later, after this decision.
+        llvm_modules.first_value.mod.target = target_machine.triple
       end
       return 1 unless llvm_modules.first_value.mod.can_be_split?
       {% unless flag?(:without_mt) %}
