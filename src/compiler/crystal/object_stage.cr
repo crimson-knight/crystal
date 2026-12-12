@@ -81,6 +81,7 @@ module Crystal
         no_cache : Bool,
         incremental : Bool,
         strips_private_symbols : Bool,
+        std_plan : PrebuiltStd::Plan? = nil,
         unoptimized_bitcode_filename : String? = nil,
         bitcode_bytesize : Int64 = 0_i64,
         simplification_seconds : Float64 = 0.0,
@@ -272,6 +273,7 @@ module Crystal
       end
 
       private def build_release_partitions(job : ReleasePartitionsJob) : Nil
+        @compiler.std_plan = job.std_plan
         @compiler.release!
         @compiler.n_threads = @handoff.thread_count
         @compiler.release_partition_workers = job.release_partition_workers

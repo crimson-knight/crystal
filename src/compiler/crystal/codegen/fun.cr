@@ -398,6 +398,10 @@ class Crystal::CodeGenVisitor
       needs_body = !target_def.is_a?(External) || is_exported_fun
       @generated_fun_count += 1 if needs_body
       if needs_body
+        if (dependencies = @program.std_dependencies) && (label = dependencies.label_for(mangled_name, target_def.location))
+          dependencies.record_walk(label, ir_skip_walk(mangled_name, target_def, self_type))
+          context.fun.add_target_dependent_attribute("crystal.std.unit", label)
+        end
         emit_def_debug_metadata target_def unless @debug.none?
         set_current_debug_location target_def if @debug.line_numbers?
 

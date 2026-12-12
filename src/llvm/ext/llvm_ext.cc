@@ -222,6 +222,7 @@ unsigned LLVMExtEstimatedOptimizedSize(const Function &function) {
 // A module split into parts by `LLVMExtPlanModulePartitions`: its bitcode,
 // written once after the promotion, and for each part what it keeps of it.
 struct PartitionPlan {
+  unsigned regular_parts = 0;
   // A function's or variable's role in a part.
   enum Role : uint8_t {
     // Defined in another part, and declared here if this part uses it.
@@ -881,6 +882,24 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   if (function_count == 0)
     return nullptr;
 
+  // Only definitions marked by the front end can enter either extra slot.
+  // A project's choice of symbol names cannot claim one.
+  const bool std_units = parts >= 4 && module.getModuleFlag("crystal.std.units");
+  const unsigned regular_parts = std_units ? parts - 2 : parts;
+  plan->regular_parts = regular_parts;
+  std::vector<unsigned> std_home;
+  if (std_units) {
+    std_home.resize(function_count, 0);
+    for (unsigned i = 0; i < function_count; ++i) {
+      Function &function = *list_of_functions[i];
+      auto marker = function.getFnAttribute("crystal.std.unit");
+      if (!marker.isValid() || !can_move(function))
+        continue;
+      std_home[i] = marker.getValueAsString() == "look" ? parts - 2 : parts - 1;
+      function.removeFnAttr("crystal.std.unit");
+    }
+  }
+
   // Clusters, as a union-find forest over the function numbers. A root's
   // weight is its cluster's instruction count; a pinned cluster holds a
   // function that cannot move and stays in part 0.
@@ -942,6 +961,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
       }
       if (!called_from_one_cluster || callers_root == no_cluster)
         continue;
+      if (std_units && std_home[own_root] != std_home[callers_root])
+        continue;
       if (!pinned[callers_root] &&
           weight[own_root] + weight[callers_root] > cluster_instruction_limit)
         continue;
@@ -959,6 +980,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   uint64_t total_instructions = 0;
   for (unsigned number = 0; number < function_count; ++number)
     if (root_of(number) == number) {
+      if (std_units && std_home[number])
+        continue;
       total_instructions += weight[number];
       if (!pinned[number]) {
         list_of_roots.push_back(number);
@@ -976,7 +999,7 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   uint64_t position = pinned_instructions;
   for (unsigned root : list_of_roots) {
     uint64_t middle = position + weight[root] / 2;
-    part_of_root[root] = std::min<uint64_t>(middle * parts / total_instructions, parts - 1);
+    part_of_root[root] = std::min<uint64_t>(middle * regular_parts / total_instructions, regular_parts - 1);
     position += weight[root];
   }
 
@@ -984,6 +1007,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   std::vector<SmallVector<Function *, 0>> members_of_part(parts);
   for (unsigned number = 0; number < function_count; ++number) {
     unsigned part = part_of_root[root_of(number)];
+    if (std_units && std_home[number])
+      part = std_home[number];
     home_of_value[list_of_functions[number]] = part;
     members_of_part[part].push_back(list_of_functions[number]);
   }
@@ -1158,7 +1183,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   for (unsigned part = 0; part < parts; ++part) {
     auto &imports = imports_of_part[part];
     SmallVector<Function *, 256> level(members_of_part[part].begin(), members_of_part[part].end());
-    for (unsigned depth = 0; depth <= import_depth && !level.empty(); ++depth) {
+    // Keep the unit boundary explicit. A standard library object must
+    // never take an inlined body from an untracked application function.
+    for (unsigned depth = 0; part < regular_parts && depth <= import_depth && !level.empty(); ++depth) {
       SmallVector<Function *, 256> next_level;
       for (Function *caller : level)
         for (BasicBlock &block : *caller)
@@ -1465,9 +1492,15 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
       variable.eraseFromParent();
 
   SmallVector<GlobalValue *, 0> list_of_promotions;
+  if (index >= plan.regular_parts)
+    LLVMExtSortModuleByName(wrap(&module));
   for (const std::string &name : plan.list_of_promotion_names[index])
     if (GlobalValue *value = module.getNamedValue(name))
       list_of_promotions.push_back(value);
+  if (index >= plan.regular_parts)
+    llvm::sort(list_of_promotions, [](const GlobalValue *a, const GlobalValue *b) {
+      return a->getName() < b->getName();
+    });
   LLVMExtRecordPromotions(module, list_of_promotions);
 
   SmallString<0> bitcode;

@@ -683,6 +683,20 @@ class Crystal::Command
         opts.on("--release-units NUM", RELEASE_UNITS_HELP) do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
+        opts.on("--std-units", "Reserve two standard library units in a clean partitioned release") do
+          compiler.std_units = true
+        end
+        opts.on("--export-prebuilt-std DIR", "Write standard library units to a new directory (implies --std-units)") do |directory|
+          compiler.std_units = true
+          compiler.std_export = directory
+        end
+        opts.on("--prebuilt-std DIR", "Try pinned standard library units (implies --std-units)") do |directory|
+          compiler.std_units = true
+          compiler.std_import = directory
+        end
+        opts.on("--prebuilt-std-sha256 HASH", "Trusted SHA256 of the standard library manifest") do |pin|
+          compiler.std_pin = pin
+        end
         opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
           compiler.release_islands = false
         end
@@ -821,6 +835,17 @@ class Crystal::Command
 
     abort! "maximum number of threads cannot be lower than 1", :USAGE_ERROR if compiler.n_threads < 1
     abort! "number of release units cannot be lower than 1", :USAGE_ERROR if compiler.release_units < 1
+    if compiler.std_pin && !compiler.std_import
+      abort! "--prebuilt-std-sha256 requires --prebuilt-std", :USAGE_ERROR
+    end
+    if compiler.std_units?
+      unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !no_codegen
+        abort! "--std-units requires a cacheable, non-incremental --release build with at least four partitions", :USAGE_ERROR
+      end
+      if compiler.std_export && compiler.std_import
+        abort! "Choose one of --export-prebuilt-std and --prebuilt-std", :USAGE_ERROR
+      end
+    end
     abort! "number of resident modules cannot be lower than 0", :USAGE_ERROR if compiler.resident_modules < 0
     abort! "megabytes of resident IR cannot be lower than 0", :USAGE_ERROR if compiler.resident_ir_megabytes < 0
     abort! "instructions per module segment cannot be lower than 0", :USAGE_ERROR if compiler.module_segment_instructions < 0
