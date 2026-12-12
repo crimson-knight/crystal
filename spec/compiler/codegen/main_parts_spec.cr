@@ -318,8 +318,12 @@ describe "Code gen: top-level code in parts" do
     end
 
     scan_block_nodes = ->(node : Crystal::ASTNode) do
-      run_call = node.as(Crystal::Expressions).expressions.find { |expr| expr.is_a?(Crystal::Call) && expr.name == "run" }.as(Crystal::Call)
-      run_call.block.not_nil!.body.as(Crystal::Expressions).expressions.sum do |statement|
+      root = node.as?(Crystal::Expressions) || raise "expected root AST to be Crystal::Expressions, got #{node.class}"
+      run_call = root.expressions.find { |expr| expr.is_a?(Crystal::Call) && expr.name == "run" }.as?(Crystal::Call) ||
+                 raise "expected a call to `run` in threshold fixture"
+      block = run_call.block || raise "expected `run` call in threshold fixture to have a block"
+      body = block.body.as?(Crystal::Expressions) || raise "expected `run` block body to be Crystal::Expressions, got #{block.body.class}"
+      body.expressions.sum do |statement|
         scan = Crystal::CodeGenVisitor::MainParts::Scan.new
         statement.accept scan
         scan.node_count
@@ -465,6 +469,99 @@ describe "Code gen: top-level code in parts" do
             -> { barrier }
             saved_ptr.value &+ acc
           end
+          CRYSTAL
+        part_names = [] of String
+        mod.functions.each do |func|
+          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        end
+        {% if flag?(:win32) || flag?(:wasm32) %}
+          part_names.should be_empty
+        {% else %}
+          part_names.should_not be_empty
+        {% end %}
+      end
+    end
+  end
+
+  it "preserves implicit special-variable updates across outlined parts in both compilation modes" do
+    filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    source = <<-CRYSTAL
+      def set_match(value : String) : Nil
+        $~ = value
+      end
+
+      def set_status(value : Int32) : Nil
+        $? = value
+      end
+
+      def run(&)
+        yield
+      end
+
+      acc = 0_i64
+      barrier = 0
+      run do
+      #{filler}
+        set_match("matched")
+        set_status(42)
+        # Non-outlinable closure closes the preceding outlined part before the reads below.
+        -> { barrier }
+        puts "inside:\#{$~},\#{$?},\#{acc}"
+      end
+      puts "outside:\#{$~},\#{$?}"
+      CRYSTAL
+
+    expected = "inside:matched,42,300\noutside:matched,42\n"
+
+    [false, true].each do |single_module|
+      with_tempfile("main_parts_special_vars_#{single_module}") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        executable_path = File.join(directory, "program")
+        File.write(program_path, source)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = !single_module
+        compiler.single_module = single_module
+        compiler.n_threads = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+          with_env("CRYSTAL_MAIN_PARTS", nil) do
+            compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
+          end
+        end
+
+        {% unless flag?(:win32) || flag?(:wasm32) %}
+          unless single_module
+            cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+            Dir.glob(File.join(cache_directory, "126main126*.o")).should_not be_empty
+          end
+        {% end %}
+
+        Process.capture([executable_path]).should eq(expected)
+      end
+    end
+
+    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        mod = codegen(<<-CRYSTAL, single_module: true)
+          def set_match(value : Int32) : Nil
+            $~ = value
+          end
+
+          def run(&)
+            yield
+          end
+
+          acc = 0_i64
+          barrier = 0
+          run do
+          #{filler}
+            set_match(99)
+            -> { barrier }
+            acc
+          end
+          $~
           CRYSTAL
         part_names = [] of String
         mod.functions.each do |func|

@@ -99,6 +99,9 @@ class Crystal::CodeGenVisitor
         true
       end
 
+      # Records locals whose address is taken via `pointerof(x)` or
+      # `pointerof(x.@field)` at top-level proc depth so they remain in the
+      # enclosing function's stack frame.
       def visit(node : PointerOf) : Bool
         @node_count += 1
         if @proc_depth == 0
@@ -111,10 +114,26 @@ class Crystal::CodeGenVisitor
         true
       end
 
+      # Records locals passed via `out x` at top-level proc depth so their
+      # stack storage outlives the outlined part.
       def visit(node : Out) : Bool
         @node_count += 1
         if @proc_depth == 0 && (exp = node.exp).is_a?(Var)
           @address_taken_var_names << exp.name
+        end
+        true
+      end
+
+      # Records implicit special variables (`$~`, `$?`) written by callees at
+      # top-level proc depth so outlined parts receive their storage pointers.
+      def visit(node : Call) : Bool
+        @node_count += 1
+        if @proc_depth == 0
+          node.target_defs.try &.each do |target_def|
+            target_def.special_vars.try do |special_vars|
+              @var_names.concat(special_vars)
+            end
+          end
         end
         true
       end
@@ -480,14 +499,17 @@ class Crystal::CodeGenVisitor
     end
   end
 
-  # The variables of the enclosing scope named *names*, plus `self` and the
-  # `with ... yield` receiver, as a part receives them: passed, or void.
-  # `nil` when one cannot be passed.
+  # The variables of the enclosing scope named *names*, plus `self`, the
+  # `with ... yield` receiver, and any special variables (`$~`, `$?`) in scope,
+  # as a part receives them: passed, or void. `nil` when one cannot be passed.
   private def main_part_params(names : Array(String)) : {Array({String, LLVMVar}), Array(String)}?
     list_of_passed = [] of {String, LLVMVar}
     list_of_void_names = [] of String
     names << "self" if context.vars.has_key?("self")
     names << "%scope" if context.vars.has_key?("%scope")
+    context.vars.each_key do |var_name|
+      names << var_name if var_name.starts_with?('$')
+    end
     names.uniq!.sort!
     names.each do |name|
       var = context.vars[name]
@@ -534,9 +556,11 @@ class Crystal::CodeGenVisitor
     true
   end
 
-  # Generates a part named *name*, a function in a module of its own that
-  # receives *list_of_passed* and whose body the block generates, and calls
-  # it where the builder is, at the position of *call_site*.
+  # Generates a part named *name* that receives *list_of_passed* and whose
+  # body the block generates, and calls it where the builder is, at the
+  # position of *call_site*. In multi-module builds each part goes into a
+  # module of its own; in single-module builds it is emitted as an `internal`
+  # `noinline` function in the main module.
   private def codegen_main_part_function(name : String, first_statement : ASTNode, list_of_passed : Array({String, LLVMVar}), list_of_void_names : Array(String), call_site : ASTNode, &) : Nil
     location = first_statement.location
 
@@ -558,6 +582,7 @@ class Crystal::CodeGenVisitor
         context.break_phi = nil
         context.next_phi = nil
         context.while_block = nil
+        context.block_context = nil
         context.reset_closure
 
         list_of_param_types = list_of_passed.map { |(_, var)| main_part_param_type(var, llvm_context).not_nil! }
