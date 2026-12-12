@@ -14,6 +14,17 @@ end
 private GIBIBYTE = 1024_i64 ** 3
 private PHYSICAL = 16_i64 * GIBIBYTE
 
+# Reopen the same method a downstream compiler replaces. The override is
+# scoped to each example by with_env and exists only in the spec binary.
+struct Crystal::MemoryBudget
+  def self.default_ceiling_target_bytes : UInt64
+    if bytes = ENV["CRYSTAL_SPEC_CEILING_TARGET"]?
+      return bytes.to_u64
+    end
+    previous_def
+  end
+end
+
 describe Crystal::MemoryBudget do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -235,6 +246,51 @@ describe Crystal::MemoryBudget do
         resolved = Crystal::MemoryBudget.for_command(nil, PHYSICAL, limit, ceiling: larger)
         resolved.should_not eq(larger)
         resolved.should eq(limit)
+      end
+    end
+  end
+
+  describe ".default_ceiling_target_bytes" do
+    it "uses the replacement for scheduling and the allocation floor, while the flag wins" do
+      Crystal::MemoryBudget.default_ceiling_target_bytes.should eq(4_000_000_000_u64)
+      with_env(CRYSTAL_SPEC_CEILING_TARGET: "6000000000") do
+        budget = Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil)
+        budget.bytes.should eq(6_000_000_000_i64)
+        Crystal::MemoryBudget.default_ceiling_bytes(PHYSICAL, nil).should eq(budget.bytes)
+        Crystal::MemoryBudget.default_ceiling(4_i64 * GIBIBYTE, nil).bytes.should eq(3_i64 * GIBIBYTE)
+        compiler = Crystal::Compiler.new
+        budget.apply(compiler, explicit: false)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+        Crystal::MemoryBudget.new(budget.bytes - 1).apply(compiler, explicit: false)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+        compiler.resident_ir_megabytes.should eq(178)
+
+        {"3G", "8G", "none"}.each do |size|
+          flag = Crystal::MemoryBudget.parse_ceiling(size)
+          Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: flag).should eq(flag)
+        end
+      end
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil).bytes.should eq(4_000_000_000_i64)
+    end
+
+    context "at the boundary" do
+      it "accepts the largest finite target with no RAM reading" do
+        largest = Crystal::MemoryBudget::UNLIMITED_BYTES - 1
+        with_env(CRYSTAL_SPEC_CEILING_TARGET: largest.to_s) do
+          Crystal::MemoryBudget.default_ceiling(nil, nil).bytes.should eq(largest)
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "reserves the unlimited value for the explicit flag" do
+        with_env(CRYSTAL_SPEC_CEILING_TARGET: Crystal::MemoryBudget::UNLIMITED_BYTES.to_s) do
+          expect_raises(Crystal::Error, "Default memory ceiling must be below") do
+            Crystal::MemoryBudget.default_ceiling(nil, nil)
+          end
+          flag = Crystal::MemoryBudget.parse_ceiling("8G")
+          Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: flag).should eq(flag)
+        end
       end
     end
   end
@@ -587,6 +643,35 @@ describe Crystal::Compiler do
     end
   end
 
+  describe "#needs_raw_partition_handoff?" do
+    it "hands off at the minimum even with the 110 MiB resident on Linux" do
+      compiler = Crystal::Compiler.new
+      compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+      compiler.needs_raw_partition_handoff?(115_343_360_u64).should be_true
+    end
+
+    context "at the boundary" do
+      it "reserves the minimum even without a live reading and accepts an exact three-fifths share above it" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES)
+        compiler.needs_raw_partition_handoff?(0_u64).should be_true
+        compiler.memory_budget = Crystal::MemoryBudget.new(4_000_000_000_i64)
+        compiler.needs_raw_partition_handoff?(2_400_000_000_u64).should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "uses live pressure one byte above the reserve and hands off one byte above the share" do
+        compiler = Crystal::Compiler.new
+        compiler.memory_budget = Crystal::MemoryBudget.new(Crystal::MemoryBudget::MINIMUM_BYTES + 1)
+        compiler.needs_raw_partition_handoff?(0_u64).should be_false
+        compiler.memory_budget = Crystal::MemoryBudget.new(4_000_000_000_i64)
+        compiler.needs_raw_partition_handoff?(2_400_000_001_u64).should be_true
+        compiler.needs_raw_partition_handoff?(UInt64::MAX).should be_true
+      end
+    end
+  end
+
   describe "#release_partitions_fit_in_memory?" do
     it "accounts for all held modules and one working set" do
       compiler = Crystal::Compiler.new
@@ -738,7 +823,13 @@ describe Crystal::Compiler::CompilationUnit do
               # budget permits the minimum one-worker fallback.
               compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
               compiler.memory_budget_explicit = false
-              compiler.compile(Crystal::Compiler::Source.new(program, source), executable)
+              input = Crystal::Compiler::Source.new(program, source)
+              compiler.compile(input, executable)
+              Process.run(executable).exit_code.should eq(42)
+              compiler.program?.should_not be_nil
+              compiler.no_cache = true
+              compiler.build(input, executable)
+              compiler.program?.should be_nil
               Process.run(executable).exit_code.should eq(42)
               %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
                 Dir.glob(File.join(directory, "**", pattern)).should be_empty

@@ -55,15 +55,10 @@ module Crystal
     # The smallest budget.
     MINIMUM_BYTES = 256_i64 * 1024 * 1024
 
-    # The default whole-process RAM ceiling (4 GB decimal, so peak RSS stays
-    # under both 4.0 GB and 4.0 GiB), bounded further by a share of the
-    # machine's physical memory and any container/process limit.
+    # The public compiler's whole-process target in decimal bytes.
     DEFAULT_CEILING_BYTES       = 4_000_000_000_i64
     PHYSICAL_MEMORY_NUMERATOR   =             3_i64
     PHYSICAL_MEMORY_DENOMINATOR =             4_i64
-
-    # Set to true to use the RAM share alone on hosts with known RAM.
-    USE_RAM_BASED_DEFAULT = false
 
     # A disabled compiler ceiling leaves independent system and user limits intact.
     UNLIMITED_BYTES = Int64::MAX
@@ -208,8 +203,15 @@ module Crystal
       {@bytes - OBJECT_STAGE_RESERVE_BYTES, @bytes // 2}.max
     end
 
-    # The default whole-process ceiling: `min(DEFAULT_CEILING_BYTES, 3/4 of
-    # physical RAM, system_limit)`, floored at `MINIMUM_BYTES`.
+    # Returns the uncapped target. A downstream build can override this one
+    # method to size the target for the host. Keep the result below
+    # UNLIMITED_BYTES, which is reserved for an explicit --memory-ceiling none.
+    def self.default_ceiling_target_bytes : UInt64
+      DEFAULT_CEILING_BYTES.to_u64
+    end
+
+    # Bounds the target by three quarters of physical RAM and the system
+    # limit, with a floor of MINIMUM_BYTES.
     def self.default_ceiling(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
                              system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
       new(default_ceiling_bytes(physical_memory_bytes, system_limit))
@@ -218,10 +220,12 @@ module Crystal
     # Returns the same floored target for callers that work in bytes.
     def self.default_ceiling_bytes(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
                                    system_limit : MemoryBudget? = from_system_limit) : Int64
-      ceiling_bytes = DEFAULT_CEILING_BYTES
+      target = default_ceiling_target_bytes
+      raise Error.new("Default memory ceiling must be below #{UNLIMITED_BYTES} bytes") if target >= UNLIMITED_BYTES
+      ceiling_bytes = target.to_i64
       if physical_memory_bytes && physical_memory_bytes > 0
         physical_share = (physical_memory_bytes // PHYSICAL_MEMORY_DENOMINATOR) * PHYSICAL_MEMORY_NUMERATOR
-        ceiling_bytes = USE_RAM_BASED_DEFAULT ? physical_share : Math.min(ceiling_bytes, physical_share)
+        ceiling_bytes = Math.min(ceiling_bytes, physical_share)
       end
       ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes) if system_limit
       Math.max(ceiling_bytes, MINIMUM_BYTES)
@@ -240,16 +244,15 @@ module Crystal
     end
 
     # Lowers the settings of *compiler* that are above what this budget
-    # allows, and tells the collector about the budget. When *explicit* is
-    # `false` (the unflagged 4 GB default ceiling on a machine with plenty of
-    # RAM), multi-module builds keep the default 256 MB resident-IR spill
+    # allows, and tells the collector about the budget. When an unflagged
+    # build has the full target, it keeps the default 256 MiB resident-IR spill
     # threshold and small builds keep the front-end allocation floor while
     # their heap remains below `#tight_heap_bytes`.
     def apply(compiler : Compiler, *, explicit : Bool = true) : Nil
       compiler.memory_budget = self
       compiler.memory_budget_explicit = explicit
       return if @bytes == UNLIMITED_BYTES
-      keeps_unflagged_defaults = !explicit && @bytes >= DEFAULT_CEILING_BYTES
+      keeps_unflagged_defaults = !explicit && @bytes >= MemoryBudget.default_ceiling_target_bytes
       unless keeps_unflagged_defaults
         if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
           compiler.resident_ir_megabytes = resident_ir_megabytes

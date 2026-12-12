@@ -738,7 +738,7 @@ class Crystal::Command
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
           compiler.codegen_worker_memory_budget_bytes = megabyte_count * 1024 * 1024
         end
-        opts.on("--memory-ceiling SIZE", "Set the whole-build target (256M minimum, 8G for 8 GiB, none to disable). Default: min(4 GB decimal, 3/4 RAM). System limits and memory budgets still apply.") do |size|
+        opts.on("--memory-ceiling SIZE", "Set the whole-build target (256M minimum, 8G for 8 GiB, none to disable). Default: min(#{MemoryBudget.default_ceiling_target_bytes} bytes, 3/4 RAM). System limits and memory budgets still apply.") do |size|
           @memory_ceiling = MemoryBudget.parse_ceiling(size)
         end
         opts.on("--memory-budget SIZE", "Lower the effective memory ceiling to SIZE, for example 3G or 3072M (also CRYSTAL_MEMORY_BUDGET)") do |size|
