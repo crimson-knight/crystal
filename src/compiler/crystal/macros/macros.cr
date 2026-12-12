@@ -11,8 +11,11 @@ class Crystal::Program
   # filenames ready to be run (so they don't need to be compiled twice),
   # together with the time it took to compile them and whether a previous
   # compilation was reused.
-  # The elapsed time is only needed for stats.
-  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool
+  # The elapsed time is only needed for stats. *list_of_sources* holds every
+  # source the executable was compiled from with its content hash, for
+  # `MacroProgramInputs`; `nil` when the compilation did not record them.
+  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
+    list_of_sources : Array(RequireWithTimestamp)? = nil
   property compiled_macros_cache = {} of String => CompiledMacroRun
 
   property interpreted_node_hook : Proc(ASTNode, Bool, Bool, Location?, Nil)? = nil
@@ -124,6 +127,10 @@ class Crystal::Program
       VirtualFile.current_program_files = @program.virtual_files
       compiled_file = compiled_macro_run.filename
 
+      # What the program can read is observed before it runs, so an edit
+      # made while it runs cannot be recorded as the input of its output.
+      macro_program_inputs.try &.observe_run(filename, args, Dir.current, compiled_macro_run.list_of_sources)
+
       out_io = IO::Memory.new
       err_io = IO::Memory.new
       Process.run(compiled_file, args: args, output: out_io, error: err_io)
@@ -131,7 +138,12 @@ class Crystal::Program
     end
   {% end %}
 
-  record RequireWithTimestamp, filename : String, epoch : Int64 do
+  # A file a macro run program was compiled from: its modification time in
+  # whole seconds, and the content hash and byte size of the text the
+  # compilation read (`nil` in a record from an older compiler, which is
+  # never reused).
+  record RequireWithTimestamp, filename : String, epoch : Int64,
+    content_hash : String? = nil, byte_size : Int64? = nil do
     include JSON::Serializable
   end
 
@@ -161,15 +173,17 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true)
+    if list_of_sources = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+      return CompiledMacroRun.new(executable_path, time.elapsed, true, list_of_sources)
     end
 
-    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+    if !writing_macro_run_seed? && (seed = seeded_macro_run(filename))
+      seeded_executable_path, list_of_sources = seed
+      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, list_of_sources)
     end
 
-    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
+    host = host_compiler
+    result = host.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use
@@ -178,11 +192,19 @@ class Crystal::Program
       result.program.recorded_requires.to_json(file)
     end
 
-    # Together with their timestamp
-    # (this is the list of all effective files that were required)
+    # Together with their timestamp and the content hash of the text the
+    # compilation read (this is the list of all effective files that were
+    # required). A file the compilation recorded no hash for gets none, so
+    # this executable is never reused and its runs certify no build.
+    digest_by_filename = host.parsed_source_digests
     requires_with_timestamps = result.program.requires.map do |required_file|
       epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
+      if digest = digest_by_filename[required_file]?
+        content_hash, byte_size = digest
+        RequireWithTimestamp.new(required_file, epoch, content_hash, byte_size)
+      else
+        RequireWithTimestamp.new(required_file, epoch)
+      end
     end
 
     File.open(requires_path, "w") do |file|
@@ -204,7 +226,7 @@ class Crystal::Program
       end
     end
 
-    CompiledMacroRun.new(executable_path, time.elapsed, false)
+    CompiledMacroRun.new(executable_path, time.elapsed, false, requires_with_timestamps)
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -249,8 +271,9 @@ class Crystal::Program
   #
   # so the program is the one this compilation would build. This saves the
   # cold-cache compile of the ECR helper (0.7 s on an Apple M4) in every
-  # clean build of an app that renders ECR templates.
-  private def seeded_macro_run(filename) : String?
+  # clean build of an app that renders ECR templates. Returns the seeded
+  # executable with the sources it was built from.
+  private def seeded_macro_run(filename) : {String, Array(RequireWithTimestamp)}?
     return unless default_macro_run_settings?
 
     seed_dir = macro_run_seed_directory(filename)
@@ -263,17 +286,17 @@ class Crystal::Program
     sources_path = File.join(seed_dir, MACRO_RUN_SEED_SOURCES_FILE)
 
     return unless File::Info.executable?(executable_path) && File.exists?(compiler_path) && File.exists?(sources_path)
-    return unless can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+    list_of_sources = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+    return unless list_of_sources
 
     identity = macro_run_compiler_identity
     return unless identity && File.read(compiler_path) == identity
 
     source_digests = Array(SourceDigest).from_json(File.read(sources_path))
-    requires = Array(RequireWithTimestamp).from_json(File.read(requires_path))
-    return unless source_digests.map(&.filename).sort! == requires.map(&.filename).sort!
+    return unless source_digests.map(&.filename).sort! == list_of_sources.map(&.filename).sort!
     return unless source_digests.all? { |digest| Crystal::Digest::MD5.hexdigest(File.read(digest.filename)) == digest.md5 }
 
-    executable_path
+    {executable_path, list_of_sources}
   rescue IO::Error | JSON::Error
     nil
   end
@@ -366,29 +389,39 @@ class Crystal::Program
       # directory will be the oldest).
       host_compiler.cleanup = false
 
+      # Macro run programs are compiled only when a source changed
+      # (`#reusable_previous_compilation`), which compares the content
+      # hash of the text each compilation read.
+      host_compiler.records_source_digests = true
+
       # No need to generate debug info for macro run programs
       host_compiler.debug = Crystal::Debug::None
     end
   end
   {% end %}
 
-  private def can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-    return false unless File.exists?(executable_path)
-    return false unless File.exists?(recorded_requires_path)
-    return false unless File.exists?(requires_path)
+  # The sources of the macro run executable at *executable_path*, when this
+  # compilation can run it as it is: its requires still find the same files,
+  # and every one of them has its recorded timestamp and the content hash of
+  # the text it was compiled from. Returns `nil` when the program must be
+  # compiled again, including for a record without content hashes.
+  private def reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path) : Array(RequireWithTimestamp)?
+    return nil unless File.exists?(executable_path)
+    return nil unless File.exists?(recorded_requires_path)
+    return nil unless File.exists?(requires_path)
 
     recorded_requires =
       begin
         Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path))
       rescue JSON::Error
-        return false
+        return nil
       end
 
     requires_with_timestamps =
       begin
         Array(RequireWithTimestamp).from_json(File.read(requires_path))
       rescue JSON::Error
-        return false
+        return nil
       end
 
     # From the recorded requires we reconstruct the effective required files.
@@ -402,19 +435,29 @@ class Crystal::Program
       next
     end
 
-    new_requires_with_timestamps = required_files.map do |required_file|
-      epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
-    end
-
     # Quick check: if there are a different number of files, something changed
-    if requires_with_timestamps.size != new_requires_with_timestamps.size
-      return false
+    return nil unless requires_with_timestamps.size == required_files.size
+
+    # The text this compilation already read for its own program counts as
+    # the current content; any other file is read and hashed here.
+    precomputed_digests = compiler.try(&.parsed_source_digests)
+    buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
+    requires_with_timestamps.sort_by! &.filename
+    required_files.to_a.sort!.each_with_index do |required_file, index|
+      recorded = requires_with_timestamps[index]
+      return nil unless recorded.filename == required_file
+      return nil unless File.info(required_file).modification_time.to_unix == recorded.epoch
+
+      content_hash = recorded.content_hash
+      return nil unless content_hash && recorded.byte_size
+
+      current_hash = precomputed_digests.try(&.[required_file]?).try(&.[0]) || IncrementalCache.hash_file(required_file, buffer)
+      return nil unless current_hash == content_hash
     end
 
-    # Sort both requires and check if they are the same
-    requires_with_timestamps.sort_by! &.filename
-    new_requires_with_timestamps.sort_by! &.filename
-    requires_with_timestamps == new_requires_with_timestamps
+    requires_with_timestamps
+  rescue IO::Error
+    # A file that went away or cannot be read
+    nil
   end
 end

@@ -145,6 +145,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       # Original code path (no incremental compilation)
       content = @program.read_source(filename)
       @program.infer_reuse_record.try &.add_source(filename, content)
+      if compiler && compiler.records_source_digests?
+        compiler.record_parsed_source_content(filename, content)
+      end
       parser = @program.new_parser(content)
       parser.filename = filename
       parser.wants_doc = @program.wants_doc?

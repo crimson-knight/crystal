@@ -44,6 +44,16 @@ private class InferReuseProject
       Process.signal(Signal::TERM, pid) rescue nil
     end
   end
+
+  # Builds `main.cr` incrementally without the build server, in the same
+  # cache folder, and returns the build result and what the program printed
+  # (or `nil` when the build failed).
+  def build_without_server : {Process::Result, String?}
+    env = {"CRYSTAL_CACHE_DIR" => File.join(@directory, "cache")}
+    result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"], env: env, chdir: @directory)
+    printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
+    {result, printed}
+  end
 end
 
 private HELPER = <<-CRYSTAL
@@ -440,6 +450,44 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("helper.cr", HELPER)
       report = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
       report["reason"].as_s.should contain("whose output changed")
+    end
+  end
+
+  it "runs a macro's program again when a file it reads changes with its modification time kept" do
+    with_project("infer-reuse-macro-run-mtime") do |project|
+      Dir.mkdir_p(File.join(project.directory, "tools"))
+      Dir.mkdir_p(File.join(project.directory, "data"))
+      project.write("tools/number.cr", "puts File.read(ARGV[0]).strip\n")
+      project.write("data/number.txt", "7\n")
+      project.write("main.cr", MAIN + "puts {{ run(\"./tools/number\", \"data/number.txt\") }}\n")
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+
+      number_path = File.join(project.directory, "data", "number.txt")
+      modification_time = File.info(number_path).modification_time
+      project.write("data/number.txt", "8\n")
+      File.utime(modification_time, modification_time, number_path)
+      report = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
+      report["reason"].as_s.should contain("whose output changed")
+    end
+  end
+
+  it "records the text it re-typed, so a later build without the server compares the edited source" do
+    with_project("infer-reuse-then-plain") do |project|
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      project.write("main.cr", MAIN.sub(%("Hello \#{name}"), %("Hi \#{name}")))
+      expect_build(project, "Hi world\n11\n0\n", reused: true)
+      project.stop_servers
+
+      # Back to the first text: the executable the server's last build
+      # linked prints the edit, so this build must compile.
+      project.write("main.cr", MAIN)
+      result, printed = project.build_without_server
+      result.should be_success
+      printed.should eq("Hello world\n11\n0\n")
+
+      result, printed = project.build_without_server
+      result.should be_success
+      printed.should eq("Hello world\n11\n0\n")
     end
   end
 

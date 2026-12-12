@@ -579,14 +579,19 @@ module Crystal
     @last_structural_count : Int32 = 0
     @last_isolated_body_only_count : Int32 = 0
     @last_file_signatures : Hash(String, FileTopLevelSignature)? = nil
-    # File contents read during signature extraction, shared with save_incremental_cache
-    # to avoid double file reads. Cleared after cache save completes.
-    @last_file_contents : Hash(String, String)? = nil
 
     # Content hash and byte size of every source file read during the current
     # incremental compilation, reused by the skip check and cache save so files
     # are not re-read from disk and concurrent edits cannot poison the cache.
-    @parsed_source_digests = {} of String => {String, Int64}
+    # A build that reuses a typed program (the build server, a type-inference
+    # snapshot) takes them from the texts that program was typed from
+    # (`#adopt_source_record`).
+    getter parsed_source_digests = {} of String => {String, Int64}
+
+    # Whether a compilation that is not incremental also records
+    # `#parsed_source_digests`: a macro run program's compiler does, so its
+    # executable is reused only for the same source content.
+    property? records_source_digests : Bool = false
 
     # Macro `read_file` / `read_file?` digests and `file_exists?` observations
     # recorded during the current incremental compilation.
@@ -620,6 +625,41 @@ module Crystal
       return if @macro_file_checks.has_key?(expanded)
 
       @macro_file_checks[expanded] = exists
+    end
+
+    # Replaces what this compilation recorded about its sources and macro
+    # reads with what *record* holds: the texts a reused typed program was
+    # typed from, edits the build server re-typed included, and every file
+    # its macros read or checked. A reused program was not typed from what
+    # this process parsed, and its macros did not run in this process.
+    private def adopt_source_record(record : InferReuse::SourceRecord) : Nil
+      @parsed_source_digests.clear
+      record.text_by_filename.each do |filename, text|
+        record_parsed_source_content(filename, text)
+      end
+
+      @macro_read_files.clear
+      record.content_by_read_file.each do |filename, content|
+        record_macro_read_file(filename, content)
+      end
+
+      @macro_file_checks.clear
+      record.existence_by_checked_file.each do |filename, exists|
+        record_macro_file_check(filename, exists)
+      end
+    end
+
+    # The paths a listing of macro program inputs leaves out
+    # (`MacroProgramInputs#list_of_excluded_paths`): the executable this build
+    # writes, its debug companions, and the cache folder. The listed paths
+    # derive from the working directory as the process sees it, so the cache
+    # folder is named the same way (on macOS `/var` is a link to
+    # `/private/var`).
+    private def macro_input_excluded_paths(output_filename : String) : Array(String)
+      output_path = File.expand_path(output_filename)
+      cache_directory = File.expand_path(CacheDir.instance.dir)
+      cache_directory = File.realpath(cache_directory) if File.directory?(cache_directory)
+      [output_path, "#{output_path}.dwarf", "#{output_path}.dwarf.tmp", "#{output_path}.dSYM", cache_directory]
     end
 
     # Whether linking was skipped in the last compilation (all .o files reused).
@@ -705,6 +745,9 @@ module Crystal
       @parsed_source_digests.clear
       @macro_read_files.clear
       @macro_file_checks.clear
+      if @incremental || program.infer_reuse_record
+        program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
+      end
 
       node = parse program, source
 
@@ -738,7 +781,7 @@ module Crystal
             precomputed_digests: @parsed_source_digests,
             n_threads: n_threads,
           )
-          any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
+          any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data).nil?
           # The same sources built with other settings are another build.
           any_changed ||= cached_data.build_shape_identity != build_shape_identity
 
@@ -763,6 +806,9 @@ module Crystal
           program, node = loaded
           @program = program
           yield program
+          # The loaded program was typed from the texts its record holds,
+          # and its macros ran in the build that wrote the snapshot.
+          program.infer_reuse_record.try { |loaded_record| adopt_source_record(loaded_record) }
         else
           begin
             node = GCTuning.with_front_end_floor { program.semantic node, cleanup: !no_cleanup? }
@@ -783,6 +829,10 @@ module Crystal
             # with an edit re-typed in a copy of this program.
             node = InferReuse::Holder.new(handoff).after_semantic(self, program, node, record)
             GCTuning.enter_build_server_child
+            # A build child may return here with an edit the server re-typed:
+            # what this process parsed for the first build no longer
+            # describes the program, the record does.
+            adopt_source_record(program.infer_reuse_record || record)
             if @incremental && !@no_cache
               @current_cached_data = IncrementalCache.load(
                 CacheDir.instance.directory_for(source), Config.version, @codegen_target.to_s, @flags, @prelude
@@ -943,7 +993,7 @@ module Crystal
     end
 
     private def parse(program, source : Source)
-      record_parsed_source_content(source.filename, source.code) if @incremental
+      record_parsed_source_content(source.filename, source.code) if @incremental || @records_source_digests
       program.infer_reuse_record.try &.add_source(source.filename, source.code)
       parser = program.new_parser(source.code)
       parser.filename = source.filename
@@ -2688,10 +2738,10 @@ module Crystal
     @sources_checked_at_unix_ms : Int64?
 
     # Why the program can have changed though no file of the previous
-    # compilation did, or `nil`: a glob require finds other files, or a file
-    # that a program its macros ran (`run`) can read changed since that
-    # compilation began (see `InferReuse::ProgramRunInputs`).
-    private def reason_unfingerprinted_inputs_changed(program : Program, cached_data : IncrementalCacheData, output_filename : String) : String?
+    # compilation did, or `nil`: a glob require finds other files, a file a
+    # macro read or checked reads otherwise, or an input of a program its
+    # macros ran (`run`) has other content (see `MacroProgramInputs`).
+    private def reason_unfingerprinted_inputs_changed(program : Program, cached_data : IncrementalCacheData) : String?
       cached_data.glob_requires.try &.each do |glob_require|
         list_of_found_filenames = begin
           program.find_in_path(glob_require.filename, glob_require.relative_to)
@@ -2706,61 +2756,50 @@ module Crystal
       if macro_read_files = cached_data.macro_read_files
         hash_buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
         macro_read_files.each do |filename, expected_hash|
-          if expected_hash.nil?
-            return "macro read_file? input #{filename} now exists" if File.exists?(filename)
-          else
-            info = File.info?(filename)
-            return "macro read_file input #{filename} is missing" unless info && info.file?
-
-            actual_hash = begin
-              IncrementalCache.hash_file(filename, hash_buffer)
-            rescue IO::Error
-              return "macro read_file input #{filename} could not be read"
+          begin
+            if expected_hash.nil?
+              return "macro read_file? input #{filename} now exists" if File.exists?(filename)
+            else
+              info = File.info?(filename)
+              return "macro read_file input #{filename} is missing" unless info && info.file?
+              return "macro read_file input #{filename} changed" unless IncrementalCache.hash_file(filename, hash_buffer) == expected_hash
             end
-            return "macro read_file input #{filename} changed" unless actual_hash == expected_hash
+          rescue ex : IO::Error
+            return "macro read_file input #{filename} could not be read: #{ex.message}"
           end
         end
       end
 
       if macro_file_checks = cached_data.macro_file_checks
         macro_file_checks.each do |filename, existed|
-          return "macro file_exists? input #{filename} changed" unless File.exists?(filename) == existed
+          exists = begin
+            File.exists?(filename)
+          rescue ex : IO::Error
+            return "macro file_exists? input #{filename} could not be checked: #{ex.message}"
+          end
+          return "macro file_exists? input #{filename} changed" unless exists == existed
         end
       end
 
       list_of_runs = cached_data.macro_program_runs
       return if list_of_runs.nil? || list_of_runs.empty?
 
+      # A program's relative arguments name files of the folder the build
+      # runs in.
       working_directory = cached_data.working_directory
-      sources_checked_at_unix_ms = cached_data.sources_checked_at_unix_ms
-      return "the cache does not say when the sources were read" unless working_directory && sources_checked_at_unix_ms
+      return "the cache does not say which folder the build ran in" unless working_directory
+      return "the build runs in #{Dir.current}, not in #{working_directory}" unless working_directory == Dir.current
 
-      macro_input_fingerprints = cached_data.macro_input_fingerprints
-      unless macro_input_fingerprints
-        return "the cache does not record content hashes for macro program inputs"
+      # Every input of those programs, by content: their sources, folder
+      # trees, argument files and folders, and the files next to argument
+      # files, with each folder's listing (see `MacroProgramInputs`, which
+      # covers every input `InferReuse::ProgramRunInputs` names). A
+      # modification time alone decides nothing.
+      macro_program_inputs = cached_data.macro_program_inputs
+      unless macro_program_inputs
+        return "the cache records no usable content hashes for the inputs of macro programs"
       end
-
-      if IncrementalCache.any_file_changed?(macro_input_fingerprints, n_threads: n_threads)
-        return "a macro program input file changed"
-      end
-
-      output_path = File.expand_path(output_filename)
-      list_of_output_paths = [output_path, "#{output_path}.dwarf", "#{output_path}.dwarf.tmp"]
-      changed_files = InferReuse::ChangedFiles.under(working_directory, Time.unix_ms(sources_checked_at_unix_ms), list_of_output_paths)
-      return "more than #{InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT} entries under #{working_directory}" if changed_files.overflowed?
-      return if changed_files.list_of_paths.empty?
-
-      # Exclude files whose content hash we already verified as unchanged, so a
-      # touched mtime on a fingerprinted macro input does not force a rebuild.
-      unverified_changed_paths = changed_files.list_of_paths.reject do |path|
-        macro_input_fingerprints.has_key?(path)
-      end
-      return if unverified_changed_paths.empty?
-
-      list_of_run_inputs = list_of_runs.map { |run| {run.filename, run.list_of_arguments} }
-      InferReuse::ProgramRunInputs.new(list_of_run_inputs, working_directory).reason_to_run_again(unverified_changed_paths) do |path|
-        cached_data.file_fingerprints.has_key?(path)
-      end
+      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads)
     end
 
     private def print_compilation_skip_stats
@@ -2786,9 +2825,8 @@ module Crystal
       @last_isolated_body_only_count = 0
       return unless signature_tracking?
 
-      new_signatures, file_contents = extract_file_signatures(program)
+      new_signatures, _ = extract_file_signatures(program)
       @last_file_signatures = new_signatures
-      @last_file_contents = file_contents
 
       return if new_signatures.empty?
 
@@ -2891,37 +2929,27 @@ module Crystal
     end
 
     private def save_incremental_cache(program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME)
+      # Each source is recorded with the content hash of the text this
+      # compilation read for it, never with what the file holds now: an edit
+      # made after the file was read must make the next build compile again.
+      # A source this compilation recorded no text for gets a hash that
+      # matches nothing, and a file whose modification time cannot be read
+      # keeps its entry: dropping it would stop the next build from
+      # comparing it at all.
       fingerprints = {} of String => FileFingerprint
-      pre_read = @last_file_contents
-      hash_buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
       program.requires.each do |filename|
-        begin
-          if digest_entry = @parsed_source_digests[filename]?
-            content_hash, byte_size = digest_entry
-            info = File.info?(filename)
-            mtime_epoch = info ? info.modification_time.to_unix_ms : 0_i64
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: mtime_epoch,
-              content_hash: content_hash,
-              byte_size: byte_size,
-            )
-          elsif pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info?(filename)
-            mtime_epoch = info ? info.modification_time.to_unix_ms : 0_i64
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: mtime_epoch,
-              content_hash: IncrementalCache.content_hash(content),
-              byte_size: content.bytesize.to_i64,
-            )
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename, hash_buffer)
-          end
+        mtime_epoch = begin
+          File.info?(filename).try(&.modification_time.to_unix_ms) || 0_i64
         rescue IO::Error
-          # File may have been deleted between compilation and cache save
+          0_i64
         end
+        content_hash, byte_size = @parsed_source_digests[filename]? || {"", 0_i64}
+        fingerprints[filename] = FileFingerprint.new(
+          filename: filename,
+          mtime_epoch: mtime_epoch,
+          content_hash: content_hash,
+          byte_size: byte_size,
+        )
       end
 
       # Capture allocation sizing hints from the current compilation
@@ -2942,10 +2970,17 @@ module Crystal
         result
       end
 
-      working_directory = Dir.current
-      macro_input_fingerprints = collect_macro_input_fingerprints(
-        program.set_of_macro_program_runs, working_directory, hash_buffer
-      )
+      # The inputs of the programs the macros ran were observed before each
+      # run; one that reads otherwise now may have changed while a program
+      # read it, so the cache then records no usable observations and the
+      # next build compiles again.
+      set_of_macro_program_runs = program.set_of_macro_program_runs
+      macro_program_inputs = program.macro_program_inputs
+      unless set_of_macro_program_runs.empty?
+        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads)
+          macro_program_inputs = nil
+        end
+      end
 
       data = IncrementalCacheData.new(
         compiler_version: Config.version,
@@ -2957,48 +2992,16 @@ module Crystal
         allocation_hints: hints,
         file_dependencies: file_deps,
         glob_requires: program.list_of_glob_requires.empty? ? nil : program.list_of_glob_requires,
-        macro_program_runs: program.set_of_macro_program_runs.empty? ? nil : program.set_of_macro_program_runs.to_a,
-        working_directory: working_directory,
+        macro_program_runs: set_of_macro_program_runs.empty? ? nil : set_of_macro_program_runs.to_a,
+        working_directory: Dir.current,
         sources_checked_at_unix_ms: @sources_checked_at_unix_ms,
         build_shape_identity: build_shape_identity,
-        macro_input_fingerprints: macro_input_fingerprints,
+        macro_program_inputs: set_of_macro_program_runs.empty? ? nil : macro_program_inputs,
         macro_read_files: @macro_read_files.empty? ? nil : @macro_read_files.dup,
         macro_file_checks: @macro_file_checks.empty? ? nil : @macro_file_checks.dup,
       )
 
       IncrementalCache.save(output_dir, data, cache_filename)
-      @last_file_contents = nil
-    end
-
-    private def collect_macro_input_fingerprints(
-      runs : Set(Program::MacroProgramRun),
-      working_directory : String,
-      hash_buffer : Bytes,
-    ) : Hash(String, FileFingerprint)?
-      return nil if runs.empty?
-
-      fingerprints = {} of String => FileFingerprint
-      runs.each do |run|
-        program_path = File.expand_path(run.filename, working_directory)
-        if !fingerprints.has_key?(program_path) && File.file?(program_path)
-          begin
-            fingerprints[program_path] = IncrementalCache.fingerprint(program_path, hash_buffer)
-          rescue IO::Error
-          end
-        end
-
-        run.list_of_arguments.each do |argument|
-          argument_path = File.expand_path(argument, working_directory)
-          if !fingerprints.has_key?(argument_path) && File.file?(argument_path)
-            begin
-              fingerprints[argument_path] = IncrementalCache.fingerprint(argument_path, hash_buffer)
-            rescue IO::Error
-            end
-          end
-        end
-      end
-
-      fingerprints.empty? ? nil : fingerprints
     end
 
     private def count_all_types(program : Program) : Int32

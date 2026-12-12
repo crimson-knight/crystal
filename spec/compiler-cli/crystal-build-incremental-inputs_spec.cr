@@ -19,15 +19,39 @@ private class IncrementalProject
 
   # Builds `main.cr` and returns the build result and what the program
   # printed (`nil` when the build failed).
-  def build : {Process::Result, String?}
-    result = Process.capture_result([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
-      env: {"CRYSTAL_CACHE_DIR" => @cache_directory}, chdir: @directory)
+  def build(extra_env = {} of String => String) : {Process::Result, String?}
+    env = {"CRYSTAL_CACHE_DIR" => @cache_directory}.merge(extra_env)
+    result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
+      env: env, chdir: @directory)
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed}
+  end
+
+  # Writes *text* to *name* and gives the file back the modification time
+  # it had before.
+  def write_keeping_mtime(name : String, text : String) : Nil
+    path = File.join(@directory, name)
+    modification_time = File.info(path).modification_time
+    File.write(path, text)
+    File.utime(modification_time, modification_time, path)
+    File.info(path).modification_time.should eq(modification_time)
   end
 end
 
 private NO_CHANGES_LINE = "No source changes detected"
+
+# Builds and expects *printed*, compiled again (`rebuilt: true`) or the
+# previous executable kept.
+private def expect_build(project : IncrementalProject, printed : String, *, rebuilt : Bool, extra_env = {} of String => String) : Nil
+  result, actual_printed = project.build(extra_env)
+  result.should be_success
+  if rebuilt
+    result.output.should_not contain(NO_CHANGES_LINE)
+  else
+    result.output.should contain(NO_CHANGES_LINE)
+  end
+  actual_printed.should eq(printed)
+end
 
 describe "`crystal build --incremental` without a build server" do
   it "builds again when a glob require finds a new file" do
@@ -95,6 +119,105 @@ describe "`crystal build --incremental` without a build server" do
       result.should be_success
       result.output.should_not contain(NO_CHANGES_LINE)
       printed.should eq("GOODBYE\n")
+    end
+  end
+
+  it "compiles a macro program again when its source changes with its modification time kept" do
+    with_tempfile("generator-project", "generator-cache") do |project_dir, cache_dir|
+      project = IncrementalProject.new(project_dir, cache_dir)
+      project.write("main.cr", %({{ run("./tools/generate", "data/greeting.txt") }}\n))
+      project.write("tools/generate.cr", %(print "puts \#{File.read(ARGV[0]).strip.inspect}"\n))
+      project.write("data/greeting.txt", "hello\n")
+
+      expect_build(project, "hello\n", rebuilt: true)
+      expect_build(project, "hello\n", rebuilt: false)
+
+      # The compiled program kept in the cache has the old source's
+      # timestamp: only the content tells it is stale.
+      project.write_keeping_mtime("tools/generate.cr", %(print "puts \#{File.read(ARGV[0]).strip.upcase.inspect}"\n))
+      expect_build(project, "HELLO\n", rebuilt: true)
+      expect_build(project, "HELLO\n", rebuilt: false)
+    end
+  end
+
+  it "builds again when a template's layout, a folder argument or the program's helper changes with its modification time kept" do
+    with_tempfile("render-project", "render-cache") do |project_dir, cache_dir|
+      project = IncrementalProject.new(project_dir, cache_dir)
+      project.write("main.cr", %({{ run("./tools/render", "views/page.txt", "partials") }}\n))
+      project.write("tools/render.cr", <<-CRYSTAL)
+        require "./helper"
+        page = File.read(ARGV[0]).strip
+        layout = File.read(File.join(File.dirname(ARGV[0]), "layout.txt")).strip
+        partials = Dir.children(ARGV[1]).sort.map { |name| File.read(File.join(ARGV[1], name)).strip }
+        print "puts \#{(PREFIX + [layout, page, *partials].join(" ")).inspect}"
+        CRYSTAL
+      project.write("tools/helper.cr", %(PREFIX = "v1 "\n))
+      project.write("views/page.txt", "page\n")
+      project.write("views/layout.txt", "layout\n")
+      project.write("partials/a.txt", "aaa\n")
+
+      expect_build(project, "v1 layout page aaa\n", rebuilt: true)
+      expect_build(project, "v1 layout page aaa\n", rebuilt: false)
+
+      # The layout next to the template argument.
+      project.write_keeping_mtime("views/layout.txt", "LAYOUT\n")
+      expect_build(project, "v1 LAYOUT page aaa\n", rebuilt: true)
+
+      # A file in the folder argument.
+      project.write_keeping_mtime("partials/a.txt", "AAA\n")
+      expect_build(project, "v1 LAYOUT page AAA\n", rebuilt: true)
+
+      # A new file in the folder argument, dated before the last build.
+      project.write("partials/b.txt", "bbb\n")
+      a_day_ago = Time.utc - 1.day
+      File.utime(a_day_ago, a_day_ago, File.join(project_dir, "partials", "b.txt"))
+      expect_build(project, "v1 LAYOUT page AAA bbb\n", rebuilt: true)
+
+      # A file the program requires, in its own folder.
+      project.write_keeping_mtime("tools/helper.cr", %(PREFIX = "v2 "\n))
+      expect_build(project, "v2 LAYOUT page AAA bbb\n", rebuilt: true)
+
+      expect_build(project, "v2 LAYOUT page AAA bbb\n", rebuilt: false)
+    end
+  end
+
+  it "builds again when a file a macro program read changes while the program runs" do
+    with_tempfile("race-project", "race-cache", "race-signals") do |project_dir, cache_dir, signal_dir|
+      Dir.mkdir_p(signal_dir)
+      project = IncrementalProject.new(project_dir, cache_dir)
+      project.write("main.cr", %({{ run("./tools/slow", "data/value.txt") }}\n))
+      # Reads its argument, says so, waits for the spec to edit the file,
+      # and then prints what it read.
+      project.write("tools/slow.cr", <<-CRYSTAL)
+        text = File.read(ARGV[0]).strip
+        signal_dir = ENV["CRYSTAL_SPEC_SIGNAL_DIR"]
+        File.write(File.join(signal_dir, "read"), "")
+        deadline = Time.instant + 60.seconds
+        until File.exists?(File.join(signal_dir, "go")) || Time.instant > deadline
+          sleep 10.milliseconds
+        end
+        print "puts \#{text.inspect}"
+        CRYSTAL
+      project.write("data/value.txt", "one\n")
+      env = {"CRYSTAL_SPEC_SIGNAL_DIR" => signal_dir}
+
+      finished = Channel({Process::Result, String?}).new(1)
+      spawn { finished.send(project.build(env)) }
+      deadline = Time.instant + 90.seconds
+      until File.exists?(File.join(signal_dir, "read"))
+        fail "the macro program never read its input" if Time.instant > deadline
+        sleep 10.milliseconds
+      end
+      project.write_keeping_mtime("data/value.txt", "two\n")
+      File.write(File.join(signal_dir, "go"), "")
+      result, printed = finished.receive
+      result.should be_success
+      printed.should eq("one\n")
+
+      # The build printed what the program read before the edit: the next
+      # build compiles again.
+      expect_build(project, "two\n", rebuilt: true, extra_env: env)
+      expect_build(project, "two\n", rebuilt: false, extra_env: env)
     end
   end
 end

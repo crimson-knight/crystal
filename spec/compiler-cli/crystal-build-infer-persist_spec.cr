@@ -229,4 +229,21 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
       report["reason"].as_s.should contain("whose output changed")
     end
   end
+
+  it "builds again when only a file a macro read changes after a build that reused the snapshot" do
+    with_project("infer-persist-read-file") do |project|
+      project.write("message.txt", "first\n")
+      project.write("main.cr", MAIN + %(puts {{ read_file("message.txt").strip }}\n))
+      expect_build(project, "Hello world\n11\n0\nfirst\n", reused: false)
+
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\nfirst\n", reused: true)
+
+      # The build that reused the snapshot ran no macro, and its cache still
+      # records what the macros read.
+      project.write("message.txt", "second\n")
+      report = expect_build(project, "Hello world\n15\n0\nsecond\n", reused: false)
+      report["reason"].as_s.should contain("message.txt")
+    end
+  end
 end

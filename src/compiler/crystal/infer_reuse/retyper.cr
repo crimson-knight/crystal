@@ -26,6 +26,9 @@ module Crystal::InferReuse
     end
 
     @list_of_file_edits = [] of FileEdit
+    # The text each edited file was compared and re-typed from, read once:
+    # the record keeps this text, not what the file holds after the build.
+    @new_text_by_edited_filename = {} of String => String
     @list_of_new_files = [] of NewFile
     @list_of_top_level_edits = [] of TopLevelEdit
     # What the require that found each new file finds now, by the new file.
@@ -227,6 +230,7 @@ module Crystal::InferReuse
         next if new_text == old_text
         begin
           @list_of_file_edits << FileEdit.compare(program, filename, old_text, new_text)
+          @new_text_by_edited_filename[filename] = new_text
         rescue ex : Refusal
           if reason = TopLevelEdit.refusal_reason(program, @kept.node, record, filename)
             raise Refusal.new("#{ex.message}, and its top-level code cannot be typed alone: #{reason}")
@@ -275,6 +279,15 @@ module Crystal::InferReuse
     private def reason_to_run_programs_again(record : SourceRecord) : String?
       return "CRYSTAL_INFER_REUSE_RUN_PROGRAMS=1" if ENV["CRYSTAL_INFER_REUSE_RUN_PROGRAMS"]? == "1"
 
+      # Every input the kept build observed before its programs ran, by
+      # content: an edit that kept the file's modification time still runs
+      # them again (see `MacroProgramInputs`).
+      macro_program_inputs = program.macro_program_inputs
+      return "the kept build recorded no content of the inputs of its macro programs" unless macro_program_inputs
+      if reason = macro_program_inputs.reason_changed(nil, @kept.compiler.n_threads)
+        return reason
+      end
+
       working_directory = @request.working_directory
       changed_files = ChangedFiles.under(working_directory, record.sources_checked_at, list_of_output_paths)
       return "more than #{ChangedFiles::MAXIMUM_ENTRY_COUNT} entries under #{working_directory}" if changed_files.overflowed?
@@ -311,6 +324,8 @@ module Crystal::InferReuse
     # after one run of each program has compiled it.
     private def run_programs_again(list_of_runs : Array(SourceRecord::ProgramRun)) : Nil
       program.compiled_macros_cache.clear
+      # The runs observe their inputs again, as they read them now.
+      program.macro_program_inputs.try &.clear
       compiled_filenames = Set(String).new
       list_of_other_runs = [] of SourceRecord::ProgramRun
       list_of_runs.each do |run|
@@ -432,8 +447,7 @@ module Crystal::InferReuse
       end
 
       @list_of_file_edits.each do |edit|
-        text = File.read(edit.filename)
-        @kept.record.add_source(edit.filename, text)
+        @kept.record.add_source(edit.filename, @new_text_by_edited_filename[edit.filename])
       end
       @list_of_top_level_edits.each do |top_level_edit|
         @kept.record.add_source(top_level_edit.filename, top_level_edit.text)

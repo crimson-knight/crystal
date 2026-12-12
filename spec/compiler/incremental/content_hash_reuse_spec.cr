@@ -46,6 +46,18 @@ private MACRO_READ_PROGRAM_SOURCE = <<-CRYSTAL
   end
   CRYSTAL
 
+# Prints what `read_file?` found for `message.txt`, or `absent`.
+private MACRO_READ_NILABLE_PROGRAM_SOURCE = MACRO_READ_PROGRAM_SOURCE.sub(
+  %(TEXT = {{ read_file("message.txt") }}),
+  %(TEXT = {{ read_file?("message.txt") || "absent" }})
+)
+
+# Prints whether `file_exists?` found `flag.txt`.
+private MACRO_FILE_EXISTS_PROGRAM_SOURCE = MACRO_READ_PROGRAM_SOURCE.sub(
+  %(TEXT = {{ read_file("message.txt") }}),
+  %(TEXT = {{ file_exists?("flag.txt") ? "present" : "absent" }})
+)
+
 private def build_incremental(program : String, executable : String, *, release : Bool = false,
                               prelude : String = "empty") : Crystal::Compiler
   compiler = Crystal::Compiler.new
@@ -60,7 +72,9 @@ private def build_incremental(program : String, executable : String, *, release 
 end
 
 # Writes *content* to *filename* and restores its original nanosecond
-# modification time (and access time), asserting the mtime matches.
+# modification time, asserting the mtime matches. The access time is set to
+# the same instant: `File::Info` does not expose the original access time,
+# and no reuse decision reads it.
 private def write_preserving_mtime(filename : String, content : String | Bytes) : Nil
   info_before = File.info(filename)
   File.write(filename, content)
@@ -271,6 +285,71 @@ describe "Compiler with --incremental: content-hash reuse" do
       end
     end
   end
+
+  it "rebuilds when a file read_file? found goes away, and when one it did not find appears" do
+    with_tempfile("content_hash_macro_read_nilable") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "main.cr")
+      executable = File.join(directory, "app")
+      message = File.join(directory, "message.txt")
+      File.write(program, MACRO_READ_NILABLE_PROGRAM_SOURCE)
+
+      Dir.cd(directory) do
+        # Missing at the first build.
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("absent\n")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("absent\n")
+
+        # Missing -> present.
+        File.write(message, "found")
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("found\n")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("found\n")
+
+        # Present -> missing.
+        File.delete(message)
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("absent\n")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("absent\n")
+      end
+    end
+  end
+
+  it "rebuilds when a file file_exists? checked appears or goes away" do
+    with_tempfile("content_hash_macro_file_exists") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "main.cr")
+      executable = File.join(directory, "app")
+      flag = File.join(directory, "flag.txt")
+      File.write(program, MACRO_FILE_EXISTS_PROGRAM_SOURCE)
+
+      Dir.cd(directory) do
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("absent\n")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("absent\n")
+
+        # Missing -> present.
+        File.write(flag, "")
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("present\n")
+        # Content the check never read: a change keeps the build.
+        File.write(flag, "other")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("present\n")
+
+        # Present -> missing.
+        File.delete(flag)
+        build_incremental(program, executable).compilation_skipped?.should be_false
+        Process.capture(executable).should eq("absent\n")
+        build_incremental(program, executable).compilation_skipped?.should be_true
+        Process.capture(executable).should eq("absent\n")
+      end
+    end
+  end
 end
 
 describe "Crystal::IncrementalCache boundary checks" do
@@ -367,8 +446,44 @@ describe "Crystal::IncrementalCache boundary checks" do
     end
   end
 
-  it "checks every file across the parallel hashing threshold (threshold - 1, threshold, threshold + 8)" do
+  it "checks every file in the parallel worker batch at the threshold (threshold - 1, threshold, threshold + 1)" do
     with_tempfile("content_hash_parallel_threshold") do |directory|
+      Dir.mkdir_p(directory)
+      threshold = Crystal::IncrementalCache::PARALLEL_HASH_THRESHOLD
+
+      [threshold - 1, threshold, threshold + 1].each do |count|
+        subdir = File.join(directory, "n_#{count}")
+        Dir.mkdir_p(subdir)
+        fps = {} of String => Crystal::FileFingerprint
+        paths = Array.new(count) do |i|
+          path = File.join(subdir, "file_#{i}.cr")
+          File.write(path, "# file #{i} content\n")
+          fps[path] = Crystal::IncrementalCache.fingerprint(path)
+          path
+        end
+
+        # Every recorded mtime still matches, so all files form one batch:
+        # from the threshold on, worker fibers hash it.
+        Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_false
+
+        # A same-size edit with restored mtime at the first and at the last
+        # position of the batch is found; restoring the content reuses again.
+        [paths.first, paths.last].each do |path|
+          original = File.read(path)
+          edited = original.sub("content", "Content")
+          edited.bytesize.should eq(original.bytesize)
+          write_preserving_mtime(path, edited)
+          Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_true
+
+          write_preserving_mtime(path, original)
+          Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_false
+        end
+      end
+    end
+  end
+
+  it "checks files with touched and with original mtimes across the parallel hashing threshold" do
+    with_tempfile("content_hash_parallel_mixed_mtimes") do |directory|
       Dir.mkdir_p(directory)
       threshold = Crystal::IncrementalCache::PARALLEL_HASH_THRESHOLD
 
@@ -388,14 +503,36 @@ describe "Crystal::IncrementalCache boundary checks" do
         File.touch(paths.last, Time.utc - 5.seconds)
         Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_false
 
-        # Same-size 1-byte edit in the last file with restored mtime -> refused.
-        last_path = paths.last
-        original = File.read(last_path)
+        # Same-size edit with restored mtime in a file whose recorded mtime
+        # still matches (the larger group, hashed after the touched files).
+        middle_path = paths[count // 2]
+        original = File.read(middle_path)
         edited = original.sub("content", "Content")
         edited.bytesize.should eq(original.bytesize)
-        write_preserving_mtime(last_path, edited)
+        write_preserving_mtime(middle_path, edited)
         Crystal::IncrementalCache.any_file_changed?(fps, n_threads: 4).should be_true
       end
+    end
+  end
+
+  it "refuses an empty hash buffer and hashes correctly with a one-byte buffer" do
+    with_tempfile("content_hash_buffer_sizes") do |directory|
+      Dir.mkdir_p(directory)
+      path = File.join(directory, "sample.cr")
+      File.write(path, "VALUE = 12345\n")
+      expected_hash = Crystal::IncrementalCache.content_hash(File.read(path))
+
+      expect_raises(ArgumentError, "The hash buffer is empty") do
+        Crystal::IncrementalCache.hash_file(path, Bytes.empty)
+      end
+      expect_raises(ArgumentError, "The hash buffer is empty") do
+        Crystal::IncrementalCache.fingerprint(path, Bytes.empty)
+      end
+
+      Crystal::IncrementalCache.hash_file(path, Bytes.new(1)).should eq(expected_hash)
+      fingerprint = Crystal::IncrementalCache.fingerprint(path, Bytes.new(1))
+      fingerprint.content_hash.should eq(expected_hash)
+      fingerprint.byte_size.should eq(File.size(path))
     end
   end
 

@@ -6,6 +6,7 @@ require "crystal/digest/sha256"
 {% end %}
 require "./syntax/ast"
 require "./syntax/visitor"
+require "./macro_program_inputs"
 
 module Crystal
   # Structural signature of a type declaration (class, struct, module, enum, lib).
@@ -128,8 +129,16 @@ module Crystal
     # cache.
     @[JSON::Field(emit_null: false)]
     getter macro_program_runs : Array(Program::MacroProgramRun)? = nil
+
+    # The content of every input of those programs, observed before their
+    # first run and compared again when the cache was saved
+    # (`MacroProgramInputs`). Nil when a cache records programs but no
+    # usable observations: the next build compiles again.
     @[JSON::Field(emit_null: false)]
-    getter macro_input_fingerprints : Hash(String, FileFingerprint)? = nil
+    getter macro_program_inputs : MacroProgramInputs? = nil
+
+    # The content hash of every file a macro read (`read_file`, or `nil` when
+    # `read_file?` found none), and the answer of every `file_exists?`.
     @[JSON::Field(emit_null: false)]
     getter macro_read_files : Hash(String, String?)? = nil
     @[JSON::Field(emit_null: false)]
@@ -156,7 +165,7 @@ module Crystal
                    @working_directory : String? = nil,
                    @sources_checked_at_unix_ms : Int64? = nil,
                    @build_shape_identity : String? = nil,
-                   @macro_input_fingerprints : Hash(String, FileFingerprint)? = nil,
+                   @macro_program_inputs : MacroProgramInputs? = nil,
                    @macro_read_files : Hash(String, String?)? = nil,
                    @macro_file_checks : Hash(String, Bool)? = nil)
     end
@@ -196,11 +205,19 @@ module Crystal
 
     # Streams *filename* through the content hash using *buffer* so verifying
     # many files allocates no per-file content strings.
+    #
+    # Raises `ArgumentError` when *buffer* is empty: a read into an empty
+    # buffer returns zero bytes, which would hash every file as empty.
     def self.hash_file(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : String
       hash_file_with_size(filename, buffer)[0]
     end
 
+    private def self.check_hash_buffer(buffer : Bytes) : Nil
+      raise ArgumentError.new("The hash buffer is empty: a read into it returns no bytes") if buffer.empty?
+    end
+
     private def self.hash_file_with_size(filename : String, buffer : Bytes) : {String, Int64}
+      check_hash_buffer(buffer)
       File.open(filename, "rb") do |file|
         total_bytes = 0_i64
         digest = {% if LibLLVM::IS_LT_150 %}
@@ -255,7 +272,10 @@ module Crystal
 
     # Computes a fingerprint for *filename* using stat info and a content hash,
     # reading the file once and recording the exact byte count hashed.
+    #
+    # Raises `ArgumentError` when *buffer* is empty (see `.hash_file`).
     def self.fingerprint(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : FileFingerprint
+      check_hash_buffer(buffer)
       File.open(filename, "rb") do |file|
         info = file.info
         total_bytes = 0_i64
