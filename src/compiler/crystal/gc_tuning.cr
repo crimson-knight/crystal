@@ -301,17 +301,7 @@ module Crystal
           return usage[8].to_i64
         end
       {% elsif flag?(:linux) %}
-        begin
-          status = File.read("/proc/self/status")
-        rescue ex : File::Error
-          STDERR.puts "Could not read /proc/self/status for compiler RSS: #{ex.message}"
-          return 0_i64
-        end
-        if match = status.match(/^VmRSS:[ \t]+(\d+)[ \t]+kB$/)
-          if kilobytes = match[1].to_i64?
-            return kilobytes * 1024 if kilobytes <= Int64::MAX // 1024
-          end
-        end
+        return footprint_bytes[0]
       {% end %}
       0_i64
     end
@@ -346,14 +336,29 @@ module Crystal
           return {usage[9].to_i64, usage[30].to_i64}
         end
       {% elsif flag?(:linux) %}
-        status = File.read("/proc/self/status") rescue nil
-        if status
-          resident = status.match(/^VmRSS:\s+(\d+)/m).try(&.[1].to_i64) || 0_i64
-          resident_peak = status.match(/^VmHWM:\s+(\d+)/m).try(&.[1].to_i64) || 0_i64
-          return {resident * 1024, resident_peak * 1024}
+        begin
+          return linux_memory_bytes(File.read("/proc/self/status"))
+        rescue ex : File::Error
+          STDERR.puts "Could not read /proc/self/status for compiler RSS: #{ex.message}"
         end
       {% end %}
       {0_i64, 0_i64}
+    end
+
+    # Reads current and peak resident bytes from Linux process status.
+    # Each field may be missing independently. Multiline anchors keep
+    # the values on their own lines even when other fields surround them.
+    def self.linux_memory_bytes(status : String) : {Int64, Int64}
+      resident = status.match(/^VmRSS:[ \t]+(\d+)[ \t]+kB[ \t]*$/m)
+      peak = status.match(/^VmHWM:[ \t]+(\d+)[ \t]+kB[ \t]*$/m)
+      {status_field_bytes(resident), status_field_bytes(peak)}
+    end
+
+    private def self.status_field_bytes(field : Regex::MatchData?) : Int64
+      return 0_i64 unless field
+      kilobytes = field[1].to_i64?
+      return 0_i64 unless kilobytes && kilobytes <= Int64::MAX // 1024
+      kilobytes * 1024
     end
 
     # With `CRYSTAL_GC_TRACE=1`, prints one line per finished stage: seconds
