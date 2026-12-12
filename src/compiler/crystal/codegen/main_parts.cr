@@ -85,6 +85,7 @@ class Crystal::CodeGenVisitor
       getter node_count = 0
       getter var_names = Set(String).new
       getter address_taken_var_names = Set(String).new
+      getter? uses_special_vars = false
       getter blocker : String?
       @proc_depth = 0
 
@@ -95,7 +96,21 @@ class Crystal::CodeGenVisitor
 
       def visit(node : Var) : Bool
         @node_count += 1
-        @var_names << node.name if @proc_depth == 0
+        if @proc_depth == 0
+          @var_names << node.name
+          @uses_special_vars = true if node.special_var?
+        end
+        true
+      end
+
+      # Records special-variable reads (`$~`, `$?`) represented as `Global`
+      # nodes at top-level proc depth.
+      def visit(node : Global) : Bool
+        @node_count += 1
+        if @proc_depth == 0 && node.name.starts_with?('$')
+          @var_names << node.name
+          @uses_special_vars = true
+        end
         true
       end
 
@@ -132,6 +147,7 @@ class Crystal::CodeGenVisitor
           node.target_defs.try &.each do |target_def|
             target_def.special_vars.try do |special_vars|
               @var_names.concat(special_vars)
+              @uses_special_vars = true unless special_vars.empty?
             end
           end
         end
@@ -275,7 +291,7 @@ class Crystal::CodeGenVisitor
     class Plan
       getter list_of_groups = [] of Group
 
-      def self.build?(statements : Array(ASTNode), part_node_count : Int32) : Plan?
+      def self.build?(statements : Array(ASTNode), part_node_count : Int32, *, in_block_context : Bool = false) : Plan?
         return nil if statements.size < 2
 
         list_of_scans = statements.map do |statement|
@@ -283,6 +299,10 @@ class Crystal::CodeGenVisitor
           statement.accept scan
           scan
         end
+        # Never outline a region inside a yielding method's block context when
+        # it touches `$~` or `$?`, because assignments there must also propagate
+        # to the yielding method's caller via `context.block_context`.
+        return nil if in_block_context && list_of_scans.any?(&.uses_special_vars?)
         total = list_of_scans.sum(0_i64, &.node_count.to_i64)
         return nil if total < part_node_count.to_i64 * SPLIT_FACTOR
 
@@ -340,7 +360,7 @@ class Crystal::CodeGenVisitor
   # large enough (see `MainParts`).
   private def accept_scope_body(body : ASTNode, scope_vars : MetaVars?, owner, list_of_arg_names : Array(String)) : Nil
     if body.is_a?(Expressions) && main_parts_apply?
-      if plan = MainParts::Plan.build?(body.expressions, MainParts.part_node_count)
+      if plan = MainParts::Plan.build?(body.expressions, MainParts.part_node_count, in_block_context: !context.block_context?.nil?)
         accept_in_parts(body, plan, scope_vars, owner, list_of_arg_names)
         return
       end

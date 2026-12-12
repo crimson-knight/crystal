@@ -611,4 +611,54 @@ describe "Code gen: top-level code in parts" do
       end
     end
   end
+
+  it "keeps special-variable propagation intact in nested yielding blocks in both compilation modes" do
+    filler = Array.new(24) { |i| "      acc = acc &+ #{i + 1}" }.join("\n")
+    source = <<-CRYSTAL
+      def bar(&)
+        yield
+      end
+
+      def foo(&)
+        acc = 0_i64
+        bar do
+      #{filler}
+          $~ = "hey"
+          yield acc
+        end
+      end
+
+      a = nil
+      total = 0_i64
+      foo do |acc|
+        a = $~
+        total = acc
+      end
+      puts "\#{a},\#{total}"
+      CRYSTAL
+
+    expected = "hey,300\n"
+
+    [false, true].each do |single_module|
+      with_tempfile("main_parts_nested_special_vars_#{single_module}") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        executable_path = File.join(directory, "program")
+        File.write(program_path, source)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = !single_module
+        compiler.single_module = single_module
+        compiler.n_threads = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+          with_env("CRYSTAL_MAIN_PARTS", nil) do
+            compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
+          end
+        end
+
+        Process.capture([executable_path]).should eq(expected)
+      end
+    end
+  end
 end
