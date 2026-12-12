@@ -33,18 +33,18 @@ describe P384::PrivateKey do
     digest = Crystal::Beryl::Crypto::V1::SHA256.digest("sample")
     signature = key.sign_digest(digest, Crystal::Beryl::Crypto::V1::SHA256)
     key.public_key.verify_digest(digest, signature).should be_true
-    digest[0] ^= 1_u8
+    digest[0_u8] ^= 1_u8
     key.public_key.verify_digest(digest, signature).should be_false
   end
 
   it "copies the scalar on import and export and wipes only the held copy" do
     input = scalar.dup
     key = P384::PrivateKey.new(input)
-    input[0] = 0_u8
+    input[0_u8] = 0_u8
     key.to_slice.should eq scalar
     exported = key.to_slice
     key.wipe
-    key.to_slice.should eq Bytes.new(48)
+    key.to_slice.should eq Bytes.new(48_u8)
     exported.should eq scalar
   end
 
@@ -53,15 +53,15 @@ describe P384::PrivateKey do
     second = P384::PrivateKey.generate
     first.to_slice.should_not eq second.to_slice
     [first, second].each do |key|
-      key.to_slice.size.should eq 48
+      key.to_slice.size.should eq 48_u8
       restored = P384::PrivateKey.new(key.to_slice)
       restored.public_key.verify("sample", key.sign("sample")).should be_true
     end
   end
 
   it "accepts both scalar endpoints and agrees on the published x coordinate" do
-    one = Bytes.new(48)
-    one[47] = 1_u8
+    one = Bytes.new(48_u8)
+    one[47_u8] = 1_u8
     minimum = P384::PrivateKey.new(one)
     maximum = P384::PrivateKey.new("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52972".hexbytes)
     # Multiplication by n - 1 negates the point, preserving its x coordinate.
@@ -73,14 +73,14 @@ describe P384::PrivateKey do
 
   it "refuses zero and the group order" do
     order = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973".hexbytes
-    [Bytes.new(48), order].each do |invalid|
+    [Bytes.new(48_u8), order].each do |invalid|
       error = expect_raises(Crystal::Beryl::Crypto::InvalidPrivateKey) { P384::PrivateKey.new(invalid) }
       error.message.should eq "a P-384 private key must be between 1 and the group order minus 1"
     end
   end
 
   it "refuses missing, short and long scalars" do
-    [0, 47, 49].each do |length|
+    [0_u8, 47_u8, 49_u8].each do |length|
       error = expect_raises(Crystal::Beryl::Crypto::KeySizeMismatch) { P384::PrivateKey.new(Bytes.new(length, 1_u8)) }
       error.message.should eq "a P-384 private key is 48 bytes, not #{length}"
     end

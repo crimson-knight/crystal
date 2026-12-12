@@ -46,7 +46,7 @@ describe TLS::NamedGroup do
     TLS::NamedGroup.supported_value?(0x0018_u16).should be_true
   end
 
-  it "rejects adjacent P-521 and unassigned wire values" do
+  it "rejects unsupported P-521 and brainpoolP256r1 groups and the reserved zero value" do
     TLS::NamedGroup::Secp521r1.supported?.should be_false
     TLS::NamedGroup.supported_value?(0x0019_u16).should be_false
     TLS::NamedGroup.supported_value?(0x001a_u16).should be_false
@@ -68,9 +68,11 @@ describe TLS::Context do
     it "clears the offer with an empty list through either list setter" do
       client = TLS::Context::Client.new
       client.list_of_alpn_protocols = ["h2"]
+      client.list_of_alpn_protocols.should eq ["h2"]
       client.alpn_protocols = [] of String
       client.list_of_alpn_protocols.should be_empty
       client.alpn_protocols = ["h2"]
+      client.list_of_alpn_protocols.should eq ["h2"]
       client.list_of_alpn_protocols = [] of String
       client.list_of_alpn_protocols.should be_empty
     end
@@ -81,7 +83,7 @@ describe TLS::Context do
     end
 
     it "accepts a 255-byte name through all three setters" do
-      protocol = "é" * 127 + "a"
+      protocol = "é" * 127_u8 + "a"
       check_accepted_protocol(protocol).should eq [protocol, "h2"]
     end
 
@@ -90,7 +92,7 @@ describe TLS::Context do
     end
 
     it "rejects a 256-byte name without replacing the configured protocols" do
-      check_rejected_protocol("é" * 128, "an ALPN protocol name must be 1 to 255 bytes, not 256").should eq ["http/1.1"]
+      check_rejected_protocol("é" * 128_u8, "an ALPN protocol name must be 1 to 255 bytes, not 256").should eq ["http/1.1"]
     end
   end
 end
@@ -130,14 +132,14 @@ private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::
   client.list_of_groups = [group]
   client.list_of_key_share_groups = [group]
 
-  TCPServer.open("127.0.0.1", 0) do |listener|
+  TCPServer.open("127.0.0.1", 0_u8) do |listener|
     TCPSocket.open("127.0.0.1", listener.local_address.port) do |peer|
       listener.accept do |tcp|
         [peer, tcp].each do |socket|
-          socket.read_timeout = 5.seconds
-          socket.write_timeout = 5.seconds
+          socket.read_timeout = 5_u8.seconds
+          socket.write_timeout = 5_u8.seconds
         end
-        result = Channel(TLS::NamedGroup? | Exception).new(1)
+        result = Channel(TLS::NamedGroup? | Exception).new(1_u8)
         spawn(name: "beryl-warning-server") do
           server_group = TLS::Socket::Server.open(tcp, server) do |socket|
             socket.write_byte(42_u8)
@@ -199,18 +201,18 @@ describe TLS::Socket do
 
     context "at the boundary before the first TLS record" do
       it "exposes the original TCP transport for deadlines before accepting a handshake" do
-        TCPServer.open("127.0.0.1", 0) do |listener|
+        TCPServer.open("127.0.0.1", 0_u8) do |listener|
           TCPSocket.open("127.0.0.1", listener.local_address.port) do
             listener.accept do |tcp|
-              tcp.read_timeout = 2.seconds
+              tcp.read_timeout = 2_u8.seconds
               socket = TLS::Socket::Server.new(tcp, TLS::Context::Server.new, accept: false)
               begin
                 transport = socket.io
                 transport.should be(tcp)
                 fail "expected a TCP transport" unless transport.is_a?(TCPSocket)
-                transport.read_timeout = 30.seconds
-                tcp.read_timeout.should eq 30.seconds
-                socket.read_timeout.should eq 30.seconds
+                transport.read_timeout = 30_u8.seconds
+                tcp.read_timeout.should eq 30_u8.seconds
+                socket.read_timeout.should eq 30_u8.seconds
                 socket.@outcome.should be_nil
               ensure
                 socket.close
@@ -225,6 +227,8 @@ describe TLS::Socket do
       it "continues to return the same transport after closing it with sync_close" do
         io = IO::Memory.new
         socket = TLS::Socket::Server.new(io, TLS::Context::Server.new, sync_close: true, accept: false)
+        socket.io.should be(io)
+        socket.io.closed?.should be_false
         socket.close
         socket.io.should be(io)
         socket.io.closed?.should be_true
@@ -235,11 +239,11 @@ describe TLS::Socket do
   end
 
   it "logs up to 253 bytes of the server name and cuts longer names at a UTF-8 boundary" do
-    limit = "a" * 253
+    limit = "a" * 253_u8
     TLS::Socket.server_name_for_log("").should eq ""
     TLS::Socket.server_name_for_log(limit).should eq limit
     TLS::Socket.server_name_for_log(limit + "b").should eq limit + "..."
-    prefix = "a" * 252
+    prefix = "a" * 252_u8
     TLS::Socket.server_name_for_log(prefix + "é").should eq prefix + "..."
   end
 end
@@ -247,8 +251,8 @@ end
 describe TLS::Secp256r1Exchange do
   describe "#shared_secret" do
     # SEC 2 section 2.4.2, scalar one and the uncompressed generator G.
-    scalar = Bytes.new(32)
-    scalar[31] = 1_u8
+    scalar = Bytes.new(32_u8)
+    scalar[31_u8] = 1_u8
     generator_x = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
     generator_y = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
     share = "04#{generator_x}#{generator_y}".hexbytes
@@ -270,10 +274,10 @@ describe TLS::Secp256r1Exchange do
 
     context "just past the boundary of a valid uncompressed point" do
       wrong_prefix = share.dup
-      wrong_prefix[0] = 2_u8
+      wrong_prefix[0_u8] = 2_u8
       {
         "a missing share"                  => Bytes.empty,
-        "a 64-byte share"                  => share[0, 64],
+        "a 64-byte share"                  => share[0_u8, 64_u8],
         "a 66-byte share"                  => share + Bytes[0],
         "a compressed tag on a full share" => wrong_prefix,
         "the SEC 1 point at infinity"      => Bytes[0],
@@ -288,8 +292,8 @@ describe TLS::Secp256r1Exchange do
 
       it "refuses the correctly framed off-curve point (0, 0)" do
         exchange = TLS::Secp256r1Exchange.new(P256::PrivateKey.new(scalar))
-        point = Bytes.new(65)
-        point[0] = 4_u8
+        point = Bytes.new(65_u8)
+        point[0_u8] = 4_u8
         error = expect_raises(TLS::Error) { exchange.shared_secret(point) }
         error.alert_description.should eq TLS::AlertDescription::IllegalParameter
         error.message.should eq "a secp256r1 share off the curve: the bytes do not encode a P-256 public key"
@@ -305,12 +309,12 @@ describe TLS::Secp384r1Exchange do
     exchange.group.should eq TLS::NamedGroup::Secp384r1
     exchange.public_key_bytes.should eq randomness.key.public_key.to_uncompressed
     exchange.wipe
-    randomness.key.to_slice.should eq Bytes.new(48)
+    randomness.key.to_slice.should eq Bytes.new(48_u8)
   end
 
   it "sends the uncompressed generator for scalar one and wipes the key" do
-    scalar = Bytes.new(48)
-    scalar[47] = 1_u8
+    scalar = Bytes.new(48_u8)
+    scalar[47_u8] = 1_u8
     key = P384::PrivateKey.new(scalar)
     exchange = TLS::Secp384r1Exchange.new(key)
     # SEC 2 section 2.5.1, uncompressed G.
@@ -320,15 +324,15 @@ describe TLS::Secp384r1Exchange do
     exchange.public_key_bytes.should eq share
     exchange.shared_secret(share).should eq generator_x.hexbytes
     exchange.wipe
-    key.to_slice.should eq Bytes.new(48)
+    key.to_slice.should eq Bytes.new(48_u8)
   end
 
   it "refuses missing, truncated, oversized and incorrectly tagged shares" do
-    exchange = TLS::Secp384r1Exchange.new(P384::PrivateKey.new(Bytes.new(48, 1_u8)))
+    exchange = TLS::Secp384r1Exchange.new(P384::PrivateKey.new(Bytes.new(48_u8, 1_u8)))
     share = exchange.public_key_bytes
     wrong_tag = share.dup
-    wrong_tag[0] = 2_u8
-    [Bytes.empty, share[0, 96], share + Bytes[0], wrong_tag].each do |invalid|
+    wrong_tag[0_u8] = 2_u8
+    [Bytes.empty, share[0_u8, 96_u8], share + Bytes[0], wrong_tag].each do |invalid|
       error = expect_raises(TLS::Error) { exchange.shared_secret(invalid) }
       error.message.should eq "a secp384r1 share that is not an uncompressed point of 97 bytes"
       error.alert_description.should eq TLS::AlertDescription::IllegalParameter
@@ -336,9 +340,9 @@ describe TLS::Secp384r1Exchange do
   end
 
   it "refuses a correctly framed point off the curve" do
-    exchange = TLS::Secp384r1Exchange.new(P384::PrivateKey.new(Bytes.new(48, 1_u8)))
-    point = Bytes.new(97)
-    point[0] = 4_u8
+    exchange = TLS::Secp384r1Exchange.new(P384::PrivateKey.new(Bytes.new(48_u8, 1_u8)))
+    point = Bytes.new(97_u8)
+    point[0_u8] = 4_u8
     error = expect_raises(TLS::Error) { exchange.shared_secret(point) }
     error.message.should eq "a secp384r1 share off the curve: the bytes do not encode a P-384 public key"
     error.alert_description.should eq TLS::AlertDescription::IllegalParameter
@@ -346,7 +350,7 @@ describe TLS::Secp384r1Exchange do
 end
 
 private class FixedP384Randomness < TLS::HandshakeRandomness
-  getter key = P384::PrivateKey.new(Bytes.new(48, 1_u8))
+  getter key = P384::PrivateKey.new(Bytes.new(48_u8, 1_u8))
 
   def generate_p384_key : P384::PrivateKey
     key
