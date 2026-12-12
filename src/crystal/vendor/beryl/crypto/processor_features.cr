@@ -14,15 +14,21 @@ module Crystal::Beryl::Crypto
   #   AES-NI and `pclmulqdq`, read once when the program starts.
   # - Anywhere else: none.
   #
-  # The vector instructions ChaCha20 uses (Advanced SIMD on AArch64, SSE2
-  # on x86-64) are part of both architectures, so they are present wherever
-  # the architecture is.
+  # The vector instructions ChaCha20 uses are Advanced SIMD on AArch64 (part
+  # of the architecture) and SSSE3 (`pshufb`) with SSE4.1 (`pinsrd`) on
+  # x86-64, checked through CPUID once when the program starts.
   #
   # A program compiled with `-Dberyl_portable_hashes` runs the portable
   # hashes, and one compiled with `-Dberyl_portable_ciphers` the portable
   # ciphers; the test suite uses them to run every vector through the
   # portable code on a machine that has the instructions.
   module ProcessorFeatures
+    # Whether CPUID leaf 1 ECX reports both SSSE3 (`pshufb`, bit 9) and SSE4.1
+    # (`pinsrd`, bit 19), which the x86-64 ChaCha20 vector routine uses.
+    def self.has_x86_64_vector_instructions?(leaf1_ecx : UInt32) : Bool
+      leaf1_ecx.bit(9) == 1 && leaf1_ecx.bit(19) == 1
+    end
+
     {% if flag?(:aarch64) && flag?(:linux) %}
       lib LibAuxiliaryVector
         fun getauxval(type : LibC::ULong) : LibC::ULong
@@ -72,7 +78,13 @@ module Crystal::Beryl::Crypto
       # 19.
       private def self.has_cipher_bit?(bit : Int32) : Bool
         feature_bits = processor_identification(1_u32, 0_u32)[2]
-        feature_bits.bit(bit) == 1 && feature_bits.bit(9) == 1 && feature_bits.bit(19) == 1
+        feature_bits.bit(bit) == 1 && has_x86_64_vector_instructions?(feature_bits)
+      end
+
+      # Whether this x86-64 processor has the SSSE3 and SSE4.1 instructions
+      # the ChaCha20 vector routine uses (CPUID leaf 1 ECX bits 9 and 19).
+      private def self.has_vector_instructions? : Bool
+        has_x86_64_vector_instructions?(processor_identification(1_u32, 0_u32)[2])
       end
 
       # XCR0, the register that says which register state the operating
@@ -161,7 +173,7 @@ module Crystal::Beryl::Crypto
     {% elsif flag?(:x86_64) %}
       HAS_AES_INSTRUCTIONS                = has_cipher_bit?(25)
       HAS_CARRYLESS_MULTIPLY_INSTRUCTIONS = has_cipher_bit?(1)
-      HAS_VECTOR_INSTRUCTIONS             = true
+      HAS_VECTOR_INSTRUCTIONS             = has_vector_instructions?
     {% else %}
       HAS_AES_INSTRUCTIONS                = false
       HAS_CARRYLESS_MULTIPLY_INSTRUCTIONS = false

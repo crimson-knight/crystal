@@ -46,7 +46,8 @@ module Crystal::Beryl::TLS
     @list_of_signature_schemes_used = [] of SignatureScheme
     @list_of_chains_presented = [] of Array(Certificates::Certificate)
 
-    def initialize(@record_layer : RecordLayer, @context : Context::Server)
+    def initialize(@record_layer : RecordLayer, @context : Context::Server,
+                   @now_unix_milliseconds : Proc(Int64) = -> { Time.utc.to_unix_ms })
       @randomness = @context.randomness
     end
 
@@ -531,7 +532,7 @@ module Crystal::Beryl::TLS
       return nil unless modes.includes?(PskKeyExchangeMode::PskDheKe.value)
 
       hash = selection.cipher_suite.hash_algorithm
-      now_milliseconds = Time.utc.to_unix_ms
+      now_milliseconds = @now_unix_milliseconds.call
       list_of_identities.each_with_index do |identity, index|
         state = SealedSessionState.open(identity.identity, @context.ticket_key)
         next unless state
@@ -594,7 +595,7 @@ module Crystal::Beryl::TLS
         nonce = Bytes[count.to_u8]
         pre_shared_key = KeySchedule.resumption_pre_shared_key(hash, outcome.resumption_master_secret, nonce)
         age_add = IO::ByteFormat::BigEndian.decode(UInt32, @randomness.random_bytes(4))
-        state = SealedSessionState.new(outcome.cipher_suite, pre_shared_key, Time.utc.to_unix_ms, lifetime, age_add,
+        state = SealedSessionState.new(outcome.cipher_suite, pre_shared_key, @now_unix_milliseconds.call, lifetime, age_add,
           outcome.alpn_protocol, outcome.server_name, list_of_peer_certificate_data, outcome.meets_cnsa_2_profile?)
         ticket = state.seal(@context.ticket_key)
         Crypto::SecretWiping.wipe(pre_shared_key)

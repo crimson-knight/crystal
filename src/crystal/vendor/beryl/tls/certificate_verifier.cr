@@ -24,8 +24,10 @@ module Crystal::Beryl::TLS
 
     # Whether `verify_chain` accepts a chain only when it leads to a trust
     # anchor this verifier holds. False unless a verifier says otherwise, so
-    # a verifier written elsewhere has to declare it; a context held to the
-    # CNSA 2.0 profile starts no handshake with one that does not.
+    # a verifier written elsewhere — including a subclass of `WebPkiVerifier`
+    # or `ClientCertificateVerifier` that overrides `verify_chain` — has to
+    # declare it itself; a context held to the CNSA 2.0 profile starts no
+    # handshake with one that does not.
     def validates_chain_to_trust_anchor? : Bool
       false
     end
@@ -110,7 +112,7 @@ module Crystal::Beryl::TLS
   # and the RFC 9525 name or IP address check.
   class WebPkiVerifier < CertificateVerifier
     def validates_chain_to_trust_anchor? : Bool
-      true
+      self.class == WebPkiVerifier
     end
 
     getter trust_store : Certificates::TrustStore
@@ -148,7 +150,7 @@ module Crystal::Beryl::TLS
   # ```
   class ClientCertificateVerifier < CertificateVerifier
     def validates_chain_to_trust_anchor? : Bool
-      true
+      self.class == ClientCertificateVerifier
     end
 
     getter trust_store : Certificates::TrustStore
