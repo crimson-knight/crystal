@@ -256,6 +256,24 @@ struct Crystal::Location
     end
   end
 
+  # Replaces entries whose `VirtualFile` has already been collected with `nil`
+  # and returns how many dead `WeakRef` shells were dropped. Although the
+  # target files are already gone, thousands of dead `WeakRef` shells left
+  # scattered across the heap pin their Boehm GC pages and prevent the
+  # collector from coalescing and unmapping freed front-end memory.
+  def self.prune_dead_virtual_files : Int32
+    pruned = 0
+    synchronize do
+      @@files.each_with_index do |file, index|
+        if file.is_a?(WeakRef(VirtualFile)) && file.value.nil?
+          @@files[index] = nil
+          pruned += 1
+        end
+      end
+    end
+    pruned
+  end
+
   protected def self.file_index(filename : VirtualFile) : UInt32
     filename.file_index
   end

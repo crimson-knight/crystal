@@ -9,6 +9,8 @@ require "./cipher_block_chaining_with_processor_instructions"
 module Crystal::Beryl::Crypto::Compatibility
   # AES in cipher block chaining mode with PKCS#7 padding (FIPS 197,
   # NIST SP 800-38A §6.2, RFC 5652 §6.3), under a 16, 24 or 32-byte key.
+  # `padding: :none` leaves the padding out, for formats that pad on their
+  # own: the message must then be a whole number of blocks.
   #
   # CBC keeps a message private and does nothing to prove it is whole:
   # anyone can alter the ciphertext, and a receiver that reports bad padding
@@ -21,9 +23,23 @@ module Crystal::Beryl::Crypto::Compatibility
   # cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
   # ciphertext = cipher.encrypt("a private note", initialization_vector: initialization_vector)
   # cipher.decrypt(ciphertext, initialization_vector: initialization_vector) # => the note's bytes, or nil
+  #
+  # encryption = cipher.start_encryption(initialization_vector: initialization_vector)
+  # encryption.update("a private ") + encryption.update("note") + encryption.final # => the same ciphertext
   # ```
   class AdvancedEncryptionStandardInCipherBlockChainingMode
     BLOCK_BYTESIZE = 16
+
+    # How the end of a message fills its last block.
+    enum Padding
+      # PKCS#7 (RFC 5652 §6.3): 1 to 16 bytes, each holding the padding's
+      # length, so a message that is whole blocks already gains a block.
+      PKCS7
+
+      # No padding: the message must be a whole number of blocks, and the
+      # ciphertext is as long as the message.
+      None
+    end
 
     # The bitsliced round keys, or the encryption and decryption round keys
     # as bytes for the processor's AES instructions; the set not in use is
@@ -53,26 +69,34 @@ module Crystal::Beryl::Crypto::Compatibility
 
     # Returns *plaintext*, padded to a whole number of blocks, encrypted
     # under *initialization_vector* (16 bytes, fresh and unpredictable for
-    # every message).
-    def encrypt(plaintext : Bytes | String, *, initialization_vector : Bytes) : Bytes
+    # every message). With `padding: :none` the plaintext must be whole
+    # blocks already, or `Crystal::Beryl::Crypto::MessageNotWholeBlocks` is raised.
+    def encrypt(plaintext : Bytes | String, *, initialization_vector : Bytes, padding : Padding = Padding::PKCS7) : Bytes
       plaintext_bytes = plaintext.to_slice
-      ciphertext = Bytes.new(padded_bytesize(plaintext_bytes.size))
-      encrypt(plaintext_bytes, into: ciphertext, initialization_vector: initialization_vector)
+      ensure_whole_blocks(plaintext_bytes.size) if padding.none?
+      ciphertext = Bytes.new(padding.none? ? plaintext_bytes.size : padded_bytesize(plaintext_bytes.size))
+      encrypt(plaintext_bytes, into: ciphertext, initialization_vector: initialization_vector, padding: padding)
       ciphertext
     end
 
     # Encrypts *plaintext* into *ciphertext*, which must hold the padded
-    # length: `padded_bytesize(plaintext.size)` bytes.
-    def encrypt(plaintext : Bytes | String, *, into ciphertext : Bytes, initialization_vector : Bytes) : Nil
+    # length: `padded_bytesize(plaintext.size)` bytes, or `plaintext.size`
+    # with `padding: :none`.
+    def encrypt(plaintext : Bytes | String, *, into ciphertext : Bytes, initialization_vector : Bytes,
+                padding : Padding = Padding::PKCS7) : Nil
       ensure_initialization_vector_fits(initialization_vector)
       plaintext_bytes = plaintext.to_slice
-      unless ciphertext.size == padded_bytesize(plaintext_bytes.size)
-        raise Crystal::Beryl::Crypto::OutputSizeMismatch.new(
-          "the ciphertext is #{padded_bytesize(plaintext_bytes.size)} bytes, the buffer holds #{ciphertext.size}"
-        )
+      ensure_whole_blocks(plaintext_bytes.size) if padding.none?
+      ciphertext_bytesize = padding.none? ? plaintext_bytes.size : padded_bytesize(plaintext_bytes.size)
+      unless ciphertext.size == ciphertext_bytesize
+        raise Crystal::Beryl::Crypto::OutputSizeMismatch.new("the ciphertext is #{ciphertext_bytesize} bytes, the buffer holds #{ciphertext.size}")
       end
 
-      Crystal::Beryl::Crypto::DataIndependentTiming.run { encrypt_with_padding(plaintext_bytes, ciphertext, initialization_vector) }
+      if padding.none?
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { encrypt_whole_blocks(initialization_vector, plaintext_bytes, ciphertext) }
+      else
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { encrypt_with_padding(plaintext_bytes, ciphertext, initialization_vector) }
+      end
     end
 
     private def encrypt_with_padding(plaintext_bytes : Bytes, ciphertext : Bytes, initialization_vector : Bytes) : Nil
@@ -107,12 +131,17 @@ module Crystal::Beryl::Crypto::Compatibility
     # empty, is not a whole number of blocks, or decrypts to malformed
     # padding. The padding is checked in constant time; whether it was well
     # formed, and how long it was, is what this method returns.
-    def decrypt(ciphertext : Bytes, *, initialization_vector : Bytes) : Bytes?
+    #
+    # With `padding: :none` nothing is removed, an empty ciphertext gives an
+    # empty plaintext, and only a ciphertext that is not whole blocks gives
+    # `nil`.
+    def decrypt(ciphertext : Bytes, *, initialization_vector : Bytes, padding : Padding = Padding::PKCS7) : Bytes?
       ensure_initialization_vector_fits(initialization_vector)
-      return nil if ciphertext.empty? || ciphertext.size % BLOCK_BYTESIZE != 0
+      return nil if ciphertext.size % BLOCK_BYTESIZE != 0
+      return nil if ciphertext.empty? && !padding.none?
 
       padded_plaintext = Bytes.new(ciphertext.size)
-      plaintext_bytesize = decrypt(ciphertext, into: padded_plaintext, initialization_vector: initialization_vector)
+      plaintext_bytesize = decrypt(ciphertext, into: padded_plaintext, initialization_vector: initialization_vector, padding: padding)
       return nil unless plaintext_bytesize
 
       padded_plaintext[0, plaintext_bytesize]
@@ -121,12 +150,21 @@ module Crystal::Beryl::Crypto::Compatibility
     # Decrypts *ciphertext* into *padded_plaintext*, which must be as long,
     # and returns how many of its first bytes are the plaintext; or returns
     # `nil`, with *padded_plaintext* wiped, when the ciphertext is empty, is
-    # not a whole number of blocks, or decrypts to malformed padding.
-    def decrypt(ciphertext : Bytes, *, into padded_plaintext : Bytes, initialization_vector : Bytes) : Int32?
+    # not a whole number of blocks, or decrypts to malformed padding. With
+    # `padding: :none` every byte is the plaintext, and only a ciphertext
+    # that is not whole blocks gives `nil`.
+    def decrypt(ciphertext : Bytes, *, into padded_plaintext : Bytes, initialization_vector : Bytes,
+                padding : Padding = Padding::PKCS7) : Int32?
       ensure_initialization_vector_fits(initialization_vector)
-      return nil if ciphertext.empty? || ciphertext.size % BLOCK_BYTESIZE != 0
+      return nil if ciphertext.size % BLOCK_BYTESIZE != 0
+      return nil if ciphertext.empty? && !padding.none?
       unless padded_plaintext.size == ciphertext.size
         raise Crystal::Beryl::Crypto::OutputSizeMismatch.new("the buffer holds #{padded_plaintext.size} bytes, the ciphertext #{ciphertext.size}")
+      end
+
+      if padding.none?
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { decrypt_whole_blocks(initialization_vector, ciphertext, padded_plaintext) }
+        return ciphertext.size
       end
 
       padding_bytesize = Crystal::Beryl::Crypto::Declassification.reveal(Crystal::Beryl::Crypto::DataIndependentTiming.run do
@@ -146,12 +184,244 @@ module Crystal::Beryl::Crypto::Compatibility
       padded_plaintext.size - padding_bytesize.to_i32
     end
 
+    # Starts encrypting a message that arrives in parts: see `Encryption`.
+    def start_encryption(*, initialization_vector : Bytes, padding : Padding = Padding::PKCS7) : Encryption
+      ensure_initialization_vector_fits(initialization_vector)
+      Encryption.new(self, initialization_vector, padding)
+    end
+
+    # Starts decrypting a message that arrives in parts: see `Decryption`.
+    def start_decryption(*, initialization_vector : Bytes, padding : Padding = Padding::PKCS7) : Decryption
+      ensure_initialization_vector_fits(initialization_vector)
+      Decryption.new(self, initialization_vector, padding)
+    end
+
+    # Encrypts *plaintext*, a whole number of blocks, into *ciphertext*
+    # (which may be the same buffer), chaining from *chaining_block*.
+    protected def encrypt_whole_blocks(chaining_block : Bytes, plaintext : Bytes, ciphertext : Bytes) : Nil
+      return if plaintext.empty?
+
+      if ProcessorFeatures::HAS_AES_INSTRUCTIONS
+        CipherBlockChainingWithProcessorInstructions.encrypt(@round_key_bytes, @round_count, chaining_block, plaintext, ciphertext)
+      else
+        plaintext.copy_to(ciphertext)
+        CipherBlockChaining.encrypt_in_place(@round_keys, @round_count, chaining_block, ciphertext)
+      end
+    end
+
+    # Decrypts *ciphertext*, a whole number of blocks, into *plaintext*,
+    # chaining from *chaining_block*.
+    protected def decrypt_whole_blocks(chaining_block : Bytes, ciphertext : Bytes, plaintext : Bytes) : Nil
+      return if ciphertext.empty?
+
+      if ProcessorFeatures::HAS_AES_INSTRUCTIONS
+        CipherBlockChainingWithProcessorInstructions.decrypt(@decryption_round_key_bytes, @round_count, chaining_block, ciphertext, plaintext)
+      else
+        CipherBlockChaining.decrypt(@round_keys, @round_count, chaining_block, ciphertext, plaintext)
+      end
+    end
+
+    # Returns the plaintext length that *padded_block*, the decrypted last
+    # block, leaves after its PKCS#7 padding, or `nil` (with the block
+    # wiped) when the padding is malformed. The check runs in constant time.
+    protected def unpadded_bytesize(padded_block : Bytes) : Int32?
+      padding_bytesize = Crystal::Beryl::Crypto::Declassification.reveal(CipherBlockChaining.padding_bytesize(padded_block))
+      if padding_bytesize == 0
+        Crystal::Beryl::Crypto::SecretWiping.wipe(padded_block)
+        return nil
+      end
+
+      BLOCK_BYTESIZE - padding_bytesize.to_i32
+    end
+
+    private def ensure_whole_blocks(message_bytesize : Int32) : Nil
+      return if message_bytesize % BLOCK_BYTESIZE == 0
+
+      raise Crystal::Beryl::Crypto::MessageNotWholeBlocks.new(
+        "without padding a CBC message is a whole number of #{BLOCK_BYTESIZE}-byte blocks, not #{message_bytesize} bytes"
+      )
+    end
+
     private def ensure_initialization_vector_fits(initialization_vector : Bytes) : Nil
       return if initialization_vector.size == BLOCK_BYTESIZE
 
       raise Crystal::Beryl::Crypto::NonceSizeMismatch.new(
         "a CBC initialization vector is #{BLOCK_BYTESIZE} bytes, not #{initialization_vector.size}"
       )
+    end
+
+    # A message encrypted in parts. Each `update` returns the ciphertext of
+    # every block it completes and keeps the bytes of a block not yet full;
+    # `final` pads and encrypts that last block (or, with `padding: :none`,
+    # checks that nothing is left). The parts put together equal what
+    # `encrypt` returns for the whole message, however it was split.
+    #
+    # After `final`, `update` and `final` raise `Crystal::Beryl::Crypto::StreamEnded`.
+    class Encryption
+      @cipher : AdvancedEncryptionStandardInCipherBlockChainingMode
+      @padding : Padding
+
+      # The last ciphertext block, or the initialization vector before the
+      # first.
+      @chaining_block : Bytes
+
+      # The bytes of a block not yet full (0 to 15 of them).
+      @pending_block : Bytes
+      @pending_bytesize : Int32
+      @is_finished : Bool
+
+      # :nodoc:
+      def initialize(@cipher : AdvancedEncryptionStandardInCipherBlockChainingMode, initialization_vector : Bytes, @padding : Padding)
+        @chaining_block = initialization_vector.dup
+        @pending_block = Bytes.new(BLOCK_BYTESIZE)
+        @pending_bytesize = 0
+        @is_finished = false
+      end
+
+      # Takes the next part of the message and returns the ciphertext of
+      # the blocks it completes: a multiple of 16 bytes, possibly none.
+      def update(plaintext : Bytes | String) : Bytes
+        raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC encryption has ended; start another") if @is_finished
+        plaintext_bytes = plaintext.to_slice
+        total_bytesize = @pending_bytesize + plaintext_bytes.size
+        whole_bytesize = total_bytesize - total_bytesize % BLOCK_BYTESIZE
+        ciphertext = Bytes.new(whole_bytesize)
+        if whole_bytesize == 0
+          plaintext_bytes.copy_to(@pending_block[@pending_bytesize, plaintext_bytes.size])
+          @pending_bytesize = total_bytesize
+          return ciphertext
+        end
+
+        # The held bytes and the start of this part are laid out in the
+        # output and encrypted where they lie.
+        taken_bytesize = whole_bytesize - @pending_bytesize
+        @pending_block[0, @pending_bytesize].copy_to(ciphertext)
+        plaintext_bytes[0, taken_bytesize].copy_to(ciphertext[@pending_bytesize, taken_bytesize])
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { @cipher.encrypt_whole_blocks(@chaining_block, ciphertext, ciphertext) }
+        ciphertext[whole_bytesize - BLOCK_BYTESIZE, BLOCK_BYTESIZE].copy_to(@chaining_block)
+
+        @pending_bytesize = plaintext_bytes.size - taken_bytesize
+        plaintext_bytes[taken_bytesize, @pending_bytesize].copy_to(@pending_block)
+        ciphertext
+      end
+
+      # Ends the message: returns the padded last block (16 bytes), or no
+      # bytes with `padding: :none`. Without padding, bytes left over from a
+      # block not yet full raise `Crystal::Beryl::Crypto::MessageNotWholeBlocks`.
+      def final : Bytes
+        raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC encryption has ended; start another") if @is_finished
+        @is_finished = true
+        if @padding.none?
+          left_over_bytesize = @pending_bytesize
+          wipe
+          return Bytes.empty if left_over_bytesize == 0
+
+          raise Crystal::Beryl::Crypto::MessageNotWholeBlocks.new(
+            "without padding a CBC message is a whole number of #{BLOCK_BYTESIZE}-byte blocks; the last block holds #{left_over_bytesize} of #{BLOCK_BYTESIZE} bytes"
+          )
+        end
+
+        padding_bytesize = BLOCK_BYTESIZE - @pending_bytesize
+        last_block = Bytes.new(BLOCK_BYTESIZE)
+        @pending_block[0, @pending_bytesize].copy_to(last_block)
+        last_block[@pending_bytesize, padding_bytesize].fill(padding_bytesize.to_u8)
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { @cipher.encrypt_whole_blocks(@chaining_block, last_block, last_block) }
+        wipe
+        last_block
+      end
+
+      private def wipe : Nil
+        Crystal::Beryl::Crypto::SecretWiping.wipe(@pending_block)
+        @pending_bytesize = 0
+      end
+    end
+
+    # A message decrypted in parts. Each `update` returns the plaintext of
+    # the blocks it completes; with PKCS#7 padding the last whole block is
+    # held back, since only `final` knows it is the last and can remove its
+    # padding. The parts put together equal what `decrypt` returns for the
+    # whole ciphertext, however it was split.
+    #
+    # `final` returns `nil` where `decrypt` would: no ciphertext at all,
+    # ciphertext that is not whole blocks, or malformed padding. The parts
+    # `update` already returned were not checked; as with `decrypt`,
+    # authenticate the ciphertext before decrypting it.
+    #
+    # After `final`, `update` and `final` raise `Crystal::Beryl::Crypto::StreamEnded`.
+    class Decryption
+      @cipher : AdvancedEncryptionStandardInCipherBlockChainingMode
+      @padding : Padding
+
+      # The last ciphertext block decrypted, or the initialization vector
+      # before the first.
+      @chaining_block : Bytes
+
+      # Ciphertext bytes not yet decrypted (0 to 16 of them).
+      @pending_block : Bytes
+      @pending_bytesize : Int32
+      @is_finished : Bool
+
+      # :nodoc:
+      def initialize(@cipher : AdvancedEncryptionStandardInCipherBlockChainingMode, initialization_vector : Bytes, @padding : Padding)
+        @chaining_block = initialization_vector.dup
+        @pending_block = Bytes.new(BLOCK_BYTESIZE)
+        @pending_bytesize = 0
+        @is_finished = false
+      end
+
+      # Takes the next part of the ciphertext and returns the plaintext of
+      # the blocks it completes: a multiple of 16 bytes, possibly none.
+      def update(ciphertext : Bytes) : Bytes
+        raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC decryption has ended; start another") if @is_finished
+        total_bytesize = @pending_bytesize + ciphertext.size
+        whole_bytesize = if @padding.none?
+                           total_bytesize - total_bytesize % BLOCK_BYTESIZE
+                         else
+                           # Keep 1 to 16 bytes back for `final`.
+                           total_bytesize == 0 ? 0 : (total_bytesize - 1) // BLOCK_BYTESIZE * BLOCK_BYTESIZE
+                         end
+        plaintext = Bytes.new(whole_bytesize)
+        if whole_bytesize == 0
+          ciphertext.copy_to(@pending_block[@pending_bytesize, ciphertext.size])
+          @pending_bytesize = total_bytesize
+          return plaintext
+        end
+
+        taken_bytesize = whole_bytesize - @pending_bytesize
+        whole_ciphertext = Bytes.new(whole_bytesize)
+        @pending_block[0, @pending_bytesize].copy_to(whole_ciphertext)
+        ciphertext[0, taken_bytesize].copy_to(whole_ciphertext[@pending_bytesize, taken_bytesize])
+        Crystal::Beryl::Crypto::DataIndependentTiming.run { @cipher.decrypt_whole_blocks(@chaining_block, whole_ciphertext, plaintext) }
+        whole_ciphertext[whole_bytesize - BLOCK_BYTESIZE, BLOCK_BYTESIZE].copy_to(@chaining_block)
+
+        @pending_bytesize = ciphertext.size - taken_bytesize
+        ciphertext[taken_bytesize, @pending_bytesize].copy_to(@pending_block)
+        plaintext
+      end
+
+      # Ends the ciphertext: returns the plaintext of the block held back,
+      # its padding removed (0 to 15 bytes), or no bytes with
+      # `padding: :none`; or `nil` when the ciphertext was empty, was not
+      # whole blocks, or its padding is malformed.
+      def final : Bytes?
+        raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC decryption has ended; start another") if @is_finished
+        @is_finished = true
+        if @padding.none?
+          is_whole = @pending_bytesize == 0
+          Crystal::Beryl::Crypto::SecretWiping.wipe(@pending_block)
+          return is_whole ? Bytes.empty : nil
+        end
+        return nil unless @pending_bytesize == BLOCK_BYTESIZE
+
+        padded_block = Bytes.new(BLOCK_BYTESIZE)
+        plaintext_bytesize = Crystal::Beryl::Crypto::DataIndependentTiming.run do
+          @cipher.decrypt_whole_blocks(@chaining_block, @pending_block, padded_block)
+          @cipher.unpadded_bytesize(padded_block)
+        end
+        return nil unless plaintext_bytesize
+
+        padded_block[0, plaintext_bytesize]
+      end
     end
   end
 

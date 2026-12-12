@@ -2,10 +2,11 @@ name: Fork CI
 
 # The checks every pull request to crystal-alpha runs. They cover the platforms
 # the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
-# Linux and arm64 Linux) and the fork's own work. Each job builds the compiler
-# from the branch with the bootstrap compiler and LLVM the tap builds with
+# Linux and arm64 Linux) and the fork's own work. Each platform builds the
+# compiler once with the bootstrap compiler and LLVM the tap builds with
 # (upstream Crystal 1.20.0; LLVM 21 on macOS), lets that compiler build itself
-# in release mode, and then runs one part of the checks with it:
+# in release mode, and shares the binary with its slices. Each slice checks
+# the SHA-256 from the build job before installing or running that compiler.
 #
 #   std        the standard library specs, the primitives specs, the sample
 #              programs (built plain and with --debug), a release build with
@@ -18,8 +19,8 @@ name: Fork CI
 #              together run each example exactly once; each slice then runs
 #              its own examples in a random order whose seed the job prints
 #              before the run, with the command that reproduces the slice
-#   release    the release pipeline specs (partitions, islands, release units,
-#              main-function parts, machine cores)
+#   release-Nof2  the release pipeline specs (partitions, islands, release
+#              units, main-function parts, machine cores), split by example
 #   incremental  the incremental compilation specs (the `crystal build` CLI
 #              specs, the build server, persisted inference, module segments,
 #              line patches, stable numbering, the macro run seed)
@@ -41,8 +42,8 @@ name: Fork CI
 # variable and rerun the run's failed and cancelled jobs, macos-runner
 # included (the script's header says more).
 #
-# The spec-slice-coverage job proves the compiler-NofM slices of each
-# platform ran every example of the suite exactly once: each slice lists the
+# The spec-slice-coverage job checks compiler and release separately on
+# each platform. To prove every example ran exactly once, each slice lists the
 # whole suite (--dry-run) and the examples it ran (JUnit reports), and the job
 # compares the slices' union with the whole list
 # (scripts/check_spec_shard_coverage.sh).
@@ -197,6 +198,9 @@ env:
     Makefile bin/** .github/workflows/fork-ci.yml
     scripts/choose_macos_compiler_slices.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
+    scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
+    scripts/check_macos_compiler_links.sh
+    scripts/check_spec_group_files_ran.sh
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
@@ -238,16 +242,20 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
-  linux:
-    name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+  linux-build:
+    name: "Linux ${{ matrix.arch }} (build)"
+    runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-        part: [std, release, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
-    env:
+    # Each matrix leg sets only its own key. Completion order cannot
+    # substitute the digest from the other architecture.
+    outputs:
+      x86_64: ${{ steps.digest.outputs.x86_64 }}
+      aarch64: ${{ steps.digest.outputs.aarch64 }}
+    env: &linux-env
       # Upstream Crystal 1.20.0 with its LLVM, Boehm GC and C libraries, the
       # bootstrap version the tap builds with; the digest names the multi-arch
       # index, so each runner pulls its own architecture.
@@ -256,12 +264,14 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Download Crystal source
+      - &checkout
+        name: Download Crystal source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Prepare the build image
+      - &linux-image
+        name: Prepare the build image
         run: |
           docker pull "$BUILD_IMAGE"
           mkdir -p .ci/home .ci/cache
@@ -281,7 +291,11 @@ jobs:
             "$BUILD_IMAGE" /bin/sh -c "$1"
           EOF
           chmod +x "$RUNNER_TEMP/in-image"
-          "$RUNNER_TEMP/in-image" 'crystal --version && "$(src/llvm/ext/find-llvm-config.sh)" --version'
+          "$RUNNER_TEMP/in-image" "crystal --version && \"\$(src/llvm/ext/find-llvm-config.sh)\" --version"
+
+      - &test-compiler-install
+        name: Test compiler verification on fixture binaries
+        run: scripts/test/install_fork_compiler_test.sh
 
       - name: Build the compiler from this branch
         run: |
@@ -292,11 +306,61 @@ jobs:
         # The branch's compiler builds itself in release mode, the way a
         # published build is made (make crystal release=1, which gives
         # --release-units 8 where the branch's Makefile has it). Everything
-        # below runs with this optimized compiler.
+        # in the spec matrix runs with this optimized compiler.
         run: |
           touch src/compiler/crystal.cr
           "$RUNNER_TEMP/in-image" 'make crystal release=1 stats=1 FLAGS=--no-debug'
           "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+
+      - name: Publish this architecture's compiler SHA-256
+        id: digest
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          digest="$(sha256sum .build/crystal)"
+          echo "$ARCH=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Share the release compiler with this platform's slices
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-linux-${{ matrix.arch }}
+          path: .build/crystal
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  linux:
+    name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
+    needs: [linux-build]
+    runs-on: *linux-runner
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        part: [std, release-0of2, release-1of2, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
+    env: *linux-env
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *linux-image
+
+      - name: Download this platform's compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler-linux-${{ matrix.arch }}
+          path: .ci/compiler
+
+      - name: Verify and install the compiler before running any specs
+        env:
+          EXPECTED_SHA256: ${{ needs.linux-build.outputs[matrix.arch] }}
+        run: |
+          "$RUNNER_TEMP/in-image" 'make llvm_ext'
+          scripts/install_fork_compiler.sh
+          "$RUNNER_TEMP/in-image" 'make -q .build/crystal && bin/crystal --version'
 
       - name: Check formatting with this branch's formatter
         if: matrix.part == 'std' && matrix.arch == 'x86_64'
@@ -351,46 +415,16 @@ jobs:
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
       - name: Test the spec group check on fixture reports
-        if: matrix.part == 'release' || matrix.part == 'incremental'
+        if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
         run: scripts/test/check_spec_group_files_ran_test.sh
 
       - name: Compiler specs (${{ matrix.part }})
-        if: matrix.part == 'release' || matrix.part == 'incremental'
+        if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
         timeout-minutes: 45
         env:
-          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
-          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ matrix.part == 'release' && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
-        run: |
-          set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
-          shopt -s nullglob
-          list_of_spec_files=()
-          for spec_pattern in "${list_of_spec_patterns[@]}"; do
-            list_of_matches=()
-            for spec_file in $spec_pattern; do
-              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
-            done
-            if [ "${#list_of_matches[@]}" = 0 ]; then
-              case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
-                *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
-              esac
-              echo "::error::no spec file matches $spec_pattern: the group in fork-ci.yml names a file that was renamed or deleted"
-              exit 1
-            fi
-            for spec_file in "${list_of_matches[@]}"; do
-              case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
-              list_of_spec_files+=("$spec_file")
-            done
-          done
-          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
-          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec ${list_of_spec_files[*]}"
-          # Standard input is empty, as on a runner without a terminal: the specs'
-          # compilers, build servers and programs never read the terminal.
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null"
-          "$RUNNER_TEMP/in-image" ".build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null"
-          # A run that stops registering examples part way still exits 0, so
-          # every spec file the group built must have run every example the
-          # binary lists for it.
-          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
+          PART: ${{ matrix.part }}
+          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ startsWith(matrix.part, 'release-') && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
+        run: scripts/run_fork_spec_group.sh
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -416,7 +450,7 @@ jobs:
           "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed junit_output=.ci/spec-coverage/examples-run.xml < /dev/null"
 
       - name: Keep the slice's example lists for spec-slice-coverage
-        if: always() && startsWith(matrix.part, 'compiler-')
+        if: always() && (startsWith(matrix.part, 'compiler-') || startsWith(matrix.part, 'release-'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spec-coverage-linux-${{ matrix.arch }}-${{ matrix.part }}
@@ -600,7 +634,7 @@ jobs:
             "$BUILD_IMAGE" /bin/sh -c "$1"
           EOF
           chmod +x "$RUNNER_TEMP/in-image"
-          "$RUNNER_TEMP/in-image" 'crystal --version && "$LLVM_CONFIG" --version'
+          "$RUNNER_TEMP/in-image" "crystal --version && \"\$LLVM_CONFIG\" --version"
 
       - name: Build the compiler from this branch against LLVM 15
         run: |
@@ -652,30 +686,24 @@ jobs:
           echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
           echo "runs-on=$(scripts/choose_macos_runner.sh)" >> "$GITHUB_OUTPUT"
 
-  macos:
-    name: "macOS arm64 (${{ matrix.part }})"
+  macos-build:
+    name: "macOS arm64 (build)"
     # Linux first: no Apple hardware for a change that fails on Linux.
     needs: [linux, wasm32-simd, llvm15-simd, macos-runner]
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [std, release, incremental]
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
     defaults:
       run:
         shell: bash
     env:
       CRYSTAL_CACHE_DIR: ${{ github.workspace }}/.ci/cache
-    # macos-compiler runs these same steps for the compiler slices.
-    steps: &macos-steps
-      - name: Download Crystal source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the bootstrap compiler, LLVM and OpenSSL, verified by sha256
+    steps:
+      - *checkout
+      - &macos-tools
+        name: Install the bootstrap compiler, LLVM and OpenSSL, verified by sha256
         # Crystal 1.20.0-1 and Homebrew's llvm@21 are what the tap builds with.
         # openssl@3 (with its ca-certificates) and pkgconf are what the
         # standard library specs link against: Crystal's OpenSSL bindings ask
@@ -773,6 +801,15 @@ jobs:
           PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" pkg-config --modversion libssl
           mkdir -p "$CRYSTAL_CACHE_DIR"
 
+          # The shared compiler's run path resolves to this job's pinned LLVM.
+          mkdir -p "$GITHUB_WORKSPACE/.ci/llvm"
+          ln -s "$(brew --prefix llvm@21)/lib/libLLVM.dylib" "$GITHUB_WORKSPACE/.ci/llvm/libLLVM.dylib"
+
+      - *test-compiler-install
+
+      - name: Test the macOS compiler link check
+        run: scripts/test/check_macos_compiler_links_test.sh
+
       - name: Build the compiler from this branch
         run: |
           crystal --version
@@ -785,6 +822,74 @@ jobs:
         run: |
           touch src/compiler/crystal.cr
           make crystal release=1 stats=1 FLAGS=--no-debug
+          bin/crystal --version
+
+      - name: Make the release compiler portable across macOS runners
+        run: |
+          set -euo pipefail
+          # Homebrew embeds the producer's prefix. Rewrite and sign once,
+          # before hashing, so every slice can run the same bytes.
+          llvm="$(otool -L .build/crystal | awk '$1 ~ /\/libLLVM\.dylib$/ { print $1 }')"
+          install_name_tool -change "${llvm:?missing LLVM load path}" @rpath/libLLVM.dylib \
+            -add_rpath @executable_path/../.ci/llvm .build/crystal
+          codesign --force --sign - .build/crystal
+          codesign --verify .build/crystal
+          links="$(otool -L .build/crystal)"
+          echo "$links"
+          scripts/check_macos_compiler_links.sh <<< "$links"
+          bin/crystal --version
+
+      - name: Publish the compiler SHA-256
+        id: digest
+        run: |
+          digest="$(shasum -a 256 .build/crystal)"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Share the release compiler with this platform's slices
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-macos-arm64
+          path: .build/crystal
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  macos:
+    name: "macOS arm64 (${{ matrix.part }})"
+    # Linux first: no Apple hardware for a change that fails on Linux.
+    needs: [linux, wasm32-simd, llvm15-simd, macos-runner, macos-build]
+    # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
+    runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [std, release-0of2, release-1of2, incremental]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CRYSTAL_CACHE_DIR: ${{ github.workspace }}/.ci/cache
+    # macos-compiler runs these same steps for the compiler slices.
+    steps: &macos-steps
+      - *checkout
+      - *macos-tools
+
+      - name: Download this platform's compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler-macos-arm64
+          path: .ci/compiler
+
+      - name: Verify and install the compiler before running any specs
+        env:
+          EXPECTED_SHA256: ${{ needs.macos-build.outputs.sha256 }}
+        run: |
+          make llvm_ext
+          scripts/install_fork_compiler.sh
+          make -q .build/crystal
+          echo "$EXPECTED_SHA256  .build/crystal" | shasum -a 256 -c -
           bin/crystal --version
 
       - name: Standard library specs
@@ -826,46 +931,16 @@ jobs:
           fi
 
       - name: Test the spec group check on fixture reports
-        if: matrix.part == 'release' || matrix.part == 'incremental'
+        if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
         run: scripts/test/check_spec_group_files_ran_test.sh
 
       - name: Compiler specs (${{ matrix.part }})
-        if: matrix.part == 'release' || matrix.part == 'incremental'
+        if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
         timeout-minutes: 50
         env:
-          SPEC_GROUP: ${{ matrix.part == 'release' && env.RELEASE_SPEC_GROUP || env.INCREMENTAL_SPEC_GROUP }}
+          PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
-        run: |
-          set -f; list_of_spec_patterns=($SPEC_GROUP); set +f
-          shopt -s nullglob
-          list_of_spec_files=()
-          for spec_pattern in "${list_of_spec_patterns[@]}"; do
-            list_of_matches=()
-            for spec_file in $spec_pattern; do
-              if [ -e "$spec_file" ]; then list_of_matches+=("$spec_file"); fi
-            done
-            if [ "${#list_of_matches[@]}" = 0 ]; then
-              case " $SPEC_FILES_THAT_MAY_BE_ABSENT " in
-                *" $spec_pattern "*) echo "::notice::$spec_pattern is not on this branch"; continue ;;
-              esac
-              echo "::error::no spec file matches $spec_pattern: the group in fork-ci.yml names a file that was renamed or deleted"
-              exit 1
-            fi
-            for spec_file in "${list_of_matches[@]}"; do
-              case " $FORK_SPEC_EXCLUDED " in *" $spec_file "*) continue ;; esac
-              list_of_spec_files+=("$spec_file")
-            done
-          done
-          printf 'spec file: %s\n' "${list_of_spec_files[@]}"
-          bin/crystal build $FORK_SPEC_FLAGS -o .build/fork_spec "${list_of_spec_files[@]}"
-          # The standard library on CRYSTAL_PATH, as bin/crystal gives it, for
-          # the specs that run .build/crystal themselves.
-          .build/fork_spec --dry-run --junit_output .build/fork_spec_listed.xml > /dev/null
-          CRYSTAL_PATH="lib:$PWD/src" .build/fork_spec --verbose --junit_output .build/fork_spec_report.xml < /dev/null
-          # A run that stops registering examples part way still exits 0, so
-          # every spec file the group built must have run every example the
-          # binary lists for it.
-          scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
+        run: scripts/run_fork_spec_group.sh
 
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
@@ -889,7 +964,7 @@ jobs:
           SPEC_SPLIT="$spec_split" CRYSTAL_PATH="lib:$PWD/src" make compiler_spec order="$spec_seed" junit_output=.ci/spec-coverage/examples-run.xml < /dev/null
 
       - name: Keep the slice's example lists for spec-slice-coverage
-        if: always() && startsWith(matrix.part, 'compiler-')
+        if: always() && (startsWith(matrix.part, 'compiler-') || startsWith(matrix.part, 'release-'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spec-coverage-macos-arm64-${{ matrix.part }}
@@ -935,7 +1010,7 @@ jobs:
     # changes native bindings; macos-compiler-slices decides. With no status
     # function in `if`, a failed or cancelled Linux job skips them.
     name: macOS arm64 compiler slices
-    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos-runner]
+    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos-runner, macos-build]
     if: needs.macos-compiler-slices.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
@@ -952,9 +1027,8 @@ jobs:
     steps: *macos-steps
 
   spec-slice-coverage:
-    # Proves that the compiler-NofM slices of each platform together ran every
-    # example of the compiler spec suite exactly once. It runs whatever the
-    # slices' results, so a failing slice still has its coverage checked.
+    # Check both suites even when a slice fails. The macOS decision only
+    # applies to compiler slices. Release always runs after Linux passes.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos, macos-compiler]
     if: always()
@@ -970,7 +1044,9 @@ jobs:
           persist-credentials: false
 
       - name: Test the check on fixture reports
-        run: scripts/test/check_spec_shard_coverage_test.sh
+        run: |
+          scripts/test/check_spec_shard_coverage_test.sh
+          scripts/test/run_fork_spec_group_test.sh
 
       - name: Download the slices' example lists
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -978,11 +1054,13 @@ jobs:
           pattern: spec-coverage-*
           path: spec-coverage
 
-      - name: Check each platform's slices
-        # macOS is required exactly when its compiler slices were to run
-        # (macos-compiler-slices) and the Linux jobs they wait on passed; see
-        # scripts/check_spec_shard_platforms.sh.
+      - name: Check each platform's compiler and release slices
         env:
           MACOS_COMPILER_SLICES: ${{ needs.macos-compiler-slices.outputs.decision }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
-        run: scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_COMPILER_SLICES" "$LINUX_JOBS"
+        run: |
+          status=0
+          for suite in compiler release; do
+            scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_COMPILER_SLICES" "$LINUX_JOBS" "$suite" || status=1
+          done
+          exit "$status"

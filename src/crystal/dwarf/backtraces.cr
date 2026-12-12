@@ -65,6 +65,7 @@ module Crystal
       end
 
       private def preload_function_names : Nil
+        @function_names = Slice({LibC::SizeT, LibC::SizeT, UInt8*}).empty
         return unless debug_info = @debug_info
 
         # index to each individual abbreviation at an abbrev offset, so we don't
@@ -73,20 +74,23 @@ module Crystal
         # dramatically improves the performance of parsing the DEBUG_INFO section
         abbrev_indexes = Hash(UInt64, Array(Int32)).new
 
-        # use the length of the DEBUG_INFO as the oversized mmap size; the final
-        # table is always only a fraction of the section's size
-        table = memory_map(debug_info.bytesize, Tuple(LibC::SizeT, LibC::SizeT, UInt8*)) do |slice|
+        # Count eligible entries before mapping so compact DWARF 5 subprograms
+        # (which can be smaller than one table tuple) never exceed the mapping.
+        count = 0_u64
+        each_function_name(abbrev_indexes) do |_, _, _|
+          count += 1
+        end
+        return if count == 0
+
+        entry_bytesize = count * sizeof(Tuple(LibC::SizeT, LibC::SizeT, UInt8*))
+        table = memory_map(entry_bytesize, Tuple(LibC::SizeT, LibC::SizeT, UInt8*)) do |slice|
           size = 0
 
-          each_function_name(abbrev_indexes) do |low_pc, high_pc, name_form, name_value|
+          each_function_name(abbrev_indexes) do |low_pc, high_pc, name_ptr|
             # we take advantage that DWARF strings are always NULL terminated to
             # only save the pointer and reduce the table's size by 25%
-            name_ptr = decode_str_pointer(name_form, name_value)
-
-            unless name_ptr.null?
-              slice[size] = {low_pc, high_pc, name_ptr}
-              size += 1
-            end
+            slice[size] = {low_pc, high_pc, name_ptr}
+            size += 1
           end
 
           size
@@ -120,47 +124,55 @@ module Crystal
               when DW_TAG_subprogram
                 low_pc = nil
                 high_pc = nil
-                name_form = nil
-                name_value = nil
+                high_pc_offset = nil
+                name_ptr = Pointer(UInt8).null
 
                 abbrev.each_attribute do |attr|
-                  value = info.read_attribute_value(attr.form, attr.const_value)
-
                   case attr.at
                   when DW_AT_low_pc
-                    case attr.form
+                    form, indirect = info.resolve_form(attr.form)
+                    case form
                     when DW_FORM_addr
-                      low_pc = value.as(LibC::SizeT)
+                      low_pc = info.read_addr_attribute
                     when DW_FORM_addrx, DW_FORM_addrx1, DW_FORM_addrx2, DW_FORM_addrx3, DW_FORM_addrx4
-                      low_pc = addr.try(&.address_at(value.as(UInt8 | UInt16 | UInt32)))
+                      index = info.read_uint64_attribute(form)
+                      low_pc = addr.try(&.address_at(index))
+                    else
+                      info.skip_attribute_value(form, indirect: indirect)
                     end
                   when DW_AT_high_pc
-                    case attr.form
+                    form, indirect = info.resolve_form(attr.form)
+                    case form
                     when DW_FORM_addr
-                      high_pc = value.as(LibC::SizeT)
+                      high_pc = info.read_addr_attribute
                     when DW_FORM_addrx, DW_FORM_addrx1, DW_FORM_addrx2, DW_FORM_addrx3, DW_FORM_addrx4
-                      high_pc = addr.try(&.address_at(value.as(UInt8 | UInt16 | UInt32)))
+                      index = info.read_uint64_attribute(form)
+                      high_pc = addr.try(&.address_at(index))
                     when DW_FORM_udata, DW_FORM_data1, DW_FORM_data2, DW_FORM_data4, DW_FORM_data8, DW_FORM_data16
-                      high_pc = low_pc.as(LibC::SizeT) + value.as(UInt8 | UInt16 | UInt32 | UInt64 | UInt128)
+                      high_pc_offset = info.read_uint64_attribute(form)
+                    else
+                      info.skip_attribute_value(form, indirect: indirect)
                     end
                   when DW_AT_name
-                    name_form = attr.form
-                    name_value = value
+                    name_ptr = read_str_pointer(pointerof(info), attr.form)
+                  else
+                    info.skip_attribute_value(attr.form)
                   end
                 end
 
-                if low_pc && name_form && name_value
-                  yield low_pc, high_pc || low_pc, name_form, name_value
+                if low_pc && !name_ptr.null?
+                  resolved_high_pc = high_pc || (high_pc_offset ? low_pc + LibC::SizeT.new(high_pc_offset) : low_pc)
+                  yield low_pc, resolved_high_pc, name_ptr
                 end
               when DW_TAG_compile_unit
                 abbrev.each_attribute do |attr|
                   case attr.at
                   when DW_AT_addr_base
-                    value = info.read_attribute_value(attr.form, attr.const_value)
-                    addr = DWARF.addr_at?(@debug_addr, value.as(UInt8 | UInt16 | UInt32))
+                    form, _ = info.resolve_form(attr.form)
+                    addr = DWARF.addr_at?(@debug_addr, info.read_uint64_attribute(form))
                   when DW_AT_str_offsets_base
-                    value = info.read_attribute_value(attr.form, attr.const_value)
-                    @str_offsets = DWARF.str_offsets_at?(@debug_str_offsets, value.as(UInt8 | UInt16 | UInt32))
+                    form, _ = info.resolve_form(attr.form)
+                    @str_offsets = DWARF.str_offsets_at?(@debug_str_offsets, info.read_uint64_attribute(form))
                   else
                     info.skip_attribute_value(attr.form)
                   end
@@ -335,17 +347,19 @@ module Crystal
         end
       end
 
-      private def decode_str_pointer(form, value)
+      private def read_str_pointer(info : Pointer(Info), form : UInt32) : Pointer(UInt8)
+        form, indirect = info.value.resolve_form(form)
         case form
         when DW_FORM_string
-          value.as(Bytes).to_unsafe
+          info.value.read_string_bytes.to_unsafe
         when DW_FORM_strp
-          decode_strp_pointer(@debug_str, value.as(UInt8 | UInt16 | UInt32 | UInt64))
+          decode_strp_pointer(@debug_str, info.value.read_section_offset)
         when DW_FORM_line_strp
-          decode_strp_pointer(@debug_line_str, value.as(UInt8 | UInt16 | UInt32 | UInt64))
+          decode_strp_pointer(@debug_line_str, info.value.read_section_offset)
         when DW_FORM_strx, DW_FORM_strx1, DW_FORM_strx2, DW_FORM_strx3, DW_FORM_strx4
-          decode_strx_pointer(value.as(UInt8 | UInt16 | UInt32 | UInt64))
+          decode_strx_pointer(info.value.read_uint64_attribute(form))
         else
+          info.value.skip_attribute_value(form, indirect: indirect)
           Pointer(UInt8).null
         end
       end

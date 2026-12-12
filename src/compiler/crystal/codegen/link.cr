@@ -1,3 +1,5 @@
+require "../crystal_path"
+
 {% if flag?(:msvc) %}
   require "crystal/system/win32/visual_studio"
   require "crystal/system/win32/windows_sdk"
@@ -170,9 +172,13 @@ module Crystal
     end
   end
 
-  class Program
+  module Linkable
     # The `@[Link]` library name of the Boehm collector (`src/gc/boehm.cr`).
     COLLECTOR_LIBRARY = "gc"
+
+    abstract def has_flag?(name : String)
+    abstract def codegen_target
+    abstract def link_annotations
 
     # Returns the library flags of the link. *compiler_origin* is the folder
     # that holds the target collectors (see `CrystalLibraryPath.target_gc_path`).
@@ -419,6 +425,10 @@ module Crystal
         nil
       end
     end
+  end
+
+  class Program
+    include Linkable
 
     # Returns every @[Link] annotation in the program parsed as `LinkAnnotation`
     def link_annotations

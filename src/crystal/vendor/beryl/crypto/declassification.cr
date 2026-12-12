@@ -49,12 +49,14 @@ module Crystal::Beryl::Crypto
       revealed
     end
 
-    # Returns *public_value* unchanged. Two kinds of value come through
+    # Returns *public_value* unchanged. Three kinds of value come through
     # here: a component of an RSA public key (the modulus's size and low
     # bit, the public exponent), public by definition but read from a byte
-    # buffer, which the checks treat as secret; and the bit length of an RSA
+    # buffer, which the checks treat as secret; the bit length of an RSA
     # prime, which sets the sizes the arithmetic works in, as BearSSL also
-    # lets it (`br_i31_decode` returns it, and the loop counts follow it).
+    # lets it (`br_i31_decode` returns it, and the loop counts follow it);
+    # and an AES-CTR counter block, which travels beside the ciphertext and
+    # decides where a message is cut so the counter can carry.
     @[NoInline]
     def self.reveal(public_value : UInt64) : UInt64
       revealed = 0_u64
