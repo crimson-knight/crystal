@@ -24,6 +24,22 @@ describe Crystal::FrontendLocationTable do
         table.filename_at(expansion.file_index).should eq(expansion)
       end
     end
+
+    context "at the boundary of the first assigned index" do
+      it "starts after both reserved slots" do
+        table = Crystal::FrontendLocationTable.new
+        table.append_file("first").should eq(2_u32)
+        table.entry_count.should eq(3_u32)
+      end
+    end
+
+    context "just past the boundary of the last appended file" do
+      it "leaves the next filename unassigned" do
+        table = Crystal::FrontendLocationTable.new
+        index = table.append_file("only")
+        table.filename_at(index + 1_u32).should be_nil
+      end
+    end
   end
 
   describe "#filename_at" do
@@ -32,6 +48,24 @@ describe Crystal::FrontendLocationTable do
       table.filename_at(0_u32).should be_nil
       table.filename_at(1_u32).should be_nil
       table.filename_at(UInt32::MAX).should be_nil
+    end
+
+    context "at the boundary of registered filenames" do
+      it "returns the most recently registered path" do
+        table = Crystal::FrontendLocationTable.new
+        index = table.file_index("last.cr")
+        table.filename_at(index).should eq("last.cr")
+      end
+    end
+
+    context "just past the boundary of the last registered filename" do
+      it "leaves an unassigned index empty until registration" do
+        table = Crystal::FrontendLocationTable.new
+        index = table.file_index("first.cr") + 1_u32
+        table.filename_at(index).should be_nil
+        table.file_index("second.cr").should eq(index)
+        table.filename_at(index).should eq("second.cr")
+      end
     end
   end
 
@@ -46,12 +80,48 @@ describe Crystal::FrontendLocationTable do
       table.overflow_at(0_u32).should eq({file, 1, 65_536})
       table.overflow_at(1_u32).should eq({file, 2, 65_536})
     end
+
+    context "at the boundary of a column overflow" do
+      it "preserves the file index when a column overflows" do
+        with_frontend_locations do |table|
+          location = Crystal::Location.new("a", 1, 65_536)
+          table.overflow_at(0_u32).should eq({2_u32, 1, 65_536})
+          location.filename.should eq("a")
+        end
+      end
+    end
+
+    context "just past the boundary of one overflow" do
+      it "refuses a second slot until it has been assigned" do
+        table = Crystal::FrontendLocationTable.new
+        table.add_overflow(1_u32, 4_194_304, 1)
+        expect_raises(IndexError) { table.overflow_at(1_u32) }
+      end
+    end
   end
 
   describe "#overflow_at" do
     it "rejects an index from a different table" do
       table = Crystal::FrontendLocationTable.new
       expect_raises(IndexError) { table.overflow_at(0_u32) }
+    end
+
+    context "at the boundary of the last overflow" do
+      it "retains full signed compiler coordinates" do
+        table = Crystal::FrontendLocationTable.new
+        table.add_overflow(1_u32, Int32::MAX, Int32::MAX)
+        table.overflow_at(0_u32).should eq({1_u32, Int32::MAX, Int32::MAX})
+      end
+    end
+
+    context "just past the boundary of two overflows" do
+      it "rejects the next slot without disturbing earlier ones" do
+        table = Crystal::FrontendLocationTable.new
+        table.add_overflow(1_u32, 1, 65_536)
+        table.add_overflow(1_u32, 2, 65_536)
+        expect_raises(IndexError) { table.overflow_at(2_u32) }
+        table.overflow_at(1_u32).should eq({1_u32, 2, 65_536})
+      end
     end
   end
 end

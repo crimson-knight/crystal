@@ -1593,13 +1593,13 @@ describe Crystal::FrontendIncrementalSession do
     end
 
     context "at the boundary of packed columns" do
-      it "keeps inline locations at column 65535 and rebases the first overflow" do
+      it "keeps the newline at column 65535 inline and rebases the first overflow" do
         with_retained_session do |session, request, path|
           baseline = session.retained_location_count
-          File.write(path, "def answer_428 : Int32\n#{" " * 65_534}2\nend\nanswer_428\n")
+          File.write(path, "def answer_428 : Int32\n#{" " * 65_533}2\nend\nanswer_428\n")
           session.check(request).mode.should eq("incremental_retype")
           session.retained_location_count.should eq(baseline)
-          File.write(path, "def answer_428 : Int32\n#{" " * 65_535}3\nend\nanswer_428\n")
+          File.write(path, "def answer_428 : Int32\n#{" " * 65_534}3\nend\nanswer_428\n")
           rebased = session.check(request)
           rebased.ok?.should be_true
           rebased.mode.should eq("cold_full")
