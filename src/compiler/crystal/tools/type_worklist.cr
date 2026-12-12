@@ -18,7 +18,7 @@ module Crystal
           format = value
         end
         opts.on("--scope SCOPE", "std, shards, app or all (default)") do |value|
-          abort! "Invalid --scope (expected std, shards, app or all)", :USAGE_ERROR unless value.in?("std", "shards", "app", "all")
+          abort! "Invalid --scope (expected std, shards, app or all)", :USAGE_ERROR unless value.in?(TypeWorklist::SCOPES)
           scope = value
         end
         opts.on("--top N", "Print the first N entries (default all)") do |value|
@@ -59,6 +59,8 @@ module Crystal
 
   # Ranks observed method specializations and candidate field narrowings.
   class TypeWorklist
+    SCOPES = {"std", "shards", "app", "all"}
+
     # The census stores the exact cache key. The strict tool hook additionally
     # supplies the typed definition, whose result type settles after inference.
     class Recorder < StrictToolRecorder
@@ -66,6 +68,10 @@ module Crystal
 
       def initialize
         super(Set(String).new)
+      end
+
+      # Strict conversion needs a declaration index, ranking only needs calls.
+      def record_declaration(a_def : Def, owner : ModuleType, replaced : Def?) : Nil
       end
 
       def record_instance(untyped_def : Def, receiver : Type, arg_types : Array(Type),
@@ -133,8 +139,10 @@ module Crystal
     @std_root : String?
     @list_of_shard_roots : Array(String)
     @list_of_entries = [] of Entry
+    @collected = false
 
     def initialize(@program : Program, @recorder : Recorder, @scope : String)
+      raise ArgumentError.new("Unknown worklist scope: #{@scope}") unless @scope.in?(SCOPES)
       roots = @program.crystal_path.entries.map { |path| File.expand_path(path).tr("\\", "/") }
       @std_root = roots.find { |path| File.file?(File.join(path, "prelude.cr")) }
       @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current.tr("\\", "/") }
@@ -142,13 +150,14 @@ module Crystal
 
     def rank(top : UInt32) : Array(Entry)
       return [] of Entry if top == 0
-      return ranked_prefix(top) unless @list_of_entries.empty?
+      return ranked_prefix(top) if @collected
       collect_methods
       collect_fields
       @list_of_entries.sort_by! do |entry|
         {UInt32::MAX - entry.copies_avoided, UInt64::MAX - entry.estimated_bytes_saved,
          entry.file, entry.line, entry.column, entry.expansion_line, entry.subject}
       end
+      @collected = true
       ranked_prefix(top)
     end
 

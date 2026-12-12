@@ -25,9 +25,14 @@ class Crystal::TypeWorklist
   private def fully_restricted?(copy : Copy) : Bool
     source = copy.call.source_def
     declared_result = source.return_type || return false
-    return false if copy.call.named_args
+    return false if copy.call.named_args || copy.call.owned_by_call?
     scope = source.owner.instance_type
     receiver = copy.call.receiver.instance_type
+    if block = source.block_arg
+      restriction = block.restriction || return false
+      declared_block = scope.lookup_type?(restriction, self_type: receiver, allow_typeof: false)
+      return false unless declared_block && declared_block.remove_alias == copy.target.block_arg.try(&.type?)
+    end
     result = scope.lookup_type?(declared_result, self_type: receiver, allow_typeof: false)
     return false unless result && result.remove_alias == copy.target.type?
     return false if result.abstract? || result.is_a?(UnionType)

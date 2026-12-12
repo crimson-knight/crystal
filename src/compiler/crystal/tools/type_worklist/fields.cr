@@ -1,20 +1,29 @@
 class Crystal::TypeWorklist
-  # Only instantiated reference classes have an independently allocated
-  # instance layout. The receiver of .new also covers class-body initializers.
+  # The allocate primitive is cached per class. Inspect every calling node:
+  # a user-written allocate can reuse the target of a generated .new.
   private def collect_fields : Nil
     records = @program.instantiation_records || return
-    list_of_classes = Set(Type).new
+    list_of_allocators = {} of Type => Def
+    list_of_factories = Set(UInt64).new
     list_of_constructors = {} of Type => Array(Def)
     records.each do |id, call|
+      if call.source_def.new?
+        list_of_factories << id
+        next
+      end
       owner = call.receiver.instance_type
       next unless owner.is_a?(NonGenericClassType) || owner.is_a?(GenericClassInstanceType)
       next if owner.struct? || owner.extern? || owner.unbound? || owner.abstract?
-      list_of_classes << owner
-      if call.source_def.name == "initialize"
+      if call.receiver.metaclass? && call.source_def.name == "allocate"
+        body = call.source_def.body
+        next unless body.is_a?(Primitive) && body.name == "allocate"
+        list_of_allocators[owner] = @recorder.list_of_targets[id]
+      elsif !call.receiver.metaclass? && call.source_def.name == "initialize"
         (list_of_constructors[owner] ||= [] of Def) << @recorder.list_of_targets[id]
       end
     end
-    list_of_classes.each do |owner|
+    list_of_allocators.each do |owner, allocator|
+      next unless only_generated_factories?(allocator, list_of_factories)
       owner.instance_vars.each_value do |field|
         site = site_for(field.location)
         next unless site
@@ -25,8 +34,22 @@ class Crystal::TypeWorklist
     end
   end
 
+  private def only_generated_factories?(allocator : Def, list_of_factories : Set(UInt64)) : Bool
+    seen = false
+    allocator.each_observer do |observer|
+      next unless observer.is_a?(Call)
+      visitor = observer.parent_visitor? || return false
+      caller = visitor.typed_def? || return false
+      return false unless list_of_factories.includes?(caller.object_id)
+      seen = true
+    end
+    seen
+  end
+
   private def narrower_type(owner : Type, field : MetaTypeVar, constructors : Array(Def)?) : Type?
     return if field.uninitialized? || field.nil_reason
+    # Pointer writes bypass the dependency list.
+    field.each_observer { |observer| return if observer.is_a?(PointerOf) }
     # A declaration binds the variable to itself. That edge is neither an
     # observed write nor evidence that initialization happened.
     writes = field.dependencies.reject { |node| node.same?(field) }

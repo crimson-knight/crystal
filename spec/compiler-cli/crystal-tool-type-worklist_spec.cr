@@ -406,6 +406,64 @@ describe "crystal tool type-worklist" do
     captured.list_of_signatures.join.should contain("&-> Int32")
   end
 
+  it "retains a single loose block even with fully restricted arguments and return" do
+    rows = worklist(<<-CRYSTAL)
+      def run_block(value : Int32, &block) : Int32
+        value
+      end
+      def run_yield(value : Int32) : Int32
+        yield value
+        value
+      end
+      run_block(1) { 42 }
+      run_yield(1) { |value| value }
+      CRYSTAL
+    rows.map(&.subject).should eq(["::run_block", "::run_yield"])
+    rows.map(&.typed_copies).should eq([1, 1])
+  end
+
+  it "requires an allocation and excludes bypasses of initialize and aliased fields" do
+    rows = worklist(<<-CRYSTAL)
+      class Counter
+        @count : Int32 = 0
+        def self.ping
+          true
+        end
+      end
+      class Session
+        @tag : Int32?
+        def initialize
+          @tag = 1
+        end
+        def self.empty
+          allocate
+        end
+      end
+      class Address
+        @count : Int32 = 0
+        def slot
+          pointerof(@count)
+        end
+      end
+      class Ordinary
+        @tag : Int32?
+        def initialize
+          @tag = 1
+        end
+      end
+      Counter.ping
+      Session.new
+      Session.empty
+      Address.new.slot
+      Ordinary.new
+      CRYSTAL
+    subjects = rows.map(&.subject)
+    subjects.should contain("Ordinary#@tag")
+    subjects.should_not contain("Session#@tag")
+    subjects.should_not contain("Counter#@count")
+    subjects.should_not contain("Address#@count")
+  end
+
   it "prints methods and fields by default and emits explicit unknown measurements in JSON" do
     with_tempfile("default.cr") do |path|
       File.write(path, METHODS_FOR_WORKLIST + "\nclass Sample\n @count : Int32 = 255\nend\nSample.new")

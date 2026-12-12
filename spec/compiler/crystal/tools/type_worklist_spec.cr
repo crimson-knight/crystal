@@ -55,6 +55,28 @@ private def record_copies(calls : String) : Crystal::TypeWorklist::Recorder
 end
 
 describe Crystal::TypeWorklist::Recorder do
+  describe "#record_declaration" do
+    it "records the call targets without building the strict conversion index" do
+      recorder = record_copies("item(1)")
+      recorder.list_of_targets.size.should eq(1)
+      recorder.declared_def_ids.should be_empty
+    end
+
+    context "at the boundary of zero calls" do
+      it "does not retain the declaration" do
+        record_copies("").declared_def_ids.should be_empty
+      end
+    end
+
+    context "just past the boundary of a single variant" do
+      it "keeps both targets and leaves the declaration index empty" do
+        recorder = record_copies("item(1)\nitem(true)")
+        recorder.list_of_targets.size.should eq(2)
+        recorder.declared_def_ids.should be_empty
+      end
+    end
+  end
+
   describe "#record_instance" do
     it "keeps the typed result for each argument variant" do
       recorder = record_copies("item(1)\nitem(true)")
@@ -103,6 +125,10 @@ describe Crystal::TypeWorklist do
     end
 
     context "just past the boundary of a lib path component" do
+      it "rejects unknown scopes before ranking" do
+        expect_raises(ArgumentError, "Unknown worklist scope: libs") { specialization_worklist("1", "libs") }
+      end
+
       it "excludes sibling directories from shards" do
         source = "def keep(value)\n value\nend\nkeep(1)"
         specialization_worklist(source, "shards", "/example/libs/test.cr").rank(1_u32).should be_empty
@@ -161,7 +187,7 @@ describe Crystal::TypeWorklist::Entry do
         entry = worklist_entry
         entry.bytes_saved = 16_u64
         entry.instance_count = 1_u64 << 60
-        expect_raises(OverflowError) { entry.estimated_bytes_saved }
+        expect_raises(OverflowError, "Arithmetic overflow") { entry.estimated_bytes_saved }
       end
     end
   end
@@ -188,7 +214,7 @@ describe Crystal::TypeWorklist::Entry do
       it "propagates a closed stream" do
         output = IO::Memory.new
         output.close
-        expect_raises(IO::Error) { worklist_entry.print_to(output) }
+        expect_raises(IO::Error, "Closed stream") { worklist_entry.print_to(output) }
       end
     end
   end
