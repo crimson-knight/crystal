@@ -309,9 +309,19 @@ class Crystal::Doc::Generator
   def doc(obj : Type | Method | Macro | Constant)
     doc = obj.doc.try &.strip.lchop(":showdoc:").strip
 
-    return if !doc && !has_doc_annotations?(obj)
+    descriptions = obj.as?(Method).try(&.bounds)
+    return if !doc && !descriptions && !has_doc_annotations?(obj)
 
-    doc obj, doc || ""
+    rendered = doc obj, doc || ""
+    return rendered unless descriptions
+
+    String.build do |io|
+      io << rendered << "<p><strong>Bounds</strong></p><ul>"
+      descriptions.each do |field, description|
+        io << "<li><code>" << HTML.escape(field) << "</code> " << HTML.escape(description) << "</li>"
+      end
+      io << "</ul>"
+    end
   end
 
   def has_doc_annotations?(obj)

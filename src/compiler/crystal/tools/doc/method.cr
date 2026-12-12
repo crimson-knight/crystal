@@ -346,9 +346,34 @@ class Crystal::Doc::Method
     !@def.args.empty? || @def.double_splat || @def.block_arg || @def.block_arity
   end
 
+  # A plain-text version is also available in the JSON docs.
+  def bounds : Hash(String, String)?
+    program = @generator.program
+    return unless @def.annotation(program.bounds_annotation)
+
+    descriptions = {} of String => String
+    BoundsAnnotation.from(@def, program).each do |field, bound|
+      descriptions[field] = String.build do |io|
+        if minimum = bound.minimum
+          io << minimum << ".." << bound.maximum
+          io << (bound.element_type ? " items" : " characters") if bound.length?
+        elsif values = bound.list_of_values
+          io << "one of " << values.join(", ", &.inspect)
+        else
+          io << bound.value_type
+        end
+        io << (bound.nullable? ? " or nil" : " (non-nil)")
+      end
+    end
+    descriptions
+  end
+
   def to_json(builder : JSON::Builder)
     builder.object do
       builder.field "html_id", id
+      if descriptions = bounds
+        builder.field "bounds", descriptions
+      end
       builder.field "name", name
       builder.field "real_name", real_name if real_name
       builder.field "doc", doc unless doc.nil?

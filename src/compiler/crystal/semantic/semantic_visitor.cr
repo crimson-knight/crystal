@@ -549,9 +549,12 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
-  def process_annotations(annotations, &)
+  def process_annotations(annotations, *, on_method = false, &)
     annotations.try &.each do |ann|
       annotation_type = lookup_annotation(ann)
+      if !on_method && annotation_type == @program.bounds_annotation
+        ann.raise "@[Bounds] applies to methods. Name the parameters on the method annotation"
+      end
       validate_annotation(annotation_type, ann)
       yield annotation_type, ann
     end

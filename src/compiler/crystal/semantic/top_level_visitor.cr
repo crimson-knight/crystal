@@ -508,6 +508,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     replaced = target_type.add_def node
+    @program.list_of_bounded_methods << node if node.annotation(@program.bounds_annotation)
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -1302,7 +1303,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def process_def_annotations(node, annotations, &)
-    process_annotations(annotations) do |annotation_type, ann|
+    process_annotations(annotations, on_method: !node.is_a?(External)) do |annotation_type, ann|
       case annotation_type
       when @program.no_inline_annotation
         node.no_inline = true
