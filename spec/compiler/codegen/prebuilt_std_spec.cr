@@ -429,3 +429,81 @@ describe Crystal::TopLevelVisitor do
     end
   end
 end
+
+private def seed_std(input : String?) : String?
+  with_tempfile("std-receive.o", "std-receive.partition") do |object, record_path|
+    plan = StdBundle::Plan.new(nil, std_key)
+    plan.list_of_units << std_unit
+    if entry = plan.seed("utf8", input, object, record_path, IO::Memory.new)
+      record = Crystal::PartitionObjectRecord.read?(record_path) || fail "missing received record"
+      record.describes?(input, object).should be_true
+      record.list_of_exports.should eq(entry.list_of_exports)
+      return File.read(object)
+    end
+    File.exists?(object).should be_false
+    File.exists?(record_path).should be_false
+    return nil
+  end
+end
+
+describe Crystal::PrebuiltStd::Plan do
+  describe "#seed" do
+    it "publishes matching bytes and a local partition record" do
+      seed_std(std_unit.bitcode_hash).should eq("object")
+    end
+
+    context "at the boundary" do
+      it "matches all 64 digits of the input hash" do
+        seed_std("4" * 64).should eq("object")
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the local cache empty for a one-digit change or a missing hash" do
+        seed_std("4" * 63 + "5").should be_nil
+        seed_std(nil).should be_nil
+      end
+    end
+  end
+end
+
+{% skip_file unless flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+
+private def std_generated_labels(label : String, source : String) : Array(String)
+  with_tempfile(label) do |directory|
+    Dir.mkdir_p(directory)
+    filename = File.join(directory, "app.cr")
+    File.write(filename, source)
+    compiler = Crystal::Compiler.new
+    compiler.release!
+    compiler.std_units = true
+    compiler.release_units = 4
+    compiler.release_partition_workers = 2
+    compiler.n_threads = 2
+    result = compiler.compile(Crystal::Compiler::Source.new(filename, source), File.join(directory, "run"))
+    analysis = result.program.std_dependencies || fail "missing dependency tracker"
+    plan = StdBundle::Plan.new(nil, std_key)
+    analysis.select_units(plan, IO::Memory.new)
+    return plan.list_of_labels
+  end
+end
+
+describe Crystal::CodeGenVisitor do
+  describe "#codegen_fun" do
+    it "collects dependencies for real standard library functions" do
+      std_generated_labels("std-both", "require \"digest/sha1\"\nputs Crystal::Mica::Core::UTF8.first_invalid_offset(ARGV[0].to_slice)\nputs Digest::SHA1.hexdigest(ARGV[0])").should eq(["utf8", "sha1"])
+    end
+
+    context "at the boundary" do
+      it "marks the validator on a program with a separate user module" do
+        std_generated_labels("std-ordinary", "module UTF8; end\nputs Crystal::Mica::Core::UTF8.first_invalid_offset(ARGV[0].to_slice)").should contain("utf8")
+      end
+    end
+
+    context "just past the boundary" do
+      it "withdraws the validator when its actual owner is reopened" do
+        std_generated_labels("std-changed", "module Crystal::Mica::Core::UTF8; end\nputs Crystal::Mica::Core::UTF8.first_invalid_offset(ARGV[0].to_slice)").should_not contain("utf8")
+      end
+    end
+  end
+end

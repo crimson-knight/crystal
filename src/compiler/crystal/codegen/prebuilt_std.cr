@@ -15,7 +15,9 @@ module Crystal
     UNITS  = {"utf8", "sha1"}
 
     record Key, compiler_commit : String, compiler_sha256 : String,
-      target_triple : String, flags_sha256 : String, llvm_version : String do
+      target_triple : String, flags_sha256 : String, llvm_version : String
+
+    struct Key
       include JSON::Serializable
       include JSON::Serializable::Strict
 
@@ -31,7 +33,9 @@ module Crystal
     # The LLVM names in the partition record are byte strings. Preserve
     # them even when an identifier does not round-trip through UTF-8.
     record Unit, label : String, bitcode_hash : String, sha256 : String,
-      payload : String, references : Array(String), exports : Array(String) do
+      payload : String, references : Array(String), exports : Array(String)
+
+    struct Unit
       include JSON::Serializable
       include JSON::Serializable::Strict
 
@@ -58,7 +62,9 @@ module Crystal
       end
     end
 
-    record Manifest, format_version : Int32, key : Key, list_of_units : Array(Unit) do
+    record Manifest, format_version : Int32, key : Key, list_of_units : Array(Unit)
+
+    struct Manifest
       include JSON::Serializable
       include JSON::Serializable::Strict
 
@@ -120,6 +126,27 @@ module Crystal
         end
       rescue ex : Refusal | IO::Error
         errors.puts "prebuilt std: #{ex.message}, rebuilding"
+      end
+
+      # Seeds only an object whose freshly generated input already matches.
+      # The ordinary partition reader and final export comparison retain
+      # authority over what reaches the link.
+      def seed(label : String, input : String?, object_path : String, record_path : String, errors : IO) : Unit?
+        return unless entry = @list_of_units.find { |unit| unit.label == label }
+        if input != entry.bitcode_hash
+          errors.puts "prebuilt std: #{label} bitcode changed, rebuilding"
+          return
+        end
+        temporary = "#{object_path}.#{Random::Secure.hex(12)}.tmp"
+        begin
+          File.write(temporary, entry.object_bytes)
+          File.delete?(record_path)
+          File.rename(temporary, object_path)
+          PartitionObjectRecord.write(record_path, entry.bitcode_hash, entry.list_of_references, entry.list_of_exports, object_path)
+          entry
+        ensure
+          File.delete?(temporary)
+        end
       end
 
       def export(list_of_entries : Array(Unit), errors : IO) : Nil

@@ -4516,6 +4516,7 @@ module Crystal
           {% if flag?(:without_mt) %}
             list_of_partitions.each do |partition|
               partition.load(load_input.call(partition.index), hashes: !compiler.straight_through?)
+              partition.seed_std(compiler, @part_count) if compiler.std_plan
               prepare_partition(partition)
               if spills_optimized
                 partition.spill_to_file
@@ -4547,6 +4548,7 @@ module Crystal
                 wave1_slots.receive
                 begin
                   partition.load(load_input.call(partition.index), hashes: !compiler.straight_through?)
+                  partition.seed_std(compiler, @part_count) if compiler.std_plan
                   prepare_partition(partition)
                   partition.spill_to_file if spills_optimized
                 rescue ex
@@ -4600,6 +4602,14 @@ module Crystal
           raise failure
         end
         @compiled_partitions = true
+        list_of_partitions.each do |partition|
+          next unless entry = partition.std_entry
+          if partition.reused?
+            compiler.stderr.puts "prebuilt std: kept #{entry.label} #{File.basename(partition.object_name)} #{entry.sha256}"
+          else
+            compiler.stderr.puts "prebuilt std: #{entry.label} exports changed, rebuilt"
+          end
+        end
         if (plan = compiler.std_plan) && plan.export_directory
           list_of_entries = [] of PrebuiltStd::Unit
           PrebuiltStd::UNITS.each_with_index do |label, offset|
@@ -4649,18 +4659,6 @@ module Crystal
       # ones its optimized module would use. A straight-through build reads
       # no record.
       private def prepare_partition(partition : ReleasePartition) : Nil
-        if (plan = compiler.std_plan) && partition.index >= @part_count - 2
-          label = PrebuiltStd::UNITS[partition.index - (@part_count - 2)]
-          if entry = plan.list_of_units.find { |unit| unit.label == label }
-            if entry.bitcode_hash == partition.bitcode_hash
-              partition.std_entry = entry
-              partition.list_of_referenced_names = entry.list_of_references
-              partition.list_of_recorded_promotion_names = partition.llvm_mod.list_of_recorded_promotion_names
-              return
-            end
-            compiler.stderr.puts "prebuilt std: #{label} bitcode changed, rebuilding"
-          end
-        end
         unless compiler.straight_through?
           if record = PartitionObjectRecord.read?(partition.record_name)
             if record.describes?(partition.bitcode_hash, partition.object_name)
@@ -4696,18 +4694,6 @@ module Crystal
                             recorded_promotions.select { |name| names_the_others_use.includes?(name) }
                           end
 
-        if entry = partition.std_entry
-          if list_of_exports && entry.list_of_exports == list_of_exports
-            # Publish only after the same export check as an ordinary local hit.
-            File.delete?(partition.record_name)
-            File.write(partition.object_name, entry.object_bytes)
-            PartitionObjectRecord.write(partition.record_name, entry.bitcode_hash, entry.list_of_references, list_of_exports, partition.object_name)
-            partition.reused = true
-            compiler.stderr.puts "prebuilt std: kept #{entry.label} #{File.basename(partition.object_name)} #{entry.sha256}"
-            return
-          end
-          compiler.stderr.puts "prebuilt std: #{entry.label} exports changed, rebuilding"
-        end
         if (record = partition.reusable_record) && record.list_of_exports == list_of_exports
           partition.reused = true
           partition.cleanup_spill_file
@@ -4749,7 +4735,16 @@ module Crystal
         # The record of an earlier build of this partition from the same
         # bitcode, whose object may be kept.
         property reusable_record : PartitionObjectRecord?
-        property std_entry : PrebuiltStd::Unit?
+        getter std_entry : PrebuiltStd::Unit?
+
+        # Receives a verified object with its ordinary partition record.
+        def seed_std(compiler : Compiler, part_count : Int32) : Nil
+          return unless plan = compiler.std_plan
+          return if @index < part_count - 2
+          label = PrebuiltStd::UNITS[@index - (part_count - 2)]
+          @std_entry = plan.seed(label, @bitcode_hash, @object_name, @record_name, compiler.stderr)
+        end
+
         # The declarations the optimized partition uses.
         property list_of_referenced_names : Array(String)?
         # The definitions promoted for this partition when it was split.
