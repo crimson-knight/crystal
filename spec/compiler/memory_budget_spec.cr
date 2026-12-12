@@ -14,6 +14,17 @@ end
 private GIBIBYTE = 1024_i64 ** 3
 private PHYSICAL = 16_i64 * GIBIBYTE
 
+# Reopen the same method a downstream compiler replaces. The override is
+# scoped to each example by with_env and exists only in the spec binary.
+struct Crystal::MemoryBudget
+  def self.default_ceiling_target_bytes : UInt64
+    if bytes = ENV["CRYSTAL_SPEC_CEILING_TARGET"]?
+      return bytes.to_u64
+    end
+    previous_def
+  end
+end
+
 describe Crystal::MemoryBudget do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -235,6 +246,51 @@ describe Crystal::MemoryBudget do
         resolved = Crystal::MemoryBudget.for_command(nil, PHYSICAL, limit, ceiling: larger)
         resolved.should_not eq(larger)
         resolved.should eq(limit)
+      end
+    end
+  end
+
+  describe ".default_ceiling_target_bytes" do
+    it "uses the replacement for scheduling and the allocation floor, while the flag wins" do
+      Crystal::MemoryBudget.default_ceiling_target_bytes.should eq(4_000_000_000_u64)
+      with_env(CRYSTAL_SPEC_CEILING_TARGET: "6000000000") do
+        budget = Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil)
+        budget.bytes.should eq(6_000_000_000_i64)
+        Crystal::MemoryBudget.default_ceiling_bytes(PHYSICAL, nil).should eq(budget.bytes)
+        Crystal::MemoryBudget.default_ceiling(4_i64 * GIBIBYTE, nil).bytes.should eq(3_i64 * GIBIBYTE)
+        compiler = Crystal::Compiler.new
+        budget.apply(compiler, explicit: false)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+        Crystal::MemoryBudget.new(budget.bytes - 1).apply(compiler, explicit: false)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+        compiler.resident_ir_megabytes.should eq(178)
+
+        {"3G", "8G", "none"}.each do |size|
+          flag = Crystal::MemoryBudget.parse_ceiling(size)
+          Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: flag).should eq(flag)
+        end
+      end
+      Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil).bytes.should eq(4_000_000_000_i64)
+    end
+
+    context "at the boundary" do
+      it "accepts the largest finite target with no RAM reading" do
+        largest = Crystal::MemoryBudget::UNLIMITED_BYTES - 1
+        with_env(CRYSTAL_SPEC_CEILING_TARGET: largest.to_s) do
+          Crystal::MemoryBudget.default_ceiling(nil, nil).bytes.should eq(largest)
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "reserves the unlimited value for the explicit flag" do
+        with_env(CRYSTAL_SPEC_CEILING_TARGET: Crystal::MemoryBudget::UNLIMITED_BYTES.to_s) do
+          expect_raises(Crystal::Error, "Default memory ceiling must be below") do
+            Crystal::MemoryBudget.default_ceiling(nil, nil)
+          end
+          flag = Crystal::MemoryBudget.parse_ceiling("8G")
+          Crystal::MemoryBudget.for_command(nil, PHYSICAL, nil, ceiling: flag).should eq(flag)
+        end
       end
     end
   end

@@ -219,6 +219,7 @@ describe "Crystal::Command" do
       help = Process.capture_result(crystal, "build", "--help").should(be_success)
       help.output.should contain("--memory-ceiling SIZE")
       help.output.should contain("none to disable")
+      help.output.should contain("min(4000000000 bytes, 3/4 RAM)")
     end
 
     context "at the boundary" do
