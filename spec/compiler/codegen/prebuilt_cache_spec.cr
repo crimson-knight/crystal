@@ -105,6 +105,42 @@ describe Crystal::PrebuiltCache do
       end
     end
 
+    {% unless flag?(:win32) %}
+      it "resolves the actual parent through a symlink before processing dot-dot" do
+        with_release_prebuilt_cache do
+          Dir.mkdir("bundle/nested")
+          File.symlink("bundle/nested", "alias")
+          Crystal::PrebuiltCache.check_read_only_root("bundle", "local", "app", "sibling")
+          expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+            Crystal::PrebuiltCache.check_read_only_root("bundle", "local", "app", "alias/../new")
+          end
+          File.exists?("bundle/new").should be_false
+        end
+      end
+
+      it "refuses a filesystem root containing the output or the shipped cache" do
+        with_release_prebuilt_cache do
+          expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+            Crystal::PrebuiltCache.check_read_only_root("/", nil, "app", nil)
+          end
+          expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+            Crystal::PrebuiltCache.check_read_only_root("bundle", "/", "app", nil)
+          end
+        end
+      end
+
+      it "checks the physical parent of a new export against the output" do
+        with_release_prebuilt_cache do
+          Dir.mkdir("local/nested")
+          File.symlink("local/nested", "alias")
+          Crystal::PrebuiltCache.check_export_destination("alias/../other", "local/app")
+          expect_raises(Crystal::PrebuiltCache::Refusal, "destination is the build output") do
+            Crystal::PrebuiltCache.check_export_destination("alias/../app", "local/app")
+          end
+        end
+      end
+    {% end %}
+
     it "accepts a new export destination and refuses empty, existing, orphaned or output paths" do
       with_release_prebuilt_cache do
         Crystal::PrebuiltCache.check_export_destination("fresh", "app")
@@ -117,7 +153,7 @@ describe Crystal::PrebuiltCache do
             Crystal::PrebuiltCache.check_export_destination(path, "app")
           end
         end
-        {"missing/fresh", "local/bc_flags.o3/fresh"}.each do |path|
+        {"missing/fresh", "local/bc_flags.o3/fresh", "missing/../fresh"}.each do |path|
           expect_raises(Crystal::PrebuiltCache::Refusal, "destination parent is not a directory") do
             Crystal::PrebuiltCache.check_export_destination(path, "app")
           end

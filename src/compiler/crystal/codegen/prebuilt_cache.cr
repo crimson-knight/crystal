@@ -157,7 +157,9 @@ module Crystal
 
     # Resolves the existing parent of a future output through symlinks.
     private def self.resolve_path(path : String) : String
-      current = File.expand_path(path)
+      # Resolve existing components first. Expanding "link/.." lexically
+      # would discard the link before the filesystem can follow it.
+      current = path
       suffix = [] of String
       until File.exists?(current, follow_symlinks: false)
         parent = File.dirname(current)
@@ -167,7 +169,11 @@ module Crystal
       end
       resolved = File.realpath(current)
       suffix.reverse_each { |part| resolved = File.join(resolved, part) }
-      resolved
+      File.expand_path(resolved)
+    end
+
+    protected def self.inside?(path : String, root : String) : Bool
+      path == root || path.starts_with?(root.ends_with?('/') ? root : "#{root}/")
     end
 
     # Checks writable locations before the cache manager creates a directory
@@ -175,10 +181,12 @@ module Crystal
     def self.check_read_only_root(source : String, local : String?, output : String, export : String?) : Nil
       return unless Dir.exists?(source)
       root = File.realpath(source)
-      [local, output, export].compact.each do |path|
+      # CacheDir and the linker expand their paths. Export uses the path
+      # as supplied to the filesystem. Check both spellings of the output.
+      writable_cache = local ? File.expand_path(local) : nil
+      [writable_cache, output, File.expand_path(output), export].compact.each do |path|
         destination = resolve_path(path)
-        if root == destination || destination.starts_with?("#{root}/") ||
-           (path == local && root.starts_with?("#{destination}/"))
+        if inside?(destination, root) || (path == writable_cache && inside?(root, destination))
           raise Refusal.new("prebuilt cache overlaps a writable build path")
         end
       end
@@ -191,9 +199,12 @@ module Crystal
     def self.check_export_destination(destination : String, output : String) : Nil
       raise Refusal.new("empty destination") if destination.empty?
       raise Refusal.new("destination already exists") if File.exists?(destination, follow_symlinks: false)
-      parent = File.dirname(File.expand_path(destination))
+      parent = File.dirname(destination)
       raise Refusal.new("destination parent is not a directory: #{parent}") unless Dir.exists?(parent)
-      raise Refusal.new("destination is the build output") if resolve_path(destination) == resolve_path(output)
+      target = resolve_path(destination)
+      if target == resolve_path(output) || target == resolve_path(File.expand_path(output))
+        raise Refusal.new("destination is the build output")
+      end
     end
 
     # Hashes one regular file, rejecting symlinks and replacements.
@@ -382,7 +393,7 @@ module Crystal
       raise Refusal.new("invalid local cache") unless recipient.directory?
       raise Refusal.new("local cache already populated") unless Dir.empty?(destination)
       raise Refusal.new("invalid cache directory") unless File.info(source, follow_symlinks: false).directory?
-      if File.realpath(destination).starts_with?("#{File.realpath(source)}/")
+      if PrebuiltCache.inside?(File.realpath(destination), File.realpath(source))
         raise Refusal.new("overlapping cache directories")
       end
 
