@@ -383,6 +383,35 @@ describe Crystal::DWARF::Backtraces do
       trunc_bt.debug_info = write_dwarf4_cu(trunc_io.to_slice)
       expect_raises(IO::EOFError, "End of file reached") { trunc_bt.build_caches }
     end
+
+    it "clears cached function names when rebuilt with an empty compilation unit" do
+      abbrev_io = IO::Memory.new
+      write_abbrev_entry(abbrev_io, 1_u32, Crystal::DWARF::DW_TAG_subprogram.to_u32, false, [
+        {Crystal::DWARF::DW_AT_low_pc.to_u32, Crystal::DWARF::DW_FORM_addr},
+        {Crystal::DWARF::DW_AT_high_pc.to_u32, Crystal::DWARF::DW_FORM_data1},
+        {Crystal::DWARF::DW_AT_name.to_u32, Crystal::DWARF::DW_FORM_string},
+      ])
+      write_uleb128(abbrev_io, 0_u32)
+
+      populated_body = IO::Memory.new
+      write_uleb128(populated_body, 1_u32)
+      write_addr(populated_body, LibC::SizeT.new(0x6000))
+      populated_body.write_byte(0x20_u8)
+      populated_body.write("first_fn\0".to_slice)
+
+      backtraces = Crystal::DWARF::Backtraces.new
+      backtraces.debug_abbrev = abbrev_io.to_slice
+      backtraces.debug_info = write_dwarf4_cu(populated_body.to_slice)
+      backtraces.build_caches
+      backtraces.lookup_function_name(0x6000).should eq("first_fn".to_slice)
+
+      # Rebuild on the same Backtraces instance with a valid CU containing zero eligible subprograms.
+      empty_body = IO::Memory.new
+      write_uleb128(empty_body, 0_u32)
+      backtraces.debug_info = write_dwarf4_cu(empty_body.to_slice)
+      backtraces.build_caches
+      backtraces.lookup_function_name(0x6000).should be_nil
+    end
   end
 
   describe "Crystal::DWARF::Info#read_uint64_attribute" do
@@ -465,6 +494,49 @@ describe Crystal::DWARF::Backtraces do
       indirect_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
       expect_raises(IO::EOFError, "End of file reached") do
         indirect_info.skip_attribute_value(Crystal::DWARF::DW_FORM_implicit_const, indirect: true)
+      end
+    end
+  end
+
+  describe "Crystal::DWARF::Info#read_attribute_value" do
+    it "reads direct and indirect DW_FORM_implicit_const values as Int64 and preserves stream alignment" do
+      stream = IO::Memory.new
+      # Indirect implicit_const = Int32::MAX + 1 (2_147_483_648)
+      write_uleb128(stream, Crystal::DWARF::DW_FORM_implicit_const)
+      stream.write(Bytes[0x80, 0x80, 0x80, 0x80, 0x08])
+      # Indirect implicit_const = Int64::MAX
+      write_uleb128(stream, Crystal::DWARF::DW_FORM_implicit_const)
+      stream.write(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00])
+      # Indirect implicit_const = Int64::MIN
+      write_uleb128(stream, Crystal::DWARF::DW_FORM_implicit_const)
+      stream.write(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f])
+      # Following attribute to verify exact cursor alignment
+      stream.write_byte(0xab_u8)
+
+      info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, stream.to_slice, 5_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      # Direct DW_FORM_implicit_const returns implicit_const_value without advancing reader
+      info.read_attribute_value(Crystal::DWARF::DW_FORM_implicit_const, -7).should eq(-7)
+      info.read_attribute_value(Crystal::DWARF::DW_FORM_indirect, 0).should eq(Int32::MAX.to_i64 + 1_i64)
+      info.read_attribute_value(Crystal::DWARF::DW_FORM_indirect, 0).should eq(Int64::MAX)
+      info.read_attribute_value(Crystal::DWARF::DW_FORM_indirect, 0).should eq(Int64::MIN)
+      info.read_attribute_value(Crystal::DWARF::DW_FORM_data1, 0).should eq(0xab_u8)
+
+      # Overflow: 11-byte overlong SLEB128 (one byte too long)
+      overlong = IO::Memory.new
+      write_uleb128(overlong, Crystal::DWARF::DW_FORM_implicit_const)
+      overlong.write(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+      overlong_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, overlong.to_slice, 5_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(OverflowError, "SLEB128 value overflows Int64") do
+        overlong_info.read_attribute_value(Crystal::DWARF::DW_FORM_indirect, 0)
+      end
+
+      # Truncated payload
+      trunc = IO::Memory.new
+      write_uleb128(trunc, Crystal::DWARF::DW_FORM_implicit_const)
+      trunc.write_byte(0x80_u8)
+      trunc_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, trunc.to_slice, 5_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") do
+        trunc_info.read_attribute_value(Crystal::DWARF::DW_FORM_indirect, 0)
       end
     end
   end

@@ -143,6 +143,35 @@ struct Crystal::DWARF::Reader
     result
   end
 
+  # Reads a signed LEB128 integer into an `Int64`, raising `OverflowError`
+  # if the encoded value exceeds the `Int64` range or uses more than 10 bytes.
+  def read_sleb128_i64 : Int64
+    result = 0_u64
+    shift = 0
+    byte = 0_u8
+
+    while true
+      byte = read_u8
+      payload = byte & 0x7f_u8
+      if shift == 63
+        if byte.bit(7) != 0 || (payload != 0x00_u8 && payload != 0x7f_u8)
+          raise OverflowError.new("SLEB128 value overflows Int64")
+        end
+        result |= (payload & 0x01_u8).to_u64 << 63
+        return result.to_i64!
+      end
+      result |= payload.to_u64 << shift
+      shift += 7
+      break if byte.bit(7) == 0
+    end
+
+    if shift < 64 && byte.bit(6) == 1
+      result |= (~0_u64) << shift
+    end
+
+    result.to_i64!
+  end
+
   def read(slice : Bytes) : Nil
     bytes_count = slice.size
     pos = @pos

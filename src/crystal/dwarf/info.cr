@@ -1,6 +1,6 @@
 module Crystal::DWARF
   struct Info
-    alias Value = Bool | UInt8 | UInt16 | Int32 | UInt32 | UInt64 | UInt128 | Slice(UInt8)
+    alias Value = Bool | UInt8 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | UInt128 | Slice(UInt8)
 
     getter debug_abbrev_offset : UInt64
     getter address_size : UInt8
@@ -62,7 +62,7 @@ module Crystal::DWARF
       when DW_FORM_flag_present
         true
       when DW_FORM_implicit_const
-        indirect ? @reader.read_sleb128 : implicit_const_value
+        indirect ? @reader.read_sleb128_i64 : implicit_const_value
       when DW_FORM_indirect
         read_attribute_value(@reader.read_uleb128, implicit_const_value, indirect: true)
       when DW_FORM_line_strp, DW_FORM_ref_addr, DW_FORM_sec_offset, DW_FORM_strp, DW_FORM_strp_sup, DW_FORM_GNU_ref_alt, DW_FORM_GNU_strp_alt
@@ -166,7 +166,7 @@ module Crystal::DWARF
       when DW_FORM_flag_present
         # nothing
       when DW_FORM_implicit_const
-        @reader.read_sleb128 if indirect
+        @reader.read_sleb128_i64 if indirect
       when DW_FORM_indirect
         skip_attribute_value(@reader.read_uleb128, indirect: true)
       when DW_FORM_line_strp, DW_FORM_ref_addr, DW_FORM_sec_offset, DW_FORM_strp, DW_FORM_strp_sup, DW_FORM_GNU_ref_alt, DW_FORM_GNU_strp_alt

@@ -65,6 +65,7 @@ module Crystal
       end
 
       private def preload_function_names : Nil
+        @function_names = Slice({LibC::SizeT, LibC::SizeT, UInt8*}).empty
         return unless debug_info = @debug_info
 
         # index to each individual abbreviation at an abbrev offset, so we don't
