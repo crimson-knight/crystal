@@ -18,11 +18,19 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #if LLVM_VERSION_MAJOR >= 17
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/TargetParser/Triple.h>
 #else
 #include <llvm/ADT/Triple.h>
 #endif
 #include <llvm-c/TargetMachine.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 using namespace llvm;
 
@@ -216,6 +224,7 @@ unsigned LLVMExtEstimatedOptimizedSize(const Function &function) {
 // A module split into parts by `LLVMExtPlanModulePartitions`: its bitcode,
 // written once after the promotion, and for each part what it keeps of it.
 struct PartitionPlan {
+  unsigned regular_parts = 0;
   // A function's or variable's role in a part.
   enum Role : uint8_t {
     // Defined in another part, and declared here if this part uses it.
@@ -851,8 +860,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
     return nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
-
-  SmallPtrSet<const GlobalObject *, 16> aliased_objects;
+  std::unique_ptr<PartitionPlan> plan(new PartitionPlan());
+  {
+    SmallPtrSet<const GlobalObject *, 16> aliased_objects;
   for (const GlobalAlias &alias : module.aliases())
     if (const GlobalObject *object = alias.getAliaseeObject())
       aliased_objects.insert(object);
@@ -873,6 +883,24 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   unsigned function_count = list_of_functions.size();
   if (function_count == 0)
     return nullptr;
+
+  // Only definitions marked by the front end can enter either extra slot.
+  // A project's choice of symbol names cannot claim one.
+  const bool std_units = parts >= 4 && module.getModuleFlag("crystal.std.units");
+  const unsigned regular_parts = std_units ? parts - 2 : parts;
+  plan->regular_parts = regular_parts;
+  std::vector<unsigned> std_home;
+  if (std_units) {
+    std_home.resize(function_count, 0);
+    for (unsigned i = 0; i < function_count; ++i) {
+      Function &function = *list_of_functions[i];
+      auto marker = function.getFnAttribute("crystal.std.unit");
+      if (!marker.isValid() || !can_move(function))
+        continue;
+      std_home[i] = marker.getValueAsString() == "utf8" ? parts - 2 : parts - 1;
+      function.removeFnAttr("crystal.std.unit");
+    }
+  }
 
   // Clusters, as a union-find forest over the function numbers. A root's
   // weight is its cluster's instruction count; a pinned cluster holds a
@@ -935,6 +963,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
       }
       if (!called_from_one_cluster || callers_root == no_cluster)
         continue;
+      if (std_units && std_home[own_root] != std_home[callers_root])
+        continue;
       if (!pinned[callers_root] &&
           weight[own_root] + weight[callers_root] > cluster_instruction_limit)
         continue;
@@ -952,6 +982,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   uint64_t total_instructions = 0;
   for (unsigned number = 0; number < function_count; ++number)
     if (root_of(number) == number) {
+      if (std_units && std_home[number])
+        continue;
       total_instructions += weight[number];
       if (!pinned[number]) {
         list_of_roots.push_back(number);
@@ -969,7 +1001,7 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   uint64_t position = pinned_instructions;
   for (unsigned root : list_of_roots) {
     uint64_t middle = position + weight[root] / 2;
-    part_of_root[root] = std::min<uint64_t>(middle * parts / total_instructions, parts - 1);
+    part_of_root[root] = std::min<uint64_t>(middle * regular_parts / total_instructions, regular_parts - 1);
     position += weight[root];
   }
 
@@ -977,6 +1009,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   std::vector<SmallVector<Function *, 0>> members_of_part(parts);
   for (unsigned number = 0; number < function_count; ++number) {
     unsigned part = part_of_root[root_of(number)];
+    if (std_units && std_home[number])
+      part = std_home[number];
     home_of_value[list_of_functions[number]] = part;
     members_of_part[part].push_back(list_of_functions[number]);
   }
@@ -1151,7 +1185,9 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   for (unsigned part = 0; part < parts; ++part) {
     auto &imports = imports_of_part[part];
     SmallVector<Function *, 256> level(members_of_part[part].begin(), members_of_part[part].end());
-    for (unsigned depth = 0; depth <= import_depth && !level.empty(); ++depth) {
+    // Keep the unit boundary explicit. A standard library object must
+    // never take an inlined body from an untracked application function.
+    for (unsigned depth = 0; part < regular_parts && depth <= import_depth && !level.empty(); ++depth) {
       SmallVector<Function *, 256> next_level;
       for (Function *caller : level)
         for (BasicBlock &block : *caller)
@@ -1276,48 +1312,58 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
     if (crosses_parts(ifunc))
       promote(ifunc);
 
-  // What each part keeps of the promoted module: by position in the
-  // module's lists of functions and variables, which its bitcode keeps.
-  auto *plan = new PartitionPlan();
-  plan->list_of_function_roles.assign(parts, std::vector<uint8_t>());
-  plan->list_of_variable_roles.assign(parts, std::vector<uint8_t>());
-  plan->list_of_promotion_names.assign(parts, std::vector<std::string>());
-  for (unsigned part = 0; part < parts; ++part) {
-    auto &function_roles = plan->list_of_function_roles[part];
-    function_roles.reserve(module.size());
-    for (Function &function : module) {
-      uint8_t role = PartitionPlan::Drop;
-      if (!function.isDeclaration()) {
-        if (home_of(&function) == part)
-          role = PartitionPlan::Home;
-        else if (local_imports_of_part[part].contains(&function))
-          role = PartitionPlan::ImportLocally;
-        else if (imports_of_part[part].contains(&function))
-          role = PartitionPlan::Import;
+    // What each part keeps of the promoted module: by position in the
+    // module's lists of functions and variables, which its bitcode keeps.
+    plan->list_of_function_roles.assign(parts, std::vector<uint8_t>());
+    plan->list_of_variable_roles.assign(parts, std::vector<uint8_t>());
+    plan->list_of_promotion_names.assign(parts, std::vector<std::string>());
+    for (unsigned part = 0; part < parts; ++part) {
+      auto &function_roles = plan->list_of_function_roles[part];
+      function_roles.reserve(module.size());
+      for (Function &function : module) {
+        uint8_t role = PartitionPlan::Drop;
+        if (!function.isDeclaration()) {
+          if (home_of(&function) == part)
+            role = PartitionPlan::Home;
+          else if (local_imports_of_part[part].contains(&function))
+            role = PartitionPlan::ImportLocally;
+          else if (imports_of_part[part].contains(&function))
+            role = PartitionPlan::Import;
+        }
+        function_roles.push_back(role);
       }
-      function_roles.push_back(role);
-    }
-    auto &variable_roles = plan->list_of_variable_roles[part];
-    variable_roles.reserve(module.global_size());
-    for (GlobalVariable &variable : module.globals()) {
-      uint8_t role = PartitionPlan::Drop;
-      if (!variable.isDeclaration()) {
-        if (home_of(&variable) == part)
-          role = PartitionPlan::Home;
-        else if (imported_constants_of_part[part].contains(&variable))
-          role = PartitionPlan::Import;
+      auto &variable_roles = plan->list_of_variable_roles[part];
+      variable_roles.reserve(module.global_size());
+      for (GlobalVariable &variable : module.globals()) {
+        uint8_t role = PartitionPlan::Drop;
+        if (!variable.isDeclaration()) {
+          if (home_of(&variable) == part)
+            role = PartitionPlan::Home;
+          else if (imported_constants_of_part[part].contains(&variable))
+            role = PartitionPlan::Import;
+        }
+        variable_roles.push_back(role);
       }
-      variable_roles.push_back(role);
+      for (GlobalValue *value : promotions_of_part[part])
+        plan->list_of_promotion_names[part].push_back(value->getName().str());
     }
-    for (GlobalValue *value : promotions_of_part[part])
-      plan->list_of_promotion_names[part].push_back(value->getName().str());
   }
+#if defined(__APPLE__)
+  malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+  malloc_trim(0);
+#endif
 
-  // The module is written once; each part reads only its own functions'
-  // bodies from it (see `LLVMExtPartitionPlanPartBitcode`).
-  raw_svector_ostream stream(plan->bitcode);
-  WriteBitcodeToFile(module, stream);
-  return reinterpret_cast<LLVMExtPartitionPlanRef>(plan);
+  // The module is written once directly into `plan->bitcode` (avoiding the
+  // duplicate SmallVector buffer inside `WriteBitcodeToFile`); each part reads
+  // only its own functions' bodies from it (see `LLVMExtPartitionPlanPartBitcode`).
+  {
+    BitcodeWriter writer(plan->bitcode);
+    writer.writeModule(module);
+    writer.writeSymtab();
+    writer.writeStrtab();
+  }
+  return reinterpret_cast<LLVMExtPartitionPlanRef>(plan.release());
 #else
   return nullptr;
 #endif
@@ -1440,6 +1486,18 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
     }
   }
 
+  // Dropping a global initializer can leave an unused ConstantExpr in
+  // the context. Its operands still see a use (for example every string
+  // in a different part's type table). Remove only dead constant users
+  // before testing use_empty. Live data and type IDs stay in the hash.
+  if (index >= plan.regular_parts) {
+    for (Function &function : module)
+      if (function.isDeclaration())
+        function.removeDeadConstantUsers();
+    for (GlobalVariable &variable : module.globals())
+      if (variable.isDeclaration())
+        variable.removeDeadConstantUsers();
+  }
   for (Function &function : make_early_inc_range(module))
     if (function.isDeclaration() && function.use_empty())
       function.eraseFromParent();
@@ -1448,14 +1506,47 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
       variable.eraseFromParent();
 
   SmallVector<GlobalValue *, 0> list_of_promotions;
+  if (index >= plan.regular_parts)
+    LLVMExtSortModuleByName(wrap(&module));
   for (const std::string &name : plan.list_of_promotion_names[index])
     if (GlobalValue *value = module.getNamedValue(name))
       list_of_promotions.push_back(value);
+  if (index >= plan.regular_parts)
+    llvm::sort(list_of_promotions, [](const GlobalValue *a, const GlobalValue *b) {
+      return a->getName() < b->getName();
+    });
   LLVMExtRecordPromotions(module, list_of_promotions);
 
+  // On AArch64 the parent program and an intervening bitcode handoff
+  // can change the encoding of otherwise identical IR. Give only the
+  // isolated units a context populated from their own live IR. The exact
+  // resulting buffer goes to both the cache key and the optimizer.
+  std::unique_ptr<LLVMContext> isolated_context;
+  std::unique_ptr<Module> isolated;
+  if (index >= plan.regular_parts) {
+    const Triple target(module.getTargetTriple());
+    if (target.isAArch64()) {
+      std::string ir;
+      raw_string_ostream stream(ir);
+      module.print(stream, nullptr);
+      stream.flush();
+      SMDiagnostic diagnostic;
+      isolated_context = std::make_unique<LLVMContext>();
+      isolated = parseAssemblyString(ir, diagnostic, *isolated_context);
+      if (!isolated)
+        return fail(createStringError(inconvertibleErrorCode(),
+                                      "could not read isolated standard library IR: %s",
+                                      diagnostic.getMessage().str().c_str()));
+    }
+  }
+
   SmallString<0> bitcode;
-  raw_svector_ostream stream(bitcode);
-  WriteBitcodeToFile(module, stream);
+  {
+    BitcodeWriter writer(bitcode);
+    writer.writeModule(isolated ? *isolated : module);
+    writer.writeSymtab();
+    writer.writeStrtab();
+  }
   auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
                                                "crystal-release-partition");
   return wrap(buffer.release());
@@ -1561,6 +1652,100 @@ LLVMContextRef LLVMExtGetMDNodeContext(LLVMMetadataRef MD) {
   if (auto *node = dyn_cast_or_null<MDNode>(unwrap(MD)))
     return wrap(&node->getContext());
   return nullptr;
+}
+
+// Runs a function-level pass pipeline (`passes`, e.g.
+// `"lower-expect,simplifycfg,sroa<modify-cfg>,early-cse,mem2reg"`) on either
+// the `function_count` functions in `functions` (when `functions` is non-null)
+// or every defined function in `M`, clearing the `FunctionAnalysisManager`
+// every `batch_size` functions so cached `DominatorTree` / `AssumptionCache` /
+// `AAResults` analyses do not accumulate across tens of thousands of functions.
+//
+// Returns 1 on success, or 0 and sets `*error_message` (to be freed with
+// `LLVMDisposeMessage`) on failure.
+LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
+                                           LLVMValueRef *functions,
+                                           unsigned function_count,
+                                           const char *passes,
+                                           LLVMTargetMachineRef TM,
+                                           unsigned batch_size,
+                                           LLVMBool release_free_memory,
+                                           char **error_message) {
+  *error_message = nullptr;
+#if LLVM_VERSION_MAJOR >= 17
+  TargetMachine *target_machine = reinterpret_cast<TargetMachine *>(TM);
+  if (batch_size == 0) {
+    *error_message = strdup("batch_size must be at least 1, got 0");
+    return 0;
+  }
+
+  PassBuilder PB(target_machine);
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  FunctionPassManager FPM;
+  if (Error err = PB.parsePassPipeline(FPM, passes)) {
+    *error_message = strdup(toString(std::move(err)).c_str());
+    return 0;
+  }
+
+  auto flush_batch = [&]() {
+    FAM.clear();
+    LAM.clear();
+    if (release_free_memory) {
+#if defined(__APPLE__)
+      malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+      malloc_trim(0);
+#endif
+    }
+  };
+
+  unsigned processed_in_batch = 0;
+  if (functions != nullptr) {
+    for (unsigned idx = 0; idx < function_count; ++idx) {
+      auto *fn = dyn_cast_or_null<Function>(unwrap(functions[idx]));
+      if (!fn || fn->isDeclaration())
+        continue;
+      FPM.run(*fn, FAM);
+      if (++processed_in_batch >= batch_size) {
+        flush_batch();
+        processed_in_batch = 0;
+      }
+    }
+  } else {
+    Module &module = *unwrap(M);
+    for (Function &fn : module) {
+      if (fn.isDeclaration())
+        continue;
+      FPM.run(fn, FAM);
+      if (++processed_in_batch >= batch_size) {
+        flush_batch();
+        processed_in_batch = 0;
+      }
+    }
+  }
+  flush_batch();
+  return 1;
+#else
+  (void)M;
+  (void)functions;
+  (void)function_count;
+  (void)passes;
+  (void)TM;
+  (void)batch_size;
+  (void)release_free_memory;
+  *error_message = strdup("batched function passes need LLVM 17 or later");
+  return 0;
+#endif
 }
 
 } // extern "C"

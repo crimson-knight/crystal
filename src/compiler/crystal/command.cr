@@ -117,6 +117,7 @@ class Crystal::Command
   private getter options
   @compiler : Compiler?
   @memory_budget : MemoryBudget?
+  @memory_ceiling : MemoryBudget?
 
   def initialize(@options : Array(String), @codegen_worker_executable : String? = nil)
     @original_options = @options.dup
@@ -140,7 +141,7 @@ class Crystal::Command
         InferReuse::Client.run(options.dup)
       end
       options.shift
-      build
+      build(ENV)
       report_warnings
       exit 1 if warnings_fail_on_exit?
     when "play".starts_with?(command)
@@ -324,8 +325,11 @@ class Crystal::Command
     Init.run(options)
   end
 
-  private def build
+  private def build(environment)
     config = create_compiler "build"
+    if config.compiler.std_units?
+      config.compiler.std_environment = Compiler::LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| environment[key]? }.to_a
+    end
     config.compiler.object_stage_handoff = @object_stage_handoff
     if handoff = InferReuse.handoff
       config.compiler.infer_reuse_handoff = handoff
@@ -703,6 +707,20 @@ class Crystal::Command
         opts.on("--release-units NUM", RELEASE_UNITS_HELP) do |release_units|
           compiler.release_units = release_units.to_i? || raise Error.new("Invalid release unit count: #{release_units}")
         end
+        opts.on("--std-units", "Reserve two standard library units in a clean partitioned release") do
+          compiler.std_units = true
+        end
+        opts.on("--export-prebuilt-std DIR", "Write standard library units to a new directory (implies --std-units)") do |directory|
+          compiler.std_units = true
+          compiler.std_export = directory
+        end
+        opts.on("--prebuilt-std DIR", "Try pinned standard library units (implies --std-units)") do |directory|
+          compiler.std_units = true
+          compiler.std_import = directory
+        end
+        opts.on("--prebuilt-std-sha256 HASH", "Trusted SHA256 of the standard library manifest") do |pin|
+          compiler.std_pin = pin
+        end
         opts.on("--no-release-islands", "With --no-release-partitions, optimize a release build emitted in parts as one whole module (by default the self-contained Mica and BigNum engines are optimized on a thread of their own)") do
           compiler.release_islands = false
         end
@@ -720,7 +738,10 @@ class Crystal::Command
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
           compiler.codegen_worker_memory_budget_bytes = megabyte_count * 1024 * 1024
         end
-        opts.on("--memory-budget SIZE", "Fit the compilation in about SIZE of memory, for example 4G or 4096M (also CRYSTAL_MEMORY_BUDGET): collect garbage more often near the budget, keep less LLVM IR in memory, share the budget among the object file workers, optimize fewer release partitions at a time; without it a container's memory limit is the budget") do |size|
+        opts.on("--memory-ceiling SIZE", "Set the whole-build target (256M minimum, 8G for 8 GiB, none to disable). Default: min(4 GB decimal, 3/4 RAM). System limits and memory budgets still apply.") do |size|
+          @memory_ceiling = MemoryBudget.parse_ceiling(size)
+        end
+        opts.on("--memory-budget SIZE", "Lower the effective memory ceiling to SIZE, for example 3G or 3072M (also CRYSTAL_MEMORY_BUDGET)") do |size|
           @memory_budget = MemoryBudget.parse(size)
         end
         opts.on("--no-object-stage-handoff", "Build object files and link from the compiler process that generated the code") do
@@ -816,11 +837,11 @@ class Crystal::Command
       end
     end
 
-    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET, or
-    # else the memory limit of the container or process, where one is set.
-    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) } || MemoryBudget.from_system_limit
-      memory_budget.apply(compiler)
-    end
+    # Resolve once after parsing so flag order cannot raise a lower budget.
+    requested_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) }
+    system_limit = MemoryBudget.from_system_limit
+    budget = MemoryBudget.for_command(requested_budget, system_limit: system_limit, ceiling: @memory_ceiling)
+    budget.apply(compiler, explicit: !@memory_ceiling.nil? || !requested_budget.nil? || !system_limit.nil?)
 
     apply_straight_through_setting(compiler, codegen: !no_codegen)
 
@@ -838,6 +859,17 @@ class Crystal::Command
 
     abort! "maximum number of threads cannot be lower than 1", :USAGE_ERROR if compiler.n_threads < 1
     abort! "number of release units cannot be lower than 1", :USAGE_ERROR if compiler.release_units < 1
+    if compiler.std_pin && !compiler.std_import
+      abort! "--prebuilt-std-sha256 requires --prebuilt-std", :USAGE_ERROR
+    end
+    if compiler.std_units?
+      unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !no_codegen
+        abort! "--std-units requires a cacheable, non-incremental --release build with at least four partitions", :USAGE_ERROR
+      end
+      if compiler.std_export && compiler.std_import
+        abort! "Choose one of --export-prebuilt-std and --prebuilt-std", :USAGE_ERROR
+      end
+    end
     abort! "number of resident modules cannot be lower than 0", :USAGE_ERROR if compiler.resident_modules < 0
     abort! "megabytes of resident IR cannot be lower than 0", :USAGE_ERROR if compiler.resident_ir_megabytes < 0
     abort! "instructions per module segment cannot be lower than 0", :USAGE_ERROR if compiler.module_segment_instructions < 0
