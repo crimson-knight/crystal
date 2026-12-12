@@ -355,4 +355,19 @@ describe "crystal tool bounds-specs" do
       File.read(output).should eq("keep")
     end
   end
+
+  it "resolves a source alias and protects a dangling output link" do
+    with_tempfile("original.cr", "alias.cr", "alias_spec.cr", "missing.json", "link.json") do |source, link, output, missing, dangling|
+      File.write(source, "@[Bounds(value: :non_nil)]\ndef original(value : Bool)\nend")
+      File.symlink(source, link)
+      File.symlink(missing, dangling)
+      args = [crystal, "tool", "bounds-specs", link, "-o", output]
+      capture_result_within(args + ["--openapi", dangling]).should(be_failure(1)).error.should contain("output already exists")
+      File.symlink?(dangling).should be_true
+      File.exists?(missing).should be_false
+      File.exists?(output).should be_false
+      capture_result_within(args).should be_success
+      File.read(output).should contain(%(require "./original.cr"))
+    end
+  end
 end

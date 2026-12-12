@@ -396,7 +396,6 @@ describe Crystal::BoundsSpecs::Generator do
     "def read(value : Int32, *others)"  => "public concrete method",
     "def read(value : Int32, **others)" => "public concrete method",
     "def read(value : Int32, &block)"   => "public concrete method",
-    "def read(_ value : Int32)"         => "expected a named argument",
     "def read=(value : Int32)"          => "ordinary method name",
   }.each do |signature, reason|
     it "refuses unsupported signature #{signature}" do
@@ -410,5 +409,22 @@ describe Crystal::BoundsSpecs::Generator do
       generator = bounds_generator("#{declaration}\n@[Bounds(value: 1..2)]\ndef read(value : Int32)\nend\nend")
       expect_raises(Crystal::BoundsSpecs::Error, "concrete receiver") { generator.specs("./sample") }
     end
+  end
+
+  it "distinguishes invalid source labels from a missing label on a synthesized argument" do
+    expect_raises(Crystal::SyntaxException, %(unexpected token: "_")) do # Crystal lexer diagnostic. secret-scan-gate:allow
+      bounds_generator("@[Bounds(value: 1..2)]\ndef read(_ value : Int32)\nend")
+    end
+    expect_raises(Crystal::SyntaxException, "external parameter name cannot be empty") do
+      bounds_generator("@[Bounds(value: 1..2)]\ndef read(\"\" value : Int32)\nend")
+    end
+    program = top_level_semantic("@[Bounds(value: 1..2)]\ndef read(value : Int32)\nend").program
+    generator = Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
+    argument = program.list_of_bounded_methods.first.args.first
+    generator.specs("./sample").should contain("read(value: 1)")
+    argument.external_name = ""
+    expect_raises(Crystal::BoundsSpecs::Error, "expected a named argument for 'value'") { generator.specs("./sample") }
+    argument.external_name = "value-label"
+    generator.specs("./sample").should contain(%(read("value-label": 1)))
   end
 end

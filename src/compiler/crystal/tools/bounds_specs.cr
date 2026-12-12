@@ -27,6 +27,7 @@ class Crystal::Command
 
     input = File.expand_path(options.first)
     abort! "expected a Crystal source file: #{input}", :USAGE_ERROR unless File.file?(input)
+    input = File.realpath(input)
     # Requiring the input once also works for files already in the prelude.
     source = Compiler::Source.new("#{input}.bounds", %(require #{"./#{File.basename(input)}".inspect}))
     program = new_compiler.top_level_semantic(source).program
