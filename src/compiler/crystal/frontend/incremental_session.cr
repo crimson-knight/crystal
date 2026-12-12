@@ -170,13 +170,10 @@ module Crystal
       end
     end
 
-    # MemoryFileSystem assigns a unique generation on every write, including
-    # equal-length replacements. Native files have no such guarantee.
-    {% if flag?(:wasm32) %}
-      private alias FileStamp = Time
-    {% else %}
-      private alias FileStamp = Bytes
-    {% end %}
+    # A generation exists only on a host that guarantees a fresh value on
+    # every mutation. Native files and ordinary WASI mounts always rehash.
+    # :nodoc:
+    record FileStamp, digest : Bytes, generation : Time?
 
     private alias BodyRead = InferReuse::SourceRecord::DefBodyRead
 
@@ -666,26 +663,32 @@ module Crystal
       FrontendDiagnostic.new(file: filename, message: message)
     end
 
-    private def file_stamp(filename : String, contents : String) : FileStamp
+    private def host_tracks_generations? : Bool
       {% if flag?(:wasm32) %}
-        File.info(filename).modification_time
+        ENV["CRYSTAL_WASI_VFS_GENERATIONS"]? == "1"
       {% else %}
-        Crystal::Digest::SHA256.digest(contents)
+        false
       {% end %}
     end
 
-    # Uses the actual bytes read by the parser as the native baseline. Read
-    # once per check so a replacement between hashing and parsing cannot race.
+    private def file_stamp(filename : String, contents : String) : FileStamp
+      generation = File.info(filename).modification_time if host_tracks_generations?
+      FileStamp.new(Crystal::Digest::SHA256.digest(contents), generation)
+    end
+
+    # Use the bytes read by the parser as the baseline. Read once per check
+    # so a replacement between hashing and parsing cannot race.
     private def read_changed_file(filename : String, kept : KeptState) : String?
       expected = kept.file_stamp_by_filename[filename]?
-      {% if flag?(:wasm32) %}
-        generation = File.info(filename).modification_time
-        return nil if generation == expected && generation != Time.unix(0)
-      {% end %}
+      if expected && (generation = expected.generation)
+        return nil if File.info(filename).modification_time == generation
+      end
       contents = File.read(filename)
-      {% unless flag?(:wasm32) %}
-        return nil if file_stamp(filename, contents) == expected
-      {% end %}
+      current = file_stamp(filename, contents)
+      if expected && current.digest == expected.digest
+        kept.file_stamp_by_filename[filename] = current if current.generation
+        return nil
+      end
       contents
     end
 
@@ -723,9 +726,7 @@ module Crystal
     ) : Hash(String, Time)
       # A native directory timestamp can be restored just like a file's.
       # Only the reactor's monotonic VFS can skip require resolution.
-      {% unless flag?(:wasm32) %}
-        return {} of String => Time
-      {% end %}
+      return {} of String => Time unless host_tracks_generations?
       cache_env = ENV["CRYSTAL_CACHE_DIR"]?
       excluded_cache_dir = cache_env && !cache_env.empty? ? File.expand_path(cache_env) : nil
       roots = Set(String).new
@@ -756,7 +757,7 @@ module Crystal
         dir = queue.pop
         next if mtimes.has_key?(dir)
         if cache_dir = excluded_cache_dir
-          next if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
+          return {} of String => Time if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
         end
         directory_info = File.info?(dir, follow_symlinks: false)
         return {} of String => Time unless directory_info && directory_info.type.directory?

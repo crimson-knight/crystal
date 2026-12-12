@@ -70,6 +70,8 @@ export class MemoryFileSystem {
   }
 
   writeFile(path, bytes) {
+    // A caller retaining the input buffer cannot mutate a stamped file.
+    bytes = new Uint8Array(bytes);
     path = MemoryFileSystem.normalize(path);
     const existing = this.nodes.get(path);
     if (existing && existing.type === "file") {
@@ -139,7 +141,7 @@ export class MemoryFileSystem {
   readFileBytes(path) {
     const node = this.nodes.get(MemoryFileSystem.normalize(path));
     if (!node || node.type !== "file") return null;
-    return node.data.subarray(0, node.size);
+    return node.data.slice(0, node.size);
   }
 
   readFileText(path) {
@@ -177,7 +179,10 @@ export class MemoryFileSystem {
 export class WasiHost {
   constructor({ args, env, fs, stdout, stderr }) {
     this.args = args;
-    this.env = Object.entries(env).map(([key, value]) => `${key}=${value}`);
+    // The guest can skip rehashing only on this host, which assigns every
+    // write a distinct generation in the WASI modification-time field.
+    const environment = { ...env, CRYSTAL_WASI_VFS_GENERATIONS: fs instanceof MemoryFileSystem ? "1" : "0" };
+    this.env = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
     this.fs = fs;
     this.stdout = stdout;
     this.stderr = stderr;

@@ -158,6 +158,68 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "protects the exact macro-inspected body while allowing an adjacent unobserved edit" do
+      with_tempfile("macro-body-index") do |dir|
+        Dir.mkdir_p(dir)
+        path = File.join(dir, "main.cr")
+        initial = <<-'SOURCE'
+          class Observed
+            def seen : Int32
+              1
+            end
+          end
+          def neighbor : Int32
+            2
+          end
+          {{ Observed.methods.map(&.body.stringify).join("|").size }}
+          neighbor
+          SOURCE
+        File.write(path, initial)
+        request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(request).ok?.should be_true
+        adjacent = initial.sub("  2", "  3")
+        File.write(path, adjacent)
+        session.check(request).mode.should eq("incremental_retype")
+        File.write(path, adjacent.sub("  1", "  4"))
+        changed = session.check(request)
+        changed.refused?.should be_true
+        changed.refusal_reason.should contain("a macro inspected method 'seen'")
+        session.check(request).mode.should eq("cold_full")
+      end
+    end
+
+    it "checks simultaneous changes across files against the new call graph" do
+      with_tempfile("cross-file-retype") do |dir|
+        Dir.mkdir_p(dir)
+        caller = File.join(dir, "main.cr")
+        callee = File.join(dir, "dependency.cr")
+        request = Crystal::FrontendCheckRequest.new(entry_filename: caller, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        source = "require \"./dependency\"\ndef call_dep : Int32\n  1\nend\ncall_dep\n"
+        dependency = "def dependency : Int32\n  2\nend\n"
+        File.write(caller, source)
+        File.write(callee, dependency)
+        session.check(request).ok?.should be_true
+        File.write(caller, source.sub("  1", "  dependency"))
+        File.write(callee, dependency.sub("  2", "  false"))
+        changed = session.check(request)
+        changed.status.should eq("error")
+        changed.list_of_diagnostics.last.file.should eq(File.expand_path(callee))
+        changed.list_of_diagnostics.last.message.should contain("must return Int32")
+        cold = Crystal::FrontendIncrementalSession.new.check(request)
+        changed.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+        File.write(callee, dependency)
+        session.check(request).ok?.should be_true
+        # The bad definition is now dead. Retyping its old instance alone
+        # would reject code that the new program accepts.
+        File.write(caller, source)
+        File.write(callee, dependency.sub("  2", "  false"))
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
     it "detects a previously absent higher-priority require root outside the app" do
       with_tempfile("absent-root") do |dir|
         Dir.mkdir_p(dir)

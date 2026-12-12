@@ -81,6 +81,21 @@ function makeWasiSyscallHarness() {
   return { fs, host, openDir, openFile, renamePath, readDirNames };
 }
 
+test("only VFS mutations change stamped bytes, including equal-length writes", () => {
+  const { fs, host } = makeWasiSyscallHarness();
+  assert.ok(host.env.includes("CRYSTAL_WASI_VFS_GENERATIONS=1"));
+  const input = encoder.encode("one");
+  const node = fs.writeFile("/main.cr", input);
+  const original = node.mtimeNs;
+  input.fill(0);
+  fs.readFileBytes("/main.cr").fill(0);
+  assert.equal(node.mtimeNs, original);
+  assert.equal(fs.readFileText("/main.cr"), "one");
+  fs.writeFile("/main.cr", encoder.encode("two"));
+  assert.ok(node.mtimeNs > original);
+  assert.equal(fs.readFileText("/main.cr"), "two");
+});
+
 test("syscalls preserve signed i32 pointer bits across 2 GiB and at the final 1, 4, 8 and 64 byte slots", () => {
   const { host } = makeWasiSyscallHarness();
   // Reserve virtual address space. Only the pages containing the probes are touched.

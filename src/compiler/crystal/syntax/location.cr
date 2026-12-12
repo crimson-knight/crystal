@@ -37,12 +37,12 @@ struct Crystal::Location
   getter bits : UInt64
 
   def initialize(filename : String | VirtualFile | Nil, line_number : Int32, column_number : Int32)
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
-      table = Fiber.current.frontend_location_table
-      file_index = table && filename.is_a?(String) ? table.file_index(filename) : Location.file_index(filename)
-    {% else %}
-      file_index = Location.file_index(filename)
-    {% end %}
+    file_index = {% if Crystal.has_constant?("FrontendLocationTable") %}
+                   table = Fiber.current.frontend_location_table
+                   table && filename.is_a?(String) ? table.file_index(filename) : Location.file_index(filename)
+                 {% else %}
+                   Location.file_index(filename)
+                 {% end %}
     if file_index < (1_u32 << FILE_BITS) && 0 <= line_number < (1 << LINE_BITS) && 0 <= column_number < (1 << COLUMN_BITS)
       @bits = (file_index.to_u64 << (LINE_BITS + COLUMN_BITS)) | (line_number.to_u64 << COLUMN_BITS) | column_number.to_u64
     else

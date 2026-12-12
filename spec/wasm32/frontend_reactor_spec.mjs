@@ -137,6 +137,9 @@ test("force_full replaces a warm reactor program and discards it after a failed 
   writeText(entry, "1\n");
   assert.equal(runCheck(request).response.mode, "cold_full");
   assert.equal(runCheck(request).response.mode, "unchanged");
+  // A fresh generation with identical bytes remains reusable.
+  writeText(entry, "1\n");
+  assert.equal(runCheck(request).response.mode, "unchanged");
   writeText(entry, "class Replacement\nend\n");
   const refresh = runCheck(forced);
   assert.equal(refresh.exitCode, 0);
