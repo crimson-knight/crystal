@@ -76,46 +76,51 @@ sha256_of() {
   if command -v shasum >/dev/null; then shasum -a 256 "$1" | cut -d' ' -f1; else sha256sum "$1" | cut -d' ' -f1; fi
 }
 
-# fetch NAME URL SHA256 TAR_FLAGS [MEMBER...] downloads URL, checks it and
-# unpacks it (only MEMBER, when given) into $tools/NAME, unless $tools/NAME
-# already holds that checked download.
+# fetch NAME URL SHA256 TAR_FLAGS [MEMBER...] checks the release archive
+# and unpacks it (only MEMBER, when given) into $tools/NAME. Only the
+# archive is reusable. A marker beside an executable cannot certify it.
 fetch() {
   local name=$1 url=$2 sha256=$3 tar_flags=$4
   shift 4
   local destination="$tools/$name"
-  if [ -z "${WASM32_ARCHIVE_CACHE:-}" ] && [ "$(cat "$destination/.sha256" 2>/dev/null)" = "$sha256" ]; then
-    return
-  fi
-  rm -rf "$destination" "$destination.download"
-  mkdir -p "$destination.download"
+  local staging
+  staging="$(mktemp -d "$tools/$name.download.XXXXXX")"
   # The frontend uses a private destination and a shared archive cache.
   # Copy first, then authenticate exactly the bytes that tar will consume.
-  local cache="${WASM32_ARCHIVE_CACHE:-}"
-  if [ -n "$cache" ] && [ -f "$cache/$sha256" ]; then
-    cp "$cache/$sha256" "$destination.download/archive"
+  local cache="${WASM32_ARCHIVE_CACHE:-$tools/archives}"
+  if [ -f "$cache/$sha256" ]; then
+    cp "$cache/$sha256" "$staging/archive"
   else
-    curl --fail --silent --show-error --location --retry 2 --output "$destination.download/archive" "$url"
+    curl --fail --silent --show-error --location --retry 2 --output "$staging/archive" "$url"
   fi
   local actual
-  actual="$(sha256_of "$destination.download/archive")"
+  actual="$(sha256_of "$staging/archive")"
   if [ "$actual" != "$sha256" ]; then
     echo "$name: SHA-256 mismatch for $url: expected $sha256, got $actual" >&2
-    rm -rf "$destination.download"
+    rm -rf "$staging"
     exit 1
   fi
-  if [ -n "$cache" ] && [ ! -e "$cache/$sha256" ]; then
+  if [ ! -e "$cache/$sha256" ]; then
     mkdir -p "$cache"
     local staged_archive
     staged_archive="$(mktemp "$cache/.archive.XXXXXX")"
-    cp "$destination.download/archive" "$staged_archive"
+    cp "$staging/archive" "$staged_archive"
     mv -f "$staged_archive" "$cache/$sha256"
   fi
-  mkdir -p "$destination.download/unpacked"
-  tar "$tar_flags" "$destination.download/archive" -C "$destination.download/unpacked" "$@"
-  rm "$destination.download/archive"
-  echo "$sha256" > "$destination.download/unpacked/.sha256"
-  mv "$destination.download/unpacked" "$destination"
-  rm -rf "$destination.download"
+  mkdir -p "$staging/unpacked"
+  tar "$tar_flags" "$staging/archive" -C "$staging/unpacked" "$@"
+  rm "$staging/archive"
+  echo "$sha256" > "$staging/unpacked/.sha256"
+  if [ -e "$destination" ] || [ -L "$destination" ]; then
+    if [ -L "$destination" ] || ! diff -qr "$staging/unpacked" "$destination" >/dev/null; then
+      echo "$name: cached tree differs from the verified archive: $destination" >&2
+      rm -rf "$staging"
+      exit 1
+    fi
+  else
+    mv "$staging/unpacked" "$destination"
+  fi
+  rm -rf "$staging"
   echo "$name: fetched and checked ($sha256)"
 }
 

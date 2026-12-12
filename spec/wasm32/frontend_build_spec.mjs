@@ -55,11 +55,16 @@ test("frontend extraction refuses corrupted archive bytes before using an old ma
   mkdirSync(join(tools, "binaryen-release"), { recursive: true });
   writeFileSync(join(tools, "binaryen-release", ".sha256"), archive);
   writeFileSync(join(root, archive), "replaced");
-  const result = run('bash "$FETCH"', {
-    FETCH: join(repo, "scripts/wasm32-tools.sh"), WASM32_ARCHIVE_CACHE: root, WASM32_TOOLS_DIR: tools,
-  });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /binaryen-release: SHA-256 mismatch/);
+  mkdirSync(join(tools, "archives"));
+  writeFileSync(join(tools, "archives", archive), "replaced");
+  for (const cache of [root, ""]) {
+    const result = run('bash "$FETCH"', {
+      FETCH: join(repo, "scripts/wasm32-tools.sh"), WASM32_ARCHIVE_CACHE: cache, WASM32_TOOLS_DIR: tools,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /binaryen-release: SHA-256 mismatch/);
+    assert.equal(readFileSync(join(tools, "binaryen-release", ".sha256"), "utf8"), archive);
+  }
 });
 
 test("a newer stale compiler is replaced only by a fresh bootstrap output carrying the source stamp", t => {
