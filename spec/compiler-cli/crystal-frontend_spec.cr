@@ -353,3 +353,83 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
     reactor_check.should be_success
   end
 end
+
+# All cases below use a single native executable in this spec run's private
+# temporary directory. Each invocation starts a new frontend process.
+private def invoke_frontend(list_of_arguments : Array(String)) : Process::Result
+  binary = File.join(SPEC_TEMPFILE_PATH, "frontend-boundary")
+  unless File.file?(binary)
+    Dir.mkdir_p(SPEC_TEMPFILE_PATH)
+    build_native_frontend(binary)
+  end
+  capture_result_within([binary, "--no-color", "--prelude=empty", "--error-format=json"] + list_of_arguments,
+    env: {"CRYSTAL_PATH" => File.expand_path("src")})
+end
+
+describe "Crystal::FrontendMain" do
+  describe ".run" do
+    it "accepts one entry file" do
+      with_tempfile("entry.cr") do |entry|
+        File.write(entry, "1\n")
+        result = invoke_frontend([entry])
+        result.should be_success
+        result.output.should contain(%("status":"ok"))
+      end
+    end
+
+    context "at the boundary of an empty program" do
+      it "checks a zero-byte file with a zero heap cap" do
+        with_tempfile("empty.cr") do |entry|
+          File.write(entry, "")
+          result = invoke_frontend(["--memory-limit", "0", entry])
+          result.should be_success
+          result.output.should contain(%("warnings":0))
+        end
+      end
+    end
+
+    context "just past the boundary of one input file" do
+      it "rejects missing and extra filenames before reading either file" do
+        {[] of String, ["one.cr", "two.cr"]}.each do |arguments|
+          result = invoke_frontend(arguments)
+          result.status.success?.should be_false
+          result.status.exit_code.should eq(1)
+          result.error.should contain("Usage: crystal-frontend")
+        end
+      end
+    end
+  end
+
+  describe ".analyze" do
+    it "uses the requested target in its success report" do
+      with_tempfile("target.cr") do |entry|
+        File.write(entry, "1\n")
+        result = invoke_frontend(["--target", "wasm32-unknown-wasi", entry])
+        result.should be_success
+        result.output.should contain(%("target":"wasm32-unknown-wasi"))
+      end
+    end
+
+    context "at the boundary of syntax depth" do
+      it "accepts 128 nested nodes in the entry file" do
+        with_tempfile("edge.cr") do |entry|
+          File.write(entry, "true && " * 127 + "true\n")
+          invoke_frontend([entry]).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of syntax depth" do
+      it "reports the offending entry when the root reaches depth 129" do
+        with_tempfile("over.cr") do |entry|
+          File.write(entry, "true && " * 128 + "true\n")
+          result = invoke_frontend([entry])
+          result.status.success?.should be_false
+          result.status.exit_code.should eq(1)
+          result.error.should contain("syntax nesting too deep (exceeds 128)")
+          result.error.should contain("over.cr")
+        end
+      end
+    end
+  end
+end

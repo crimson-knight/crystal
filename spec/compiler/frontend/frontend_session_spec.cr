@@ -32,6 +32,10 @@ end
 
 describe Crystal::FrontendAstDepth do
   describe ".check" do
+    it "walks both branches of a balanced expression" do
+      Crystal::FrontendAstDepth.check(build_balanced_and_tree(3_u8), "/app/branches.cr").should be_nil
+    end
+
     context "at the boundary of MAX_AST_DEPTH" do
       it "accepts a single leaf and trees at exact MAX_AST_DEPTH" do
         Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/edge.cr").should be_nil
@@ -285,6 +289,29 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).list_of_diagnostics.should eq(cold.list_of_diagnostics)
         ensure
           ENV["CRYSTAL_PATH"] = previous
+        end
+      end
+    end
+
+    it "rechecks a live macro input across missing, present and removed values" do
+      with_tempfile("macro-env.cr") do |entry|
+        key = "CRYSTAL_FRONTEND_MACRO_INPUT_428"
+        previous = ENV[key]?
+        begin
+          ENV.delete(key)
+          File.write(entry, %({% raise "unexpected input" if env("#{key}") %}\n))
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          session = Crystal::FrontendIncrementalSession.new
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          ENV[key] = "changed"
+          session.check(request).refusal_reason.should eq("environment variable #{key} changed")
+          session.check(request).list_of_diagnostics.first.message.should contain("unexpected input")
+          ENV.delete(key)
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        ensure
+          ENV[key] = previous
         end
       end
     end
