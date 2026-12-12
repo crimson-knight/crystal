@@ -165,7 +165,7 @@ module Crystal
           if mangled.matches?(/\A\*Crystal::Mica::Core::UTF8::(valid_from\?|valid_in_two_streams\?|finish_stream\?)</)
             "utf8"
           end
-        elsif mangled.starts_with?("*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress")
+        elsif mangled.starts_with?("*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress_with_portable_code<")
           return unless location.try(&.original_filename) == "#{@prefix}crystal/vendor/beryl/crypto/compatibility/secure_hash_algorithm_1.cr"
           "sha1"
         end

@@ -125,7 +125,7 @@ class Crystal::Command
         InferReuse::Client.run(options.dup)
       end
       options.shift
-      build
+      build(ENV)
       report_warnings
       exit 1 if warnings_fail_on_exit?
     when "play".starts_with?(command)
@@ -309,8 +309,11 @@ class Crystal::Command
     Init.run(options)
   end
 
-  private def build
+  private def build(environment)
     config = create_compiler "build"
+    if config.compiler.std_units?
+      config.compiler.std_environment = Compiler::LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| environment[key]? }.to_a
+    end
     config.compiler.object_stage_handoff = @object_stage_handoff
     if handoff = InferReuse.handoff
       config.compiler.infer_reuse_handoff = handoff
@@ -839,7 +842,6 @@ class Crystal::Command
       abort! "--prebuilt-std-sha256 requires --prebuilt-std", :USAGE_ERROR
     end
     if compiler.std_units?
-      compiler.std_environment = Compiler::LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| ENV[key]? }.to_a
       unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !no_codegen
         abort! "--std-units requires a cacheable, non-incremental --release build with at least four partitions", :USAGE_ERROR
       end
