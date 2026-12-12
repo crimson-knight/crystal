@@ -189,7 +189,7 @@ export class WasiHost {
       [0, { kind: "stdin" }],
       [1, { kind: "stdout" }],
       [2, { kind: "stderr" }],
-      [3, { kind: "dir", path: "/", preopen: "/" }],
+      [3, { kind: "dir", path: "/", node: fs.nodes.get("/"), preopen: "/" }],
     ]);
     this.nextFd = 4;
     this.imports = { wasi_snapshot_preview1: this.functions() };
@@ -200,12 +200,14 @@ export class WasiHost {
   string(ptr, len) {
     ptr >>>= 0;
     len >>>= 0;
-    return this.decoder.decode(this.bytes().subarray(ptr, ptr + len));
+    return this.decoder.decode(new Uint8Array(this.memory.buffer, ptr, len));
   }
 
   resolve(dirFd, ptr, len) {
     const dir = this.fds.get(dirFd);
-    if (!dir || dir.kind !== "dir") return null;
+    // An unlinked or replaced directory descriptor still identifies the old
+    // directory. Its former name no longer grants access to a subtree.
+    if (!dir || dir.kind !== "dir" || this.fs.nodes.get(dir.path) !== dir.node) return null;
     const relative = this.string(ptr, len);
     return MemoryFileSystem.normalize(relative.startsWith("/") ? relative : `${dir.path}/${relative}`);
   }
@@ -415,7 +417,7 @@ export class WasiHost {
         const entry = host.fds.get(fd);
         if (!entry) return ERRNO.BADF;
         if (entry.kind === "file" || entry.kind === "dir") {
-          host.writeFilestat(ptr, entry.node || host.fs.nodes.get(entry.path));
+          host.writeFilestat(ptr, entry.node);
         } else {
           host.writeFilestat(ptr, { type: "file", ino: 0, size: 0 });
           host.view().setUint8(ptr + 16, FILETYPE.CHARACTER_DEVICE);
@@ -448,12 +450,13 @@ export class WasiHost {
         const entry = host.fds.get(fd);
         if (!entry || entry.kind !== "dir") return ERRNO.BADF;
         const view = host.view();
-        const names = [".", "..", ...host.fs.children(entry.path)];
+        const attached = host.fs.nodes.get(entry.path) === entry.node;
+        const names = attached ? [".", "..", ...host.fs.children(entry.path)] : [".", ".."];
         let used = 0;
         for (let index = Number(cookie); index < names.length && used < bufLen; index++) {
           const name = host.encoder.encode(names[index]);
           const childPath = MemoryFileSystem.normalize(`${entry.path}/${names[index]}`);
-          const node = host.fs.nodes.get(childPath) || { type: "dir", ino: 0 };
+          const node = index === 0 ? entry.node : host.fs.nodes.get(childPath) || { type: "dir", ino: 0 };
           const header = new Uint8Array(24);
           const headerView = new DataView(header.buffer);
           headerView.setBigUint64(0, BigInt(index + 1), true);
@@ -523,7 +526,8 @@ export class WasiHost {
           for (const entry of host.fds.values()) {
             if ((entry.kind === "dir" || entry.kind === "file") && typeof entry.path === "string") {
               if (entry.path === oldPath || entry.path.startsWith(oldPrefix)) {
-                entry.path = newPath + entry.path.slice(oldPath.length);
+                const moved = newPath + entry.path.slice(oldPath.length);
+                if (host.fs.nodes.get(moved) === entry.node) entry.path = moved;
               }
             }
           }
@@ -550,7 +554,7 @@ export class WasiHost {
         }
         const newFd = host.nextFd++;
         host.fds.set(newFd, node.type === "dir"
-          ? { kind: "dir", path }
+          ? { kind: "dir", path, node }
           : { kind: "file", path, node, pos: 0, append: (fdflags & FDFLAGS_APPEND) !== 0 });
         host.view().setUint32(fdPtr >>> 0, newFd, true);
         return ERRNO.SUCCESS;

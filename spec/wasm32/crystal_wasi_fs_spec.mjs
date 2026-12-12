@@ -81,6 +81,72 @@ function makeWasiSyscallHarness() {
   return { fs, host, openDir, openFile, renamePath, readDirNames };
 }
 
+test("syscalls preserve signed i32 pointer bits across 2 GiB and at the final 1, 4, 8 and 64 byte slots", () => {
+  const { host } = makeWasiSyscallHarness();
+  // Reserve virtual address space. Only the pages containing the probes are touched.
+  host.memory = new WebAssembly.Memory({ initial: 65536, maximum: 65536 });
+  const api = host.imports.wasi_snapshot_preview1;
+  const end = host.memory.buffer.byteLength;
+  const view = host.view();
+  for (const address of [0x7fffffff, 0x80000000, end - 4]) {
+    assert.equal(api.args_sizes_get(address | 0, 0), ERRNO.SUCCESS);
+    assert.equal(view.getUint32(address, true), 1);
+    assert.equal(view.getUint32(0, true), 5);
+  }
+  assert.throws(() => api.args_sizes_get(-3, 0), RangeError);
+  assert.equal(api.clock_time_get(0, 0n, -8), ERRNO.SUCCESS);
+  assert.ok(view.getBigUint64(end - 8, true) > 0n);
+  assert.throws(() => api.clock_time_get(0, 0n, -7), RangeError);
+  assert.equal(api.fd_filestat_get(3, -64), ERRNO.SUCCESS);
+  assert.equal(view.getBigUint64(end - 56, true), 1n);
+  assert.throws(() => api.fd_filestat_get(3, -63), RangeError);
+  assert.equal(api.fd_prestat_dir_name(3, -1, 1), ERRNO.SUCCESS);
+  assert.equal(view.getUint8(end - 1), 47);
+  assert.equal(api.path_filestat_get(3, 0, -1, 1, -64), ERRNO.SUCCESS);
+  assert.throws(() => api.path_filestat_get(3, 0, -1, 2, 0), RangeError);
+  assert.equal(api.fd_filestat_get(99, -64), ERRNO.BADF);
+});
+
+test("replacement preserves both open directory identities through refusal, replacement and a second move", () => {
+  const { fs, host, openDir, readDirNames, renamePath } = makeWasiSyscallHarness();
+  const api = host.imports.wasi_snapshot_preview1;
+  fs.writeFile("/src/child", encoder.encode("payload"));
+  fs.writeFile("/dst/blocker", encoder.encode("held"));
+  const src = openDir("/src");
+  const dst = openDir("/dst");
+  function inode(fd) {
+    assert.equal(api.fd_filestat_get(fd, 128), ERRNO.SUCCESS);
+    return host.view().getBigUint64(136, true);
+  }
+  const original = inode(dst);
+  const incoming = inode(src);
+  assert.notEqual(incoming, original);
+  assert.equal(renamePath("/src", "/dst"), ERRNO.NOTEMPTY);
+  assert.deepEqual(readDirNames(dst), [".", "..", "blocker"]);
+  assert.deepEqual(readDirNames(src), [".", "..", "child"]);
+  fs.deleteNode("/dst/blocker");
+  assert.deepEqual(readDirNames(dst), [".", ".."]);
+  assert.equal(renamePath("/src", "/dst"), ERRNO.SUCCESS);
+  assert.equal(inode(openDir("/dst")), incoming);
+  assert.equal(inode(src), incoming);
+  assert.equal(inode(dst), original);
+  assert.deepEqual(readDirNames(src), [".", "..", "child"]);
+  assert.deepEqual(readDirNames(dst), [".", ".."]);
+  assert.equal(host.view().getBigUint64(8192 + 8, true), original);
+  host.bytes().set(encoder.encode("child"), 96);
+  assert.equal(api.path_filestat_get(dst, 0, 96, 5, 128), ERRNO.BADF);
+  assert.equal(api.path_create_directory(dst, 96, 5), ERRNO.BADF);
+  assert.equal(api.path_filestat_get(src, 0, 96, 5, 128), ERRNO.SUCCESS);
+  assert.equal(renamePath("/dst", "/moved"), ERRNO.SUCCESS);
+  fs.writeFile("/dst/reused", encoder.encode("new"));
+  assert.deepEqual(readDirNames(dst), [".", ".."]);
+  assert.equal(inode(dst), original);
+  assert.deepEqual(readDirNames(src), [".", "..", "child"]);
+  assert.equal(inode(src), incoming);
+  assert.equal(api.fd_close(dst), ERRNO.SUCCESS);
+  assert.equal(api.fd_filestat_get(dst, 128), ERRNO.BADF);
+});
+
 test("path_rename moves an entire directory subtree atomically, updates open descriptors, and advances both parent timestamps", () => {
   const { fs, host, openDir, openFile, renamePath, readDirNames } = makeWasiSyscallHarness();
 

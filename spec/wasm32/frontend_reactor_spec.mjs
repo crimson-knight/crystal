@@ -4,7 +4,9 @@
 // reactor (`.build/crystal-frontend-reactor.wasm`) through `WasiHost.instantiateReactor`
 // and the one-shot WASI command (`.build/crystal-frontend.wasm`) through `WasiHost.run`.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -19,51 +21,27 @@ const commandWasmPath = process.env.CRYSTAL_FRONTEND_COMMAND_WASM
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function includeCompilerOrLlvmPath(relPath) {
-  if (relPath === "llvm" || relPath === "llvm/enums" || relPath.startsWith("llvm/enums/")) {
-    return true;
+// Use exactly the source selection and guest paths a browser receives.
+function generateBundle() {
+  const root = mkdtempSync(join(tmpdir(), "frontend-reactor-"));
+  try {
+    const work = join(root, "work");
+    mkdirSync(join(work, "models"), { recursive: true });
+    mkdirSync(join(work, "lib"));
+    writeFileSync(join(work, "highlighter.cr"), 'require "./models/*"\nrequire "crystal/syntax_highlighter"\nCrystal::SyntaxHighlighter\n');
+    const output = join(root, "bundle.json");
+    execFileSync("ruby", [
+      join(repoRoot, "samples/wasm/frontend/build_bundle.rb"), output,
+      "--crystal-path=/stdlib:/work/lib", "--default-args=-Duse_pcre2",
+      "/stdlib=" + join(repoRoot, "src"), "/work=" + work,
+    ]);
+    return JSON.parse(readFileSync(output, "utf8"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
-  if (
-    relPath === "compiler"
-    || relPath === "compiler/crystal"
-    || relPath === "compiler/crystal/syntax"
-    || relPath.startsWith("compiler/crystal/syntax/")
-    || relPath === "compiler/crystal/syntax.cr"
-    || relPath === "compiler/crystal/error.cr"
-    || relPath === "compiler/crystal/exception.cr"
-    || relPath === "compiler/crystal/util.cr"
-    || relPath === "compiler/crystal/warnings.cr"
-  ) {
-    return true;
-  }
-  return false;
 }
 
-function collectStdlibFiles() {
-  const srcRoot = join(repoRoot, "src");
-  const files = [];
-  function walk(relDir) {
-    const absDir = relDir ? join(srcRoot, relDir) : srcRoot;
-    for (const entry of readdirSync(absDir)) {
-      const relPath = relDir ? `${relDir}/${entry}` : entry;
-      if ((relPath === "compiler" || relPath === "llvm" || relPath.startsWith("compiler/") || relPath.startsWith("llvm/"))
-          && !includeCompilerOrLlvmPath(relPath)) {
-        continue;
-      }
-      const absPath = join(srcRoot, relPath);
-      const st = statSync(absPath);
-      if (st.isDirectory()) {
-        walk(relPath);
-      } else if (entry.endsWith(".cr") || entry.endsWith(".ecr")) {
-        files.push([`/stdlib/${relPath}`, readFileSync(absPath)]);
-      }
-    }
-  }
-  walk("");
-  return files;
-}
-
-const STDLIB_ENTRIES = collectStdlibFiles();
+const bundle = generateBundle();
 
 let cachedReactorModule = null;
 function getReactorModule() {
@@ -86,18 +64,14 @@ function getCommandModule() {
 async function createReactorHarness() {
   const fs = new MemoryFileSystem();
   fs.mkdirs("/cache");
-  fs.mkdirs("/work");
-  fs.mkdirs("/stdlib");
-  for (const [vfsPath, bytes] of STDLIB_ENTRIES) {
-    fs.writeFile(vfsPath, new Uint8Array(bytes));
-  }
+  fs.loadBundle(bundle);
 
   let stdoutText = "";
   let stderrText = "";
   const host = new WasiHost({
     args: ["crystal-frontend-reactor.wasm"],
     env: {
-      CRYSTAL_PATH: "/stdlib:/work/lib",
+      CRYSTAL_PATH: bundle.crystal_path,
       CRYSTAL_CACHE_DIR: "/cache",
     },
     fs,
@@ -137,6 +111,46 @@ async function createReactorHarness() {
     getStderr: () => stderrText,
   };
 }
+
+test("the production bundle resolves an empty wildcard and the syntax highlighter in the reactor", async () => {
+  assert.equal(bundle.crystal_path, "/stdlib:/work/lib");
+  assert.deepEqual(bundle.default_args, ["-Duse_pcre2"]);
+  const { fs, runCheck, writeText } = await createReactorHarness();
+  assert.equal(fs.nodes.get("/work/models")?.type, "dir");
+  assert.deepEqual(fs.children("/work/models"), []);
+  assert.ok(fs.readFileText("/stdlib/compiler/crystal/syntax/lexer.cr"));
+  assert.equal(fs.readFileText("/stdlib/compiler/crystal/program.cr"), null);
+  const request = { entry_filename: "/work/highlighter.cr", list_of_defines: ["use_pcre2"] };
+  const cold = runCheck(request);
+  assert.equal(cold.exitCode, 0, JSON.stringify(cold.response));
+  assert.equal(cold.response.mode, "cold_full");
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  writeText("/work/models/added.cr", "class Post\nend\n");
+  assert.equal(runCheck(request).response.status, "refused");
+});
+
+test("force_full replaces a warm reactor program and discards it after a failed check", async () => {
+  const { runCheck, writeText } = await createReactorHarness();
+  const entry = "/work/forced.cr";
+  const request = { entry_filename: entry, prelude: "empty" };
+  const forced = { ...request, force_full: true };
+  writeText(entry, "1\n");
+  assert.equal(runCheck(request).response.mode, "cold_full");
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  writeText(entry, "class Replacement\nend\n");
+  const refresh = runCheck(forced);
+  assert.equal(refresh.exitCode, 0);
+  assert.equal(refresh.response.mode, "cold_full");
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  writeText(entry, ")\n");
+  const failed = runCheck(forced);
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.response.mode, "cold_full");
+  assert.equal(failed.response.list_of_diagnostics.at(-1).line, 1);
+  writeText(entry, "1\n");
+  assert.equal(runCheck(request).response.mode, "cold_full");
+  assert.equal(runCheck(request).response.mode, "unchanged");
+});
 
 test("WASI reactor golden lifecycle: ECR + shards version, unchanged skip, incremental edit, type-error rollback via restoreMemory, VFS subtree rename, and crystal_frontend_reset", async () => {
   const { fs, reactor, writeText, runCheck, resetSession } = await createReactorHarness();
