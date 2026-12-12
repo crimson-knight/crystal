@@ -98,6 +98,7 @@ env:
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-tool-strict_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
     spec/compiler/infer_reuse/*_spec.cr
