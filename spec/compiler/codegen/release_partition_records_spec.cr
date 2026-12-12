@@ -101,16 +101,17 @@ end
 describe "#release_module_bitcode?" do
   context "at the boundary of the environment switch" do
     it "accepts exactly 1" do
-      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": "1") { Crystal::Compiler.new.release_module_bitcode?.should be_true }
+      with_env("CRYSTAL_RELEASE_MODULE_BC": "1") { Crystal::Compiler.new.release_module_bitcode?.should be_true }
     end
   end
 
   context "just past the boundary of the environment switch" do
     it "refuses decorated values and defaults off when missing" do
-      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": "1 ") { Crystal::Compiler.new.release_module_bitcode?.should be_false }
-      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+      with_env("CRYSTAL_RELEASE_MODULE_BC": "1 ") { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+      with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
     end
   end
+
   it "is on for CRYSTAL_RELEASE_MODULE_BC=1 only, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
     {"", "0", "true", "yes", " 1"}.each do |value|
@@ -343,6 +344,7 @@ describe "#release_partition_fibers?" do
       with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
     end
   end
+
   it "is on for CRYSTAL_RELEASE_PARTITION_FIBERS=1 only, honors the setter, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
     {"", "0", "true", "yes", " 1"}.each do |value|
@@ -386,6 +388,7 @@ describe "#build" do
         compiler.release_units = 2
         compiler.incremental = true
         compiler.debug = Crystal::Debug::None
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
         compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), output)
         partition_record_count(directory).should eq(2)
         Process.capture(output).should eq(PARTITION_RECORDS_OUTPUT)
@@ -402,6 +405,7 @@ describe "#build" do
         compiler = Crystal::Compiler.new
         compiler.release!
         compiler.release_units = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
         compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), File.join(directory, "program"))
         unit_with_partitions(compiler).partition_count.should eq(2)
       end
@@ -417,6 +421,7 @@ describe "#build" do
         compiler = Crystal::Compiler.new
         compiler.release!
         compiler.release_units = 1
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
         compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), File.join(directory, "program"))
         partition_record_count(directory).should eq(0)
         cache_files_ending_with(directory, ".p0of1.o").should be_empty
@@ -467,7 +472,6 @@ describe "#compile" do
   it "builds the same objects and executable on threads of their own as on fibers of the default context (CRYSTAL_RELEASE_PARTITION_FIBERS=1)" do
     with_tempfile("release_partition_workers_threads") do |directory|
       Dir.mkdir_p(directory)
-      File.exists?(executable_of(directory, "threads")).should be_false
       {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
         threads_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
         fibers_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
@@ -522,6 +526,7 @@ describe "#compile" do
         File.read(executable_of(directory, "fibers")).should eq(File.read(executable_of(directory, "threads")))
         Process.capture(executable_of(directory, "threads")).should eq(PARTITION_RECORDS_OUTPUT)
       {% end %}
+      Process.capture(executable_of(directory, "fibers")).should eq(PARTITION_RECORDS_OUTPUT)
     end
   end
 
