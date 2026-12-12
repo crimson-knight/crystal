@@ -90,12 +90,28 @@ class Crystal::Command
   # object-file workers (see `Compiler#codegen_worker_executable`). Only the
   # compiler's own main program passes it: a program that embeds the command
   # is not a compiler executable and compiles objects in-process.
+  # Zeroes dead stack slots below `Command.run` before entering `#run` so
+  # uninitialized slots in `#run`'s large dispatch frame do not trap stale
+  # startup addresses that can later alias a Boehm GC heap chunk.
+  @[NoInline]
+  private def self.scrub_command_stack(depth : Int32 = 4) : Nil
+    {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      buffer = uninitialized StaticArray(UInt64, 256)
+      ptr = buffer.to_unsafe.as(Void*)
+      Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
+      scrub_command_stack(depth - 1) if depth > 1
+      LibGC.is_heap_ptr(ptr)
+    {% end %}
+  end
+
   def self.run(options = ARGV, *, codegen_worker_executable : String? = nil)
     GCTuning.configure_from_env
     # Takes the build server handoff out of the environment before anything
     # starts another process.
     InferReuse.handoff
-    new(options, codegen_worker_executable).run
+    command = new(options, codegen_worker_executable)
+    scrub_command_stack
+    command.run
   end
 
   private getter options
@@ -317,7 +333,7 @@ class Crystal::Command
     end
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
-    config.compile
+    config.build
   end
 
   # Ends the build another compiler process handed over (see
@@ -343,7 +359,7 @@ class Crystal::Command
     config.compiler.dsymutil = true if config.compiler.dsymutil.nil?
     if config.specified_output
       config.compiler.object_stage_handoff = @object_stage_handoff
-      config.compile
+      config.build
       report_warnings
       exit 1 if warnings_fail_on_exit?
       return
@@ -351,7 +367,7 @@ class Crystal::Command
 
     output_filename = reserve_temp_executable(config.output_filename)
 
-    config.compile output_filename
+    config.build output_filename
 
     unless config.compiler.no_codegen?
       report_warnings
@@ -458,6 +474,11 @@ class Crystal::Command
     def compile(output_filename = self.output_filename)
       compiler.emit_base_filename = emit_base_filename || output_filename.rchop(File.extname(output_filename))
       compiler.compile sources, output_filename
+    end
+
+    def build(output_filename = self.output_filename) : Nil
+      compiler.emit_base_filename = emit_base_filename || output_filename.rchop(File.extname(output_filename))
+      compiler.build sources, output_filename
     end
 
     def compile_configure_program(output_filename = self.output_filename, &)

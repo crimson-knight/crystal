@@ -15,7 +15,7 @@ private def with_partition_unit(*, empty = false, straight_through = false, &)
       path = File.join(directory, "unit.ll")
       File.write(path, empty ? "" : "define i32 @a() { ret i32 1 }\ndefine i32 @b() { ret i32 2 }\n")
       mod = context.parse_ir(LLVM::MemoryBuffer.from_file(path))
-      unit = Crystal::Compiler::CompilationUnit.new(compiler, Crystal::Program.new, "unit", mod, directory, true, 2)
+      unit = Crystal::Compiler::CompilationUnit.new(compiler, "unit", mod, directory, true, 2)
       yield unit
     ensure
       context.dispose
