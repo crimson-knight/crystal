@@ -93,6 +93,7 @@ env:
   # these patterns joins the run on its own; a pattern with no file is left out.
   RELEASE_SPEC_GROUP: >-
     spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/partition_materialization_spec.cr
     spec/compiler/codegen/main_parts_spec.cr
     spec/compiler/machine_cores_spec.cr
   INCREMENTAL_SPEC_GROUP: >-
@@ -392,6 +393,16 @@ jobs:
           # binary lists for it.
           SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/fork_spec_listed.xml .build/fork_spec_report.xml "${list_of_spec_files[@]}"
 
+      - name: Single-threaded partition materialization
+        if: matrix.part == 'release' && matrix.arch == 'x86_64'
+        timeout-minutes: 15
+        run: |
+          file=spec/compiler/codegen/partition_materialization_spec.cr
+          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -Dwithout_mt -o .build/partition_spec $file"
+          "$RUNNER_TEMP/in-image" '.build/partition_spec --dry-run --junit_output .build/partition_listed.xml > /dev/null'
+          "$RUNNER_TEMP/in-image" '.build/partition_spec --verbose --junit_output .build/partition_run.xml < /dev/null'
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/partition_listed.xml .build/partition_run.xml "$file"
+
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
         timeout-minutes: 80
@@ -616,6 +627,11 @@ jobs:
         run: |
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -Dwithout_interpreter -o .build/simd_codegen_spec spec/compiler/codegen/simd_spec.cr'
           "$RUNNER_TEMP/in-image" '.build/simd_codegen_spec --verbose < /dev/null'
+
+      - name: Check the pre-17 partition fallback
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/llvm_module_spec spec/std/llvm/module_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/llvm_module_spec --verbose < /dev/null'
 
       - name: Run the Float32x4 and Int32x4 standard library specs
         run: |

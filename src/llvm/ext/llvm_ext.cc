@@ -236,6 +236,24 @@ struct PartitionPlan {
   std::vector<std::vector<uint8_t>> list_of_variable_roles;
   // Per part, the local definitions of its own that were promoted.
   std::vector<std::vector<std::string>> list_of_promotion_names;
+
+  // The compiler specs attach a per-plan observer before starting any readers.
+  // Count work at the operations themselves, independently of the digest request.
+  void (*observe)(void *, unsigned, bool) = nullptr;
+  void *observer = nullptr;
+
+  void writeBitcode(unsigned index, const Module &module, raw_ostream &stream) const {
+    WriteBitcodeToFile(module, stream);
+    if (observe)
+      observe(observer, index, false);
+  }
+
+  void hashBitcode(unsigned index, StringRef bitcode, uint8_t *out) const {
+    auto digest = BLAKE3::hash<32>(arrayRefFromStringRef(bitcode));
+    if (observe)
+      observe(observer, index, true);
+    std::memcpy(out, digest.data(), digest.size());
+  }
 };
 
 // Materializes part `index` of `plan` directly into `context`, reading only the
@@ -1450,6 +1468,16 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
 #endif
 }
 
+#if LLVM_VERSION_MAJOR >= 17
+// Bound only by the compiler specs. The caller owns the observer until disposal.
+void LLVMExtObservePartitionWork(LLVMExtPartitionPlanRef P,
+                                 void (*observe)(void *, unsigned, bool), void *data) {
+  auto &plan = *reinterpret_cast<PartitionPlan *>(P);
+  plan.observer = data;
+  plan.observe = observe;
+}
+#endif
+
 // The bitcode of part `index` of a module planned by
 // `LLVMExtPlanModulePartitions`. It reads the promoted module's bitcode into
 // an LLVM context of its own, materializing only the bodies of the part's
@@ -1482,7 +1510,7 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
   SmallString<0> bitcode;
   bitcode.reserve(plan.bitcode.size() / plan.list_of_function_roles.size() + 65536);
   raw_svector_ostream stream(bitcode);
-  WriteBitcodeToFile(**module_or_error, stream);
+  plan.writeBitcode(index, **module_or_error, stream);
   auto buffer = MemoryBuffer::getMemBufferCopy(StringRef(bitcode.data(), bitcode.size()),
                                                "crystal-release-partition");
   return wrap(buffer.release());
@@ -1519,10 +1547,8 @@ LLVMModuleRef LLVMExtPartitionPlanPartModule(LLVMExtPartitionPlanRef P, unsigned
     SmallString<0> bitcode;
     bitcode.reserve(plan.bitcode.size() / plan.list_of_function_roles.size() + 65536);
     raw_svector_ostream stream(bitcode);
-    WriteBitcodeToFile(**module_or_error, stream);
-    auto digest = BLAKE3::hash<32>(
-        ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bitcode.data()), bitcode.size()));
-    std::memcpy(bitcode_hash_out, digest.data(), digest.size());
+    plan.writeBitcode(index, **module_or_error, stream);
+    plan.hashBitcode(index, bitcode, bitcode_hash_out);
   }
 
   return wrap(module_or_error->release());

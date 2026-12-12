@@ -1,6 +1,8 @@
 # A module split into parts by `LLVM::Module#plan_partitions`: the promoted
 # module's bitcode, written once, and what each part keeps of it.
 class LLVM::PartitionPlan
+  # Raised when reading a disposed plan or when LLVM cannot materialize a
+  # partition, including an index beyond the last part.
   class Error < Exception
   end
 
@@ -19,11 +21,11 @@ class LLVM::PartitionPlan
   # Raises `ArgumentError` when *index* is negative, and raises `Error` when the plan
   # has been disposed or *index* is out of range.
   def part_bitcode(index : Int32) : MemoryBuffer
-    check_index(index)
+    part_index = checked_index(index)
 
-    buffer = LibLLVMExt.partition_plan_part_bitcode(self, index.to_u32, out error_message)
+    buffer = LibLLVMExt.partition_plan_part_bitcode(self, part_index, out error_message)
     if buffer.null?
-      raise_read_error(index, error_message)
+      raise_read_error(part_index, error_message)
     end
     MemoryBuffer.new(buffer)
   end
@@ -43,32 +45,38 @@ class LLVM::PartitionPlan
   # Raises `ArgumentError` when *index* is negative, and raises `Error` when the plan
   # has been disposed or *index* is out of range.
   def load_part(index : Int32, *, hashes : Bool = true) : {Context, Module, String?}
-    check_index(index)
+    part_index = checked_index(index)
 
     context = Context.new
     digest = uninitialized UInt8[BLAKE3_DIGEST_BYTESIZE]
     hash_ptr = hashes ? digest.to_unsafe : Pointer(UInt8).null
-    module_ref = LibLLVMExt.partition_plan_part_module(self, index.to_u32, context, hash_ptr, out error_message)
+    module_ref = LibLLVMExt.partition_plan_part_module(self, part_index, context, hash_ptr, out error_message)
     if module_ref.null?
       context.dispose
-      raise_read_error(index, error_message)
+      raise_read_error(part_index, error_message)
     end
     {context, Module.new(module_ref, context), hashes ? digest.to_slice.hexstring : nil}
   end
 
-  private def check_index(index : Int32) : Nil
+  private def check_live : Nil
     raise Error.new("BUG: release partition plan was disposed") if @disposed
-    raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
   end
 
-  private def raise_read_error(index : Int32, error_message : UInt8*) : NoReturn
+  private def checked_index(index : Int32) : UInt32
+    check_live
+    raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
+    index.to_u32
+  end
+
+  private def raise_read_error(index : UInt32, error_message : UInt8*) : NoReturn
     message = error_message ? LLVM.string_and_dispose(error_message) : "unknown error"
     raise Error.new("BUG: failed to read release partition #{index}: #{message}")
   end
 
   # The size of the promoted module's bitcode, which the parts read from:
-  # about the size of the whole program's bitcode.
+  # about the size of the whole program's bitcode. Raises `Error` after disposal.
   def bitcode_bytesize : Int64
+    check_live
     LibLLVMExt.partition_plan_bitcode_size(self).to_i64
   end
 

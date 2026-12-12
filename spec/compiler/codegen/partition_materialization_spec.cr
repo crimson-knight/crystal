@@ -2,9 +2,77 @@ require "../../spec_helper"
 
 {% skip_file if LibLLVM::IS_LT_170 || !(flag?(:darwin) || (flag?(:linux) && !flag?(:android))) %}
 
+# Only the fixture binds this observer. Each partition owns its two counters.
+lib LibLLVMExt
+  fun observe_partition_work = LLVMExtObservePartitionWork(plan : PartitionPlanRef,
+                                                           callback : (Void*, UInt32, Bool ->), data : Void*)
+end
+
+class LLVM::PartitionPlan
+  # Pause inside a real load, after validation and before using the native plan.
+  property before_native_read : Proc(UInt32, UInt32)?
+
+  private def checked_index(index : Int32) : UInt32
+    part_index = previous_def
+    if observe = @before_native_read
+      return observe.call(part_index)
+    end
+    part_index
+  end
+end
+
+private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
+  getter writes : StaticArray(UInt8, 2) = StaticArray[0_u8, 0_u8]
+  getter hashes : StaticArray(UInt8, 2) = StaticArray[0_u8, 0_u8]
+  property before_native_read : Proc(UInt32, UInt32)?
+  property before_prepare : Proc(UInt32, LLVM::Module, Nil)?
+  @plan : LLVM::PartitionPlan?
+
+  def plan : LLVM::PartitionPlan
+    @plan || raise "expected a partition plan"
+  end
+
+  private def create_partition_plan : LLVM::PartitionPlan
+    plan = super
+    @plan = plan
+    plan.before_native_read = @before_native_read
+    LibLLVMExt.observe_partition_work(plan, ->(data, index, hashed) {
+      Box(ObservedPartitionUnit).unbox(data).record_work(index, hashed)
+    }, Box.box(self))
+    plan
+  end
+
+  def record_work(index : UInt32, hashed : Bool) : Nil
+    if hashed
+      @hashes[index] += 1_u8
+    else
+      @writes[index] += 1_u8
+    end
+  end
+
+  private def prepare_partition(partition : ReleasePartition) : Nil
+    if observe = @before_prepare
+      observe.call(partition.index.to_u32, partition.llvm_mod)
+    end
+    super
+  end
+end
+
+private def assert_released(plan : LLVM::PartitionPlan) : Nil
+  expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.bitcode_bytesize }
+end
+
+private def wait_for_reader(signal : Channel(Nil)) : Nil
+  select
+  when signal.receive
+  when timeout(5.seconds)
+    fail "partition reader did not reach the expected transition"
+  end
+end
+
 # Two equal clusters give one definition to each part. An empty module
 # cannot produce a plan, even with two partitions requested.
-private def with_partition_unit(*, empty = false, straight_through = false, &)
+private def with_partition_unit(*, empty : Bool = false, straight_through : Bool = false, &)
   with_tempfile("partition_unit") do |directory|
     Dir.mkdir_p(directory)
     compiler = Crystal::Compiler.new
@@ -15,7 +83,8 @@ private def with_partition_unit(*, empty = false, straight_through = false, &)
       path = File.join(directory, "unit.ll")
       File.write(path, empty ? "" : "define i32 @a() { ret i32 1 }\ndefine i32 @b() { ret i32 2 }\n")
       mod = context.parse_ir(LLVM::MemoryBuffer.from_file(path))
-      unit = Crystal::Compiler::CompilationUnit.new(compiler, "unit", mod, directory, true, 2)
+      compiler.release_partition_workers = 2
+      unit = ObservedPartitionUnit.new(compiler, "unit", mod, directory, true, 2)
       yield unit
     ensure
       context.dispose
@@ -33,14 +102,90 @@ describe Crystal::Compiler::CompilationUnit do
       end
     end
 
+    it "releases the plan before preparing the last reader and keeps both modules usable" do
+      with_partition_unit do |unit|
+        entered = Channel(Nil).new(1)
+        resume = Channel(Nil).new(1)
+        released = Channel(Nil).new(1)
+        reads = StaticArray[false, false]
+        prepared = StaticArray[false, false]
+        unit.before_native_read = ->(index : UInt32) {
+          unit.plan.bitcode_bytesize.should be > 0
+          reads[index] = true
+          {% unless flag?(:without_mt) %}
+            if index == 1
+              entered.send(nil)
+              wait_for_reader(resume)
+              unit.plan.bitcode_bytesize.should be > 0
+            else
+              wait_for_reader(entered)
+            end
+          {% end %}
+          index
+        }
+        unit.before_prepare = ->(index : UInt32, mod : LLVM::Module) {
+          {% unless flag?(:without_mt) %}
+            if index == 0
+              # Part one is still inside load_part. Part zero has left its ensure.
+              unit.plan.bitcode_bytesize.should be > 0
+              resume.send(nil)
+              wait_for_reader(released)
+            else
+              released.send(nil)
+            end
+          {% end %}
+          assert_released(unit.plan)
+          mod.to_s.should contain(index == 0 ? "define i32 @a(" : "define i32 @b(")
+          prepared[index] = true
+          nil
+        }
+        unit.compile
+        reads.should eq(StaticArray[true, true])
+        prepared.should eq(StaticArray[true, true])
+        assert_released(unit.plan)
+        unit.object_names.each { |path| File.size(path).should be > 0 }
+      end
+    end
+
+    it "counts a failed native read and releases the plan without emitting a partial result" do
+      with_partition_unit do |unit|
+        unit.compiler.release_partition_workers = 1
+        first = true
+        unit.before_native_read = ->(index : UInt32) {
+          unit.plan.bitcode_bytesize.should be > 0
+          if first
+            first = false
+            2_u32
+          else
+            index
+          end
+        }
+        prepared = false
+        unit.before_prepare = ->(index : UInt32, mod : LLVM::Module) {
+          assert_released(unit.plan)
+          mod.to_s.should contain(index == 0 ? "define i32 @a(" : "define i32 @b(")
+          prepared = true
+          nil
+        }
+        expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2: no such release partition") { unit.compile }
+        prepared.should eq({{ !flag?(:without_mt) }})
+        assert_released(unit.plan)
+        unit.object_names.each { |path| File.exists?(path).should be_false }
+      end
+    end
+
     context "at the boundary" do
       it "produces identical objects with and without hashes at the minimum split" do
         expected = with_partition_unit do |unit|
           unit.compile
+          unit.writes.should eq(StaticArray[1_u8, 1_u8])
+          unit.hashes.should eq(StaticArray[1_u8, 1_u8])
           unit.object_names.map { |path| File.read(path) }
         end
         with_partition_unit(straight_through: true) do |unit|
           unit.compile
+          unit.writes.should eq(StaticArray[0_u8, 0_u8])
+          unit.hashes.should eq(StaticArray[0_u8, 0_u8])
           unit.object_names.map { |path| File.read(path) }.should eq(expected)
         end
       end

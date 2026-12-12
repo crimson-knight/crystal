@@ -4288,14 +4288,7 @@ module Crystal
         @partition_simplification_seconds = (Time.instant - simplification_started_at).total_seconds
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
-        plan = llvm_mod.plan_partitions(@part_count,
-          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
-          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
-          import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
-          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
-          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
-          import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
-        raise_unsplittable_module unless plan
+        plan = create_partition_plan
         begin
           @partition_split_seconds = (Time.instant - split_started_at).total_seconds
           @partition_bitcode_bytesize = plan.bitcode_bytesize
@@ -4316,7 +4309,7 @@ module Crystal
             slots = Channel(Nil).new(@partition_worker_count)
             @partition_worker_count.times { slots.send(nil) }
             everyone_prepared = WaitGroup.new(@part_count)
-            remaining_to_load = Atomic(Int32).new(@part_count)
+            remaining_to_load = Atomic(UInt32).new(@part_count.to_u32)
             workers = WaitGroup.new
             list_of_partitions.each do |partition|
               workers.spawn do
@@ -4326,7 +4319,7 @@ module Crystal
                   begin
                     partition.load(plan, hashes: !compiler.straight_through?)
                   ensure
-                    plan.dispose if remaining_to_load.sub(1) == 1
+                    plan.dispose if remaining_to_load.sub(1_u32) == 1_u32
                   end
                   prepare_partition(partition)
                   prepared = true
@@ -4365,6 +4358,16 @@ module Crystal
           ObjectStage::PartitionTiming.new(read_seconds: partition.read_seconds, optimize_seconds: partition.optimize_seconds,
             emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
+      end
+
+      private def create_partition_plan : LLVM::PartitionPlan
+        llvm_mod.plan_partitions(@part_count,
+          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
+          import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
+          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
+          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
+          import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY) || raise_unsplittable_module
       end
 
       # Frees the unit's module once it is split into partitions, which hold

@@ -22,6 +22,42 @@ ensure
 end
 
 describe LLVM::PartitionPlan do
+  describe "#bitcode_bytesize" do
+    it "reports a positive promoted bitcode size" do
+      with_two_part_plan do |plan|
+        plan.bitcode_bytesize.should be > 0
+      end
+    end
+
+    context "at the boundary" do
+      it "keeps the same size through the final read" do
+        with_two_part_plan do |plan|
+          size = plan.bitcode_bytesize
+          context, mod, _ = plan.load_part(1)
+          begin
+            plan.bitcode_bytesize.should eq(size)
+            plan.dispose
+            mod.to_s.should contain("define void @zzz_root(")
+          ensure
+            context.dispose
+          end
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects access after the first and repeated disposals" do
+        with_two_part_plan do |plan|
+          plan.bitcode_bytesize.should be > 0
+          2.times do
+            plan.dispose
+            expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.bitcode_bytesize }
+          end
+        end
+      end
+    end
+  end
+
   describe "#part_bitcode" do
     it "returns the bitcode for the requested root" do
       with_two_part_plan do |plan|
@@ -56,6 +92,7 @@ describe LLVM::PartitionPlan do
         with_two_part_plan do |plan|
           expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.part_bitcode(-1) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.part_bitcode(2) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2147483647: no such release partition") { plan.part_bitcode(Int32::MAX) }
           plan.dispose
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.part_bitcode(0) }
         end
@@ -110,8 +147,10 @@ describe LLVM::PartitionPlan do
           expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.load_part(-1) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2, hashes: false) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2147483647: no such release partition") { plan.load_part(Int32::MAX) }
           plan.dispose
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0) }
+          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0, hashes: false) }
         end
       end
     end

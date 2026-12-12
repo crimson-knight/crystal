@@ -131,8 +131,8 @@ ensure
   ir_file.try(&.delete)
 end
 
-private def load_part_ir(plan : LLVM::PartitionPlan, index : Int32) : String
-  context, mod, _ = plan.load_part(index)
+private def first_part_ir(plan : LLVM::PartitionPlan) : String
+  context, mod, _ = plan.load_part(0)
   mod.to_s
 ensure
   context.try(&.dispose)
@@ -214,65 +214,65 @@ private NAMED_STRUCT_IR = <<-LLVM
 
 describe LLVM::Module do
   describe "#plan_partitions" do
-    it "copies a small callee of another partition as a local function, together with its private helper" do
-      context = LLVM::Context.new
-      mod = parse_ir_module(context, PARTITIONED_IR)
-      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
-        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
-      fail "the module was not split" unless plan
-      begin
-        list_of_part_texts = Array.new(2) do |index|
-          part_context = LLVM::Context.new
-          LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
-        end
-        first_part, second_part = list_of_part_texts
-
-        first_part.should contain("define void @aaa_root(")
-        first_part.should contain("define internal void @zzz_wrapper(")
-        first_part.should contain("define internal void @zzz_helper(")
-        first_part.should_not contain("define void @zzz_root(")
-
-        second_part.should contain("define void @zzz_root(")
-        second_part.should contain("define internal void @zzz_wrapper(")
-        second_part.should contain("define internal void @zzz_helper(")
-        second_part.should_not contain("@aaa_root(")
-      ensure
-        plan.dispose
-      end
-    end
-
-    it "copies no weak or linkonce callee of another partition, which the linker may replace" do
-      context = LLVM::Context.new
-      mod = parse_ir_module(context, INTERPOSABLE_IR)
-      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
-        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
-      fail "the module was not split" unless plan
-      begin
-        list_of_part_texts = Array.new(2) do |index|
-          part_context = LLVM::Context.new
-          LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
-        end
-        first_part, second_part = list_of_part_texts
-
-        first_part.should contain("define void @aaa_root(")
-        first_part.should contain("declare void @zzz_weak(")
-        first_part.should contain("declare void @zzz_linkonce(")
-        first_part.should_not contain("define internal void @zzz_weak(")
-        first_part.should_not contain("define internal void @zzz_linkonce(")
-        first_part.should_not contain("define available_externally void @zzz_weak(")
-        first_part.should_not contain("define available_externally void @zzz_linkonce(")
-        # The ordinary callee is copied, so the split did look for copies.
-        first_part.should contain("define internal void @zzz_strong(")
-
-        second_part.should contain("define weak void @zzz_weak(")
-        second_part.should contain("define linkonce void @zzz_linkonce(")
-        second_part.should contain("define void @zzz_strong(")
-      ensure
-        plan.dispose
-      end
-    end
-
     {% unless LibLLVM::IS_LT_170 %}
+      it "copies a small callee of another partition as a local function, together with its private helper" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, PARTITIONED_IR)
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the module was not split" unless plan
+        begin
+          list_of_part_texts = Array.new(2) do |index|
+            part_context = LLVM::Context.new
+            LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
+          end
+          first_part, second_part = list_of_part_texts
+
+          first_part.should contain("define void @aaa_root(")
+          first_part.should contain("define internal void @zzz_wrapper(")
+          first_part.should contain("define internal void @zzz_helper(")
+          first_part.should_not contain("define void @zzz_root(")
+
+          second_part.should contain("define void @zzz_root(")
+          second_part.should contain("define internal void @zzz_wrapper(")
+          second_part.should contain("define internal void @zzz_helper(")
+          second_part.should_not contain("@aaa_root(")
+        ensure
+          plan.dispose
+        end
+      end
+
+      it "copies no weak or linkonce callee of another partition, which the linker may replace" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, INTERPOSABLE_IR)
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the module was not split" unless plan
+        begin
+          list_of_part_texts = Array.new(2) do |index|
+            part_context = LLVM::Context.new
+            LLVM::Module.parse(plan.part_bitcode(index), part_context).to_s
+          end
+          first_part, second_part = list_of_part_texts
+
+          first_part.should contain("define void @aaa_root(")
+          first_part.should contain("declare void @zzz_weak(")
+          first_part.should contain("declare void @zzz_linkonce(")
+          first_part.should_not contain("define internal void @zzz_weak(")
+          first_part.should_not contain("define internal void @zzz_linkonce(")
+          first_part.should_not contain("define available_externally void @zzz_weak(")
+          first_part.should_not contain("define available_externally void @zzz_linkonce(")
+          # The ordinary callee is copied, so the split did look for copies.
+          first_part.should contain("define internal void @zzz_strong(")
+
+          second_part.should contain("define weak void @zzz_weak(")
+          second_part.should contain("define linkonce void @zzz_linkonce(")
+          second_part.should contain("define void @zzz_strong(")
+        ensure
+          plan.dispose
+        end
+      end
+
       it "materializes non-zero partitions referencing function aliases and ifuncs via both #part_bitcode and #load_part without out-of-bounds role reads" do
         context = LLVM::Context.new
         mod = parse_ir_module(context, ALIAS_AND_IFUNC_IR)
@@ -280,7 +280,7 @@ describe LLVM::Module do
           local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
         fail "the alias/ifunc module was not split" unless plan
         begin
-          part0_ir = load_part_ir(plan, 0)
+          part0_ir = first_part_ir(plan)
           part0_ir.should contain("define i32 @aaa_root(")
           part0_ir.should contain("define i32 @fn_target(")
           part0_ir.should contain("define ptr @aa_resolver(")
@@ -356,12 +356,18 @@ describe LLVM::Module do
     {% else %}
       it "returns nil on LLVM versions earlier than 17 without modifying the module" do
         context = LLVM::Context.new
-        mod = parse_ir_module(context, PARTITIONED_IR)
+        # LLVM 14 and earlier default to typed pointers.
+        mod = parse_ir_module(context, <<-LLVM)
+          define void @aaa_root() { ret void }
+          define void @zzz_root() { ret void }
+          LLVM
         before = mod.to_s
         plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
           local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
         plan.should be_nil
         mod.to_s.should eq(before)
+      ensure
+        context.try(&.dispose)
       end
     {% end %}
   end
