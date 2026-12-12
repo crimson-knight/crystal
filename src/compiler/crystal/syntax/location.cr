@@ -37,7 +37,12 @@ struct Crystal::Location
   getter bits : UInt64
 
   def initialize(filename : String | VirtualFile | Nil, line_number : Int32, column_number : Int32)
-    file_index = Location.file_index(filename)
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      table = Fiber.current.frontend_location_table
+      file_index = table && filename.is_a?(String) ? table.file_index(filename) : Location.file_index(filename)
+    {% else %}
+      file_index = Location.file_index(filename)
+    {% end %}
     if file_index < (1_u32 << FILE_BITS) && 0 <= line_number < (1 << LINE_BITS) && 0 <= column_number < (1 << COLUMN_BITS)
       @bits = (file_index.to_u64 << (LINE_BITS + COLUMN_BITS)) | (line_number.to_u64 << COLUMN_BITS) | column_number.to_u64
     else
@@ -59,7 +64,13 @@ struct Crystal::Location
   end
 
   def filename : String | VirtualFile | Nil
-    Location.filename_at(unpack[0])
+    index = unpack[0]
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.filename_at(index)
+      end
+    {% end %}
+    Location.filename_at(index)
   end
 
   def line_number : Int32
@@ -83,6 +94,9 @@ struct Crystal::Location
         }
       end
     return unpacked unless @@has_line_shifts
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      return unpacked if Fiber.current.frontend_location_table
+    {% end %}
     Location.shifted(unpacked)
   end
 
@@ -90,9 +104,6 @@ struct Crystal::Location
   # its file index replaced by the file's first index, so that two words for
   # one place in two versions of a file unpack the same.
   protected def self.shifted(unpacked : {UInt32, Int32, Int32}) : {UInt32, Int32, Int32}
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
-      return unpacked if Fiber.current.frontend_location_table
-    {% end %}
     file_index, line_number, column_number = unpacked
     if shift = @@line_shift_by_file_index[file_index]?
       line_number = shift.apply(line_number)
@@ -273,11 +284,6 @@ struct Crystal::Location
   end
 
   protected def self.file_index(filename : String) : UInt32
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
-      if table = Fiber.current.frontend_location_table
-        return table.file_index(filename)
-      end
-    {% end %}
     synchronize do
       # The lexer asks for the same filename object once per token.
       if filename.same?(@@last_filename)
@@ -295,11 +301,6 @@ struct Crystal::Location
   end
 
   protected def self.filename_at(index : UInt32) : String | VirtualFile | Nil
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
-      if table = Fiber.current.frontend_location_table
-        return table.filename_at(index)
-      end
-    {% end %}
     file = synchronize { @@files[index]? }
     file.is_a?(WeakRef(VirtualFile)) ? file.value : file
   end
