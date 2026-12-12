@@ -1,0 +1,105 @@
+name: Contributor process
+
+# Puts the contributor process (.github/CONTRIBUTING.md) in front of people and
+# their agents at the moment it applies: a greeting on every new issue, and
+# /claim and /release on an issue. Same rules as amberframework/amber.
+#
+# Safety, because these jobs react to text from people outside the project:
+# - No code from a pull request or a fork runs here. The script below is the
+#   only code, and it reads titles, bodies and comments as data from the event.
+# - No `${{ }}` expression holding user text appears in a `run:` or `script:`.
+# - The token can write issues and nothing else.
+# - The action is pinned to a full commit SHA.
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  greet-issue:
+    name: Greet a new issue
+    if: github.event_name == 'issues' && github.event.issue.user.type != 'Bot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const body = [
+              'Thanks for the issue. Before anyone writes code for it, the steps in [CONTRIBUTING.md](https://github.com/crimson-knight/crystal/blob/incremental-compilation/.github/CONTRIBUTING.md) apply:',
+              '',
+              '1. Read this thread and its linked pull requests.',
+              '2. A maintainer confirms the issue is wanted.',
+              '3. Comment `/claim` on a line of its own to take it. A workflow assigns you and adds the `claimed` label.',
+              '4. Open a pull request whose description says `Closes #' + context.issue.number + '`. The pull request check turns red until it links an issue you claimed.',
+              '',
+              'Stopping? Comment `/release`.',
+            ].join('\n');
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+
+  claim-or-release:
+    name: Claim or release an issue
+    if: >-
+      github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+      github.event.comment.user.type != 'Bot' &&
+      (contains(github.event.comment.body, '/claim') || contains(github.event.comment.body, '/release'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: contributor-process-claim-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            const commenter = comment.user.login;
+            const lines = comment.body.split(/\r?\n/).map((line) => line.trim());
+            const wantsClaim = lines.includes('/claim');
+            const wantsRelease = lines.includes('/release');
+            if (!wantsClaim && !wantsRelease) return;
+
+            const reply = (text) => github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body: text });
+            const holders = issue.assignees.map((assignee) => assignee.login);
+            const hasClaimLabel = issue.labels.some((label) => (typeof label === 'string' ? label : label.name) === 'claimed');
+            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association);
+
+            if (wantsClaim) {
+              if (issue.state !== 'open') { await reply('@' + commenter + ' this issue is closed, so it cannot be claimed.'); return; }
+              if (holders.includes(commenter)) { await reply('@' + commenter + ' you already hold this issue.'); return; }
+              if (holders.length > 0 || hasClaimLabel) {
+                const who = holders.length > 0 ? holders.map((login) => '@' + login).join(', ') : 'someone';
+                await reply('@' + commenter + ' this issue is already claimed by ' + who + '. Pick another issue, or ask on this thread whether they want help. Nothing changed.');
+                return;
+              }
+              const assigned = await github.rest.issues.addAssignees({ ...context.repo, issue_number: issue.number, assignees: [commenter] });
+              await github.rest.issues.addLabels({ ...context.repo, issue_number: issue.number, labels: ['claimed'] });
+              const isAssigned = assigned.data.assignees.some((assignee) => assignee.login === commenter);
+              await reply(isAssigned
+                ? '@' + commenter + ' claimed. Open a draft pull request with `Closes #' + issue.number + '` at your first commit so nobody starts the same work. Stopping? Comment `/release`.'
+                : '@' + commenter + ' the `claimed` label is on, but GitHub would not assign you. A maintainer will assign you. Open a draft pull request with `Closes #' + issue.number + '` at your first commit.');
+              return;
+            }
+
+            if (!holders.includes(commenter) && !isMaintainer) {
+              await reply('@' + commenter + ' only the person holding this issue, or a maintainer, can release it. Nothing changed.');
+              return;
+            }
+            if (holders.length === 0 && !hasClaimLabel) { await reply('Nobody holds this issue, so there is nothing to release.'); return; }
+            const toRemove = isMaintainer ? holders : holders.filter((login) => login === commenter);
+            if (toRemove.length > 0) {
+              await github.rest.issues.removeAssignees({ ...context.repo, issue_number: issue.number, assignees: toRemove });
+            }
+            if (toRemove.length === holders.length && hasClaimLabel) {
+              await github.rest.issues.removeLabel({ ...context.repo, issue_number: issue.number, name: 'claimed' });
+            }
+            await reply('Released by @' + commenter + '. The issue is ready for someone else; a branch left behind stays, and the next person may build on it with credit.');

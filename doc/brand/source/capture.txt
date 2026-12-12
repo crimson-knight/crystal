@@ -1,0 +1,23 @@
+$ cat hello.cr
+puts "hello from crystal-alpha"
+$ crystal-alpha run hello.cr
+hello from crystal-alpha
+$ crystal-alpha help
+Usage: crystal [command] [switches] [program file] [--] [arguments]
+
+Command:
+    init                     generate a new project
+    build                    build an executable
+    clear_cache              clear the compiler cache
+    docs                     generate documentation
+    env                      print Crystal environment information
+    eval                     eval code from args or standard input
+    play                     starts Crystal playground server
+    run (default)            build and run program
+    spec                     build and run specs (in spec directory)
+    tool                     run a tool
+    watch                    watch files and recompile on changes
+    help, --help, -h         show this help
+    version, --version, -v   show version
+
+Run a command followed by --help to see command specific information, ex:

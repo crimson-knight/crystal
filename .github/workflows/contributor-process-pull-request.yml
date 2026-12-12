@@ -1,0 +1,85 @@
+name: Contributor process (pull request)
+
+# The enforcer. Every pull request must link the issue it works on, and the
+# author must hold that issue: `Closes #N`, `Fixes #N`, `Resolves #N` or
+# `Part of #N` for an open issue that has the `claimed` label and the author
+# as an assignee (comment /claim on the issue). A typo or broken link may say
+# `No issue: <why>` instead; a reviewer judges whether the reason holds. Bots
+# are exempt. The job is red until the link is right, and it runs again on
+# every edit of the description.
+#
+# Safety: the token is read-only and the job reads the pull request's text as
+# data. It checks out nothing and runs no code from the pull request.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  issue-is-linked-and-claimed:
+    name: Link a claimed issue
+    if: github.event.action != 'edited' || github.event.changes.body
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user.login;
+            if (pr.user.type === 'Bot') {
+              core.notice('Pull request by a bot: the issue link is not required.');
+              return;
+            }
+            const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const slug = (context.repo.owner + '/' + context.repo.repo).toLowerCase();
+            const numbers = new Set();
+            const linkPattern = /\b(?:clos(?:e[sd]?)|fix(?:e[sd]?)?|resolv(?:e[sd]?)|part of)\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)/gi;
+            for (const match of text.matchAll(linkPattern)) {
+              if (match[1] && match[1].toLowerCase() !== slug) continue;
+              numbers.add(Number(match[2]));
+            }
+            const noIssue = /^\s*No issue:\s*\S.{2,}/im.test(text);
+
+            const problems = [];
+            if (numbers.size === 0 && noIssue) {
+              core.notice('No issue: the reason is given; a reviewer judges whether it holds.');
+              return;
+            }
+            if (numbers.size === 0) {
+              problems.push('The description links no issue. Write `Closes #N` (or `Part of #N`) for an issue you claimed with /claim, or `No issue: <why>` for a typo or a broken link.');
+            }
+            if (numbers.size > 10) {
+              problems.push('The description links ' + numbers.size + ' issues; at most 10 are checked. One concern per pull request.');
+            }
+            for (const number of [...numbers].slice(0, 10)) {
+              let issue;
+              try {
+                issue = (await github.rest.issues.get({ ...context.repo, issue_number: number })).data;
+              } catch (error) {
+                problems.push('#' + number + ' was not found in this repository.');
+                continue;
+              }
+              if (issue.pull_request) { problems.push('#' + number + ' is a pull request, not an issue.'); continue; }
+              if (issue.state !== 'open') { problems.push('#' + number + ' is closed.'); continue; }
+              const labels = issue.labels.map((label) => (typeof label === 'string' ? label : label.name));
+              const holders = issue.assignees.map((assignee) => assignee.login);
+              if (!labels.includes('claimed')) {
+                problems.push('#' + number + ' is not claimed. Comment `/claim` on the issue first.');
+              } else if (!holders.includes(author)) {
+                const who = holders.length > 0 ? holders.map((login) => '@' + login).join(', ') : 'nobody';
+                problems.push('#' + number + ' is held by ' + who + ', not by @' + author + '. Ask on the issue, or pick another.');
+              }
+            }
+            if (problems.length > 0) {
+              const list = problems.map((problem) => '- ' + problem).join('\n');
+              await core.summary.addHeading('Contributor process').addRaw(list, true).write();
+              core.setFailed('The pull request does not meet the contributor process:\n' + list);
+            } else {
+              core.notice('Linked issues are claimed by the author: ' + [...numbers].map((number) => '#' + number).join(', '));
+            }
