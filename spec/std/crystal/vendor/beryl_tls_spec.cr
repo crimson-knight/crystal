@@ -1,4 +1,5 @@
 require "../../spec_helper"
+require "log/spec"
 require "socket"
 require "../../../../src/crystal/vendor/beryl"
 
@@ -39,8 +40,41 @@ private def check_rejected_protocol(protocol : String, message : String) : Array
   context.list_of_alpn_protocols
 end
 
+describe TLS::NamedGroup do
+  it "supports P-384 by name and wire value" do
+    TLS::NamedGroup::Secp384r1.supported?.should be_true
+    TLS::NamedGroup.supported_value?(0x0018_u16).should be_true
+  end
+
+  it "rejects adjacent P-521 and unassigned wire values" do
+    TLS::NamedGroup::Secp521r1.supported?.should be_false
+    TLS::NamedGroup.supported_value?(0x0019_u16).should be_false
+    TLS::NamedGroup.supported_value?(0x001a_u16).should be_false
+    TLS::NamedGroup.supported_value?(0_u16).should be_false
+  end
+end
+
 describe TLS::Context do
+  it "offers P-384 last on both sides and reserves its share for retry" do
+    client = TLS::Context::Client.new
+    hybrid = TLS::NamedGroup::X25519MLKEM768
+    groups = [hybrid, TLS::NamedGroup::X25519, TLS::NamedGroup::Secp256r1, TLS::NamedGroup::Secp384r1]
+    client.list_of_groups.should eq groups
+    TLS::Context::Server.new.list_of_groups.should eq groups
+    client.list_of_key_share_groups.should eq [hybrid, TLS::NamedGroup::X25519]
+  end
+
   describe "ALPN configuration" do
+    it "clears the offer with an empty list through either list setter" do
+      client = TLS::Context::Client.new
+      client.list_of_alpn_protocols = ["h2"]
+      client.alpn_protocols = [] of String
+      client.list_of_alpn_protocols.should be_empty
+      client.alpn_protocols = ["h2"]
+      client.list_of_alpn_protocols = [] of String
+      client.list_of_alpn_protocols.should be_empty
+    end
+
     it "accepts a one-byte name through all three setters" do
       protocol = "a"
       check_accepted_protocol(protocol).should eq [protocol, "h2"]
@@ -86,7 +120,72 @@ describe TLS::CertificateVerifier do
   end
 end
 
+# Read an application byte so both peers have finished logging before inspection.
+private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::NamedGroup?
+  server = TLS::Context::Server.new
+  server.certificate_chain = datapath("beryl_client_certificates", "server.pem")
+  server.private_key = datapath("beryl_client_certificates", "server.key")
+  server.list_of_groups = [group]
+  client = TLS::Context::Client.insecure
+  client.list_of_groups = [group]
+  client.list_of_key_share_groups = [group]
+
+  TCPServer.open("127.0.0.1", 0) do |listener|
+    TCPSocket.open("127.0.0.1", listener.local_address.port) do |peer|
+      listener.accept do |tcp|
+        [peer, tcp].each do |socket|
+          socket.read_timeout = 5.seconds
+          socket.write_timeout = 5.seconds
+        end
+        result = Channel(TLS::NamedGroup? | Exception).new(1)
+        spawn(name: "beryl-warning-server") do
+          server_group = TLS::Socket::Server.open(tcp, server) do |socket|
+            socket.write_byte(42_u8)
+            socket.flush
+            socket.group
+          end
+          result.send(server_group)
+        rescue error
+          result.send(error)
+          tcp.close
+        end
+        TLS::Socket::Client.open(peer, client, hostname: hostname) do |socket|
+          socket.read_byte.should eq 42_u8
+          negotiated = result.receive
+          raise negotiated if negotiated.is_a?(Exception)
+          socket.group.should eq negotiated
+          negotiated
+        end
+      end
+    end
+  end
+end
+
 describe TLS::Socket do
+  it "keeps hybrid and pure ML-KEM connections quiet" do
+    Log.capture("crystal.beryl.tls", :warn) do |logs|
+      negotiate_group(TLS::NamedGroup::X25519MLKEM768, "localhost").should eq TLS::NamedGroup::X25519MLKEM768
+      negotiate_group(TLS::NamedGroup::MLKEM1024, "localhost").should eq TLS::NamedGroup::MLKEM1024
+      logs.empty
+    end
+  end
+
+  it "names both ends of a classical exchange with SNI and identifies unnamed peers without SNI" do
+    {TLS::NamedGroup::X25519 => "localhost", TLS::NamedGroup::Secp256r1 => nil}.each do |group, hostname|
+      Log.capture("crystal.beryl.tls", :warn) do |logs|
+        negotiate_group(group, hostname).should eq group
+        first = logs.next(:warn, /negotiated/).entry.message
+        second = logs.next(:warn, /negotiated/).entry.message
+        logs.empty
+        warning = "negotiated #{group}, not the hybrid post-quantum key exchange X25519MLKEM768: traffic recorded now is open to a future quantum computer"
+        [first, second].sort.should eq [
+          "TLS client connection to #{hostname || "a server it did not name"} #{warning}",
+          "TLS server connection for #{hostname || "a client that sent no server name"} #{warning}",
+        ]
+      end
+    end
+  end
+
   describe "#io" do
     it "returns the wrapped IO itself" do
       io = IO::Memory.new
@@ -200,6 +299,15 @@ describe TLS::Secp256r1Exchange do
 end
 
 describe TLS::Secp384r1Exchange do
+  it "uses the handshake randomness provider for the P-384 share" do
+    randomness = FixedP384Randomness.new
+    exchange = TLS::KeyExchange.generate(TLS::NamedGroup::Secp384r1, randomness)
+    exchange.group.should eq TLS::NamedGroup::Secp384r1
+    exchange.public_key_bytes.should eq randomness.key.public_key.to_uncompressed
+    exchange.wipe
+    randomness.key.to_slice.should eq Bytes.new(48)
+  end
+
   it "sends the uncompressed generator for scalar one and wipes the key" do
     scalar = Bytes.new(48)
     scalar[47] = 1_u8
@@ -234,5 +342,13 @@ describe TLS::Secp384r1Exchange do
     error = expect_raises(TLS::Error) { exchange.shared_secret(point) }
     error.message.should eq "a secp384r1 share off the curve: the bytes do not encode a P-384 public key"
     error.alert_description.should eq TLS::AlertDescription::IllegalParameter
+  end
+end
+
+private class FixedP384Randomness < TLS::HandshakeRandomness
+  getter key = P384::PrivateKey.new(Bytes.new(48, 1_u8))
+
+  def generate_p384_key : P384::PrivateKey
+    key
   end
 end

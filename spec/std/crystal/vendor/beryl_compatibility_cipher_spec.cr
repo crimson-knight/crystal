@@ -48,6 +48,12 @@ describe Crystal::Beryl::Crypto::Compatibility do
         Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, 0_u64).should eq({2_u64, 17})
       end
 
+      context "at the boundary of the low 64-bit word" do
+        it "leaves byte 17 for the next counter after UInt64::MAX" do
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, UInt64::MAX).should eq({1_u64, 16})
+        end
+      end
+
       context "at the boundary: Int32::MAX and 32-bit counter wrap" do
         it "computes non-wrapping block counts and byte steps without Int32 overflow" do
           Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(0, 0_u64).should eq({0_u64, 0})
@@ -70,6 +76,15 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe "#encrypt" do
+      it "carries from the maximum low word into the high word on the next block" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCTR.new(key)
+        # Independent AES-128 block encryptions of 2^64 - 1 and 2^64, big endian.
+        counter = "0000000000000000ffffffffffffffff".hexbytes
+        keystream = cipher.encrypt(Bytes.new(32), initial_counter_block: counter)
+        keystream[0, 16].should eq "39a7ef0a0a5852a8bfd2032344bf9412".hexbytes
+        keystream[16, 16].should eq "13189a6ae4ab07ae70a3aabd30be99de".hexbytes
+      end
+
       it "encrypts a zero block with the AES-128 keystream for counter zero" do
         cipher = Crystal::Beryl::Crypto::Compatibility::AESCTR.new(key)
         cipher.encrypt(Bytes.new(16), initial_counter_block: Bytes.new(16)).should eq "c6a13b37878f5b826f4f8162a1c8d879".hexbytes
@@ -135,7 +150,38 @@ describe Crystal::Beryl::Crypto::Compatibility do
   end
 
   describe Crystal::Beryl::Crypto::Compatibility::AESCBC do
+    # AES-128-CBC of 15 ASCII bytes followed by a single 0x01 padding byte.
+    block = "495a5fb1db6124a9ca7aa584bf49ae7b".hexbytes
+
     describe "#decrypt" do
+      it "returns the unpadded length and writes the 15 plaintext bytes into the caller's buffer" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+        destination = Bytes.new(16, 0xa5_u8)
+        cipher.decrypt(block, into: destination, initialization_vector: initialization_vector).should eq 15
+        destination[0, 15].should eq "0123456789abcde".to_slice
+      end
+
+      it "returns all 16 bytes including the final 0x01 with padding disabled" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+        destination = Bytes.new(16, 0xa5_u8)
+        cipher.decrypt(block, into: destination, initialization_vector: initialization_vector, padding: :none).should eq 16
+        destination.should eq "0123456789abcde\x01".to_slice
+      end
+
+      context "just past the boundary of an exact ciphertext-sized destination" do
+        it "refuses missing, short and long output without changing the buffer" do
+          cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+          [0, 15, 17].each do |size|
+            destination = Bytes.new(size, 0xa5_u8)
+            error = expect_raises(Crystal::Beryl::Crypto::OutputSizeMismatch) do
+              cipher.decrypt(block, into: destination, initialization_vector: initialization_vector)
+            end
+            error.message.should eq "the buffer holds #{size} bytes, the ciphertext 16"
+            destination.should eq Bytes.new(size, 0xa5_u8)
+          end
+        end
+      end
+
       it "rejects read-only output before either decrypting or wiping it" do
         cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
         valid = cipher.encrypt("secret", initialization_vector: initialization_vector)
@@ -220,6 +266,29 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe "#start_decryption" do
+      it "wipes the retained block after successfully returning its plaintext" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+        stream = cipher.start_decryption(initialization_vector: initialization_vector)
+        stream.update(block).should eq Bytes.empty
+        pending = stream.@pending_block
+        pending.should eq block
+        stream.final.should eq "0123456789abcde".to_slice
+        pending.should eq Bytes.new(16)
+        stream.@pending_bytesize.should eq 0
+      end
+
+      it "emits the completed unpadded block immediately and ends with no trailing bytes" do
+        cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)
+        stream = cipher.start_decryption(initialization_vector: initialization_vector, padding: :none)
+        stream.update(block[0, 15]).should eq Bytes.empty
+        pending = stream.@pending_block
+        pending[0, 15].should eq block[0, 15]
+        stream.update(block[15, 1]).should eq "0123456789abcde\x01".to_slice
+        stream.final.should eq Bytes.empty
+        pending.should eq Bytes.new(16)
+        stream.@pending_bytesize.should eq 0
+      end
+
       context "at the boundary: empty ciphertext" do
         it "refuses an empty PKCS#7 stream finalized before the first update" do
           cipher = Crystal::Beryl::Crypto::Compatibility::AESCBC.new(key)

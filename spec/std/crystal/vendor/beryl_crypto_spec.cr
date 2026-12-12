@@ -18,9 +18,45 @@ describe P384::PrivateKey do
     signature_s = "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8"
     signature = key.sign("sample", format: :fixed_width)
     signature.should eq "#{signature_r}#{signature_s}".hexbytes
+    # Both integers need a leading zero to keep the DER sign bit clear.
+    der = "3066023100#{signature_r}023100#{signature_s}".hexbytes
+    key.sign("sample").should eq der
+    digest = Crystal::Beryl::Crypto::V1::SHA384.digest("sample")
+    key.sign_digest(digest, Crystal::Beryl::Crypto::V1::SHA384).should eq der
     peer = P384::PublicKey.new(point)
     peer.verify("sample", signature, format: :fixed_width).should be_true
     peer.verify("sample!", signature, format: :fixed_width).should be_false
+  end
+
+  it "signs a precomputed SHA-256 digest and binds the signature to that digest" do
+    key = P384::PrivateKey.new(scalar)
+    digest = Crystal::Beryl::Crypto::V1::SHA256.digest("sample")
+    signature = key.sign_digest(digest, Crystal::Beryl::Crypto::V1::SHA256)
+    key.public_key.verify_digest(digest, signature).should be_true
+    digest[0] ^= 1_u8
+    key.public_key.verify_digest(digest, signature).should be_false
+  end
+
+  it "copies the scalar on import and export and wipes only the held copy" do
+    input = scalar.dup
+    key = P384::PrivateKey.new(input)
+    input[0] = 0_u8
+    key.to_slice.should eq scalar
+    exported = key.to_slice
+    key.wipe
+    key.to_slice.should eq Bytes.new(48)
+    exported.should eq scalar
+  end
+
+  it "generates distinct keys with usable 48-byte scalars" do
+    first = P384::PrivateKey.generate
+    second = P384::PrivateKey.generate
+    first.to_slice.should_not eq second.to_slice
+    [first, second].each do |key|
+      key.to_slice.size.should eq 48
+      restored = P384::PrivateKey.new(key.to_slice)
+      restored.public_key.verify("sample", key.sign("sample")).should be_true
+    end
   end
 
   it "accepts both scalar endpoints and agrees on the published x coordinate" do
@@ -52,6 +88,14 @@ describe P384::PrivateKey do
 end
 
 describe ProcessorFeatures do
+  {% if flag?(:x86_64) && !flag?(:beryl_portable_ciphers) %}
+    it "sets the runtime vector flag from SSSE3 and SSE4.1 on this CPU" do
+      eax = ebx = ecx = edx = 0_u32
+      asm("cpuid" : "={eax}"(eax), "={ebx}"(ebx), "={ecx}"(ecx), "={edx}"(edx) : "{eax}"(1_u32), "{ecx}"(0_u32))
+      ProcessorFeatures::HAS_VECTOR_INSTRUCTIONS.should eq((ecx & 0x0008_0200_u32) == 0x0008_0200_u32)
+    end
+  {% end %}
+
   describe ".has_x86_64_vector_instructions?" do
     it "ignores unrelated ECX flags when deciding whether to use vector ChaCha20" do
       ProcessorFeatures.has_x86_64_vector_instructions?(0xfff7_fdff_u32).should be_false

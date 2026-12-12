@@ -1,6 +1,7 @@
 require "../../spec_helper"
 require "json"
 require "digest/sha256"
+require "../../../../src/crystal/vendor/beryl/version"
 
 # The offline half of `scripts/vendor_beryl.rb --check`: every
 # file of the vendored copy matches the sha256 its manifest pins, and no file
@@ -35,6 +36,7 @@ describe "the vendored Beryl" do
   it "pins one tagged Beryl release under the Crystal namespace" do
     manifest.source.should eq "https://github.com/amberframework/beryl"
     manifest.tag.should match(/\Av\d+\.\d+\.\d+\z/)
+    manifest.tag.should eq "v#{Crystal::Beryl::VERSION}"
     manifest.commit.should match(/\A[0-9a-f]{40}\z/)
     manifest.tree.should match(/\A[0-9a-f]{40}\z/)
     manifest.tag_object.should match(/\A[0-9a-f]{40}\z/)
