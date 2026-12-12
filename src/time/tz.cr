@@ -1,3 +1,5 @@
+# crystal: strict
+
 # :nodoc:
 # Facilities for time zone lookup based on POSIX TZ strings
 module Time::TZ
@@ -248,7 +250,7 @@ module Time::TZ
     {std_index, dst_index, transition1, transition2}
   end
 
-  private def self.zone_index(zone : Location::Zone, zones : Array(Location::Zone)) : Int
+  private def self.zone_index(zone : Location::Zone, zones : Array(Location::Zone)) : Int32
     if index = zones.index(zone)
       index
     else
@@ -389,13 +391,23 @@ class Time::TZLocation < Time::Location
   # The original TZ string that produced this location.
   @tz_string : String
 
-  protected def initialize(name : String, zones : Array(Zone), @tz_string, @std_index, @dst_index, @transition1, @transition2, transitions = [] of ZoneTransition)
+  protected def initialize(
+    name : String,
+    zones : Array(Zone),
+    @tz_string : String,
+    @std_index : Int32,
+    @dst_index : Int32,
+    @transition1 : TZ::POSIXTransition,
+    @transition2 : TZ::POSIXTransition,
+    transitions : Array(ZoneTransition) = [] of ZoneTransition,
+  )
     super(name, zones, transitions)
   end
 
   def_equals_and_hash name, zones, transitions, @tz_string
 
   # :nodoc:
+  @[Override]
   def lookup_with_boundaries(unix_seconds : Int) : {Zone, {Int64, Int64}}
     case
     when zones.empty?
@@ -438,13 +450,21 @@ class Time::WindowsLocation < Time::Location
   # The original Windows Registry key name for this location.
   @key_name : String
 
-  def initialize(name : String, zones : Array(Zone), @key_name, @past_tz_args, @future_tz_args = past_tz_args, transitions = [] of ZoneTransition)
+  def initialize(
+    name : String,
+    zones : Array(Zone),
+    @key_name : String,
+    @past_tz_args : {Int32, Int32, TZ::MonthWeekDay, TZ::MonthWeekDay},
+    @future_tz_args : {Int32, Int32, TZ::MonthWeekDay, TZ::MonthWeekDay} = past_tz_args,
+    transitions : Array(ZoneTransition) = [] of ZoneTransition,
+  )
     super(name, zones, transitions)
   end
 
   def_equals_and_hash name, zones, transitions, @key_name
 
   # :nodoc:
+  @[Override]
   def lookup_with_boundaries(unix_seconds : Int) : {Zone, {Int64, Int64}}
     case
     when zones.empty?

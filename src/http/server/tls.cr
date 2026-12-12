@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "../server"
 require "crystal/vendor/beryl"
 

@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "./common"
 require "uri"
 require "./params"
@@ -67,7 +69,7 @@ class HTTP::Request
     new(method, resource, headers.try(&.dup), body, version, internal: nil)
   end
 
-  private def initialize(method : String, resource : String, headers : Headers? = nil, body : String | Bytes | IO | Nil = nil, version : String = "HTTP/1.1", *, internal)
+  private def initialize(method : String, resource : String, headers : Headers? = nil, body : String | Bytes | IO | Nil = nil, version : String = "HTTP/1.1", *, internal : Nil)
     @method = HTTP.validate_token(method, "Invalid HTTP method")
     @resource = HTTP.validate_resource(resource)
     @headers = headers || Headers.new
@@ -192,7 +194,7 @@ class HTTP::Request
 
   private METHODS = %w(GET HEAD POST PUT DELETE CONNECT OPTIONS PATCH TRACE)
 
-  private def self.parse_request_line(io : IO, max_request_line_size) : RequestLine | HTTP::Status | Nil
+  private def self.parse_request_line(io : IO, max_request_line_size : Int32) : RequestLine | HTTP::Status | Nil
     # Optimization: see if we have a peek buffer
     # (avoids a string allocation for the entire request line)
     if peek = io.peek
@@ -366,12 +368,12 @@ class HTTP::Request
     @uri ||= URI::Parser.new(@resource).parse_request_target.uri
   end
 
-  private def update_query_params
+  private def update_query_params : Nil
     return unless @query_params
     @query_params = uri.query_params
   end
 
-  private def update_uri
+  private def update_uri : Nil
     return unless @query_params
     uri.query = query_params.to_s
   end
@@ -407,7 +409,7 @@ class HTTP::Request
     parse_etags("If-None-Match")
   end
 
-  private def parse_etags(header_name)
+  private def parse_etags(header_name : String) : Array(String)?
     header = headers[header_name]?
 
     return unless header
@@ -447,7 +449,7 @@ class HTTP::Request
     etags
   end
 
-  private def consume_etag(reader)
+  private def consume_etag(reader : Char::Reader) : {Char::Reader, String?}
     start = reader.pos
 
     if reader.current_char == 'W'

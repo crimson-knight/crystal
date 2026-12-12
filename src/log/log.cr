@@ -1,3 +1,5 @@
+# crystal: strict
+
 class Log
   getter source : String
   getter backend : Backend?

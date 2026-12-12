@@ -69,46 +69,6 @@ module Indexable(T)
     fetch(index) { default }
   end
 
-  # Returns the element at the given *index*.
-  #
-  # Negative indices can be used to start counting from the end of the array.
-  # Raises `IndexError` if trying to access an element outside the array's range.
-  #
-  # ```
-  # ary = ['a', 'b', 'c']
-  # ary[0]  # => 'a'
-  # ary[2]  # => 'c'
-  # ary[-1] # => 'c'
-  # ary[-2] # => 'b'
-  #
-  # ary[3]  # raises IndexError
-  # ary[-4] # raises IndexError
-  # ```
-  @[AlwaysInline]
-  def [](index : Int)
-    fetch(index) { raise IndexError.new }
-  end
-
-  # Returns the element at the given *index*.
-  #
-  # Negative indices can be used to start counting from the end of the array.
-  # Returns `nil` if trying to access an element outside the array's range.
-  #
-  # ```
-  # ary = ['a', 'b', 'c']
-  # ary[0]?  # => 'a'
-  # ary[2]?  # => 'c'
-  # ary[-1]? # => 'c'
-  # ary[-2]? # => 'b'
-  #
-  # ary[3]?  # => nil
-  # ary[-4]? # => nil
-  # ```
-  @[AlwaysInline]
-  def []?(index : Int)
-    fetch(index, nil)
-  end
-
   # Traverses the depth of a structure and returns the value.
   # Returns `nil` if not found.
   #
@@ -702,16 +662,6 @@ module Indexable(T)
     ary = Array(U).new(size)
     each { |e| ary << yield e }
     ary
-  end
-
-  # Returns `true` if `self` is empty, `false` otherwise.
-  #
-  # ```
-  # ([] of Int32).empty? # => true
-  # ([1]).empty?         # => false
-  # ```
-  def empty? : Bool
-    size == 0
   end
 
   # Optimized version of `equals?` used when `other` is also an `Indexable`.
@@ -1594,3 +1544,5 @@ private def dup_as_array(a)
 end
 
 require "./indexable/*"
+
+require "./indexable/access"

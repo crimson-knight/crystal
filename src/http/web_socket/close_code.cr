@@ -1,3 +1,5 @@
+# crystal: strict
+
 enum HTTP::WebSocket::CloseCode
   NormalClosure           = 1000
   GoingAway               = 1001
@@ -17,6 +19,7 @@ enum HTTP::WebSocket::CloseCode
 
   # Create a new instance with the given close code, or raise an
   # error if the close code given is not inside 0..4999.
+  @[Override]
   def self.new(close_code : Int32) : self
     unless 0 <= close_code <= 4999
       raise ArgumentError.new("Invalid HTTP::WebSocket::CloseCode: #{close_code}")

@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "./user"
 
 module Crystal::System::Path

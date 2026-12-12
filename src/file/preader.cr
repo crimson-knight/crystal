@@ -1,3 +1,5 @@
+# crystal: strict
+
 # :nodoc:
 class File::PReader < IO
   include IO::Buffered
@@ -14,6 +16,7 @@ class File::PReader < IO
     @pos = 0
   end
 
+  @[Override]
   def unbuffered_read(slice : Bytes) : Int32
     check_open
 
@@ -29,18 +32,22 @@ class File::PReader < IO
     bytes_read.to_i32
   end
 
+  @[Override]
   def unbuffered_write(slice : Bytes) : NoReturn
     raise IO::Error.new("Can't write to read-only IO")
   end
 
+  @[Override]
   def unbuffered_flush : NoReturn
     raise IO::Error.new("Can't flush read-only IO")
   end
 
+  @[Override]
   def unbuffered_rewind : Nil
     @pos = 0
   end
 
+  @[Override]
   def unbuffered_close : Nil
     @closed = true
   end

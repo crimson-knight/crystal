@@ -1,3 +1,5 @@
+# crystal: strict
+
 # IO object that prints an hexadecimal dump of all transferred data.
 #
 # Especially useful for debugging binary protocols on an IO, to understand
@@ -23,15 +25,17 @@
 # 00000000  00 00 00 00                                       ....
 # ```
 class IO::Hexdump < IO
-  def initialize(@io : IO, @output : IO = STDERR, @read = false, @write = false)
+  def initialize(@io : IO, @output : IO = STDERR, @read : Bool = false, @write : Bool = false)
   end
 
+  @[Override]
   def read(slice : Bytes) : Int32
     @io.read(slice).to_i32.tap do |read_bytes|
       slice[0, read_bytes].hexdump(@output) if @read && read_bytes
     end
   end
 
+  @[Override]
   def write(slice : Bytes) : Nil
     return if slice.empty?
 

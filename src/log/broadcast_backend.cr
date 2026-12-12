@@ -1,3 +1,5 @@
+# crystal: strict
+
 # A backend that broadcast to others backends.
 # Each of the referenced backends may have a different severity level filter.
 #
@@ -11,6 +13,7 @@ class Log::BroadcastBackend < Log::Backend
 
   @backends = Hash(Log::Backend, Severity).new
 
+  @[Override]
   def initialize
     super(:direct)
   end
@@ -19,12 +22,14 @@ class Log::BroadcastBackend < Log::Backend
     @backends[backend] = level
   end
 
+  @[Override]
   def write(entry : Entry) : Nil
     @backends.each do |backend, level|
       backend.dispatch(entry) if (@level || level) <= entry.severity
     end
   end
 
+  @[Override]
   def close : Nil
     @backends.each_key &.close
   end

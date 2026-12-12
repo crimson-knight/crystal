@@ -1,3 +1,5 @@
+# crystal: strict
+
 # A Box allows turning any object to a `Void*` and back.
 #
 # A Box's purpose is passing data to C as a `Void*` and then converting that

@@ -1,3 +1,5 @@
+# crystal: strict
+
 # This file includes an implementation of (U)Int128 modulo/division operations
 
 # :nodoc:
