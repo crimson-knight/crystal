@@ -398,20 +398,100 @@ describe "Code gen: top-level code in parts" do
     end
   end
 
-  it "tracks address-taken locals in MainParts::Scan for pointerof and out" do
-    pointerof_node = Crystal::Parser.parse("a = nil; pointerof(a.@field)")
-    pointerof_scan = Crystal::CodeGenVisitor::MainParts::Scan.new
-    pointerof_node.accept pointerof_scan
-    pointerof_scan.address_taken_var_names.should eq(Set{"a"})
+  it "checks whole-region outlining eligibility in MainParts.outlinable_region?" do
+    parse_statements = ->(code : String) do
+      node = Crystal::Parser.parse(code)
+      node.is_a?(Crystal::Expressions) ? node.expressions : [node]
+    end
 
-    out_node = Crystal::Parser.parse("LibFoo.bar(out b)")
-    out_scan = Crystal::CodeGenVisitor::MainParts::Scan.new
-    out_node.accept out_scan
-    out_scan.address_taken_var_names.should eq(Set{"b"})
+    # Eligible clean region (including a plain ProcLiteral without blocks, pointerof, or special vars).
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call(<<-CRYSTAL)).should be_true
+      x = 1
+      fn = ->(v : Int32) { v &+ 1 }
+      x = fn.call(x)
+      CRYSTAL
+
+    # Excluded shape: nested Block at top level, inside control flow, or inside a ProcLiteral.
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("run { 1 }")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("if cond; run { 1 }; end")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("fn = -> { run { 1 } }")).should be_false
+
+    # Excluded shape: pointerof and out at any depth.
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = 1; pointerof(a)")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = nil; pointerof(a.@field)")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("if cond; a = 1; pointerof(a); end")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("fn = -> { a = 1; pointerof(a) }")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("LibFoo.bar(out b)")).should be_false
+
+    # Excluded shape: direct $~ / $? writes and reads at any depth.
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call(%(a = 1; $~ = "x"))).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = 1; $? = 1")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = $~")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = $?")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("a = $1")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("if cond; a = $~; end")).should be_false
+    Crystal::CodeGenVisitor::MainParts.outlinable_region?(parse_statements.call("fn = -> { $~ = 1 }")).should be_false
+
+    # Excluded shape: callee marked as using special vars, both directly and nested.
+    [
+      <<-CRYSTAL,
+        def set_match(v : Int32) : Nil
+          $~ = v
+        end
+
+        def run(&)
+          yield
+        end
+
+        run do
+          set_match(1)
+        end
+        CRYSTAL
+      <<-CRYSTAL,
+        def set_match(v : Int32) : Nil
+          $~ = v
+        end
+
+        def run(&)
+          yield
+        end
+
+        cond = true
+        run do
+          if cond
+            set_match(1)
+          end
+        end
+        CRYSTAL
+      <<-CRYSTAL,
+        def set_match(v : Int32) : Nil
+          $~ = v
+        end
+
+        def run(&)
+          yield
+        end
+
+        run do
+          fn = -> { set_match(1) }
+          fn.call
+        end
+        CRYSTAL
+    ].each do |source|
+      result = semantic(source, inject_primitives: true)
+      root = result.node.as?(Crystal::Expressions) || raise "expected Crystal::Expressions root"
+      run_call = root.expressions.find { |expr| expr.is_a?(Crystal::Call) && expr.name == "run" }.as?(Crystal::Call) ||
+                 raise "expected a call to `run`"
+      block = run_call.block || raise "expected `run` to have a block"
+      body = block.body
+      stmts = body.is_a?(Crystal::Expressions) ? body.expressions : [body]
+      Crystal::CodeGenVisitor::MainParts.outlinable_region?(stmts).should be_false
+    end
   end
 
-  it "preserves address-taken and value-type locals across outlined parts in both compilation modes" do
+  it "excludes regions with nested blocks from outlining and preserves nested block locals" do
     filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    # Covers the nested-block pointerof example and nested StaticArray#to_unsafe.
     source = <<-CRYSTAL
       @[NoInline]
       def touch_buffer(ptr : Int64*, len : Int32) : Int64
@@ -441,19 +521,209 @@ describe "Code gen: top-level code in parts" do
       saved_buf = Pointer(Int64).null
       run do
       #{filler}
-        saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
-        saved_buf = (buf = StaticArray[101_i64, 202_i64, 303_i64, 404_i64]; buf.to_unsafe)
-        # Non-outlinable closure closes the preceding outlined part before clobbering the stack.
+        run do
+          nested = 42_i64
+          saved_ptr = pointerof(nested)
+        end
+        run do
+          buf = StaticArray[101_i64, 202_i64, 303_i64, 404_i64]
+          saved_buf = buf.to_unsafe
+        end
         -> { barrier }
         sink = clobber_stack(8)
         puts "\#{saved_ptr.value},\#{saved_buf[0]},\#{saved_buf[1]},\#{saved_buf[2]},\#{saved_buf[3]},\#{acc},\#{sink != 0}"
       end
       CRYSTAL
 
-    expected = "#{0x1122334455667788_i64},101,202,303,404,300,true\n"
+    expected = "42,101,202,303,404,300,true\n"
 
     [false, true].each do |single_module|
-      with_tempfile("main_parts_address_taken_#{single_module}") do |directory|
+      with_tempfile("main_parts_nested_block_#{single_module}") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        executable_path = File.join(directory, "program")
+        File.write(program_path, source)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = !single_module
+        compiler.single_module = single_module
+        compiler.n_threads = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+          with_env("CRYSTAL_MAIN_PARTS", nil) do
+            compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
+          end
+        end
+
+        unless single_module
+          cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+          Dir.glob(File.join(cache_directory, "126main126*.o")).should be_empty
+        end
+
+        Process.capture([executable_path]).should eq(expected)
+      end
+    end
+
+    # Even a plain nested block without pointerof or StaticArray disqualifies outlining.
+    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        mod = codegen(<<-CRYSTAL, single_module: true)
+          def run(&)
+            yield
+          end
+
+          acc = 0_i64
+          run do
+          #{filler}
+            run do
+              acc = acc &+ 1
+            end
+            acc
+          end
+          CRYSTAL
+        part_names = [] of String
+        mod.functions.each do |func|
+          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        end
+        part_names.should be_empty
+      end
+    end
+  end
+
+  it "excludes regions with pointerof from outlining and preserves stack storage in both modes" do
+    filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    source = <<-CRYSTAL
+      @[NoInline]
+      def touch_buffer(ptr : Int64*, len : Int32) : Int64
+        sum = 0_i64
+        i = 0
+        while i < len
+          sum &+= ptr[i]
+          i &+= 1
+        end
+        sum
+      end
+
+      @[NoInline]
+      def clobber_stack(depth : Int32) : Int64
+        scratch = StaticArray(Int64, 256).new { |i| 0x5a5a5a5a5a5a5a5a_i64 ^ depth ^ i }
+        value = touch_buffer(scratch.to_unsafe, 256)
+        depth > 0 ? clobber_stack(depth - 1) &+ value : value
+      end
+
+      def run(&)
+        yield
+      end
+
+      acc = 0_i64
+      barrier = 0
+      saved_ptr = Pointer(Int64).null
+      run do
+      #{filler}
+        saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
+        -> { barrier }
+        sink = clobber_stack(8)
+        puts "\#{saved_ptr.value},\#{acc},\#{sink != 0}"
+      end
+      CRYSTAL
+
+    expected = "#{0x1122334455667788_i64},300,true\n"
+
+    [false, true].each do |single_module|
+      with_tempfile("main_parts_pointerof_#{single_module}") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        executable_path = File.join(directory, "program")
+        File.write(program_path, source)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = !single_module
+        compiler.single_module = single_module
+        compiler.n_threads = 2
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+          with_env("CRYSTAL_MAIN_PARTS", nil) do
+            compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
+          end
+        end
+
+        unless single_module
+          cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+          Dir.glob(File.join(cache_directory, "126main126*.o")).should be_empty
+        end
+
+        Process.capture([executable_path]).should eq(expected)
+      end
+    end
+
+    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
+      with_env("CRYSTAL_MAIN_PARTS", nil) do
+        mod = codegen(<<-CRYSTAL, single_module: true)
+          def run(&)
+            yield
+          end
+
+          acc = 0_i64
+          barrier = 0
+          saved_ptr = Pointer(Int64).new(0_u64)
+          run do
+          #{filler}
+            saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
+            -> { barrier }
+            saved_ptr.value &+ acc
+          end
+          CRYSTAL
+        part_names = [] of String
+        mod.functions.each do |func|
+          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
+        end
+        part_names.should be_empty
+      end
+    end
+  end
+
+  it "preserves value-type locals in eligible outlined regions in both compilation modes" do
+    filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
+    source = <<-CRYSTAL
+      @[NoInline]
+      def touch_buffer(ptr : Int64*, len : Int32) : Int64
+        sum = 0_i64
+        i = 0
+        while i < len
+          sum &+= ptr[i]
+          i &+= 1
+        end
+        sum
+      end
+
+      @[NoInline]
+      def clobber_stack(depth : Int32) : Int64
+        scratch = StaticArray(Int64, 256).new { |i| 0x5a5a5a5a5a5a5a5a_i64 ^ depth ^ i }
+        value = touch_buffer(scratch.to_unsafe, 256)
+        depth > 0 ? clobber_stack(depth - 1) &+ value : value
+      end
+
+      def run(&)
+        yield
+      end
+
+      acc = 0_i64
+      barrier = 0
+      saved_buf = Pointer(Int64).null
+      run do
+      #{filler}
+        saved_buf = (buf = StaticArray[101_i64, 202_i64, 303_i64, 404_i64]; buf.to_unsafe)
+        # Non-outlinable closure closes the preceding outlined part before clobbering the stack.
+        -> { barrier }
+        sink = clobber_stack(8)
+        puts "\#{saved_buf[0]},\#{saved_buf[1]},\#{saved_buf[2]},\#{saved_buf[3]},\#{acc},\#{sink != 0}"
+      end
+      CRYSTAL
+
+    expected = "101,202,303,404,300,true\n"
+
+    [false, true].each do |single_module|
+      with_tempfile("main_parts_value_type_#{single_module}") do |directory|
         Dir.mkdir_p(directory)
         program_path = File.join(directory, "program.cr")
         executable_path = File.join(directory, "program")
@@ -480,39 +750,9 @@ describe "Code gen: top-level code in parts" do
         Process.capture([executable_path]).should eq(expected)
       end
     end
-
-    # Also verify single-module IR emits outlined parts for this fixture.
-    with_env("CRYSTAL_MAIN_PART_NODES", "50") do
-      with_env("CRYSTAL_MAIN_PARTS", nil) do
-        mod = codegen(<<-CRYSTAL, single_module: true)
-          def run(&)
-            yield
-          end
-
-          acc = 0_i64
-          barrier = 0
-          saved_ptr = Pointer(Int64).new(0_u64)
-          run do
-          #{filler}
-            saved_ptr = (taken = 0x1122334455667788_i64; pointerof(taken))
-            -> { barrier }
-            saved_ptr.value &+ acc
-          end
-          CRYSTAL
-        part_names = [] of String
-        mod.functions.each do |func|
-          part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
-        end
-        {% if flag?(:win32) || flag?(:wasm32) %}
-          part_names.should be_empty
-        {% else %}
-          part_names.should_not be_empty
-        {% end %}
-      end
-    end
   end
 
-  it "preserves implicit special-variable updates across outlined parts in both compilation modes" do
+  it "excludes regions with special-variable uses from outlining in both compilation modes" do
     filler = Array.new(24) { |i| "  acc = acc &+ #{i + 1}" }.join("\n")
     source = <<-CRYSTAL
       def set_match(value : String) : Nil
@@ -533,7 +773,6 @@ describe "Code gen: top-level code in parts" do
       #{filler}
         set_match("matched")
         set_status(42)
-        # Non-outlinable closure closes the preceding outlined part before the reads below.
         -> { barrier }
         puts "inside:\#{$~},\#{$?},\#{acc}"
       end
@@ -560,12 +799,10 @@ describe "Code gen: top-level code in parts" do
           end
         end
 
-        {% unless flag?(:win32) || flag?(:wasm32) %}
-          unless single_module
-            cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
-            Dir.glob(File.join(cache_directory, "126main126*.o")).should_not be_empty
-          end
-        {% end %}
+        unless single_module
+          cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+          Dir.glob(File.join(cache_directory, "126main126*.o")).should be_empty
+        end
 
         Process.capture([executable_path]).should eq(expected)
       end
@@ -603,11 +840,7 @@ describe "Code gen: top-level code in parts" do
         mod.functions.each do |func|
           part_names << func.name if Crystal::CodeGenVisitor::MainParts.part_module_name?(func.name)
         end
-        {% if flag?(:win32) || flag?(:wasm32) %}
-          part_names.should be_empty
-        {% else %}
-          part_names.should_not be_empty
-        {% end %}
+        part_names.should be_empty
       end
     end
   end
@@ -655,6 +888,11 @@ describe "Code gen: top-level code in parts" do
           with_env("CRYSTAL_MAIN_PARTS", nil) do
             compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable_path)
           end
+        end
+
+        unless single_module
+          cache_directory = Crystal::CacheDir.instance.directory_for(program_path)
+          Dir.glob(File.join(cache_directory, "126main126*.o")).should be_empty
         end
 
         Process.capture([executable_path]).should eq(expected)

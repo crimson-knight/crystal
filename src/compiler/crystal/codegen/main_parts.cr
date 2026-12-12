@@ -79,13 +79,83 @@ class Crystal::CodeGenVisitor
       ENV["CRYSTAL_MAIN_PART_NODES"]?.try(&.to_i?).try(&.clamp(SMALLEST_PART_NODE_COUNT..)) || DEFAULT_PART_NODE_COUNT
     end
 
+    # Returns whether *statements* may be partitioned into outlined main parts.
+    #
+    # A region is eligible only when, at any depth, it contains:
+    # - no `Block` (nested blocks allocate locals in the enclosing LLVM
+    #   function and can propagate `$~`/`$?` through `block_context`),
+    # - no `PointerOf` or `Out` (address-taken storage must outlive any part),
+    # - no `$~` or `$?` special-variable read, write, or callee use.
+    def self.outlinable_region?(statements : Array(ASTNode)) : Bool
+      visitor = RegionEligibility.new
+      statements.each do |statement|
+        statement.accept visitor
+        return false unless visitor.eligible?
+      end
+      true
+    end
+
+    private class RegionEligibility < Visitor
+      getter? eligible = true
+
+      def visit(node : ASTNode) : Bool
+        @eligible
+      end
+
+      def visit(node : Block | PointerOf | Out | Global) : Bool
+        @eligible = false
+        false
+      end
+
+      def visit(node : Var) : Bool
+        if node.special_var?
+          @eligible = false
+          return false
+        end
+        @eligible
+      end
+
+      def visit(node : Call) : Bool
+        return false unless @eligible
+        if node.target_defs.try(&.any? { |target_def| (sv = target_def.special_vars) && !sv.empty? })
+          @eligible = false
+          return false
+        end
+        if expanded = node.expanded
+          expanded.accept self
+          return false
+        end
+        @eligible
+      end
+
+      def visit(node : ProcPointer) : Bool
+        return false unless @eligible
+        if node.call?.try(&.target_defs.try(&.any? { |target_def| (sv = target_def.special_vars) && !sv.empty? }))
+          @eligible = false
+          return false
+        end
+        if expanded = node.expanded
+          expanded.accept self
+          return false
+        end
+        @eligible
+      end
+
+      def visit(node : Path) : Bool
+        return false unless @eligible
+        if replacement = node.syntax_replacement
+          replacement.accept self
+          return false
+        end
+        @eligible
+      end
+    end
+
     # What one statement holds: its size, the variables it names outside
     # the procs it creates, and why it must stay where it is, if it must.
     class Scan < Visitor
       getter node_count = 0
       getter var_names = Set(String).new
-      getter address_taken_var_names = Set(String).new
-      getter? uses_special_vars = false
       getter blocker : String?
       @proc_depth = 0
 
@@ -96,61 +166,7 @@ class Crystal::CodeGenVisitor
 
       def visit(node : Var) : Bool
         @node_count += 1
-        if @proc_depth == 0
-          @var_names << node.name
-          @uses_special_vars = true if node.special_var?
-        end
-        true
-      end
-
-      # Records special-variable reads (`$~`, `$?`) represented as `Global`
-      # nodes at top-level proc depth.
-      def visit(node : Global) : Bool
-        @node_count += 1
-        if @proc_depth == 0 && node.name.starts_with?('$')
-          @var_names << node.name
-          @uses_special_vars = true
-        end
-        true
-      end
-
-      # Records locals whose address is taken via `pointerof(x)` or
-      # `pointerof(x.@field)` at top-level proc depth so they remain in the
-      # enclosing function's stack frame.
-      def visit(node : PointerOf) : Bool
-        @node_count += 1
-        if @proc_depth == 0
-          target = node.exp
-          while target.is_a?(ReadInstanceVar)
-            target = target.obj
-          end
-          @address_taken_var_names << target.name if target.is_a?(Var)
-        end
-        true
-      end
-
-      # Records locals passed via `out x` at top-level proc depth so their
-      # stack storage outlives the outlined part.
-      def visit(node : Out) : Bool
-        @node_count += 1
-        if @proc_depth == 0 && (exp = node.exp).is_a?(Var)
-          @address_taken_var_names << exp.name
-        end
-        true
-      end
-
-      # Records implicit special variables (`$~`, `$?`) written by callees at
-      # top-level proc depth so outlined parts receive their storage pointers.
-      def visit(node : Call) : Bool
-        @node_count += 1
-        if @proc_depth == 0
-          node.target_defs.try &.each do |target_def|
-            target_def.special_vars.try do |special_vars|
-              @var_names.concat(special_vars)
-              @uses_special_vars = true unless special_vars.empty?
-            end
-          end
-        end
+        @var_names << node.name if @proc_depth == 0
         true
       end
 
@@ -264,7 +280,6 @@ class Crystal::CodeGenVisitor
     class Group
       getter list_of_indexes = [] of Int32
       getter var_names = Set(String).new
-      getter address_taken_var_names = Set(String).new
       property node_count = 0
       property? outlined = false
       @hasher = IrSkip::Hasher.new
@@ -279,7 +294,6 @@ class Crystal::CodeGenVisitor
         @list_of_indexes << index
         @hasher.mix(head)
         @var_names.concat(scan.var_names)
-        @address_taken_var_names.concat(scan.address_taken_var_names)
         @node_count += scan.node_count
       end
     end
@@ -291,18 +305,19 @@ class Crystal::CodeGenVisitor
     class Plan
       getter list_of_groups = [] of Group
 
-      def self.build?(statements : Array(ASTNode), part_node_count : Int32, *, in_block_context : Bool = false) : Plan?
+      # Builds a partitioning plan for *statements* using a target part size of
+      # *part_node_count* AST nodes, or returns `nil` when the region fails
+      # `MainParts.outlinable_region?`, is below the split threshold, or has no
+      # outlinable groups.
+      def self.build?(statements : Array(ASTNode), part_node_count : Int32) : Plan?
         return nil if statements.size < 2
+        return nil unless MainParts.outlinable_region?(statements)
 
         list_of_scans = statements.map do |statement|
           scan = Scan.new
           statement.accept scan
           scan
         end
-        # Never outline a region inside a yielding method's block context when
-        # it touches `$~` or `$?`, because assignments there must also propagate
-        # to the yielding method's caller via `context.block_context`.
-        return nil if in_block_context && list_of_scans.any?(&.uses_special_vars?)
         total = list_of_scans.sum(0_i64, &.node_count.to_i64)
         return nil if total < part_node_count.to_i64 * SPLIT_FACTOR
 
@@ -360,7 +375,7 @@ class Crystal::CodeGenVisitor
   # large enough (see `MainParts`).
   private def accept_scope_body(body : ASTNode, scope_vars : MetaVars?, owner, list_of_arg_names : Array(String)) : Nil
     if body.is_a?(Expressions) && main_parts_apply?
-      if plan = MainParts::Plan.build?(body.expressions, MainParts.part_node_count, in_block_context: !context.block_context?.nil?)
+      if plan = MainParts::Plan.build?(body.expressions, MainParts.part_node_count)
         accept_in_parts(body, plan, scope_vars, owner, list_of_arg_names)
         return
       end
@@ -472,10 +487,9 @@ class Crystal::CodeGenVisitor
   end
 
   # The variables declared in the scope that only one part names, by the
-  # index of that part's group. Variables whose address is taken (`pointerof`,
-  # `out`) or whose stack storage may be passed by pointer (`passed_by_value?`,
-  # such as structs and `StaticArray`) stay in the enclosing function so their
-  # storage outlives the outlined part.
+  # index of that part's group. Variables whose stack storage may be passed by
+  # pointer (`passed_by_value?`, such as structs and `StaticArray`) stay in the
+  # enclosing function so their storage outlives the outlined part.
   private def local_vars_by_group(plan : MainParts::Plan, scope_vars : MetaVars?, owner, list_of_arg_names : Array(String)) : Hash(Int32, Array(MetaVar))
     locals_by_group = {} of Int32 => Array(MetaVar)
     return locals_by_group unless scope_vars
@@ -483,7 +497,6 @@ class Crystal::CodeGenVisitor
     group_index_by_name = {} of String => Int32
     shared_names = Set(String).new
     plan.list_of_groups.each_with_index do |group, group_index|
-      shared_names.concat(group.address_taken_var_names)
       group.var_names.each do |name|
         if !group.outlined?
           shared_names << name
@@ -519,17 +532,14 @@ class Crystal::CodeGenVisitor
     end
   end
 
-  # The variables of the enclosing scope named *names*, plus `self`, the
-  # `with ... yield` receiver, and any special variables (`$~`, `$?`) in scope,
-  # as a part receives them: passed, or void. `nil` when one cannot be passed.
+  # The variables of the enclosing scope named *names*, plus `self` and the
+  # `with ... yield` receiver, as a part receives them: passed, or void.
+  # `nil` when one cannot be passed.
   private def main_part_params(names : Array(String)) : {Array({String, LLVMVar}), Array(String)}?
     list_of_passed = [] of {String, LLVMVar}
     list_of_void_names = [] of String
     names << "self" if context.vars.has_key?("self")
     names << "%scope" if context.vars.has_key?("%scope")
-    context.vars.each_key do |var_name|
-      names << var_name if var_name.starts_with?('$')
-    end
     names.uniq!.sort!
     names.each do |name|
       var = context.vars[name]
