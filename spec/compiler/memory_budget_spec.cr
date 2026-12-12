@@ -97,14 +97,15 @@ describe Crystal::MemoryBudget do
     below_in_memory.worker_count.should eq((expected_multi_room // spilled_worker_bytes).to_i32)
 
     # Boundary for 2 spilled workers vs 1 spilled worker (with 1/16th ceiling skew reserve):
-    # Find exact limit L where L - L // 16 == footprint_bytes + 2 * spilled_worker_bytes.
-    required_after_reserve = footprint_bytes + 2 * spilled_worker_bytes
-    two_spilled_edge = (required_after_reserve * 16 + 14) // 15
-    while two_spilled_edge - (two_spilled_edge // 16) < required_after_reserve
-      two_spilled_edge += 1
+    # Find exact limit L where L - L // 16 >= footprint_bytes + 2 * spilled_worker_bytes,
+    # while (L - 1) - (L - 1) // 16 < footprint_bytes + 2 * spilled_worker_bytes.
+    required_after_reserve = footprint_bytes + 2_i64 * spilled_worker_bytes
+    two_spilled_edge = (required_after_reserve // 15_i64) * 16_i64
+    while two_spilled_edge - (two_spilled_edge // 16_i64) < required_after_reserve
+      two_spilled_edge += 1_i64
     end
-    while (two_spilled_edge - 1) - ((two_spilled_edge - 1) // 16) >= required_after_reserve
-      two_spilled_edge -= 1
+    while (two_spilled_edge - 1_i64) - ((two_spilled_edge - 1_i64) // 16_i64) >= required_after_reserve
+      two_spilled_edge -= 1_i64
     end
 
     compiler.memory_budget = Crystal::MemoryBudget.new(two_spilled_edge - 1)
@@ -161,11 +162,14 @@ describe Crystal::MemoryBudget do
   describe ".default_ceiling and .for_command" do
     it "caps the default ceiling at min(4 GB, 3/4 of physical RAM, system limit)" do
       default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
-      exact_physical = default_cap * Crystal::MemoryBudget::PHYSICAL_MEMORY_DENOMINATOR // Crystal::MemoryBudget::PHYSICAL_MEMORY_NUMERATOR
+      # Smallest physical memory whose 3/4 share reaches default_cap:
+      # (physical // 4) * 3 >= 4_000_000_000  =>  physical // 4 >= 1_333_333_334.
+      min_quarter_for_cap = (default_cap + Crystal::MemoryBudget::PHYSICAL_MEMORY_NUMERATOR - 1) // Crystal::MemoryBudget::PHYSICAL_MEMORY_NUMERATOR
+      threshold_physical = min_quarter_for_cap * Crystal::MemoryBudget::PHYSICAL_MEMORY_DENOMINATOR
 
       Crystal::MemoryBudget.default_ceiling(16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
-      Crystal::MemoryBudget.default_ceiling(exact_physical + 4, nil).bytes.should eq(default_cap)
-      Crystal::MemoryBudget.default_ceiling(exact_physical, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.default_ceiling(threshold_physical, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.default_ceiling(threshold_physical - 4, nil).bytes.should eq((min_quarter_for_cap - 1) * 3)
 
       smaller_physical = 4_i64 * GIBIBYTE
       expected_share = (smaller_physical // 4) * 3
@@ -222,36 +226,31 @@ describe Crystal::MemoryBudget do
     it "compiles a partitioned release program end-to-end when Wave 1 spills bitcode, and refuses an impossible ceiling" do
       source = <<-CRYSTAL
         lib LibC
-          fun printf(format : UInt8*, ...) : Int32
+          fun putchar(character : Int32) : Int32
         end
 
         @[NoInline]
-        def part_alpha(x : Int32) : Int32
-          x * 3 + 1
+        def part_alpha(ch : Int32) : Int32
+          LibC.putchar(ch)
+          49
         end
 
         @[NoInline]
-        def part_beta(x : Int32) : Int32
-          part_alpha(x) + 7
+        def part_beta(ch : Int32) : Int32
+          next_ch = part_alpha(ch)
+          LibC.putchar(next_ch)
+          10
         end
 
         @[NoInline]
-        def part_gamma(x : Int32) : Int32
-          part_beta(x) * 2
-        end
-
-        @[NoInline]
-        def part_delta(x : Int32) : Int32
-          part_gamma(x) - 5
-        end
-
-        def crystal_main : Int32
-          LibC.printf("%d\\n", part_delta(10))
+        def part_gamma(ch : Int32) : Int32
+          newline = part_beta(ch)
+          LibC.putchar(newline)
           0
         end
 
         fun main(argc : Int32, argv : UInt8**) : Int32
-          crystal_main
+          part_gamma(55)
         end
         CRYSTAL
 
