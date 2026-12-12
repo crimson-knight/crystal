@@ -98,7 +98,19 @@ private def unit_with_partitions(compiler) : Crystal::Compiler::ObjectStage::Uni
   compiler.last_list_of_unit_summaries.find! { |unit| unit.original_name == "_main" }
 end
 
-describe "Compiler#release_module_bitcode?" do
+describe "#release_module_bitcode?" do
+  context "at the boundary of the environment switch" do
+    it "accepts exactly 1" do
+      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": "1") { Crystal::Compiler.new.release_module_bitcode?.should be_true }
+    end
+  end
+
+  context "just past the boundary of the environment switch" do
+    it "refuses decorated values and defaults off when missing" do
+      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": "1 ") { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+      with_env("CRYSTAL_RELEASE_MODULE_BITCODE": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
+    end
+  end
   it "is on for CRYSTAL_RELEASE_MODULE_BC=1 only, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_MODULE_BC": nil) { Crystal::Compiler.new.release_module_bitcode?.should be_false }
     {"", "0", "true", "yes", " 1"}.each do |value|
@@ -318,7 +330,19 @@ private def build_partitioned_program_with(directory : String, label : String, *
   compiler
 end
 
-describe "Compiler#release_partition_fibers?" do
+describe "#release_partition_fibers?" do
+  context "at the boundary of the environment switch" do
+    it "accepts exactly 1" do
+      with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1") { Crystal::Compiler.new.release_partition_fibers?.should be_true }
+    end
+  end
+
+  context "just past the boundary of the environment switch" do
+    it "refuses decorated values and defaults off when missing" do
+      with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": "1 ") { Crystal::Compiler.new.release_partition_fibers?.should be_false }
+      with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
+    end
+  end
   it "is on for CRYSTAL_RELEASE_PARTITION_FIBERS=1 only, honors the setter, and leaves the build identity as it is" do
     with_env("CRYSTAL_RELEASE_PARTITION_FIBERS": nil) { Crystal::Compiler.new.release_partition_fibers?.should be_false }
     {"", "0", "true", "yes", " 1"}.each do |value|
@@ -349,10 +373,101 @@ describe "Compiler#release_partition_fibers?" do
   end
 end
 
-describe "Compiler release partition workers" do
+describe "#build" do
+  it "writes the executable and retains valid partition objects on an incremental rebuild" do
+    with_tempfile("release_partition_build_reuse") do |directory|
+      Dir.mkdir_p(directory)
+      program = File.join(directory, "program.cr")
+      File.write(program, PARTITION_RECORDS_PROGRAM)
+      output = File.join(directory, "program")
+      2.times do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 2
+        compiler.incremental = true
+        compiler.debug = Crystal::Debug::None
+        compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), output)
+        partition_record_count(directory).should eq(2)
+        Process.capture(output).should eq(PARTITION_RECORDS_OUTPUT)
+      end
+    end
+  end
+
+  context "at the boundary of partitioning" do
+    it "emits two release partitions at two units" do
+      with_tempfile("release_partition_build_two") do |directory|
+        Dir.mkdir_p(directory)
+        program = File.join(directory, "program.cr")
+        File.write(program, PARTITION_RECORDS_PROGRAM)
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 2
+        compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), File.join(directory, "program"))
+        unit_with_partitions(compiler).partition_count.should eq(2)
+      end
+    end
+  end
+
+  context "just past the boundary toward a single unit" do
+    it "does not split a single release unit" do
+      with_tempfile("release_partition_build_one") do |directory|
+        Dir.mkdir_p(directory)
+        program = File.join(directory, "program.cr")
+        File.write(program, PARTITION_RECORDS_PROGRAM)
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 1
+        compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), File.join(directory, "program"))
+        partition_record_count(directory).should eq(0)
+        cache_files_ending_with(directory, ".p0of1.o").should be_empty
+      end
+    end
+  end
+end
+
+describe "#compile" do
+  context "at the boundary of a single worker" do
+    it "finishes both partitions on the one available lane" do
+      with_tempfile("release_partition_serial_finish") do |directory|
+        Dir.mkdir_p(directory)
+        finished = [] of UInt32
+        result = build_partitioned_program_with(directory, "serial", release_units: 2, n_threads: 1) do |compiler|
+          compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+            finished << partition.index.to_u32 if stage.finished?
+            nil
+          end
+        end
+        finished.should eq([0_u32, 1_u32])
+        unit_with_partitions(result).partition_worker_count.should eq(1)
+      end
+    end
+  end
+
+  context "just past the boundary of an available output path" do
+    it "propagates a failed object rename and leaves no reusable record for that partition" do
+      with_tempfile("release_partition_failed_rename") do |directory|
+        Dir.mkdir_p(directory)
+        record = ""
+        expect_raises(File::Error, "Error renaming file") do
+          build_partitioned_program_with(directory, "blocked", release_units: 2, n_threads: 1) do |compiler|
+            compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+              if stage.emitting? && partition.index == 0
+                record = partition.record_name
+                Dir.mkdir_p(partition.object_name)
+              end
+              nil
+            end
+          end
+        end
+        record.should_not be_empty
+        File.exists?(record).should be_false
+      end
+    end
+  end
   it "builds the same objects and executable on threads of their own as on fibers of the default context (CRYSTAL_RELEASE_PARTITION_FIBERS=1)" do
     with_tempfile("release_partition_workers_threads") do |directory|
       Dir.mkdir_p(directory)
+      File.exists?(executable_of(directory, "threads")).should be_false
       {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
         threads_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)
         fibers_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(8)

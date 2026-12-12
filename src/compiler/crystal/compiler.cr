@@ -828,8 +828,8 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            info = File.info(fp.filename)
-            if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
+            file_metadata = File.info(fp.filename)
+            if file_metadata.modification_time.to_unix_ms != fp.mtime_epoch || file_metadata.size != fp.byte_size
               any_changed = true
               break
             end
@@ -2530,8 +2530,7 @@ module Crystal
 
     # :ditto:
     def release_module_bitcode? : Bool
-      release_module_bitcode = @release_module_bitcode
-      release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
+      release_switch?(@release_module_bitcode, "CRYSTAL_RELEASE_MODULE_BC", ENV)
     end
 
     # :nodoc:
@@ -2565,8 +2564,13 @@ module Crystal
 
     # :ditto:
     def release_partition_fibers? : Bool
-      release_partition_fibers = @release_partition_fibers
-      release_partition_fibers.nil? ? ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1" : release_partition_fibers
+      release_switch?(@release_partition_fibers, "CRYSTAL_RELEASE_PARTITION_FIBERS", ENV)
+    end
+
+    # Both release switches honor an explicit false and read the current
+    # process setting only when the caller has cleared its override.
+    private def release_switch?(override : Bool?, key : String, environment : ENV.class) : Bool
+      override.nil? ? environment[key]? == "1" : override
     end
 
     {% unless flag?(:without_mt) %}
@@ -3318,7 +3322,7 @@ module Crystal
             has_top_level_macro_calls: false,
           )
         end
-      rescue error : Exception
+      rescue IO::Error | SyntaxException | InvalidByteSequenceError
         # If a file can't be read/parsed, skip it.
         # This is best-effort; the main compilation already succeeded.
       end
@@ -3333,13 +3337,13 @@ module Crystal
       program.requires.each do |filename|
         if !cold_build && pre_read && (content = pre_read[filename]?)
           # Reuse content already read during signature extraction
-          info = File.info(filename)
+          file_metadata = File.info(filename)
           content_hash = Crystal::Digest::MD5.hexdigest(content)
           fingerprints[filename] = FileFingerprint.new(
             filename: filename,
-            mtime_epoch: info.modification_time.to_unix_ms,
+            mtime_epoch: file_metadata.modification_time.to_unix_ms,
             content_hash: content_hash,
-            byte_size: info.size,
+            byte_size: file_metadata.size,
           )
         elsif cold_build
           fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
@@ -4604,54 +4608,9 @@ module Crystal
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           compiler.return_free_malloc_memory_to_os
-          {% if flag?(:without_mt) %}
-            list_of_partitions.each do |partition|
-              partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
-              compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
-            end
-            plan.dispose
-            list_of_partitions.each { |partition| prepare_partition(partition) }
-            list_of_partitions.each do |partition|
-              begin
-                finish_partition(partition, list_of_partitions)
-              ensure
-                partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
-                partition.dispose
-              end
-            end
-          {% else %}
-            use_fibers = compiler.release_partition_fibers?
-            {% if Fiber.has_constant?(:ExecutionContext) %}
-              unless use_fibers
-                # Lane 0 runs on the calling thread, so the pool needs at most
-                # `@partition_worker_count - 1` isolated threads, bounded by
-                # the pool's hard cap.
-                @partition_worker_count = @partition_worker_count.clamp(1..(compiler.release_partition_thread_pool.maximum_thread_count.to_i + 1))
-              end
-            {% end %}
-            # Run in two waves of at most `@partition_worker_count` workers so
-            # pool threads never wait on each other: Wave 1 loads and optimizes
-            # every partition, the calling thread joins Wave 1, and Wave 2
-            # drops unused promotions, emits each object, disposes its LLVM
-            # module and context right after emit, and returns freed pages.
-            #
-            # Lane 0 runs directly on the calling thread (reusing its pre-split
-            # allocator cache and keeping total OS threads equal to
-            # `@partition_worker_count`), and Wave 2 pins each remote lane back
-            # to the pool thread that prepared its partition(s) in Wave 1 so
-            # contexts are disposed on the thread that allocated them.
-            prepared_by_lane = Array(Array(ReleasePartition)).new(@partition_worker_count) { [] of ReleasePartition }
-            pool_slot_by_lane = Array(UInt8?).new(@partition_worker_count, nil)
-            # Fiber builds accept the full positive Int32 release-unit range.
-            worker_count = @partition_worker_count.to_u32
-
-            run_prepare_wave(plan, list_of_partitions, worker_count, use_fibers,
-              prepared_by_lane, pool_slot_by_lane)
-            if list_of_partitions.none?(&.failure)
-              run_finish_wave(list_of_partitions, worker_count, use_fibers,
-                prepared_by_lane, pool_slot_by_lane)
-            end
-          {% end %}
+          run_partition_waves(plan, list_of_partitions) do |partition|
+            finish_partition(partition, list_of_partitions)
+          end
         ensure
           list_of_partitions.each(&.dispose)
           plan.dispose
@@ -4670,6 +4629,51 @@ module Crystal
           ObjectStage::PartitionTiming.new(read_seconds: partition.read_seconds, optimize_seconds: partition.optimize_seconds,
             emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
+      end
+
+      private def run_partition_waves(plan : LLVM::PartitionPlan, list_of_partitions : Array(ReleasePartition),
+                                      &finish : ReleasePartition -> Nil) : Nil
+        {% if flag?(:without_mt) %}
+          list_of_partitions.each do |partition|
+            partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
+            compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
+          end
+          plan.dispose
+          list_of_partitions.each { |partition| prepare_partition(partition) }
+          list_of_partitions.each { |partition| finish.call(partition) }
+        {% else %}
+          use_fibers = compiler.release_partition_fibers?
+          {% if Fiber.has_constant?(:ExecutionContext) %}
+            unless use_fibers
+              # Lane 0 runs on the calling thread, so the pool needs at most
+              # `@partition_worker_count - 1` isolated threads, bounded by
+              # the pool's hard cap.
+              @partition_worker_count = @partition_worker_count.clamp(1..(compiler.release_partition_thread_pool.maximum_thread_count.to_i + 1))
+            end
+          {% end %}
+          # Run in two waves of at most `@partition_worker_count` workers so
+          # pool threads never wait on each other: Wave 1 loads and optimizes
+          # every partition, the calling thread joins Wave 1, and Wave 2
+          # drops unused promotions, emits each object, disposes its LLVM
+          # module and context right after emit, and returns freed pages.
+          #
+          # Lane 0 runs directly on the calling thread (reusing its pre-split
+          # allocator cache and keeping total OS threads equal to
+          # `@partition_worker_count`), and Wave 2 pins each remote lane back
+          # to the pool thread that prepared its partition(s) in Wave 1 so
+          # contexts are disposed on the thread that allocated them.
+          prepared_by_lane = Array(Array(ReleasePartition)).new(@partition_worker_count) { [] of ReleasePartition }
+          pool_slot_by_lane = Array(UInt8?).new(@partition_worker_count, nil)
+          # Fiber builds accept the full positive Int32 release-unit range.
+          worker_count = @partition_worker_count.to_u32
+
+          run_prepare_wave(plan, list_of_partitions, worker_count, use_fibers,
+            prepared_by_lane, pool_slot_by_lane)
+          if list_of_partitions.none?(&.failure)
+            run_finish_wave(list_of_partitions, worker_count, use_fibers,
+              prepared_by_lane, pool_slot_by_lane, finish)
+          end
+        {% end %}
       end
 
       {% unless flag?(:without_mt) %}
@@ -4748,7 +4752,8 @@ module Crystal
         private def run_finish_wave(list_of_partitions : Array(ReleasePartition),
                                     worker_count : UInt32, use_fibers : Bool,
                                     prepared_by_lane : Array(Array(ReleasePartition)),
-                                    pool_slot_by_lane : Array(UInt8?)) : Nil
+                                    pool_slot_by_lane : Array(UInt8?),
+                                    finish : Proc(ReleasePartition, Nil)) : Nil
           lane_queues = Array(Channel(ReleasePartition)).new(worker_count) do |lane|
             partitions = prepared_by_lane[lane]
             queue = Channel(ReleasePartition).new(partitions.size)
@@ -4767,7 +4772,7 @@ module Crystal
           run_lane = ->(lane : UInt32) do
             begin
               while partition = lane_queues[lane].receive?
-                finish_one_partition(partition, list_of_partitions)
+                finish_one_partition(partition, finish)
               end
               # With a worker per partition, even a delayed lane owns its
               # queue. Steal only when there are fewer workers than parts.
@@ -4775,7 +4780,7 @@ module Crystal
                 lane_queues.each_with_index do |queue, other_lane|
                   next if other_lane == lane
                   while partition = queue.receive?
-                    finish_one_partition(partition, list_of_partitions)
+                    finish_one_partition(partition, finish)
                   end
                 end
               end
@@ -4797,14 +4802,10 @@ module Crystal
           end
         end
 
-        private def finish_one_partition(partition : ReleasePartition,
-                                         list_of_partitions : Array(ReleasePartition)) : Nil
-          finish_partition(partition, list_of_partitions)
+        private def finish_one_partition(partition : ReleasePartition, finish : Proc(ReleasePartition, Nil)) : Nil
+          finish.call(partition)
         rescue ex
           partition.failure = ex
-        ensure
-          partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
-          partition.dispose
         end
 
         # Runs *block*, one remote worker of a release partition wave, marks it
@@ -4912,6 +4913,7 @@ module Crystal
         end
       ensure
         partition.dispose
+        partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
         compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Finished)
       end
 
