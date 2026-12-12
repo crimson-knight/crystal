@@ -293,6 +293,42 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "invalidates the same relative search path when the working directory changes" do
+      with_tempfile("relative-search-root") do |dir|
+        Dir.mkdir_p(dir)
+        root = File.realpath(dir)
+        entry = File.join(root, "main.cr")
+        File.write(entry, "require \"answer\"\nanswer\n")
+        first = File.join(root, "first")
+        second = File.join(root, "second")
+        {first, second}.each do |project|
+          Dir.mkdir_p(File.join(project, "lib"))
+          File.write(File.join(project, "lib", "empty.cr"), "")
+        end
+        File.write(File.join(first, "lib", "answer.cr"), "def answer : Int32\n  1\nend\n")
+        File.write(File.join(second, "lib", "answer.cr"), "def answer : Int32\n  false\nend\n")
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        previous = ENV["CRYSTAL_PATH"]?
+        begin
+          ENV["CRYSTAL_PATH"] = "lib"
+          Dir.cd(first) do
+            session.check(request).ok?.should be_true
+            session.check(request).mode.should eq("unchanged")
+          end
+          Dir.cd(second) do
+            session.check(request).refusal_reason.should eq("CRYSTAL_PATH changed")
+            cold = session.check(request)
+            cold.mode.should eq("cold_full")
+            cold.list_of_diagnostics.last.message.should contain("must return Int32")
+          end
+          Dir.cd(first) { session.check(request).ok?.should be_true }
+        ensure
+          ENV["CRYSTAL_PATH"] = previous
+        end
+      end
+    end
+
     it "rechecks a live macro input across missing, present and removed values" do
       with_tempfile("macro-env.cr") do |entry|
         key = "CRYSTAL_FRONTEND_MACRO_INPUT_428"
