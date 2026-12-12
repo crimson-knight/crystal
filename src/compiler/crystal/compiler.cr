@@ -7,6 +7,7 @@ require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
+require "./codegen/link"
 require "./codegen/link_record"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
@@ -64,6 +65,75 @@ module Crystal
     record Result,
       program : Program,
       node : ASTNode
+
+    # The small pieces of `Program` that linking, cross-compiling, and Windows
+    # DLL copying still read after IR generation ends, so `Program` and the AST
+    # can be dropped before LLVM optimizes and emits object files.
+    # :nodoc:
+    class LinkContext
+      include Linkable
+
+      getter codegen_target : Codegen::Target
+      getter flags : Set(String)
+      getter link_annotations : Array(LinkAnnotation)
+
+      def initialize(@codegen_target : Codegen::Target, @flags : Set(String), @link_annotations : Array(LinkAnnotation))
+      end
+
+      def self.from(program : Program) : self
+        new(program.codegen_target, program.flags.dup, program.link_annotations)
+      end
+
+      def has_flag?(name : String)
+        @flags.includes?(name)
+      end
+    end
+
+    # One entry from `Program#compiled_macros_cache`, snapshotted before
+    # `Program` is dropped so `--stats` still prints macro run timings.
+    # :nodoc:
+    record MacroRunStat,
+      filename : String,
+      elapsed : Time::Span,
+      reused : Bool
+
+    # What front-end analysis and IR generation hand over to the object and
+    # link stages when `Program` and the AST have been dropped. Allocated as a
+    # class with no `Program` or `ASTNode` fields so returning it passes a
+    # single pointer without copying uninitialized tagged-union payload bytes
+    # onto the caller's stack frame.
+    # :nodoc:
+    class FrontEndOutcome
+      getter units : Array(CompilationUnit)?
+      getter link_context : LinkContext?
+      getter macro_run_stats : Array(MacroRunStat)
+      getter output_dir : String?
+      getter persist : InferPersist::Session?
+      getter? compilation_skipped : Bool
+      getter? front_end_released : Bool
+
+      def initialize(@units : Array(CompilationUnit)?, @link_context : LinkContext?,
+                     @macro_run_stats : Array(MacroRunStat), @output_dir : String?,
+                     @persist : InferPersist::Session?, @compilation_skipped : Bool,
+                     @front_end_released : Bool)
+      end
+    end
+
+    # Front-end outcome when `Program` and the AST stay alive past IR
+    # generation (`#compile`, incremental builds, `--no-codegen`, or a build
+    # server child sharing its heap).
+    # :nodoc:
+    class RetainedFrontEndOutcome < FrontEndOutcome
+      getter program : Program
+      getter node : ASTNode
+
+      def initialize(@program : Program, @node : ASTNode,
+                     units : Array(CompilationUnit)?, link_context : LinkContext?,
+                     macro_run_stats : Array(MacroRunStat), output_dir : String?,
+                     persist : InferPersist::Session?, compilation_skipped : Bool)
+        super(units, link_context, macro_run_stats, output_dir, persist, compilation_skipped, front_end_released: false)
+      end
+    end
 
     # If `true`, doesn't generate an executable but instead
     # creates a `.o` file and outputs a command line to link
@@ -741,8 +811,73 @@ module Crystal
       end
     end
 
+    # Compiles the given *source* into *output_filename* without returning a
+    # `Result`. When nothing after IR generation needs the typed `Program` or
+    # AST (a non-incremental build that does not share its heap with the build
+    # server), drops them right after `Codegen (crystal)` and hands their freed
+    # heap pages back to the OS before LLVM optimizes and emits object files.
+    def build(source : Source | Array(Source), output_filename : String) : Nil
+      return build_with_cache(source, output_filename) unless straight_through?
+
+      CacheDir.instance.with_throwaway_directory do
+        build_with_cache(source, output_filename)
+      end
+    end
+
+    # Whether this build can drop `Program` and the AST as soon as
+    # `Codegen (crystal)` ends: only when the caller does not ask for `Result`,
+    # incremental signatures and cache writes do not run after codegen, and the
+    # process does not share its heap with the build server.
+    def drops_front_end_after_ir_generation?(keep_result : Bool) : Bool
+      !keep_result && !@no_codegen && !@incremental && !shares_typed_program_with_build_server?
+    end
+
     private def compile_with_cache(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
       source = [source] unless source.is_a?(Array)
+      outcome = prepare_front_end(source, output_filename, keep_result: true) { |program| yield program }
+      finish_compilation(outcome, source, output_filename)
+      if outcome.is_a?(RetainedFrontEndOutcome)
+        Result.new outcome.program, outcome.node
+      else
+        raise "BUG: front end was released while returning a Compiler::Result"
+      end
+    end
+
+    private def build_with_cache(source : Source | Array(Source), output_filename : String) : Nil
+      source = [source] unless source.is_a?(Array)
+      outcome = prepare_front_end_for_build(source, output_filename)
+      clear_front_end_stack_residue if outcome.front_end_released?
+      finish_compilation(outcome, source, output_filename)
+    end
+
+    # Zeroes 16 KiB of dead stack frames left below this frame by
+    # `prepare_front_end_for_build` so Boehm's conservative stack scan does not
+    # pin `Program` or the AST through stale stack words. Passing each frame's
+    # buffer to the opaque external C symbol `LibGC.is_heap_ptr` after the
+    # recursive call prevents LLVM from eliminating the `memset` or folding the
+    # recursion into a single frame at `-O3`, without relying on
+    # `GC_clear_stack` (which is throttled to 1-in-13 calls in threaded bdwgc
+    # and can have its bzero optimized away in distro builds).
+    @[NoInline]
+    private def clear_front_end_stack_residue(depth : Int32 = 8) : Nil
+      {% unless flag?(:gc_none) || flag?(:wasm32) %}
+        buffer = uninitialized StaticArray(UInt64, 256)
+        ptr = buffer.to_unsafe.as(Void*)
+        Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
+        clear_front_end_stack_residue(depth - 1) if depth > 1
+        LibGC.is_heap_ptr(ptr)
+      {% end %}
+    end
+
+    # Runs front-end analysis and IR generation in a stack frame of its own so
+    # that `program`, `node`, `llvm_modules`, and `CodeGenVisitor` leave the
+    # stack before `return_free_memory_to_os` runs in `finish_compilation`.
+    @[NoInline]
+    private def prepare_front_end_for_build(source : Array(Source), output_filename : String) : FrontEndOutcome
+      prepare_front_end(source, output_filename, keep_result: false) { }
+    end
+
+    private def prepare_front_end(source : Array(Source), output_filename : String, *, keep_result : Bool, & : Program -> Nil) : FrontEndOutcome
       program = new_program(source)
       yield program
 
@@ -806,6 +941,11 @@ module Crystal
         end
       end
 
+      units = nil
+      link_context = nil
+      output_dir = nil
+      persist = nil
+
       unless compilation_skipped
         persist = persists_type_inference? ? InferPersist::Session.for(self, CacheDir.instance.directory_for(source)) : nil
         @infer_persist_session = persist
@@ -824,7 +964,6 @@ module Crystal
           end
         end
         persist.try &.save(program, node)
-        build_succeeded = false
         begin
           if digest_filename = @infer_reuse_digest_filename
             File.write(digest_filename, InferReuse::TypedProgramDigest.new(program, node).to_json)
@@ -849,42 +988,84 @@ module Crystal
 
           unless @no_codegen
             release_semantic_only_data(program, node)
-            units = codegen program, node, source, output_filename
+            units, output_dir = generate_compilation_units(program, node, source)
+            link_context = LinkContext.from(program)
+          end
+        rescue ex
+          persist.try &.finish(false)
+          raise ex
+        end
+      end
+
+      macro_run_stats = snapshot_macro_run_stats(program)
+      if !compilation_skipped && drops_front_end_after_ir_generation?(keep_result)
+        program.release_after_codegen
+        @program = nil
+        VirtualFile.current_program_files = nil if VirtualFile.current_program_files.same?(program.virtual_files)
+        FrontEndOutcome.new(
+          units: units,
+          link_context: link_context,
+          macro_run_stats: macro_run_stats,
+          output_dir: output_dir,
+          persist: persist,
+          compilation_skipped: false,
+          front_end_released: true,
+        )
+      else
+        RetainedFrontEndOutcome.new(
+          program: program,
+          node: node,
+          units: units,
+          link_context: link_context,
+          macro_run_stats: macro_run_stats,
+          output_dir: output_dir,
+          persist: persist,
+          compilation_skipped: compilation_skipped,
+        )
+      end
+    end
+
+    private def finish_compilation(outcome : FrontEndOutcome, source : Array(Source), output_filename : String) : Nil
+      retained_program = outcome.is_a?(RetainedFrontEndOutcome) ? outcome.program : nil
+      unless outcome.compilation_skipped?
+        build_succeeded = false
+        begin
+          if (units = outcome.units) && (link_context = outcome.link_context) && (output_dir = outcome.output_dir)
+            codegen_objects_and_link(link_context, retained_program, outcome.macro_run_stats, units, output_filename, output_dir,
+              release_front_end_memory: outcome.front_end_released?)
           end
 
-          if @incremental
+          if @incremental && retained_program
             @progress_tracker.stage("Signatures") do
-              extract_and_compare_signatures(program)
+              extract_and_compare_signatures(retained_program)
             end
             @progress_tracker.stage("Cache save") do
-              save_incremental_cache(program, CacheDir.instance.directory_for(source))
+              save_incremental_cache(retained_program, CacheDir.instance.directory_for(source))
             end
           end
           build_succeeded = true
         ensure
-          persist.try &.finish(build_succeeded)
+          outcome.persist.try &.finish(build_succeeded)
         end
       end
 
       {% if flag?(:darwin) %}
         # The executable from the previous build was kept as is.
-        update_dwarf_companion(File.expand_path(output_filename), linked: false) if compilation_skipped && !@cross_compile
+        update_dwarf_companion(File.expand_path(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
       {% end %}
 
       @progress_tracker.clear
-      print_macro_run_stats(program)
-      if units
+      print_macro_run_stats(outcome.macro_run_stats)
+      if units = outcome.units
         @last_list_of_rebuilt_module_names = units.reject(&.reused_previous_compilation?).map(&.original_name)
         @last_list_of_unit_summaries = units.map(&.summary)
         print_codegen_stats(@last_list_of_unit_summaries)
       end
       print_parse_cache_stats
       print_signature_stats
-      print_compilation_skip_stats if compilation_skipped
+      print_compilation_skip_stats if outcome.compilation_skipped?
 
       @current_cached_data = nil
-
-      Result.new program, node
     end
 
     # Runs the semantic pass on the given source, without generating an
@@ -904,7 +1085,7 @@ module Crystal
       node, _ = program.top_level_semantic(node)
 
       @progress_tracker.clear
-      print_macro_run_stats(program)
+      print_macro_run_stats(snapshot_macro_run_stats(program))
 
       Result.new program, node
     end
@@ -1202,7 +1383,7 @@ module Crystal
       bc_flags_changed
     end
 
-    private def codegen(program, node : ASTNode, sources, output_filename)
+    private def generate_compilation_units(program, node : ASTNode, sources) : {Array(CompilationUnit), String}
       {% if LibLLVM::IS_LT_130 %}
         if @codegen_target.architecture == "aarch64"
           stderr.puts "Error: Target #{@codegen_target} requires a Crystal compiler built with LLVM 13 or a later version."
@@ -1321,7 +1502,7 @@ module Crystal
           end
           patched_object = nil
         end
-        CompilationUnit.new(self, program, type_name, llvm_mod, output_dir, bc_flags_changed, release_parts,
+        CompilationUnit.new(self, type_name, llvm_mod, output_dir, bc_flags_changed, release_parts,
           info.list_of_spill_paths, info.list_of_spill_part_hashes, list_of_carried_part_hashes, patched_object)
       end
       @ir_skip_session_to_finish = ir_skip_session
@@ -1329,6 +1510,13 @@ module Crystal
 
       @last_modules_total = units.size
 
+      {units, output_dir}
+    end
+
+    private def codegen_objects_and_link(link_context : LinkContext, program : Program?,
+                                         macro_run_stats : Array(MacroRunStat),
+                                         units : Array(CompilationUnit), output_filename : String, output_dir : String,
+                                         *, release_front_end_memory : Bool) : Nil
       {% if LibLLVM::IS_LT_170 %}
         # initialize the legacy pass manager once in the main thread/process
         # before we start codegen in threads (MT)
@@ -1336,10 +1524,11 @@ module Crystal
       {% end %}
 
       if @cross_compile
-        cross_compile program, units, output_filename
+        cross_compile link_context, units, output_filename, release_front_end_memory: release_front_end_memory
       else
-        units = with_file_lock(output_dir) do |build_lock|
-          codegen program, units, output_filename, output_dir, build_lock
+        with_file_lock(output_dir) do |build_lock|
+          codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
+            release_front_end_memory: release_front_end_memory
         end
 
         {% if flag?(:darwin) %}
@@ -1347,13 +1536,11 @@ module Crystal
         {% end %}
 
         {% if flag?(:msvc) %}
-          copy_dlls(program, output_filename) unless static?
+          copy_dlls(link_context, output_filename) unless static?
         {% end %}
       end
 
       CacheDir.instance.cleanup if @cleanup
-
-      units
     end
 
     # The number of parts the single optimized module is emitted as: more than
@@ -1502,11 +1689,12 @@ module Crystal
       end
     end
 
-    private def cross_compile(program, units, output_filename)
+    private def cross_compile(program : Linkable, units, output_filename, *, release_front_end_memory : Bool = false)
       unit = units.first
       llvm_mod = unit.llvm_mod
 
       @progress_tracker.stage("Codegen (bc+obj)") do
+        return_free_memory_to_os if release_front_end_memory
         optimize llvm_mod, target_machine unless @optimization_mode.o0?
 
         emit_filename = emit_base_filename || output_filename
@@ -1523,7 +1711,7 @@ module Crystal
       stdout.puts command.sub(%("${@}"), args && Process.quote(args))
     end
 
-    private def linker_command(program : Program, object_names, output_filename, output_dir, expand = false, source_dir : String? = nil)
+    private def linker_command(program : Linkable, object_names, output_filename, output_dir, expand = false, source_dir : String? = nil)
       if program.has_flag? "msvc"
         lib_flags = program.lib_flags(@cross_compile)
         lib_flags = expand_lib_flags(lib_flags) if expand
@@ -1819,7 +2007,10 @@ module Crystal
       end
     end
 
-    private def codegen(program, units : Array(CompilationUnit), output_filename, output_dir, build_lock : File)
+    private def codegen(link_context : LinkContext, program : Program?,
+                        macro_run_stats : Array(MacroRunStat),
+                        units : Array(CompilationUnit), output_filename, output_dir, build_lock : File,
+                        *, release_front_end_memory : Bool)
       object_names = units.flat_map &.object_filenames
 
       @progress_tracker.stage(ObjectStage::STAGE_NAME) do
@@ -1829,6 +2020,7 @@ module Crystal
         n_threads = @n_threads.clamp(1..units.size)
 
         if n_threads == 1
+          return_free_memory_to_os if release_front_end_memory
           sequential_codegen(units)
         elsif (worker_executable = @codegen_worker_executable) && units.size > 1
           units_started_at = Time.instant
@@ -1843,7 +2035,7 @@ module Crystal
             # The process the object stage is handed to would outlive the
             # throwaway directory of a straight-through build.
             if object_stage_handoff? && !straight_through?
-              hand_off_object_stage(program, units, list_of_jobs, n_threads, worker_executable,
+              hand_off_object_stage(link_context, program, macro_run_stats, units, list_of_jobs, n_threads, worker_executable,
                 output_filename, output_dir, object_names, stage_started_at, build_lock)
             end
 
@@ -1856,6 +2048,7 @@ module Crystal
             build_objects_in_workers(list_of_jobs, n_threads, worker_executable)
           end
         else
+          return_free_memory_to_os if release_front_end_memory
           parallel_codegen(units, n_threads)
         end
         finish_ir_skip_session(output_dir, units)
@@ -1890,7 +2083,7 @@ module Crystal
       # partition counts as reused: its objects are the ones the last link
       # read, and the link record still checks each object's stamp.
       all_reused = @incremental && !@no_cache && units.all? { |unit| (unit.reused_previous_compilation? || unit.kept_every_partition?) && !unit.patched_lines? }
-      link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
+      link_command = link_record_command(link_context, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
       holding_the_output_lock(output_filename) do
@@ -1904,22 +2097,22 @@ module Crystal
         else
           @progress_tracker.stage("Codegen (linking)") do
             LinkRecord.delete(output_dir)
-            linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
+            linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
             Dir.cd(output_dir) { run_linker linker_name, command, args }
             split_into_parts = units.any? { |unit| unit.part_count > 1 }
-            remove_private_symbols(output_filename) if split_into_parts && program.codegen_target.linux?
+            remove_private_symbols(output_filename) if split_into_parts && link_context.codegen_target.linux?
           end
         end
 
-        if program.has_flag?("wasm32")
+        if link_context.has_flag?("wasm32")
           @progress_tracker.stage("Codegen (wasm-opt)") do
             # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
             # asyncify layer, so skip the --asyncify pass and the asyncify_helper
             # merge. This is a runtime check of the *target* program's flags, not
             # a macro flag on the compiler binary itself.
             run_wasm_opt(output_filename, @optimization_mode,
-              skip_fibers: program.has_flag?("frontend_no_fibers"),
-              needs_pointer_spills: !program.has_flag?("gc_none"))
+              skip_fibers: link_context.has_flag?("frontend_no_fibers"),
+              needs_pointer_spills: !link_context.has_flag?("gc_none"))
           end
         end
 
@@ -1957,9 +2150,20 @@ module Crystal
       end
     end
 
+    # Whether `Semantic (release)` forces a full unmap collection right before
+    # `Codegen (crystal)`: only when a memory budget is active and the process
+    # does not share its heap with the build server. Without a budget, forcing
+    # three full collections traces the still-live front-end graph right before
+    # IR generation allocates again; front-end memory is reclaimed once
+    # `Codegen (crystal)` ends instead.
+    def returns_semantic_memory_before_codegen? : Bool
+      !@memory_budget.nil? && @infer_reuse_handoff.nil?
+    end
+
     # Releases what only semantic analysis needed (untyped def and macro
-    # bodies) and hands the freed heap pages back to the OS, so the memory
-    # LLVM allocates during codegen does not stack on top of it.
+    # bodies) and, when a memory budget is set, hands the freed heap pages back
+    # to the OS so the memory LLVM allocates during codegen does not stack on
+    # top of it.
     #
     # Incremental mode's signature pass, which runs after codegen, reads the
     # list of required files and parses them again; it reads no def body.
@@ -1967,11 +2171,7 @@ module Crystal
       @progress_tracker.stage("Semantic (release)") do
         next if shares_typed_program_with_build_server?
         program.release_semantic_only_data(node)
-        # The code generation child of the build server (`InferReuse`)
-        # shares its heap pages with the server, which keeps the typed
-        # program: unmapping free blocks there returns nothing to the
-        # system, and the three full collections took about 3 s on Grant300.
-        return_free_memory_to_os unless @infer_reuse_handoff
+        return_free_memory_to_os if returns_semantic_memory_before_codegen?
       end
     end
 
@@ -1979,9 +2179,14 @@ module Crystal
       {% if flag?(:gc_none) || flag?(:wasm32) %}
         # no collector, nothing to return
       {% else %}
+        clear_front_end_stack_residue
         LibGC.set_force_unmap_on_gcollect(1)
-        # The first collection frees the released bodies; the next ones
-        # coalesce the free blocks so they can be unmapped.
+        # The first collection frees the released front-end graph and clears
+        # the disappearing links of dead `VirtualFile` entries in `Location`.
+        # Dropping those dead `WeakRef` shells lets the next collections
+        # reclaim their pages, coalesce the free blocks, and unmap them.
+        GC.collect
+        Location.prune_dead_virtual_files
         3.times { GC.collect }
         LibGC.set_force_unmap_on_gcollect(0)
       {% end %}
@@ -2143,16 +2348,18 @@ module Crystal
     #
     # Returns only when the process image could not be replaced; the build
     # then goes on in this process.
-    private def hand_off_object_stage(program, units, list_of_jobs, thread_count, worker_executable,
+    private def hand_off_object_stage(link_context : LinkContext, program : Program?,
+                                      macro_run_stats : Array(MacroRunStat),
+                                      units, list_of_jobs, thread_count, worker_executable,
                                       output_filename, output_dir, object_names, stage_started_at,
                                       build_lock : File) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
         output_filename = File.expand_path(output_filename)
-        linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
+        linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
         writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
-        if @incremental
+        if @incremental && program
           # This process ends with the handoff, so the incremental cache is
           # written now, under a pending name. The object stage gives it its
           # real name once the executable is linked: a build that fails
@@ -2178,7 +2385,7 @@ module Crystal
           linker_name: linker_name,
           linker_command: command,
           list_of_linker_arguments: args,
-          link_record_command: keeps_link_record? ? link_record_command(program, units, object_names, output_filename, output_dir) : nil,
+          link_record_command: keeps_link_record? ? link_record_command(link_context, units, object_names, output_filename, output_dir) : nil,
           list_of_object_names: object_names,
           list_of_hash_record_names: units.map(&.hash_record_name),
           output_directory: output_dir,
@@ -2195,7 +2402,7 @@ module Crystal
           stage_progress: @progress_tracker.stage_progress,
           stage_progress_total: units.size,
           list_of_unit_summaries: units.map(&.summary),
-          stats_report_before_codegen: String.build { |io| print_macro_run_stats(program, io) },
+          stats_report_before_codegen: String.build { |io| print_macro_run_stats(macro_run_stats, io) },
           stats_report_after_codegen: incremental_stats_report,
           pending_incremental_cache_filename: pending_incremental_cache_filename,
           list_of_warnings: warnings.infos,
@@ -2269,18 +2476,24 @@ module Crystal
       wg.wait
     end
 
-    private def print_macro_run_stats(program, io : IO = STDOUT)
+    private def snapshot_macro_run_stats(program : Program) : Array(MacroRunStat)
+      program.compiled_macros_cache.map do |filename, compiled_macro_run|
+        MacroRunStat.new(filename, compiled_macro_run.elapsed, compiled_macro_run.reused)
+      end
+    end
+
+    private def print_macro_run_stats(macro_run_stats : Array(MacroRunStat), io : IO = STDOUT)
       return unless @progress_tracker.stats?
-      return if program.compiled_macros_cache.empty?
+      return if macro_run_stats.empty?
 
       io.puts
       io.puts "Macro runs:"
-      program.compiled_macros_cache.each do |filename, compiled_macro_run|
-        io << " - " << filename << ": "
-        if compiled_macro_run.reused
-          io << "reused previous compilation (#{compiled_macro_run.elapsed})"
+      macro_run_stats.each do |stat|
+        io << " - " << stat.filename << ": "
+        if stat.reused
+          io << "reused previous compilation (#{stat.elapsed})"
         else
-          io << compiled_macro_run.elapsed
+          io << stat.elapsed
         end
         io.puts
       end
@@ -3484,7 +3697,7 @@ module Crystal
       # *llvm_mod* is the unit's module, unless IR generation spilled it to
       # disk: then *list_of_spilled_bitcode_paths* are the files that hold
       # the bitcode of its parts, in the order they are linked.
-      def initialize(@compiler : Compiler, program : Program, @name : String,
+      def initialize(@compiler : Compiler, @name : String,
                      @llvm_mod : LLVM::Module?, @output_dir : String, @bc_flags_changed : Bool,
                      @part_count : Int32 = 1,
                      list_of_spilled_bitcode_paths : Array(String) = [] of String,
@@ -4194,22 +4407,31 @@ module Crystal
           release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
+            plan.dispose
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
             # At most `@partition_worker_count` partitions are read and
             # optimized, or emitted, at the same time: each holds a slot of
-            # *slots* while it does.
+            # *slots* while it does. Once the last partition has copied its
+            # bitcode out of *plan*, the plan and its whole-module bitcode are
+            # freed before the partitions hit peak memory during optimization.
             slots = Channel(Nil).new(@partition_worker_count)
             @partition_worker_count.times { slots.send(nil) }
             everyone_prepared = WaitGroup.new(@part_count)
+            remaining_to_load = Atomic(Int32).new(@part_count)
             workers = WaitGroup.new
             list_of_partitions.each do |partition|
               workers.spawn do
                 prepared = false
                 slots.receive
                 begin
-                  partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
+                  bitcode = begin
+                    plan.part_bitcode(partition.index)
+                  ensure
+                    plan.dispose if remaining_to_load.sub(1) == 1
+                  end
+                  partition.load(bitcode, hashes: !compiler.straight_through?)
                   prepare_partition(partition)
                   prepared = true
                 rescue ex

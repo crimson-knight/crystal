@@ -62,14 +62,14 @@ module Crystal::Playground
       compiler.dsymutil = true
       begin
         Log.info { "Instrumented code compilation started (session=#{@session_key}, tag=#{tag})." }
-        compiler.compile sources, output_filename
+        compiler.build sources, output_filename
       rescue ex
         Log.info { "Instrumented code compilation failed (session=#{@session_key}, tag=#{tag})." }
 
         # due to instrumentation, we compile the original program
         begin
           Log.info { "Original code compilation started (session=#{@session_key}, tag=#{tag})." }
-          compiler.compile Compiler::Source.new("play", source), output_filename
+          compiler.build Compiler::Source.new("play", source), output_filename
         rescue ex
           Log.info { "Original code compilation failed (session=#{@session_key}, tag=#{tag})." }
           send_exception ex, tag
