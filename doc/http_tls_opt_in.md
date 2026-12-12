@@ -25,6 +25,47 @@ and speaks TLS on Beryl, in `HTTP::Client`, `HTTP::WebSocket` and
 `HTTP::Server#bind_tls` alike. TLS is 1.3 only; a peer that speaks only
 TLS 1.2 needs to upgrade.
 
+## Beryl 0.2.12 in the fork
+
+The default TLS group list ends with `secp384r1`. The client sends its
+P-384 share on request (HelloRetryRequest). Each socket that negotiates
+a classical group logs a warning under **`crystal.beryl.tls`**. Use that
+source when configuring logging for the fork.
+
+The ALPN setters accept protocol names of 1 through 255 bytes. Assign the
+complete list with `context.alpn_protocols = ["h2", "http/1.1"]` to
+validate every name before replacing the current list.
+
+Subclasses of `WebPkiVerifier` and `ClientCertificateVerifier` must declare
+their own trust-anchor validation for the CNSA 2.0 profile. Override
+`validates_chain_to_trust_anchor?` to return `true` only when every chain
+accepted by `verify_chain` leads to a trusted anchor.
+
+For deterministic session ticket tests, `Crystal::Beryl::TLS::ServerHandshake.new`
+accepts `now_unix_milliseconds`, a clock returning Unix time in milliseconds
+as an `Int64`. It defaults to `Time.utc.to_unix_ms` for issuing tickets and
+checking their age.
+
+### Crypto examples
+
+For AES-CBC decryption into a caller's buffer, `"".to_slice` is an empty
+read-only destination. With empty ciphertext it is accepted in both modes.
+PKCS#7 returns `nil` because the padding block is missing, while
+`padding: :none` returns `0`. A nonempty read-only destination raises
+`ArgumentError` before any write. A writable buffer is wiped when
+decryption returns `nil`.
+
+For P-384 ECDH, decode the peer's SEC 1 point in the fork's namespace.
+
+```crystal
+require "crystal/vendor/beryl/crypto"
+
+peer_point = Crystal::Beryl::Crypto::V1::P384::PrivateKey.generate.public_key.to_uncompressed
+private_key = Crystal::Beryl::Crypto::V1::P384::PrivateKey.generate
+peer_key = Crystal::Beryl::Crypto::V1::P384::PublicKey.new(peer_point)
+shared_secret = private_key.shared_secret(peer_key) # 48 bytes
+```
+
 ## Digests
 
 `Digest::MD5`, `Digest::SHA1`, `Digest::SHA224`, `Digest::SHA256`,

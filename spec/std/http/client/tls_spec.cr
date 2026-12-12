@@ -1,6 +1,7 @@
 require "../spec_helper"
 require "http/server"
 require "http/client"
+require "log/spec"
 require "http/web_socket"
 require "http/server/handlers/websocket_handler"
 require "../../../support/ssl"
@@ -71,6 +72,32 @@ end
 
 describe HTTP::Client do
   describe "TLS on Beryl" do
+    it "negotiates secp384r1 on retry with a P-384-only server and warns at both ends" do
+      server_context, client_context = http_server_tls_context_pair
+      group = Crystal::Beryl::TLS::NamedGroup::Secp384r1
+      server_context.list_of_groups.last.should eq group
+      client_context.list_of_groups.last.should eq group
+      client_context.list_of_key_share_groups.includes?(group).should be_false
+      server_context.list_of_groups = [group]
+
+      server = HTTP::Server.new { |context| context.response.print "ok" }
+      address = server.bind_tls "127.0.0.1", 0, server_context
+      run_server(server) do
+        Log.capture("crystal.beryl.tls", :warn) do |logs|
+          HTTP::Client.get("https://#{address}/", tls: client_context).body.should eq "ok"
+          # The client and server fibers can finish in either order.
+          first = logs.next(:warn, /negotiated Secp384r1,/).entry.message
+          second = logs.next(:warn, /negotiated Secp384r1,/).entry.message
+          logs.empty
+          warning = "negotiated Secp384r1, not the hybrid post-quantum key exchange X25519MLKEM768: traffic recorded now is open to a future quantum computer"
+          [first, second].sort.should eq [
+            "TLS client connection to 127.0.0.1 #{warning}",
+            "TLS server connection for a client that sent no server name #{warning}",
+          ]
+        end
+      end
+    end
+
     it "verifies the server's certificate by default" do
       server_context, _ = http_tls_context_pair
       with_tls_server(server_context) do |address|

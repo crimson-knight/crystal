@@ -25,6 +25,14 @@
   CJK legacy encoders and decoders take faster paths. From the newer Beryl:
   `Crystal::Beryl::TLS::Socket#close_write` and `#write_closed?`.
 
+- **Beryl 0.2.12** fixes AES-CTR counter wrap and wipes writable AES-CBC
+  output on decryption failure. TLS adds secp384r1 as the last default
+  group and warns on `crystal.beryl.tls` for each connection using a
+  classical group. ALPN setters now reject empty names and names over
+  255 bytes at configuration time. Verifier subclasses that previously
+  inherited a trust-anchor declaration must now explicitly declare it
+  for the CNSA 2.0 profile. See the [fork integration guide](doc/http_tls_opt_in.md#beryl-0212-in-the-fork).
+
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch
   fibers, and Boehm GC and wasi-libc's exit and stdio functions make indirect
