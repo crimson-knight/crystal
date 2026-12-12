@@ -85,6 +85,26 @@ describe "Program#macro_compile with a macro run seed" do
     end
   end
 
+  it "writes fresh seed metadata over a warm ordinary cache" do
+    with_tempfile("warm_seed") do |directory|
+      Dir.mkdir_p(directory)
+      tool = File.join(directory, "warm.cr")
+      File.write(tool, %(print "warm"\n))
+      initial = new_program.macro_compile(tool)
+      folder = File.dirname(initial.filename)
+      File.exists?(File.join(folder, "compiler")).should be_false
+      File.exists?(File.join(folder, "source_digests")).should be_false
+
+      File.touch(tool, Time.utc + 1.hour)
+      new_program.macro_compile(tool).reused.should be_true
+      compiled = with_env("CRYSTAL_MACRO_RUN_SEED": "write") { new_program.macro_compile(tool) }
+      compiled.reused.should be_false
+      Process.capture(compiled.filename).should eq("warm")
+      File.read(File.join(folder, "compiler")).should_not be_empty
+      File.read(File.join(folder, "source_digests")).should contain(tool)
+    end
+  end
+
   it "compiles the program when the build defines flags the seed was not built with" do
     with_seeded_macro_run do |tool, seeded_executable|
       compiled = new_program(flags: ["custom"]).macro_compile(tool)

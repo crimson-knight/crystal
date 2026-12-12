@@ -141,9 +141,12 @@ describe "Compiler with --incremental: skipping the linker" do
       digest_before = digest_of(executable)
 
       build_incrementally(program, executable).compilation_skipped?.should be_true
-      # A touched file is compiled again; every object file comes out the
-      # same, and the linker is skipped.
+      # Touching a file without changing its content reuses the build.
       touch_later(helper)
+      build_incrementally(program, executable).compilation_skipped?.should be_true
+      # A comment edit changes the file content so compilation runs; every
+      # object file comes out the same, and the linker is skipped.
+      File.write(helper, HELPER_SOURCE + "# comment\n")
       rebuild = build_incrementally(program, executable)
       rebuild.compilation_skipped?.should be_false
       rebuild.link_skipped?.should be_true
@@ -289,7 +292,7 @@ describe "Compiler with --incremental: skipping the linker" do
       first_module_hash = Crystal::LinkRecord.from_json(record_text).list_of_module_hashes.compact.first
       File.write(record_filename, record_text.sub(first_module_hash, "0" * first_module_hash.size))
 
-      touch_later(helper)
+      File.write(helper, HELPER_SOURCE + "# force rebuild\n")
       rebuild = build_incrementally(program, executable)
       rebuild.compilation_skipped?.should be_false
       rebuild.link_skipped?.should be_false

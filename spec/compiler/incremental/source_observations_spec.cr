@@ -1,0 +1,180 @@
+require "../../spec_helper"
+
+describe Crystal::Compiler do
+  describe "#record_parsed_source_content" do
+    it "returns the cached digest" do
+      compiler = Crystal::Compiler.new
+      digest = compiler.record_parsed_source_content("source.cr", "a")
+      compiler.parsed_source_digests["source.cr"].should eq({digest, 1_i64})
+    end
+
+    context "at the boundary of an empty source" do
+      it "records zero bytes" do
+        compiler = Crystal::Compiler.new
+        compiler.record_parsed_source_content("empty.cr", "")
+        compiler.parsed_source_digests["empty.cr"].should eq({Crystal::IncrementalCache.content_hash(""), 0_i64})
+      end
+    end
+
+    context "just past the boundary of a same-size edit" do
+      it "replaces the original digest" do
+        compiler = Crystal::Compiler.new
+        first = compiler.record_parsed_source_content("source.cr", "a")
+        compiler.record_parsed_source_content("source.cr", "b")
+        compiler.parsed_source_digests["source.cr"][0].should_not eq(first)
+      end
+    end
+  end
+
+  describe "#record_macro_read_file" do
+    it "hashes the text read by the macro" do
+      compiler = Crystal::Compiler.new
+      compiler.incremental = true
+      compiler.record_macro_read_file("message", "hello")
+      compiler.macro_read_files[File.expand_path("message")].should eq(Crystal::IncrementalCache.content_hash("hello"))
+    end
+
+    context "at the boundary of an empty file" do
+      it "distinguishes an empty read from absence" do
+        compiler = Crystal::Compiler.new
+        compiler.incremental = true
+        compiler.record_macro_read_file("message", "")
+        compiler.macro_read_files[File.expand_path("message")].should eq(Crystal::IncrementalCache.content_hash(""))
+      end
+    end
+
+    context "just past the boundary when a second read sees a different file" do
+      it "leaves a digest that cannot match even after restoration" do
+        compiler = Crystal::Compiler.new
+        compiler.incremental = true
+        compiler.record_macro_read_file("message", nil)
+        compiler.record_macro_read_file("message", "")
+        compiler.record_macro_read_file("message", nil)
+        compiler.macro_read_files[File.expand_path("message")].should eq("")
+        compiler.macro_read_files.should_not be_empty
+      end
+    end
+  end
+end
+
+describe Crystal::InferReuse::SourceRecord do
+  describe "#add_file_read" do
+    it "records the content used during expansion" do
+      record = Crystal::InferReuse::SourceRecord.new
+      record.add_file_read("input", "a")
+      record.content_by_read_file["input"].should eq("a")
+    end
+
+    context "at the boundary with two absent reads" do
+      it "allows reuse" do
+        record = Crystal::InferReuse::SourceRecord.new
+        2.times { record.add_file_read("input", nil) }
+        record.blocked_reason.should be_nil
+      end
+    end
+
+    context "just past the boundary when an empty file appears" do
+      it "refuses to save an ambiguous snapshot" do
+        record = Crystal::InferReuse::SourceRecord.new
+        record.add_file_read("input", nil)
+        record.add_file_read("input", "")
+        record.blocked_reason.should_not be_nil
+      end
+    end
+  end
+
+  describe "#add_file_check" do
+    it "records a negative check" do
+      record = Crystal::InferReuse::SourceRecord.new
+      record.add_file_check("flag", false)
+      record.existence_by_checked_file["flag"].should be_false
+    end
+
+    context "at the boundary when two checks agree" do
+      it "retains a usable record" do
+        record = Crystal::InferReuse::SourceRecord.new
+        2.times { record.add_file_check("flag", true) }
+        record.blocked_reason.should be_nil
+      end
+    end
+
+    context "just past the boundary when a file disappears" do
+      it "keeps the refusal after a restore" do
+        record = Crystal::InferReuse::SourceRecord.new
+        record.add_file_check("flag", true)
+        record.add_file_check("flag", false)
+        record.add_file_check("flag", true)
+        record.blocked_reason.should_not be_nil
+      end
+    end
+  end
+end
+
+private def observed_signatures(source : String)
+  parser = Crystal::Parser.new(source)
+  parser.filename = "input.cr"
+  extractor = Crystal::SignatureExtractor.new
+  parser.parse.accept(extractor)
+  extractor.build_signatures
+end
+
+describe Crystal::SignatureExtractor do
+  describe "#visit" do
+    it "qualifies the receiver of a class method" do
+      signatures = observed_signatures("class A; def self.value; 1; end; end")
+      signatures["input.cr"].method_signatures.first.name.should eq("A::self.value")
+    end
+
+    context "at the boundary of an unchanged signature" do
+      it "ignores a method body edit" do
+        observed_signatures("def value; 1; end").should eq(observed_signatures("def value; 2; end"))
+      end
+    end
+
+    context "just past the boundary with a different receiver" do
+      it "distinguishes class and instance methods" do
+        observed_signatures("def self.value; end").should_not eq(observed_signatures("def value; end"))
+      end
+    end
+  end
+end
+
+private def observe_required_file(content : String?, &)
+  with_tempfile("required_observation") do |directory|
+    Dir.mkdir_p(directory)
+    helper = File.join(directory, "helper.cr")
+    File.write(helper, content) if content
+    compiler = Crystal::Compiler.new
+    compiler.prelude = "empty"
+    compiler.records_source_digests = true
+    source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), %(require "./helper"))
+    compiler.top_level_semantic(source)
+    yield compiler.parsed_source_digests[helper]
+  end
+end
+
+describe Crystal::SemanticVisitor do
+  describe "#visit" do
+    it "records the source a host compiler required" do
+      observe_required_file("VALUE = 1") do |pair|
+        pair.should eq({Crystal::IncrementalCache.content_hash("VALUE = 1"), 9_i64})
+      end
+    end
+
+    context "at the boundary of a required empty file" do
+      it "keeps its digest" do
+        observe_required_file("") do |pair|
+          pair.should eq({Crystal::IncrementalCache.content_hash(""), 0_i64})
+        end
+      end
+    end
+
+    context "just past the boundary with a missing require" do
+      it "refuses the build" do
+        expect_raises(Crystal::CodeError, /helper/) do
+          observe_required_file(nil) { fail "accepted a missing require" }
+        end
+      end
+    end
+  end
+end

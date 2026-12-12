@@ -229,4 +229,44 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
       report["reason"].as_s.should contain("whose output changed")
     end
   end
+
+  it "builds again when only a file a macro read changes after a build that reused the snapshot" do
+    with_project("infer-persist-read-file") do |project|
+      project.write("message.txt", "first\n")
+      project.write("main.cr", MAIN + %(puts {{ read_file("message.txt").strip }}\n))
+      expect_build(project, "Hello world\n11\n0\nfirst\n", reused: false)
+
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\nfirst\n", reused: true)
+
+      # The build that reused the snapshot ran no macro, and its cache still
+      # records what the macros read.
+      path = File.join(project.directory, "message.txt")
+      timestamp = File.info(path).modification_time
+      project.write("message.txt", "FIRST\n")
+      File.utime(timestamp, timestamp, path)
+      File.info(path).modification_time.should eq(timestamp)
+      report = expect_build(project, "Hello world\n15\n0\nFIRST\n", reused: false)
+      report["reason"].as_s.should contain("message.txt")
+    end
+  end
+
+  it "preserves missing optional reads and existence checks across snapshot reuse" do
+    with_project("infer-persist-optional") do |project|
+      project.write("main.cr", MAIN + <<-CRYSTAL)
+        puts {{ read_file?("optional.txt") || "absent" }}
+        puts {{ file_exists?("flag.txt") }}
+        CRYSTAL
+      expect_build(project, "Hello world\n11\n0\nabsent\nfalse\n", reused: false)
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\nabsent\nfalse\n", reused: true)
+      project.write("optional.txt", "")
+      expect_build(project, "Hello world\n15\n0\n\nfalse\n", reused: false)
+
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n\nfalse\n", reused: true)
+      project.write("flag.txt", "")
+      expect_build(project, "Hello world\n11\n0\n\ntrue\n", reused: false)
+    end
+  end
 end

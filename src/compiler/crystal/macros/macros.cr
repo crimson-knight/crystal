@@ -11,8 +11,10 @@ class Crystal::Program
   # filenames ready to be run (so they don't need to be compiled twice),
   # together with the time it took to compile them and whether a previous
   # compilation was reused.
-  # The elapsed time is only needed for stats.
-  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool
+  # The elapsed time is only needed for stats. The manifest describes the
+  # sources and macro reads of this particular executable.
+  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
+    manifest : MacroCompilation? = nil
   property compiled_macros_cache = {} of String => CompiledMacroRun
 
   property interpreted_node_hook : Proc(ASTNode, Bool, Bool, Location?, Nil)? = nil
@@ -124,6 +126,13 @@ class Crystal::Program
       VirtualFile.current_program_files = @program.virtual_files
       compiled_file = compiled_macro_run.filename
 
+      # What the program can read is observed before it runs, so an edit
+      # made while it runs cannot be recorded as the input of its output.
+      if inputs = macro_program_inputs
+        manifest = compiled_macro_run.manifest
+        inputs.observe_run(filename, args, Dir.current, manifest.try(&.list_of_sources), manifest.try(&.inputs))
+      end
+
       out_io = IO::Memory.new
       err_io = IO::Memory.new
       Process.run(compiled_file, args: args, output: out_io, error: err_io)
@@ -131,7 +140,19 @@ class Crystal::Program
     end
   {% end %}
 
-  record RequireWithTimestamp, filename : String, epoch : Int64 do
+  # A file a macro run program was compiled from: its modification time in
+  # whole seconds, and the content hash and byte size of the text the
+  # compilation read (`nil` in a record from an older compiler, which is
+  # never reused).
+  record RequireWithTimestamp, filename : String, epoch : Int64,
+    content_hash : String? = nil, byte_size : Int64? = nil do
+    include JSON::Serializable
+  end
+
+  # The effective sources and compile-time inputs of a generator. Older
+  # caches hold just an array of timestamps, so decoding them fails closed.
+  record MacroCompilation, list_of_sources : Array(RequireWithTimestamp), inputs : MacroProgramInputs,
+    executable_hash : String, working_directory : String do
     include JSON::Serializable
   end
 
@@ -139,16 +160,7 @@ class Crystal::Program
   def macro_compile(filename)
     time = Time.instant
 
-    source = File.read(filename)
-
-    # We store the executable relative to the cache directory for 'filename',
-    # that way if it's already there from a previous compilation, and no file
-    # that this program uses changes, we can simply avoid recompiling it again
-    #
-    # NOTE: it could happen that a macro run program runs macros that could
-    # change the program behaviour even if files don't change, but this is
-    # discouraged (and we should strongly document it) because it prevents
-    # incremental compiles.
+    # Ordinary builds share the cached generator across invocations.
     program_dir = CacheDir.instance.directory_for(filename)
     executable_path = File.join(program_dir, "macro_run")
     recorded_requires_path = File.join(program_dir, "recorded_requires")
@@ -161,15 +173,22 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true)
+    # Writing a seed also produces the compiler identity and source digest
+    # files. Even a valid local executable can lack both of them.
+    unless writing_macro_run_seed?
+      if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+        return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest)
+      end
+
+      if seed = seeded_macro_run(filename)
+        seeded_executable_path, manifest = seed
+        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest)
+      end
     end
 
-    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
-    end
-
-    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
+    source = File.read(filename)
+    host = host_compiler
+    result = host.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use
@@ -178,15 +197,26 @@ class Crystal::Program
       result.program.recorded_requires.to_json(file)
     end
 
-    # Together with their timestamp
-    # (this is the list of all effective files that were required)
+    # Together with their timestamp and the content hash of the text the
+    # compilation read (this is the list of all effective files that were
+    # required). A file the compilation recorded no hash for gets none, so
+    # this executable is never reused and its runs certify no build.
+    digest_by_filename = host.parsed_source_digests
     requires_with_timestamps = result.program.requires.map do |required_file|
-      epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
+      epoch = File.info?(required_file).try(&.modification_time.to_unix) || 0_i64
+      if digest = digest_by_filename[required_file]?
+        content_hash, byte_size = digest
+        RequireWithTimestamp.new(required_file, epoch, content_hash, byte_size)
+      else
+        RequireWithTimestamp.new(required_file, epoch)
+      end
     end
 
+    inputs = result.program.macro_program_inputs || raise Error.new("Missing macro compiler observations")
+    inputs.record_compilation(host, result.program)
+    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(executable_path), Dir.current)
     File.open(requires_path, "w") do |file|
-      requires_with_timestamps.to_json(file)
+      manifest.to_json(file)
     end
 
     # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
@@ -204,7 +234,7 @@ class Crystal::Program
       end
     end
 
-    CompiledMacroRun.new(executable_path, time.elapsed, false)
+    CompiledMacroRun.new(executable_path, time.elapsed, false, manifest)
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -249,8 +279,9 @@ class Crystal::Program
   #
   # so the program is the one this compilation would build. This saves the
   # cold-cache compile of the ECR helper (0.7 s on an Apple M4) in every
-  # clean build of an app that renders ECR templates.
-  private def seeded_macro_run(filename) : String?
+  # clean build of an app that renders ECR templates. Returns the seeded
+  # executable with the sources it was built from.
+  private def seeded_macro_run(filename) : {String, MacroCompilation}?
     return unless default_macro_run_settings?
 
     seed_dir = macro_run_seed_directory(filename)
@@ -263,17 +294,18 @@ class Crystal::Program
     sources_path = File.join(seed_dir, MACRO_RUN_SEED_SOURCES_FILE)
 
     return unless File::Info.executable?(executable_path) && File.exists?(compiler_path) && File.exists?(sources_path)
-    return unless can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+    manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path, seed: true)
+    return unless manifest
+    list_of_sources = manifest.list_of_sources
 
     identity = macro_run_compiler_identity
     return unless identity && File.read(compiler_path) == identity
 
     source_digests = Array(SourceDigest).from_json(File.read(sources_path))
-    requires = Array(RequireWithTimestamp).from_json(File.read(requires_path))
-    return unless source_digests.map(&.filename).sort! == requires.map(&.filename).sort!
+    return unless source_digests.map(&.filename).sort! == list_of_sources.map(&.filename).sort!
     return unless source_digests.all? { |digest| Crystal::Digest::MD5.hexdigest(File.read(digest.filename)) == digest.md5 }
 
-    executable_path
+    {executable_path, manifest}
   rescue IO::Error | JSON::Error
     nil
   end
@@ -366,55 +398,49 @@ class Crystal::Program
       # directory will be the oldest).
       host_compiler.cleanup = false
 
+      # Macro run programs are compiled only when a source changed
+      # (`#reusable_previous_compilation`), which compares the content
+      # hash of the text each compilation read.
+      host_compiler.records_source_digests = true
+
       # No need to generate debug info for macro run programs
       host_compiler.debug = Crystal::Debug::None
     end
   end
-  {% end %}
 
-  private def can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-    return false unless File.exists?(executable_path)
-    return false unless File.exists?(recorded_requires_path)
-    return false unless File.exists?(requires_path)
+  # Compares the complete source set and its contents. A packaged seed also
+  # has an installation timestamp contract (see `#seeded_macro_run`).
+  private def reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path,
+                                            *, seed : Bool = false) : MacroCompilation?
+    return unless File.exists?(executable_path) && File.exists?(recorded_requires_path) && File.exists?(requires_path)
 
-    recorded_requires =
-      begin
-        Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path))
-      rescue JSON::Error
-        return false
-      end
+    manifest = MacroCompilation.from_json(File.read(requires_path))
+    return unless seed || manifest.working_directory == Dir.current
+    return if manifest.inputs.reason_changed(program: self)
 
-    requires_with_timestamps =
-      begin
-        Array(RequireWithTimestamp).from_json(File.read(requires_path))
-      rescue JSON::Error
-        return false
-      end
-
-    # From the recorded requires we reconstruct the effective required files.
-    # We start with the target filename
     required_files = Set{filename}
-    recorded_requires.map do |recorded_require|
-      files = @program.find_in_path(recorded_require.filename, recorded_require.relative_to)
+    Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path)).each do |recorded_require|
+      files = find_in_path(recorded_require.filename, recorded_require.relative_to)
       required_files.concat(files) if files
-    rescue Crystal::CrystalPath::NotFoundError
-      # Maybe the file is gone
-      next
     end
 
-    new_requires_with_timestamps = required_files.map do |required_file|
-      epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
+    sources = manifest.list_of_sources
+    return unless sources.size == required_files.size
+    buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
+    sources.sort_by! &.filename
+    required_files.to_a.sort!.each_with_index do |required_file, index|
+      recorded = sources[index]
+      return unless recorded.filename == required_file
+      source_info = File.info(required_file)
+      return unless source_info.file? && source_info.size == recorded.byte_size
+      return if seed && source_info.modification_time.to_unix != recorded.epoch
+      return unless recorded.content_hash == IncrementalCache.hash_file(required_file, buffer)
     end
 
-    # Quick check: if there are a different number of files, something changed
-    if requires_with_timestamps.size != new_requires_with_timestamps.size
-      return false
-    end
-
-    # Sort both requires and check if they are the same
-    requires_with_timestamps.sort_by! &.filename
-    new_requires_with_timestamps.sort_by! &.filename
-    requires_with_timestamps == new_requires_with_timestamps
+    return unless manifest.executable_hash == IncrementalCache.hash_file(executable_path, buffer)
+    manifest
+  rescue IO::Error | JSON::Error | CrystalPath::NotFoundError
+    nil
   end
+  {% end %}
 end

@@ -59,11 +59,17 @@ module Crystal::InferReuse
     end
 
     def add_file_read(filename : String, content : String?) : Nil
-      @content_by_read_file[filename] = content unless @content_by_read_file.has_key?(filename)
+      if @content_by_read_file.has_key?(filename) && @content_by_read_file[filename] != content
+        block("a macro read different versions of #{filename}")
+      end
+      @content_by_read_file[filename] = content
     end
 
     def add_file_check(filename : String, exists : Bool) : Nil
-      @existence_by_checked_file[filename] = exists unless @existence_by_checked_file.has_key?(filename)
+      if @existence_by_checked_file.has_key?(filename) && @existence_by_checked_file[filename] != exists
+        block("a macro saw #{filename} appear or disappear")
+      end
+      @existence_by_checked_file[filename] = exists
     end
 
     # The output of a command a macro ran (`nil` when it failed); a later
