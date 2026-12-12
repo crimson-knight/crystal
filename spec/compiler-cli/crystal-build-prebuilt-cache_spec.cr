@@ -294,6 +294,28 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
     end
   end
 
+  it "refuses an unusable export destination before compiling or writing the executable" do
+    with_tempfile("prebuilt-export-destination") do |root|
+      app = File.join(root, "app")
+      write_scaffold_fixture(app, app_entry: "app.cr", greeting: "early")
+      trials = {
+        File.join(root, "missing", "bundle") => "destination parent is not a directory",
+        ""                                   => "empty destination",
+        "bin_app"                            => "destination is the build output",
+      }
+      trials.each do |destination, reason|
+        result = capture_result_within(
+          [crystal, "build", "src/app.cr", "-o", "bin_app", "--incremental", "--export-prebuilt-cache", destination],
+          env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: app)
+        result.status.success?.should be_false
+        result.error.should contain("can't export prebuilt cache: #{reason}")
+        File.exists?(File.join(app, "bin_app")).should be_false
+        Dir.children(app).sort.should eq(%w(lib shard.lock src))
+        Dir.exists?(File.join(root, "missing")).should be_false
+      end
+    end
+  end
+
   it "exports only the current link after an ordinary build with unchanged inputs and output" do
     with_tempfile("prebuilt-transition") do |root|
       app = File.join(root, "app")

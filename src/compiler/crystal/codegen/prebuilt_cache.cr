@@ -184,6 +184,18 @@ module Crystal
       end
     end
 
+    # Checks an export destination before the build starts, so a bad path
+    # costs no compilation and leaves no new executable behind. The
+    # destination must be a nonempty path that does not exist yet, under an
+    # existing directory, apart from the executable the build writes.
+    def self.check_export_destination(destination : String, output : String) : Nil
+      raise Refusal.new("empty destination") if destination.empty?
+      raise Refusal.new("destination already exists") if File.exists?(destination, follow_symlinks: false)
+      parent = File.dirname(File.expand_path(destination))
+      raise Refusal.new("destination parent is not a directory: #{parent}") unless Dir.exists?(parent)
+      raise Refusal.new("destination is the build output") if resolve_path(destination) == resolve_path(output)
+    end
+
     # Hashes one regular file, rejecting symlinks and replacements.
     def self.sha256(path : String) : String
       with_file(path) { |file, _| Crystal::Digest::SHA256.hexdigest(file) }

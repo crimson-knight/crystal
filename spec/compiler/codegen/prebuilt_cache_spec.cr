@@ -105,6 +105,33 @@ describe Crystal::PrebuiltCache do
       end
     end
 
+    it "accepts a new export destination and refuses empty, existing, orphaned or output paths" do
+      with_release_prebuilt_cache do
+        Crystal::PrebuiltCache.check_export_destination("fresh", "app")
+        Crystal::PrebuiltCache.check_export_destination("local/fresh", "app")
+        expect_raises(Crystal::PrebuiltCache::Refusal, "empty destination") do
+          Crystal::PrebuiltCache.check_export_destination("", "app")
+        end
+        {"bundle", "local", "local/bc_flags.o3", "."}.each do |path|
+          expect_raises(Crystal::PrebuiltCache::Refusal, "destination already exists") do
+            Crystal::PrebuiltCache.check_export_destination(path, "app")
+          end
+        end
+        {"missing/fresh", "local/bc_flags.o3/fresh"}.each do |path|
+          expect_raises(Crystal::PrebuiltCache::Refusal, "destination parent is not a directory") do
+            Crystal::PrebuiltCache.check_export_destination(path, "app")
+          end
+        end
+        expect_raises(Crystal::PrebuiltCache::Refusal, "destination is the build output") do
+          Crystal::PrebuiltCache.check_export_destination("app", "app")
+        end
+        expect_raises(Crystal::PrebuiltCache::Refusal, "destination is the build output") do
+          Crystal::PrebuiltCache.check_export_destination("local/../app", File.expand_path("app"))
+        end
+        Dir.children(".").sort.should eq(%w(bundle local recipient))
+      end
+    end
+
     it "refuses a replacement object even when the supplier updates its manifest hash" do
       with_release_prebuilt_cache do |cache|
         original = prebuilt_pin

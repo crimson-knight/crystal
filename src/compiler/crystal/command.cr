@@ -314,6 +314,13 @@ class Crystal::Command
   private def build
     config = create_compiler "build"
     export_directory = @export_prebuilt_cache
+    if export_directory
+      begin
+        PrebuiltCache.check_export_destination(export_directory, config.output_filename)
+      rescue error : PrebuiltCache::Refusal | IO::Error
+        raise CompilerError.new("can't export prebuilt cache: #{error.message}")
+      end
+    end
     config.compiler.object_stage_handoff = @object_stage_handoff && export_directory.nil?
     config.compiler.prebuilt_export_directory = export_directory
     if handoff = InferReuse.handoff
