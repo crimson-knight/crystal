@@ -1,6 +1,30 @@
 require "./spec_helper"
 
 describe "crystal tool bounds-specs" do
+  describe "#run" do
+    it "advertises the tool" do
+      Process.capture_result(crystal, "tool", "--help").should(be_success).output.should contain("bounds-specs")
+    end
+
+    context "at the boundary" do
+      it "accepts an export without a spec destination" do
+        with_tempfile("export.cr", "export.json") do |source, schema|
+          File.write(source, "@[Bounds(count: 1..1)]\ndef read(count : Int32)\nend")
+          Process.capture_result(crystal, "tool", "bounds-specs", source, "--openapi", schema).should be_success
+          File.read(schema).should contain(%("minimum": 1))
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a missing source" do
+        result = Process.capture_result(crystal, "tool", "bounds-specs")
+        result.status.success?.should be_false
+        result.should(be_failure).error.should contain("expected one Crystal source file")
+      end
+    end
+  end
+
   it "runs the generated cases and catches an implementation accepting the next value" do
     with_tempfile("bounded.cr", "bounded_spec.cr", "bounded.json") do |source, output, schema|
       fixture = <<-CRYSTAL

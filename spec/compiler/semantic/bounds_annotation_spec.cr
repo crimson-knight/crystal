@@ -1,6 +1,212 @@
 require "../../spec_helper"
 
+private def checked_bound(type : String, rule : String)
+  program = top_level_semantic("@[Bounds(value: #{rule})]\ndef read(value : #{type})\nend").program
+  Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.first, program)["value"]
+end
+
+describe "method annotations" do
+  describe "#top_level_semantic" do
+    it "finds an unused declaration" do
+      top_level_semantic("@[Bounds(returns: 1..2)]\ndef read : Int32\nend").program.list_of_bounded_methods.size.should eq(1)
+    end
+
+    context "at the boundary" do
+      it "leaves plain methods out" do
+        top_level_semantic("def read\nend").program.list_of_bounded_methods.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects untyped returns before a call" do
+        expect_raises(Crystal::TypeException, "explicit type") { top_level_semantic("@[Bounds(returns: 1..1)]\ndef read\nend") }
+      end
+    end
+  end
+
+  describe "#process_annotations" do
+    it "keeps unrelated annotations legal" do
+      assert_no_errors "@[Deprecated]\nclass Sample\nend"
+    end
+
+    context "at the boundary" do
+      it "allows Bounds on methods" do
+        assert_no_errors "@[Bounds(returns: :non_nil)]\ndef read : Int32\nend"
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a misplaced annotation" do
+        expect_raises(Crystal::TypeException, "applies to methods") { semantic("@[Bounds(x: 1..2)]\nmodule Sample\nend") }
+      end
+    end
+  end
+
+  describe "#visit" do
+    it "records the class receiver" do
+      result = semantic("class Demo\n@[Bounds(returns: 0..1)]\ndef self.read : Int32\nend\nend")
+      result.program.list_of_bounded_methods.first.short_reference.should eq("Demo.read")
+    end
+
+    context "at the boundary" do
+      it "keeps parameter names scoped to their method" do
+        assert_no_errors "@[Bounds(x: 1..1)]\ndef a(x : Int32)\nend\n@[Bounds(x: 0..0)]\ndef b(x : Int32)\nend"
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an unknown parameter" do
+        expect_raises(Crystal::TypeException, "unknown") { semantic("@[Bounds(x: 0..1)]\ndef a(y : Int32)\nend") }
+      end
+    end
+  end
+
+  describe "#process_def_annotations" do
+    it "allows annotations to coexist" do
+      assert_no_errors "@[Deprecated]\n@[Bounds(x: 1..2)]\ndef a(x : Int32)\nend"
+    end
+
+    context "at the boundary" do
+      it "combines independent keys" do
+        assert_no_errors "@[Bounds(x: 1..2)]\n@[Bounds(returns: 1..2)]\ndef a(x : Int32) : Int32\nend"
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a duplicate key across annotations" do
+        expect_raises(Crystal::TypeException, "duplicate bound") { semantic("@[Bounds(x: 1..1)]\n@[Bounds(x: 1..1)]\ndef a(x : Int32)\nend") }
+      end
+    end
+  end
+end
+
 describe Crystal::BoundsAnnotation do
+  describe ".from" do
+    it "reads a named parameter" do
+      checked_bound("Int32", "2..12").maximum.should eq(12)
+    end
+
+    context "at the boundary" do
+      it "reads a single value" do
+        checked_bound("UInt8", "[255]").list_of_values.should eq([255])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a value beyond the declared type" do
+        expect_raises(Crystal::TypeException, "outside") { checked_bound("UInt8", "[256]") }
+      end
+    end
+  end
+
+  describe ".new" do
+    it "checks the nil marker" do
+      checked_bound("String?", ":nilable").nullable?.should be_true
+    end
+
+    context "at the boundary" do
+      it "accepts false as the only alternative" do
+        checked_bound("Bool", "[false]").list_of_values.should eq([false])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a number where a Bool is required" do
+        expect_raises(Crystal::TypeException, "Bool literal") { checked_bound("Bool", "[0]") }
+      end
+    end
+  end
+
+  describe "#length?" do
+    it "distinguishes a character count from a value" do
+      checked_bound("String", "1..2").length?.should be_true
+    end
+
+    context "at the boundary" do
+      it "allows empty collections" do
+        checked_bound("Array(String)", "0..0").length?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a negative character count" do
+        expect_raises(Crystal::TypeException, "outside") { checked_bound("String", "-1..0") }
+      end
+    end
+  end
+
+  describe "#integer?" do
+    it "recognizes the abstract integer type" do
+      checked_bound("Int", "0..1").integer?.should be_true
+    end
+
+    context "at the boundary" do
+      it "preserves integers above the signed 32-bit range" do
+        checked_bound("UInt32", "2147483648..2147483648").integer?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a fractional endpoint" do
+        expect_raises(Crystal::TypeException, "expected an integer") { checked_bound("Int32", "0..1.5") }
+      end
+    end
+  end
+
+  describe "#integer_limits" do
+    it "returns limits for the actual integer width" do
+      checked_bound("Int16", "1..10").integer_limits.should eq({-32768, 32767})
+    end
+
+    context "at the boundary" do
+      it "keeps a full unsigned domain" do
+        checked_bound("UInt8", "0..255").integer_limits.should eq({0, 255})
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a value below the signed domain" do
+        expect_raises(Crystal::TypeException, "outside") { checked_bound("Int8", "-129..0") }
+      end
+    end
+  end
+
+  describe "#previous_float" do
+    it "steps by the declared precision" do
+      checked_bound("Float32", "0.0..1.0").previous_float(1.0).should eq(1.0_f32.prev_float.to_f64)
+    end
+
+    context "at the boundary" do
+      it "includes the last value before an exclusive end" do
+        checked_bound("Float64", "0.0...1.0").maximum.should eq(1.0.prev_float)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a half-open singleton" do
+        expect_raises(Crystal::TypeException, "empty range") { checked_bound("Float64", "1.0...1.0") }
+      end
+    end
+  end
+
+  describe "#next_float" do
+    it "advances a double" do
+      checked_bound("Float64", "0.0..1.0").next_float(1.0).should eq(1.0.next_float)
+    end
+
+    context "at the boundary" do
+      it "advances a single precision zero" do
+        checked_bound("Float32", "0.0..0.0").next_float(0.0).should eq(0.0_f32.next_float.to_f64)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects reversed floating limits" do
+        expect_raises(Crystal::TypeException, "empty range") { checked_bound("Float32", "1.0..0.0") }
+      end
+    end
+  end
+
   it "checks unused methods, resolves aliases and normalizes an exclusive edge" do
     result = semantic <<-CRYSTAL
       @[Bounds(count: 1...2, returns: 0..255)]
@@ -27,8 +233,8 @@ describe Crystal::BoundsAnnotation do
 
   it "allows the exact signed and unsigned limits" do
     assert_no_errors <<-CRYSTAL
-      @[Bounds(a: -128..127, b: 0..255, c: 0..4294967295)]
-      def limits(a : Int8, b : UInt8, c : UInt32)
+      @[Bounds(delta: -128..127, byte: 0..255, count: 0..4294967295)]
+      def limits(delta : Int8, byte : UInt8, count : UInt32)
       end
       CRYSTAL
   end

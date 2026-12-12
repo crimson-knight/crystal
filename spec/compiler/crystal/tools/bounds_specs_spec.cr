@@ -5,7 +5,228 @@ private def bounds_generator(code : String)
   Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
 end
 
+private def bound_samples(rule : String, type : String = "Int32")
+  program = top_level_semantic("@[Bounds(value: #{rule})]\ndef sample(value : #{type})\nend").program
+  bound = Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.first, program)["value"]
+  Crystal::BoundsSpecs::Samples.new(bound)
+end
+
+private def bounded_doc(rule : String)
+  program = top_level_semantic("@[Bounds(text: #{rule})]\ndef display(text : String)\nend", wants_doc: true).program
+  generator = Doc::Generator.new(program, ["."])
+  Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false)
+end
+
+describe Crystal::Doc::Generator do
+  describe "#doc" do
+    it "renders counts" do
+      bounded_doc("1..5").formatted_doc.to_s.should contain("1..5 characters")
+    end
+
+    context "at the boundary" do
+      it "shows an empty string domain" do
+        bounded_doc("0..0").formatted_doc.to_s.should contain("0..0 characters")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a negative document limit" do
+        expect_raises(Crystal::TypeException, "outside") { bounded_doc("-1..0").formatted_doc }
+      end
+    end
+  end
+end
+
+describe Crystal::Doc::Method do
+  describe "#bounds" do
+    it "returns parameter text" do
+      bounded_doc("1...4").bounds.should eq({"text" => "1..3 characters (non-nil)"})
+    end
+
+    context "at the boundary" do
+      it "keeps a zero length distinct from no bound" do
+        bounded_doc("0..0").bounds.should eq({"text" => "0..0 characters (non-nil)"})
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an empty range" do
+        expect_raises(Crystal::TypeException, "empty range") { bounded_doc("0...0").bounds }
+      end
+    end
+  end
+
+  describe "#to_json" do
+    it "includes the explicit constraint" do
+      bounded_doc("1..3").to_json.should contain(%("bounds":{"text":"1..3 characters (non-nil)"}))
+    end
+
+    context "at the boundary" do
+      it "preserves one allowed string" do
+        bounded_doc(%(["ok"])).to_json.should contain("one of")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a non-string member" do
+        expect_raises(Crystal::TypeException, "String literal") { bounded_doc("[1]").to_json }
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsSpecs::Schema do
+  describe ".new" do
+    it "maps a nullable number" do
+      bounds_generator("@[Bounds(r: 0.1..1.0)]\ndef scale(r : Float64?)\nend").schemas.to_json.should contain(%("type":["number","null"]))
+    end
+
+    context "at the boundary" do
+      it "keeps an array of zero items" do
+        bounds_generator("@[Bounds(r: 0..0)]\ndef scale(r : Array(Bool))\nend").schemas.to_json.should contain(%("maxItems":0))
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses to invent an item schema" do
+        generator = bounds_generator("@[Bounds(r: 0..1)]\ndef scale(r : Array(Object))\nend")
+        expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
+      end
+    end
+  end
+
+  describe ".scalar_type" do
+    it "recognizes floating point values" do
+      Crystal::BoundsSpecs::Schema.scalar_type(Program.new.float64).should eq("number")
+    end
+
+    context "at the boundary" do
+      it "identifies the abstract integer type" do
+        Crystal::BoundsSpecs::Schema.scalar_type(Program.new.int).should eq("integer")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a type without a scalar mapping" do
+        expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { Crystal::BoundsSpecs::Schema.scalar_type(Program.new.object) }
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsSpecs::Samples do
+  describe "#accepted" do
+    it "selects both endpoints" do
+      bound_samples("1..3").accepted.should eq(["1", "3"])
+    end
+
+    context "at the boundary" do
+      it "deduplicates a singleton" do
+        bound_samples("2..2").accepted.should eq(["2"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an allocation beyond the example budget" do
+        expect_raises(Crystal::BoundsSpecs::Error, "exceeds") { bound_samples("65537..65537", "String").accepted }
+      end
+    end
+  end
+
+  describe "#refused" do
+    it "finds a nonmember of an enum" do
+      bound_samples("[true]", "Bool").refused.should eq(["false"])
+    end
+
+    context "at the boundary" do
+      it "stops at a type limit" do
+        bound_samples("0..254", "UInt8").refused.should eq(["UInt8.new(255)"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses when only the neighbor is too large" do
+        expect_raises(Crystal::BoundsSpecs::Error, "exceeds") { bound_samples("65536..65536", "Array(Int32)").refused }
+      end
+    end
+  end
+
+  describe "#result_check" do
+    it "checks membership on the returned value" do
+      bound_samples("[1, 3]").result_check.should contain("[1, 3].includes?(result)")
+    end
+
+    context "at the boundary" do
+      it "allows nil on a nullable result" do
+        bound_samples("0..1", "String?").result_check.should contain("result.nil? || 0 <= result.size <= 1")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a negative length before emitting the check" do
+        expect_raises(Crystal::TypeException, "outside") { bound_samples("-1..0", "String").result_check }
+      end
+    end
+  end
+
+  describe ".default" do
+    it "constructs the requested numeric width" do
+      Crystal::BoundsSpecs::Samples.default(Program.new.int8).should eq("Int8.new(0)")
+    end
+
+    context "at the boundary" do
+      it "uses false as a legitimate value" do
+        Crystal::BoundsSpecs::Samples.default(Program.new.bool).should eq("false")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an arbitrary object" do
+        expect_raises(Crystal::BoundsSpecs::Error, "fixture") { Crystal::BoundsSpecs::Samples.default(Program.new.object) }
+      end
+    end
+  end
+end
+
 describe Crystal::BoundsSpecs::Generator do
+  describe "#schemas" do
+    it "emits a qualified result" do
+      bounds_generator("@[Bounds(returns: 0..1)]\ndef size : Int32\nend").schemas["::size"].has_key?("returns").should be_true
+    end
+
+    context "at the boundary" do
+      it "describes a single point" do
+        bounds_generator("@[Bounds(x: 0..0)]\ndef a(x : Int32)\nend").schemas.to_json.should contain(%("maximum":0))
+      end
+    end
+
+    context "just past the boundary" do
+      it "prevents overloads from replacing one another" do
+        generator = bounds_generator("@[Bounds(x: 0..1)]\ndef read(x : Int32)\nend\n@[Bounds(x: 1..2)]\ndef read(x : String)\nend")
+        expect_raises(Crystal::BoundsSpecs::Error, "ambiguous") { generator.schemas }
+      end
+    end
+  end
+
+  describe "#specs" do
+    it "uses a relative require" do
+      bounds_generator("@[Bounds(x: 1..3)]\ndef a(x : Int32)\nend").specs("./foo").should contain(%(require "./foo"))
+    end
+
+    context "at the boundary" do
+      it "calls a return-only method once" do
+        bounds_generator("@[Bounds(returns: :non_nil)]\ndef title : String\nend").specs("./foo").should contain("result = title()")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses to guess an unrestricted fixture" do
+        generator = bounds_generator("@[Bounds(returns: 1..2)]\ndef read(arg) : Int32\nend")
+        expect_raises(Crystal::BoundsSpecs::Error, "missing fixture") { generator.specs("./foo") }
+      end
+    end
+  end
+
   it "derives inclusive examples, both outside neighbors, nil and omission independently" do
     generator = bounds_generator <<-CRYSTAL
       @[Bounds(count: 1...4, returns: 2..6)]
