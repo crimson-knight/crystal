@@ -10,8 +10,8 @@ module Crystal
     class Refusal < CompilerError
     end
 
-    FORMAT = 1
-    LIMIT  = 16 * 1024 * 1024
+    FORMAT = 1_u8
+    LIMIT  = 16_u32 * 1024 * 1024
     UNITS  = {"utf8", "sha1"}
 
     record Key, compiler_commit : String, compiler_sha256 : String,
@@ -62,7 +62,7 @@ module Crystal
       end
     end
 
-    record Manifest, format_version : Int32, key : Key, list_of_units : Array(Unit)
+    record Manifest, format_version : UInt8, key : Key, list_of_units : Array(Unit)
 
     struct Manifest
       include JSON::Serializable
@@ -115,6 +115,7 @@ module Crystal
       end
 
       def load(directory : String, pin : String?, expected : Key, errors : IO) : Nil
+        @list_of_units.clear
         path = File.join(directory, "manifest.json")
         manifest = Manifest.verify(PrebuiltStd.read_file(path), pin, expected)
         manifest.list_of_units.each do |unit|
@@ -132,6 +133,9 @@ module Crystal
       # The ordinary partition reader and final export comparison retain
       # authority over what reaches the link.
       def seed(label : String, input : String?, object_path : String, record_path : String, errors : IO) : Unit?
+        # A prior import may have left a matching local record. Revoke it
+        # before deciding eligibility, even if this build has identical IR.
+        File.delete?(record_path)
         return unless entry = @list_of_units.find { |unit| unit.label == label }
         if input != entry.bitcode_hash
           errors.puts "prebuilt std: #{label} bitcode changed, rebuilding"
@@ -140,7 +144,6 @@ module Crystal
         temporary = "#{object_path}.#{Random::Secure.hex(12)}.tmp"
         begin
           File.write(temporary, entry.object_bytes)
-          File.delete?(record_path)
           File.rename(temporary, object_path)
           PartitionObjectRecord.write(record_path, entry.bitcode_hash, entry.list_of_references, entry.list_of_exports, object_path)
           entry
@@ -221,6 +224,8 @@ module Crystal
       end
 
       def select_units(plan : Plan, errors : IO) : Nil
+        plan.list_of_labels.clear
+        plan.list_of_units.clear
         UNITS.each do |label|
           next unless dependencies = @list_of_dependencies[label]?
           reason = @blocked[label]?
@@ -252,14 +257,14 @@ class Crystal::Compiler
   # This cache owns only the standard library partitions. An application's
   # shard.lock and local numbering stay with the application. The exact
   # partition input and the exported names are checked again in both waves.
-  private def prepare_std_units(dependencies : PrebuiltStd::Dependencies, count : Int32) : PrebuiltStd::Plan
+  private def prepare_std_units(dependencies : PrebuiltStd::Dependencies, bitcode_flags : String) : PrebuiltStd::Plan
     return PrebuiltStd::Plan.new(nil, nil) unless @std_import || @std_export
     commit = Config.build_commit
     raise PrebuiltStd::Refusal.new("full compiler commit required") unless commit && commit.matches?(/\A[0-9a-f]{40}\z/)
     executable = Process.executable_path || raise PrebuiltStd::Refusal.new("missing compiler executable")
     binary_hash = File.open(executable) { |file| Digest::SHA256.hexdigest(file) }
     settings = {
-      current_bc_flags(count), effective_mcpu, @mattr, @mcmodel.to_s, optimization_mode.to_s,
+      bitcode_flags, effective_mcpu, @mattr, @mcmodel.to_s, optimization_mode.to_s,
       debug.value, frame_pointers.to_s, @dsymutil, @module_segment_instructions, @link_flags,
       static?, shared?, cross_compile?, wasm_names?, prelude, @flags.sort,
       @std_environment,

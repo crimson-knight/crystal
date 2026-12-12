@@ -12,10 +12,10 @@ private def std_unit : StdBundle::Unit
 end
 
 private def std_manifest : StdBundle::Manifest
-  StdBundle::Manifest.new(1, std_key, [std_unit])
+  StdBundle::Manifest.new(1_u8, std_key, [std_unit])
 end
 
-private def verify_std(raw : String, key = std_key) : StdBundle::Manifest
+private def verify_std(raw : String, key : StdBundle::Key = std_key) : StdBundle::Manifest
   StdBundle::Manifest.verify(raw, Crystal::Digest::SHA256.hexdigest(raw), key)
 end
 
@@ -35,6 +35,37 @@ private def std_decision(scenario : Symbol) : Array(String)
   plan = StdBundle::Plan.new(nil, std_key)
   analysis.select_units(plan, IO::Memory.new)
   plan.list_of_labels
+end
+
+describe Crystal::Compiler do
+  describe "#release_module_bitcode?" do
+    it "restores the ordinary whole-module policy when leaving the split layout" do
+      compiler = Crystal::Compiler.new
+      compiler.release_module_bitcode = true
+      compiler.release_module_bitcode?.should be_true
+      compiler.std_units = true
+      compiler.release_module_bitcode?.should be_false
+      compiler.std_units = false
+      compiler.release_module_bitcode?.should be_true
+    end
+
+    context "at the boundary" do
+      it "uses partition records when the optional setting is missing" do
+        compiler = Crystal::Compiler.new
+        compiler.std_units = true
+        compiler.release_module_bitcode?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a whole-module shortcut enabled after unit selection" do
+        compiler = Crystal::Compiler.new
+        compiler.std_units = true
+        compiler.release_module_bitcode = true
+        compiler.release_module_bitcode?.should be_false
+      end
+    end
+  end
 end
 
 describe Crystal::PrebuiltStd::Key do
@@ -74,13 +105,26 @@ end
 
 describe Crystal::PrebuiltStd::Manifest do
   describe ".verify" do
+    it "decodes exactly one unsigned version byte and admits only the supported version" do
+      raw = std_manifest.to_json
+      field = %("format_version":1)
+      verify_std(raw).format_version.should be_a(UInt8)
+      last = raw.sub(field, %("format_version":255))
+      StdBundle::Manifest.from_json(last).format_version.should eq(UInt8::MAX)
+      expect_raises(StdBundle::Refusal, "unsupported manifest format") { verify_std(last) }
+      {"-1", "256"}.each do |version|
+        expect_raises(StdBundle::Refusal, "malformed manifest") { verify_std(raw.sub(field, %("format_version":#{version}))) }
+      end
+      expect_raises(StdBundle::Refusal, "malformed manifest") { verify_std(raw.sub("#{field},", "")) }
+    end
+
     it "requires a separate digest before decoding anything" do
       raw = std_manifest.to_json
       verify_std(raw).should eq(std_manifest)
       expect_raises(StdBundle::Refusal, "missing manifest") { StdBundle::Manifest.verify(raw, nil, std_key) }
       expect_raises(StdBundle::Refusal, "SHA256 mismatch") { StdBundle::Manifest.verify("{", "0" * 64, std_key) }
       expect_raises(StdBundle::Refusal, "malformed manifest") { verify_std(%({})) }
-      expect_raises(StdBundle::Refusal, "format") { verify_std(std_manifest.copy_with(format_version: 2).to_json) }
+      expect_raises(StdBundle::Refusal, "format") { verify_std(std_manifest.copy_with(format_version: 2_u8).to_json) }
     end
 
     it "rejects duplicate, foreign, missing and damaged objects even with a valid outer pin" do
@@ -115,7 +159,7 @@ describe Crystal::PrebuiltStd do
         expect_raises(File::Error) { StdBundle.read_file(path) }
         File.write(path, "")
         expect_raises(StdBundle::Refusal, "size") { StdBundle.read_file(path) }
-        File.write(path, "a" * StdBundle::LIMIT)
+        File.write(path, "a" * StdBundle::LIMIT.to_i32)
         StdBundle.read_file(path).bytesize.should eq(StdBundle::LIMIT)
         File.symlink(path, link)
         expect_raises(StdBundle::Refusal, "regular file") { StdBundle.read_file(link) }
@@ -268,6 +312,27 @@ describe Crystal::PrebuiltStd::Dependencies do
   end
 
   describe "#select_units" do
+    it "revokes the previous selection and loaded bytes at the first external declaration" do
+      program = Crystal::Program.new
+      analysis = StdBundle::Dependencies.new("/std/")
+      analysis.declaration(program.string, Crystal::Location.new("/std/string.cr", 1, 1))
+      plan = StdBundle::Plan.new(nil, std_key)
+      labels = plan.list_of_labels
+      errors = IO::Memory.new
+      analysis.select_units(plan, errors)
+      labels.should be_empty
+      analysis.record_walk("utf8", std_walk(program.string))
+      analysis.record_walk("sha1", std_walk(program.int32))
+      analysis.select_units(plan, errors)
+      labels.should eq(["utf8", "sha1"])
+      plan.list_of_units << std_unit
+      analysis.declaration(program.string, Crystal::Location.new("/app/ext.cr", 1, 1))
+      analysis.select_units(plan, errors)
+      labels.should eq(["sha1"])
+      plan.list_of_units.should be_empty
+      errors.to_s.should contain("utf8 reopened or overridden String")
+    end
+
     it "keeps a complete unit with standard-only reopenings and declines absent units" do
       analysis = StdBundle::Dependencies.new("/std/")
       program = Crystal::Program.new
@@ -364,6 +429,26 @@ end
 
 describe Crystal::PrebuiltStd::Plan do
   describe "#load" do
+    it "drops prior entries on the first failed verification and recovers without duplicates" do
+      with_tempfile("std-reload") do |directory|
+        errors = IO::Memory.new
+        StdBundle::Plan.new(directory, std_key).export([std_unit], errors)
+        pin = Crystal::Digest::SHA256.hexdigest(std_manifest.to_json)
+        plan = StdBundle::Plan.new(nil, std_key)
+        plan.list_of_labels << "utf8"
+        entries = plan.list_of_units
+        entries.should be_empty
+        plan.load(directory, pin, std_key, errors)
+        entries.should eq([std_unit])
+        plan.load(directory, nil, std_key, errors)
+        errors.to_s.should contain("missing manifest SHA256")
+        entries.should be_empty
+        plan.load(directory, pin, std_key, errors)
+        plan.load(directory, pin, std_key, errors)
+        entries.should eq([std_unit])
+      end
+    end
+
     it "loads a matching recipient" do
       import_std("utf8", Crystal::Digest::SHA256.hexdigest(std_manifest.to_json)).should eq([std_unit])
     end
@@ -384,7 +469,7 @@ end
 
 # Run the real top-level pass so aliases and expanded locations use the
 # resolved owner, even if the body never gets called.
-private def std_top_level(source : String, filename = "/app/main.cr") : String
+private def std_top_level(source : String, filename : String = "/app/main.cr") : String
   program = Crystal::Program.new
   analysis = StdBundle::Dependencies.new("/std/")
   program.std_dependencies = analysis
@@ -452,6 +537,28 @@ end
 
 describe Crystal::PrebuiltStd::Plan do
   describe "#seed" do
+    it "withdraws a warm record as soon as the unit becomes ineligible, then accepts a new verified seed" do
+      with_tempfile("warm.o", "warm.partition") do |object, path|
+        plan = StdBundle::Plan.new(nil, std_key)
+        plan.list_of_units << std_unit
+        errors = IO::Memory.new
+        input = std_unit.bitcode_hash
+        Crystal::PartitionObjectRecord.read?(path).should be_nil
+        plan.seed("utf8", input, object, path, errors).should eq(std_unit)
+        prior = Crystal::PartitionObjectRecord.read?(path) || fail "missing warm record"
+        prior.describes?(input, object).should be_true
+        declined = StdBundle::Plan.new(nil, std_key)
+        declined.seed("utf8", input, object, path, errors).should be_nil
+        Crystal::PartitionObjectRecord.read?(path).should be_nil
+        File.read(object).should eq("object")
+        plan.seed("utf8", input, object, path, errors).should eq(std_unit)
+        current = Crystal::PartitionObjectRecord.read?(path) || fail "missing replacement record"
+        current.describes?(input, object).should be_true
+        plan.seed("utf8", nil, object, path, errors).should be_nil
+        Crystal::PartitionObjectRecord.read?(path).should be_nil
+      end
+    end
+
     it "publishes matching bytes and a local partition record" do
       seed_std(std_unit.bitcode_hash).should eq("object")
     end

@@ -11,7 +11,7 @@ private STD_DONOR = <<-CRYSTAL
   puts Digest::SHA1.hexdigest(text)
   CRYSTAL
 
-private def std_build(root : String, label : String, source : String, options : Array(String), units = 4) : Process::Result
+private def std_build(root : String, label : String, source : String, options : Array(String), units : UInt8 = 4_u8) : Process::Result
   # Keep the recipient path (and thus DWARF) identical across the two
   # empty-cache builds. The publisher is still a separate program.
   directory = File.join(root, label == "clean" ? "cached" : label)
@@ -60,6 +60,17 @@ describe "crystal build --prebuilt-std" do
       expect_std_program(root, "cached")
 
       changed = program + "module Crystal::Mica::Core::UTF8\nend\n"
+      # A matching warm record from the prior import must not survive
+      # an empty reopening, even when it produces identical bitcode.
+      validator = Dir.glob(File.join(root, "cached", "cache", "*-app.cr", "*.p2of4.o")).first
+      published_at = File.info(validator).modification_time
+      warm = std_build(root, "cached", changed, options)
+      warm.status.success?.should be_true, warm.error
+      warm.error.should contain("utf8 reopened or overridden Crystal::Mica::Core::UTF8")
+      warm.error.should contain("kept sha1")
+      File.info(validator).modification_time.should_not eq(published_at)
+      expect_std_program(root, "cached")
+
       reopened = std_build(root, "reopened", changed, options)
       reopened.status.success?.should be_true, reopened.error
       reopened.error.should contain("utf8 reopened or overridden Crystal::Mica::Core::UTF8")
@@ -120,7 +131,7 @@ describe "crystal build --prebuilt-std" do
 
   it "rejects three partitions and an orphan manifest hash" do
     with_tempfile("std-invalid") do |root|
-      small = std_build(root, "small", STD_DONOR, ["--std-units"], 3)
+      small = std_build(root, "small", STD_DONOR, ["--std-units"], 3_u8)
       small.status.success?.should be_false
       small.error.should contain("at least four partitions")
       missing = std_build(root, "missing", STD_DONOR, ["--prebuilt-std-sha256", "0" * 64])

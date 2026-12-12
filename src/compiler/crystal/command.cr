@@ -325,7 +325,7 @@ class Crystal::Command
     Init.run(options)
   end
 
-  private def build(environment)
+  private def build(environment : ENV.class) : Nil
     config = create_compiler "build"
     if config.compiler.std_units?
       config.compiler.std_environment = Compiler::LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| environment[key]? }.to_a

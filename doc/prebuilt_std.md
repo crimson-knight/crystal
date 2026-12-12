@@ -34,3 +34,5 @@ Only a `prebuilt std: kept` line means the compiler retained a shipped object. A
 ## Scope
 
 An opted-in build still runs the full frontend, generates IR, simplifies the whole module, and checks the exact inputs and live exports of the two designated units. Only generation of the final native object can be skipped. A user or shard can reopen a type, including through a macro or an explicit method receiver. The compiler declines reuse for affected units. Unsupported dependency information also declines reuse. A missing pin, bad manifest, altered object or incompatible compiler causes a local rebuild.
+
+Each opted-in build checks the two reserved slots again, even with a warm cache. A refusal invalidates the previous record for that slot before the ordinary partition reader runs. An empty reopening can therefore trigger a rebuild even when it leaves the generated code unchanged. Unrelated partitions retain their usual local cache behavior.

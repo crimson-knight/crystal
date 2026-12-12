@@ -1413,7 +1413,7 @@ module Crystal
       if dependencies = program.std_dependencies
         raise CompilerError.new("Standard library units require a native partitioned release") unless release_parts >= 4
         llvm_modules.first_value.mod.add_flag(:error, "crystal.std.units", 1)
-        @std_plan = prepare_std_units(dependencies, release_parts)
+        @std_plan = prepare_std_units(dependencies, current_bc_flags(release_parts))
       end
       # A straight-through build keeps no object for a later build, so it
       # leaves no flags behind either.
@@ -2602,6 +2602,10 @@ module Crystal
 
     # :ditto:
     def release_module_bitcode? : Bool
+      # A whole-module hit would skip the two reserved slots' eligibility
+      # checks. Even unchanged bitcode can have a newly refused package.
+      return false if std_units?
+
       release_module_bitcode = @release_module_bitcode
       release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
     end
@@ -4730,7 +4734,7 @@ module Crystal
           {% if flag?(:without_mt) %}
             list_of_partitions.each do |partition|
               partition.load(load_input.call(partition.index), hashes: !compiler.straight_through?)
-              partition.seed_std(compiler, @part_count) if compiler.std_plan
+              partition.seed_std(compiler, @part_count.to_u32) if compiler.std_plan
               prepare_partition(partition)
               if spills_optimized
                 partition.spill_to_file
@@ -4770,7 +4774,7 @@ module Crystal
                     dispose_inputs.call if remaining_to_load.sub(1) == 1
                   end
                   partition.load(bitcode, hashes: !compiler.straight_through?)
-                  partition.seed_std(compiler, @part_count) if compiler.std_plan
+                  partition.seed_std(compiler, @part_count.to_u32) if compiler.std_plan
                   prepare_partition(partition)
                   partition.spill_to_file if spills_optimized
                 rescue ex
@@ -4959,11 +4963,14 @@ module Crystal
         property reusable_record : PartitionObjectRecord?
         getter std_entry : PrebuiltStd::Unit?
 
-        # Receives a verified object with its ordinary partition record.
-        def seed_std(compiler : Compiler, part_count : Int32) : Nil
+        # Both slots follow the ordinary partitions. The CLI and codegen
+        # require at least four partitions before creating a plan.
+        def seed_std(compiler : Compiler, part_count : UInt32) : Nil
           return unless plan = compiler.std_plan
-          return if @index < part_count - 2
-          label = PrebuiltStd::UNITS[@index - (part_count - 2)]
+          first_reserved = part_count - 2_u32
+          index = @index.to_u32
+          return if index < first_reserved
+          label = PrebuiltStd::UNITS[index - first_reserved]
           @std_entry = plan.seed(label, @bitcode_hash, @object_name, @record_name, compiler.stderr)
         end
 
