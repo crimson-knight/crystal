@@ -275,6 +275,25 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
     end
   end
 
+  it "keeps both partitions on a matching plain release with debug lines across roots" do
+    with_tempfile("prebuilt-plain-release") do |root|
+      donor = File.join(root, "donor")
+      recipient = File.join(root, "recipient")
+      bundle = File.join(root, "release")
+      {donor, recipient}.each { |app| write_scaffold_fixture(app, app_entry: "app.cr", greeting: "stock") }
+      args = [crystal, "build", "src/app.cr", "-o", "app", "--release", "--release-units", "2", "--stats"]
+      export = capture_result_within(args + ["--export-prebuilt-cache", bundle],
+        env: {"CRYSTAL_CACHE_DIR" => File.join(root, "export-cache")}, chdir: donor)
+      export.status.success?.should be_true
+      seeded = capture_result_within(args + ["--prebuilt-cache", bundle, "--prebuilt-cache-sha256", scaffold_pin(bundle)],
+        env: {"CRYSTAL_CACHE_DIR" => File.join(root, "import-cache")}, chdir: recipient)
+      seeded.status.success?.should be_true
+      seeded.error.should contain("verified and seeded 2 partitions")
+      seeded.output.should contain("2/2 release partitions")
+      capture_result_within([File.join(recipient, "app")], chdir: recipient).output.strip.should eq("[framework:stock:5]")
+    end
+  end
+
   it "exports only the current link after an ordinary build with unchanged inputs and output" do
     with_tempfile("prebuilt-transition") do |root|
       app = File.join(root, "app")

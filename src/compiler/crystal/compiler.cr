@@ -562,6 +562,7 @@ module Crystal
     # New directory to receive the objects of this link while compiler.lock is held.
     property prebuilt_export_directory : String?
     @portable_paths = false
+    @seeded_prebuilt_cache = false
     @export_key : PrebuiltCache::Key?
 
     # Cached incremental data for the current compilation, loaded once.
@@ -1959,6 +1960,9 @@ module Crystal
         # Reject unsupported configurations even if this build skips codegen.
         @export_key = prebuilt_cache.key
         @portable_paths = true
+      elsif @seeded_prebuilt_cache
+        # Partitioned --release can use a bundle without --incremental.
+        @portable_paths = true
       elsif incremental? && !no_cache? && !straight_through? && !no_codegen?
         marker = File.join(CacheDir.instance.directory_for(sources), PrebuiltCache::PORTABLE_PATHS_MARKER)
         if File.info?(marker, follow_symlinks: false).try(&.file?)
@@ -2033,6 +2037,7 @@ module Crystal
     def seed_prebuilt_cache(directory : String, sources : Array(Source), pin : String?) : Nil
       cache = prebuilt_cache
       seeded_count = cache.seed(directory, CacheDir.instance.directory_for(sources), pin)
+      @seeded_prebuilt_cache = true
       noun = cache.mode == PrebuiltCache::MODE_RELEASE_PARTITIONS ? "partitions" : "object modules"
       stderr.puts "Prebuilt cache: verified and seeded #{seeded_count} #{noun}"
     rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
