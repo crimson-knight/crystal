@@ -313,6 +313,47 @@ describe LLVM::Module do
         end
       end
 
+      it "drops declarations used only by a discarded initializer and preserves live references" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, <<-LLVM)
+          @data = global i32 1
+          @addresses = global [2 x i64] [i64 ptrtoint (ptr @aaa_root to i64), i64 ptrtoint (ptr @data to i64)]
+          @live_data = external global i32
+          declare void @live_call()
+          define void @aaa_root() { ret void }
+          define i32 @zzz_root() {
+            call void @live_call()
+            %v = load i32, ptr @live_data
+            ret i32 %v
+          }
+          LLVM
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the initializer module was not split" unless plan
+        first = first_part_ir(plan)
+        first.should contain("@addresses = global")
+        first.should contain("ptrtoint (ptr @aaa_root to i64)")
+        first.should contain("ptrtoint (ptr @data to i64)")
+        direct_context, direct_mod, digest = plan.load_part(1)
+        bitcode = plan.part_bitcode(1)
+        parsed_context = LLVM::Context.new
+        second = direct_mod.to_s
+        second.should eq(LLVM::Module.parse(bitcode, parsed_context).to_s)
+        digest.should eq(LLVM::Blake3.hexdigest(bitcode.to_slice))
+        second.should contain("define i32 @zzz_root(")
+        second.should contain("declare void @live_call(")
+        second.should contain("@live_data = external global")
+        second.should_not contain("@addresses")
+        second.should_not contain("@aaa_root")
+        second.should_not contain("@data")
+      ensure
+        bitcode.try(&.dispose)
+        direct_context.try(&.dispose)
+        parsed_context.try(&.dispose)
+        plan.try(&.dispose)
+        context.try(&.dispose)
+      end
+
       it "isolates identified struct names in a fresh context inside #load_part so digests match #part_bitcode even when another context defines a conflicting struct" do
         context = LLVM::Context.new
         mod = parse_ir_module(context, NAMED_STRUCT_IR)
