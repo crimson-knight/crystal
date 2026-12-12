@@ -5,6 +5,7 @@ require "crystal/digest/md5"
 require "crystal/digest/sha256"
 require "./incremental_cache"
 require "./c_allocator"
+require "./signal_cleanup"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
 require "./codegen/link_record"
@@ -1148,7 +1149,8 @@ module Crystal
       @last_ir_skip_stats = ir_skip_session.try(&.stats)
 
       uses_pre_simplify = is_single_module && @release_partitions && @optimization_mode.o3? &&
-                          @emit_targets.none? && !@cross_compile && !release_module_bitcode? && !ENV["DUMP"]?
+                          @emit_targets.none? && !@cross_compile && !release_module_bitcode? && !ENV["DUMP"]? &&
+                          ENV["CRYSTAL_RAM_LEVER_PRE_SIMPLIFY"]? != "0"
       pre_simplify_tm = uses_pre_simplify ? create_target_machine : nil
       llvm_modules = begin
         @progress_tracker.stage("Codegen (crystal)") do
@@ -1932,6 +1934,7 @@ module Crystal
     # allocates with `malloc`, and the allocator otherwise keeps most of what
     # a disposed context frees for later allocations.
     protected def return_free_malloc_memory_to_os : Nil
+      return if ENV["CRYSTAL_RAM_LEVER_PAGE_RETURN"]? == "0"
       CAllocator.return_free_memory
     end
 
@@ -1939,6 +1942,7 @@ module Crystal
     # generation) and free C allocator pages before a memory-heavy release
     # codegen step begins.
     protected def reclaim_pre_partition_memory : Nil
+      return if ENV["CRYSTAL_RAM_LEVER_PAGE_RETURN"]? == "0"
       return_free_memory_to_os unless shares_typed_program_with_build_server? || @infer_reuse_handoff
       return_free_malloc_memory_to_os
     end
@@ -3046,6 +3050,38 @@ module Crystal
       {% end %}
     end
 
+    # Tracks temporary release-partition `.input.bc` and `.spill.bc` files so
+    # `Crystal::SignalCleanup` deletes them if `SIGINT`, `SIGTERM`, or `SIGHUP`
+    # stops compilation.
+    # :nodoc:
+    module ReleasePartitionScratch
+      @@list_of_filenames = [] of String
+      @@lock = Sync::Mutex.new
+      @@registered = false
+
+      def self.track(filename : String) : Nil
+        @@lock.synchronize do
+          unless @@registered
+            @@registered = true
+            SignalCleanup.register { delete_all }
+          end
+          @@list_of_filenames << filename unless @@list_of_filenames.includes?(filename)
+        end
+      end
+
+      def self.delete(filename : String) : Nil
+        @@lock.synchronize { @@list_of_filenames.delete(filename) }
+        File.delete?(filename)
+      end
+
+      def self.delete_all : Nil
+        list = @@lock.synchronize do
+          @@list_of_filenames.dup.tap { @@list_of_filenames.clear }
+        end
+        list.each { |filename| File.delete?(filename) }
+      end
+    end
+
     RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 16_i64
 
     # :nodoc:
@@ -3123,9 +3159,9 @@ module Crystal
       limit_bytes = explicit_budget.try(&.bytes)
       limit_bytes ||= MemoryBudget.default_ceiling_bytes(CodegenWorkerPool.physical_memory_bytes)
 
+      in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
       unless @force_release_partition_spill
-        in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
-        if in_memory_room_bytes >= working_bytes
+        if in_memory_room_bytes >= working_bytes || ENV["CRYSTAL_RAM_LEVER_SPILL"]? == "0"
           workers = (in_memory_room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
           return ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: false)
         end
@@ -3170,8 +3206,12 @@ module Crystal
     # pile up across the whole module.
     protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
       {% if !LibLLVM::IS_LT_170 %}
-        llvm_mod.run_function_passes_in_batches(RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE, target_machine, 512)
-      {% elsif !LibLLVM::IS_LT_130 %}
+        if ENV["CRYSTAL_RAM_LEVER_PRE_SIMPLIFY"]? != "0"
+          llvm_mod.run_function_passes_in_batches(RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE, target_machine, 512)
+          return
+        end
+      {% end %}
+      {% unless LibLLVM::IS_LT_130 %}
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
         end
@@ -4221,6 +4261,7 @@ module Crystal
           begin
             @part_count.times do |index|
               filename = File.join(@output_dir, "#{@name}.p#{index}of#{@part_count}.#{Process.pid}.input.bc")
+              ReleasePartitionScratch.track(filename)
               buffer = plan.part_bitcode(index)
               begin
                 File.write(filename, buffer.to_slice)
@@ -4230,7 +4271,7 @@ module Crystal
               list_of_input_filenames << filename
             end
           rescue ex
-            list_of_input_filenames.each { |filename| File.delete?(filename) }
+            list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
             raise ex
           end
 
@@ -4256,6 +4297,7 @@ module Crystal
       # `#prepare_release_partitions_for_handoff`, removing every input file on
       # completion or error.
       protected def compile_handed_off_partitions(job : ObjectStage::ReleasePartitionsJob) : Nil
+        job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.track(filename) }
         @partition_bitcode_bytesize = job.bitcode_bytesize
         @partition_simplification_seconds = job.simplification_seconds
         @partition_split_seconds = job.split_seconds
@@ -4263,15 +4305,15 @@ module Crystal
         begin
           schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, Time.instant,
-            dispose_inputs: -> { job.list_of_input_filenames.each { |filename| File.delete?(filename) } },
+            dispose_inputs: -> { job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) } },
             load_input: ->(index : Int32) {
               filename = job.list_of_input_filenames[index]
               buffer = LLVM::MemoryBuffer.from_file(filename)
-              File.delete?(filename)
+              ReleasePartitionScratch.delete(filename)
               buffer
             })
         ensure
-          job.list_of_input_filenames.each { |filename| File.delete?(filename) }
+          job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
         end
       end
 
@@ -4578,6 +4620,7 @@ module Crystal
 
           @list_of_recorded_promotion_names ||= mod.list_of_recorded_promotion_names
           filename = "#{@object_name}.#{Process.pid}.spill.bc"
+          ReleasePartitionScratch.track(filename)
           mod.write_bitcode_to_file(filename)
           @spilled_bitcode_filename = filename
           dispose
@@ -4597,7 +4640,7 @@ module Crystal
 
         def cleanup_spill_file : Nil
           if filename = @spilled_bitcode_filename
-            File.delete?(filename)
+            ReleasePartitionScratch.delete(filename)
             @spilled_bitcode_filename = nil
           end
         end
