@@ -20,7 +20,8 @@ name: Fork CI
 #              before the run, with the command that reproduces the slice
 #   release    the release pipeline specs (partitions, islands, release units,
 #              main-function parts, machine cores)
-#   incremental  the incremental compilation specs (the `crystal build` CLI
+#   incremental  the bounds-specs CLI and generated specs, and the incremental
+#              compilation specs (the `crystal build` CLI
 #              specs, the build server, persisted inference, module segments,
 #              line patches, stable numbering, the macro run seed)
 #
@@ -98,6 +99,7 @@ env:
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
     spec/compiler/infer_reuse/*_spec.cr

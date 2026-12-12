@@ -91,6 +91,27 @@ end
 annotation Experimental
 end
 
+# Describes a method's accepted inputs and promised result.
+#
+# Each named argument refers to a parameter or to the result (`returns`).
+# A range measures numeric values, characters in a String, or items in an
+# Array. An array literal lists allowed scalar values. Nil is allowed exactly
+# when the corresponding type allows it. Use `:nilable` or `:non_nil` to
+# check only nilability.
+#
+# ```
+# @[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]
+# def days(year : Int, month : Int) : Int32
+#   Time.days_in_month(year, month)
+# end
+# ```
+#
+# The compiler checks declarations. Methods enforce their own limits and
+# raise `ArgumentError` for invalid values. `crystal tool bounds-specs`
+# generates executable examples and OpenAPI 3.1 schemas.
+annotation Bounds
+end
+
 # The annotation allows to assume special CPU model/features for a method.
 #
 # It is similar to the `--cpu` and `--mattr` build arguments, but where the

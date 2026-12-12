@@ -83,6 +83,8 @@ class Crystal::Program
       infer_reuse_record.try &.declarations_complete = true
       visitor.process_finished_hooks
       StrictDefChecker.new(self).run
+      # Resolve aliases and types after declarations, even for unused methods.
+      list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }
       visitor.new_expansions
     end
     @progress_tracker.stage("Semantic (new)") do

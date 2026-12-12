@@ -309,9 +309,19 @@ class Crystal::Doc::Generator
   def doc(obj : Type | Method | Macro | Constant)
     doc = obj.doc.try &.strip.lchop(":showdoc:").strip
 
-    return if !doc && !has_doc_annotations?(obj)
+    descriptions = obj.as?(Method).try(&.bounds)
+    return if !doc && !descriptions && !has_doc_annotations?(obj)
 
-    doc obj, doc || ""
+    rendered = doc obj, doc || ""
+    return rendered unless descriptions
+
+    String.build do |io|
+      io << rendered << "<p><strong>Bounds</strong></p><ul>"
+      descriptions.each do |field, description|
+        io << "<li><code>" << HTML.escape(field) << "</code> " << HTML.escape(description) << "</li>"
+      end
+      io << "</ul>"
+    end
   end
 
   def has_doc_annotations?(obj)
@@ -326,6 +336,11 @@ class Crystal::Doc::Generator
       string += "\n\n" + annotations
     end
     markdown = render_markdown(context, string)
+    # The sanitizer trims the text node just before the inline parameter name.
+    # Restore the separator only in the annotation headings we emit.
+    if context.is_a?(Method) && markdown.includes?("(parameter<code>")
+      markdown = markdown.gsub(/<p>(DEPRECATED|EXPERIMENTAL)\(parameter<code>/, "<p>\\1(parameter <code>")
+    end
     generate_flags markdown
   end
 
