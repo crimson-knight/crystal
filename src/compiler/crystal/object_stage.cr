@@ -68,6 +68,38 @@ module Crystal
         end
       end
 
+      # Release-partition compilation state handed across `Process.exec` when
+      # simplifying, splitting, or optimizing a single-module release build
+      # alongside the previous stage's heap and retained allocator pages would
+      # push resident memory past the RAM ceiling.
+      record ReleasePartitionsJob,
+        part_count : Int32,
+        release_partition_workers : Int32?,
+        memory_budget_bytes : Int64?,
+        memory_budget_explicit : Bool,
+        bc_flags_changed : Bool,
+        no_cache : Bool,
+        incremental : Bool,
+        strips_private_symbols : Bool,
+        unoptimized_bitcode_filename : String? = nil,
+        bitcode_bytesize : Int64 = 0_i64,
+        simplification_seconds : Float64 = 0.0,
+        split_seconds : Float64 = 0.0,
+        list_of_input_filenames : Array(String) = [] of String do
+        include JSON::Serializable
+
+        # A successful exec transfers ownership to the next image. On a
+        # local return or error this image still owns any remaining files.
+        def with_scratch_cleanup(&) : Nil
+          yield
+        ensure
+          if raw_filename = unoptimized_bitcode_filename
+            ReleasePartitionScratch.delete(raw_filename)
+          end
+          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+        end
+      end
+
       # Everything the end of the build needs from the compiler that
       # generated the IR.
       struct Handoff
@@ -79,6 +111,7 @@ module Crystal
         getter list_of_jobs : Array(CodegenWorker::Job)
         getter thread_count : Int32
         getter memory_budget_bytes : Int64
+        property release_partitions_job : ReleasePartitionsJob? = nil
 
         # The link, run from `output_directory`, and what follows it.
         getter linker_name : String
@@ -135,7 +168,8 @@ module Crystal
                        @list_of_line_patch_checks = [] of LinePatch::Verification::Check,
                        @writes_dwarf_companion_in_background = false,
                        @link_record_command = nil, @list_of_object_names = [] of String,
-                       @list_of_hash_record_names = [] of String)
+                       @list_of_hash_record_names = [] of String,
+                       @release_partitions_job : ReleasePartitionsJob? = nil)
         end
 
         # A compiler that builds objects, links and reports as the one this
@@ -163,6 +197,7 @@ module Crystal
       end
 
       @build_lock : IO::FileDescriptor?
+      @kept_every_partition = false
 
       def initialize(@handoff : Handoff, @compiler : Compiler, @progress_tracker : ProgressTracker)
       end
@@ -179,10 +214,28 @@ module Crystal
         build_object_files
         workers_seconds = (Time.instant - workers_started_at).total_seconds
         @compiler.verify_line_patches(@handoff.list_of_line_patch_checks)
-        @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
-          @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
-          @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
-        write_dwarf_companion
+
+        strips_private_symbols = @handoff.release_partitions_job.try(&.strips_private_symbols) || false
+        link_skipped = false
+        if @kept_every_partition && (job = @handoff.release_partitions_job) && job.incremental && !job.no_cache &&
+           (link_command = @handoff.link_record_command)
+          LinkRecord.with_output_lock(@handoff.output_filename) do
+            if (link_record = LinkRecord.read?(@handoff.output_directory)) &&
+               link_record.describes_link?(@handoff.output_directory, @handoff.output_filename, link_command,
+                 @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
+              link_skipped = true
+              @progress_tracker.stage("Codegen (linking)") { }
+            end
+          end
+        end
+
+        unless link_skipped
+          @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
+            @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
+            @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names,
+            strips_private_symbols: strips_private_symbols)
+        end
+        write_dwarf_companion(linked: !link_skipped)
         keep_incremental_cache
         CacheDir.instance.cleanup if @handoff.cleans_cache_directory?
 
@@ -210,8 +263,55 @@ module Crystal
         @progress_tracker.resume_stage(STAGE_NAME,
           stage_number: @handoff.stage_number, started_at: stage_started_at,
           stage_progress: @handoff.stage_progress, stage_progress_total: @handoff.stage_progress_total) do
-          @compiler.build_objects_in_workers(@handoff.list_of_jobs, @handoff.thread_count, @handoff.worker_executable)
+          if job = @handoff.release_partitions_job
+            build_release_partitions(job)
+          else
+            @compiler.build_objects_in_workers(@handoff.list_of_jobs, @handoff.thread_count, @handoff.worker_executable)
+          end
         end
+      end
+
+      private def build_release_partitions(job : ReleasePartitionsJob) : Nil
+        @compiler.release!
+        @compiler.n_threads = @handoff.thread_count
+        @compiler.release_partition_workers = job.release_partition_workers
+        @compiler.no_cache = job.no_cache
+        @compiler.incremental = job.incremental
+        if budget_bytes = job.memory_budget_bytes
+          MemoryBudget.new(budget_bytes).apply(@compiler, explicit: job.memory_budget_explicit)
+        end
+
+        unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+        unit.compile_release_partitions(job) { |split_job| hand_off_split_partitions(split_job) }
+
+        @kept_every_partition = unit.kept_every_partition?
+        @handoff.list_of_unit_summaries[0] = unit.summary unless @handoff.list_of_unit_summaries.empty?
+        @progress_tracker.stage_progress += 1
+      end
+
+      # Replaces this process image a second time after simplifying and
+      # splitting a large module when the C allocator retains empty regions from
+      # the whole-program `LLVM::Context` (macOS `xzone malloc`). Returns only
+      # when `Process.exec` fails, in which case compilation continues here.
+      private def hand_off_split_partitions(split_job : ReleasePartitionsJob) : Nil
+        {% unless flag?(:win32) || flag?(:wasm32) %}
+          @handoff.release_partitions_job = split_job
+          handoff_filename = File.join(@handoff.output_directory, "object-stage-handoff.json")
+          File.write(handoff_filename, @handoff.to_json)
+          if build_lock = @build_lock
+            build_lock.close_on_exec = false
+          end
+          STDOUT.flush
+          STDERR.flush
+          begin
+            Process.exec(@handoff.worker_executable, [COMMAND, handoff_filename])
+          rescue IO::Error
+            if build_lock = @build_lock
+              build_lock.close_on_exec = true
+            end
+            File.delete?(handoff_filename)
+          end
+        {% end %}
       end
 
       # The executable is linked: the cache written before the handoff
@@ -227,10 +327,12 @@ module Crystal
           File.join(File.dirname(pending_incremental_cache_filename), IncrementalCache::CACHE_FILENAME))
       end
 
-      private def write_dwarf_companion : Nil
+      private def write_dwarf_companion(*, linked : Bool = true) : Nil
         {% if flag?(:darwin) %}
-          File.delete?("#{@handoff.output_filename}.dwarf")
+          dwarf_filename = "#{@handoff.output_filename}.dwarf"
+          File.delete?(dwarf_filename) if linked
           return unless @handoff.writes_dwarf_companion?
+          return if !linked && File.exists?(dwarf_filename)
           if @handoff.writes_dwarf_companion_in_background?
             @compiler.start_dsymutil_in_background(@handoff.output_filename, @build_lock)
           else

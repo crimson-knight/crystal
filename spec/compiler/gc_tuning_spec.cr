@@ -10,6 +10,32 @@ private def refusal_of(value : String) : String
 end
 
 describe Crystal::GCTuning do
+  describe ".linux_memory_bytes" do
+    it "reads VmRSS and VmHWM between unrelated status lines" do
+      status = "Name:\tcrystal\nVmHWM:\t  12346 kB\nVmRSS:\t  12345 kB\nThreads:\t3\n"
+      Crystal::GCTuning.linux_memory_bytes(status).should eq({12_641_280_i64, 12_642_304_i64})
+    end
+
+    context "at the boundary" do
+      it "accepts one KiB and the largest count convertible to signed bytes" do
+        largest = Int64::MAX // 1024
+        Crystal::GCTuning.linux_memory_bytes("VmRSS: 1 kB\nVmHWM: #{largest} kB").should eq({1024_i64, largest * 1024})
+      end
+    end
+
+    context "just past the boundary" do
+      it "discards overflow, missing and malformed fields independently" do
+        too_large = Int64::MAX // 1024 + 1
+        ["", "VmRSS: 1 MB", "VmRSS: -1 kB", "VmRSS: #{too_large} kB", "VmRSS: 99999999999999999999 kB"].each do |line|
+          usage = Crystal::GCTuning.linux_memory_bytes("#{line}\nVmHWM: 1 kB\n")
+          usage[0].should_not be > 0
+          usage.should eq({0_i64, 1024_i64})
+        end
+        Crystal::GCTuning.linux_memory_bytes("VmRSS: 2 kB").should eq({2048_i64, 0_i64})
+      end
+    end
+  end
+
   describe ".front_end_min_bytes_allocated" do
     it "uses the default floor when the variable is unset or empty" do
       Crystal::GCTuning.front_end_min_bytes_allocated(nil, false).should eq(DEFAULT_FLOOR)
@@ -65,6 +91,33 @@ describe Crystal::GCTuning do
     describe ".with_front_end_floor" do
       around_each do |example|
         with_gc_tuning_state_restored { example.run }
+      end
+
+      it "keeps the floor until the exact heap threshold and restores it on block exit" do
+        previous = LibGC.get_min_bytes_allocd
+        threshold = Int64::MAX
+        divisor = Crystal::MemoryBudget::TIGHT_FREE_SPACE_DIVISOR
+        Crystal::GCTuning.tighten_above(threshold, divisor, keeps_front_end_floor: true)
+        with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
+          Crystal::GCTuning.with_front_end_floor do
+            Crystal::GCTuning.heap_resized(threshold.to_u64 - 1)
+            LibGC.get_min_bytes_allocd.should eq(123_456_789)
+            Crystal::GCTuning.ir_generation_divisor.should be_nil
+            Crystal::GCTuning.heap_resized(threshold.to_u64)
+            LibGC.get_min_bytes_allocd.should eq(0)
+            Crystal::GCTuning.ir_generation_divisor.should eq(divisor)
+            LibGC.get_free_space_divisor.should be >= divisor
+          end
+        end
+        LibGC.get_min_bytes_allocd.should eq(previous)
+      end
+
+      it "suppresses the floor when the heap already exceeds the threshold" do
+        Crystal::GCTuning.tighten_above(1_i64, 40_u64, keeps_front_end_floor: true)
+        with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
+          Crystal::GCTuning.with_front_end_floor { LibGC.get_min_bytes_allocd }.should eq(0)
+        end
+        Crystal::GCTuning.ir_generation_divisor.should eq(40_u64)
       end
 
       it "sets the floor inside the block and gives the previous one back" do

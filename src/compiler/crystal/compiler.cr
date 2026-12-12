@@ -5,6 +5,7 @@ require "crystal/digest/md5"
 require "crystal/digest/sha256"
 require "./incremental_cache"
 require "./c_allocator"
+require "./signal_cleanup"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
 require "./codegen/link_record"
@@ -180,7 +181,30 @@ module Crystal
     property codegen_worker_memory_budget_bytes : Int64?
 
     # The memory budget this compilation was given (see `MemoryBudget`).
-    property memory_budget : MemoryBudget?
+    getter memory_budget : MemoryBudget?
+
+    # Whether `#memory_budget` comes from an explicit budget (`--memory-budget`,
+    # `CRYSTAL_MEMORY_BUDGET`, a system container/rlimit limit, or direct
+    # assignment on `Compiler`) rather than the implicit 4 GB default ceiling.
+    property? memory_budget_explicit = false
+
+    # Assigns an explicit budget, or restores automatic scheduling with nil.
+    def memory_budget=(memory_budget : MemoryBudget?) : MemoryBudget?
+      @memory_budget_explicit = !memory_budget.nil?
+      @memory_budget = memory_budget
+    end
+
+    # Shares a single system-limit probe across partition planning and emission
+    # for callers that construct the compiler directly.
+    # :nodoc:
+    def release_partition_ceiling_bytes : Int64
+      if budget = @memory_budget
+        return budget.bytes
+      end
+      @default_partition_ceiling_bytes ||= MemoryBudget.default_ceiling_bytes
+    end
+
+    @default_partition_ceiling_bytes : Int64?
 
     # The worker processes that built the object files of the last compilation.
     @last_codegen_worker_pool : CodegenWorkerPool?
@@ -343,12 +367,6 @@ module Crystal
     RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE    = 24_i64
     RELEASE_PARTITION_BASE_MEMORY_BYTES              = 16_i64 * 1024 * 1024
 
-    # Without a memory budget, the share of the machine's memory (in parts:
-    # 3 of 4) that a release build's partitions may fill together with what
-    # the compiler already holds.
-    RELEASE_PARTITION_PHYSICAL_MEMORY_NUMERATOR   = 3
-    RELEASE_PARTITION_PHYSICAL_MEMORY_DENOMINATOR = 4
-
     # The passes that simplify each function of a release build's program
     # module before it is split into partitions (see `#release_partitions?`):
     # the function-local simplification that `default<O3>` begins with
@@ -365,6 +383,13 @@ module Crystal
                                                 {% else %}
                                                   "function(lower-expect,simplifycfg,sroa<modify-cfg>,early-cse),function(mem2reg,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg)"
                                                 {% end %}
+
+    # Specifies the function passes for the bounded LLVM analysis cache.
+    RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE = {% if LibLLVM::IS_LT_190 %}
+                                                           "lower-expect,simplifycfg,sroa<modify-cfg>,early-cse,mem2reg,instcombine<max-iterations=1>,simplifycfg"
+                                                         {% else %}
+                                                           "lower-expect,simplifycfg,sroa<modify-cfg>,early-cse,mem2reg,instcombine<max-iterations=1;no-verify-fixpoint>,simplifycfg"
+                                                         {% end %}
 
     # The most instructions of a cluster of functions (a function with the
     # functions only it calls, and theirs) that a release partition keeps
@@ -692,17 +717,15 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            begin
-              info = File.info(fp.filename)
-              if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
-                any_changed = true
-                break
-              end
-            rescue IO::Error
-              # File no longer exists — treat as changed
+            file_info = File.info(fp.filename)
+            if file_info.modification_time.to_unix_ms != fp.mtime_epoch || file_info.size != fp.byte_size
               any_changed = true
               break
             end
+          rescue IO::Error
+            # File no longer exists — treat as changed
+            any_changed = true
+            break
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
@@ -1359,6 +1382,7 @@ module Crystal
       dsymutil = Process.find_executable("dsymutil")
       return unless dsymutil
 
+      reclaim_pre_partition_memory if @memory_budget
       @progress_tracker.stage("dsymutil") do
         # The script first closes every inherited descriptor but the lock:
         # a pipe a caller waits on (the build server's status pipe, a
@@ -1380,6 +1404,7 @@ module Crystal
       dsymutil = Process.find_executable("dsymutil")
       return unless dsymutil
 
+      reclaim_pre_partition_memory if @memory_budget
       @progress_tracker.stage("dsymutil") do
         status = Process.run(dsymutil, ["--flat", filename])
         # Leave no partial companion behind.
@@ -1544,7 +1569,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -1734,7 +1758,24 @@ module Crystal
 
         n_threads = @n_threads.clamp(1..units.size)
 
-        if n_threads == 1
+        handled_by_release_partitions = false
+        {% unless flag?(:win32) || flag?(:wasm32) %}
+          if (worker_executable = @codegen_worker_executable) && object_stage_handoff? && !straight_through? &&
+             units.size == 1 && !dump_ll? && @emit_targets.none? && units.first.keeps_partition_records_only?
+            handled_by_release_partitions = true
+            units.first.compile_release_partitions do |release_partitions_job|
+              finish_ir_skip_session(output_dir, units)
+              hand_off_object_stage(program, units, [] of CodegenWorker::Job, @n_threads, worker_executable,
+                output_filename, output_dir, object_names, stage_started_at, build_lock,
+                release_partitions_job: release_partitions_job)
+            end
+            @progress_tracker.stage_progress += 1
+          end
+        {% end %}
+
+        if handled_by_release_partitions
+          # Compiled in place (when all partitions fit in memory) or after a fallback handoff.
+        elsif n_threads == 1
           sequential_codegen(units)
         elsif (worker_executable = @codegen_worker_executable) && units.size > 1
           units_started_at = Time.instant
@@ -1808,6 +1849,7 @@ module Crystal
         if @link_skipped
           @progress_tracker.stage("Codegen (linking)") { }
         else
+          reclaim_pre_partition_memory if @memory_budget
           @progress_tracker.stage("Codegen (linking)") do
             LinkRecord.delete(output_dir)
             linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
@@ -1896,8 +1938,16 @@ module Crystal
     # Asks the C allocator to hand its free pages back to the OS. LLVM
     # allocates with `malloc`, and the allocator otherwise keeps most of what
     # a disposed context frees for later allocations.
-    private def return_free_malloc_memory_to_os : Nil
+    protected def return_free_malloc_memory_to_os : Nil
       CAllocator.return_free_memory
+    end
+
+    # Reclaims dead GC heap blocks (such as typed bodies released during IR
+    # generation) and free C allocator pages before a memory-heavy release
+    # codegen step begins.
+    protected def reclaim_pre_partition_memory : Nil
+      return_free_memory_to_os unless shares_typed_program_with_build_server? || @infer_reuse_handoff
+      return_free_malloc_memory_to_os
     end
 
     # The linker to run from *output_dir* to link *object_names* into
@@ -1991,21 +2041,26 @@ module Crystal
     protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
                                     output_filename : String, output_dir : String,
                                     link_record_command : String?, list_of_object_names : Array(String),
-                                    list_of_hash_record_names : Array(String)) : Nil
+                                    list_of_hash_record_names : Array(String),
+                                    *,
+                                    strips_private_symbols : Bool = false) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
+      reclaim_pre_partition_memory if @memory_budget
       @progress_tracker.stage("Codegen (linking)") do
         unless link_record_command
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
+          remove_private_symbols(output_filename) if strips_private_symbols
           next
         end
 
         LinkRecord.with_output_lock(output_filename) do
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
+          remove_private_symbols(output_filename) if strips_private_symbols
           LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
         end
       end
@@ -2051,7 +2106,9 @@ module Crystal
     # then goes on in this process.
     private def hand_off_object_stage(program, units, list_of_jobs, thread_count, worker_executable,
                                       output_filename, output_dir, object_names, stage_started_at,
-                                      build_lock : File) : Nil
+                                      build_lock : File,
+                                      *,
+                                      release_partitions_job : ObjectStage::ReleasePartitionsJob? = nil) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
         output_filename = File.expand_path(output_filename)
         linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
@@ -2108,6 +2165,7 @@ module Crystal
           error_on_warnings: warnings.error_on_warnings?,
           list_of_line_patch_checks: @list_of_line_patch_checks,
           writes_dwarf_companion_in_background: writes_dwarf_companion && dwarf_companion_in_background?,
+          release_partitions_job: release_partitions_job,
         )
         handoff_filename = File.join(output_dir, "object-stage-handoff.json")
         File.write(handoff_filename, handoff.to_json)
@@ -2770,42 +2828,41 @@ module Crystal
       all_contents = {} of String => String
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
+        content = File.read(filename)
+        all_contents[filename] = content
+        content_hash = Crystal::Digest::MD5.hexdigest(content)
 
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
 
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_sigs = extractor.build_signatures
 
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if sig = file_sigs[filename]?
+          all_signatures[filename] = sig
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue ex : IO::Error | SyntaxException | InvalidByteSequenceError
+        # A source may change after compilation. In that case the next
+        # build must recompute the missing signature.
+        STDERR.puts "Could not cache the signature of #{filename}: #{ex.message}" if verbose?
       end
 
       {all_signatures, all_contents}
@@ -2816,25 +2873,23 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        begin
-          if !cold_build && pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info(filename)
-            content_hash = Crystal::Digest::MD5.hexdigest(content)
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: info.modification_time.to_unix_ms,
-              content_hash: content_hash,
-              byte_size: info.size,
-            )
-          elsif cold_build
-            fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename)
-          end
-        rescue IO::Error
-          # File may have been deleted between compilation and cache save
+        if !cold_build && pre_read && (content = pre_read[filename]?)
+          # Reuse content already read during signature extraction
+          file_info = File.info(filename)
+          content_hash = Crystal::Digest::MD5.hexdigest(content)
+          fingerprints[filename] = FileFingerprint.new(
+            filename: filename,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
+            content_hash: content_hash,
+            byte_size: file_info.size,
+          )
+        elsif cold_build
+          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
+        else
+          fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
+      rescue IO::Error
+        # File may have been deleted between compilation and cache save
       end
 
       # Capture allocation sizing hints from the current compilation
@@ -2995,44 +3050,166 @@ module Crystal
       {% end %}
     end
 
+    # Tracks temporary release-partition `.input.bc` and `.spill.bc` files so
+    # `Crystal::SignalCleanup` deletes them if `SIGINT`, `SIGTERM`, or `SIGHUP`
+    # stops compilation.
+    # :nodoc:
+    module ReleasePartitionScratch
+      @@list_of_filenames = [] of String
+      @@lock = Sync::Mutex.new
+      @@registered = false
+
+      def self.track(filename : String) : Nil
+        @@lock.synchronize do
+          unless @@registered
+            @@registered = true
+            SignalCleanup.register { delete_all }
+          end
+          @@list_of_filenames << filename unless @@list_of_filenames.includes?(filename)
+        end
+      end
+
+      def self.delete(filename : String) : Nil
+        @@lock.synchronize { @@list_of_filenames.delete(filename) }
+        File.delete?(filename)
+      end
+
+      def self.delete_all : Nil
+        list = @@lock.synchronize do
+          @@list_of_filenames.dup.tap { @@list_of_filenames.clear }
+        end
+        list.each { |filename| File.delete?(filename) }
+      end
+    end
+
+    # Reserves one eighth of the ceiling for allocator and partition size variation.
+    RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 8_i64
+
+    # :nodoc:
+    property? force_release_partition_spill = false
+
+    # Describes concurrent workers and whether optimized bitcode spills to disk.
+    record ReleasePartitionSchedule, worker_count : Int32, spills_optimized_bitcode : Bool do
+      def spills_optimized_bitcode? : Bool
+        @spills_optimized_bitcode
+      end
+    end
+
+    # The minimum memory ceiling in bytes needed to optimize and emit one of
+    # *part_count* release partitions at a time from *bitcode_bytesize* bytes of
+    # bitcode when *footprint_bytes* is already resident in the process. Each
+    # active spilled worker holds its own live `LLVM::Context` (`HELD`) plus its
+    # pass/emission working set (`WORKING`).
+    def minimum_release_partition_ceiling_bytes(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int64
+      part_count_i64 = part_count.clamp(1..).to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
+      spilled_worker_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES +
+                             share_bytes * (RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE + RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE)
+      footprint_bytes + spilled_worker_bytes
+    end
+
+    # Whether every one of *part_count* optimized release partitions can stay
+    # resident in memory together alongside at least one active worker under the
+    # active ceiling.
+    def release_partitions_fit_in_memory?(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Bool
+      return false if @force_release_partition_spill
+      part_count_i64 = part_count.clamp(1..).to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
+      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
+      limit_bytes = release_partition_ceiling_bytes
+      limit_bytes - footprint_bytes - held_bytes >= working_bytes
+    end
+
     # How many of *part_count* release partitions, split from a program
     # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
-    # at the same time: `#release_partition_workers` when it is set,
-    # otherwise as many as fit in what the memory budget (`--memory-budget`,
-    # or the memory limit of the container or process, see
-    # `MemoryBudget.from_system_limit`) leaves beside what the compiler holds
-    # now (*footprint_bytes*), or without a budget in three quarters of the
-    # machine's memory, at the memory each is estimated to need (see
-    # `RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE`), and never more
-    # than `n_threads`. At least one partition runs, however little fits.
-    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
-      if worker_count = @release_partition_workers
-        return worker_count.clamp(1..part_count)
-      end
-
-      # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`) bounds how
-      # many run at once, never how many partitions there are, so a limited
-      # build produces the program an unlimited one does.
-      most_at_a_time = part_count.clamp(1..@n_threads.clamp(1..))
-
-      limit_bytes = @memory_budget.try(&.bytes)
-      limit_bytes ||= CodegenWorkerPool.physical_memory_bytes.try do |physical_memory_bytes|
-        physical_memory_bytes // RELEASE_PARTITION_PHYSICAL_MEMORY_DENOMINATOR * RELEASE_PARTITION_PHYSICAL_MEMORY_NUMERATOR
-      end
-      return most_at_a_time unless limit_bytes
-
-      share_bytes = bitcode_bytesize // part_count
-      held_bytes = share_bytes * part_count * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+    # at the same time, and whether Wave 1 spills optimized partition bitcode
+    # so only active workers hold an `LLVM::Module` in memory.
+    #
+    # When every partition's optimized module can stay in memory alongside at
+    # least one worker (`footprint_bytes + held_bytes + working_bytes <=
+    # limit_bytes`), partitions stay in memory (`spills_optimized_bitcode:
+    # false`). Otherwise Wave 1 writes each optimized partition to disk and
+    # frees its `LLVM::Context`, charging each active worker for both its own
+    # context and its optimizer scratch (`spilled_worker_bytes`).
+    #
+    # Raises `CompilerError` when an explicit `#memory_budget` ceiling is below
+    # `#minimum_release_partition_ceiling_bytes` (even one partition at a time
+    # would exceed the ceiling).
+    def release_partition_schedule(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : ReleasePartitionSchedule
+      part_count = part_count.clamp(1..)
+      part_count_i64 = part_count.to_i64
+      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
+      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
       working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
-      room_bytes = limit_bytes - footprint_bytes - held_bytes
-      (room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
+      spilled_worker_bytes = working_bytes + share_bytes * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+
+      requested_workers = @release_partition_workers
+      if requested_workers && @memory_budget.nil? && !@force_release_partition_spill
+        return ReleasePartitionSchedule.new(requested_workers.clamp(1..part_count), spills_optimized_bitcode: false)
+      end
+
+      # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`) and optional
+      # `--release-partition-workers` bound how many run at once, never how
+      # many partitions there are, and never raise concurrency past the RAM
+      # ceiling.
+      most_at_a_time = part_count.clamp(1..@n_threads.clamp(1..))
+      if requested_workers
+        most_at_a_time = Math.min(most_at_a_time, requested_workers.clamp(1..part_count))
+      end
+
+      active_budget = @memory_budget
+      limit_bytes = release_partition_ceiling_bytes
+
+      in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
+      unless @force_release_partition_spill
+        if in_memory_room_bytes >= working_bytes
+          workers = (in_memory_room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
+          return ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: false)
+        end
+      end
+
+      spilled_room_bytes = limit_bytes - footprint_bytes
+      if spilled_room_bytes < spilled_worker_bytes
+        if active_budget && memory_budget_explicit?
+          megabyte = 1024_i64 * 1024_i64
+          minimum_bytes = footprint_bytes + spilled_worker_bytes
+          minimum_mb = (minimum_bytes + megabyte - 1_i64) // megabyte
+          ceiling_mb = limit_bytes // megabyte
+          held_now_mb = footprint_bytes // megabyte
+          one_part_mb = (spilled_worker_bytes + megabyte - 1_i64) // megabyte
+          raise CompilerError.new(
+            "memory ceiling #{ceiling_mb} MB (#{limit_bytes} B) is below the smallest possible release partition set " \
+            "of #{minimum_mb} MB (#{minimum_bytes} B: #{held_now_mb} MB already resident + #{one_part_mb} MB for 1 partition)"
+          )
+        end
+        return ReleasePartitionSchedule.new(1, spills_optimized_bitcode: true)
+      end
+
+      # Reserve 1/8th of the ceiling when admitting multiple concurrent
+      # spilled workers so above-average partitions and per-thread C allocator
+      # arenas do not push peak RSS past the ceiling.
+      multi_worker_room_bytes = limit_bytes - (limit_bytes // RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR) - footprint_bytes
+      raw_workers = multi_worker_room_bytes >= 2_i64 * spilled_worker_bytes ? (multi_worker_room_bytes // spilled_worker_bytes) : 1_i64
+      workers = raw_workers.clamp(1_i64, most_at_a_time.to_i64).to_i32
+      ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: true)
+    end
+
+    # How many of *part_count* release partitions, split from a program
+    # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
+    # at the same time (see `#release_partition_schedule`).
+    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
+      release_partition_schedule(part_count, bitcode_bytesize, footprint_bytes).worker_count
     end
 
     # Simplifies each function of *llvm_mod* on its own before the module is
-    # split into release partitions (see
-    # `RELEASE_PARTITION_SIMPLIFICATION_PIPELINE`).
+    # split into release partitions, clearing pass analysis caches in bounded
+    # batches so cached `DominatorTree` / `AssumptionCache` structures do not
+    # pile up across the whole module.
     protected def simplify_before_partitioning(llvm_mod : LLVM::Module, target_machine : LLVM::TargetMachine) : Nil
-      {% unless LibLLVM::IS_LT_130 %}
+      {% if !LibLLVM::IS_LT_170 %}
+        llvm_mod.run_function_passes_in_batches(RELEASE_PARTITION_FUNCTION_SIMPLIFICATION_PIPELINE, target_machine)
+      {% elsif !LibLLVM::IS_LT_130 %}
         LLVM::PassBuilderOptions.new do |options|
           LLVM.run_passes(llvm_mod, RELEASE_PARTITION_SIMPLIFICATION_PIPELINE, target_machine, options)
         end
@@ -3983,6 +4160,7 @@ module Crystal
       # local again and removes the ones it no longer uses itself, so the
       # program keeps about the functions of a whole-module build.
       private def compile_parts_and_island_to_objects(island_bitcode : LLVM::MemoryBuffer) : Nil
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
         {% if flag?(:without_mt) %}
           island = IslandModule.new(island_bitcode)
           begin
@@ -3993,6 +4171,7 @@ module Crystal
             emit_object island.llvm_mod, island_object_name
           ensure
             island.dispose
+            compiler.return_free_malloc_memory_to_os if compiler.memory_budget
           end
           compile_optimized_parts
         {% else %}
@@ -4016,6 +4195,7 @@ module Crystal
                 emit_object island.llvm_mod, island_object_name
               ensure
                 island.dispose
+                compiler.return_free_malloc_memory_to_os if compiler.memory_budget
               end
             rescue ex
               island_failure = ex
@@ -4059,12 +4239,219 @@ module Crystal
       # use) are the ones its object was built with keeps that object (see
       # `PartitionObjectRecord`); it takes part in the exchange of names with
       # the names it used when it was optimized.
-      private def compile_partitions_to_objects : Nil
-        list_of_part_object_names = object_names
-        list_of_partitions = Array.new(@part_count) do |index|
-          ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
+      # Prepares a CLI build's partitioned release unit for `ObjectStage`:
+      #
+      # 1. When Process 1 already holds more than 3/5ths of the ceiling after
+      #    IR generation (for example 3.15 GB on a 50-model app under the 4 GB
+      #    ceiling), streams the unoptimized module to disk and hands off
+      #    *before* function simplification and partition planning so the front
+      #    end's Boehm GC heap is released first.
+      # 2. Otherwise simplifies and plans partitions in place; if all
+      #    partitions fit in memory alongside Process 1's heap (as on small and
+      #    1-model apps), compiles them directly with zero `exec` overhead. If
+      #    they do not fit, writes the split partition inputs and hands off to
+      #    a fresh `ObjectStage` image before Wave 1 optimization.
+      private def prepare_release_partitions_for_handoff : ObjectStage::ReleasePartitionsJob?
+        update_bitcode_cache unless compiler.straight_through?
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
+
+        limit_bytes = compiler.release_partition_ceiling_bytes
+        if GCTuning.process_memory_bytes > (limit_bytes // 5_i64) * 3_i64
+          return write_unoptimized_module_for_handoff
         end
 
+        plan, split_started_at = simplify_and_plan_partitions
+        begin
+          if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+            schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+            compile_partition_waves(schedule, split_started_at,
+              dispose_inputs: -> { plan.dispose },
+              load_input: ->(index : Int32) { plan.part_bitcode(index) })
+            return nil
+          end
+
+          write_partition_inputs_for_handoff(plan)
+        ensure
+          plan.dispose
+        end
+      end
+
+      # Compiles a partitioned release unit, starting from IR or a previous
+      # stage's job. Yields once when the next stage can start in a fresh
+      # process. A returning block means exec failed, so finish locally.
+      def compile_release_partitions(job : ObjectStage::ReleasePartitionsJob? = nil, &) : Nil
+        if job
+          if raw_filename = job.unoptimized_bitcode_filename
+            @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
+            pending = simplify_and_split_handed_off_module
+          else
+            return compile_handed_off_partitions(job)
+          end
+        else
+          pending = prepare_release_partitions_for_handoff
+        end
+        return unless pending
+
+        pending.with_scratch_cleanup do
+          yield pending
+          if raw_filename = pending.unoptimized_bitcode_filename
+            @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
+            compile_partitions_to_objects
+          else
+            compile_handed_off_partitions(pending)
+          end
+        end
+      end
+
+      private def load_handed_off_unoptimized_module(raw_filename : String) : LLVM::Module
+        ReleasePartitionScratch.track(raw_filename)
+        raw_context = LLVM::Context.new
+        raw_buffer = begin
+          LLVM::MemoryBuffer.from_file(raw_filename)
+        rescue ex
+          raw_context.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+          raise ex
+        end
+        begin
+          LLVM::Module.parse(raw_buffer, raw_context)
+        rescue ex
+          raw_context.dispose
+          raise ex
+        ensure
+          raw_buffer.dispose
+          ReleasePartitionScratch.delete(raw_filename)
+        end
+      end
+
+      # Simplifies and splits the reloaded module in the replacement image
+      # after a successful exec. When all partitions fit here (or the C allocator
+      # retained <= 1/5th of the ceiling after disposing the whole-program
+      # context), compiles the partitions directly and returns `nil`. Otherwise
+      # writes the split `.input.bc` files and returns a `ReleasePartitionsJob`
+      # for a second `Process.exec` so retained C allocator slabs are dropped
+      # before Wave 1 begins.
+      private def simplify_and_split_handed_off_module : ObjectStage::ReleasePartitionsJob?
+        plan, split_started_at = simplify_and_plan_partitions
+        begin
+          limit_bytes = compiler.release_partition_ceiling_bytes
+          if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes) ||
+             @partition_footprint_bytes <= limit_bytes // 5_i64
+            schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+            compile_partition_waves(schedule, split_started_at,
+              dispose_inputs: -> { plan.dispose },
+              load_input: ->(index : Int32) { plan.part_bitcode(index) })
+            return nil
+          end
+
+          write_partition_inputs_for_handoff(plan)
+        ensure
+          plan.dispose
+        end
+      end
+
+      private def write_unoptimized_module_for_handoff : ObjectStage::ReleasePartitionsJob
+        raw_filename = File.join(@output_dir, "#{@name}.#{Process.pid}.handoff.bc")
+        ReleasePartitionScratch.track(raw_filename)
+        begin
+          unless llvm_mod.write_bitcode_to_file(raw_filename) == 0
+            raise CompilerError.new("Could not write release handoff bitcode '#{raw_filename}'")
+          end
+          release_partitioned_module
+          compiler.return_free_malloc_memory_to_os
+          ObjectStage::ReleasePartitionsJob.new(
+            part_count: @part_count,
+            release_partition_workers: compiler.release_partition_workers,
+            memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+            memory_budget_explicit: compiler.memory_budget_explicit?,
+            bc_flags_changed: @bc_flags_changed,
+            no_cache: compiler.no_cache?,
+            incremental: compiler.incremental?,
+            strips_private_symbols: compiler.codegen_target.linux?,
+            unoptimized_bitcode_filename: raw_filename,
+          )
+        rescue ex
+          ReleasePartitionScratch.delete(raw_filename)
+          raise ex
+        end
+      end
+
+      private def write_partition_inputs_for_handoff(plan : LLVM::PartitionPlan) : ObjectStage::ReleasePartitionsJob
+        list_of_input_filenames = Array(String).new(@part_count)
+        begin
+          @part_count.times do |index|
+            filename = File.join(@output_dir, "#{@name}.p#{index}of#{@part_count}.#{Process.pid}.input.bc")
+            list_of_input_filenames << filename
+            ReleasePartitionScratch.track(filename)
+            buffer = plan.part_bitcode(index)
+            begin
+              File.write(filename, buffer.to_slice)
+            ensure
+              buffer.dispose
+            end
+          end
+        rescue ex
+          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+          raise ex
+        end
+
+        ObjectStage::ReleasePartitionsJob.new(
+          part_count: @part_count,
+          release_partition_workers: compiler.release_partition_workers,
+          memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+          memory_budget_explicit: compiler.memory_budget_explicit?,
+          bc_flags_changed: @bc_flags_changed,
+          no_cache: compiler.no_cache?,
+          incremental: compiler.incremental?,
+          strips_private_symbols: compiler.codegen_target.linux?,
+          bitcode_bytesize: @partition_bitcode_bytesize,
+          simplification_seconds: @partition_simplification_seconds,
+          split_seconds: @partition_split_seconds,
+          list_of_input_filenames: list_of_input_filenames,
+        )
+      end
+
+      # Compiles pre-split release partition inputs written by
+      # `#prepare_release_partitions_for_handoff`, removing every input file on
+      # completion or error.
+      private def compile_handed_off_partitions(job : ObjectStage::ReleasePartitionsJob) : Nil
+        job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.track(filename) }
+        @partition_bitcode_bytesize = job.bitcode_bytesize
+        @partition_simplification_seconds = job.simplification_seconds
+        @partition_split_seconds = job.split_seconds
+        @partition_footprint_bytes = GCTuning.process_memory_bytes
+        begin
+          unless job.list_of_input_filenames.size == @part_count
+            raise CompilerError.new("Expected #{@part_count} release partition inputs, got #{job.list_of_input_filenames.size}")
+          end
+          schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          compile_partition_waves(schedule, Time.instant,
+            dispose_inputs: -> { job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) } },
+            load_input: ->(index : Int32) {
+              filename = job.list_of_input_filenames[index]
+              buffer = LLVM::MemoryBuffer.from_file(filename)
+              ReleasePartitionScratch.delete(filename)
+              buffer
+            })
+        ensure
+          job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+        end
+      end
+
+      private def compile_partitions_to_objects : Nil
+        plan, split_started_at = simplify_and_plan_partitions
+        begin
+          schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          compile_partition_waves(schedule, split_started_at,
+            dispose_inputs: -> { plan.dispose },
+            load_input: ->(index : Int32) { plan.part_bitcode(index) })
+        ensure
+          plan.dispose
+        end
+      end
+
+      private def simplify_and_plan_partitions : {LLVM::PartitionPlan, Time::Instant}
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
         simplification_started_at = Time.instant
         target_machine = compiler.create_target_machine
         begin
@@ -4072,9 +4459,9 @@ module Crystal
         ensure
           target_machine.dispose
         end
+        compiler.return_free_malloc_memory_to_os if compiler.memory_budget
         @partition_simplification_seconds = (Time.instant - simplification_started_at).total_seconds
         split_started_at = Time.instant
-        list_of_partitions.each(&.started_at = split_started_at)
         plan = llvm_mod.plan_partitions(@part_count,
           cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
           import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
@@ -4083,56 +4470,111 @@ module Crystal
           wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
           import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
         raise_unsplittable_module unless plan
+        @partition_split_seconds = (Time.instant - split_started_at).total_seconds
+        @partition_bitcode_bytesize = plan.bitcode_bytesize
+        release_partitioned_module
+        compiler.return_free_malloc_memory_to_os
+        @partition_footprint_bytes = GCTuning.process_memory_bytes
+        {plan, split_started_at}
+      end
+
+      private def compile_partition_waves(schedule : ReleasePartitionSchedule,
+                                          split_started_at : Time::Instant,
+                                          *,
+                                          dispose_inputs : -> Nil,
+                                          load_input : Int32 -> LLVM::MemoryBuffer) : Nil
+        list_of_part_object_names = object_names
+        list_of_partitions = Array.new(@part_count) do |index|
+          partition = ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
+          partition.started_at = split_started_at
+          partition
+        end
+
+        @partition_worker_count = schedule.worker_count
+        spills_optimized = schedule.spills_optimized_bitcode?
+        releases_malloc_each_part = spills_optimized || !compiler.memory_budget.nil?
         begin
-          @partition_split_seconds = (Time.instant - split_started_at).total_seconds
-          @partition_bitcode_bytesize = plan.bitcode_bytesize
-          @partition_footprint_bytes, _ = GCTuning.footprint_bytes
-          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
-          release_partitioned_module
           {% if flag?(:without_mt) %}
-            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
-            list_of_partitions.each { |partition| prepare_partition(partition) }
-            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
-          {% else %}
-            # At most `@partition_worker_count` partitions are read and
-            # optimized, or emitted, at the same time: each holds a slot of
-            # *slots* while it does.
-            slots = Channel(Nil).new(@partition_worker_count)
-            @partition_worker_count.times { slots.send(nil) }
-            everyone_prepared = WaitGroup.new(@part_count)
-            workers = WaitGroup.new
             list_of_partitions.each do |partition|
-              workers.spawn do
-                prepared = false
-                slots.receive
+              partition.load(load_input.call(partition.index), hashes: !compiler.straight_through?)
+              prepare_partition(partition)
+              if spills_optimized
+                partition.spill_to_file
+                compiler.return_free_malloc_memory_to_os
+              end
+            end
+            dispose_inputs.call
+            compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
+            list_of_partitions.each do |partition|
+              begin
+                finish_partition(partition, list_of_partitions)
+              ensure
+                partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+                partition.dispose
+                partition.cleanup_spill_file
+                compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
+              end
+            end
+          {% else %}
+            # Run in two bounded waves of at most `@partition_worker_count`
+            # concurrent partitions so `plan->bitcode` (or input files) can be
+            # freed before emission begins, and Wave 1 can spill finished modules
+            # to disk when keeping all of them resident would exceed the ceiling.
+            wave1_slots = Channel(Nil).new(@partition_worker_count)
+            @partition_worker_count.times { wave1_slots.send(nil) }
+            wave1_workers = WaitGroup.new
+            list_of_partitions.each do |partition|
+              wave1_workers.spawn do
+                wave1_slots.receive
                 begin
-                  partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
+                  partition.load(load_input.call(partition.index), hashes: !compiler.straight_through?)
                   prepare_partition(partition)
-                  prepared = true
+                  partition.spill_to_file if spills_optimized
                 rescue ex
                   partition.failure = ex
                 ensure
-                  slots.send(nil)
-                  everyone_prepared.done
-                end
-                everyone_prepared.wait
-                slots.receive
-                begin
-                  finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
-                rescue ex
-                  partition.failure = ex
-                ensure
-                  partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
-                  partition.dispose
-                  slots.send(nil)
+                  if spills_optimized
+                    partition.dispose
+                    compiler.return_free_malloc_memory_to_os
+                  end
+                  wave1_slots.send(nil)
                 end
               end
             end
-            workers.wait
+            wave1_workers.wait
+
+            dispose_inputs.call
+            compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
+
+            if list_of_partitions.none?(&.failure)
+              wave2_slots = Channel(Nil).new(@partition_worker_count)
+              @partition_worker_count.times { wave2_slots.send(nil) }
+              wave2_workers = WaitGroup.new
+              list_of_partitions.each do |partition|
+                wave2_workers.spawn do
+                  wave2_slots.receive
+                  begin
+                    finish_partition(partition, list_of_partitions)
+                  rescue ex
+                    partition.failure = ex
+                  ensure
+                    partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+                    partition.dispose
+                    partition.cleanup_spill_file
+                    compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
+                    wave2_slots.send(nil)
+                  end
+                end
+              end
+              wave2_workers.wait
+            end
           {% end %}
         ensure
-          list_of_partitions.each(&.dispose)
-          plan.dispose
+          list_of_partitions.each do |partition|
+            partition.dispose
+            partition.cleanup_spill_file
+          end
+          dispose_inputs.call
         end
 
         if failure = list_of_partitions.compact_map(&.failure).first?
@@ -4183,6 +4625,7 @@ module Crystal
             if record.describes?(partition.bitcode_hash, partition.object_name)
               partition.reusable_record = record
               partition.list_of_referenced_names = record.list_of_referenced_names
+              partition.list_of_recorded_promotion_names = partition.llvm_mod.list_of_recorded_promotion_names
               return
             end
           end
@@ -4190,6 +4633,7 @@ module Crystal
         end
         optimize_partition(partition)
         partition.list_of_referenced_names = partition.llvm_mod.list_of_referenced_declaration_names
+        partition.list_of_recorded_promotion_names = partition.llvm_mod.list_of_recorded_promotion_names
       end
 
       # Keeps the earlier object of *partition* when the other partitions
@@ -4202,16 +4646,23 @@ module Crystal
           next if other_partition.same?(partition)
           other_partition.list_of_referenced_names.try { |list_of_names| names_the_others_use.concat(list_of_names) }
         end
-        llvm_module = partition.llvm_mod
         # The exports are kept in the partition's record, which a
         # straight-through build does not write.
-        list_of_exports = compiler.straight_through? ? nil : llvm_module.list_of_recorded_promotion_names.select { |name| names_the_others_use.includes?(name) }
+        list_of_exports = if compiler.straight_through?
+                            nil
+                          else
+                            recorded_promotions = partition.list_of_recorded_promotion_names || partition.llvm_mod.list_of_recorded_promotion_names
+                            recorded_promotions.select { |name| names_the_others_use.includes?(name) }
+                          end
 
         if (record = partition.reusable_record) && record.list_of_exports == list_of_exports
           partition.reused = true
+          partition.cleanup_spill_file
           return
         end
 
+        partition.reload_if_spilled
+        llvm_module = partition.llvm_mod
         File.delete?(partition.record_name) unless compiler.straight_through?
         optimize_partition(partition) unless partition.optimized?
         started_at = Time.instant
@@ -4247,6 +4698,8 @@ module Crystal
         property reusable_record : PartitionObjectRecord?
         # The declarations the optimized partition uses.
         property list_of_referenced_names : Array(String)?
+        # The definitions promoted for this partition when it was split.
+        property list_of_recorded_promotion_names : Array(String)?
         property? optimized = false
         property? reused = false
         # The seconds the partition's optimization and emission took, and
@@ -4260,6 +4713,7 @@ module Crystal
         property failure : Exception?
         @context : LLVM::Context?
         @llvm_mod : LLVM::Module?
+        @spilled_bitcode_filename : String?
 
         def initialize(@index : Int32, @object_name : String, @record_name : String)
         end
@@ -4276,6 +4730,43 @@ module Crystal
 
         def llvm_mod : LLVM::Module
           @llvm_mod || raise "BUG: release partition #{@index} was not loaded"
+        end
+
+        # Writes the partition's module to a temporary bitcode file next to its
+        # object and disposes of its `LLVM::Context` so Wave 1 does not hold
+        # every optimized partition in memory at once.
+        def spill_to_file : Nil
+          mod = @llvm_mod
+          return unless mod
+
+          @list_of_recorded_promotion_names ||= mod.list_of_recorded_promotion_names
+          filename = "#{@object_name}.#{Process.pid}.spill.bc"
+          ReleasePartitionScratch.track(filename)
+          unless mod.write_bitcode_to_file(filename) == 0
+            ReleasePartitionScratch.delete(filename)
+            raise CompilerError.new("Could not write release partition spill bitcode '#{filename}'")
+          end
+          @spilled_bitcode_filename = filename
+          dispose
+        end
+
+        # Reloads the partition's spilled bitcode into a fresh `LLVM::Context`
+        # for Wave 2 emission and removes the temporary spill file.
+        def reload_if_spilled : Nil
+          return if @llvm_mod
+
+          filename = @spilled_bitcode_filename || raise CompilerError.new("Release partition #{@index} was neither resident nor spilled")
+          bitcode = LLVM::MemoryBuffer.from_file(filename)
+          context = @context = LLVM::Context.new
+          @llvm_mod = IslandModule.parse(bitcode, context)
+          cleanup_spill_file
+        end
+
+        def cleanup_spill_file : Nil
+          if filename = @spilled_bitcode_filename
+            ReleasePartitionScratch.delete(filename)
+            @spilled_bitcode_filename = nil
+          end
         end
 
         def dispose : Nil
@@ -4355,6 +4846,7 @@ module Crystal
       # handed over as bitcode and parsed into an LLVM context of its own,
       # because contexts cannot be shared across threads.
       private def optimize_and_compile_parts
+        compiler.reclaim_pre_partition_memory if compiler.memory_budget
         optimize_module llvm_mod
         compile_optimized_parts
       end
@@ -4420,6 +4912,7 @@ module Crystal
         ensure
           bitcode.dispose
           part_context.dispose
+          compiler.return_free_malloc_memory_to_os if compiler.memory_budget
         end
       end
 
@@ -4428,6 +4921,7 @@ module Crystal
         # emit (`--emit obj` from a fresh module) writes the whole module.
         return compile_parts_to_objects if @part_count > 1 && file_name == object_name
 
+        compiler.reclaim_pre_partition_memory if optimize && compiler.single_module? && compiler.memory_budget
         temporary_object_name = self.temporary_object_name
         target_machine = compiler.create_target_machine
         begin
@@ -4524,7 +5018,7 @@ module Crystal
       # serializes or hashes its whole module (see
       # `Compiler#release_module_bitcode?`). Its old `.bc` file and hash
       # record, if a build left them, are deleted before it is compiled.
-      private def keeps_partition_records_only? : Bool
+      protected def keeps_partition_records_only? : Bool
         partitions_before_optimizing? && !compiler.release_module_bitcode?
       end
 
