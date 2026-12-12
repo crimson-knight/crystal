@@ -73,9 +73,16 @@ module Crystal
         # dramatically improves the performance of parsing the DEBUG_INFO section
         abbrev_indexes = Hash(UInt64, Array(Int32)).new
 
-        # use the length of the DEBUG_INFO as the oversized mmap size; the final
-        # table is always only a fraction of the section's size
-        table = memory_map(debug_info.bytesize, Tuple(LibC::SizeT, LibC::SizeT, UInt8*)) do |slice|
+        # Count eligible entries before mapping so compact DWARF 5 subprograms
+        # (which can be smaller than one table tuple) never exceed the mapping.
+        count = 0_u64
+        each_function_name(abbrev_indexes) do |_, _, _|
+          count += 1
+        end
+        return if count == 0
+
+        entry_bytesize = count * sizeof(Tuple(LibC::SizeT, LibC::SizeT, UInt8*))
+        table = memory_map(entry_bytesize, Tuple(LibC::SizeT, LibC::SizeT, UInt8*)) do |slice|
           size = 0
 
           each_function_name(abbrev_indexes) do |low_pc, high_pc, name_ptr|
@@ -122,7 +129,7 @@ module Crystal
                 abbrev.each_attribute do |attr|
                   case attr.at
                   when DW_AT_low_pc
-                    form = info.resolve_form(attr.form)
+                    form, indirect = info.resolve_form(attr.form)
                     case form
                     when DW_FORM_addr
                       low_pc = info.read_addr_attribute
@@ -130,10 +137,10 @@ module Crystal
                       index = info.read_uint64_attribute(form)
                       low_pc = addr.try(&.address_at(index))
                     else
-                      info.skip_attribute_value(form)
+                      info.skip_attribute_value(form, indirect: indirect)
                     end
                   when DW_AT_high_pc
-                    form = info.resolve_form(attr.form)
+                    form, indirect = info.resolve_form(attr.form)
                     case form
                     when DW_FORM_addr
                       high_pc = info.read_addr_attribute
@@ -143,7 +150,7 @@ module Crystal
                     when DW_FORM_udata, DW_FORM_data1, DW_FORM_data2, DW_FORM_data4, DW_FORM_data8, DW_FORM_data16
                       high_pc_offset = info.read_uint64_attribute(form)
                     else
-                      info.skip_attribute_value(form)
+                      info.skip_attribute_value(form, indirect: indirect)
                     end
                   when DW_AT_name
                     name_ptr = read_str_pointer(pointerof(info), attr.form)
@@ -160,10 +167,10 @@ module Crystal
                 abbrev.each_attribute do |attr|
                   case attr.at
                   when DW_AT_addr_base
-                    form = info.resolve_form(attr.form)
+                    form, _ = info.resolve_form(attr.form)
                     addr = DWARF.addr_at?(@debug_addr, info.read_uint64_attribute(form))
                   when DW_AT_str_offsets_base
-                    form = info.resolve_form(attr.form)
+                    form, _ = info.resolve_form(attr.form)
                     @str_offsets = DWARF.str_offsets_at?(@debug_str_offsets, info.read_uint64_attribute(form))
                   else
                     info.skip_attribute_value(attr.form)
@@ -340,7 +347,7 @@ module Crystal
       end
 
       private def read_str_pointer(info : Pointer(Info), form : UInt32) : Pointer(UInt8)
-        form = info.value.resolve_form(form)
+        form, indirect = info.value.resolve_form(form)
         case form
         when DW_FORM_string
           info.value.read_string_bytes.to_unsafe
@@ -351,7 +358,7 @@ module Crystal
         when DW_FORM_strx, DW_FORM_strx1, DW_FORM_strx2, DW_FORM_strx3, DW_FORM_strx4
           decode_strx_pointer(info.value.read_uint64_attribute(form))
         else
-          info.value.skip_attribute_value(form)
+          info.value.skip_attribute_value(form, indirect: indirect)
           Pointer(UInt8).null
         end
       end

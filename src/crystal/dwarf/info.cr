@@ -31,7 +31,7 @@ module Crystal::DWARF
     end
 
     # Reads the current attribute's value as per the associated `Abbrev` FORM.
-    def read_attribute_value(form : UInt32, implicit_const_value : Int32) : Value
+    def read_attribute_value(form : UInt32, implicit_const_value : Int32, *, indirect : Bool = false) : Value
       case form
       when DW_FORM_addr
         address_size == 4 ? @reader.read_u32 : @reader.read_u64
@@ -62,9 +62,9 @@ module Crystal::DWARF
       when DW_FORM_flag_present
         true
       when DW_FORM_implicit_const
-        implicit_const_value
+        indirect ? @reader.read_sleb128 : implicit_const_value
       when DW_FORM_indirect
-        read_attribute_value(@reader.read_uleb128, implicit_const_value)
+        read_attribute_value(@reader.read_uleb128, implicit_const_value, indirect: true)
       when DW_FORM_line_strp, DW_FORM_ref_addr, DW_FORM_sec_offset, DW_FORM_strp, DW_FORM_strp_sup, DW_FORM_GNU_ref_alt, DW_FORM_GNU_strp_alt
         @reader.read_ulong(@dwarf64 ? 8 : 4)
       when DW_FORM_sdata
@@ -76,12 +76,17 @@ module Crystal::DWARF
       end
     end
 
-    # Resolves any `DW_FORM_indirect` wrappers and returns the concrete FORM.
-    def resolve_form(form : UInt32) : UInt32
+    # Resolves any `DW_FORM_indirect` wrappers and returns `{form, indirect}`,
+    # where *indirect* is `true` if at least one `DW_FORM_indirect` wrapper was
+    # unwrapped. Per DWARF 5 errata 7.5.3, an indirectly selected
+    # `DW_FORM_implicit_const` carries an inline SLEB128 payload in `.debug_info`.
+    def resolve_form(form : UInt32) : {UInt32, Bool}
+      indirect = false
       while form == DW_FORM_indirect
+        indirect = true
         form = @reader.read_uleb128
       end
-      form
+      {form, indirect}
     end
 
     # Reads a `DW_FORM_addr` attribute value without boxing into `Value`.
@@ -130,7 +135,9 @@ module Crystal::DWARF
     end
 
     # Skips the current attribute's value as per the associated `Abbrev` FORM.
-    def skip_attribute_value(form : UInt32) : Nil
+    # When *indirect* is `true`, `DW_FORM_implicit_const` consumes its inline
+    # SLEB128 payload from `.debug_info` (DWARF 5 errata 7.5.3).
+    def skip_attribute_value(form : UInt32, *, indirect : Bool = false) : Nil
       case form
       when DW_FORM_addr
         @reader.skip(address_size)
@@ -156,10 +163,12 @@ module Crystal::DWARF
         @reader.skip(8)
       when DW_FORM_data16
         @reader.skip(16)
-      when DW_FORM_flag_present, DW_FORM_implicit_const
+      when DW_FORM_flag_present
         # nothing
+      when DW_FORM_implicit_const
+        @reader.read_sleb128 if indirect
       when DW_FORM_indirect
-        skip_attribute_value(@reader.read_uleb128)
+        skip_attribute_value(@reader.read_uleb128, indirect: true)
       when DW_FORM_line_strp, DW_FORM_ref_addr, DW_FORM_sec_offset, DW_FORM_strp, DW_FORM_strp_sup, DW_FORM_GNU_ref_alt, DW_FORM_GNU_strp_alt
         @reader.skip(@dwarf64 ? 8 : 4)
       when DW_FORM_sdata

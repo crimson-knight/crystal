@@ -277,6 +277,112 @@ describe Crystal::DWARF::Backtraces do
         expect_raises(OverflowError, "Arithmetic overflow") { overflow_narrow.build_caches }
       {% end %}
     end
+
+    it "sizes the function-name table for dense compact DWARF 5 subprograms" do
+      address_size = sizeof(LibC::SizeT).to_u8
+      # 700 compact 6-byte entries (~4.2 KiB debug_info) exceed the old page-rounded
+      # debug_info.bytesize tuple capacity on both 4 KiB (341 tuples) and 16 KiB (682 tuples) pages.
+      entry_count = 700
+
+      debug_str = "dense_fn\0".to_slice
+
+      str_offsets_io = IO::Memory.new
+      str_offsets_io.write_bytes(8_u32, IO::ByteFormat::SystemEndian) # unit_length: version(2) + padding(2) + 1*u32(4)
+      str_offsets_io.write_bytes(5_u16, IO::ByteFormat::SystemEndian)
+      str_offsets_io.write_bytes(0_u16, IO::ByteFormat::SystemEndian)
+      str_offsets_io.write_bytes(0_u32, IO::ByteFormat::SystemEndian) # index 0 -> "dense_fn"
+
+      addr_io = IO::Memory.new
+      addr_payload_size = 4_u32 + entry_count.to_u32 * address_size.to_u32
+      addr_io.write_bytes(addr_payload_size, IO::ByteFormat::SystemEndian)
+      addr_io.write_bytes(5_u16, IO::ByteFormat::SystemEndian)
+      addr_io.write_byte(address_size)
+      addr_io.write_byte(0_u8)
+      entry_count.times do |i|
+        write_addr(addr_io, LibC::SizeT.new(0x10000 + i * 0x20))
+      end
+
+      abbrev_io = IO::Memory.new
+      write_abbrev_entry(abbrev_io, 1_u32, Crystal::DWARF::DW_TAG_compile_unit.to_u32, true, [
+        {Crystal::DWARF::DW_AT_addr_base.to_u32, Crystal::DWARF::DW_FORM_sec_offset},
+        {Crystal::DWARF::DW_AT_str_offsets_base.to_u32, Crystal::DWARF::DW_FORM_sec_offset},
+      ])
+      write_abbrev_entry(abbrev_io, 2_u32, Crystal::DWARF::DW_TAG_subprogram.to_u32, false, [
+        {Crystal::DWARF::DW_AT_low_pc.to_u32, Crystal::DWARF::DW_FORM_addrx2},
+        {Crystal::DWARF::DW_AT_high_pc.to_u32, Crystal::DWARF::DW_FORM_data1},
+        {Crystal::DWARF::DW_AT_name.to_u32, Crystal::DWARF::DW_FORM_indirect},
+      ])
+      write_uleb128(abbrev_io, 0_u32)
+
+      body_io = IO::Memory.new
+      write_uleb128(body_io, 1_u32)
+      body_io.write_bytes(8_u32, IO::ByteFormat::SystemEndian) # addr_base
+      body_io.write_bytes(8_u32, IO::ByteFormat::SystemEndian) # str_offsets_base
+      entry_count.times do |i|
+        write_uleb128(body_io, 2_u32)
+        body_io.write_bytes(i.to_u16, IO::ByteFormat::SystemEndian)
+        body_io.write_byte(0x10_u8)
+        write_uleb128(body_io, Crystal::DWARF::DW_FORM_strx1)
+        body_io.write_byte(0_u8)
+      end
+      write_uleb128(body_io, 0_u32)
+
+      backtraces = Crystal::DWARF::Backtraces.new
+      backtraces.debug_abbrev = abbrev_io.to_slice
+      backtraces.debug_info = write_dwarf5_cu(body_io.to_slice, address_size)
+      backtraces.debug_str = debug_str
+      backtraces.debug_addr = addr_io.to_slice
+      backtraces.debug_str_offsets = str_offsets_io.to_slice
+      backtraces.build_caches
+
+      backtraces.lookup_function_name(0x10000).should eq("dense_fn".to_slice)
+      last_low = 0x10000 + (entry_count - 1) * 0x20
+      backtraces.lookup_function_name(last_low).should eq("dense_fn".to_slice)
+      backtraces.lookup_function_name(last_low + 0x0f).should eq("dense_fn".to_slice)
+      backtraces.lookup_function_name(last_low + 0x10).should be_nil
+    end
+
+    it "consumes inline SLEB128 payload for indirect DW_FORM_implicit_const and rejects truncated payload" do
+      abbrev_io = IO::Memory.new
+      write_abbrev_entry(abbrev_io, 1_u32, Crystal::DWARF::DW_TAG_subprogram.to_u32, false, [
+        {Crystal::DWARF::DW_AT_decl_line.to_u32, Crystal::DWARF::DW_FORM_indirect},
+        {Crystal::DWARF::DW_AT_low_pc.to_u32, Crystal::DWARF::DW_FORM_indirect},
+        {Crystal::DWARF::DW_AT_high_pc.to_u32, Crystal::DWARF::DW_FORM_data1},
+        {Crystal::DWARF::DW_AT_name.to_u32, Crystal::DWARF::DW_FORM_string},
+      ])
+      write_uleb128(abbrev_io, 0_u32)
+
+      # Valid indirect DW_FORM_implicit_const (SLEB128 -1000 = [0x98, 0x78]) right before low_pc
+      body_io = IO::Memory.new
+      write_uleb128(body_io, 1_u32)
+      write_uleb128(body_io, Crystal::DWARF::DW_FORM_implicit_const)
+      body_io.write(Bytes[0x98, 0x78])
+      write_uleb128(body_io, Crystal::DWARF::DW_FORM_addr)
+      write_addr(body_io, LibC::SizeT.new(0x5000))
+      body_io.write_byte(0x40_u8)
+      body_io.write("after_implicit_fn\0".to_slice)
+
+      backtraces = Crystal::DWARF::Backtraces.new
+      backtraces.debug_abbrev = abbrev_io.to_slice
+      backtraces.debug_info = write_dwarf4_cu(body_io.to_slice)
+      backtraces.build_caches
+
+      backtraces.lookup_function_name(0x4fff).should be_nil
+      backtraces.lookup_function_name(0x5000).should eq("after_implicit_fn".to_slice)
+      backtraces.lookup_function_name(0x503f).should eq("after_implicit_fn".to_slice)
+      backtraces.lookup_function_name(0x5040).should be_nil
+
+      # Truncated indirect DW_FORM_implicit_const SLEB128 payload raises IO::EOFError
+      trunc_io = IO::Memory.new
+      write_uleb128(trunc_io, 1_u32)
+      write_uleb128(trunc_io, Crystal::DWARF::DW_FORM_implicit_const)
+      trunc_io.write_byte(0x80_u8) # unterminated SLEB128
+
+      trunc_bt = Crystal::DWARF::Backtraces.new
+      trunc_bt.debug_abbrev = abbrev_io.to_slice
+      trunc_bt.debug_info = write_dwarf4_cu(trunc_io.to_slice)
+      expect_raises(IO::EOFError, "End of file reached") { trunc_bt.build_caches }
+    end
   end
 
   describe "Crystal::DWARF::Info#read_uint64_attribute" do
@@ -317,6 +423,48 @@ describe Crystal::DWARF::Backtraces do
       data16_overflow_info = Crystal::DWARF::Info.new(false, sizeof(LibC::SizeT).to_u8, 0_u64, data16_overflow.to_slice, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
       expect_raises(OverflowError, "Arithmetic overflow") do
         data16_overflow_info.read_uint64_attribute(Crystal::DWARF::DW_FORM_data16)
+      end
+    end
+
+    it "rejects malformed inputs independently across scalar readers and resolve_form" do
+      # Unknown form
+      unknown_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes.empty, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(Crystal::DWARF::Error, "Unknown FORM value=65535") do
+        unknown_info.read_uint64_attribute(0xffff_u32)
+      end
+
+      # Truncated 4-byte and 8-byte addresses
+      addr4_info = Crystal::DWARF::Info.new(false, 4_u8, 0_u64, Bytes[0x01, 0x02, 0x03], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { addr4_info.read_addr_attribute }
+
+      addr8_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { addr8_info.read_addr_attribute }
+
+      # Truncated 32-bit and 64-bit section offsets
+      off32_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x01, 0x02, 0x03], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { off32_info.read_section_offset }
+
+      off64_info = Crystal::DWARF::Info.new(true, 8_u8, 0_u64, Bytes[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { off64_info.read_section_offset }
+
+      # Unterminated inline string
+      str_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x41, 0x42], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { str_info.read_string_bytes }
+
+      # Truncated DW_FORM_indirect in resolve_form
+      ind_empty = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes.empty, 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { ind_empty.resolve_form(Crystal::DWARF::DW_FORM_indirect) }
+
+      ind_trunc = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") { ind_trunc.resolve_form(Crystal::DWARF::DW_FORM_indirect) }
+
+      # Direct vs indirect DW_FORM_implicit_const in skip_attribute_value
+      direct_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      direct_info.skip_attribute_value(Crystal::DWARF::DW_FORM_implicit_const) # consumes 0 bytes
+
+      indirect_info = Crystal::DWARF::Info.new(false, 8_u8, 0_u64, Bytes[0x80], 4_u16, 0_u8, 0_u64, 0_u64, 0_u64)
+      expect_raises(IO::EOFError, "End of file reached") do
+        indirect_info.skip_attribute_value(Crystal::DWARF::DW_FORM_implicit_const, indirect: true)
       end
     end
   end
