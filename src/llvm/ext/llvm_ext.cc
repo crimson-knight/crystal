@@ -1517,27 +1517,24 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
     });
   LLVMExtRecordPromotions(module, list_of_promotions);
 
-  // On AArch64 the parent program and an intervening bitcode handoff
+  // The parent program and an intervening bitcode handoff
   // can change the encoding of otherwise identical IR. Give only the
   // isolated units a context populated from their own live IR. The exact
   // resulting buffer goes to both the cache key and the optimizer.
   std::unique_ptr<LLVMContext> isolated_context;
   std::unique_ptr<Module> isolated;
   if (index >= plan.regular_parts) {
-    const Triple target(module.getTargetTriple());
-    if (target.isAArch64()) {
-      std::string ir;
-      raw_string_ostream stream(ir);
-      module.print(stream, nullptr);
-      stream.flush();
-      SMDiagnostic diagnostic;
-      isolated_context = std::make_unique<LLVMContext>();
-      isolated = parseAssemblyString(ir, diagnostic, *isolated_context);
-      if (!isolated)
-        return fail(createStringError(inconvertibleErrorCode(),
-                                      "could not read isolated standard library IR: %s",
-                                      diagnostic.getMessage().str().c_str()));
-    }
+    std::string ir;
+    raw_string_ostream stream(ir);
+    module.print(stream, nullptr);
+    stream.flush();
+    SMDiagnostic diagnostic;
+    isolated_context = std::make_unique<LLVMContext>();
+    isolated = parseAssemblyString(ir, diagnostic, *isolated_context);
+    if (!isolated)
+      return fail(createStringError(inconvertibleErrorCode(),
+                                    "could not read isolated standard library IR: %s",
+                                    diagnostic.getMessage().str().c_str()));
   }
 
   SmallString<0> bitcode;
