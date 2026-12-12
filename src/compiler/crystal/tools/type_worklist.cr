@@ -1,0 +1,172 @@
+require "../semantic/strict_tool_recorder"
+require "./type_worklist/*"
+
+module Crystal
+  class Command
+    private def type_worklist : Nil
+      compiler = new_compiler
+      compiler.no_codegen = true
+      compiler.no_cleanup = true
+      format = "text"
+      scope = "all"
+      top = UInt32::MAX
+      parse_with_crystal_opts do |opts|
+        opts.banner = "Usage: crystal tool type-worklist FILE [options]"
+        opts.on("--format FORMAT", "text (default) or json") do |value|
+          abort! "Invalid --format (expected text or json)", :USAGE_ERROR unless value.in?("text", "json")
+          format = value
+        end
+        opts.on("--scope SCOPE", "std, shards, app or all (default)") do |value|
+          abort! "Invalid --scope (expected std, shards, app or all)", :USAGE_ERROR unless value.in?("std", "shards", "app", "all")
+          scope = value
+        end
+        opts.on("--top N", "Print the first N entries (default all)") do |value|
+          limit = value.to_u32? if value.matches?(/\A[0-9]+\z/)
+          top = limit || abort!("Invalid --top (expected 0 through 4294967295)", :USAGE_ERROR)
+        end
+        opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag") { |flag| compiler.flags << flag }
+        opts.on("--prelude FILE", "Use given file as prelude") { |file| compiler.prelude = file }
+        opts.on("--release", "Analyze the release configuration") { compiler.release! }
+        opts.on("-h", "--help", "Show this message") do
+          STDOUT.puts opts
+          exit
+        end
+      end
+      abort! "Expected exactly one FILE", :USAGE_ERROR unless options.size == 1
+      recorder = TypeWorklist::Recorder.new
+      result = compiler.compile_configure_program(gather_sources(options), "") do |program|
+        program.record_worklist(recorder)
+      end
+      list_of_entries = TypeWorklist.new(result.program, recorder, scope).rank(top)
+      if format == "json"
+        list_of_entries.to_json(STDOUT)
+        STDOUT << '\n'
+      else
+        list_of_entries.each { |entry| entry.print_to(STDOUT) }
+      end
+    end
+  end
+
+  class Program
+    # Enables the existing Call#instantiate records only on the analyzed program.
+    # In particular a host compiler invoked by a macro has its own Program.
+    def record_worklist(recorder : TypeWorklist::Recorder) : Nil
+      @instantiation_records = Hash(UInt64, InstantiationRecord).new
+      self.strict_tool_recorder = recorder
+    end
+  end
+
+  # :nodoc:
+  class TypeWorklist
+    # The census stores the exact cache key. The strict tool hook additionally
+    # supplies the typed definition, whose result type settles after inference.
+    class Recorder < StrictToolRecorder
+      getter list_of_targets = {} of UInt64 => Def
+
+      def initialize
+        super(Set(String).new)
+      end
+
+      def record_instance(untyped_def : Def, receiver : Type, arg_types : Array(Type),
+                          named_arg_types : Array(NamedArgumentType)?, block_arg_type : Type?,
+                          typed_def : Def) : Nil
+        @list_of_targets[typed_def.object_id] = typed_def
+      end
+    end
+
+    record Site, scope : String, file : String, line : UInt32, column : UInt32, expansion_line : UInt32
+
+    # Missing runtime and backend measurements are distinct from zero savings.
+    class Entry
+      include JSON::Serializable
+
+      getter kind : String
+      getter subject : String
+      getter scope : String
+      getter file : String
+      getter line : UInt32
+      getter column : UInt32
+      getter expansion_line : UInt32
+      getter typed_copies = 0_u32
+      getter receiver_count = 0_u32
+      property participating_copies = 0_u32
+      property copies_avoided = 0_u32
+      @[JSON::Field(key: "signatures")]
+      getter list_of_signatures = [] of String
+      @[JSON::Field(key: "suggested")]
+      getter list_of_suggestions = [] of String
+      property current_type : String?
+      property instance_bytes : UInt64?
+      property narrowed_bytes : UInt64?
+      property allocated_bytes : UInt64?
+      property narrowed_allocated_bytes : UInt64?
+      property bytes_saved = 0_u64
+      @[JSON::Field(emit_null: true)]
+      getter instance_count : UInt64?
+      @[JSON::Field(emit_null: true)]
+      getter llvm_functions_avoided : UInt32?
+      @[JSON::Field(emit_null: true)]
+      getter code_bytes_avoided : UInt64?
+
+      def initialize(@kind : String, @subject : String, site : Site, @typed_copies = 0_u32, @receiver_count = 0_u32)
+        @scope, @file, @line, @column, @expansion_line = site.scope, site.file, site.line, site.column, site.expansion_line
+      end
+
+      def estimated_bytes_saved : UInt64
+        @bytes_saved * (@instance_count || 1_u64)
+      end
+
+      def print_to(io : IO) : Nil
+        io << subject << " " << file << ':' << line << ':' << column << " [" << scope << "] "
+        if kind == "method"
+          io << typed_copies << " copies across " << receiver_count << " receivers, " << copies_avoided << " avoidable"
+        else
+          io << current_type << ", " << instance_bytes << " -> " << narrowed_bytes << " bytes, "
+          io << allocated_bytes << " -> " << narrowed_allocated_bytes << " allocated"
+        end
+        io << " | suggested " << list_of_suggestions.join(", ") << '\n'
+        list_of_signatures.each { |signature| io << "  " << signature << '\n' }
+      end
+    end
+
+    @std_root : String?
+    @list_of_shard_roots : Array(String)
+    @list_of_entries = [] of Entry
+
+    def initialize(@program : Program, @recorder : Recorder, @scope : String)
+      roots = @program.crystal_path.entries.map { |path| File.expand_path(path) }
+      @std_root = roots.find { |path| File.file?(File.join(path, "prelude.cr")) }
+      @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current }
+    end
+
+    def rank(top : UInt32) : Array(Entry)
+      return @list_of_entries if top == 0
+      collect_methods
+      collect_fields
+      @list_of_entries.sort_by! do |entry|
+        {UInt32::MAX - entry.copies_avoided, UInt64::MAX - entry.estimated_bytes_saved,
+         entry.file, entry.line, entry.column, entry.expansion_line, entry.subject}
+      end
+      @list_of_entries.first(top)
+    end
+
+    private def site_for(location : Location?) : Site?
+      return unless location
+      expanded = location.expanded_location
+      return unless expanded
+      filename = expanded.filename
+      return unless filename.is_a?(String)
+      path = filename.tr('\\', '/')
+      root = @std_root
+      if root && (relative = filename.lchop?(File.join(root, ""))) && !relative.starts_with?("compiler/")
+        scope = "std"
+        path = "src/#{relative}"
+      else
+        scope = path.includes?("/lib/") || @list_of_shard_roots.any? { |prefix| filename.starts_with?(File.join(prefix, "")) } ? "shards" : "app"
+        path = Crystal.relative_filename(filename)
+      end
+      return unless @scope == "all" || @scope == scope
+      Site.new(scope, path, expanded.line_number.to_u32, expanded.column_number.to_u32, location.line_number.to_u32)
+    end
+  end
+end
