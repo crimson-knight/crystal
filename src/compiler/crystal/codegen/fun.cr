@@ -497,6 +497,9 @@ class Crystal::CodeGenVisitor
         codegen_return target_def.body.type?, target_def
 
         br_from_alloca_to_entry
+        if @pre_simplify_target_machine && fun_module_info.same?(@main_module_info)
+          @list_of_pending_pre_simplify_functions << context.fun
+        end
       end
 
       @llvm_mod = old_llvm_mod
@@ -547,6 +550,7 @@ class Crystal::CodeGenVisitor
     end_ir_trace_frame(ir_trace_frame, mangled_name, fun_module_info) unless inherits_ir_trace_frame
     unpin_module(fun_module_info)
     @codegen_fun_depth -= 1
+    flush_pending_pre_simplify_functions if @codegen_fun_depth == 0
 
     # Proc literals can be generated more than once (a block inlined at
     # several `yield`s), so only plain method defs are released.

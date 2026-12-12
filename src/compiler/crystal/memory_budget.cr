@@ -58,6 +58,13 @@ module Crystal
     # The smallest budget.
     MINIMUM_BYTES = 256_i64 * 1024 * 1024
 
+    # The default whole-process RAM ceiling (4 GB decimal, so peak RSS stays
+    # under both 4.0 GB and 4.0 GiB), bounded further by a share of the
+    # machine's physical memory and any container/process limit.
+    DEFAULT_CEILING_BYTES       = 4_000_000_000_i64
+    PHYSICAL_MEMORY_NUMERATOR   =             3_i64
+    PHYSICAL_MEMORY_DENOMINATOR =             4_i64
+
     getter bytes : Int64
 
     def initialize(@bytes : Int64)
@@ -190,9 +197,46 @@ module Crystal
       {@bytes - OBJECT_STAGE_RESERVE_BYTES, @bytes // 2}.max
     end
 
+    # The default whole-process ceiling: `min(DEFAULT_CEILING_BYTES, 3/4 of
+    # physical RAM, system_limit)`, floored at `MINIMUM_BYTES`.
+    def self.default_ceiling(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                             system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
+      ceiling_bytes = default_ceiling_bytes(physical_memory_bytes, system_limit)
+      new({ceiling_bytes, MINIMUM_BYTES}.max)
+    end
+
+    # The default ceiling size in bytes before clamping to `MINIMUM_BYTES`.
+    def self.default_ceiling_bytes(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                                   system_limit : MemoryBudget? = from_system_limit) : Int64
+      ceiling_bytes = DEFAULT_CEILING_BYTES
+      if physical_memory_bytes && physical_memory_bytes > 0
+        physical_share = (physical_memory_bytes // PHYSICAL_MEMORY_DENOMINATOR) * PHYSICAL_MEMORY_NUMERATOR
+        ceiling_bytes = Math.min(ceiling_bytes, physical_share)
+      end
+      if system_limit
+        ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes)
+      end
+      ceiling_bytes
+    end
+
+    # Resolves the effective ceiling for a CLI command: `default_ceiling`,
+    # lowered further when *requested* (`--memory-budget` or
+    # `CRYSTAL_MEMORY_BUDGET`) asks for less.
+    def self.for_command(requested : MemoryBudget? = nil,
+                         physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                         system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
+      ceiling = default_ceiling(physical_memory_bytes, system_limit)
+      return ceiling unless requested
+
+      requested.bytes < ceiling.bytes ? requested : ceiling
+    end
+
     # Lowers the settings of *compiler* that are above what this budget
-    # allows, and tells the collector about the budget.
-    def apply(compiler : Compiler) : Nil
+    # allows, and tells the collector about the budget. When *explicit* is
+    # `false` (the unflagged 4 GB default ceiling on a machine with plenty of
+    # RAM), small builds keep the front-end allocation floor while their heap
+    # remains below `#tight_heap_bytes`.
+    def apply(compiler : Compiler, *, explicit : Bool = true) : Nil
       compiler.memory_budget = self
       if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
         compiler.resident_ir_megabytes = resident_ir_megabytes
@@ -201,7 +245,8 @@ module Crystal
       if worker_bytes.nil? || worker_bytes > object_stage_bytes
         compiler.codegen_worker_memory_budget_bytes = object_stage_bytes
       end
-      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR)
+      keeps_floor = !explicit && @bytes >= DEFAULT_CEILING_BYTES
+      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR, keeps_front_end_floor: keeps_floor)
     end
   end
 end

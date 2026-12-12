@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "../support/env"
 require "../support/gc_tuning_state"
 
 # Writes each `path => text` of *files* under *root*.
@@ -52,7 +53,7 @@ describe Crystal::MemoryBudget do
     compiler.codegen_worker_memory_budget_bytes.should eq(512_i64 * 1024 ** 2)
   end
 
-  it "runs as many release partitions at a time as fit in the budget, and at least one" do
+  it "runs as many release partitions at a time as fit in the budget, spills when needed, and refuses below one partition" do
     megabyte = 1024_i64 * 1024
     compiler = Crystal::Compiler.new
     compiler.n_threads = 8
@@ -65,19 +66,237 @@ describe Crystal::MemoryBudget do
     compiler.release_partition_worker_count(2, 8 * megabyte, 1024 * megabyte).should eq(2)
     compiler.n_threads = 8
 
-    # 8 partitions of 2 MB of bitcode each: all of them held, and 3 at work.
+    # 8 partitions of 2 MB of bitcode each: all of them held in memory, and 3 at work.
     held = 8 * 2 * Crystal::Compiler::RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
     working = 16 + 2 * Crystal::Compiler::RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
     compiler.memory_budget = Crystal::MemoryBudget.new((1024 + held + 3 * working) * megabyte)
+    schedule = compiler.release_partition_schedule(8, 16 * megabyte, 1024 * megabyte)
+    schedule.worker_count.should eq(3)
+    schedule.spills_optimized_bitcode?.should be_false
     compiler.release_partition_worker_count(8, 16 * megabyte, 1024 * megabyte).should eq(3)
 
-    compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
-    compiler.release_partition_worker_count(8, 1024 * megabyte, 200 * megabyte).should eq(1)
+    # Boundary between holding all 8 modules in memory and spilling Wave-1 bitcode:
+    footprint_bytes = 512 * megabyte
+    bitcode_bytes = 16 * megabyte
+    held_bytes = held * megabyte
+    working_bytes = working * megabyte
+    spilled_worker_bytes = working_bytes + 2 * megabyte * Crystal::Compiler::RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+    in_memory_edge = footprint_bytes + held_bytes + working_bytes
 
+    compiler.memory_budget = Crystal::MemoryBudget.new(in_memory_edge)
+    compiler.release_partitions_fit_in_memory?(8, bitcode_bytes, footprint_bytes).should be_true
+    at_in_memory = compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes)
+    at_in_memory.worker_count.should eq(1)
+    at_in_memory.spills_optimized_bitcode?.should be_false
+
+    compiler.memory_budget = Crystal::MemoryBudget.new(in_memory_edge - 1)
+    compiler.release_partitions_fit_in_memory?(8, bitcode_bytes, footprint_bytes).should be_false
+    below_in_memory = compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes)
+    below_in_memory.spills_optimized_bitcode?.should be_true
+    expected_multi_room = (in_memory_edge - 1) - ((in_memory_edge - 1) // Crystal::Compiler::RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR) - footprint_bytes
+    below_in_memory.worker_count.should eq((expected_multi_room // spilled_worker_bytes).to_i32)
+
+    # Boundary for 2 spilled workers vs 1 spilled worker (with 1/16th ceiling skew reserve):
+    # Find exact limit L where L - L // 16 == footprint_bytes + 2 * spilled_worker_bytes.
+    required_after_reserve = footprint_bytes + 2 * spilled_worker_bytes
+    two_spilled_edge = (required_after_reserve * 16 + 14) // 15
+    while two_spilled_edge - (two_spilled_edge // 16) < required_after_reserve
+      two_spilled_edge += 1
+    end
+    while (two_spilled_edge - 1) - ((two_spilled_edge - 1) // 16) >= required_after_reserve
+      two_spilled_edge -= 1
+    end
+
+    compiler.memory_budget = Crystal::MemoryBudget.new(two_spilled_edge - 1)
+    compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes).should eq(
+      Crystal::Compiler::ReleasePartitionSchedule.new(1, spills_optimized_bitcode: true)
+    )
+    compiler.memory_budget = Crystal::MemoryBudget.new(two_spilled_edge)
+    compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes).should eq(
+      Crystal::Compiler::ReleasePartitionSchedule.new(2, spills_optimized_bitcode: true)
+    )
+    compiler.memory_budget = Crystal::MemoryBudget.new(two_spilled_edge + 1)
+    compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes).should eq(
+      Crystal::Compiler::ReleasePartitionSchedule.new(2, spills_optimized_bitcode: true)
+    )
+
+    # Hard floor boundary: smallest possible partition set (1 partition at a time, spilled).
+    minimum_edge = compiler.minimum_release_partition_ceiling_bytes(8, bitcode_bytes, footprint_bytes)
+    minimum_edge.should eq(footprint_bytes + spilled_worker_bytes)
+
+    # One step below the smallest possible partition set: refused with a clear message.
+    compiler.memory_budget = Crystal::MemoryBudget.new(minimum_edge - 1)
+    error = expect_raises(Crystal::CompilerError, "below the smallest possible release partition set") do
+      compiler.release_partition_worker_count(8, bitcode_bytes, footprint_bytes)
+    end
+    error.message.to_s.should contain("512 MB already resident")
+    error.message.to_s.should contain("#{spilled_worker_bytes // megabyte} MB for 1 partition")
+
+    # At the exact edge: accepted with 1 worker.
+    compiler.memory_budget = Crystal::MemoryBudget.new(minimum_edge)
+    at_edge = compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes)
+    at_edge.worker_count.should eq(1)
+    at_edge.spills_optimized_bitcode?.should be_true
+
+    # One step over the edge: accepted with 1 worker.
+    compiler.memory_budget = Crystal::MemoryBudget.new(minimum_edge + 1)
+    over_edge = compiler.release_partition_schedule(8, bitcode_bytes, footprint_bytes)
+    over_edge.worker_count.should eq(1)
+    over_edge.spills_optimized_bitcode?.should be_true
+
+    # Explicit --release-partition-workers lowers concurrency without bypassing
+    # an active memory budget ceiling, while honoring the count when unbudgeted.
     compiler.release_partition_workers = 3
+    compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+    expect_raises(Crystal::CompilerError, "below the smallest possible release partition set") do
+      compiler.release_partition_worker_count(8, 1024 * megabyte, 200 * megabyte)
+    end
+    compiler.memory_budget = Crystal::MemoryBudget.new(two_spilled_edge)
+    compiler.release_partition_worker_count(8, bitcode_bytes, footprint_bytes).should eq(2)
+    compiler.memory_budget = nil
     compiler.release_partition_worker_count(8, 1024 * megabyte, 200 * megabyte).should eq(3)
     compiler.release_partition_worker_count(2, 1024 * megabyte, 200 * megabyte).should eq(2)
   end
+
+  describe ".default_ceiling and .for_command" do
+    it "caps the default ceiling at min(4 GB, 3/4 of physical RAM, system limit)" do
+      default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
+      exact_physical = default_cap * Crystal::MemoryBudget::PHYSICAL_MEMORY_DENOMINATOR // Crystal::MemoryBudget::PHYSICAL_MEMORY_NUMERATOR
+
+      Crystal::MemoryBudget.default_ceiling(16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.default_ceiling(exact_physical + 4, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.default_ceiling(exact_physical, nil).bytes.should eq(default_cap)
+
+      smaller_physical = 4_i64 * GIBIBYTE
+      expected_share = (smaller_physical // 4) * 3
+      Crystal::MemoryBudget.default_ceiling(smaller_physical, nil).bytes.should eq(expected_share)
+
+      container_limit = Crystal::MemoryBudget.new(2_i64 * GIBIBYTE)
+      Crystal::MemoryBudget.default_ceiling(16_i64 * GIBIBYTE, container_limit).bytes.should eq(2_i64 * GIBIBYTE)
+    end
+
+    it "allows a requested budget flag to lower the ceiling, never raise it" do
+      default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
+      Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap - 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap - 1)
+      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.new(default_cap + 1), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+      Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.parse("8G"), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
+    end
+
+    it "keeps the front-end allocation floor under the unflagged 4 GB default ceiling while heap is small" do
+      compiler = Crystal::Compiler.new
+      Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).apply(compiler, explicit: false)
+      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+
+      explicit_compiler = Crystal::Compiler.new
+      Crystal::MemoryBudget.parse("2G").apply(explicit_compiler, explicit: true)
+      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+    end
+  end
+
+  {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+    it "reports positive live OS resident bytes on supported hosts" do
+      Crystal::GCTuning.resident_bytes.should be > 0
+      Crystal::GCTuning.process_memory_bytes.should be > 0
+    end
+
+    it "serializes ObjectStage::ReleasePartitionsJob cleanly across JSON handoff" do
+      job = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.new(
+        part_count: 8,
+        release_partition_workers: 2,
+        memory_budget_bytes: 3_000_000_000_i64,
+        bc_flags_changed: false,
+        no_cache: false,
+        incremental: true,
+        strips_private_symbols: false,
+        bitcode_bytesize: 136_000_000_i64,
+        simplification_seconds: 1.25,
+        split_seconds: 0.75,
+        list_of_input_filenames: ["/tmp/p0.input.bc", "/tmp/p1.input.bc"],
+      )
+      restored = Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(job.to_json)
+      restored.should eq(job)
+    end
+
+    it "compiles a partitioned release program end-to-end when Wave 1 spills bitcode, and refuses an impossible ceiling" do
+      source = <<-CRYSTAL
+        lib LibC
+          fun printf(format : UInt8*, ...) : Int32
+        end
+
+        @[NoInline]
+        def part_alpha(x : Int32) : Int32
+          x * 3 + 1
+        end
+
+        @[NoInline]
+        def part_beta(x : Int32) : Int32
+          part_alpha(x) + 7
+        end
+
+        @[NoInline]
+        def part_gamma(x : Int32) : Int32
+          part_beta(x) * 2
+        end
+
+        @[NoInline]
+        def part_delta(x : Int32) : Int32
+          part_gamma(x) - 5
+        end
+
+        def crystal_main : Int32
+          LibC.printf("%d\\n", part_delta(10))
+          0
+        end
+
+        fun main(argc : Int32, argv : UInt8**) : Int32
+          crystal_main
+        end
+        CRYSTAL
+
+      with_tempfile("memory_budget_spilled_partitions") do |directory|
+        Dir.mkdir_p(directory)
+        program_path = File.join(directory, "program.cr")
+        File.write(program_path, source)
+        executable = File.join(directory, "program_bin")
+        cache_dir = File.join(directory, "cache")
+        Dir.mkdir_p(cache_dir)
+
+        with_env("CRYSTAL_CACHE_DIR": cache_dir) do
+          live_rss = Crystal::GCTuning.process_memory_bytes
+          spilling_budget = Crystal::MemoryBudget.new(live_rss + 256_i64 * 1024 * 1024)
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.release_units = 2
+          compiler.release_partitions = true
+          compiler.release_partition_workers = 1
+          compiler.force_release_partition_spill = true
+          compiler.prelude = "empty"
+          compiler.debug = Crystal::Debug::None
+          compiler.memory_budget = spilling_budget
+          compiler.compile(Crystal::Compiler::Source.new(program_path, source), executable)
+
+          Dir.glob(File.join(cache_dir, "**", "*.spill.bc")).should be_empty
+          output = IO::Memory.new
+          Process.run(executable, output: output).success?.should be_true
+          output.to_s.should eq("71\n")
+
+          # Impossible ceiling (1 MB, well below current process RSS + 1 partition): refused.
+          impossible_compiler = Crystal::Compiler.new
+          impossible_compiler.release!
+          impossible_compiler.release_units = 2
+          impossible_compiler.release_partitions = true
+          impossible_compiler.prelude = "empty"
+          impossible_compiler.debug = Crystal::Debug::None
+          impossible_compiler.memory_budget = Crystal::MemoryBudget.new(1024_i64 * 1024)
+          expect_raises(Crystal::CompilerError, "below the smallest possible release partition set") do
+            impossible_compiler.compile(Crystal::Compiler::Source.new(program_path, source), "#{executable}_refused")
+          end
+        end
+      end
+    end
+  {% end %}
 
   describe ".from_limits" do
     it "takes a cgroup v2 limit, and none for max" do

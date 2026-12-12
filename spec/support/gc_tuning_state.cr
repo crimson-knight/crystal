@@ -9,17 +9,20 @@
 # the specs that run after it in the same process collect.
 def with_gc_tuning_state_restored(&) : Nil
   previous_tight_heap_bytes = Crystal::GCTuning.tight_heap_bytes
+  previous_keeps_floor = Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?
   previous_ir_generation_divisor = Crystal::GCTuning.ir_generation_divisor
   {% unless flag?(:gc_none) || flag?(:wasm32) %}
     previous_free_space_divisor = LibGC.get_free_space_divisor
     previous_min_bytes_allocated = LibGC.get_min_bytes_allocd
   {% end %}
   Crystal::GCTuning.tight_heap_bytes = 0_u64
+  Crystal::GCTuning.keeps_front_end_floor_below_tight_heap = false
   Crystal::GCTuning.ir_generation_divisor = nil
   begin
     yield
   ensure
     Crystal::GCTuning.tight_heap_bytes = previous_tight_heap_bytes
+    Crystal::GCTuning.keeps_front_end_floor_below_tight_heap = previous_keeps_floor
     Crystal::GCTuning.ir_generation_divisor = previous_ir_generation_divisor
     {% unless flag?(:gc_none) || flag?(:wasm32) %}
       LibGC.set_free_space_divisor(previous_free_space_divisor)

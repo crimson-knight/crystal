@@ -52,16 +52,21 @@ module Crystal
     # directly.
     # :nodoc:
     class_property tight_heap_bytes : UInt64 = 0_u64
+    # Whether the default ceiling keeps the front-end allocation floor while the
+    # heap remains below `tight_heap_bytes`.
+    # :nodoc:
+    class_property? keeps_front_end_floor_below_tight_heap : Bool = false
     @@tight_divisor = FREE_SPACE_DIVISOR
 
     # Makes the collector collect with *divisor* (more often) once its heap
     # has grown to *heap_bytes*, and during IR generation. While the heap is
     # smaller it keeps collecting as before, so a build that stays far below
     # a memory budget pays nothing for it.
-    def self.tighten_above(heap_bytes : Int64, divisor : UInt64) : Nil
+    def self.tighten_above(heap_bytes : Int64, divisor : UInt64, *, keeps_front_end_floor : Bool = false) : Nil
       @@tight_heap_bytes = heap_bytes.to_u64
       @@tight_divisor = divisor
-      self.ir_generation_divisor = divisor
+      self.keeps_front_end_floor_below_tight_heap = keeps_front_end_floor
+      self.ir_generation_divisor = keeps_front_end_floor ? nil : divisor
       {% unless flag?(:gc_none) || flag?(:wasm32) %}
         LibGC.set_on_heap_resize ->(heap_size : LibGC::Word) { GCTuning.heap_resized(heap_size.to_u64) }
         heap_resized(GC.stats.heap_size)
@@ -73,6 +78,8 @@ module Crystal
     def self.heap_resized(heap_size : UInt64) : Nil
       {% unless flag?(:gc_none) || flag?(:wasm32) %}
         return if @@tight_heap_bytes == 0 || heap_size < @@tight_heap_bytes
+        self.ir_generation_divisor = @@tight_divisor
+        LibGC.set_min_bytes_allocd(LibC::SizeT.new(0)) if @@keeps_front_end_floor_below_tight_heap
         return if LibGC.get_free_space_divisor >= @@tight_divisor
         LibGC.set_free_space_divisor(LibGC::Word.new(@@tight_divisor))
       {% end %}
@@ -195,7 +202,8 @@ module Crystal
       {% if flag?(:gc_none) || flag?(:wasm32) %}
         yield
       {% else %}
-        floor = front_end_min_bytes_allocated(ENV[FRONT_END_MIN_BYTES_ALLOCATED_ENV]?, tight_heap_bytes > 0)
+        suppresses_floor = tight_heap_bytes > 0 && (!keeps_front_end_floor_below_tight_heap? || GC.stats.heap_size >= tight_heap_bytes)
+        floor = front_end_min_bytes_allocated(ENV[FRONT_END_MIN_BYTES_ALLOCATED_ENV]?, suppresses_floor)
         return yield if floor == 0
 
         previous_floor = LibGC.get_min_bytes_allocd
@@ -281,6 +289,44 @@ module Crystal
     end
 
     class_getter started_at : Time::Instant = Time.instant
+
+    # The current resident set size (RSS) of this process in bytes (macOS:
+    # `ri_resident_size`; Linux: `VmRSS`), or 0 where unknown.
+    def self.resident_bytes : Int64
+      {% if flag?(:darwin) %}
+        usage = uninitialized StaticArray(UInt64, 64)
+        if LibDarwinProcessUsage.proc_pid_rusage(Process.pid.to_i32, LibDarwinProcessUsage::RUSAGE_INFO_V4, usage.to_unsafe.as(Void*)) == 0
+          # rusage_info_v4: after the 16-byte UUID, ri_resident_size is the
+          # 7th 64-bit field (index 8).
+          return usage[8].to_i64
+        end
+      {% elsif flag?(:linux) %}
+        status = File.read("/proc/self/status") rescue nil
+        if status
+          resident = status.match(/^VmRSS:\s+(\d+)/m).try(&.[1].to_i64) || 0_i64
+          return resident * 1024
+        end
+      {% end %}
+      0_i64
+    end
+
+    # The active process memory charge in bytes (macOS: larger of live RSS
+    # `ri_resident_size` and `ri_phys_footprint` so compressed pages count too;
+    # Linux: `VmRSS`), falling back to `#footprint_bytes` where `#resident_bytes`
+    # is unavailable.
+    def self.process_memory_bytes : Int64
+      {% if flag?(:darwin) %}
+        usage = uninitialized StaticArray(UInt64, 64)
+        if LibDarwinProcessUsage.proc_pid_rusage(Process.pid.to_i32, LibDarwinProcessUsage::RUSAGE_INFO_V4, usage.to_unsafe.as(Void*)) == 0
+          return {usage[8], usage[9]}.max.to_i64
+        end
+      {% end %}
+      resident = resident_bytes
+      return resident if resident > 0
+
+      footprint, _ = footprint_bytes
+      footprint
+    end
 
     # The process footprint now and its largest value so far, in bytes, as
     # the system counts them (macOS: `phys_footprint`; Linux: `VmRSS` and

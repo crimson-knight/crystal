@@ -706,7 +706,7 @@ class Crystal::Command
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
           compiler.codegen_worker_memory_budget_bytes = megabyte_count * 1024 * 1024
         end
-        opts.on("--memory-budget SIZE", "Fit the compilation in about SIZE of memory, for example 4G or 4096M (also CRYSTAL_MEMORY_BUDGET): collect garbage more often near the budget, keep less LLVM IR in memory, share the budget among the object file workers, optimize fewer release partitions at a time; without it a container's memory limit is the budget") do |size|
+        opts.on("--memory-budget SIZE", "Hold compilation under SIZE of memory, for example 3G or 3072M (also CRYSTAL_MEMORY_BUDGET): lowers the default min(4 GB, 3/4 of physical RAM, container limit) ceiling, collects garbage more often near the ceiling, keeps less LLVM IR in memory, shares the budget among object-file workers, and optimizes fewer release partitions at once") do |size|
           @memory_budget = MemoryBudget.parse(size)
         end
         opts.on("--no-object-stage-handoff", "Build object files and link from the compiler process that generated the code") do
@@ -802,11 +802,13 @@ class Crystal::Command
       end
     end
 
-    # The memory budget: --memory-budget, or else CRYSTAL_MEMORY_BUDGET, or
-    # else the memory limit of the container or process, where one is set.
-    if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) } || MemoryBudget.from_system_limit
-      memory_budget.apply(compiler)
-    end
+    # The memory budget ceiling: min(4 GB, 3/4 of physical RAM, container/process
+    # system limit), lowered further when --memory-budget or CRYSTAL_MEMORY_BUDGET
+    # gives a smaller size.
+    requested_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) }
+    system_limit = MemoryBudget.from_system_limit
+    budget = MemoryBudget.for_command(requested_budget, system_limit: system_limit)
+    budget.apply(compiler, explicit: !requested_budget.nil? || !system_limit.nil?)
 
     apply_straight_through_setting(compiler, codegen: !no_codegen)
 
