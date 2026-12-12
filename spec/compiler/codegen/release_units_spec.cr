@@ -208,7 +208,7 @@ end
 # partitioned before optimizing or (with `release_partitions: false`)
 # optimized as one module without an island, with the debug information
 # *debug* asks for.
-private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude", debug = Crystal::Debug::Default, workers = nil)
+private def compile_partition_program(directory, executable_name, source, *, release_partitions = true, prelude = "prelude", debug = Crystal::Debug::Default, dsymutil : Bool? = nil, workers = nil)
   program = File.join(directory, "program.cr")
   File.write(program, source)
   executable = File.join(directory, executable_name)
@@ -221,6 +221,7 @@ private def compile_partition_program(directory, executable_name, source, *, rel
   compiler.release_islands = false
   compiler.prelude = prelude
   compiler.debug = debug
+  compiler.dsymutil = dsymutil unless dsymutil.nil?
   compiler.n_threads = 8
   ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
   compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
@@ -860,7 +861,7 @@ describe "Compiler#release_partitions?" do
 
       list_of_lines = {true, false}.map do |release_partitions|
         executable = compile_partition_program(directory, release_partitions ? "partitioned" : "whole", source,
-          release_partitions: release_partitions, debug: Crystal::Debug::All)
+          release_partitions: release_partitions, debug: Crystal::Debug::All, dsymutil: true)
         output = IO::Memory.new
         status = Process.run(executable, output: output, error: output)
         fail "#{executable} exited with #{status.exit_code}:\n#{output}" unless status.success?

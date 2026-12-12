@@ -92,9 +92,6 @@ module Crystal
         getter output_directory : String
         getter output_filename : String
         getter? writes_dwarf_companion : Bool
-        # Whether dsymutil runs in the background (see
-        # `Compiler#start_dsymutil_in_background`).
-        getter? writes_dwarf_companion_in_background : Bool = false
         getter? cleans_cache_directory : Bool
 
         # The open, locked `compiler.lock` of the output directory, inherited
@@ -133,7 +130,6 @@ module Crystal
                        @list_of_unit_summaries, @stats_report_before_codegen, @stats_report_after_codegen,
                        @pending_incremental_cache_filename, @list_of_warnings, @error_on_warnings,
                        @list_of_line_patch_checks = [] of LinePatch::Verification::Check,
-                       @writes_dwarf_companion_in_background = false,
                        @link_record_command = nil, @list_of_object_names = [] of String,
                        @list_of_hash_record_names = [] of String)
         end
@@ -230,12 +226,7 @@ module Crystal
       private def write_dwarf_companion : Nil
         {% if flag?(:darwin) %}
           File.delete?("#{@handoff.output_filename}.dwarf")
-          return unless @handoff.writes_dwarf_companion?
-          if @handoff.writes_dwarf_companion_in_background?
-            @compiler.start_dsymutil_in_background(@handoff.output_filename, @build_lock)
-          else
-            @compiler.run_dsymutil(@handoff.output_filename)
-          end
+          @compiler.run_dsymutil(@handoff.output_filename) if @handoff.writes_dwarf_companion?
         {% end %}
       end
     end
