@@ -125,18 +125,43 @@ describe "`crystal build --incremental` without a build server" do
   it "compiles a macro program again when its source changes with its modification time kept" do
     with_tempfile("generator-project", "generator-cache") do |project_dir, cache_dir|
       project = IncrementalProject.new(project_dir, cache_dir)
-      project.write("main.cr", %({{ run("./tools/generate", "data/greeting.txt") }}\n))
-      project.write("tools/generate.cr", %(print "puts \#{File.read(ARGV[0]).strip.inspect}"\n))
-      project.write("data/greeting.txt", "hello\n")
+      project.write("main.cr", %({{ run("./tools/generate") }}\n))
+      project.write("tools/generate.cr", %(print "puts 1"\n))
+      expect_build(project, "1\n", rebuilt: true)
+      expect_build(project, "1\n", rebuilt: false)
 
-      expect_build(project, "hello\n", rebuilt: true)
-      expect_build(project, "hello\n", rebuilt: false)
+      project.write_keeping_mtime("tools/generate.cr", %(print "puts 2"\n))
+      expect_build(project, "2\n", rebuilt: true)
+      expect_build(project, "2\n", rebuilt: false)
+    end
+  end
 
-      # The compiled program kept in the cache has the old source's
-      # timestamp: only the content tells it is stale.
-      project.write_keeping_mtime("tools/generate.cr", %(print "puts \#{File.read(ARGV[0]).strip.upcase.inspect}"\n))
-      expect_build(project, "HELLO\n", rebuilt: true)
-      expect_build(project, "HELLO\n", rebuilt: false)
+  it "checks helpers and macro reads outside the generator folder before reusing its executable" do
+    with_tempfile("nested-project", "nested-cache") do |project_dir, cache_dir|
+      project = IncrementalProject.new(project_dir, cache_dir)
+      project.write("main.cr", %({{ run("./tools/render") }}\n))
+      project.write("tools/render.cr", <<-CRYSTAL)
+        require "../support/prefix"
+        message = {{ read_file("config/message.txt") }}
+        print "puts \#{(PREFIX + message).inspect}"
+        CRYSTAL
+      project.write("support/prefix.cr", %(PREFIX = "a"\n))
+      project.write("config/message.txt", "1")
+      expect_build(project, "a1\n", rebuilt: true)
+      expect_build(project, "a1\n", rebuilt: false)
+
+      project.write_keeping_mtime("config/message.txt", "2")
+      expect_build(project, "a2\n", rebuilt: true)
+      expect_build(project, "a2\n", rebuilt: false)
+      project.write_keeping_mtime("support/prefix.cr", %(PREFIX = "b"\n))
+      expect_build(project, "b2\n", rebuilt: true)
+      expect_build(project, "b2\n", rebuilt: false)
+
+      File.delete(File.join(project_dir, "config/message.txt"))
+      result, printed = project.build
+      result.status.success?.should be_false
+      result.error.should contain("message.txt")
+      printed.should be_nil
     end
   end
 
@@ -178,6 +203,9 @@ describe "`crystal build --incremental` without a build server" do
       expect_build(project, "v2 LAYOUT page AAA bbb\n", rebuilt: true)
 
       expect_build(project, "v2 LAYOUT page AAA bbb\n", rebuilt: false)
+      File.delete(File.join(project_dir, "partials", "a.txt"))
+      expect_build(project, "v2 LAYOUT page bbb\n", rebuilt: true)
+      expect_build(project, "v2 LAYOUT page bbb\n", rebuilt: false)
     end
   end
 

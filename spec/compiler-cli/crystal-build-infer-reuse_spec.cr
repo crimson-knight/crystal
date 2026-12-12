@@ -2,6 +2,16 @@ require "./spec_helper"
 require "json"
 require "file_utils"
 
+# Only the fields the server-to-ordinary-build check reads.
+private struct SavedSources
+  include JSON::Serializable
+  getter file_fingerprints : Hash(String, Fingerprint)
+
+  record Fingerprint, content_hash : String, byte_size : Int64 do
+    include JSON::Serializable
+  end
+end
+
 # Builds with the build server on (`CRYSTAL_INFER_REUSE=1`) and its
 # verification on: every build that reuses the kept typed program also types
 # the program from scratch and fails when the two differ.
@@ -45,12 +55,19 @@ private class InferReuseProject
     end
   end
 
+  # Returns the fingerprint the build saved for the edited main file.
+  def saved_main : SavedSources::Fingerprint
+    path = Dir.glob(File.join(@directory, "cache", "**", "incremental_cache.json")).first
+    saved = SavedSources.from_json(File.read(path))
+    saved.file_fingerprints[File.realpath(File.join(@directory, "main.cr"))]
+  end
+
   # Builds `main.cr` incrementally without the build server, in the same
   # cache folder, and returns the build result and what the program printed
   # (or `nil` when the build failed).
   def build_without_server : {Process::Result, String?}
     env = {"CRYSTAL_CACHE_DIR" => File.join(@directory, "cache")}
-    result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"], env: env, chdir: @directory)
+    result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"], env: env, chdir: @directory)
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed}
   end
@@ -440,6 +457,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", run_main)
       expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
 
+      File.touch(File.join(project.directory, "data", "number.txt"), Time.utc + 1.hour)
       project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
       report = expect_build(project, "Hello world\n15\n0\n7\n", reused: true)
       (report["program_runs"]?.try(&.as_i?) || 0).should eq(0)
@@ -474,19 +492,31 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   it "records the text it re-typed, so a later build without the server compares the edited source" do
     with_project("infer-reuse-then-plain") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
-      project.write("main.cr", MAIN.sub(%("Hello \#{name}"), %("Hi \#{name}")))
-      expect_build(project, "Hi world\n11\n0\n", reused: true)
+      original = project.saved_main
+      original.byte_size.should eq(MAIN.bytesize)
+      path = File.join(project.directory, "main.cr")
+      timestamp = File.info(path).modification_time
+      project.write("main.cr", MAIN.sub("Hello", "Howdy"))
+      File.utime(timestamp, timestamp, path)
+      expect_build(project, "Howdy world\n11\n0\n", reused: true)
+      edited = project.saved_main
+      edited.byte_size.should eq(original.byte_size)
+      edited.content_hash.should_not eq(original.content_hash)
+      edited.content_hash.should_not be_empty
       project.stop_servers
 
-      # Back to the first text: the executable the server's last build
-      # linked prints the edit, so this build must compile.
       project.write("main.cr", MAIN)
+      File.utime(timestamp, timestamp, path)
+      File.info(path).modification_time.should eq(timestamp)
       result, printed = project.build_without_server
       result.should be_success
+      result.output.should_not contain("No source changes detected")
       printed.should eq("Hello world\n11\n0\n")
+      project.saved_main.should eq(original)
 
       result, printed = project.build_without_server
       result.should be_success
+      result.output.should contain("No source changes detected")
       printed.should eq("Hello world\n11\n0\n")
     end
   end
@@ -793,7 +823,7 @@ describe "`crystal build --incremental` with the build server's private folder" 
       Dir.mkdir(folder)
       File.chmod(folder, 0o777)
       with_project("infer-reuse-open-folder") do |project|
-        result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"],
+        result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
           env: build_server_env(project, tmpdir, 120), chdir: project.directory)
         result.should be_success
         result.error.should contain("Warning: building without the build server: #{folder} is not a private folder of this user (other users have access to it (mode 777))")
@@ -807,7 +837,7 @@ describe "`crystal build --incremental` with the build server's private folder" 
     with_build_server_tmpdir do |tmpdir|
       folder = File.join(tmpdir, "crystal-infer-#{LibC.getuid}")
       with_project("infer-reuse-private-files") do |project|
-        result = capture_result_within([crystal, "build", "--incremental", "main.cr", "-o", "app"],
+        result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
           env: build_server_env(project, tmpdir, 1), chdir: project.directory)
         result.should be_success
         (File.info(folder, follow_symlinks: false).permissions.value & 0o777).should eq(0o700)
