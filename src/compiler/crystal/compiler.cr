@@ -562,6 +562,7 @@ module Crystal
     # New directory to receive the objects of this link while compiler.lock is held.
     property prebuilt_export_directory : String?
     @portable_paths = false
+    @export_key : PrebuiltCache::Key?
 
     # Cached incremental data for the current compilation, loaded once.
     # Nil when incremental is disabled, no_cache is set, or no prior cache exists.
@@ -1956,11 +1957,13 @@ module Crystal
           raise CompilerError.new("can't export prebuilt cache: destination already exists")
         end
         # Reject unsupported configurations even if this build skips codegen.
-        prebuilt_cache
+        @export_key = prebuilt_cache.key
         @portable_paths = true
       elsif incremental? && !no_cache? && !straight_through? && !no_codegen?
         marker = File.join(CacheDir.instance.directory_for(sources), PrebuiltCache::PORTABLE_PATHS_MARKER)
-        @portable_paths = File.file?(marker) && File.size(marker) == 2 && File.read(marker) == "1\n"
+        if File.info?(marker, follow_symlinks: false).try(&.file?)
+          @portable_paths = File.open(marker) { |file| IO::Sized.new(file, 3).gets_to_end == "1\n" }
+        end
       end
       return unless @portable_paths
 
@@ -2038,9 +2041,10 @@ module Crystal
 
     private def export_prebuilt_cache(directory : String, local : String, list_of_object_names : Array(String)) : Nil
       cache = prebuilt_cache
-      cache.export(local, directory, list_of_object_names, include_numbering: incremental?)
+      raise PrebuiltCache::Refusal.new("build inputs changed during export") unless cache.key == @export_key
+      digest = cache.export(local, directory, list_of_object_names, include_numbering: incremental?)
       File.write(File.join(local, PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n") if incremental?
-      stderr.puts "Prebuilt cache: exported manifest SHA256 #{PrebuiltCache.sha256(File.join(directory, PrebuiltCache::MANIFEST))}"
+      stderr.puts "Prebuilt cache: exported manifest SHA256 #{digest}"
     rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
       raise CompilerError.new("can't export prebuilt cache: #{error.message}")
     end

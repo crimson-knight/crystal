@@ -65,6 +65,46 @@ end
 
 describe Crystal::PrebuiltCache do
   describe "publisher pin and bounds" do
+    it "checks both the single-file and remaining bundle limits before copying" do
+      limit = Crystal::PrebuiltCache::MAX_FILE_BYTES.to_i64
+      remaining = Crystal::PrebuiltCache::MAX_BUNDLE_BYTES.to_i64
+      Crystal::PrebuiltCache.check_size("a", limit, remaining)
+      Crystal::PrebuiltCache.check_size("a", limit, limit)
+      expect_raises(Crystal::PrebuiltCache::Refusal, "oversized file: a") { Crystal::PrebuiltCache.check_size("a", limit + 1, remaining) }
+      expect_raises(Crystal::PrebuiltCache::Refusal, "oversized bundle") { Crystal::PrebuiltCache.check_size("a", limit, limit - 1) }
+      expect_raises(Crystal::PrebuiltCache::Refusal, "empty file: a") { Crystal::PrebuiltCache.check_size("a", 0_i64, remaining) }
+    end
+
+    it "rejects one release partition and counts too large for any manifest" do
+      with_release_prebuilt_cache do |cache|
+        expect_raises(Crystal::PrebuiltCache::Refusal, "at least two release partitions") do
+          Crystal::PrebuiltCache.new(cache.key, 1, "settings")
+        end
+        expect_raises(Crystal::PrebuiltCache::Refusal, "oversized manifest") do
+          Crystal::PrebuiltCache.new(cache.key, Int32::MAX, "settings").export("local", "huge")
+        end
+        File.exists?("huge").should be_false
+      end
+    end
+
+    it "guards writable roots, siblings and indirect aliases before creating files" do
+      with_release_prebuilt_cache do
+        Crystal::PrebuiltCache.check_read_only_root("bundle", "bundle-other", "app", nil)
+        {"bundle", "bundle/new/cache", "."}.each do |path|
+          expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+            Crystal::PrebuiltCache.check_read_only_root("bundle", path, "app", nil)
+          end
+        end
+        {% unless flag?(:win32) %}
+          File.symlink("bundle", "alias")
+          expect_raises(Crystal::PrebuiltCache::Refusal, "overlaps") do
+            Crystal::PrebuiltCache.check_read_only_root("bundle", "local", "alias/app", nil)
+          end
+        {% end %}
+        File.exists?("bundle/new").should be_false
+      end
+    end
+
     it "refuses a replacement object even when the supplier updates its manifest hash" do
       with_release_prebuilt_cache do |cache|
         original = prebuilt_pin
@@ -125,7 +165,7 @@ describe Crystal::PrebuiltCache do
         File.write(path, "")
         refuse_prebuilt(cache, "empty manifest")
         File.write(path, "{")
-        expect_raises(JSON::ParseException, "Expected") { cache.seed("bundle", "recipient", prebuilt_pin) }
+        expect_raises(JSON::ParseException, "Unexpected token: <EOF>") { cache.seed("bundle", "recipient", prebuilt_pin) }
         Dir.empty?("recipient").should be_true
         File.write(path, Bytes[0xff])
         refuse_prebuilt(cache, "invalid manifest encoding")
@@ -158,7 +198,8 @@ describe Crystal::PrebuiltCache do
         File.write("local/Framework.o3.o", "x")
         stamp = Crystal::CachedObjectRecord::FileStamp.of?("local/Framework.o3.o") || raise "missing stamp"
         File.write("local/Framework.o3.hash", Crystal::CachedObjectRecord.new("module", [stamp]).to_json)
-        cache.export("local", "one", ["Framework.o3.o"])
+        digest = cache.export("local", "one", ["Framework.o3.o"])
+        digest.should eq(Crystal::PrebuiltCache.sha256("one/manifest.json"))
         cache.seed("one", "recipient", Crystal::PrebuiltCache.sha256("one/manifest.json")).should eq(1)
         File.read("recipient/Framework.o3.o").should eq("x")
         Dir.glob("one/Stdlib*").should be_empty

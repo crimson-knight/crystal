@@ -323,6 +323,12 @@ class Crystal::Command
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
     if seed_directory = @prebuilt_cache || ENV["CRYSTAL_PREBUILT_CACHE"]?.presence
+      begin
+        PrebuiltCache.check_read_only_root(seed_directory, ENV["CRYSTAL_CACHE_DIR"]?, config.output_filename, export_directory)
+        PrebuiltCache.check_read_only_root(seed_directory, CacheDir.instance.dir, config.output_filename, export_directory)
+      rescue error : PrebuiltCache::Refusal | IO::Error
+        raise CompilerError.new("unsafe prebuilt cache: #{error.message}")
+      end
       pin = @prebuilt_cache_sha256 || ENV["CRYSTAL_PREBUILT_CACHE_SHA256"]?
       config.compiler.seed_prebuilt_cache(seed_directory, config.sources, pin)
     end

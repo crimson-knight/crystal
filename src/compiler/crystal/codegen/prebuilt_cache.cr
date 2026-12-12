@@ -150,6 +150,38 @@ module Crystal
       @bc_flags_basename : String = "bc_flags.o3",
       @object_extension : String = ".o",
     )
+      if @mode == MODE_RELEASE_PARTITIONS && @partition_count < 2
+        raise Refusal.new("requires at least two release partitions")
+      end
+    end
+
+    # Resolves the existing parent of a future output through symlinks.
+    private def self.resolve_path(path : String) : String
+      current = File.expand_path(path)
+      suffix = [] of String
+      until File.exists?(current, follow_symlinks: false)
+        parent = File.dirname(current)
+        raise Refusal.new("unresolvable path") if current == parent
+        suffix << File.basename(current)
+        current = parent
+      end
+      resolved = File.realpath(current)
+      suffix.reverse_each { |part| resolved = File.join(resolved, part) }
+      resolved
+    end
+
+    # Checks writable locations before the cache manager creates a directory
+    # or prunes old caches. A normal fallback would write there too.
+    def self.check_read_only_root(source : String, local : String?, output : String, export : String?) : Nil
+      return unless Dir.exists?(source)
+      root = File.realpath(source)
+      [local, output, export].compact.each do |path|
+        destination = resolve_path(path)
+        if root == destination || destination.starts_with?("#{root}/") ||
+           (path == local && root.starts_with?("#{destination}/"))
+          raise Refusal.new("prebuilt cache overlaps a writable build path")
+        end
+      end
     end
 
     # Hashes one regular file, rejecting symlinks and replacements.
@@ -192,6 +224,8 @@ module Crystal
     end
 
     private def list_of_partition_stems : Array(String)
+      # Even two SHA-256 strings per partition exceed the manifest cap.
+      raise Refusal.new("oversized manifest") if @partition_count > MAX_MANIFEST_BYTES // 128
       Array.new(@partition_count) { |index| "_main.o3.p#{index}of#{@partition_count}" }
     end
 
@@ -199,11 +233,16 @@ module Crystal
       list_of_partition_stems.flat_map { |stem| ["#{stem}#{@object_extension}", "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}"] }
     end
 
+    # :nodoc:
+    def self.check_size(filename : String, size : Int64, available : Int64) : Nil
+      raise Refusal.new("empty file: #{filename}") if size <= 0
+      raise Refusal.new("oversized file: #{filename}") if size > MAX_FILE_BYTES
+      raise Refusal.new("oversized bundle") if size > available
+    end
+
     private def copy_payload(source : String, staging : String, filename : String, available : Int64) : Int64
       PrebuiltCache.with_file(File.join(source, filename)) do |file, size|
-        raise Refusal.new("empty file: #{filename}") if size == 0
-        raise Refusal.new("oversized file: #{filename}") if size > MAX_FILE_BYTES
-        raise Refusal.new("oversized bundle") if size > available
+        PrebuiltCache.check_size(filename, size, available)
         output = File.join(staging, filename)
         raise Refusal.new("duplicate cache filename") if File.exists?(output, follow_symlinks: false)
         File.open(output, "wb") do |copy|
@@ -276,9 +315,10 @@ module Crystal
 
     # Publishes the completed build to a new directory under an existing
     # parent. The caller holds compiler.lock and supplies the linked roster.
-    # Raises Refusal for stale, incomplete or oversized input.
+    # Returns the manifest digest computed before publication. Raises Refusal
+    # for stale, incomplete or oversized input.
     def export(source : String, destination : String, list_of_object_names : Array(String) = [] of String,
-               *, include_numbering : Bool = true) : Nil
+               *, include_numbering : Bool = true) : String
       raise Refusal.new("destination already exists") if File.exists?(destination, follow_symlinks: false)
       bc_flags_path = File.join(source, @bc_flags_basename)
       PrebuiltCache.with_file(bc_flags_path) do |file, size|
@@ -299,6 +339,7 @@ module Crystal
                   end
       _, stems = validate_manifest_roster(filenames)
 
+      digest = ""
       publish(destination) do |staging|
         available = MAX_BUNDLE_BYTES.to_i64
         list_of_entries = filenames.map do |filename|
@@ -308,8 +349,10 @@ module Crystal
         encoded = Manifest.new(FORMAT_VERSION, @mode, @key, list_of_entries).to_json
         raise Refusal.new("oversized manifest") if encoded.bytesize > MAX_MANIFEST_BYTES
         verify_staged_files(staging, filenames, stems, source)
+        digest = Crystal::Digest::SHA256.hexdigest(encoded)
         File.write(File.join(staging, MANIFEST), encoded)
       end
+      digest
     end
 
     # Seeds an existing empty directory from read-only *source*. Checks the
@@ -433,6 +476,7 @@ module Crystal
           record_path = File.join(staging, "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}")
           object_path = File.join(staging, "#{stem}#{@object_extension}")
           record = PartitionObjectRecord.from_json(File.read(record_path))
+          raise Refusal.new("empty partition hash for #{stem}") if record.bitcode_hash.empty?
           if exporting_from
             unless record.describes?(record.bitcode_hash, File.join(exporting_from, File.basename(object_path)))
               raise Refusal.new("missing or stale partition #{stem}")
@@ -459,6 +503,7 @@ module Crystal
           record_path = File.join(staging, "#{stem}#{CachedObjectRecord::FILE_EXTENSION}")
           object_path = File.join(staging, "#{stem}#{@object_extension}")
           record = CachedObjectRecord.from_json(File.read(record_path))
+          raise Refusal.new("empty module hash for #{stem}") if record.module_hash.empty?
           if exporting_from
             unless record.describes_objects?([File.join(exporting_from, File.basename(object_path))])
               raise Refusal.new("missing or stale cached object #{stem}")
