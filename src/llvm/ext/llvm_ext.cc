@@ -1484,6 +1484,18 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
     }
   }
 
+  // Dropping a global initializer can leave an unused ConstantExpr in
+  // the context. Its operands still see a use (for example every string
+  // in a different part's type table). Remove only dead constant users
+  // before testing use_empty. Live data and type IDs stay in the hash.
+  if (index >= plan.regular_parts) {
+    for (Function &function : module)
+      if (function.isDeclaration())
+        function.removeDeadConstantUsers();
+    for (GlobalVariable &variable : module.globals())
+      if (variable.isDeclaration())
+        variable.removeDeadConstantUsers();
+  }
   for (Function &function : make_early_inc_range(module))
     if (function.isDeclaration() && function.use_empty())
       function.eraseFromParent();
