@@ -190,12 +190,25 @@ module Crystal
       prelude : String,
       list_of_defines : Array(String),
       list_of_excluded_warning_paths : Array(String),
-      crystal_path_env : String?,
+      working_directory : String,
       body_reads_by_filename : Hash(String, Array(BodyRead)),
       file_stamp_by_filename : Hash(String, FileStamp),
       dir_mtime_by_dirname : Hash(String, Time)
 
     @kept_state : KeptState? = nil
+    @host_tracks_generations : Bool = false
+    @excluded_cache_dir : String?
+
+    # Captures the host's filesystem contract once. Macro inputs are live
+    # and must be read again by name on each check.
+    def initialize
+      @environment = ENV
+      {% if flag?(:wasm32) %}
+        @host_tracks_generations = @environment["CRYSTAL_WASI_VFS_GENERATIONS"]? == "1"
+        cache_dir = @environment["CRYSTAL_CACHE_DIR"]?
+        @excluded_cache_dir = File.expand_path(cache_dir) if cache_dir && !cache_dir.empty?
+      {% end %}
+    end
 
     # Checks the program described by *request*, reusing the in-memory typed
     # program when possible unless `request.forces_full_recheck?` is set.
@@ -349,7 +362,7 @@ module Crystal
           prelude: request.prelude,
           list_of_defines: request.list_of_defines.dup,
           list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
-          crystal_path_env: ENV["CRYSTAL_PATH"]?,
+          working_directory: Dir.current,
           body_reads_by_filename: index_body_reads(source_record),
           file_stamp_by_filename: file_stamps,
           dir_mtime_by_dirname: dir_mtimes,
@@ -509,7 +522,12 @@ module Crystal
     ) : Nil
       raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
       raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
-      raise InferReuse::Refusal.new("CRYSTAL_PATH changed") unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
+      # CrystalPath appends the first existing lib_c/<arch>-<os> directory.
+      # A new target directory can change that choice with identical ENV.
+      path = CrystalPath.new(codegen_target: kept.program.codegen_target)
+      unless Dir.current == kept.working_directory && path.entries == kept.program.crystal_path.entries
+        raise InferReuse::Refusal.new("CRYSTAL_PATH changed")
+      end
       raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
       unless request.target_profile_path.empty?
         begin
@@ -575,7 +593,7 @@ module Crystal
       end
 
       record.env_value_by_name.each do |var_name, expected_value|
-        unless ENV[var_name]? == expected_value
+        unless @environment[var_name]? == expected_value
           raise InferReuse::Refusal.new("environment variable #{var_name} changed")
         end
       end
@@ -604,22 +622,16 @@ module Crystal
         end
       {% end %}
 
-      unless record.list_of_program_runs.empty?
+      return if record.list_of_program_runs.empty?
+      {% unless flag?(:without_llvm) %}
+        program.compiled_macros_cache.clear
+      {% end %}
+      record.list_of_program_runs.each do |run|
         {% if flag?(:without_llvm) %}
-          record.list_of_program_runs.each do |run|
-            # In-process `ecr/process.cr` runs already record their template file in
-            # `record.content_by_read_file`, verified above; re-run any other helper.
-            if run.list_of_arguments.size == 2 && record.content_by_read_file.has_key?(run.list_of_arguments[0])
-              next
-            end
-            check_macro_program_run(program, run)
-          end
-        {% else %}
-          program.compiled_macros_cache.clear
-          record.list_of_program_runs.each do |run|
-            check_macro_program_run(program, run)
-          end
+          # The in-process ECR helper already recorded the template contents.
+          next if run.list_of_arguments.size == 2 && record.content_by_read_file.has_key?(run.list_of_arguments[0])
         {% end %}
+        check_macro_program_run(program, run)
       end
     end
 
@@ -663,16 +675,8 @@ module Crystal
       FrontendDiagnostic.new(file: filename, message: message)
     end
 
-    private def host_tracks_generations? : Bool
-      {% if flag?(:wasm32) %}
-        ENV["CRYSTAL_WASI_VFS_GENERATIONS"]? == "1"
-      {% else %}
-        false
-      {% end %}
-    end
-
     private def file_stamp(filename : String, contents : String) : FileStamp
-      generation = File.info(filename).modification_time if host_tracks_generations?
+      generation = File.info(filename).modification_time if @host_tracks_generations
       FileStamp.new(Crystal::Digest::SHA256.digest(contents), generation)
     end
 
@@ -726,9 +730,7 @@ module Crystal
     ) : Hash(String, Time)
       # A native directory timestamp can be restored just like a file's.
       # Only the reactor's monotonic VFS can skip require resolution.
-      return {} of String => Time unless host_tracks_generations?
-      cache_env = ENV["CRYSTAL_CACHE_DIR"]?
-      excluded_cache_dir = cache_env && !cache_env.empty? ? File.expand_path(cache_env) : nil
+      return {} of String => Time unless @host_tracks_generations
       roots = Set(String).new
       roots << File.expand_path(File.dirname(expanded_entry))
       program.crystal_path.entries.each do |entry|
@@ -756,7 +758,7 @@ module Crystal
       until queue.empty?
         dir = queue.pop
         next if mtimes.has_key?(dir)
-        if cache_dir = excluded_cache_dir
+        if cache_dir = @excluded_cache_dir
           return {} of String => Time if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
         end
         directory_info = File.info?(dir, follow_symlinks: false)
@@ -993,14 +995,14 @@ module Crystal
           next if found_by_key.size == missing_names_by_key.size
           if defs = type.defs
             target_names.each do |method_name|
-              if list_of_items = defs[method_name]?
-                list_of_items.each do |item|
-                  if item_location = item.def.location
-                    loc_file = item_location.filename
+              if overloads = defs[method_name]?
+                overloads.each do |overload|
+                  if def_location = overload.def.location
+                    loc_file = def_location.filename
                     if loc_file.is_a?(String)
-                      key = {loc_file, item_location.line_number, item_location.column_number}
+                      key = {loc_file, def_location.line_number, def_location.column_number}
                       if missing_names_by_key[key]? == method_name
-                        found_by_key[key] ||= item.def
+                        found_by_key[key] ||= overload.def
                       end
                     end
                   end
