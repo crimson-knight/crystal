@@ -131,6 +131,87 @@ ensure
   ir_file.try(&.delete)
 end
 
+private def load_part_ir(plan : LLVM::PartitionPlan, index : Int32) : String
+  context, mod, _ = plan.load_part(index)
+  mod.to_s
+ensure
+  context.try(&.dispose)
+end
+
+# Sort the resolver before both roots so the existing planner keeps it
+# with the ifunc in part zero.
+private ALIAS_AND_IFUNC_IR = <<-LLVM
+  @fn_target_val = global i32 10
+
+  define i32 @aaa_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %c1 = add i32 %value, 1
+    %c2 = mul i32 %c1, 3
+    %c3 = sub i32 %c2, 7
+    %c4 = xor i32 %c3, 11
+    %c5 = add i32 %c4, 13
+    %c6 = mul i32 %c5, 17
+    ret i32 %c6
+  }
+
+  define i32 @fn_target(ptr %slot) {
+    %v = load i32, ptr %slot
+    %t = load i32, ptr @fn_target_val
+    %sum = add i32 %v, %t
+    ret i32 %sum
+  }
+
+  define ptr @aa_resolver() {
+    ret ptr @fn_target
+  }
+
+  @fn_alias = alias i32 (ptr), ptr @fn_target
+  @fn_ifunc = ifunc i32 (ptr), ptr @aa_resolver
+
+  define i32 @zzz_root(ptr %slot) {
+    %value = load i32, ptr %slot
+    %c1 = add i32 %value, 2
+    %c2 = mul i32 %c1, 5
+    %c3 = sub i32 %c2, 9
+    %c4 = xor i32 %c3, 13
+    %c5 = add i32 %c4, 15
+    %c6 = mul i32 %c5, 19
+    %a = call i32 @fn_alias(ptr %slot)
+    %b = call i32 @fn_ifunc(ptr %slot)
+    %s1 = add i32 %c6, %a
+    %s2 = add i32 %s1, %b
+    ret i32 %s2
+  }
+  LLVM
+
+private NAMED_STRUCT_IR = <<-LLVM
+  %struct.SharedBox = type { i32, i32 }
+
+  define i32 @aaa_root(ptr %box) {
+    %f0 = getelementptr inbounds %struct.SharedBox, ptr %box, i32 0, i32 0
+    %v0 = load i32, ptr %f0
+    %c1 = add i32 %v0, 1
+    %c2 = mul i32 %c1, 3
+    %c3 = sub i32 %c2, 7
+    %c4 = xor i32 %c3, 11
+    %c5 = add i32 %c4, 13
+    %c6 = mul i32 %c5, 17
+    ret i32 %c6
+  }
+
+  define i32 @zzz_root(ptr %box) {
+    %f1 = getelementptr inbounds %struct.SharedBox, ptr %box, i32 0, i32 1
+    %v1 = load i32, ptr %f1
+    %c1 = add i32 %v1, 2
+    %c2 = mul i32 %c1, 5
+    %c3 = sub i32 %c2, 9
+    %c4 = xor i32 %c3, 13
+    %c5 = add i32 %c4, 15
+    %c6 = mul i32 %c5, 19
+    ret i32 %c6
+  }
+  LLVM
+
 describe LLVM::Module do
   describe "#plan_partitions" do
     it "copies a small callee of another partition as a local function, together with its private helper" do
@@ -190,5 +271,98 @@ describe LLVM::Module do
         plan.dispose
       end
     end
+
+    {% unless LibLLVM::IS_LT_170 %}
+      it "materializes non-zero partitions referencing function aliases and ifuncs via both #part_bitcode and #load_part without out-of-bounds role reads" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, ALIAS_AND_IFUNC_IR)
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the alias/ifunc module was not split" unless plan
+        begin
+          part0_ir = load_part_ir(plan, 0)
+          part0_ir.should contain("define i32 @aaa_root(")
+          part0_ir.should contain("define i32 @fn_target(")
+          part0_ir.should contain("define ptr @aa_resolver(")
+          part0_ir.should contain("@fn_alias = alias i32 (ptr), ptr @fn_target")
+          part0_ir.should contain("@fn_ifunc = ifunc i32 (ptr), ptr @aa_resolver")
+
+          direct_ctx, direct_mod, direct_hash = plan.load_part(1)
+          parsed_ctx = LLVM::Context.new
+          bitcode = plan.part_bitcode(1)
+          begin
+            expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
+            parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
+            part1_ir = direct_mod.to_s
+
+            direct_hash.should eq(expected_hash)
+            part1_ir.should eq(parsed_mod.to_s)
+            part1_ir.should contain("define i32 @zzz_root(")
+            part1_ir.should contain("declare i32 @fn_alias(ptr)")
+            part1_ir.should contain("declare i32 @fn_ifunc(ptr)")
+            part1_ir.should_not contain("@fn_alias = alias")
+            part1_ir.should_not contain("@fn_ifunc = ifunc")
+          ensure
+            bitcode.dispose
+            direct_ctx.dispose
+            parsed_ctx.dispose
+          end
+        ensure
+          plan.dispose
+          context.dispose
+        end
+      end
+
+      it "isolates identified struct names in a fresh context inside #load_part so digests match #part_bitcode even when another context defines a conflicting struct" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, NAMED_STRUCT_IR)
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        fail "the named-struct module was not split" unless plan
+        populated_ctx = LLVM::Context.new
+        begin
+          populated_ctx.struct([populated_ctx.int64], "struct.SharedBox")
+
+          2.times do |index|
+            direct_ctx, direct_mod, direct_hash = plan.load_part(index)
+            parsed_ctx = LLVM::Context.new
+            bitcode = plan.part_bitcode(index)
+            begin
+              expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
+              parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
+              collided_mod = LLVM::Module.parse(bitcode, populated_ctx)
+
+              # Confirm the populated context actually renames the identified struct.
+              collided_mod.to_s.should contain("%struct.SharedBox.#{index}")
+              collided_mod.to_s.should_not eq(parsed_mod.to_s)
+
+              # `#load_part` uses a fresh context, preserving canonical type names and hash.
+              direct_hash.should eq(expected_hash)
+              direct_mod.to_s.should eq(parsed_mod.to_s)
+              direct_mod.to_s.should contain("%struct.SharedBox = type { i32, i32 }")
+              direct_mod.to_s.should_not contain("%struct.SharedBox.0")
+            ensure
+              bitcode.dispose
+              direct_ctx.dispose
+              parsed_ctx.dispose
+            end
+          end
+        ensure
+          populated_ctx.dispose
+          plan.dispose
+          context.dispose
+        end
+      end
+    {% else %}
+      it "returns nil on LLVM versions earlier than 17 without modifying the module" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, PARTITIONED_IR)
+        before = mod.to_s
+        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+        plan.should be_nil
+        mod.to_s.should eq(before)
+      end
+    {% end %}
   end
 end
