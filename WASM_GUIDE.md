@@ -521,21 +521,47 @@ changes what that bug looks like; `-Dno_prune_dispatch` turns pruning off.
 
 ### Pinning the tools
 
-The compiler runs `wasm-ld`, `wasm-opt` and, with fibers, `wasm-merge` from
-the `PATH`. Set the SHA-256 each must have, and the build stops before it
-links when one differs:
+The compiler checks the resolved executables against
+`CRYSTAL_WASM_LD_SHA256`, `CRYSTAL_WASM_OPT_SHA256` and, for builds
+with fibers, `CRYSTAL_WASM_MERGE_SHA256`. Obtain executable hashes from
+an independently verified release archive, keep the release version and
+hash together in source control, and supply those fixed values at build time.
 
-```bash
-export CRYSTAL_WASM_LD_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-ld)")" | cut -d' ' -f1)
-export CRYSTAL_WASM_OPT_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-opt)")" | cut -d' ' -f1)
-export CRYSTAL_WASM_MERGE_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-merge)")" | cut -d' ' -f1)
+For the browser frontend, `scripts/wasm_frontend.lock` pins the Studio
+bootstrap, LLVM configuration executable and WASI tools. Fork CI uses the
+Linux x86-64 linker and optimizer entries with its pinned build image.
+`scripts/build_wasm_frontend.sh` verifies the archive bytes on every
+extraction and checks the final executable paths against the lock. Missing
+pins, unsupported bootstrap builds and checksum mismatches stop the build.
+
+### Upgrading the browser frontend
+
+`Crystal::FrontendMemoryLimit.apply` now takes an `Int64`. Callers with a
+`UInt64` should check the value against `4_294_967_295` before converting
+with `to_i64`. Values from 1 through that maximum set the GC heap cap in
+bytes. Zero clears the previous cap. The same bounds apply to
+`memory_limit_bytes` in reactor requests and `--memory-limit` on the CLI.
+The maximum follows the wasm32 GC word size. A heap cap covers only the
+collector's heap, so allow room for stacks and other allocations.
+
+The reactor reuses a warm program for eligible edits that preserve line
+positions. Edits moving existing lines or adding overflow locations can
+return `cold_full`. A request with `"force_full": true` discards the retained
+program before validation. Its successful check becomes the new baseline.
+
+A directory passed to `samples/wasm/frontend/build_bundle.rb` publishes
+Crystal source, ECR templates and shard manifests. Mount each public
+non-source input separately. For example, an app requiring Beryl's bundled
+root certificates and public suffix data can include those two files by
+their exact paths.
+
+```sh
+data=crystal/vendor/beryl/certificates/data
+ruby samples/wasm/frontend/build_bundle.rb app.json --crystal-path=/stdlib:/work/lib \
+  /stdlib=src /work=app \
+  "/stdlib/$data/mozilla_root_certificates.pem=src/$data/mozilla_root_certificates.pem" \
+  "/stdlib/$data/public_suffix_list.dat=src/$data/public_suffix_list.dat"
 ```
-
-Record the values once, from the exact releases you install (for example
-Binaryen 126 and LLD 23.1.2 from Homebrew), and set them in CI from that
-record rather than computing them on each run. The hash covers the
-executable itself (after resolving symlinks), not the shared libraries it
-loads.
 
 ### Source paths in the module
 
