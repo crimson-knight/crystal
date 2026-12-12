@@ -359,4 +359,118 @@ describe Crystal::DWARF::Reader do
       reader.eof?.should be_true
     end
   end
+
+  describe "#read_uleb128_u64" do
+    it "reads values at UInt32 and UInt64 boundaries" do
+      # 0
+      reader = Crystal::DWARF::Reader.new(Bytes[0x00])
+      reader.read_uleb128_u64.should eq(0_u64)
+      reader.eof?.should be_true
+
+      # UInt32::MAX (0xffff_ffff)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0x0f])
+      reader.read_uleb128_u64.should eq(UInt32::MAX.to_u64)
+      reader.eof?.should be_true
+
+      # UInt32::MAX + 1 (0x1_0000_0000)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x10])
+      reader.read_uleb128_u64.should eq(UInt32::MAX.to_u64 + 1_u64)
+      reader.eof?.should be_true
+
+      # UInt64::MAX (0xffff_ffff_ffff_ffff)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+      reader.read_uleb128_u64.should eq(UInt64::MAX)
+      reader.eof?.should be_true
+    end
+
+    it "raises OverflowError on values above UInt64::MAX or overlong encodings" do
+      # UInt64::MAX + 1 (2^64)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+      expect_raises(OverflowError, "ULEB128 value overflows UInt64") { reader.read_uleb128_u64 }
+
+      # 11-byte overlong encoding
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+      expect_raises(OverflowError, "ULEB128 value overflows UInt64") { reader.read_uleb128_u64 }
+    end
+
+    it "raises IO::EOFError on empty or truncated encodings" do
+      reader = Crystal::DWARF::Reader.new(Bytes.empty)
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
+
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80])
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
+
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_uleb128_u64 }
+    end
+  end
+
+  describe "#read_sleb128_i64" do
+    it "reads values at Int32 and Int64 boundaries" do
+      # 0
+      reader = Crystal::DWARF::Reader.new(Bytes[0x00])
+      reader.read_sleb128_i64.should eq(0_i64)
+      reader.eof?.should be_true
+
+      # -1
+      reader = Crystal::DWARF::Reader.new(Bytes[0x7f])
+      reader.read_sleb128_i64.should eq(-1_i64)
+      reader.eof?.should be_true
+
+      # Int32::MAX (2_147_483_647)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0x07])
+      reader.read_sleb128_i64.should eq(Int32::MAX.to_i64)
+      reader.eof?.should be_true
+
+      # Int32::MAX + 1 (2_147_483_648)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x08])
+      reader.read_sleb128_i64.should eq(Int32::MAX.to_i64 + 1_i64)
+      reader.eof?.should be_true
+
+      # Int32::MIN (-2_147_483_648)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x78])
+      reader.read_sleb128_i64.should eq(Int32::MIN.to_i64)
+      reader.eof?.should be_true
+
+      # Int32::MIN - 1 (-2_147_483_649)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0x77])
+      reader.read_sleb128_i64.should eq(Int32::MIN.to_i64 - 1_i64)
+      reader.eof?.should be_true
+
+      # Int64::MAX (0x7fff_ffff_ffff_ffff)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00])
+      reader.read_sleb128_i64.should eq(Int64::MAX)
+      reader.eof?.should be_true
+
+      # Int64::MIN (-2^63)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f])
+      reader.read_sleb128_i64.should eq(Int64::MIN)
+      reader.eof?.should be_true
+    end
+
+    it "raises OverflowError on values outside Int64 or overlong encodings" do
+      # Int64::MAX + 1 (+2^63)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])
+      expect_raises(OverflowError, "SLEB128 value overflows Int64") { reader.read_sleb128_i64 }
+
+      # Int64::MIN - 1 (-2^63 - 1)
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e])
+      expect_raises(OverflowError, "SLEB128 value overflows Int64") { reader.read_sleb128_i64 }
+
+      # 11-byte overlong encoding (one byte too long)
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+      expect_raises(OverflowError, "SLEB128 value overflows Int64") { reader.read_sleb128_i64 }
+    end
+
+    it "raises IO::EOFError on empty or truncated encodings" do
+      reader = Crystal::DWARF::Reader.new(Bytes.empty)
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_sleb128_i64 }
+
+      reader = Crystal::DWARF::Reader.new(Bytes[0x80])
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_sleb128_i64 }
+
+      reader = Crystal::DWARF::Reader.new(Bytes[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+      expect_raises(IO::EOFError, "End of file reached") { reader.read_sleb128_i64 }
+    end
+  end
 end
