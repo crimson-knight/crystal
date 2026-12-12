@@ -31,8 +31,12 @@ module Crystal
     # given filenames will be stored. The directory will be
     # created if it doesn't exist.
     def directory_for(filename : String)
-      dir = compute_dir
+      output_dir = program_directory(compute_dir, filename)
+      Dir.mkdir_p(output_dir)
+      output_dir
+    end
 
+    private def program_directory(dir : String, filename : String) : String
       filename = ::Path[filename]
       name = String.build do |io|
         filename.each_part do |part|
@@ -46,9 +50,7 @@ module Crystal
           io << part
         end
       end
-      output_dir = File.join(dir, name)
-      Dir.mkdir_p(output_dir)
-      output_dir
+      File.join(dir, name)
     end
 
     # Keeps the 10 most recently used directories in the cache,
@@ -70,10 +72,19 @@ module Crystal
       compute_dir
     end
 
-    # Checks the selected root, or each candidate before attempting to
-    # create it. A rejected candidate must stop discovery even on IO errors.
-    def dir(& : String ->) : String
-      compute_dir { |candidate| yield candidate }
+    # Checks the selected root or each candidate before attempting to create
+    # it. A program directory that redirects writes outside that root needs
+    # its own check, even when the seed is refused and the build falls back.
+    def dir(filename : String? = nil, & : String ->) : String
+      compute_dir do |candidate|
+        yield candidate
+        if filename && Dir.exists?(candidate)
+          path = program_directory(candidate, filename)
+          if entry = File.info?(path, follow_symlinks: false)
+            yield path if entry.symlink?
+          end
+        end
+      end
     end
 
     # Points the cache at a new, empty directory under the system's

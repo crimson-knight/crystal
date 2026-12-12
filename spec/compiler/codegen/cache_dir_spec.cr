@@ -13,6 +13,17 @@ describe Crystal::CacheDir do
     end
 
     context "at the boundary of a previously selected root" do
+      it "checks the root alone for a missing or ordinary program directory" do
+        cache.with_throwaway_directory do |root|
+          checked = [] of String
+          cache.dir("app.cr") { |candidate| checked << candidate }
+          Dir.empty?(root).should be_true
+          cache.directory_for("app.cr")
+          cache.dir("app.cr") { |candidate| checked << candidate }
+          checked.should eq([root, root])
+        end
+      end
+
       it "checks a memoized root on each guarded access" do
         cache.with_throwaway_directory do |root|
           cache.dir.should eq(root)

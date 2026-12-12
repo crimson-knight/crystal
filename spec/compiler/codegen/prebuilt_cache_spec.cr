@@ -57,6 +57,15 @@ private def prebuilt_pin : String
   Crystal::PrebuiltCache.sha256("bundle/manifest.json")
 end
 
+# Keeps the outer hash valid so a malformed record reaches staged validation.
+private def replace_pinned_payload(filename : String, bytes : String) : Nil
+  path = "bundle/#{filename}"
+  original = Crystal::PrebuiltCache.sha256(path)
+  File.write(path, bytes)
+  manifest = "bundle/manifest.json"
+  File.write(manifest, File.read(manifest).sub(original, Crystal::PrebuiltCache.sha256(path)))
+end
+
 private def prebuilt_refusal(cache : Crystal::PrebuiltCache) : String
   error = expect_raises(Crystal::PrebuiltCache::Refusal) { cache.seed("bundle", "recipient", prebuilt_pin) }
   Dir.empty?("recipient").should be_true
@@ -453,6 +462,38 @@ describe Crystal::PrebuiltCache do
     end
 
     context "just past the boundary of one linked module" do
+      it "refuses changed, empty and missing local flags before publishing" do
+        with_multi_module_prebuilt_cache do |cache|
+          flags = "local/bc_flags.o3"
+          {"mm-settingX", ""}.each do |value|
+            File.write(flags, value)
+            expect_raises(Crystal::PrebuiltCache::Refusal, "local flags mismatch") do
+              cache.export("local", "out", ["Framework.o3.o"])
+            end
+          end
+          File.delete(flags)
+          expect_raises(File::NotFoundError, "bc_flags.o3") do
+            cache.export("local", "out", ["Framework.o3.o"])
+          end
+          File.exists?("out").should be_false
+        end
+      end
+
+      it "refuses stale release stamps or missing IR metadata and removes staging" do
+        with_release_prebuilt_cache do |cache|
+          File.write("local/_main.o3.p0of2.o", "new size")
+          expect_raises(Crystal::PrebuiltCache::Refusal, "missing or stale partition") { cache.export("local", "out") }
+          Dir.children(".").sort.should eq(%w(bundle local recipient))
+        end
+        with_multi_module_prebuilt_cache do |cache|
+          File.delete("local/ir_skip_manifest.bin")
+          expect_raises(File::NotFoundError, "ir_skip_manifest.bin") do
+            cache.export("local", "out", ["Framework.o3.o"])
+          end
+          Dir.children(".").sort.should eq(%w(bundle local recipient))
+        end
+      end
+
       it "rejects zero pairs on export and import and a stale linked object" do
         with_multi_module_prebuilt_cache do |cache|
           expect_raises(Crystal::PrebuiltCache::Refusal, "no cached object modules") { cache.export("local", "zero", [] of String) }
@@ -536,6 +577,55 @@ describe Crystal::PrebuiltCache do
     end
 
     context "just past the boundary of a pinned bundle" do
+      {% unless flag?(:win32) %}
+        it "rejects aliases at either endpoint and a nested recipient" do
+          with_release_prebuilt_cache do |cache|
+            pin = prebuilt_pin
+            File.symlink("bundle", "source-link")
+            File.symlink("recipient", "destination-link")
+            expect_raises(Crystal::PrebuiltCache::Refusal, "invalid cache directory") { cache.seed("source-link", "recipient", pin) }
+            expect_raises(Crystal::PrebuiltCache::Refusal, "invalid local cache") { cache.seed("bundle", "destination-link", pin) }
+            Dir.mkdir("bundle/empty")
+            expect_raises(Crystal::PrebuiltCache::Refusal, "overlapping cache directories") { cache.seed("bundle", "bundle/empty", pin) }
+            Dir.empty?("recipient").should be_true
+            Dir.empty?("bundle/empty").should be_true
+          end
+        end
+      {% end %}
+
+      it "checks object sizes against both authenticated record formats before rebinding" do
+        with_release_prebuilt_cache do |cache|
+          replace_pinned_payload("_main.o3.p0of2.o", "x")
+          prebuilt_refusal(cache).should contain("object size mismatch for _main.o3.p0of2")
+        end
+        with_multi_module_prebuilt_cache do |cache|
+          replace_pinned_payload("Framework.o3.o", "x")
+          prebuilt_refusal(cache).should contain("object size mismatch for Framework.o3")
+        end
+      end
+
+      it "refuses empty bitcode and module hashes even with matching payload digests" do
+        with_release_prebuilt_cache do |cache|
+          record = "_main.o3.p0of2.partition"
+          replace_pinned_payload(record, File.read("bundle/#{record}").sub("hash0", ""))
+          prebuilt_refusal(cache).should contain("empty partition hash")
+        end
+        with_multi_module_prebuilt_cache do |cache|
+          record = "Framework.o3.hash"
+          replace_pinned_payload(record, File.read("bundle/#{record}").sub("modhash0", ""))
+          prebuilt_refusal(cache).should contain("empty module hash")
+        end
+      end
+
+      it "rolls back a correctly hashed but malformed numbering file" do
+        with_multi_module_prebuilt_cache do |cache|
+          replace_pinned_payload("stable_numbering.json", "{")
+          expect_raises(JSON::ParseException) { cache.seed("bundle", "recipient", prebuilt_pin) }
+          Dir.empty?("recipient").should be_true
+          Dir.children(".").sort.should eq(%w(bundle local recipient))
+        end
+      end
+
       it "refuses a replacement object even when the supplier updates its manifest hash" do
         with_release_prebuilt_cache do |cache|
           original = prebuilt_pin

@@ -340,7 +340,7 @@ class Crystal::Command
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
     if seed_directory || export_directory
       begin
-        CacheDir.instance.dir do |candidate|
+        CacheDir.instance.dir(config.sources.first.filename) do |candidate|
           PrebuiltCache.check_read_only_root(seed_directory, candidate, config.output_filename, export_directory) if seed_directory
           PrebuiltCache.check_export_root(export_directory, candidate) if export_directory
         end

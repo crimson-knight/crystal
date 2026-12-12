@@ -107,6 +107,29 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
       end
 
       context "just past the boundary of cache discovery" do
+        it "protects a bundle targeted by the program directory even on missing-pin fallback" do
+          with_tempfile("prebuilt-program-alias") do |root|
+            write_scaffold_fixture(root, app_entry: "main.cr", greeting: "protected")
+            cache = File.join(root, "cache")
+            bundle = File.join(root, "bundle")
+            Dir.mkdir(bundle)
+            File.write(File.join(bundle, "manifest.json"), "unchanged")
+            before = scaffold_snapshot(bundle)
+            env = {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_PREBUILT_CACHE_SHA256" => nil}
+            args = [crystal, "build", "src/main.cr", "--incremental", "--no-debug"]
+            capture_result_within(args + ["-o", "first"], env: env, chdir: root).status.success?.should be_true
+            program = File.dirname(Dir.glob("#{cache}/*/ir_skip_manifest.bin").first)
+            File.rename(program, File.join(root, "previous"))
+            File.symlink(bundle, program)
+            result = capture_result_within(args + ["-o", "second", "--prebuilt-cache", bundle], env: env, chdir: root)
+            result.status.success?.should be_false
+            result.error.should contain("unsafe prebuilt cache: prebuilt cache overlaps a writable build path")
+            Dir.children(bundle).should eq(["manifest.json"])
+            scaffold_snapshot(bundle).should eq(before)
+            File.exists?(File.join(root, "second")).should be_false
+          end
+        end
+
         {"explicit", "xdg", "home", "fallback"}.each do |route|
           it "protects the bundle before creating the #{route} cache directory" do
             with_tempfile("prebuilt-discovery") do |root|
