@@ -231,6 +231,24 @@ describe "Compiler front-end memory lifecycle" do
       end
     {% end %}
 
+    it "severs front-end tables and per-type edges in Program#release_after_codegen" do
+      program = Crystal::Program.new
+      program.symbols << "sample_symbol"
+      macro_node = Crystal::Macro.new("m", [] of Crystal::Arg, Crystal::Nop.new)
+      program.virtual_files << Crystal::VirtualFile.new(macro_node, "code", nil)
+      program.types?.should_not be_nil
+      program.object.subclasses.empty?.should be_false
+
+      program.release_after_codegen
+
+      program.types?.should be_nil
+      program.file_modules.empty?.should be_true
+      program.unions.empty?.should be_true
+      program.virtual_files.empty?.should be_true
+      program.symbols.empty?.should be_true
+      program.object.subclasses.empty?.should be_true
+    end
+
     it "prints the same cross-compile linker command after dropping @program" do
       with_tempfile("frontend_memory_cross_compile") do |directory|
         Dir.mkdir_p(directory)

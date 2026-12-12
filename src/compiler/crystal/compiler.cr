@@ -909,6 +909,7 @@ module Crystal
 
       macro_run_stats = snapshot_macro_run_stats(program)
       if !compilation_skipped && drops_front_end_after_ir_generation?(keep_result)
+        program.release_after_codegen
         @program = nil
         VirtualFile.current_program_files = nil if VirtualFile.current_program_files.same?(program.virtual_files)
         FrontEndOutcome.new(

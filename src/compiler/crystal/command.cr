@@ -90,12 +90,28 @@ class Crystal::Command
   # object-file workers (see `Compiler#codegen_worker_executable`). Only the
   # compiler's own main program passes it: a program that embeds the command
   # is not a compiler executable and compiles objects in-process.
+  # Zeroes dead stack slots below `Command.run` before entering `#run` so
+  # uninitialized slots in `#run`'s large dispatch frame do not trap stale
+  # startup addresses that can later alias a Boehm GC heap chunk.
+  @[NoInline]
+  private def self.scrub_command_stack(depth : Int32 = 4) : Nil
+    {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      buffer = uninitialized StaticArray(UInt64, 256)
+      ptr = buffer.to_unsafe.as(Void*)
+      Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
+      scrub_command_stack(depth - 1) if depth > 1
+      LibGC.is_heap_ptr(ptr)
+    {% end %}
+  end
+
   def self.run(options = ARGV, *, codegen_worker_executable : String? = nil)
     GCTuning.configure_from_env
     # Takes the build server handoff out of the environment before anything
     # starts another process.
     InferReuse.handoff
-    new(options, codegen_worker_executable).run
+    command = new(options, codegen_worker_executable)
+    scrub_command_stack
+    command.run
   end
 
   private getter options
