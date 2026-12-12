@@ -23,42 +23,6 @@ private def list_of_cache_files(cache_dir, pattern) : Array(String)
 end
 
 describe "`crystal build` with the object stage handoff" do
-  it "builds, links and reports from the process that takes over, and the program runs" do
-    with_tempfile("handoff-cache") do |cache_dir|
-      with_temp_executable "handoff" do |output_path|
-        build = build_with_four_threads("multi-type.cr", output_path, cache_dir, "-O3", "--progress").should(be_success)
-
-        build.output.should contain(HANDOFF_STATS_LINE)
-        build.output.should contain("object files were built by 4 worker processes")
-        build.output.should contain("no previous .o files were reused")
-        build.output.should match(/modules in flight at most: \d+\.\d MB of bitcode, estimated \d+ MB of worker memory \(budget \d+ MB\)/)
-
-        # Every stage is timed once, in the order of a build without handoff.
-        list_of_stage_names = build.output.split(/[\r\n]/).compact_map { |line| line.match(/^([A-Za-z][^:\[]*): +\d\d:\d\d:\d\d\.\d+ \(/).try(&.[1]) }
-        list_of_stage_names.count("Codegen (crystal)").should eq(1)
-        list_of_stage_names.count("Codegen (bc+obj)").should eq(1)
-        list_of_stage_names.count("Codegen (linking)").should eq(1)
-        {% if flag?(:darwin) %}
-          list_of_stage_names.last(4).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)", "dsymutil"])
-        {% else %}
-          # dsymutil, which writes the debug companion, is a stage on macOS only.
-          list_of_stage_names.last(3).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)"])
-          list_of_stage_names.should_not contain("dsymutil")
-        {% end %}
-        build.output.should match(/\[\d+\/17\] \[\d+\/\d+\] Codegen \(bc\+obj\)/)
-
-        list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
-        {% if flag?(:darwin) %}
-          File.exists?("#{output_path}.dwarf").should be_true
-        {% end %}
-
-        Process.capture_result(output_path)
-          .should(be_success)
-          .output.should(eq(MULTI_TYPE_OUTPUT))
-      end
-    end
-  end
-
   {% if flag?(:darwin) %}
     it "writes the debug companion of an incremental build in the background" do
       with_tempfile("handoff-dsymutil-cache") do |cache_dir|
@@ -177,27 +141,6 @@ describe "`crystal build` with the object stage handoff" do
     end
   end
 
-  it "exits with the status and the message of a build without handoff when the link fails" do
-    with_tempfile("handoff-link-failure-cache", "handoff-link-failure-cache-in-process") do |cache_dir, in_process_cache_dir|
-      with_temp_executable "handoff-link-failure" do |output_path|
-        missing_library = "--link-flags=-lobject_stage_handoff_spec_missing_library"
-
-        handed_off_build = build_with_four_threads("multi-type.cr", output_path, cache_dir, missing_library)
-        in_process_build = build_with_four_threads("multi-type.cr", output_path, in_process_cache_dir,
-          missing_library, "--no-object-stage-handoff")
-
-        handed_off_build.status.success?.should be_false
-        handed_off_build.status.should eq(in_process_build.status)
-        handed_off_build.error.should contain("Error: execution of command failed with exit status")
-        handed_off_build.error.should contain("object_stage_handoff_spec_missing_library")
-        handed_off_build.output.should_not contain(HANDOFF_STATS_LINE)
-        handed_off_build.output.should contain("Codegen (bc+obj):")
-        in_process_build.error.should contain("Error: execution of command failed with exit status")
-        File.exists?(output_path).should be_false
-      end
-    end
-  end
-
   it "reports the warnings of the build after the handoff, and fails on them when asked to" do
     with_tempfile("handoff-warning-cache") do |cache_dir|
       with_temp_executable "handoff-warning" do |output_path|
@@ -268,37 +211,6 @@ describe "`crystal build` with the object stage handoff" do
       end
     end
   end
-
-  {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
-    it "hands over a partitioned release build under a tight memory budget, cleans scratch bitcode, and reuses partitions" do
-      with_tempfile("handoff-release-partitions-cache") do |cache_dir|
-        with_temp_executable "handoff-release-partitions" do |output_path|
-          first_build = Process.capture_result(
-            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
-            "-o", output_path, fixture_path("multi-type.cr"),
-            env: {"CRYSTAL_CACHE_DIR" => cache_dir}
-          ).should(be_success)
-
-          first_build.output.should contain(HANDOFF_STATS_LINE)
-          first_build.output.should contain("0/2 release partitions of _main kept their .o files")
-          list_of_cache_files(cache_dir, "*.handoff.bc").should be_empty
-          list_of_cache_files(cache_dir, "*.input.bc").should be_empty
-          list_of_cache_files(cache_dir, "*.spill.bc").should be_empty
-          list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
-          Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
-
-          second_build = Process.capture_result(
-            crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
-            "-o", output_path, fixture_path("multi-type.cr"),
-            env: {"CRYSTAL_CACHE_DIR" => cache_dir}
-          ).should(be_success)
-
-          second_build.output.should contain("2/2 release partitions of _main kept their .o files")
-          Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
-        end
-      end
-    end
-  {% end %}
 end
 
 describe "Crystal::Command" do
@@ -334,6 +246,102 @@ describe "Crystal::Command" do
         missing.error.should contain("Missing option: --memory-ceiling")
         invalid = Process.capture_result(crystal, "build", "--memory-ceiling", "262143K").should(be_failure)
         invalid.error.should contain("Invalid --memory-ceiling")
+      end
+    end
+  end
+end
+
+describe "Crystal::Compiler::ObjectStage" do
+  describe "#perform" do
+    it "builds, links and reports from the process that takes over, and the program runs" do
+      with_tempfile("handoff-cache") do |cache_dir|
+        with_temp_executable "handoff" do |output_path|
+          build = build_with_four_threads("multi-type.cr", output_path, cache_dir, "-O3", "--progress").should(be_success)
+
+          build.output.should contain(HANDOFF_STATS_LINE)
+          build.output.should contain("object files were built by 4 worker processes")
+          build.output.should contain("no previous .o files were reused")
+          build.output.should match(/modules in flight at most: \d+\.\d MB of bitcode, estimated \d+ MB of worker memory \(budget \d+ MB\)/)
+
+          # Every stage is timed once, in the order of a build without handoff.
+          list_of_stage_names = build.output.split(/[\r\n]/).compact_map { |line| line.match(/^([A-Za-z][^:\[]*): +\d\d:\d\d:\d\d\.\d+ \(/).try(&.[1]) }
+          list_of_stage_names.count("Codegen (crystal)").should eq(1)
+          list_of_stage_names.count("Codegen (bc+obj)").should eq(1)
+          list_of_stage_names.count("Codegen (linking)").should eq(1)
+          {% if flag?(:darwin) %}
+            list_of_stage_names.last(4).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)", "dsymutil"])
+          {% else %}
+            # dsymutil, which writes the debug companion, is a stage on macOS only.
+            list_of_stage_names.last(3).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)"])
+            list_of_stage_names.should_not contain("dsymutil")
+          {% end %}
+          build.output.should match(/\[\d+\/17\] \[\d+\/\d+\] Codegen \(bc\+obj\)/)
+
+          list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
+          {% if flag?(:darwin) %}
+            File.exists?("#{output_path}.dwarf").should be_true
+          {% end %}
+
+          Process.capture_result(output_path)
+            .should(be_success)
+            .output.should(eq(MULTI_TYPE_OUTPUT))
+        end
+      end
+    end
+
+    context "at the boundary of the minimum CLI budget" do
+      {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+        it "hands over a partitioned release build under a tight memory budget, cleans scratch bitcode, and reuses partitions" do
+          with_tempfile("handoff-release-partitions-cache") do |cache_dir|
+            with_temp_executable "handoff-release-partitions" do |output_path|
+              first_build = Process.capture_result(
+                crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
+                "-o", output_path, fixture_path("multi-type.cr"),
+                env: {"CRYSTAL_CACHE_DIR" => cache_dir}
+              ).should(be_success)
+
+              first_build.output.should contain(HANDOFF_STATS_LINE)
+              first_build.output.should contain("0/2 release partitions of _main kept their .o files")
+              list_of_cache_files(cache_dir, "*.handoff.bc").should be_empty
+              list_of_cache_files(cache_dir, "*.input.bc").should be_empty
+              list_of_cache_files(cache_dir, "*.spill.bc").should be_empty
+              list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
+              Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+
+              second_build = Process.capture_result(
+                crystal, "build", "--release", "--release-units", "2", "--memory-budget", "256M", "--stats",
+                "-o", output_path, fixture_path("multi-type.cr"),
+                env: {"CRYSTAL_CACHE_DIR" => cache_dir}
+              ).should(be_success)
+
+              second_build.output.should contain("2/2 release partitions of _main kept their .o files")
+              Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+            end
+          end
+        end
+      {% end %}
+    end
+
+    context "just past the boundary of a linkable build" do
+      it "exits with the status and the message of a build without handoff when the link fails" do
+        with_tempfile("handoff-link-failure-cache", "handoff-link-failure-cache-in-process") do |cache_dir, in_process_cache_dir|
+          with_temp_executable "handoff-link-failure" do |output_path|
+            missing_library = "--link-flags=-lobject_stage_handoff_spec_missing_library"
+
+            handed_off_build = build_with_four_threads("multi-type.cr", output_path, cache_dir, missing_library)
+            in_process_build = build_with_four_threads("multi-type.cr", output_path, in_process_cache_dir,
+              missing_library, "--no-object-stage-handoff")
+
+            handed_off_build.status.success?.should be_false
+            handed_off_build.status.should eq(in_process_build.status)
+            handed_off_build.error.should contain("Error: execution of command failed with exit status")
+            handed_off_build.error.should contain("object_stage_handoff_spec_missing_library")
+            handed_off_build.output.should_not contain(HANDOFF_STATS_LINE)
+            handed_off_build.output.should contain("Codegen (bc+obj):")
+            in_process_build.error.should contain("Error: execution of command failed with exit status")
+            File.exists?(output_path).should be_false
+          end
+        end
       end
     end
   end

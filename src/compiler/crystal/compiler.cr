@@ -1763,14 +1763,11 @@ module Crystal
           if (worker_executable = @codegen_worker_executable) && object_stage_handoff? && !straight_through? &&
              units.size == 1 && !dump_ll? && @emit_targets.none? && units.first.keeps_partition_records_only?
             handled_by_release_partitions = true
-            if release_partitions_job = units.first.prepare_release_partitions_for_handoff
-              release_partitions_job.with_scratch_cleanup do
-                finish_ir_skip_session(output_dir, units)
-                hand_off_object_stage(program, units, [] of CodegenWorker::Job, @n_threads, worker_executable,
-                  output_filename, output_dir, object_names, stage_started_at, build_lock,
-                  release_partitions_job: release_partitions_job)
-                units.first.resume_release_partitions(release_partitions_job) { }
-              end
+            units.first.compile_release_partitions do |release_partitions_job|
+              finish_ir_skip_session(output_dir, units)
+              hand_off_object_stage(program, units, [] of CodegenWorker::Job, @n_threads, worker_executable,
+                output_filename, output_dir, object_names, stage_started_at, build_lock,
+                release_partitions_job: release_partitions_job)
             end
             @progress_tracker.stage_progress += 1
           end
@@ -4248,14 +4245,13 @@ module Crystal
       #    IR generation (for example 3.15 GB on a 50-model app under the 4 GB
       #    ceiling), streams the unoptimized module to disk and hands off
       #    *before* function simplification and partition planning so the front
-      #    end's Boehm GC heap (~1.3-1.9 GB) is released first (credit: GPT 6.3
-      #    Astra).
+      #    end's Boehm GC heap is released first.
       # 2. Otherwise simplifies and plans partitions in place; if all
       #    partitions fit in memory alongside Process 1's heap (as on small and
       #    1-model apps), compiles them directly with zero `exec` overhead. If
       #    they do not fit, writes the split partition inputs and hands off to
       #    a fresh `ObjectStage` image before Wave 1 optimization.
-      protected def prepare_release_partitions_for_handoff : ObjectStage::ReleasePartitionsJob?
+      private def prepare_release_partitions_for_handoff : ObjectStage::ReleasePartitionsJob?
         update_bitcode_cache unless compiler.straight_through?
         compiler.reclaim_pre_partition_memory if compiler.memory_budget
 
@@ -4280,19 +4276,30 @@ module Crystal
         end
       end
 
-      # Both an exec replacement and its in-process fallback consume the
-      # same job. Only the replacement attempts another exec after splitting.
-      protected def resume_release_partitions(job : ObjectStage::ReleasePartitionsJob, &) : Nil
-        if raw_filename = job.unoptimized_bitcode_filename
-          @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
-          if split_job = simplify_and_split_handed_off_module
-            split_job.with_scratch_cleanup do
-              yield split_job
-              compile_handed_off_partitions(split_job)
-            end
+      # Compiles a partitioned release unit, starting from IR or a previous
+      # stage's job. Yields once when the next stage can start in a fresh
+      # process. A returning block means exec failed, so finish locally.
+      def compile_release_partitions(job : ObjectStage::ReleasePartitionsJob? = nil, &) : Nil
+        if job
+          if raw_filename = job.unoptimized_bitcode_filename
+            @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
+            pending = simplify_and_split_handed_off_module
+          else
+            return compile_handed_off_partitions(job)
           end
         else
-          compile_handed_off_partitions(job)
+          pending = prepare_release_partitions_for_handoff
+        end
+        return unless pending
+
+        pending.with_scratch_cleanup do
+          yield pending
+          if raw_filename = pending.unoptimized_bitcode_filename
+            @llvm_mod = load_handed_off_unoptimized_module(raw_filename)
+            compile_partitions_to_objects
+          else
+            compile_handed_off_partitions(pending)
+          end
         end
       end
 
@@ -4318,7 +4325,7 @@ module Crystal
       end
 
       # Simplifies and splits the reloaded module in the replacement image
-      # or the original process after a failed exec. When all partitions fit in memory here (or the C allocator
+      # after a successful exec. When all partitions fit here (or the C allocator
       # retained <= 1/5th of the ceiling after disposing the whole-program
       # context), compiles the partitions directly and returns `nil`. Otherwise
       # writes the split `.input.bc` files and returns a `ReleasePartitionsJob`

@@ -382,36 +382,6 @@ describe Crystal::MemoryBudget do
       Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(post_split_job.to_json).should eq(post_split_job)
     end
 
-    it "reloads raw bitcode when exec fails before simplification and removes all scratch files" do
-      with_tempfile("raw-handoff-fallback") do |directory|
-        Dir.mkdir_p(directory)
-        source = "fun main(argc : Int32, argv : UInt8**) : Int32; 42; end"
-        program = File.join(directory, "main.cr")
-        File.write(program, source)
-        executable = File.join(directory, "main")
-        with_env("CRYSTAL_CACHE_DIR": directory) do
-          compiler = Crystal::Compiler.new
-          compiler.release!
-          compiler.release_units = 2
-          compiler.release_partitions = true
-          compiler.release_module_bitcode = false
-          compiler.object_stage_handoff = true
-          compiler.codegen_worker_executable = File.join(directory, "missing-worker")
-          compiler.prelude = "empty"
-          compiler.debug = Crystal::Debug::None
-          # Force the 3/5 trigger even in a small spec process. An implicit
-          # budget permits the minimum one-worker fallback.
-          compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
-          compiler.memory_budget_explicit = false
-          compiler.compile(Crystal::Compiler::Source.new(program, source), executable)
-          Process.run(executable).exit_code.should eq(42)
-          %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
-            Dir.glob(File.join(directory, "**", pattern)).should be_empty
-          end
-        end
-      end
-    end
-
     it "compiles a partitioned release program end-to-end when Wave 1 spills bitcode, and refuses an impossible ceiling" do
       source = <<-CRYSTAL
         lib LibC
@@ -674,7 +644,7 @@ describe Crystal::Compiler do
   end
 end
 
-describe Crystal::Compiler::ObjectStage::ReleasePartitionsJob do
+describe "release partition scratch ownership" do
   describe "#with_scratch_cleanup" do
     it "removes a raw input after a local return" do
       with_tempfile("raw.handoff.bc") do |raw|
@@ -722,4 +692,117 @@ private def scratch_job(raw : String?, list_of_inputs : Array(String))
     memory_budget_explicit: false, bc_flags_changed: false, no_cache: false,
     incremental: false, strips_private_symbols: false,
     unoptimized_bitcode_filename: raw, list_of_input_filenames: list_of_inputs)
+end
+
+describe Crystal::Compiler::CompilationUnit do
+  describe "#compile_release_partitions" do
+    it "propagates a failed handoff and cleans the raw file before returning" do
+      with_tempfile("handoff-write-failure") do |directory|
+        Dir.mkdir_p(directory)
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
+        mod = LLVM::Context.new.new_module("handoff")
+        unit = Crystal::Compiler::CompilationUnit.new(compiler, Crystal::Program.new, "", mod, directory, true, 2)
+        expect_raises(IO::Error, "handoff fixture") do
+          unit.compile_release_partitions do |job|
+            path = job.unoptimized_bitcode_filename || fail "expected a raw job"
+            File.exists?(path).should be_true
+            raise IO::Error.new("handoff fixture")
+          end
+        end
+        Dir.glob(File.join(directory, "*.handoff.bc")).should be_empty
+      end
+    end
+
+    context "at the boundary of an unavailable exec target" do
+      {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+        it "reloads raw bitcode when exec fails before simplification and removes all scratch files" do
+          with_tempfile("raw-handoff-fallback") do |directory|
+            Dir.mkdir_p(directory)
+            source = "fun main(argc : Int32, argv : UInt8**) : Int32; 42; end"
+            program = File.join(directory, "main.cr")
+            File.write(program, source)
+            executable = File.join(directory, "main")
+            with_env("CRYSTAL_CACHE_DIR": directory) do
+              compiler = Crystal::Compiler.new
+              compiler.release!
+              compiler.release_units = 2
+              compiler.release_partitions = true
+              compiler.release_module_bitcode = false
+              compiler.object_stage_handoff = true
+              compiler.codegen_worker_executable = File.join(directory, "missing-worker")
+              compiler.prelude = "empty"
+              compiler.debug = Crystal::Debug::None
+              # Force the 3/5 trigger even in a small spec process. An implicit
+              # budget permits the minimum one-worker fallback.
+              compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
+              compiler.memory_budget_explicit = false
+              compiler.compile(Crystal::Compiler::Source.new(program, source), executable)
+              Process.run(executable).exit_code.should eq(42)
+              %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
+                Dir.glob(File.join(directory, "**", pattern)).should be_empty
+              end
+            end
+          end
+        end
+      {% end %}
+    end
+
+    context "just past the boundary of a complete split job" do
+      it "reports the missing input before indexing and deletes the remaining file" do
+        with_tempfile("short-input-list") do |directory|
+          Dir.mkdir_p(directory)
+          part = File.join(directory, "only.input.bc")
+          File.write(part, "incomplete")
+          compiler = Crystal::Compiler.new
+          unit = Crystal::Compiler::CompilationUnit.new(compiler, Crystal::Program.new, "", nil, directory, true, 2)
+          expect_raises(Crystal::CompilerError, "Expected 2 release partition inputs, got 1") do
+            unit.compile_release_partitions(scratch_job(nil, [part])) { fail "already split" }
+          end
+          File.exists?(part).should be_false
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::Compiler do
+  describe "#compile_configure_program" do
+    it "configures the program before the compiler checks its source" do
+      compiler = Crystal::Compiler.new
+      compiler.no_codegen = true
+      compiler.prelude = "empty"
+      configured = false
+      compiler.compile_configure_program(Crystal::Compiler::Source.new("configure.cr", "42"), "configure") do
+        configured = true
+      end
+      configured.should be_true
+    end
+
+    context "at the boundary" do
+      it "accepts an empty source while checking under a memory budget" do
+        compiler = Crystal::Compiler.new
+        compiler.no_codegen = true
+        compiler.prelude = "empty"
+        compiler.memory_budget = Crystal::MemoryBudget.parse("256M")
+        result = compiler.compile_configure_program(Crystal::Compiler::Source.new("empty.cr", ""), "empty") { }
+        result.program.should be(compiler.program)
+      end
+    end
+
+    context "just past the boundary" do
+      it "propagates a configuration failure before code generation" do
+        with_tempfile("failed-configure") do |output|
+          compiler = Crystal::Compiler.new
+          expect_raises(Crystal::CompilerError, "configuration failed") do
+            compiler.compile_configure_program(Crystal::Compiler::Source.new("failed.cr", ""), output) do
+              raise Crystal::CompilerError.new("configuration failed")
+            end
+          end
+          File.exists?(output).should be_false
+        end
+      end
+    end
+  end
 end

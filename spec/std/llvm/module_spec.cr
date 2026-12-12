@@ -258,20 +258,13 @@ describe LLVM::Module do
       end
     end
 
-    it "reports the offending pass" do
-      {% unless LibLLVM::IS_LT_170 %}
-        with_batch_module do |mod, target|
-          expect_raises(ArgumentError, "invalid-batch-pass") do
-            mod.run_function_passes_in_batches("invalid-batch-pass", target)
-          end
+    it "reports the offending pass or the LLVM version requirement" do
+      expected = {{ LibLLVM::IS_LT_170 }} ? "batched function passes need LLVM 17 or later" : "invalid-batch-pass"
+      with_batch_module do |mod, target|
+        expect_raises(ArgumentError, expected) do
+          mod.run_function_passes_in_batches("invalid-batch-pass", target)
         end
-      {% else %}
-        with_batch_module do |mod, target|
-          expect_raises(ArgumentError, "batched function passes need LLVM 17 or later") do
-            mod.run_function_passes_in_batches("instcombine", target)
-          end
-        end
-      {% end %}
+      end
     end
   end
 end
