@@ -31,11 +31,16 @@ manifest digest in the trusted build recipe separately from the download.
 A bundle contains executable code. Obtain the pin from the publisher through
 a trusted channel and verify the archive before unpacking it. Keep the
 bundle read-only, separate from the compiler's writable cache and outputs.
+This includes the default cache selected from the environment. On macOS
+the output also reserves its `.dwarf` and `.dwarf.tmp` companions.
 
 The directory and digest can also be set with `CRYSTAL_PREBUILT_CACHE` and
 `CRYSTAL_PREBUILT_CACHE_SHA256`. Each explicit CLI value wins over its
 environment variable. Use matching native partitioned `--release` builds or
-incremental multi-module builds. A missing pin, incompatible or damaged
+incremental multi-module builds with IR skipping enabled. Multi-module
+export requires a manifest written by that build. With either cache option,
+an impossible release partition count or an unsafe overlap stops the build
+before allocating partitions or writing to the bundle. A missing pin, incompatible or damaged
 bundle, unsupported mode or populated local program cache prints the reason
 and continues with ordinary compilation. Export errors stop the command.
 A verified seed supplies candidates. See `--stats` for actual reuse.

@@ -103,6 +103,7 @@ env:
     spec/compiler/infer_reuse/*_spec.cr
     spec/compiler/codegen/module_segments_spec.cr
     spec/compiler/codegen/module_spill_spec.cr
+    spec/compiler/codegen/cache_dir_spec.cr
     spec/compiler/codegen/line_patch_spec.cr
     spec/compiler/codegen/prebuilt_cache_spec.cr
     spec/compiler/codegen/stable_numbering_spec.cr
