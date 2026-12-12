@@ -79,15 +79,16 @@ module Crystal::Beryl::Crypto::V1
     # can add: entry j of table i is [j * 16^i]B (little-endian windows).
     # Built once, on first use.
     BASE_POINT_WINDOW_TABLES = begin
-      list_of_tables = Array(StaticArray(Point, 16)).new(64)
-      base = base_point
-      64.times do
-        multiples = StaticArray(Point, 16).new(Point.neutral)
-        1.upto(15) { |index| multiples[index] = multiples[index - 1].add(base) }
-        list_of_tables << multiples
-        4.times { base = base.double }
+      Array(StaticArray(Point, 16)).build(64) do |pointer|
+        base = base_point
+        64.times do |window_index|
+          entry = (pointer + window_index).as(Point*)
+          entry[0] = Point.neutral
+          1.upto(15) { |index| entry[index] = entry[index - 1].add(base) }
+          4.times { base = base.double }
+        end
+        64
       end
-      list_of_tables
     end
 
     def self.base_point_window_tables : Array(StaticArray(Point, 16))
@@ -212,7 +213,7 @@ module Crystal::Beryl::Crypto::V1
       result = Point.new(FieldElement.zero, factor, factor, FieldElement.zero)
       64.times do |window_index|
         nibble = (scalar.unsafe_fetch(window_index >> 1).to_u64 >> ((window_index & 1) * 4)) & 0xf_u64
-        table = list_of_tables.unsafe_fetch(window_index)
+        table = (list_of_tables.to_unsafe + window_index).as(Point*)
         selected = Point.neutral
         16.times do |candidate|
           selected = selected.select(ConstantTimeSelection.equal_bit(candidate.to_u64, nibble), table[candidate])
