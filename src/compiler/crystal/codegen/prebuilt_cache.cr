@@ -212,7 +212,10 @@ module Crystal
       return raw_value unless raw_value && toolchain_root && !toolchain_root.empty?
 
       raw_value.split(Process::PATH_DELIMITER).map do |segment|
-        expanded = segment.empty? ? segment : File.expand_path(segment)
+        # A relative entry belongs to the app, even for a project inside
+        # the compiler checkout. Only normalize absolute install paths.
+        next segment unless segment.starts_with?('/')
+        expanded = File.expand_path(segment)
         if expanded == toolchain_root
           "$TOOLCHAIN"
         elsif relative = expanded.lchop?("#{toolchain_root}/")

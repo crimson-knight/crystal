@@ -407,6 +407,19 @@ describe Crystal::PrebuiltCache do
   end
 
   describe "portable path normalization helpers" do
+    it "preserves relative search entries for applications inside the compiler checkout" do
+      with_tempdir do
+        root = Dir.current
+        Dir.mkdir("first")
+        Dir.mkdir("second")
+        {"first", "second"}.each do |directory|
+          Dir.cd(directory) do
+            Crystal::PrebuiltCache.normalize_toolchain_env_value("lib", root).should eq("lib")
+          end
+        end
+      end
+    end
+
     it "normalizes toolchain roots in CRYSTAL_PATH while preserving user entries" do
       raw = ["lib", "/opt/toolchain/share/agent-crystal/src", "/custom/shards"].join(Process::PATH_DELIMITER)
       normalized = Crystal::PrebuiltCache.normalize_toolchain_env_value(raw, "/opt/toolchain")
