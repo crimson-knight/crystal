@@ -255,6 +255,40 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "recomputes the target lib_c root when an earlier target directory appears" do
+      with_tempfile("absent-lib-c-root") do |dir|
+        Dir.mkdir_p(dir)
+        root = File.realpath(dir)
+        preferred = File.join(root, "preferred")
+        fallback = File.join(root, "fallback")
+        first_target = File.join(preferred, "lib_c", "wasm32-wasi")
+        last_target = File.join(fallback, "lib_c", "wasm32-wasi")
+        Dir.mkdir_p(preferred)
+        Dir.mkdir_p(last_target)
+        path = File.join(root, "main.cr")
+        File.write(path, "require \"answer\"\nanswer\n")
+        File.write(File.join(fallback, "empty.cr"), "")
+        File.write(File.join(last_target, "answer.cr"), "def answer : Int32\n  1\nend\n")
+        previous = ENV["CRYSTAL_PATH"]?
+        begin
+          ENV["CRYSTAL_PATH"] = "#{preferred}:#{fallback}"
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: path, target: "wasm32-unknown-wasi", prelude: "empty")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          Dir.mkdir_p(first_target)
+          File.write(File.join(first_target, "answer.cr"), "def answer : Int32\n  false\nend\n")
+          cold = Crystal::FrontendIncrementalSession.new.check(request)
+          cold.status.should eq("error")
+          cold.list_of_diagnostics.last.message.should contain("must return Int32")
+          session.check(request).refusal_reason.should eq("CRYSTAL_PATH changed")
+          session.check(request).list_of_diagnostics.should eq(cold.list_of_diagnostics)
+        ensure
+          ENV["CRYSTAL_PATH"] = previous
+        end
+      end
+    end
+
     it "compares source bytes when a replacement preserves length, mode and mtime" do
       with_tempfile("preserved-source") do |dir|
         Dir.mkdir_p(dir)
