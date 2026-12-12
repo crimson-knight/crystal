@@ -8,6 +8,9 @@ private struct WorklistRow
   getter file : String
   getter line : UInt32
   getter scope : String
+  getter instance_count : UInt64?
+  getter llvm_functions_avoided : UInt32?
+  getter code_bytes_avoided : UInt64?
   getter typed_copies : UInt32
   getter receiver_count : UInt32
   getter participating_copies : UInt32
@@ -47,53 +50,66 @@ private METHODS_FOR_WORKLIST = <<-CRYSTAL
   CRYSTAL
 
 describe "crystal tool type-worklist" do
-  it "ranks typed copies, counts cache hits once and keeps single-type opportunities" do
-    rows = worklist(METHODS_FOR_WORKLIST)
-    rows.map(&.subject).should eq(["::varied", "::single"])
-    first, second = rows
-    first.file.should end_with("worklist.cr")
-    first.line.should eq(5)
-    first.typed_copies.should eq(2)
-    first.participating_copies.should eq(2)
-    first.copies_avoided.should eq(1)
-    first.receiver_count.should eq(1)
-    first.list_of_signatures.size.should eq(2)
-    first.list_of_signatures.join.should contain("Int32")
-    first.list_of_signatures.join.should contain("Int64")
-    first.list_of_suggestions.should eq(["(Int64)"])
-    second.typed_copies.should eq(1)
-    second.copies_avoided.should eq(0)
-    second.list_of_suggestions.should eq(["(Int32)"])
-  end
+  describe "#run" do
+    it "ranks typed copies, counts cache hits once and keeps single-type opportunities" do
+      rows = worklist(METHODS_FOR_WORKLIST)
+      rows.map(&.subject).should eq(["::varied", "::single"])
+      first, second = rows
+      first.file.should end_with("worklist.cr")
+      first.line.should eq(5)
+      first.typed_copies.should eq(2)
+      first.participating_copies.should eq(2)
+      first.copies_avoided.should eq(1)
+      first.receiver_count.should eq(1)
+      first.list_of_signatures.size.should eq(2)
+      first.list_of_signatures.join.should contain("Int32")
+      first.list_of_signatures.join.should contain("Int64")
+      first.list_of_suggestions.should eq(["(Int64)"])
+      second.typed_copies.should eq(1)
+      second.copies_avoided.should eq(0)
+      second.list_of_suggestions.should eq(["(Int32)"])
+    end
 
-  it "limits the sorted result at zero, one, above the row count and UInt32::MAX" do
-    worklist(METHODS_FOR_WORKLIST, ["--top", "0"]).should be_empty
-    worklist(METHODS_FOR_WORKLIST, ["--top", "1"]).map(&.subject).should eq(["::varied"])
-    worklist(METHODS_FOR_WORKLIST, ["--top", "3"]).size.should eq(2)
-    worklist(METHODS_FOR_WORKLIST, ["--top", "4294967295"]).size.should eq(2)
-  end
+    context "at the boundary of the requested result count" do
+      it "limits the sorted result at zero, one, above the row count and UInt32::MAX" do
+        worklist(METHODS_FOR_WORKLIST, ["--top", "0"]).should be_empty
+        worklist(METHODS_FOR_WORKLIST, ["--top", "1"]).map(&.subject).should eq(["::varied"])
+        worklist(METHODS_FOR_WORKLIST, ["--top", "3"]).size.should eq(2)
+        worklist(METHODS_FOR_WORKLIST, ["--top", "4294967295"]).size.should eq(2)
+      end
+    end
 
-  it "rejects negative, fractional, missing and overflowing limits and invalid scope and format" do
-    with_tempfile("invalid.cr") do |path|
-      File.write(path, METHODS_FOR_WORKLIST)
-      ["-1", "1.5", "4294967296"].each do |value|
-        result = capture_result_within([crystal, "tool", "type-worklist", path, "--top", value])
-        result.should be_failure
-        result.error.should contain("Invalid --top")
+    context "just past the boundary of accepted command arguments" do
+      it "rejects negative, fractional, missing and overflowing limits and invalid scope and format" do
+        with_tempfile("invalid.cr") do |path|
+          File.write(path, METHODS_FOR_WORKLIST)
+          ["", "-1", "1.5", "4294967296"].each do |value|
+            result = capture_result_within([crystal, "tool", "type-worklist", path, "--top", value])
+            result.should be_failure
+            result.error.should contain("Invalid --top")
+          end
+          ["--scope", "--format", "--top"].each do |flag|
+            result = capture_result_within([crystal, "tool", "type-worklist", path, flag])
+            result.should be_failure
+            result.error.should contain(flag)
+          end
+          ["--scope", "--format"].each do |flag|
+            result = capture_result_within([crystal, "tool", "type-worklist", path, flag, "unknown"])
+            result.should be_failure
+            result.error.should contain("Invalid #{flag}")
+          end
+          missing = capture_result_within([crystal, "tool", "type-worklist"])
+          missing.should be_failure
+          missing.output.should be_empty
+          missing.error.should contain("FILE")
+          extra = capture_result_within([crystal, "tool", "type-worklist", path, path])
+          extra.should be_failure
+          extra.error.should contain("Expected exactly one FILE")
+          absent = capture_result_within([crystal, "tool", "type-worklist", "#{path}.absent"])
+          absent.should be_failure
+          absent.error.should contain("invalid.cr.absent")
+        end
       end
-      ["--scope", "--format", "--top"].each do |flag|
-        result = capture_result_within([crystal, "tool", "type-worklist", path, flag])
-        result.should be_failure
-        result.error.should contain(flag)
-      end
-      ["--scope", "--format"].each do |flag|
-        result = capture_result_within([crystal, "tool", "type-worklist", path, flag, "unknown"])
-        result.should be_failure
-        result.error.should contain("Invalid #{flag}")
-      end
-      missing = capture_result_within([crystal, "tool", "type-worklist"])
-      missing.should be_failure
-      missing.error.should contain("FILE")
     end
   end
 
@@ -251,5 +267,166 @@ describe "crystal tool type-worklist" do
       CRYSTAL
     rows.find { |row| row.subject == "Bounded#@count" }.try(&.list_of_suggestions).should eq(["UInt8"])
     rows.map(&.subject).should_not contain("Bounded#@loose")
+  end
+
+  it "keeps nilability across exits, conditional writes, overloads and subclasses" do
+    rows = worklist(<<-CRYSTAL)
+      class Early
+        @tag : Int32?
+        def initialize(skip : Bool)
+          return if skip
+          @tag = 1
+        end
+      end
+      class Conditional
+        @tag : Int32?
+        def initialize(flag : Bool)
+          @tag = 1 if flag
+        end
+      end
+      class Overloaded
+        @tag : Int32?
+        def initialize
+          @tag = 1
+        end
+        def initialize(skip : Bool)
+        end
+      end
+      class Parent
+        @tag : Int32?
+        def initialize
+          @tag = 1
+        end
+      end
+      class Child < Parent
+        def initialize
+        end
+      end
+      class Reset
+        @tag : Int32? = 1
+        def clear
+          @tag = nil
+        end
+      end
+      Early.new(true)
+      Conditional.new(false)
+      Overloaded.new
+      Overloaded.new(true)
+      Parent.new
+      Child.new
+      Reset.new.clear
+      CRYSTAL
+    rows.select(&.subject.ends_with?("#@tag")).should be_empty
+    rows.map(&.subject).should contain("Early#initialize")
+  end
+
+  it "selects the smallest unsigned width at each large literal boundary" do
+    rows = worklist(<<-CRYSTAL, ["--prelude", "prelude"])
+      class Width
+        @small : Int64 = 4294967295_i64
+        @larger : Int64 = 4294967296_i64
+        @large : Int128 = 18446744073709551615_i128
+        @largest : Int128 = 18446744073709551616_i128
+        @unsigned : UInt32 = 0_u32
+        def update(value : UInt8)
+          @unsigned = value.to_u16.to_u32
+        end
+      end
+      Width.new.update(255_u8)
+      CRYSTAL
+    rows.find { |row| row.subject == "Width#@small" }.try(&.list_of_suggestions).should eq(["UInt32"])
+    rows.find { |row| row.subject == "Width#@larger" }.try(&.list_of_suggestions).should eq(["UInt64"])
+    rows.find { |row| row.subject == "Width#@large" }.try(&.list_of_suggestions).should eq(["UInt64"])
+    rows.find { |row| row.subject == "Width#@largest" }.try(&.list_of_suggestions).should eq(["UInt128"])
+    rows.map(&.subject).should_not contain("Width#@unsigned")
+  end
+
+  it "groups like numeric unions and preserves the full domain at the last sign bit" do
+    rows = worklist(<<-CRYSTAL)
+      alias Count = Int32
+      def strict_value(value : Count) : Count
+        value
+      end
+      def unsigned(value)
+        value
+      end
+      def promote(value)
+        value
+      end
+      def widest(value)
+        value
+      end
+      def impossible(value)
+        value
+      end
+      def choose(flag)
+        flag ? 1 : 2_i64
+      end
+      def combined(value)
+        value
+      end
+      strict_value(1)
+      unsigned(1_u8)
+      unsigned(1_u16)
+      promote(1_i8)
+      promote(1_u8)
+      widest(-1_i64)
+      widest(1_u64)
+      impossible(-1)
+      impossible(1_u128)
+      combined(1)
+      combined(choose(true))
+      CRYSTAL
+    rows.map(&.subject).should_not contain("::strict_value")
+    rows.find { |row| row.subject == "::unsigned" }.try(&.list_of_suggestions).should eq(["(UInt16)"])
+    rows.find { |row| row.subject == "::promote" }.try(&.list_of_suggestions).should eq(["(Int16)"])
+    rows.find { |row| row.subject == "::widest" }.try(&.list_of_suggestions).should eq(["(Int128)"])
+    rows.find { |row| row.subject == "::combined" }.try(&.list_of_suggestions).should eq(["(Int64)"])
+    fallback = rows.find { |row| row.subject == "::impossible" } || fail "Missing fallback"
+    fallback.list_of_suggestions.should eq(["(Int32 | UInt128)"])
+    fallback.copies_avoided.should eq(0)
+  end
+
+  it "keeps call-owned and captured block signatures apart" do
+    rows = worklist(<<-CRYSTAL)
+      def yielding(value)
+        yield value
+      end
+      def captured(value, &block : Int32 -> Int32)
+        block.call(1)
+      end
+      yielding(1) { |value| value }
+      yielding(1_i64) { |value| value }
+      captured(1) { |value| value }
+      CRYSTAL
+    owned = rows.find { |row| row.subject == "::yielding" } || fail "Missing yielding call"
+    owned.list_of_signatures.join.should contain("[call-owned block]")
+    owned.copies_avoided.should eq(0)
+    captured = rows.find { |row| row.subject == "::captured" } || fail "Missing captured block"
+    captured.list_of_signatures.join.should contain("&-> Int32")
+  end
+
+  it "prints methods and fields by default and emits explicit unknown measurements in JSON" do
+    with_tempfile("default.cr") do |path|
+      File.write(path, METHODS_FOR_WORKLIST + "\nclass Sample\n @count : Int32 = 255\nend\nSample.new")
+      command = [crystal, "tool", "type-worklist", path, "--prelude", "empty"]
+      text = capture_result_within(command)
+      text.should be_success
+      text.output.should contain("::varied ")
+      text.output.should contain("Sample#@count ")
+      text.output.should contain("Int32, 8 -> 8 bytes, 16 -> 16 allocated | suggested UInt8")
+      result = capture_result_within(command + ["--format", "json", "--scope", "all"])
+      result.should be_success
+      rows = Array(WorklistRow).from_json(result.output)
+      rows.map(&.subject).should contain("::varied")
+      rows.each do |row|
+        row.instance_count.should be_nil
+        row.llvm_functions_avoided.should be_nil
+        row.code_bytes_avoided.should be_nil
+      end
+      result.output.should contain(%("instance_count":null))
+      result.output.should contain(%("llvm_functions_avoided":null))
+      result.output.should contain(%("code_bytes_avoided":null))
+    end
   end
 end

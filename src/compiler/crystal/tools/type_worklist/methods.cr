@@ -10,7 +10,6 @@ class Crystal::TypeWorklist
     list_of_methods = {} of MethodKey => Array(Copy)
     records.each do |id, call|
       source = call.source_def
-      next if call.arg_types.empty? && !call.named_args && source.return_type
       site = site_for(source.location)
       next unless site
       key = MethodKey.new(site, method_label(source))
@@ -25,11 +24,23 @@ class Crystal::TypeWorklist
 
   private def fully_restricted?(copy : Copy) : Bool
     source = copy.call.source_def
-    return false unless source.return_type
+    declared_result = source.return_type || return false
     return false if copy.call.named_args
-    source.args.size == copy.call.arg_types.size && source.args.each_with_index.all? do |argument, index|
-      argument.restriction.to_s == copy.call.arg_types[index].to_s
+    scope = source.owner.instance_type
+    receiver = copy.call.receiver.instance_type
+    result = scope.lookup_type?(declared_result, self_type: receiver, allow_typeof: false)
+    return false unless result && result.remove_alias == copy.target.type?
+    return false if result.abstract? || result.is_a?(UnionType)
+    return false unless source.args.size == copy.call.arg_types.size
+    source.args.each_with_index do |argument, index|
+      restriction = argument.restriction || return false
+      declared = scope.lookup_type?(restriction, self_type: receiver, allow_typeof: false)
+      return false unless declared && declared.remove_alias == copy.call.arg_types[index]
     end
+    true
+  rescue Crystal::CodeError
+    # A restriction that requires a free variable or typeof isn't proven exact.
+    false
   end
 
   private def method_label(source : Def) : String
@@ -118,7 +129,7 @@ class Crystal::TypeWorklist
       next 0_u8 unless type.is_a?(IntegerType)
       (type.bytes * 8 + (signed && type.unsigned? ? 1 : 0)).to_u8
     end
-    width = [8_u8, 16_u8, 32_u8, 64_u8, 128_u8].find { |size| size >= bits }
+    width = {8_u8, 16_u8, 32_u8, 64_u8, 128_u8}.find { |size| size >= bits }
     return unless width
     "#{signed ? "Int" : "UInt"}#{width}"
   end

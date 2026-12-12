@@ -1,3 +1,4 @@
+require "json"
 require "../semantic/strict_tool_recorder"
 require "./type_worklist/*"
 
@@ -56,7 +57,7 @@ module Crystal
     end
   end
 
-  # :nodoc:
+  # Ranks observed method specializations and candidate field narrowings.
   class TypeWorklist
     # The census stores the exact cache key. The strict tool hook additionally
     # supplies the typed definition, whose result type settles after inference.
@@ -87,10 +88,10 @@ module Crystal
       getter line : UInt32
       getter column : UInt32
       getter expansion_line : UInt32
-      getter typed_copies = 0_u32
-      getter receiver_count = 0_u32
-      property participating_copies = 0_u32
-      property copies_avoided = 0_u32
+      getter typed_copies : UInt32
+      getter receiver_count : UInt32
+      property participating_copies : UInt32 = 0_u32
+      property copies_avoided : UInt32 = 0_u32
       @[JSON::Field(key: "signatures")]
       getter list_of_signatures = [] of String
       @[JSON::Field(key: "suggested")]
@@ -100,9 +101,9 @@ module Crystal
       property narrowed_bytes : UInt64?
       property allocated_bytes : UInt64?
       property narrowed_allocated_bytes : UInt64?
-      property bytes_saved = 0_u64
+      property bytes_saved : UInt64 = 0_u64
       @[JSON::Field(emit_null: true)]
-      getter instance_count : UInt64?
+      property instance_count : UInt64?
       @[JSON::Field(emit_null: true)]
       getter llvm_functions_avoided : UInt32?
       @[JSON::Field(emit_null: true)]
@@ -134,21 +135,27 @@ module Crystal
     @list_of_entries = [] of Entry
 
     def initialize(@program : Program, @recorder : Recorder, @scope : String)
-      roots = @program.crystal_path.entries.map { |path| File.expand_path(path) }
+      roots = @program.crystal_path.entries.map { |path| File.expand_path(path).tr("\\", "/") }
       @std_root = roots.find { |path| File.file?(File.join(path, "prelude.cr")) }
-      @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current }
+      @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current.tr("\\", "/") }
     end
 
     def rank(top : UInt32) : Array(Entry)
       return [] of Entry if top == 0
-      return @list_of_entries.first(top) unless @list_of_entries.empty?
+      return ranked_prefix(top) unless @list_of_entries.empty?
       collect_methods
       collect_fields
       @list_of_entries.sort_by! do |entry|
         {UInt32::MAX - entry.copies_avoided, UInt64::MAX - entry.estimated_bytes_saved,
          entry.file, entry.line, entry.column, entry.expansion_line, entry.subject}
       end
-      @list_of_entries.first(top)
+      ranked_prefix(top)
+    end
+
+    private def ranked_prefix(top : UInt32) : Array(Entry)
+      # Array indices are Int32. Clip before crossing that API boundary.
+      return @list_of_entries.dup if top >= @list_of_entries.size
+      @list_of_entries.first(top.to_i32)
     end
 
     private def site_for(location : Location?) : Site?
@@ -159,12 +166,13 @@ module Crystal
       return unless filename.is_a?(String)
       path = filename.tr("\\", "/")
       root = @std_root
-      if root && (relative = filename.lchop?(File.join(root, ""))) && !relative.starts_with?("compiler/")
+      if root && (relative = path.lchop?("#{root}/")) && !relative.starts_with?("compiler/")
         scope = "std"
         path = "src/#{relative}"
       else
-        scope = path.includes?("/lib/") || @list_of_shard_roots.any? { |prefix| filename.starts_with?(File.join(prefix, "")) } ? "shards" : "app"
-        path = Crystal.relative_filename(filename)
+        shard = path.includes?("/lib/") || @list_of_shard_roots.any? { |prefix| path.starts_with?("#{prefix}/") }
+        scope = shard ? "shards" : "app"
+        path = Crystal.relative_filename(filename).tr("\\", "/")
       end
       return unless @scope == "all" || @scope == scope
       Site.new(scope, path, expanded.line_number.to_u32, expanded.column_number.to_u32, location.line_number.to_u32)

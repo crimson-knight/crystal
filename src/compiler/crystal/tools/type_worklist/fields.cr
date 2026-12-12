@@ -15,7 +15,7 @@ class Crystal::TypeWorklist
       end
     end
     list_of_classes.each do |owner|
-      owner.instance_vars.each do |label, field|
+      owner.instance_vars.each_value do |field|
         site = site_for(field.location)
         next unless site
         candidate = narrower_type(owner, field, list_of_constructors[owner]?)
@@ -31,9 +31,12 @@ class Crystal::TypeWorklist
     # observed write nor evidence that initialization happened.
     writes = field.dependencies.reject { |node| node.same?(field) }
     return if writes.empty?
-    current = field.type
+    current = field.type? || return
     if current.is_a?(UnionType) && current.includes_type?(@program.nil_type)
       unless owner.has_instance_var_initializer?(field.name)
+        # A descendant can replace initialize without calling super. Require
+        # a shared initializer before recommending this change on a base.
+        return unless owner.subclasses.empty?
         return unless constructors && !constructors.empty?
         return unless constructors.all? { |ctor| assigns_directly?(ctor.body, field.name) }
       end
@@ -61,12 +64,20 @@ class Crystal::TypeWorklist
   end
 
   private def assigns_directly?(node : ASTNode, label : String) : Bool
-    if node.is_a?(Expressions)
-      return node.expressions.any? { |child| assigns_directly?(child, label) }
+    # Only trust a straight-line prefix of simple assignments. A branch,
+    # block or early return (even in the RHS) may bypass a later write.
+    statements = node.is_a?(Expressions) ? node.expressions : [node]
+    statements.each do |statement|
+      return false unless statement.is_a?(Assign)
+      case statement.value
+      when Var, StringLiteral, SymbolLiteral, NumberLiteral, CharLiteral, BoolLiteral, NilLiteral
+        target = statement.target
+        return true if target.is_a?(InstanceVar) && target.name == label
+      else
+        return false
+      end
     end
-    return false unless node.is_a?(Assign)
-    target = node.target
-    target.is_a?(InstanceVar) && target.name == label
+    false
   end
 
   # A signed parameter has no bound just because one caller passed a small
