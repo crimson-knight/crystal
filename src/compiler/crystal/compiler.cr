@@ -4090,7 +4090,7 @@ module Crystal
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
-            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
+            list_of_partitions.each { |partition| partition.load(plan, hashes: !compiler.straight_through?) }
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
@@ -4106,7 +4106,7 @@ module Crystal
                 prepared = false
                 slots.receive
                 begin
-                  partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
+                  partition.load(plan, hashes: !compiler.straight_through?)
                   prepare_partition(partition)
                   prepared = true
                 rescue ex
@@ -4264,14 +4264,13 @@ module Crystal
         def initialize(@index : Int32, @object_name : String, @record_name : String)
         end
 
-        # Parses the partition's *bitcode*, which it disposes of, after
-        # taking its hash when the build *hashes* (a straight-through build
-        # keeps no record, so it needs no hash).
-        def load(bitcode : LLVM::MemoryBuffer, *, hashes : Bool) : Nil
+        # Materializes this partition directly from *plan* into a context of
+        # its own, recording the hash of its unoptimized bitcode when *hashes*
+        # is true (a straight-through build keeps no record, so it needs no
+        # hash).
+        def load(plan : LLVM::PartitionPlan, *, hashes : Bool) : Nil
+          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index, hashes: hashes)
           @read_seconds = (Time.instant - @started_at).total_seconds
-          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice) if hashes
-          context = @context = LLVM::Context.new
-          @llvm_mod = IslandModule.parse(bitcode, context)
         end
 
         def llvm_mod : LLVM::Module
