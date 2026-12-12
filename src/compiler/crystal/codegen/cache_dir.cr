@@ -70,6 +70,12 @@ module Crystal
       compute_dir
     end
 
+    # Checks the selected root, or each candidate before attempting to
+    # create it. A rejected candidate must stop discovery even on IO errors.
+    def dir(& : String ->) : String
+      compute_dir { |candidate| yield candidate }
+    end
+
     # Points the cache at a new, empty directory under the system's
     # temporary directory while the block runs, then deletes that directory
     # with everything in it and points the cache back. A build that keeps
@@ -91,8 +97,14 @@ module Crystal
     end
 
     private def compute_dir
-      dir = @dir
-      return dir if dir
+      compute_dir { }
+    end
+
+    private def compute_dir(& : String ->) : String
+      if dir = @dir
+        yield dir
+        return dir
+      end
 
       # Try to use one of these as a cache directory, in order
       candidates = {% begin %}
@@ -117,10 +129,13 @@ module Crystal
 
       # Return the first one for which we could create a directory
       candidates.each do |candidate|
-        Dir.mkdir_p(candidate)
+        yield candidate
+        begin
+          Dir.mkdir_p(candidate)
+        rescue File::Error
+          next
+        end
         return @dir = candidate
-      rescue File::Error
-        # Try next one
       end
 
       msg = String.build do |io|

@@ -126,10 +126,12 @@ module Crystal
       end
     end
 
-    FORMAT_VERSION          = 2
-    MANIFEST                = "manifest.json"
-    PORTABLE_PATHS_MARKER   = "portable_paths"
-    MAX_MANIFEST_BYTES      = 4_194_304
+    FORMAT_VERSION        = 2
+    MANIFEST              = "manifest.json"
+    PORTABLE_PATHS_MARKER = "portable_paths"
+    MAX_MANIFEST_BYTES    = 4_194_304
+    # Two SHA-256 strings per partition, even before names and JSON syntax.
+    MAX_PARTITION_COUNT     = MAX_MANIFEST_BYTES // 128
     MAX_FILE_BYTES          = 64 * 1024 * 1024
     MAX_BUNDLE_BYTES        = 512 * 1024 * 1024
     MODE_RELEASE_PARTITIONS = "release_partitions"
@@ -150,9 +152,13 @@ module Crystal
       @bc_flags_basename : String = "bc_flags.o3",
       @object_extension : String = ".o",
     )
-      if @mode == MODE_RELEASE_PARTITIONS && @partition_count < 2
-        raise Refusal.new("requires at least two release partitions")
-      end
+      PrebuiltCache.check_partition_count(@partition_count) if @mode == MODE_RELEASE_PARTITIONS
+    end
+
+    # Bounds the count before the compiler allocates any per-partition data.
+    def self.check_partition_count(count : Int32) : Nil
+      raise Refusal.new("requires at least two release partitions") if count < 2
+      raise Refusal.new("oversized manifest") if count > MAX_PARTITION_COUNT
     end
 
     # Resolves the existing parent of a future output through symlinks.
@@ -176,19 +182,48 @@ module Crystal
       path == root || path.starts_with?(root.ends_with?('/') ? root : "#{root}/")
     end
 
+    # The linker expands its output name. Companion cleanup and dsymutil
+    # also use the original spelling, including any symlink before "..".
+    private def self.each_output(output : String, & : String, String ->) : Nil
+      [output, File.expand_path(output)].uniq.each do |path|
+        yield path, "the build output"
+        {% if flag?(:darwin) %}
+          yield "#{path}.dwarf", "a DWARF companion"
+          yield "#{path}.dwarf.tmp", "a DWARF companion"
+        {% end %}
+      end
+    end
+
+    # A file operation can replace a symlink itself or follow its target.
+    private def self.overlaps_output?(path : String, root : String) : Bool
+      inside?(resolve_path(path), root) || inside?(resolve_path(File.dirname(path)), root)
+    end
+
     # Checks writable locations before the cache manager creates a directory
     # or prunes old caches. A normal fallback would write there too.
     def self.check_read_only_root(source : String, local : String?, output : String, export : String?) : Nil
       return unless Dir.exists?(source)
       root = File.realpath(source)
-      # CacheDir and the linker expand their paths. Export uses the path
-      # as supplied to the filesystem. Check both spellings of the output.
-      writable_cache = local ? File.expand_path(local) : nil
-      [writable_cache, output, File.expand_path(output), export].compact.each do |path|
-        destination = resolve_path(path)
-        if inside?(destination, root) || (path == writable_cache && inside?(root, destination))
+      if local
+        destination = resolve_path(File.expand_path(local))
+        if inside?(destination, root) || inside?(root, destination)
           raise Refusal.new("prebuilt cache overlaps a writable build path")
         end
+      end
+      each_output(output) do |path, _|
+        raise Refusal.new("prebuilt cache overlaps a writable build path") if overlaps_output?(path, root)
+      end
+      if export && overlaps_output?(export, root)
+        raise Refusal.new("prebuilt cache overlaps a writable build path")
+      end
+    end
+
+    # Keeps an export outside the cache tree that CacheDir can prune.
+    def self.check_export_root(destination : String, local : String) : Nil
+      target = resolve_path(destination)
+      cache = resolve_path(File.expand_path(local))
+      if inside?(target, cache) || inside?(cache, target)
+        raise Refusal.new("export destination overlaps the writable cache")
       end
     end
 
@@ -202,8 +237,14 @@ module Crystal
       parent = File.dirname(destination)
       raise Refusal.new("destination parent is not a directory: #{parent}") unless Dir.exists?(parent)
       target = resolve_path(destination)
-      if target == resolve_path(output) || target == resolve_path(File.expand_path(output))
-        raise Refusal.new("destination is the build output")
+      each_output(output) do |path, description|
+        reserved = resolve_path(path)
+        collision = target == reserved
+        {% if flag?(:darwin) || flag?(:win32) %}
+          # Future siblings may be aliases on a case-insensitive volume.
+          collision ||= target.downcase == reserved.downcase
+        {% end %}
+        raise Refusal.new("destination is #{description}") if collision
       end
     end
 
@@ -250,8 +291,6 @@ module Crystal
     end
 
     private def list_of_partition_stems : Array(String)
-      # Even two SHA-256 strings per partition exceed the manifest cap.
-      raise Refusal.new("oversized manifest") if @partition_count > MAX_MANIFEST_BYTES // 128
       Array.new(@partition_count) { |index| "_main.o3.p#{index}of#{@partition_count}" }
     end
 
@@ -345,7 +384,7 @@ module Crystal
     # Returns the manifest digest computed before publication. Raises Refusal
     # for stale, incomplete or oversized input.
     def export(source : String, destination : String, list_of_object_names : Array(String) = [] of String,
-               *, include_numbering : Bool = true) : String
+               *, include_numbering : Bool = true, ir_skip_salt : String? = nil) : String
       raise Refusal.new("destination already exists") if File.exists?(destination, follow_symlinks: false)
       bc_flags_path = File.join(source, @bc_flags_basename)
       PrebuiltCache.with_file(bc_flags_path) do |file, size|
@@ -375,7 +414,7 @@ module Crystal
         end
         encoded = Manifest.new(FORMAT_VERSION, @mode, @key, list_of_entries).to_json
         raise Refusal.new("oversized manifest") if encoded.bytesize > MAX_MANIFEST_BYTES
-        verify_staged_files(staging, filenames, stems, source)
+        verify_staged_files(staging, filenames, stems, source, ir_skip_salt)
         digest = Crystal::Digest::SHA256.hexdigest(encoded)
         File.write(File.join(staging, MANIFEST), encoded)
       end
@@ -492,6 +531,7 @@ module Crystal
       list_of_filenames : Array(String),
       list_of_stems : Array(String),
       exporting_from : String? = nil,
+      ir_skip_salt : String? = nil,
     ) : Nil
       if list_of_filenames.includes?(StableNumbering::FILENAME)
         StableNumbering.from_json(File.read(File.join(staging, StableNumbering::FILENAME)))
@@ -522,7 +562,7 @@ module Crystal
           )
         end
       when MODE_MULTI_MODULE
-        unless IrSkip::Manifest.load?(staging, nil)
+        unless IrSkip::Manifest.load?(staging, ir_skip_salt)
           raise Refusal.new("invalid ir_skip_manifest.bin")
         end
 

@@ -314,6 +314,15 @@ class Crystal::Command
   private def build(environment)
     config = create_compiler "build"
     export_directory = @export_prebuilt_cache
+    seed_directory = @prebuilt_cache || environment["CRYSTAL_PREBUILT_CACHE"]?.presence
+    if seed_directory || export_directory
+      # A normal fallback would allocate the same impossible roster.
+      compiler = config.compiler
+      if compiler.single_module? && compiler.release_partitions? && compiler.optimization_mode.o3? &&
+         compiler.release_units > PrebuiltCache::MAX_PARTITION_COUNT
+        raise CompilerError.new("can't prepare prebuilt cache: oversized manifest")
+      end
+    end
     if export_directory
       begin
         PrebuiltCache.check_export_destination(export_directory, config.output_filename)
@@ -329,13 +338,17 @@ class Crystal::Command
     end
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
-    if seed_directory = @prebuilt_cache || environment["CRYSTAL_PREBUILT_CACHE"]?.presence
+    if seed_directory || export_directory
       begin
-        PrebuiltCache.check_read_only_root(seed_directory, environment["CRYSTAL_CACHE_DIR"]?, config.output_filename, export_directory)
-        PrebuiltCache.check_read_only_root(seed_directory, CacheDir.instance.dir, config.output_filename, export_directory)
+        CacheDir.instance.dir do |candidate|
+          PrebuiltCache.check_read_only_root(seed_directory, candidate, config.output_filename, export_directory) if seed_directory
+          PrebuiltCache.check_export_root(export_directory, candidate) if export_directory
+        end
       rescue error : PrebuiltCache::Refusal | IO::Error
         raise CompilerError.new("unsafe prebuilt cache: #{error.message}")
       end
+    end
+    if seed_directory
       pin = @prebuilt_cache_sha256 || environment["CRYSTAL_PREBUILT_CACHE_SHA256"]?
       config.compiler.seed_prebuilt_cache(seed_directory, config.sources, pin)
     end

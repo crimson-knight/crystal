@@ -35,7 +35,9 @@ private MODEL_SOURCE = <<-CRYSTAL
 private LIST_OF_SOURCES = {
   "macros.cr" => <<-CRYSTAL,
     macro define_reader(name, value)
+      @[NoInline]
       def {{name}} : Int32
+        raise "raised inside generated answer" if ARGV[0]? == "macro"
         {{value}} &+ @base
       end
     end

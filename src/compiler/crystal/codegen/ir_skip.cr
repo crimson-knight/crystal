@@ -223,7 +223,9 @@ module Crystal
 
       # Writes the manifest in one rename, so a stopped build leaves the old
       # one or the new one.
-      def save(cache_dir : String) : Nil
+      # Returns whether this session replaced the file. An export needs
+      # proof that the on-disk data belongs to this build.
+      def save(cache_dir : String) : Bool
         path = File.join(cache_dir, FILENAME)
         pending_path = "#{path}.#{Process.pid}.tmp"
         File.open(pending_path, "w") do |file|
@@ -239,8 +241,10 @@ module Crystal
           end
         end
         File.rename(pending_path, path)
+        true
       rescue IO::Error
         pending_path.try { |pending| File.delete?(pending) }
+        false
       end
 
       private def write_unit(io : IO, unit : RecordedUnit) : Nil

@@ -563,6 +563,7 @@ module Crystal
     property prebuilt_export_directory : String?
     @portable_paths = false
     @seeded_prebuilt_cache = false
+    @export_ir_skip_salt : String?
     @export_key : PrebuiltCache::Key?
 
     # Cached incremental data for the current compilation, loaded once.
@@ -1145,6 +1146,9 @@ module Crystal
         end
       end
       ir_skip_session = ir_skip_session_for(program, output_dir, is_single_module, stable_numbering, sources)
+      if @prebuilt_export_directory && !single_module? && !ir_skip_session
+        raise CompilerError.new("can't export prebuilt cache: multi-module prebuilt cache requires IR skipping")
+      end
       program.ir_skip = ir_skip_session
       @last_ir_skip_stats = ir_skip_session.try(&.stats)
 
@@ -1953,6 +1957,7 @@ module Crystal
 
     private def configure_portable_cache_paths(program : Program, sources : Array(Source)) : Nil
       @portable_paths = false
+      @export_ir_skip_salt = nil
       if directory = @prebuilt_export_directory
         if File.exists?(directory, follow_symlinks: false)
           raise CompilerError.new("can't export prebuilt cache: destination already exists")
@@ -1991,6 +1996,9 @@ module Crystal
       end
       partitioned_release = single_module? && release_partitions_for?(release_units)
       incremental_multi_module = !single_module? && incremental?
+      if incremental_multi_module && !supports_ir_skip?
+        raise PrebuiltCache::Refusal.new("multi-module prebuilt cache requires IR skipping")
+      end
       unless partitioned_release || incremental_multi_module
         raise PrebuiltCache::Refusal.new("requires a partitioned release build or an incremental multi-module build")
       end
@@ -2047,7 +2055,10 @@ module Crystal
     private def export_prebuilt_cache(directory : String, local : String, list_of_object_names : Array(String)) : Nil
       cache = prebuilt_cache(ENV)
       raise PrebuiltCache::Refusal.new("build inputs changed during export") unless cache.key == @export_key
-      digest = cache.export(local, directory, list_of_object_names, include_numbering: incremental?)
+      if cache.mode == PrebuiltCache::MODE_MULTI_MODULE && !@export_ir_skip_salt
+        raise PrebuiltCache::Refusal.new("missing current IR skip manifest")
+      end
+      digest = cache.export(local, directory, list_of_object_names, include_numbering: incremental?, ir_skip_salt: @export_ir_skip_salt)
       File.write(File.join(local, PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n") if incremental?
       stderr.puts "Prebuilt cache: exported manifest SHA256 #{digest}"
     rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
@@ -2384,15 +2395,18 @@ module Crystal
       end
     end
 
+    private def supports_ir_skip? : Bool
+      # Without a hash of the bitcode there is nothing to carry over.
+      ir_skip? && !BitcodeHash.of_part(Bytes.empty).nil?
+    end
+
     # The session of an incremental build that may skip IR generation for
     # the modules whose inputs did not change (see `IrSkip`), or `nil` for
     # a build that generates everything and keeps no keys.
     # See `#ir_skip?` and `#ir_skip_verify?`.
     private def ir_skip_session_for(program, output_dir, is_single_module, stable_numbering, sources) : IrSkip::Session?
       return nil unless stable_numbering && !is_single_module
-      return nil unless ir_skip?
-      # Without a hash of the bitcode there is nothing to carry over.
-      return nil unless BitcodeHash.of_part(Bytes.empty)
+      return nil unless supports_ir_skip?
 
       # Verifying patched objects generates every module, as IR skip
       # verification does.
@@ -2618,7 +2632,11 @@ module Crystal
         manifest.units_by_name[info.name] = IrSkip::RecordedUnit.new(info.name, info.list_of_recorded_funs,
           list_of_part_hashes, info.list_of_part_fun_counts, info.generated_instruction_count, info.late_generated?)
       end
-      manifest.save(output_dir)
+      if manifest.save(output_dir)
+        @export_ir_skip_salt = session.salt if @prebuilt_export_directory
+      elsif @prebuilt_export_directory
+        raise CompilerError.new("can't export prebuilt cache: failed to write current IR skip manifest")
+      end
 
       if report_filename = ENV["CRYSTAL_IR_SKIP_REPORT"]?.presence
         File.write(report_filename, stats.to_pretty_json)

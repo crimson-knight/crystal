@@ -105,6 +105,29 @@ describe Crystal::PrebuiltCache do
     end
   end
 
+  describe ".check_partition_count" do
+    it "accepts a partition pair" do
+      Crystal::PrebuiltCache.check_partition_count(2).should be_nil
+    end
+
+    context "at the boundary of the digest budget" do
+      it "admits the last count before roster encoding" do
+        Crystal::PrebuiltCache.check_partition_count(32_768).should be_nil
+      end
+    end
+
+    context "just past the boundary of the digest budget" do
+      it "rejects underflow and overflow before allocation" do
+        expect_raises(Crystal::PrebuiltCache::Refusal, "at least two release partitions") do
+          Crystal::PrebuiltCache.check_partition_count(1)
+        end
+        expect_raises(Crystal::PrebuiltCache::Refusal, "oversized manifest") do
+          Crystal::PrebuiltCache.check_partition_count(32_769)
+        end
+      end
+    end
+  end
+
   describe ".check_size" do
     it "accepts a nonempty file within the remaining budget" do
       Crystal::PrebuiltCache.check_size("a", 1_i64, 2_i64).should be_nil
@@ -190,6 +213,34 @@ describe Crystal::PrebuiltCache do
           end
         end
       {% end %}
+    end
+  end
+
+  describe ".check_export_root" do
+    it "admits a separate export tree" do
+      with_tempdir { Crystal::PrebuiltCache.check_export_root("bundle", "cache").should be_nil }
+    end
+
+    context "at the boundary of the writable cache" do
+      it "allows a sibling with a shared prefix" do
+        with_tempdir { Crystal::PrebuiltCache.check_export_root("cache-bundle", "cache").should be_nil }
+      end
+    end
+
+    context "just past the boundary of the writable cache" do
+      it "refuses identical and nested names before either directory exists" do
+        with_tempdir do
+          {"cache", "cache/bundle", "cache/new/bundle"}.each do |path|
+            expect_raises(Crystal::PrebuiltCache::Refusal, "export destination overlaps") do
+              Crystal::PrebuiltCache.check_export_root(path, "cache")
+            end
+          end
+          expect_raises(Crystal::PrebuiltCache::Refusal, "export destination overlaps") do
+            Crystal::PrebuiltCache.check_export_root("cache", "cache/nested")
+          end
+          File.exists?("cache").should be_false
+        end
+      end
     end
   end
 
@@ -313,6 +364,18 @@ describe Crystal::PrebuiltCache do
   end
 
   describe "#export" do
+    it "requires the current session salt when the compiler supplies it" do
+      with_multi_module_prebuilt_cache do |cache|
+        expect_raises(Crystal::PrebuiltCache::Refusal, "invalid ir_skip_manifest.bin") do
+          cache.export("local", "fresh", ["Framework.o3.o"], ir_skip_salt: "different-session")
+        end
+        File.exists?("fresh").should be_false
+        Dir.glob(".prebuilt-*").should be_empty
+        pin = cache.export("local", "fresh", ["Framework.o3.o"], ir_skip_salt: "salt-value")
+        cache.seed("fresh", "recipient", pin).should eq(1)
+      end
+    end
+
     context "at the boundary of a flat filename" do
       it "round trips a module whose hash filename is exactly 255 bytes" do
         with_multi_module_prebuilt_cache do |cache|
@@ -771,6 +834,37 @@ describe Crystal::PrebuiltCache::Key do
 end
 
 describe Crystal::IrSkip::Manifest do
+  describe "#save" do
+    it "confirms replacement of an existing manifest" do
+      with_multi_module_prebuilt_cache do
+        Crystal::IrSkip::Manifest.new("current").save("local").should be_true
+        Crystal::IrSkip::Manifest.load?("local", "current").should_not be_nil
+        Crystal::IrSkip::Manifest.load?("local", "salt-value").should be_nil
+      end
+    end
+
+    context "at the boundary of publication" do
+      it "creates the first manifest in an empty directory" do
+        with_tempdir do
+          Crystal::IrSkip::Manifest.new("first").save(".").should be_true
+          Crystal::IrSkip::Manifest.load?(".", "first").should_not be_nil
+        end
+      end
+    end
+
+    context "just past the boundary of publication" do
+      it "reports a missing parent or a failed rename and cleans up" do
+        with_tempdir do
+          manifest = Crystal::IrSkip::Manifest.new("first")
+          manifest.save("missing").should be_false
+          Dir.mkdir(Crystal::IrSkip::FILENAME)
+          manifest.save(".").should be_false
+          Dir.children(".").should eq([Crystal::IrSkip::FILENAME])
+        end
+      end
+    end
+  end
+
   describe ".load?" do
     it "reads the recorded salt" do
       with_multi_module_prebuilt_cache do |cache|
