@@ -18,6 +18,8 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #if LLVM_VERSION_MAJOR >= 17
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/TargetParser/Triple.h>
 #else
@@ -1515,10 +1517,33 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
     });
   LLVMExtRecordPromotions(module, list_of_promotions);
 
+  // With LLVM 20 on Linux AArch64, different enclosing programs can
+  // leave different bitcode for byte-identical printed IR. Give only the
+  // isolated units a context populated from their own live IR. The exact
+  // resulting buffer goes to both the cache key and the optimizer.
+  std::unique_ptr<LLVMContext> isolated_context;
+  std::unique_ptr<Module> isolated;
+  if (index >= plan.regular_parts) {
+    const Triple target(module.getTargetTriple());
+    if (target.isOSLinux() && target.isAArch64()) {
+      std::string ir;
+      raw_string_ostream stream(ir);
+      module.print(stream, nullptr);
+      stream.flush();
+      SMDiagnostic diagnostic;
+      isolated_context = std::make_unique<LLVMContext>();
+      isolated = parseAssemblyString(ir, diagnostic, *isolated_context);
+      if (!isolated)
+        return fail(createStringError(inconvertibleErrorCode(),
+                                      "could not read isolated standard library IR: %s",
+                                      diagnostic.getMessage().str().c_str()));
+    }
+  }
+
   SmallString<0> bitcode;
   {
     BitcodeWriter writer(bitcode);
-    writer.writeModule(module);
+    writer.writeModule(isolated ? *isolated : module);
     writer.writeSymtab();
     writer.writeStrtab();
   }

@@ -4742,7 +4742,6 @@ module Crystal
           return unless plan = compiler.std_plan
           return if @index < part_count - 2
           label = PrebuiltStd::UNITS[@index - (part_count - 2)]
-          llvm_mod.print_to_file("#{@object_name}.input.ll") if compiler.dump_ll?
           @std_entry = plan.seed(label, @bitcode_hash, @object_name, @record_name, compiler.stderr)
         end
 

@@ -17,7 +17,7 @@ private def std_build(root : String, label : String, source : String, options : 
   directory = File.join(root, label == "clean" ? "cached" : label)
   Dir.mkdir_p(directory)
   File.write(File.join(directory, "app.cr"), source)
-  capture_result_within([crystal, "build", "--ll", "app.cr", "--release", "--release-units", units.to_s,
+  capture_result_within([crystal, "build", "app.cr", "--release", "--release-units", units.to_s,
                          "--threads", "2", "--release-partition-workers", "2", "--stats", "--no-color", "-o", "program"] + options,
     chdir: directory, env: {"CRYSTAL_CACHE_DIR" => File.join(root, label, "cache"),
                             "CRYSTAL_PATH"      => "lib:#{File.expand_path("../../src", __DIR__)}"})
@@ -96,10 +96,7 @@ describe "crystal build --prebuilt-std" do
       wider = "require \"http/server\"\n" + program + "puts HTTP::Server.name\n"
       larger = std_build(root, "wider", wider, options)
       larger.status.success?.should be_true, larger.error
-      original = Dir.glob(File.join(root, "publisher", "cache", "*-app.cr", "*.p2of4.o.input.ll")).first
-      recipient = Dir.glob(File.join(root, "wider", "cache", "*-app.cr", "*.p2of4.o.input.ll")).first
-      delta = capture_result_within(["diff", "-U1", original, recipient])
-      larger.error.should contain("prebuilt std: kept utf8"), larger.error + delta.output
+      larger.error.should contain("prebuilt std: kept utf8")
       expect_std_program(root, "wider")
 
       {"missing" => ["--prebuilt-std", bundle], "wrong" => ["--prebuilt-std", bundle, "--prebuilt-std-sha256", "0" * 64]}.each do |label, flags|
