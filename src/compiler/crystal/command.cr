@@ -127,7 +127,7 @@ class Crystal::Command
         InferReuse::Client.run(options.dup)
       end
       options.shift
-      build
+      build(ENV)
       report_warnings
       exit 1 if warnings_fail_on_exit?
     when "play".starts_with?(command)
@@ -311,7 +311,7 @@ class Crystal::Command
     Init.run(options)
   end
 
-  private def build
+  private def build(environment)
     config = create_compiler "build"
     export_directory = @export_prebuilt_cache
     if export_directory
@@ -329,14 +329,14 @@ class Crystal::Command
     end
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
-    if seed_directory = @prebuilt_cache || ENV["CRYSTAL_PREBUILT_CACHE"]?.presence
+    if seed_directory = @prebuilt_cache || environment["CRYSTAL_PREBUILT_CACHE"]?.presence
       begin
-        PrebuiltCache.check_read_only_root(seed_directory, ENV["CRYSTAL_CACHE_DIR"]?, config.output_filename, export_directory)
+        PrebuiltCache.check_read_only_root(seed_directory, environment["CRYSTAL_CACHE_DIR"]?, config.output_filename, export_directory)
         PrebuiltCache.check_read_only_root(seed_directory, CacheDir.instance.dir, config.output_filename, export_directory)
       rescue error : PrebuiltCache::Refusal | IO::Error
         raise CompilerError.new("unsafe prebuilt cache: #{error.message}")
       end
-      pin = @prebuilt_cache_sha256 || ENV["CRYSTAL_PREBUILT_CACHE_SHA256"]?
+      pin = @prebuilt_cache_sha256 || environment["CRYSTAL_PREBUILT_CACHE_SHA256"]?
       config.compiler.seed_prebuilt_cache(seed_directory, config.sources, pin)
     end
     config.compile

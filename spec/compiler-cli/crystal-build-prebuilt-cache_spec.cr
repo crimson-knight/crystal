@@ -85,261 +85,304 @@ private def write_scaffold_fixture(directory : String, *, app_entry : String, gr
 end
 
 describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
-  it "exports a multi-module -O3 prebuilt cache without .bc files and reuses framework modules in a second app directory" do
-    with_tempfile("prebuilt-cli-mm") do |work_dir|
-      app_one = File.join(work_dir, "scaffold_seed_alpha")
-      app_two = File.join(work_dir, "customer_app_beta")
-      cache_one = File.join(work_dir, "cache_one")
-      cache_two = File.join(work_dir, "cache_two")
-      bundle = File.join(work_dir, "prebuilt_bundle")
-
-      write_scaffold_fixture(app_one, app_entry: "seed_app.cr", greeting: "/seed")
-      write_scaffold_fixture(app_two, app_entry: "customer_app.cr", greeting: "/articles", extra_type: true)
-
-      export_result = capture_result_within(
-        [crystal, "build", "src/seed_app.cr", "-o", "bin_seed", "-O3", "-Drelease", "--incremental", "--export-prebuilt-cache", bundle],
-        env: {"CRYSTAL_CACHE_DIR" => cache_one},
-        chdir: app_one
-      )
-      export_result.status.success?.should be_true
-      File.file?(File.join(bundle, "manifest.json")).should be_true
-      Dir.children(bundle).any?(&.ends_with?(".bc")).should be_false
-
-      pin = scaffold_pin(bundle)
-      export_result.error.should contain("exported manifest SHA256 #{pin}")
-      before = scaffold_snapshot(bundle)
-      Dir.each_child(bundle) { |file| File.chmod(File.join(bundle, file), 0o444) }
-      File.chmod(bundle, 0o555)
-      begin
-        seeded_result = capture_result_within(
-          [crystal, "build", "src/customer_app.cr", "-o", "bin_customer", "-O3", "-Drelease", "--incremental", "--stats"],
-          env: {"CRYSTAL_CACHE_DIR" => cache_two, "CRYSTAL_PREBUILT_CACHE" => bundle, "CRYSTAL_PREBUILT_CACHE_SHA256" => pin},
-          chdir: app_two
-        )
-        seeded_result.status.success?.should be_true
-        seeded_result.error.should contain("Prebuilt cache: verified and seeded")
-        expect_framework_reuse(seeded_result.output, bundle, cache_two)
-        scaffold_snapshot(bundle).should eq(before)
-      ensure
-        File.chmod(bundle, 0o755)
-        Dir.each_child(bundle) { |file| File.chmod(File.join(bundle, file), 0o644) }
+  describe "#run" do
+    it "exports only the current link after an ordinary build with unchanged inputs and output" do
+      with_tempfile("prebuilt-transition") do |root|
+        app = File.join(root, "app")
+        cache = File.join(root, "cache")
+        bundle = File.join(root, "bundle")
+        write_scaffold_fixture(app, app_entry: "app.cr", greeting: "first", extra_type: true)
+        args = [crystal, "build", "src/app.cr", "-o", "app", "--incremental"]
+        env = {"CRYSTAL_CACHE_DIR" => cache}
+        capture_result_within(args + ["-O1"], env: env, chdir: app).status.success?.should be_true
+        Dir.glob("#{cache}/*/E-xtraR-esource.o1.o").should_not be_empty
+        write_scaffold_fixture(app, app_entry: "app.cr", greeting: "last")
+        capture_result_within(args, env: env, chdir: app).status.success?.should be_true
+        Dir.glob("#{cache}/*/portable_paths").should be_empty
+        failed = capture_result_within(args + ["--export-prebuilt-cache", app], env: env, chdir: app)
+        failed.status.success?.should be_false
+        failed.error.should contain("destination already exists")
+        Dir.glob("#{cache}/*/portable_paths").should be_empty
+        result = capture_result_within(args + ["--export-prebuilt-cache", bundle], env: env, chdir: app)
+        result.status.success?.should be_true
+        Dir.glob("#{bundle}/*o1.*").should be_empty
+        Dir.glob("#{bundle}/*xtraR-esource*").should be_empty
+        File.read(File.join(bundle, "ir_skip_manifest.bin")).should contain("|portable_paths=true")
+        Dir.glob("#{cache}/*/portable_paths").size.should eq(1)
+        capture_result_within([File.join(app, "app")], chdir: app).output.strip.should eq("[framework:last:4]")
       end
-
-      run_customer = capture_result_within([File.join(app_two, "bin_customer")], chdir: app_two)
-      run_customer.status.success?.should be_true
-      run_customer.output.strip.should eq("[framework:/articles:9] [framework:item:4]")
-
-      # Follow-up incremental edit in app_two without passing --prebuilt-cache again
-      edited_path = File.join(app_two, "src", "customer_app.cr")
-      File.write(edited_path, File.read(edited_path).sub("/articles", "/updated"))
-      rebuild_result = capture_result_within(
-        [crystal, "build", "src/customer_app.cr", "-o", "bin_customer", "-O3", "-Drelease", "--incremental", "--stats"],
-        env: {"CRYSTAL_CACHE_DIR" => cache_two},
-        chdir: app_two
-      )
-      rebuild_result.status.success?.should be_true
-      expect_framework_reuse(rebuild_result.output, bundle, cache_two)
-      rebuild_result.error.should_not contain("Prebuilt cache:")
-      run_rebuilt = capture_result_within([File.join(app_two, "bin_customer")], chdir: app_two)
-      run_rebuilt.output.strip.should eq("[framework:/updated:8] [framework:item:4]")
     end
-  end
 
-  it "fails closed and rebuilds cleanly from source on a 1-byte tampered cache object or a mismatched shard.lock or flag" do
-    with_tempfile("prebuilt-cli-fail-closed") do |work_dir|
-      app_one = File.join(work_dir, "seed_dir")
-      cache_one = File.join(work_dir, "cache_one")
-      bundle = File.join(work_dir, "bundle")
-
-      write_scaffold_fixture(app_one, app_entry: "seed.cr", greeting: "/hello")
-      export_result = capture_result_within(
-        [crystal, "build", "src/seed.cr", "-o", "bin_seed", "--release", "--no-debug", "--release-units", "2", "--incremental", "--export-prebuilt-cache", bundle],
-        env: {"CRYSTAL_CACHE_DIR" => cache_one},
-        chdir: app_one
-      )
-      export_result.status.success?.should be_true
-
-      pin = scaffold_pin(bundle)
-      # 1. Matching key and hashes in another directory succeeds and seeds partitions
-      app_ok = File.join(work_dir, "app_matching")
-      write_scaffold_fixture(app_ok, app_entry: "seed.cr", greeting: "/hello")
-      ok_result = capture_result_within(
-        [crystal, "build", "src/seed.cr", "-o", "bin_ok", "--stats", "--release", "--no-debug", "--release-units", "2", "--incremental", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
-        env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_ok"), "CRYSTAL_PREBUILT_CACHE" => "wrong", "CRYSTAL_PREBUILT_CACHE_SHA256" => "wrong"},
-        chdir: app_ok
-      )
-      ok_result.status.success?.should be_true
-      ok_result.error.should contain("Prebuilt cache: verified and seeded 2 partitions")
-      capture_result_within([File.join(app_ok, "bin_ok")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
-
-      ok_result.output.should contain("2/2 release partitions")
-      # Link the identical program at the same paths after moving its entire
-      # cache aside. This avoids Mach-O path and code-signature differences.
-      cached_exe = scaffold_sha(File.join(app_ok, "bin_ok"))
-      cache_ok = File.join(work_dir, "cache_ok")
-      saved = File.join(work_dir, "saved")
-      File.rename(cache_ok, saved)
-      clean_result = capture_result_within(
-        [crystal, "build", "src/seed.cr", "-o", "bin_ok", "--stats", "--release", "--no-debug", "--release-units", "2", "--incremental"],
-        env: {"CRYSTAL_CACHE_DIR" => cache_ok}, chdir: app_ok)
-      clean_result.status.success?.should be_true
-      clean_result.output.should contain("0/2 release partitions")
-      clean_result.error.should_not contain("Prebuilt cache:")
-      objects = Dir.glob("#{cache_ok}/*/_main.o3.p*of2.o")
-      objects.size.should eq(2)
-      objects.each { |path| scaffold_sha(path).should eq(scaffold_sha(path.sub(cache_ok, saved))) }
-      scaffold_sha(File.join(app_ok, "bin_ok")).should eq(cached_exe)
-
-      # 2. Mismatched shard.lock fails closed and rebuilds from source
-      app_lock_mismatch = File.join(work_dir, "app_lock_mismatch")
-      write_scaffold_fixture(app_lock_mismatch, app_entry: "mismatch.cr", greeting: "/lock-changed", shard_lock_content: "version: 2.0\nshards:\n  framework:\n    version: 1.0.1\n")
-      lock_result = capture_result_within(
-        [crystal, "build", "src/mismatch.cr", "-o", "bin_lock", "--release", "--no-debug", "--release-units", "2", "--incremental", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
-        env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_lock")},
-        chdir: app_lock_mismatch
-      )
-      lock_result.status.success?.should be_true
-      lock_result.error.should contain("Prebuilt cache: shard.lock mismatch. Continuing with normal compilation.")
-      capture_result_within([File.join(app_lock_mismatch, "bin_lock")], chdir: app_lock_mismatch).output.strip.should eq("[framework:/lock-changed:13]")
-
-      # 3. Mismatched compiler flags (-Dextra_flag) fails closed and rebuilds from source
-      flag_result = capture_result_within(
-        [crystal, "build", "src/seed.cr", "-o", "bin_flag", "--release", "--no-debug", "--release-units", "2", "--incremental", "-Dextra_flag", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
-        env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_flag")},
-        chdir: app_ok
-      )
-      flag_result.status.success?.should be_true
-      flag_result.error.should contain("Prebuilt cache: flags mismatch. Continuing with normal compilation.")
-      capture_result_within([File.join(app_ok, "bin_flag")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
-
-      # Change one field at a time and pin the altered manifest to exercise
-      # compatibility independently of the publisher check.
-      manifest_path = File.join(bundle, "manifest.json")
-      original = File.read(manifest_path)
-      trials = [
-        {"compiler_commit", "0" * 40, "compiler commit mismatch"},
-        {"compiler_sha256", "0" * 64, "compiler SHA256 mismatch"},
-        {"llvm_version", "0.0.0", "LLVM version mismatch"},
-        {"pin", "", "expected a trusted manifest SHA256"},
-        {"pin", "f" * 64, "manifest SHA256 mismatch"},
-        {"missing", "", "cache roster mismatch"},
-      ]
-      {% unless flag?(:darwin) %}
-        trials << {"target_triple", "aarch64-apple-macosx14.0.0", "target triple mismatch"}
-      {% end %}
-      {% unless flag?(:linux) && flag?(:aarch64) %}
-        trials << {"target_triple", "aarch64-unknown-linux-gnu", "target triple mismatch"}
-      {% end %}
-      {% unless flag?(:linux) && flag?(:x86_64) %}
-        trials << {"target_triple", "x86_64-unknown-linux-gnu", "target triple mismatch"}
-      {% end %}
-      trials.each_with_index do |(field, replacement, reason), index|
-        path = File.join(bundle, "_main.o3.p0of2.o")
-        missing = field == "missing"
-        File.rename(path, "#{work_dir}/missing.o") if missing
-        begin
-          File.write(manifest_path, original.sub(/"#{field}":"[^"]*"/, %("#{field}":"#{replacement}")))
-          expected = field == "pin" ? replacement : scaffold_pin(bundle)
-          local_cache = File.join(work_dir, "refusal_#{index}")
-          args = [crystal, "build", "src/seed.cr", "-o", "fallback", "--release", "--no-debug", "--release-units", "2", "--incremental", "--stats", "--prebuilt-cache", bundle]
-          args.concat(["--prebuilt-cache-sha256", expected]) unless expected.empty?
-          result = capture_result_within(args, env: {"CRYSTAL_CACHE_DIR" => local_cache, "CRYSTAL_PREBUILT_CACHE_SHA256" => nil}, chdir: app_ok)
+    context "at the boundary for export inputs" do
+      it "exports against a single-byte lockfile" do
+        with_tempfile("prebuilt-minimum-lock") do |root|
+          write_scaffold_fixture(root, app_entry: "main.cr", greeting: "lock", shard_lock_content: "x")
+          bundle = File.join(root, "bundle")
+          result = capture_result_within(
+            [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--export-prebuilt-cache", bundle],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
           result.status.success?.should be_true
-          result.error.should contain("Prebuilt cache: #{reason}. Continuing with normal compilation.")
-          result.error.should_not contain("verified and seeded")
-          result.output.should contain("0/2 release partitions")
-          Dir.glob("#{local_cache}/*/portable_paths").should be_empty
-          capture_result_within([File.join(app_ok, "fallback")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
-        ensure
-          File.rename("#{work_dir}/missing.o", path) if missing
-          File.write(manifest_path, original)
+          result.error.should contain("exported manifest SHA256 #{scaffold_pin(bundle)}")
+          capture_result_within([File.join(root, "out")], chdir: root).output.strip.should eq("[framework:lock:4]")
+        end
+      end
+    end
+
+    context "just past the boundary for export inputs" do
+      it "refuses an unusable export destination before compiling or writing the executable" do
+        with_tempfile("prebuilt-export-destination") do |root|
+          app = File.join(root, "app")
+          write_scaffold_fixture(app, app_entry: "app.cr", greeting: "early")
+          trials = {
+            File.join(root, "missing", "bundle") => "destination parent is not a directory",
+            ""                                   => "empty destination",
+            "bin_app"                            => "destination is the build output",
+          }
+          trials.each do |destination, reason|
+            result = capture_result_within(
+              [crystal, "build", "src/app.cr", "-o", "bin_app", "--incremental", "--export-prebuilt-cache", destination],
+              env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: app)
+            result.status.success?.should be_false
+            result.error.should contain("can't export prebuilt cache: #{reason}")
+            File.exists?(File.join(app, "bin_app")).should be_false
+            Dir.children(app).sort.should eq(%w(lib shard.lock src))
+            Dir.exists?(File.join(root, "missing")).should be_false
+          end
         end
       end
 
-      # 4. One-byte tampered cached .o file fails closed and rebuilds from source
-      object_file = File.join(bundle, "_main.o3.p0of2.o")
-      bytes = File.read(object_file).to_slice.dup
-      bytes[0] = bytes[0] ^ 0xff_u8
-      File.open(object_file, "wb") { |file| file.write(bytes) }
-
-      tampered_cache_dir = File.join(work_dir, "cache_tampered")
-      tampered_result = capture_result_within(
-        [crystal, "build", "src/seed.cr", "-o", "bin_tampered", "--release", "--no-debug", "--release-units", "2", "--incremental", "--stats", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
-        env: {"CRYSTAL_CACHE_DIR" => tampered_cache_dir},
-        chdir: app_ok
-      )
-      tampered_result.status.success?.should be_true
-      tampered_result.error.should contain("Prebuilt cache: SHA256 mismatch for _main.o3.p0of2.o. Continuing with normal compilation.")
-      tampered_result.output.should contain("0/2 release partitions")
-      capture_result_within([File.join(app_ok, "bin_tampered")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
-    end
-  end
-
-  it "keeps both partitions on a matching plain release with debug lines across roots" do
-    with_tempfile("prebuilt-plain-release") do |root|
-      donor = File.join(root, "donor")
-      recipient = File.join(root, "recipient")
-      bundle = File.join(root, "release")
-      {donor, recipient}.each { |app| write_scaffold_fixture(app, app_entry: "app.cr", greeting: "stock") }
-      args = [crystal, "build", "src/app.cr", "-o", "app", "--release", "--release-units", "2", "--stats"]
-      export = capture_result_within(args + ["--export-prebuilt-cache", bundle],
-        env: {"CRYSTAL_CACHE_DIR" => File.join(root, "export-cache")}, chdir: donor)
-      export.status.success?.should be_true
-      seeded = capture_result_within(args + ["--prebuilt-cache", bundle, "--prebuilt-cache-sha256", scaffold_pin(bundle)],
-        env: {"CRYSTAL_CACHE_DIR" => File.join(root, "import-cache")}, chdir: recipient)
-      seeded.status.success?.should be_true
-      seeded.error.should contain("verified and seeded 2 partitions")
-      seeded.output.should contain("2/2 release partitions")
-      capture_result_within([File.join(recipient, "app")], chdir: recipient).output.strip.should eq("[framework:stock:5]")
-    end
-  end
-
-  it "refuses an unusable export destination before compiling or writing the executable" do
-    with_tempfile("prebuilt-export-destination") do |root|
-      app = File.join(root, "app")
-      write_scaffold_fixture(app, app_entry: "app.cr", greeting: "early")
-      trials = {
-        File.join(root, "missing", "bundle") => "destination parent is not a directory",
-        ""                                   => "empty destination",
-        "bin_app"                            => "destination is the build output",
-      }
-      trials.each do |destination, reason|
-        result = capture_result_within(
-          [crystal, "build", "src/app.cr", "-o", "bin_app", "--incremental", "--export-prebuilt-cache", destination],
-          env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: app)
-        result.status.success?.should be_false
-        result.error.should contain("can't export prebuilt cache: #{reason}")
-        File.exists?(File.join(app, "bin_app")).should be_false
-        Dir.children(app).sort.should eq(%w(lib shard.lock src))
-        Dir.exists?(File.join(root, "missing")).should be_false
+      it "refuses a missing or empty lock before export" do
+        with_tempfile("prebuilt-lock") do |root|
+          write_scaffold_fixture(root, app_entry: "main.cr", greeting: "lock", shard_lock_content: "")
+          lock = File.join(root, "shard.lock")
+          {true, false}.each do |present|
+            File.delete(lock) unless present
+            result = capture_result_within(
+              [crystal, "build", "src/main.cr", "-o", "out", "--incremental", "--export-prebuilt-cache", "bundle"],
+              env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
+            result.status.success?.should be_false
+            result.error.should contain("missing or empty shard.lock")
+            File.exists?(File.join(root, "out")).should be_false
+            File.exists?(File.join(root, "bundle")).should be_false
+            Dir.glob("#{root}/cache/*/portable_paths").should be_empty
+          end
+        end
       end
     end
   end
 
-  it "exports only the current link after an ordinary build with unchanged inputs and output" do
-    with_tempfile("prebuilt-transition") do |root|
-      app = File.join(root, "app")
-      cache = File.join(root, "cache")
-      bundle = File.join(root, "bundle")
-      write_scaffold_fixture(app, app_entry: "app.cr", greeting: "first", extra_type: true)
-      args = [crystal, "build", "src/app.cr", "-o", "app", "--incremental"]
-      env = {"CRYSTAL_CACHE_DIR" => cache}
-      capture_result_within(args + ["-O1"], env: env, chdir: app).status.success?.should be_true
-      Dir.glob("#{cache}/*/E-xtraR-esource.o1.o").should_not be_empty
-      write_scaffold_fixture(app, app_entry: "app.cr", greeting: "last")
-      capture_result_within(args, env: env, chdir: app).status.success?.should be_true
-      Dir.glob("#{cache}/*/portable_paths").should be_empty
-      failed = capture_result_within(args + ["--export-prebuilt-cache", app], env: env, chdir: app)
-      failed.status.success?.should be_false
-      failed.error.should contain("destination already exists")
-      Dir.glob("#{cache}/*/portable_paths").should be_empty
-      result = capture_result_within(args + ["--export-prebuilt-cache", bundle], env: env, chdir: app)
-      result.status.success?.should be_true
-      Dir.glob("#{bundle}/*o1.*").should be_empty
-      Dir.glob("#{bundle}/*xtraR-esource*").should be_empty
-      File.read(File.join(bundle, "ir_skip_manifest.bin")).should contain("|portable_paths=true")
-      Dir.glob("#{cache}/*/portable_paths").size.should eq(1)
-      capture_result_within([File.join(app, "app")], chdir: app).output.strip.should eq("[framework:last:4]")
+  describe "#seed_prebuilt_cache" do
+    it "exports a multi-module -O3 prebuilt cache without .bc files and reuses framework modules in a second app directory" do
+      with_tempfile("prebuilt-cli-mm") do |work_dir|
+        app_one = File.join(work_dir, "scaffold_seed_alpha")
+        app_two = File.join(work_dir, "customer_app_beta")
+        cache_one = File.join(work_dir, "cache_one")
+        cache_two = File.join(work_dir, "cache_two")
+        bundle = File.join(work_dir, "prebuilt_bundle")
+
+        write_scaffold_fixture(app_one, app_entry: "seed_app.cr", greeting: "/seed")
+        write_scaffold_fixture(app_two, app_entry: "customer_app.cr", greeting: "/articles", extra_type: true)
+
+        export_result = capture_result_within(
+          [crystal, "build", "src/seed_app.cr", "-o", "bin_seed", "-O3", "-Drelease", "--incremental", "--export-prebuilt-cache", bundle],
+          env: {"CRYSTAL_CACHE_DIR" => cache_one},
+          chdir: app_one
+        )
+        export_result.status.success?.should be_true
+        File.file?(File.join(bundle, "manifest.json")).should be_true
+        Dir.children(bundle).any?(&.ends_with?(".bc")).should be_false
+
+        pin = scaffold_pin(bundle)
+        export_result.error.should contain("exported manifest SHA256 #{pin}")
+        before = scaffold_snapshot(bundle)
+        Dir.each_child(bundle) { |file| File.chmod(File.join(bundle, file), 0o444) }
+        File.chmod(bundle, 0o555)
+        begin
+          seeded_result = capture_result_within(
+            [crystal, "build", "src/customer_app.cr", "-o", "bin_customer", "-O3", "-Drelease", "--incremental", "--stats"],
+            env: {"CRYSTAL_CACHE_DIR" => cache_two, "CRYSTAL_PREBUILT_CACHE" => bundle, "CRYSTAL_PREBUILT_CACHE_SHA256" => pin},
+            chdir: app_two
+          )
+          seeded_result.status.success?.should be_true
+          seeded_result.error.should contain("Prebuilt cache: verified and seeded")
+          expect_framework_reuse(seeded_result.output, bundle, cache_two)
+          scaffold_snapshot(bundle).should eq(before)
+        ensure
+          File.chmod(bundle, 0o755)
+          Dir.each_child(bundle) { |file| File.chmod(File.join(bundle, file), 0o644) }
+        end
+
+        run_customer = capture_result_within([File.join(app_two, "bin_customer")], chdir: app_two)
+        run_customer.status.success?.should be_true
+        run_customer.output.strip.should eq("[framework:/articles:9] [framework:item:4]")
+
+        # Follow-up incremental edit in app_two without passing --prebuilt-cache again
+        edited_path = File.join(app_two, "src", "customer_app.cr")
+        File.write(edited_path, File.read(edited_path).sub("/articles", "/updated"))
+        rebuild_result = capture_result_within(
+          [crystal, "build", "src/customer_app.cr", "-o", "bin_customer", "-O3", "-Drelease", "--incremental", "--stats"],
+          env: {"CRYSTAL_CACHE_DIR" => cache_two},
+          chdir: app_two
+        )
+        rebuild_result.status.success?.should be_true
+        expect_framework_reuse(rebuild_result.output, bundle, cache_two)
+        rebuild_result.error.should_not contain("Prebuilt cache:")
+        run_rebuilt = capture_result_within([File.join(app_two, "bin_customer")], chdir: app_two)
+        run_rebuilt.output.strip.should eq("[framework:/updated:8] [framework:item:4]")
+      end
+    end
+
+    context "at the boundary for matching builds" do
+      it "keeps both partitions on a matching plain release with debug lines across roots" do
+        with_tempfile("prebuilt-plain-release") do |root|
+          donor = File.join(root, "donor")
+          recipient = File.join(root, "recipient")
+          bundle = File.join(root, "release")
+          {donor, recipient}.each { |app| write_scaffold_fixture(app, app_entry: "app.cr", greeting: "stock") }
+          args = [crystal, "build", "src/app.cr", "-o", "app", "--release", "--release-units", "2", "--stats"]
+          export = capture_result_within(args + ["--export-prebuilt-cache", bundle],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(root, "export-cache")}, chdir: donor)
+          export.status.success?.should be_true
+          seeded = capture_result_within(args + ["--prebuilt-cache", bundle, "--prebuilt-cache-sha256", scaffold_pin(bundle)],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(root, "import-cache")}, chdir: recipient)
+          seeded.status.success?.should be_true
+          seeded.error.should contain("verified and seeded 2 partitions")
+          seeded.output.should contain("2/2 release partitions")
+          capture_result_within([File.join(recipient, "app")], chdir: recipient).output.strip.should eq("[framework:stock:5]")
+        end
+      end
+    end
+
+    context "just past the boundary for matching builds" do
+      it "fails closed and rebuilds cleanly from source on a 1-byte tampered cache object or a mismatched shard.lock or flag" do
+        with_tempfile("prebuilt-cli-fail-closed") do |work_dir|
+          app_one = File.join(work_dir, "seed_dir")
+          cache_one = File.join(work_dir, "cache_one")
+          bundle = File.join(work_dir, "bundle")
+
+          write_scaffold_fixture(app_one, app_entry: "seed.cr", greeting: "/hello")
+          export_result = capture_result_within(
+            [crystal, "build", "src/seed.cr", "-o", "bin_seed", "--release", "--no-debug", "--release-units", "2", "--incremental", "--export-prebuilt-cache", bundle],
+            env: {"CRYSTAL_CACHE_DIR" => cache_one},
+            chdir: app_one
+          )
+          export_result.status.success?.should be_true
+
+          pin = scaffold_pin(bundle)
+          # 1. Matching key and hashes in another directory succeeds and seeds partitions
+          app_ok = File.join(work_dir, "app_matching")
+          write_scaffold_fixture(app_ok, app_entry: "seed.cr", greeting: "/hello")
+          ok_result = capture_result_within(
+            [crystal, "build", "src/seed.cr", "-o", "bin_ok", "--stats", "--release", "--no-debug", "--release-units", "2", "--incremental", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_ok"), "CRYSTAL_PREBUILT_CACHE" => "wrong", "CRYSTAL_PREBUILT_CACHE_SHA256" => "wrong"},
+            chdir: app_ok
+          )
+          ok_result.status.success?.should be_true
+          ok_result.error.should contain("Prebuilt cache: verified and seeded 2 partitions")
+          capture_result_within([File.join(app_ok, "bin_ok")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
+
+          ok_result.output.should contain("2/2 release partitions")
+          # Link the identical program at the same paths after moving its entire
+          # cache aside. This avoids Mach-O path and code-signature differences.
+          cached_exe = scaffold_sha(File.join(app_ok, "bin_ok"))
+          cache_ok = File.join(work_dir, "cache_ok")
+          saved = File.join(work_dir, "saved")
+          File.rename(cache_ok, saved)
+          clean_result = capture_result_within(
+            [crystal, "build", "src/seed.cr", "-o", "bin_ok", "--stats", "--release", "--no-debug", "--release-units", "2", "--incremental"],
+            env: {"CRYSTAL_CACHE_DIR" => cache_ok}, chdir: app_ok)
+          clean_result.status.success?.should be_true
+          clean_result.output.should contain("0/2 release partitions")
+          clean_result.error.should_not contain("Prebuilt cache:")
+          objects = Dir.glob("#{cache_ok}/*/_main.o3.p*of2.o")
+          objects.size.should eq(2)
+          objects.each { |path| scaffold_sha(path).should eq(scaffold_sha(path.sub(cache_ok, saved))) }
+          scaffold_sha(File.join(app_ok, "bin_ok")).should eq(cached_exe)
+
+          # 2. Mismatched shard.lock fails closed and rebuilds from source
+          app_lock_mismatch = File.join(work_dir, "app_lock_mismatch")
+          write_scaffold_fixture(app_lock_mismatch, app_entry: "mismatch.cr", greeting: "/lock-changed", shard_lock_content: "version: 2.0\nshards:\n  framework:\n    version: 1.0.1\n")
+          lock_result = capture_result_within(
+            [crystal, "build", "src/mismatch.cr", "-o", "bin_lock", "--release", "--no-debug", "--release-units", "2", "--incremental", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_lock")},
+            chdir: app_lock_mismatch
+          )
+          lock_result.status.success?.should be_true
+          lock_result.error.should contain("Prebuilt cache: shard.lock mismatch. Continuing with normal compilation.")
+          capture_result_within([File.join(app_lock_mismatch, "bin_lock")], chdir: app_lock_mismatch).output.strip.should eq("[framework:/lock-changed:13]")
+
+          # 3. Mismatched compiler flags (-Dextra_flag) fails closed and rebuilds from source
+          flag_result = capture_result_within(
+            [crystal, "build", "src/seed.cr", "-o", "bin_flag", "--release", "--no-debug", "--release-units", "2", "--incremental", "-Dextra_flag", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
+            env: {"CRYSTAL_CACHE_DIR" => File.join(work_dir, "cache_flag")},
+            chdir: app_ok
+          )
+          flag_result.status.success?.should be_true
+          flag_result.error.should contain("Prebuilt cache: flags mismatch. Continuing with normal compilation.")
+          capture_result_within([File.join(app_ok, "bin_flag")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
+
+          # Change one field at a time and pin the altered manifest to exercise
+          # compatibility independently of the publisher check.
+          manifest_path = File.join(bundle, "manifest.json")
+          original = File.read(manifest_path)
+          trials = [
+            {"compiler_commit", "0" * 40, "compiler commit mismatch"},
+            {"compiler_sha256", "0" * 64, "compiler SHA256 mismatch"},
+            {"llvm_version", "0.0.0", "LLVM version mismatch"},
+            {"pin", "", "expected a trusted manifest SHA256"},
+            {"pin", "f" * 64, "manifest SHA256 mismatch"},
+            {"missing", "", "cache roster mismatch"},
+          ]
+          {% unless flag?(:darwin) %}
+            trials << {"target_triple", "aarch64-apple-macosx14.0.0", "target triple mismatch"}
+          {% end %}
+          {% unless flag?(:linux) && flag?(:aarch64) %}
+            trials << {"target_triple", "aarch64-unknown-linux-gnu", "target triple mismatch"}
+          {% end %}
+          {% unless flag?(:linux) && flag?(:x86_64) %}
+            trials << {"target_triple", "x86_64-unknown-linux-gnu", "target triple mismatch"}
+          {% end %}
+          trials.each_with_index do |(field, replacement, reason), index|
+            path = File.join(bundle, "_main.o3.p0of2.o")
+            missing = field == "missing"
+            File.rename(path, "#{work_dir}/missing.o") if missing
+            begin
+              File.write(manifest_path, original.sub(/"#{field}":"[^"]*"/, %("#{field}":"#{replacement}")))
+              expected = field == "pin" ? replacement : scaffold_pin(bundle)
+              local_cache = File.join(work_dir, "refusal_#{index}")
+              args = [crystal, "build", "src/seed.cr", "-o", "fallback", "--release", "--no-debug", "--release-units", "2", "--incremental", "--stats", "--prebuilt-cache", bundle]
+              args.concat(["--prebuilt-cache-sha256", expected]) unless expected.empty?
+              result = capture_result_within(args, env: {"CRYSTAL_CACHE_DIR" => local_cache, "CRYSTAL_PREBUILT_CACHE_SHA256" => nil}, chdir: app_ok)
+              result.status.success?.should be_true
+              result.error.should contain("Prebuilt cache: #{reason}. Continuing with normal compilation.")
+              result.error.should_not contain("verified and seeded")
+              result.output.should contain("0/2 release partitions")
+              Dir.glob("#{local_cache}/*/portable_paths").should be_empty
+              capture_result_within([File.join(app_ok, "fallback")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
+            ensure
+              File.rename("#{work_dir}/missing.o", path) if missing
+              File.write(manifest_path, original)
+            end
+          end
+
+          # 4. One-byte tampered cached .o file fails closed and rebuilds from source
+          object_file = File.join(bundle, "_main.o3.p0of2.o")
+          bytes = File.read(object_file).to_slice.dup
+          bytes[0] = bytes[0] ^ 0xff_u8
+          File.open(object_file, "wb") { |file| file.write(bytes) }
+
+          tampered_cache_dir = File.join(work_dir, "cache_tampered")
+          tampered_result = capture_result_within(
+            [crystal, "build", "src/seed.cr", "-o", "bin_tampered", "--release", "--no-debug", "--release-units", "2", "--incremental", "--stats", "--prebuilt-cache", bundle, "--prebuilt-cache-sha256", pin],
+            env: {"CRYSTAL_CACHE_DIR" => tampered_cache_dir},
+            chdir: app_ok
+          )
+          tampered_result.status.success?.should be_true
+          tampered_result.error.should contain("Prebuilt cache: SHA256 mismatch for _main.o3.p0of2.o. Continuing with normal compilation.")
+          tampered_result.output.should contain("0/2 release partitions")
+          capture_result_within([File.join(app_ok, "bin_tampered")], chdir: app_ok).output.strip.should eq("[framework:/hello:6]")
+        end
+      end
     end
   end
 

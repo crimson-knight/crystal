@@ -259,7 +259,7 @@ module Crystal
       list_of_partition_stems.flat_map { |stem| ["#{stem}#{@object_extension}", "#{stem}#{PartitionObjectRecord::FILE_EXTENSION}"] }
     end
 
-    # :nodoc:
+    # Rejects empty payloads and sizes above either remaining allowance.
     def self.check_size(filename : String, size : Int64, available : Int64) : Nil
       raise Refusal.new("empty file: #{filename}") if size <= 0
       raise Refusal.new("oversized file: #{filename}") if size > MAX_FILE_BYTES
@@ -293,7 +293,7 @@ module Crystal
     @@staging_lock = Sync::Mutex.new
     @@cleanup_handlers_installed = false
 
-    # :nodoc:
+    # Removes active staging directories on interruption or process exit.
     def self.cleanup_staging_directories : Nil
       list_of_directories = @@staging_lock.synchronize do
         copied = @@list_of_staging_directories.dup
@@ -303,7 +303,8 @@ module Crystal
       list_of_directories.each { |directory| FileUtils.rm_rf(directory) if Dir.exists?(directory) }
     end
 
-    # :nodoc:
+    # Transfers cleanup of a private staging directory to the signal handler
+    # until publication or rollback releases it.
     def self.register_staging_directory(directory : String) : Nil
       @@staging_lock.synchronize do
         unless @@cleanup_handlers_installed

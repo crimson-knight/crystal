@@ -698,8 +698,8 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            info = File.info(fp.filename)
-            if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
+            file_info = File.info(fp.filename)
+            if file_info.modification_time.to_unix_ms != fp.mtime_epoch || file_info.size != fp.byte_size
               any_changed = true
               break
             end
@@ -1958,7 +1958,7 @@ module Crystal
           raise CompilerError.new("can't export prebuilt cache: destination already exists")
         end
         # Reject unsupported configurations even if this build skips codegen.
-        @export_key = prebuilt_cache.key
+        @export_key = prebuilt_cache(ENV).key
         @portable_paths = true
       elsif @seeded_prebuilt_cache
         # Partitioned --release can use a bundle without --incremental.
@@ -1985,7 +1985,7 @@ module Crystal
 
     # Builds a `PrebuiltCache` keyed to compiler version, executable SHA-256,
     # `$TOOLCHAIN`-normalized build-shape flags, target triple, and `shard.lock`.
-    private def prebuilt_cache : PrebuiltCache
+    private def prebuilt_cache(environment) : PrebuiltCache
       if no_cache? || straight_through? || no_codegen? || cross_compile? || !emit_targets.none?
         raise PrebuiltCache::Refusal.new("requires a cacheable native build")
       end
@@ -2003,7 +2003,7 @@ module Crystal
       binary_hash = PrebuiltCache.sha256(executable)
       toolchain_root = File.expand_path("..", File.dirname(executable))
       normalized_env = LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map do |env_key|
-        raw = ENV[env_key]?
+        raw = environment[env_key]?
         if env_key == "CRYSTAL_PATH" || env_key == "CRYSTAL_LIBRARY_PATH"
           PrebuiltCache.normalize_toolchain_env_value(raw, toolchain_root)
         else
@@ -2035,7 +2035,7 @@ module Crystal
     # Seeds an empty local cache directory from *directory*; fails closed on any
     # mismatch or corruption and continues with normal compilation from source.
     def seed_prebuilt_cache(directory : String, sources : Array(Source), pin : String?) : Nil
-      cache = prebuilt_cache
+      cache = prebuilt_cache(ENV)
       seeded_count = cache.seed(directory, CacheDir.instance.directory_for(sources), pin)
       @seeded_prebuilt_cache = true
       noun = cache.mode == PrebuiltCache::MODE_RELEASE_PARTITIONS ? "partitions" : "object modules"
@@ -2045,7 +2045,7 @@ module Crystal
     end
 
     private def export_prebuilt_cache(directory : String, local : String, list_of_object_names : Array(String)) : Nil
-      cache = prebuilt_cache
+      cache = prebuilt_cache(ENV)
       raise PrebuiltCache::Refusal.new("build inputs changed during export") unless cache.key == @export_key
       digest = cache.export(local, directory, list_of_object_names, include_numbering: incremental?)
       File.write(File.join(local, PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n") if incremental?
@@ -2933,7 +2933,7 @@ module Crystal
             has_top_level_macro_calls: false,
           )
         end
-      rescue
+      rescue IO::Error | CodeError | InvalidByteSequenceError
         # If a file can't be read/parsed, skip it.
         # This is best-effort; the main compilation already succeeded.
       end
@@ -2948,13 +2948,13 @@ module Crystal
       program.requires.each do |filename|
         if !cold_build && pre_read && (content = pre_read[filename]?)
           # Reuse content already read during signature extraction
-          info = File.info(filename)
+          file_info = File.info(filename)
           content_hash = Crystal::Digest::MD5.hexdigest(content)
           fingerprints[filename] = FileFingerprint.new(
             filename: filename,
-            mtime_epoch: info.modification_time.to_unix_ms,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
             content_hash: content_hash,
-            byte_size: info.size,
+            byte_size: file_info.size,
           )
         elsif cold_build
           fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)

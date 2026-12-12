@@ -27,7 +27,7 @@ module Crystal
     # Reserve a leading NUL for hex. Older records with a replacement
     # character are ambiguous, so rebuild them once.
     module SymbolName
-      # :nodoc:
+      # Writes a symbol losslessly, including binary and NUL-prefixed names.
       def self.to_json(value : String, builder : JSON::Builder) : Nil
         if value.valid_encoding? && !value.starts_with?('\0') && !value.includes?(Char::REPLACEMENT)
           value.to_json(builder)
@@ -36,7 +36,7 @@ module Crystal
         end
       end
 
-      # :nodoc:
+      # Reads a symbol or raises a parse error for ambiguous legacy names.
       def self.from_json(pull : JSON::PullParser) : String
         value = pull.read_string
         if encoded = value.lchop?('\0')
