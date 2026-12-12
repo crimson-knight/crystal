@@ -534,6 +534,19 @@ Linux x86-64 linker and optimizer entries with its pinned build image.
 extraction and checks the final executable paths against the lock. Missing
 pins, unsupported bootstrap builds and checksum mismatches stop the build.
 
+The frontend build requests 16 release partitions with two workers. On
+LLVM 17 or later the first partition owns the WASI exception tag. The
+compiler still rejects additional module assembly for partitioning. The
+ordinary single-object path remains the default for wasm32.
+
+Use `scripts/build_wasm_frontend.sh` for the release pair. Its internal
+`-Dfrontend_external_wasm_opt` flag works with `-Dfrontend_no_fibers`,
+`-Dwithout_llvm` and `-O3`. Crystal still performs GC pointer spilling and
+exception conversion. Once Crystal exits, the builder runs the verified
+`wasm-opt -O3 --all-features` on the intermediate module. Separating those
+processes reduces peak resident memory. A failed release smoke test stops
+the build and prints the Wasmtime diagnostic.
+
 ### Upgrading the browser frontend
 
 `Crystal::FrontendMemoryLimit.apply` now takes an `Int64`. Callers with a
