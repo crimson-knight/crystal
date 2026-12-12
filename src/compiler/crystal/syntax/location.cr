@@ -90,6 +90,9 @@ struct Crystal::Location
   # its file index replaced by the file's first index, so that two words for
   # one place in two versions of a file unpack the same.
   protected def self.shifted(unpacked : {UInt32, Int32, Int32}) : {UInt32, Int32, Int32}
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      return unpacked if Fiber.current.frontend_location_table
+    {% end %}
     file_index, line_number, column_number = unpacked
     if shift = @@line_shift_by_file_index[file_index]?
       line_number = shift.apply(line_number)
@@ -250,6 +253,11 @@ struct Crystal::Location
   # as long as its locations are in use (the program does, for the files of
   # its macro expansions).
   def self.register(file : VirtualFile) : UInt32
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.append_file(file)
+      end
+    {% end %}
     synchronize do
       @@files << WeakRef.new(file)
       (@@files.size - 1).to_u32
@@ -265,6 +273,11 @@ struct Crystal::Location
   end
 
   protected def self.file_index(filename : String) : UInt32
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.file_index(filename)
+      end
+    {% end %}
     synchronize do
       # The lexer asks for the same filename object once per token.
       if filename.same?(@@last_filename)
@@ -282,11 +295,21 @@ struct Crystal::Location
   end
 
   protected def self.filename_at(index : UInt32) : String | VirtualFile | Nil
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.filename_at(index)
+      end
+    {% end %}
     file = synchronize { @@files[index]? }
     file.is_a?(WeakRef(VirtualFile)) ? file.value : file
   end
 
   protected def self.add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt64
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.add_overflow(file_index, line_number, column_number)
+      end
+    {% end %}
     synchronize do
       @@overflow << {file_index, line_number, column_number}
       (@@overflow.size - 1).to_u64
@@ -294,6 +317,11 @@ struct Crystal::Location
   end
 
   protected def self.overflow_at(index : Int32) : {UInt32, Int32, Int32}
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.overflow_at(index.to_u32)
+      end
+    {% end %}
     synchronize { @@overflow[index] }
   end
 

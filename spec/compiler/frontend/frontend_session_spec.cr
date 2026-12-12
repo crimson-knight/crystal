@@ -266,12 +266,15 @@ describe Crystal::FrontendIncrementalSession do
         session = Crystal::FrontendIncrementalSession.new
         request = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty")
         session.check(request).ok?.should be_true
+        retained = session.retained_location_count
+        retained.should be > 2_u32
         held = Crystal::Location.new(path, 4, 1)
         before = Crystal::Location.tables
         32.times do |index|
           File.write(path, index.even? ? expanded : original)
           session.check(request).ok?.should be_true
           session.check(request).mode.should eq("unchanged")
+          session.retained_location_count.should eq(retained)
           held.line_number.should eq(4)
           Crystal::Location.tables.first_index_by_file_index.size.should eq(before.first_index_by_file_index.size)
         end
@@ -281,7 +284,12 @@ describe Crystal::FrontendIncrementalSession do
         diagnostic = session.check(request).list_of_diagnostics.last
         diagnostic.file.should eq(File.expand_path(path))
         diagnostic.line.should eq(5)
+        session.retained_location_count.should eq(0_u32)
+        File.write(path, original)
+        session.check(request).ok?.should be_true
+        session.retained_location_count.should eq(retained)
         session.reset
+        session.retained_location_count.should eq(0_u32)
         held.filename.should eq(path)
         held.line_number.should eq(4)
         after = Crystal::Location.tables
@@ -968,6 +976,7 @@ describe Crystal::FrontendIncrementalSession do
           session.retained_replaced_def_ids_count.should eq(0)
           baseline_cleanup_defs = session.retained_cleanup_defs_count
 
+          baseline_location_count = session.retained_location_count
           baseline_locations = Crystal::Location.tables
           live_at_100 = 0_u64
           1.upto(1000) do |step|
@@ -990,6 +999,7 @@ describe Crystal::FrontendIncrementalSession do
           end
 
           3.times { GC.collect }
+          session.retained_location_count.should eq(baseline_location_count)
           final_locations = Crystal::Location.tables
           final_locations.list_of_files.size.should eq(baseline_locations.list_of_files.size)
           final_locations.first_index_by_file_index.size.should eq(baseline_locations.first_index_by_file_index.size)

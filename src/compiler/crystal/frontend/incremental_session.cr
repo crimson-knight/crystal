@@ -1,5 +1,6 @@
 require "json"
 require "crystal/digest/sha256"
+require "./frontend_location_table"
 
 module Crystal
   # Typed JSON request consumed by `FrontendIncrementalSession` and the WASI
@@ -180,6 +181,8 @@ module Crystal
     private alias BodyRead = InferReuse::SourceRecord::DefBodyRead
 
     private record KeptState,
+      locations : FrontendLocationTable,
+      location_count : UInt32,
       program : Program,
       root_node : ASTNode,
       source_record : InferReuse::SourceRecord,
@@ -200,6 +203,23 @@ module Crystal
     # Checks the program described by *request*, reusing the in-memory typed
     # program when possible unless `request.forces_full_recheck?` is set.
     def check(request : FrontendCheckRequest) : FrontendCheckResponse
+      fiber = Fiber.current
+      previous_table = fiber.frontend_location_table
+      previous_virtual_files = VirtualFile.current_program_files
+      begin
+        check_in_session(request)
+      ensure
+        fiber.frontend_location_table = previous_table
+        VirtualFile.current_program_files = previous_virtual_files
+      end
+    end
+
+    # Returns the private table size, including macro and overflow locations.
+    def retained_location_count : UInt32
+      @kept_state.try(&.locations.entry_count) || 0_u32
+    end
+
+    private def check_in_session(request : FrontendCheckRequest) : FrontendCheckResponse
       started = Time.instant
       reset if request.forces_full_recheck?
       if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
@@ -225,6 +245,7 @@ module Crystal
 
       kept = @kept_state
       if kept
+        Fiber.current.frontend_location_table = kept.locations
         return run_incremental_check(kept, expanded_entry, request, started)
       end
 
@@ -254,6 +275,8 @@ module Crystal
       started : Time::Instant,
     ) : FrontendCheckResponse
       @kept_state = nil
+      locations = FrontendLocationTable.new
+      Fiber.current.frontend_location_table = locations
       target_profile_content = nil
       profile = if request.target_profile_path.empty?
                   nil
@@ -317,6 +340,8 @@ module Crystal
         file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
         dir_mtimes = collect_directory_mtimes(program, source_record, expanded_entry)
         @kept_state = KeptState.new(
+          locations: locations,
+          location_count: locations.entry_count,
           program: program,
           root_node: typed_root,
           source_record: source_record,
@@ -420,6 +445,12 @@ module Crystal
         # A previously reachable instance can become dead, and the path to
         # an error may change. Only the new call graph can decide either.
         raise ex unless simultaneous
+        return run_full_check(expanded_entry, request, started)
+      end
+      # Newly expanded macros and overflowing source coordinates also
+      # allocate table slots. Rebase on growth instead of retaining an edit
+      # history. An ordinary inline location costs no slot.
+      if kept.locations.entry_count != kept.location_count
         return run_full_check(expanded_entry, request, started)
       end
       list_of_modified_files.each do |(filename, _old_text, new_text)|
