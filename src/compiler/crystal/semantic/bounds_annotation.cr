@@ -129,6 +129,7 @@ module Crystal
     # Steps down from an edge above the domain minimum. Canonicalizes the
     # first unsigned-only value's predecessor for comparisons and emission.
     def self.previous_integer(value : IntegerEdge) : IntegerEdge
+      return -1_i128 if value == 0
       return Int128::MAX if value == Int128::MAX.to_u128 + 1_u128
       value - 1
     end

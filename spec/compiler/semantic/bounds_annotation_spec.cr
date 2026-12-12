@@ -192,6 +192,50 @@ describe Crystal::BoundsAnnotation do
     end
   end
 
+  describe ".previous_integer" do
+    it "crosses zero even for an unsigned input" do
+      Crystal::BoundsAnnotation.previous_integer(0_u128).should eq(-1_i128)
+    end
+
+    context "at the boundary" do
+      it "returns to the signed domain at exactly Int128::MAX" do
+        first_unsigned = Int128::MAX.to_u128 + 1_u128
+        Crystal::BoundsAnnotation.previous_integer(first_unsigned + 1_u128).should eq(first_unsigned)
+        Crystal::BoundsAnnotation.previous_integer(first_unsigned).should be_a(Int128)
+        Crystal::BoundsAnnotation.previous_integer(first_unsigned).should eq(Int128::MAX)
+        Crystal::BoundsAnnotation.previous_integer(Int128::MIN + 1).should eq(Int128::MIN)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a predecessor below the smallest signed value" do
+        expect_raises(OverflowError, "Arithmetic overflow") { Crystal::BoundsAnnotation.previous_integer(Int128::MIN) }
+      end
+    end
+  end
+
+  describe ".next_integer" do
+    it "crosses zero from a negative value" do
+      Crystal::BoundsAnnotation.next_integer(-1_i128).should eq(0_i128)
+    end
+
+    context "at the boundary" do
+      it "widens exactly when a successor needs the unsigned high bit" do
+        first_unsigned = Int128::MAX.to_u128 + 1_u128
+        Crystal::BoundsAnnotation.next_integer(Int128::MAX - 1).should eq(Int128::MAX)
+        Crystal::BoundsAnnotation.next_integer(Int128::MAX).should eq(first_unsigned)
+        Crystal::BoundsAnnotation.next_integer(first_unsigned).should eq(first_unsigned + 1_u128)
+        Crystal::BoundsAnnotation.next_integer(UInt128::MAX - 1).should eq(UInt128::MAX)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a successor beyond the widest unsigned value" do
+        expect_raises(OverflowError, "Arithmetic overflow") { Crystal::BoundsAnnotation.next_integer(UInt128::MAX) }
+      end
+    end
+  end
+
   describe "#previous_float" do
     it "steps by the declared precision" do
       checked_bound("Float32", "0.0..1.0").previous_float(1.0).should eq(1.0_f32.prev_float.to_f64)
@@ -322,11 +366,23 @@ describe Crystal::BoundsAnnotation do
     expect_raises(Crystal::SyntaxException, "doesn't fit in an UInt128") { checked_bound("Int", "0..340282366920938463463374607431768211456_u128") }
   end
 
-  ["Char", "Symbol", "Bool", "Pointer(UInt8)", "Tuple(Int32)", "NamedTuple(key: Int32)"].each do |type|
+  [
+    "Char", "Symbol", "Bool", "Pointer(UInt8)", "Tuple(Int32)", "NamedTuple(key: Int32)",
+    "Float32x4", "Int32x4", "StaticArray(UInt8, 2)", "Slice(UInt8)", "Hash(String, Int32)",
+    "Proc(Int32)", "Number", "Float", "Reference", "Struct", "Void", "NoReturn",
+  ].each do |type|
     it "accepts only a matching nilability marker for a nonnumeric #{type} range" do
       checked_bound(type, ":non_nil").nullable?.should be_false
       expect_raises(Crystal::TypeException, "expected a numeric range") { checked_bound(type, "0..1") }
       expect_raises(Crystal::TypeException, "is :non_nil") { checked_bound(type, ":nilable") }
+    end
+  end
+
+  it "checks the last finite values and omits nonfinite neighbors at both precisions" do
+    {"Float32" => Float32::MAX.to_s, "Float64" => Float64::MAX.to_s}.each do |type, maximum|
+      bound = checked_bound(type, "-#{maximum}..#{maximum}")
+      Crystal::BoundsSpecs::Samples.new(bound).refused.should be_empty
+      expect_raises(Crystal::TypeException, "expected a numeric range") { checked_bound(type, "0.0..") }
     end
   end
 
