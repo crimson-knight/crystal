@@ -160,10 +160,7 @@ class Crystal::Program
   def macro_compile(filename)
     time = Time.instant
 
-    # We store the executable relative to the cache directory for 'filename',
-    # that way if it's already there from a previous compilation, and no file
-    # that this program uses changes, we can simply avoid recompiling it again
-    #
+    # Ordinary builds share the cached generator across invocations.
     program_dir = CacheDir.instance.directory_for(filename)
     executable_path = File.join(program_dir, "macro_run")
     recorded_requires_path = File.join(program_dir, "recorded_requires")
@@ -176,13 +173,17 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest)
-    end
+    # Writing a seed also produces the compiler identity and source digest
+    # files. Even a valid local executable can lack both of them.
+    unless writing_macro_run_seed?
+      if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+        return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest)
+      end
 
-    if !writing_macro_run_seed? && (seed = seeded_macro_run(filename))
-      seeded_executable_path, manifest = seed
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest)
+      if seed = seeded_macro_run(filename)
+        seeded_executable_path, manifest = seed
+        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest)
+      end
     end
 
     source = File.read(filename)
