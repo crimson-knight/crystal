@@ -15,11 +15,12 @@ private def std_build(root : String, label : String, source : String, options : 
   # Keep the recipient path (and thus DWARF) identical across the two
   # empty-cache builds. The publisher is still a separate program.
   directory = File.join(root, label == "clean" ? "cached" : label)
+  cache = label == "publisher" ? "#{directory}-cache" : File.join(root, label, "cache")
   Dir.mkdir_p(directory)
   File.write(File.join(directory, "app.cr"), source)
   capture_result_within([crystal, "build", "app.cr", "--release", "--release-units", units.to_s,
                          "--threads", "2", "--release-partition-workers", "2", "--stats", "--no-color", "-o", "program"] + options,
-    chdir: directory, env: {"CRYSTAL_CACHE_DIR" => File.join(root, label, "cache"),
+    chdir: directory, env: {"CRYSTAL_CACHE_DIR" => cache,
                             "CRYSTAL_PATH"      => "lib:#{File.expand_path("../../src", __DIR__)}"})
 end
 
