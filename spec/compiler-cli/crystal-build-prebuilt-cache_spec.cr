@@ -320,4 +320,22 @@ describe "`crystal build --prebuilt-cache` and `--export-prebuilt-cache`" do
       capture_result_within([File.join(app, "app")], chdir: app).output.strip.should eq("[framework:last:4]")
     end
   end
+
+  {% if flag?(:darwin) || flag?(:linux) %}
+    it "reports a linker error with a non-text symbol instead of failing in diagnostic matching" do
+      with_tempfile("prebuilt-symbol-diagnostic") do |root|
+        Dir.mkdir_p(root)
+        driver = File.join(root, "driver")
+        File.write(driver, "#!/bin/sh\nprintf 'missing symbol: \\377\\n' >&2\nexit 1\n")
+        File.chmod(driver, 0o755)
+        File.write(File.join(root, "app.cr"), "puts 42")
+        result = capture_result_within([crystal, "build", "app.cr", "--no-color"],
+          env: {"CC" => driver, "CRYSTAL_CACHE_DIR" => File.join(root, "cache")}, chdir: root)
+        result.status.success?.should be_false
+        result.error.should contain("missing symbol: \uFFFD")
+        result.error.should contain("execution of command failed")
+        result.error.should_not contain("Regex match error")
+      end
+    end
+  {% end %}
 end

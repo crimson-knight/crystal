@@ -222,6 +222,33 @@ describe Crystal::PrebuiltCache do
     end
   end
 
+  describe "release partition symbols" do
+    it "round trips raw LLVM symbol bytes through export, seed and stamp rebinding" do
+      with_release_prebuilt_cache do |cache|
+        stem = "_main.o3.p0of2"
+        names = ["plain", "\u0001l__crystal_private.'\\xFF'", "\u0001l__crystal_private.'\xFF'", "\x80", "replacement-\uFFFD"]
+        Crystal::PartitionObjectRecord.write("local/#{stem}.partition", "hash0", names, names, "local/#{stem}.o")
+        pin = cache.export("local", "binary")
+        cache.seed("binary", "recipient", pin).should eq(2)
+        record = Crystal::PartitionObjectRecord.read?("recipient/#{stem}.partition") || raise "missing partition record"
+        record.list_of_referenced_names.should eq(names)
+        record.list_of_exports.should eq(names)
+        record.describes?("hash0", "recipient/#{stem}.o").should be_true
+      end
+    end
+
+    it "refuses malformed encoded symbols and old lossy records" do
+      with_release_prebuilt_cache do
+        path = "local/_main.o3.p0of2.partition"
+        original = File.read(path)
+        {"\0", "\0f", "\0zz", "\uFFFD"}.each do |broken|
+          File.write(path, original.sub(%("used"), broken.to_json))
+          Crystal::PartitionObjectRecord.read?(path).should be_nil
+        end
+      end
+    end
+  end
+
   describe "release_partitions mode" do
     it "seeds partition objects and stable_numbering.json and rebinds their stamps" do
       with_release_prebuilt_cache do |cache|
