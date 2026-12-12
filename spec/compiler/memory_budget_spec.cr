@@ -703,7 +703,7 @@ describe Crystal::Compiler::CompilationUnit do
         compiler.release!
         compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
         mod = LLVM::Context.new.new_module("handoff")
-        unit = Crystal::Compiler::CompilationUnit.new(compiler, Crystal::Program.new, "", mod, directory, true, 2)
+        unit = Crystal::Compiler::CompilationUnit.new(compiler, "", mod, directory, true, 2)
         expect_raises(IO::Error, "handoff fixture") do
           unit.compile_release_partitions do |job|
             path = job.unoptimized_bitcode_filename || fail "expected a raw job"
@@ -738,7 +738,13 @@ describe Crystal::Compiler::CompilationUnit do
               # budget permits the minimum one-worker fallback.
               compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
               compiler.memory_budget_explicit = false
-              compiler.compile(Crystal::Compiler::Source.new(program, source), executable)
+              input = Crystal::Compiler::Source.new(program, source)
+              compiler.compile(input, executable)
+              Process.run(executable).exit_code.should eq(42)
+              compiler.program?.should_not be_nil
+              compiler.no_cache = true
+              compiler.build(input, executable)
+              compiler.program?.should be_nil
               Process.run(executable).exit_code.should eq(42)
               %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
                 Dir.glob(File.join(directory, "**", pattern)).should be_empty
@@ -756,7 +762,7 @@ describe Crystal::Compiler::CompilationUnit do
           part = File.join(directory, "only.input.bc")
           File.write(part, "incomplete")
           compiler = Crystal::Compiler.new
-          unit = Crystal::Compiler::CompilationUnit.new(compiler, Crystal::Program.new, "", nil, directory, true, 2)
+          unit = Crystal::Compiler::CompilationUnit.new(compiler, "", nil, directory, true, 2)
           expect_raises(Crystal::CompilerError, "Expected 2 release partition inputs, got 1") do
             unit.compile_release_partitions(scratch_job(nil, [part])) { fail "already split" }
           end

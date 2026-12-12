@@ -281,7 +281,7 @@ module Crystal
           MemoryBudget.new(budget_bytes).apply(@compiler, explicit: job.memory_budget_explicit)
         end
 
-        unit = CompilationUnit.new(@compiler, Program.new, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+        unit = CompilationUnit.new(@compiler, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
         unit.compile_release_partitions(job) { |split_job| hand_off_split_partitions(split_job) }
 
         @kept_every_partition = unit.kept_every_partition?
