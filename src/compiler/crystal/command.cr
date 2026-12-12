@@ -56,6 +56,7 @@ class Crystal::Command
     Usage: crystal tool [tool] [switches] [program file] [--] [arguments]
 
     Tool:
+        bounds-specs             generate boundary specs and OpenAPI schemas
         context                  show context for given location
         dependencies             show file dependency tree
         expand                   show macro expansion for given location
@@ -263,6 +264,9 @@ class Crystal::Command
     when !tool
       puts COMMANDS_USAGE
       exit
+    when "bounds-specs" == tool
+      options.shift
+      bounds_specs
     when "context".starts_with?(tool)
       options.shift
       context
