@@ -53,3 +53,57 @@ describe "Program#host_compiler" do
     end
   end
 end
+
+describe Crystal::Program do
+  describe "#adopt_after_snapshot" do
+    it "recreates the host from the loading compiler and retains the caller's input evidence" do
+      program = Crystal::Program.new
+      before = program.host_compiler
+      before.flags.should eq(["release"])
+      inputs = Crystal::MacroProgramInputs.new([] of String)
+      program.macro_program_inputs = inputs
+      caller = Crystal::Compiler.new
+      caller.flags = ["custom"]
+      program.compiler = caller
+      program.adopt_after_snapshot
+      program.macro_program_inputs.should be(inputs)
+      after = program.host_compiler
+      after.should_not be(before)
+      after.should_not be(caller)
+      after.flags.should eq(["custom", "release"])
+      caller.flags.should eq(["custom"])
+      program.host_compiler.should be(after)
+    end
+
+    context "at the boundary of a snapshot without a generator" do
+      it "creates a distinct host only when requested" do
+        program = Crystal::Program.new
+        caller = Crystal::Compiler.new
+        program.compiler = caller
+        program.adopt_after_snapshot
+        program.macro_program_inputs.should be_nil
+        program.host_compiler.should_not be(caller)
+        program.host_compiler.flags.should eq(["release"])
+      end
+    end
+
+    context "just past the boundary when a cached generator executable is missing" do
+      it "drops the stale entry and compiles the tool again" do
+        with_tempfile("adopt_host") do |directory|
+          Dir.mkdir_p(directory)
+          tool = File.join(directory, "tool.cr")
+          File.write(tool, %(print "output"\n))
+          program = Crystal::Program.new
+          program.macro_run(tool, [] of String).stdout.should eq("output")
+          entry = program.compiled_macros_cache[tool]
+          File.delete(entry.filename)
+          program.adopt_after_snapshot
+          program.compiled_macros_cache.should be_empty
+          program.macro_run(tool, [] of String).stdout.should eq("output")
+          program.compiled_macros_cache[tool].reused.should be_false
+          File.exists?(entry.filename).should be_true
+        end
+      end
+    end
+  end
+end

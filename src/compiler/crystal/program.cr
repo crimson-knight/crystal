@@ -570,11 +570,18 @@ module Crystal
       end
     end
 
-    # Makes the parts of a program loaded from a type-inference snapshot
-    # (`InferPersist`) that a snapshot can not hold: the default blocks of
-    # two hashes, and the keys of `#unions`, which are object ids sorted by
-    # value and so differ in the loading process.
+    # Rebuilds process-local state after loading a type-inference snapshot.
+    # Hash default blocks are absent and union keys depend on object IDs.
     def adopt_after_snapshot : Nil
+      {% unless flag?(:without_llvm) %}
+        # SnapshotWriter encodes every Compiler as external slot 1. The
+        # loaded host would therefore be the application compiler itself.
+        # Recreate it lazily so a generator build has its own flags, input
+        # digests and skip state. Keep the caller's observed inputs intact.
+        @host_compiler = nil
+        @compiled_macros_cache.clear
+      {% end %}
+
       temp_vars = Hash(String, Int32).new { |hash, prefix| hash[prefix] = 1 }
       temp_vars.merge!(@temp_vars)
       @temp_vars = temp_vars
