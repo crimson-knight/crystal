@@ -1,5 +1,7 @@
 require "crystal/digest/sha256"
 require "file_utils"
+require "sync/mutex"
+require "../signal_cleanup"
 require "./cached_object_record"
 require "./ir_skip"
 require "./partition_object_record"
@@ -180,14 +182,44 @@ module Crystal
     end
 
     # Atomic directory swap: populates a private `0o700` staging sibling and
-    # renames it onto *destination* only after every check succeeds.
+    # renames it onto *destination* only after every check succeeds. Registers
+    # active staging directories with `SignalCleanup` so an interrupted import
+    # or export leaves no partial directory behind.
+    @@list_of_staging_directories = [] of String
+    @@staging_lock = Sync::Mutex.new
+    @@cleanup_handlers_installed = false
+
+    def self.cleanup_staging_directories : Nil
+      list_of_directories = @@staging_lock.synchronize do
+        @@list_of_staging_directories.dup.tap(&.clear)
+      end
+      list_of_directories.each { |directory| FileUtils.rm_rf(directory) if Dir.exists?(directory) }
+    end
+
+    def self.register_staging_directory(directory : String) : Nil
+      @@staging_lock.synchronize do
+        unless @@cleanup_handlers_installed
+          @@cleanup_handlers_installed = true
+          at_exit { cleanup_staging_directories }
+          SignalCleanup.register { cleanup_staging_directories }
+        end
+        @@list_of_staging_directories << directory
+      end
+    end
+
+    def self.unregister_staging_directory(directory : String) : Nil
+      @@staging_lock.synchronize { @@list_of_staging_directories.delete(directory) }
+    end
+
     private def publish(destination : String, & : String ->) : Nil
       staging = File.join(File.dirname(destination), ".prebuilt-#{Random::Secure.hex(16)}")
-      Dir.mkdir(staging, 0o700)
+      PrebuiltCache.register_staging_directory(staging)
       begin
+        Dir.mkdir(staging, 0o700)
         yield staging
         File.rename(staging, destination)
       ensure
+        PrebuiltCache.unregister_staging_directory(staging)
         FileUtils.rm_rf(staging) if Dir.exists?(staging)
       end
     end

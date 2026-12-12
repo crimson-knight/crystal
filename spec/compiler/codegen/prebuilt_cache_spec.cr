@@ -267,5 +267,16 @@ describe Crystal::PrebuiltCache do
       stdlib_file.should eq("$STDLIB/string.cr")
       "#{File.dirname(stdlib_file)}/#{File.basename(stdlib_file)}".should eq(stdlib_file)
     end
+
+    it "removes registered staging directories through cleanup_staging_directories" do
+      with_tempdir do
+        staging = File.join(Dir.current, ".prebuilt-test-cleanup")
+        Dir.mkdir(staging, 0o700)
+        Crystal::PrebuiltCache.register_staging_directory(staging)
+        Dir.exists?(staging).should be_true
+        Crystal::PrebuiltCache.cleanup_staging_directories
+        Dir.exists?(staging).should be_false
+      end
+    end
   end
 end
