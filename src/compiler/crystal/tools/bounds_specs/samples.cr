@@ -11,6 +11,8 @@ module Crystal::BoundsSpecs
         values.map { |value| literal(value) }
       elsif (low = @bound.minimum) && (high = @bound.maximum)
         [example(low), example(high)].uniq
+      elsif @bound.element_type
+        [example(0_i128)]
       else
         [Samples.default(@bound.value_type)]
       end

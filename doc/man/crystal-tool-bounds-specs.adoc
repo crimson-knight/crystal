@@ -1,0 +1,68 @@
+= crystal-tool-bounds-specs(1)
+:doctype: manpage
+:date: {localdate}
+:crystal_version: {crystal_version}
+:man manual: Crystal Compiler Command Line Reference Guide
+:man source: crystal {crystal_version}
+
+== Name
+
+crystal-tool-bounds-specs - Generate boundary specs and OpenAPI 3.1 schema fragments.
+
+== Synopsis
+
+*crystal tool bounds-specs* _SOURCE_ [*-o* _SPEC_] [*--openapi* _SCHEMAS_]
+
+== Description
+
+Reads the methods declared in one source file using the compiler's top-level
+semantic pass. Specify one or both output files. Each destination must be
+new. The compiler also checks the declarations during an ordinary build and
+shows the bounds in HTML and JSON API documentation.
+
+[source,crystal]
+----
+@[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]
+def days(year : Int, month : Int) : Int32
+  Time.days_in_month(year, month)
+end
+----
+
+Each key names a typed parameter. The reserved key `returns` constrains the
+explicit result type. A literal range constrains numbers, the character count
+of a String, or the item count of an Array. For example, `1...4` accepts
+lengths 1, 2 and 3. A nonempty array of scalar literals such as
+`["copy", "move"]` lists the allowed values. A nilable type also allows nil.
+Use `:nilable` or `:non_nil` to assert nilability alone.
+
+Methods enforce the limits at runtime. The generated specs call the method
+with each accepted edge, exercise each representable outside neighbor with
+`expect_raises(ArgumentError)`, and check constrained results. Wrong types,
+forbidden nil and missing required arguments are checked by compiling
+temporary files alongside the generated spec. A defaulted argument can be
+omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
+which `crystal spec` sets.
+
+== Options
+
+*-o* _FILE_, *--output*=_FILE_::
+  Write executable Crystal specs with a relative require of _SOURCE_.
+  Select public methods with ordinary named parameters and simple scalar
+  fixtures. Instance methods use a zero-argument constructor. Generated
+  lengths, including outside examples, are limited to 65,536. Adjust
+  fixtures for domain-specific inputs and dependent parameters.
+*--openapi*=_FILE_::
+  Write JSON keyed by qualified method and field. Numeric bounds map to
+  `minimum` and `maximum`, String sizes to `minLength` and `maxLength`, Array
+  sizes to `minItems` and `maxItems`, and allowed values to `enum`. A nullable
+  field includes `"null"` in its type and null in any enum. The consumer
+  chooses routes and required fields. Duplicate method keys are an error.
+*-h*, *--help*::
+  Show help.
+
+== Example
+
+----
+crystal tool bounds-specs days.cr -o days_spec.cr --openapi days.json
+crystal spec days_spec.cr
+----

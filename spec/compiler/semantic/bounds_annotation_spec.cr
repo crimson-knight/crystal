@@ -223,6 +223,15 @@ describe Crystal::BoundsAnnotation do
     fields["returns"].maximum.should eq(255)
   end
 
+  it "distinguishes string enums from collection lengths" do
+    bound = checked_bound("String?", %(["red", "blue"]))
+    bound.list_of_values.should eq(["red", "blue"])
+    bound.nullable?.should be_true
+    expect_raises(Crystal::TypeException, "scalar literals") do
+      checked_bound("Array(String)", %(["red", "blue"]))
+    end
+  end
+
   it "allows length zero, nullable values, negative numbers and scalar alternatives" do
     assert_no_errors <<-CRYSTAL
       @[Bounds(text: 0..0, tags: 0..1, rate: -0.5..0.5, mode: ["a", "b"], returns: :nilable)]

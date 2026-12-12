@@ -53,9 +53,8 @@ module Crystal
         type = members.first.nil_type? ? members.last : members.first
       end
       @value_type = type.devirtualize
-      if @value_type.is_a?(GenericClassInstanceType) && @value_type.generic_type == type.program.array
-        array = @value_type.as?(GenericClassInstanceType)
-        @element_type = array.try(&.type_vars.values.first.type.devirtualize)
+      if (array = @value_type.as?(GenericClassInstanceType)) && array.generic_type == type.program.array
+        @element_type = array.type_vars.values.first.type.devirtualize
       end
 
       case rule
@@ -74,7 +73,7 @@ module Crystal
         @minimum = first
         @maximum = last
       when ArrayLiteral
-        if rule.elements.empty? || rule.of || rule.name || length?
+        if rule.elements.empty? || rule.of || rule.name || @element_type
           rule.raise "@[Bounds] expects a nonempty list of scalar literals for '#{@field}'"
         end
         values = rule.elements.map { |element| scalar(element) }
@@ -128,8 +127,8 @@ module Crystal
         end
         number
       elsif @value_type.is_a?(FloatType) && node.is_a?(NumberLiteral)
-        value = @value_type == @value_type.program.float32 ? node.value.to_f32.to_f64 : node.value.to_f64
-        node.raise "expected a finite limit for '#{@field}'" unless value.finite?
+        value = @value_type == @value_type.program.float32 ? node.value.to_f32?.try(&.to_f64) : node.value.to_f64?
+        node.raise "expected a finite limit for '#{@field}'" unless value && value.finite?
         value
       else
         node.raise "expected a numeric range or length for '#{@field}' (#{@value_type})"
