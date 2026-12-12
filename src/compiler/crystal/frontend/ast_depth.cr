@@ -1,5 +1,5 @@
 module Crystal
-  # Iterative post-parse AST nesting depth check for the browser/WASI frontend.
+  # Post-parse AST nesting depth check for the browser/WASI frontend.
   #
   # The parser's call-depth guard (`Parser::MAX_PARSE_RECURSION`) bounds
   # recursion during parsing, whereas constructs that parse iteratively into a
@@ -9,22 +9,15 @@ module Crystal
   module FrontendAstDepth
     MAX_AST_DEPTH = 128
 
-    private class ChildCollector < Visitor
-      getter list_of_children = [] of ASTNode
+    private class DepthVisitor < Visitor
+      @depth : UInt8 = 0_u8
+
+      def initialize(@filename : String | VirtualFile)
+      end
 
       def visit(node : ASTNode) : Bool
-        @list_of_children << node
-        false
-      end
-    end
-
-    # Walks *root* with an explicit heap stack and raises `SyntaxException`
-    # when any node exceeds `MAX_AST_DEPTH`.
-    def self.check(root : ASTNode, filename : String | VirtualFile) : Nil
-      stack = [{root, 1}]
-      until stack.empty?
-        node, depth = stack.pop
-        if depth > MAX_AST_DEPTH
+        @depth += 1_u8
+        if @depth > MAX_AST_DEPTH
           location = node.location
           line_number = location ? location.line_number : 1
           column_number = location ? location.column_number : 1
@@ -32,7 +25,7 @@ module Crystal
           resolved_filename = if location_file.is_a?(String) || location_file.is_a?(VirtualFile)
                                 location_file
                               else
-                                filename
+                                @filename
                               end
           raise SyntaxException.new(
             "syntax nesting too deep (exceeds #{MAX_AST_DEPTH})",
@@ -41,10 +34,18 @@ module Crystal
             resolved_filename,
           )
         end
-        collector = ChildCollector.new
-        node.accept_children(collector)
-        collector.list_of_children.each { |child| stack.push({child, depth + 1}) }
+        true
       end
+
+      def end_visit(node : ASTNode) : Nil
+        @depth -= 1_u8
+      end
+    end
+
+    # Walks *root* with a bounded depth counter (zero per-node allocation) and
+    # raises `SyntaxException` when any node exceeds `MAX_AST_DEPTH`.
+    def self.check(root : ASTNode, filename : String | VirtualFile) : Nil
+      root.accept(DepthVisitor.new(filename))
     end
   end
 end

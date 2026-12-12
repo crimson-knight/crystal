@@ -17,15 +17,61 @@ private def build_left_and_source(operator_count : Int32) : String
   Array.new(operator_count + 1, "true").join(" && ")
 end
 
+private def build_balanced_and_tree(depth : UInt8) : Crystal::ASTNode
+  return Crystal::BoolLiteral.new(true) if depth <= 1_u8
+  Crystal::And.new(build_balanced_and_tree(depth - 1_u8), build_balanced_and_tree(depth - 1_u8))
+end
+
+private def build_single_chain(length : UInt16) : Crystal::ASTNode
+  node : Crystal::ASTNode = Crystal::BoolLiteral.new(true)
+  length.times do
+    node = Crystal::Not.new(node)
+  end
+  node
+end
+
 describe Crystal::FrontendAstDepth do
   describe ".check" do
-    it "accepts an AST at MAX_AST_DEPTH and refuses one step deeper" do
-      at_limit_tree = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1)
-      Crystal::FrontendAstDepth.check(at_limit_tree, "/app/edge.cr")
+    context "at the boundary of MAX_AST_DEPTH" do
+      it "accepts a single leaf and trees at exact MAX_AST_DEPTH" do
+        Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/edge.cr").should be_nil
 
-      over_limit_tree = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH)
-      expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})") do
-        Crystal::FrontendAstDepth.check(over_limit_tree, "/app/edge.cr")
+        at_limit_and = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1)
+        Crystal::FrontendAstDepth.check(at_limit_and, "/app/edge.cr").should be_nil
+
+        at_limit_chain = build_single_chain((Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1).to_u16)
+        Crystal::FrontendAstDepth.check(at_limit_chain, "/app/edge.cr").should be_nil
+      end
+
+      it "checks a 1,023-node balanced tree within the allocation budget" do
+        fixed_tree = build_balanced_and_tree(10_u8)
+        Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/warmup.cr")
+
+        before_bytes = GC.stats.total_bytes
+        Crystal::FrontendAstDepth.check(fixed_tree, "/app/budget.cr")
+        allocated_bytes = GC.stats.total_bytes - before_bytes
+        allocated_bytes.should be < 1_024_u64
+      end
+    end
+
+    context "just past the boundary of MAX_AST_DEPTH" do
+      it "refuses left-and and single-chain trees one level past MAX_AST_DEPTH" do
+        over_limit_and = build_left_and_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH)
+        expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})") do
+          Crystal::FrontendAstDepth.check(over_limit_and, "/app/edge.cr")
+        end
+
+        over_limit_chain = build_single_chain(Crystal::FrontendAstDepth::MAX_AST_DEPTH.to_u16)
+        expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})") do
+          Crystal::FrontendAstDepth.check(over_limit_chain, "/app/edge.cr")
+        end
+      end
+
+      it "rejects a degenerate deep single-chain tree without overflowing" do
+        deep_chain = build_single_chain(2_000_u16)
+        expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})") do
+          Crystal::FrontendAstDepth.check(deep_chain, "/app/deep.cr")
+        end
       end
     end
   end
@@ -1059,6 +1105,211 @@ describe Crystal::FrontendIncrementalSession do
           else
             ENV.delete("CRYSTAL_PATH")
           end
+        end
+      end
+    end
+
+    context "just past the boundary of incremental file reads" do
+      it "rescues IO::Error on missing and unreadable files, reports diagnostics naming each file, and recovers after restoration" do
+        with_tempfile("incremental-io-errors") do |dir|
+          Dir.mkdir_p(dir)
+          entry_path = File.join(dir, "app.cr")
+          helper_a_path = File.join(dir, "helper_a.cr")
+          helper_b_path = File.join(dir, "helper_b.cr")
+          helper_c_path = File.join(dir, "helper_c.cr")
+
+          helper_a_source = <<-CRYSTAL
+            class HelperA
+              def val : Int32
+                1
+              end
+            end
+            CRYSTAL
+
+          File.write(entry_path, <<-CRYSTAL)
+            require "./helper_a"
+            require "./helper_b"
+            require "./helper_c"
+            HelperA.new.val + HelperB.new.val + HelperC.new.val
+            CRYSTAL
+          File.write(helper_a_path, helper_a_source)
+          File.write(helper_b_path, <<-CRYSTAL)
+            class HelperB
+              def val : Int32
+                2
+              end
+            end
+            CRYSTAL
+          File.write(helper_c_path, <<-CRYSTAL)
+            class HelperC
+              def val : Int32
+                3
+              end
+            end
+            CRYSTAL
+
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+          )
+
+          warm = session.check(request)
+          warm.ok?.should be_true
+          warm.mode.should eq("cold_full")
+
+          begin
+            File.delete(helper_a_path)
+            File.chmod(helper_b_path, 0o000)
+
+            resp = session.check(request)
+            resp.ok?.should be_false
+            resp.refused?.should be_false
+            resp.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+            resp.mode.should eq("incremental_retype")
+            resp.list_of_diagnostics.any? do |d|
+              d.file == File.expand_path(helper_a_path) &&
+                d.message.includes?(File.expand_path(helper_a_path)) &&
+                d.message.includes?("File::NotFoundError")
+            end.should be_true
+            {% if flag?(:unix) %}
+              if LibC.getuid != 0
+                resp.list_of_diagnostics.any? do |d|
+                  d.file == File.expand_path(helper_b_path) &&
+                    d.message.includes?(File.expand_path(helper_b_path)) &&
+                    d.message.includes?("File::AccessDeniedError")
+                end.should be_true
+              end
+            {% end %}
+            resp.list_of_diagnostics.any? { |d| d.file == File.expand_path(helper_c_path) }.should be_false
+
+            File.write(helper_a_path, helper_a_source)
+            File.chmod(helper_b_path, 0o644)
+
+            recovered = session.check(request)
+            recovered.ok?.should be_true
+            recovered.mode.should eq("cold_full")
+          ensure
+            File.chmod(helper_b_path, 0o644) if File.exists?(helper_b_path)
+          end
+        end
+      end
+
+      it "reports a file-named diagnostic when a backdated required file becomes unreadable (mode 000)" do
+        with_tempfile("incremental-unreadable-backdated") do |dir|
+          Dir.mkdir_p(dir)
+          entry_path = File.join(dir, "app.cr")
+          secret_path = File.join(dir, "secret.cr")
+
+          File.write(entry_path, <<-CRYSTAL)
+            require "./secret.cr"
+            Secret.new.token
+            CRYSTAL
+          File.write(secret_path, <<-CRYSTAL)
+            class Secret
+              def token : Int32
+                7
+              end
+            end
+            CRYSTAL
+
+          past = Time.utc - 10.seconds
+          {entry_path, secret_path}.each do |path|
+            File.utime(past, past, path)
+          end
+
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+          )
+
+          warm = session.check(request)
+          warm.ok?.should be_true
+          warm.mode.should eq("cold_full")
+
+          begin
+            File.chmod(secret_path, 0o000)
+
+            {% if flag?(:unix) %}
+              if LibC.getuid != 0
+                resp = session.check(request)
+                resp.ok?.should be_false
+                resp.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+                resp.mode.should eq("incremental_retype")
+                diag = resp.list_of_diagnostics.first?
+                diag.should_not be_nil
+                if diag
+                  diag.file.should eq(File.expand_path(secret_path))
+                  diag.message.should contain("File::AccessDeniedError")
+                  diag.message.should contain(File.expand_path(secret_path))
+                end
+
+                File.chmod(secret_path, 0o644)
+                recovered = session.check(request)
+                recovered.ok?.should be_true
+                recovered.mode.should eq("cold_full")
+              end
+            {% end %}
+          ensure
+            File.chmod(secret_path, 0o644) if File.exists?(secret_path)
+          end
+        end
+      end
+    end
+
+    context "at the boundary of incremental file reads" do
+      it "handles an empty required file on incremental checks and refuses cleanly when a file is truncated to empty" do
+        with_tempfile("incremental-empty-file") do |dir|
+          Dir.mkdir_p(dir)
+          entry_path = File.join(dir, "app.cr")
+          empty_path = File.join(dir, "empty_file.cr")
+          box_path = File.join(dir, "box.cr")
+
+          File.write(entry_path, <<-CRYSTAL)
+            require "./empty_file"
+            require "./box"
+            Box.new.count
+            CRYSTAL
+          File.write(empty_path, "")
+          File.write(box_path, <<-CRYSTAL)
+            class Box
+              def count : Int32
+                1
+              end
+            end
+            CRYSTAL
+
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+          )
+
+          warm = session.check(request)
+          warm.ok?.should be_true
+          warm.mode.should eq("cold_full")
+
+          unchanged = session.check(request)
+          unchanged.ok?.should be_true
+          unchanged.mode.should eq("unchanged")
+
+          File.write(box_path, <<-CRYSTAL)
+            class Box
+              def count : Int32
+                2
+              end
+            end
+            CRYSTAL
+          edited = session.check(request)
+          edited.ok?.should be_true
+          edited.mode.should eq("incremental_retype")
+          edited.retyped_defs_count.should eq(1)
+
+          File.write(box_path, "")
+          truncated = session.check(request)
+          truncated.refused?.should be_true
+          truncated.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
         end
       end
     end

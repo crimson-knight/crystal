@@ -167,7 +167,8 @@ module Crystal
     # :nodoc:
     record FileStamp,
       byte_size : Int64,
-      modification_time : Time
+      modification_time : Time,
+      permissions : File::Permissions
 
     private record KeptState,
       program : Program,
@@ -206,6 +207,7 @@ module Crystal
 
       expanded_entry = File.expand_path(request.entry_filename)
       unless File.file?(expanded_entry)
+        @kept_state = nil
         return error_response(expanded_entry, request.target, "cold_full", started, [
           FrontendDiagnostic.new(file: expanded_entry, message: "file '#{request.entry_filename}' does not exist"),
         ])
@@ -351,10 +353,21 @@ module Crystal
       VirtualFile.current_program_files = program.virtual_files
 
       now = Time.utc
-      verify_matching_request(kept, expanded_entry, request, now)
-      verify_macro_inputs_unchanged(kept, now)
+      list_of_read_diagnostics = [] of FrontendDiagnostic
+      verify_matching_request(kept, expanded_entry, request, now, list_of_read_diagnostics)
+      list_of_modified_files = collect_modified_files(kept, now, list_of_read_diagnostics)
+      macro_read_refusal = verify_macro_read_files(kept, now, list_of_read_diagnostics)
 
-      list_of_modified_files = collect_modified_files(kept, now)
+      unless list_of_read_diagnostics.empty?
+        @kept_state = nil
+        return error_response(expanded_entry, kept.target, "incremental_retype", started, list_of_read_diagnostics)
+      end
+
+      if refusal_reason = macro_read_refusal
+        raise InferReuse::Refusal.new(refusal_reason)
+      end
+
+      verify_macro_inputs_unchanged(kept, now)
       if list_of_modified_files.empty?
         return FrontendCheckResponse.new(
           status: "ok",
@@ -423,6 +436,11 @@ module Crystal
       error_response(expanded_entry, kept.target, "incremental_retype", started, [
         FrontendDiagnostic.new(file: expanded_entry, message: ex.message || "compiler error"),
       ])
+    rescue ex : IO::Error
+      @kept_state = nil
+      error_response(expanded_entry, kept.target, "incremental_retype", started, [
+        file_read_diagnostic(expanded_entry, ex),
+      ])
     end
 
     private def resolve_effective_target(request_target : String, profile_target : String) : String
@@ -440,15 +458,20 @@ module Crystal
       expanded_entry : String,
       request : FrontendCheckRequest,
       now : Time,
+      list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Nil
       raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
       raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
       raise InferReuse::Refusal.new("CRYSTAL_PATH changed") unless ENV["CRYSTAL_PATH"]? == kept.crystal_path_env
       raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
       if !request.target_profile_path.empty? && !file_unchanged?(request.target_profile_path, kept, now)
-        current_profile = File.file?(request.target_profile_path) ? File.read(request.target_profile_path) : nil
-        unless current_profile == kept.target_profile_content
-          raise InferReuse::Refusal.new("target profile content changed")
+        begin
+          current_profile = File.read(request.target_profile_path)
+          unless current_profile == kept.target_profile_content
+            raise InferReuse::Refusal.new("target profile content changed")
+          end
+        rescue ex : IO::Error
+          list_of_read_diagnostics << file_read_diagnostic(request.target_profile_path, ex)
         end
       end
       raise InferReuse::Refusal.new("defines changed") unless request.list_of_defines == kept.list_of_defines
@@ -462,6 +485,33 @@ module Crystal
       if blocked = kept.source_record.blocked_reason
         raise InferReuse::Refusal.new(blocked)
       end
+    end
+
+    private def verify_macro_read_files(
+      kept : KeptState,
+      now : Time,
+      list_of_read_diagnostics : Array(FrontendDiagnostic),
+    ) : String?
+      refusal_reason : String? = nil
+      kept.source_record.content_by_read_file.each do |filename, expected_content|
+        if expected_content && file_unchanged?(filename, kept, now)
+          next
+        end
+        current_content = if File.file?(filename)
+                            begin
+                              File.read(filename)
+                            rescue ex : IO::Error
+                              list_of_read_diagnostics << file_read_diagnostic(filename, ex)
+                              next
+                            end
+                          else
+                            nil
+                          end
+        unless current_content == expected_content
+          refusal_reason ||= "macro-read file #{filename} changed"
+        end
+      end
+      refusal_reason
     end
 
     private def verify_macro_inputs_unchanged(kept : KeptState, now : Time) : Nil
@@ -485,16 +535,6 @@ module Crystal
       record.env_value_by_name.each do |var_name, expected_value|
         unless ENV[var_name]? == expected_value
           raise InferReuse::Refusal.new("environment variable #{var_name} changed")
-        end
-      end
-
-      record.content_by_read_file.each do |filename, expected_content|
-        if expected_content && file_unchanged?(filename, kept, now)
-          next
-        end
-        current_content = File.file?(filename) ? File.read(filename) : nil
-        unless current_content == expected_content
-          raise InferReuse::Refusal.new("macro-read file #{filename} changed")
         end
       end
 
@@ -559,15 +599,18 @@ module Crystal
     private def collect_modified_files(
       kept : KeptState,
       now : Time,
+      list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Array({String, String, String})
       record = kept.source_record
       list_of_modified = [] of {String, String, String}
       record.text_by_filename.each do |filename, old_text|
         next if file_unchanged?(filename, kept, now)
-        unless File.file?(filename)
-          raise InferReuse::Refusal.new("required file #{filename} was removed")
+        new_text = begin
+          File.read(filename)
+        rescue ex : IO::Error
+          list_of_read_diagnostics << file_read_diagnostic(filename, ex)
+          next
         end
-        new_text = File.read(filename)
         if new_text == old_text
           if refreshed_stamp = read_file_stamp(filename)
             kept.file_stamp_by_filename[filename] = refreshed_stamp
@@ -579,12 +622,18 @@ module Crystal
       list_of_modified
     end
 
+    private def file_read_diagnostic(filename : String, ex : IO::Error) : FrontendDiagnostic
+      detail = ex.message || "I/O error"
+      message = detail.includes?(filename) ? "#{ex.class}: #{detail}" : "#{ex.class}: #{filename}: #{detail}"
+      FrontendDiagnostic.new(file: filename, message: message)
+    end
+
     private def read_file_stamp(filename : String) : FileStamp?
-      info = File.info?(filename)
-      return nil unless info && info.type.file?
-      mtime = info.modification_time
+      file_info = File.info?(filename)
+      return nil unless file_info && file_info.type.file?
+      mtime = file_info.modification_time
       return nil if mtime == Time.unix(0)
-      FileStamp.new(byte_size: info.size, modification_time: mtime)
+      FileStamp.new(byte_size: file_info.size, modification_time: mtime, permissions: file_info.permissions)
     end
 
     private def file_unchanged?(filename : String, kept : KeptState, now : Time) : Bool
