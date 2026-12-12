@@ -147,7 +147,7 @@ describe "Compiler#release_module_bitcode?" do
     end
   end
 
-  it "skips the link of an --incremental build whose edit kept every partition" do
+  it "keeps every partition and skips the link on the first --incremental rebuild after a clean build, matching clean objects and executable" do
     with_tempfile("release_partition_records_incremental_link") do |directory|
       Dir.mkdir_p(directory)
       # A comment reworded on its own line moves no line and changes no code.
@@ -156,12 +156,12 @@ describe "Compiler#release_module_bitcode?" do
       reworded_source.should_not eq(source)
 
       FileUtils.rm_rf(program_cache_directory(directory))
+      build_partitioned_program(directory, "clean", reworded_source, incremental: true)
+      clean_objects = partition_objects(directory)
+      clean_executable = File.read(executable_of(directory, "clean"))
+
+      FileUtils.rm_rf(program_cache_directory(directory))
       build_partitioned_program(directory, "incremental", source, incremental: true)
-      # The first build that reaches code generation after a clean
-      # --incremental build renumbers what the clean build numbered fresh and
-      # rebuilds most partitions; the build after it is the steady state.
-      settling_source = source.sub("# The lookup table.", "# The table of lookups.")
-      build_partitioned_program(directory, "incremental", settling_source, incremental: true)
       executable_info = File.info(executable_of(directory, "incremental"))
       object_times = partition_object_modification_times(directory)
 
@@ -172,6 +172,8 @@ describe "Compiler#release_module_bitcode?" do
       whole_module_cache_files(directory).should be_empty
       partition_object_modification_times(directory).should eq(object_times)
       File.info(executable_of(directory, "incremental")).modification_time.should eq(executable_info.modification_time)
+      partition_objects(directory).should eq(clean_objects)
+      File.read(executable_of(directory, "incremental")).should eq(clean_executable)
       Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
     end
   end
@@ -219,41 +221,36 @@ describe "Compiler#release_module_bitcode?" do
     end
   end
 
-  it "keeps only partition records in an --incremental build too, and after a comment edit rebuilds the changed partitions into the objects of a clean build" do
+  it "keeps only partition records in an --incremental build too, and after a body edit rebuilds the changed partitions into the objects of a clean build" do
     with_tempfile("release_partition_records_incremental") do |directory|
       Dir.mkdir_p(directory)
-      # A comment at the end of a line still changes the bitcode of the
-      # module, so the unit is compiled again.
-      commented_source = PARTITION_RECORDS_PROGRAM.sub("5.times { Counter.bump }", "5.times { Counter.bump } # bumped five times")
-      commented_source.should_not eq(PARTITION_RECORDS_PROGRAM)
+      # Editing Counter.bump (marked NoInline) changes only its partition,
+      # leaving the other partitions reusable while requiring a relink.
+      edited_source = PARTITION_RECORDS_PROGRAM.sub("@@count += 1", "@@count += 10")
+      edited_source.should_not eq(PARTITION_RECORDS_PROGRAM)
+      edited_output = PARTITION_RECORDS_OUTPUT.sub("5\n", "50\n")
 
       FileUtils.rm_rf(program_cache_directory(directory))
-      build_partitioned_program(directory, "clean", commented_source, incremental: true)
+      build_partitioned_program(directory, "clean", edited_source, incremental: true)
       clean_objects = partition_objects(directory)
+      clean_executable = File.read(executable_of(directory, "clean"))
 
       FileUtils.rm_rf(program_cache_directory(directory))
       build_partitioned_program(directory, "incremental", incremental: true)
       whole_module_cache_files(directory).should be_empty
       partition_record_count(directory).should eq(4)
 
-      commented = build_partitioned_program(directory, "incremental", commented_source, incremental: true)
-      commented.compilation_skipped?.should be_false
+      edited = build_partitioned_program(directory, "incremental", edited_source, incremental: true)
+      edited.compilation_skipped?.should be_false
       whole_module_cache_files(directory).should be_empty
-      reused_partition_count = unit_with_partitions(commented).reused_partition_count
+      reused_partition_count = unit_with_partitions(edited).reused_partition_count
       reused_partition_count.should be > 0
       reused_partition_count.should be < 4
       # A rebuilt partition is a new object, so the program is linked again.
-      commented.link_skipped?.should be_false
-      {% if flag?(:darwin) %}
-        partition_objects(directory).should eq(clean_objects)
-        File.read(executable_of(directory, "incremental")).should eq(File.read(executable_of(directory, "clean")))
-      {% end %}
-      # On Linux one rebuilt partition object differs from the clean build's
-      # in a few bytes, with or without CRYSTAL_RELEASE_MODULE_BC=1 (older
-      # behavior of --incremental, crimson-knight/crystal#411); there the
-      # program must print what the clean build prints.
-      Process.capture(executable_of(directory, "incremental")).should eq(Process.capture(executable_of(directory, "clean")))
-      Process.capture(executable_of(directory, "incremental")).should eq(PARTITION_RECORDS_OUTPUT)
+      edited.link_skipped?.should be_false
+      partition_objects(directory).should eq(clean_objects)
+      File.read(executable_of(directory, "incremental")).should eq(clean_executable)
+      Process.capture(executable_of(directory, "incremental")).should eq(edited_output)
     end
   end
 

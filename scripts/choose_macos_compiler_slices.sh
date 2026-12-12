@@ -35,9 +35,13 @@
 #     macOS arm64 does not compile the Windows and WASI system code, a file
 #     named for an x86 architecture (`x86_64*`, `i386*`, such as Beryl's
 #     x86-64 assembly), or a revision whose first line of code is a
-#     `skip_file` that leaves out macOS (`skip_file unless flag?(:linux)`,
-#     with `&&` and no `||`; `skip_file if flag?(:darwin)`, with no `&&`).
-#     Those revisions do not count.
+#     `skip_file` that leaves out macOS. The condition must be a plain list
+#     of `flag?(:name)` and `!flag?(:name)` terms: `skip_file unless` with
+#     terms joined by `&&` alone and one plain term naming a flag macOS arm64
+#     lacks (`flag?(:linux)`), or `skip_file if` with terms joined by `||`
+#     alone and one plain term naming a flag it has (`flag?(:darwin)`). Any
+#     other condition counts as compiled on macOS. Those revisions do not
+#     count.
 #
 # Only the macOS compiler slices follow this decision. Every Linux job, the
 # Linux compiler slices included, runs on every event, and every merged change
@@ -65,6 +69,11 @@
 
 set -euo pipefail
 
+# Read file contents as bytes: in a UTF-8 locale, grep, tr and awk can fail
+# or match nothing on a byte that is not valid UTF-8, which would read as
+# "no native code".
+export LC_ALL=C
+
 event_name="${EVENT_NAME:-}"
 base_sha="${BASE_SHA:-}"
 head_sha="${HEAD_SHA:-}"
@@ -86,13 +95,15 @@ readonly operating_system_flags='darwin|macos|apple|ios|bsd|unix|linux|win32|win
 readonly platform_branch_regex="flag\\?[[:space:]]*\\(?[[:space:]]*(:|\")(${operating_system_flags})\"?([^A-Za-z0-9_]|\$)|\\.(macos|apple|darwin)\\?"
 
 # A first line of code that leaves macOS arm64 out of the file:
-# `{% skip_file unless CONDITION %}` where CONDITION, joined by `&&` alone,
-# requires a flag macOS arm64 lacks, or `{% skip_file if CONDITION %}` where
-# CONDITION, joined by `||` alone, names a flag macOS arm64 has.
+# `{% skip_file unless CONDITION %}` or `{% skip_file if CONDITION %}`, where
+# CONDITION is a list of terms (see skips_macos_arm64).
 readonly skip_file_unless_regex='^\{%-?[[:space:]]*skip_file[[:space:]]+unless[[:space:]]+(.*[^-])-?%\}'
 readonly skip_file_if_regex='^\{%-?[[:space:]]*skip_file[[:space:]]+if[[:space:]]+(.*[^-])-?%\}'
-readonly flag_macos_arm64_lacks='(^|[^!])flag\?[[:space:]]*\(?[[:space:]]*:(linux|win32|windows|wasi|wasm32|gnu|musl|android|freebsd|openbsd|netbsd|dragonfly|solaris|x86_64|i386|arm|armhf)([^A-Za-z0-9_]|$)'
-readonly flag_macos_arm64_has='(^|[^!])flag\?[[:space:]]*\(?[[:space:]]*:(darwin|macos|apple|unix|aarch64)([^A-Za-z0-9_]|$)'
+# One term of such a list: `flag?(:name)`, `flag? :name` or `!flag?(:name)`,
+# with nothing else around it. BASH_REMATCH[1] is the `!`, [2] or [3] the name.
+readonly skip_file_term_regex='^[[:space:]]*(!?)flag\?(\([[:space:]]*:([a-z0-9_]+)[[:space:]]*\)|[[:space:]]+:([a-z0-9_]+))[[:space:]]*$'
+readonly flags_macos_arm64_lacks='linux|win32|windows|wasi|wasm32|gnu|musl|android|freebsd|openbsd|netbsd|dragonfly|solaris|x86_64|i386|arm|armhf'
+readonly flags_macos_arm64_has='darwin|macos|apple|unix|aarch64'
 
 decide() {
   local decision="$1" reason="$2"
@@ -154,27 +165,68 @@ merge_base="$(git merge-base "${base_sha}" "${head_sha}")" ||
 list_of_changed_files="$(git diff --no-renames --name-only "${merge_base}" "${head_sha}")" ||
   refuse "git cannot compare ${merge_base} and ${head_sha}"
 
-# code_of TEXT: TEXT without its comments: comment lines are dropped, and a
-# trailing comment (` # ` after code) is cut off. A `#` with no space before
-# and after it, as in `#{...}` or `"mov x18, #0"`, stays.
+# code_of TEXT: TEXT without its comments. Comment lines are dropped, and a
+# trailing comment (whitespace, `#`, then whitespace or the line's end) is
+# cut off only where the text before it holds an even number of unescaped
+# double quotes, so a ` # ` inside a string keeps the whole line. A `#` with
+# no space before and after it, as in `#{...}` or `"mov x18, #0"`, stays.
+# A failure of awk fails code_of, and its caller refuses.
 code_of() {
-  grep -vE '^[[:space:]]*#' <<<"$1" | sed -E 's/[[:space:]]+#([[:space:]].*)?$//' || true
+  { grep -vE '^[[:space:]]*#' <<<"$1" || true; } | awk '
+    {
+      line = $0
+      quotes = 0
+      for (i = 1; i <= length(line); i++) {
+        character = substr(line, i, 1)
+        if (character == "\\") { i++; continue }
+        if (character == "\"") { quotes++; continue }
+        if (character ~ /[ \t]/ && quotes % 2 == 0) {
+          rest = substr(line, i)
+          if (match(rest, /^[ \t]+#([ \t]|$)/)) {
+            line = substr(line, 1, i - 1)
+            break
+          }
+        }
+      }
+      print line
+    }
+  '
 }
 
 # skips_macos_arm64 CODE: true when CODE's first line is a skip_file that
-# leaves macOS arm64 out of the file.
+# leaves macOS arm64 out of the file. The condition must be a list of
+# skip_file_term_regex terms: for `unless`, joined by `&&` alone, with one
+# plain (not negated) term naming a flag macOS arm64 lacks; for `if`, joined
+# by `||` alone, with one plain term naming a flag it has. Anything else
+# (`! flag?`, `!(...)`, `== false`, a ternary, a constant, mixed operators)
+# returns false: the file counts as compiled on macOS.
 skips_macos_arm64() {
-  local first_line condition
+  local first_line condition separator flags_that_exclude rest term name
+  local excludes_macos=false
   first_line="$(grep -m 1 -vE '^[[:space:]]*$' <<<"$1" || true)"
   if [[ "${first_line}" =~ ${skip_file_unless_regex} ]]; then
     condition="${BASH_REMATCH[1]}"
-    [[ "${condition}" != *'||'* && "${condition}" =~ ${flag_macos_arm64_lacks} ]]
+    separator='&&'
+    flags_that_exclude="${flags_macos_arm64_lacks}"
   elif [[ "${first_line}" =~ ${skip_file_if_regex} ]]; then
     condition="${BASH_REMATCH[1]}"
-    [[ "${condition}" != *'&&'* && "${condition}" =~ ${flag_macos_arm64_has} ]]
+    separator='||'
+    flags_that_exclude="${flags_macos_arm64_has}"
   else
     return 1
   fi
+  rest="${condition}"
+  while :; do
+    term="${rest%%"${separator}"*}"
+    [[ "${term}" =~ ${skip_file_term_regex} ]] || return 1
+    name="${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    if [[ -z "${BASH_REMATCH[1]}" && "|${flags_that_exclude}|" == *"|${name}|"* ]]; then
+      excludes_macos=true
+    fi
+    [[ "${rest}" == *"${separator}"* ]] || break
+    rest="${rest#*"${separator}"}"
+  done
+  [[ "${excludes_macos}" == true ]]
 }
 
 # native_content FILE: prints why FILE counts and returns true when FILE, at
@@ -190,7 +242,8 @@ native_content() {
     [[ -n "${listing}" ]] || continue
     contents="$(git show "${revision}:${changed_file}")" ||
       refuse "git cannot read ${changed_file} at ${revision}"
-    contents="$(code_of "${contents}")"
+    contents="$(code_of "${contents}")" ||
+      refuse "cannot read the code of ${changed_file} at ${revision}"
     if skips_macos_arm64 "${contents}"; then
       continue
     fi
