@@ -1,6 +1,26 @@
 require "./spec_helper"
 
 describe "`crystal tool strict`" do
+  it "keeps the strict standard library files warning-free in an ordinary program" do
+    with_tempfile("ordinary_client.cr") do |entry|
+      File.write(entry, <<-CRYSTAL)
+        require "http/server/request_processor"
+        require "io/sized"
+        require "json"
+        CRYSTAL
+      source = File.expand_path("../../src", __DIR__)
+      result = Process.capture_result(crystal, "tool", "strict", "--check", "--entry", entry,
+        File.join(source, "http/server/request_processor.cr"),
+        File.join(source, "io/sized.cr"),
+        File.join(source, "json/lexer/string_based.cr"),
+        env: {"CRYSTAL_PATH" => source})
+
+      result.should be_success
+      result.output.should_not contain("not part of the program")
+      result.output.should contain("strict-file warnings in the program: 0 before, 0 after")
+    end
+  end
+
   it "converts a file and exits 0; a second run with --check finds nothing" do
     with_tempfile("tool_strict_cli.cr") do |path|
       File.write(path, <<-CRYSTAL)

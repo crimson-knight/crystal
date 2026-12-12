@@ -75,17 +75,81 @@ private def it_lexes_float(string, float_value, file = __FILE__, line = __LINE__
   end
 end
 
-private def it_errors_to_lex(string, *, file = __FILE__, line = __LINE__)
+private def it_errors_to_lex(string, message, *, io_message = message, file = __FILE__, line = __LINE__)
   it "errors if lexing #{string} from String", file: file, line: line do
-    expect_raises(Exception) { JSON::Lexer.new(string).next_token }
+    error = expect_raises(JSON::ParseException) { JSON::Lexer.new(string).next_token }
+    error.class.should eq(JSON::ParseException)
+    error.message.should eq(message)
   end
 
   it "errors if lexing #{string} from IO", file: file, line: line do
-    expect_raises(Exception) { JSON::Lexer.new(IO::Memory.new(string)).next_token }
+    error = expect_raises(JSON::ParseException) { JSON::Lexer.new(IO::Memory.new(string)).next_token }
+    error.class.should eq(JSON::ParseException)
+    error.message.should eq(io_message)
+  end
+end
+
+private def it_lexes_at_eof(string : String, expected_kind : JSON::Token::Kind, expected_value = string, file = __FILE__, line = __LINE__)
+  {string, string.to_slice}.each do |input|
+    it "reads #{string} at EOF from #{input.class}", file, line do
+      lexer = JSON::Lexer::StringBased.new(input)
+      token = lexer.next_token
+      token.kind.should eq(expected_kind)
+      token.to_s.should eq(expected_value)
+      lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
+    end
   end
 end
 
 describe JSON::Lexer do
+  it_lexes_at_eof "true", :true
+  it_lexes_at_eof "false", :false
+  it_lexes_at_eof "null", :null
+  it_lexes_at_eof "-12.3e4", :float
+  it_lexes_at_eof %("café"), :string, "café"
+  it_lexes_at_eof %("a\\nb"), :string, "a\nb"
+
+  it "reads a delimited literal from a byte-backed reader" do
+    lexer = JSON::Lexer::StringBased.new("true ".to_slice)
+    lexer.next_token.kind.should eq(JSON::Token::Kind::True)
+    lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
+  end
+
+  it "returns EOF for empty bytes" do
+    JSON::Lexer::StringBased.new("".to_slice).next_token.kind.should eq(JSON::Token::Kind::EOF)
+  end
+
+  it "reads a number up to the slice boundary" do
+    lexer = JSON::Lexer::StringBased.new("[1234]".to_slice[1, 3])
+    token = lexer.next_token
+    token.kind.should eq(JSON::Token::Kind::Int)
+    token.raw_value.should eq("123")
+    lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
+  end
+
+  it "pools repeated object keys from bytes" do
+    lexer = JSON::Lexer::StringBased.new(%("é" "é").to_slice)
+    key = lexer.next_token_expect_object_key.string_value
+    key.should eq("é")
+    lexer.next_token_expect_object_key.string_value.should be(key)
+    lexer.next_token.kind.should eq(JSON::Token::Kind::EOF)
+  end
+
+  it "rejects a truncated literal at the end of a byte slice" do
+    lexer = JSON::Lexer::StringBased.new("true".to_slice[0, 3])
+    error = expect_raises(JSON::ParseException) { lexer.next_token }
+    error.message.should eq("Unexpected char '\0' at line 1, column 4")
+  end
+
+  it "rejects a NUL byte immediately before EOF" do
+    lexer = JSON::Lexer::StringBased.new("2\0".to_slice)
+    error = expect_raises(JSON::ParseException) { lexer.next_token }
+    error.message.should eq("Unexpected char '\0' at line 1, column 2")
+  end
+
+  it_lexes_string "\" \"", " "
+  it_errors_to_lex "\"\u001f\"", "Unexpected char '\u001f' at line 1, column 2"
+  it_errors_to_lex "\" ", "Unterminated string at line 1, column 3"
   it_lexes "", :EOF, expected_to_s: "<EOF>"
   it_lexes "{", :begin_object
   it_lexes "}", :end_object
@@ -111,10 +175,12 @@ describe JSON::Lexer do
   it_lexes_string "\"\\uD840\\uDC00\"", 0x20000.unsafe_chr.to_s
   it_lexes_string "\"\\uDBFF\\uDFFF\"", 0x10ffff.unsafe_chr.to_s
   it_lexes_string "\"\\uD834\\uDD1E\"", "𝄞"
-  it_errors_to_lex %("\\uD800")
-  it_errors_to_lex %("\\uDC00")
-  it_errors_to_lex %("\\uD800\\u0020")
-  it_errors_to_lex "2\x003"
+  it_errors_to_lex %("\\uD800"), "Unterminated UTF-16 sequence at line 1, column 8"
+  it_errors_to_lex %("\\uDC00"), "Invalid UTF-16 sequence at line 1, column 7"
+  it_errors_to_lex %("\\uD800\\u0020"), "Invalid UTF-16 sequence at line 1, column 13"
+  # The IO reader detects NUL before updating its current character.
+  it_errors_to_lex "2\x003", "Unexpected char '\0' at line 1, column 2",
+    io_message: "Unexpected char '2' at line 1, column 2"
   it_lexes_int "0", 0
   it_lexes_int "1", 1
   it_lexes_int "1234", 1234
