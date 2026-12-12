@@ -25,7 +25,7 @@ private def with_inputs(name : String, &)
   with_tempfile(name) do |directory|
     tool = File.join(directory, "tools", "render.cr")
     write_file(tool, %(puts "render"\n))
-    write_file(File.join(directory, "tools", "helper.cr"), %(HELPER = 1\n))
+    write_file(File.join(directory, "tools", "helper.cr"), %(HELPER = "a"\n))
     write_file(File.join(directory, "views", "page.txt"), "page\n")
     write_file(File.join(directory, "views", "layout.txt"), "layout\n")
     write_file(File.join(directory, "partials", "a.txt"), "partial a\n")
@@ -52,6 +52,7 @@ describe Crystal::MacroProgramInputs do
           original = File.read(path)
           edited = original.upcase
           edited.bytesize.should eq(original.bytesize)
+          edited.should_not eq(original)
 
           write_keeping_mtime(path, edited)
           inputs.reason_changed.should_not be_nil
@@ -67,8 +68,12 @@ describe Crystal::MacroProgramInputs do
         tool = File.join(directory, "tools", "render.cr")
         write_file(tool, %(puts "render"\n))
         inputs = Crystal::MacroProgramInputs.new([] of String)
-        inputs.observe_run(tool, ["x" * 4096, "nul\0byte"], directory, [compiled_source(tool)])
+        path = File.join(directory, "data", "value")
+        write_file(path, "a")
+        inputs.observe_run(tool, ["x" * 4096, "nul\0byte", "data/value"], directory, [compiled_source(tool)])
         inputs.reason_changed.should be_nil
+        write_keeping_mtime(path, "b")
+        inputs.reason_changed.should_not be_nil
       end
     end
 

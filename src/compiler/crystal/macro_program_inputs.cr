@@ -142,6 +142,8 @@ module Crystal
         program_path = File.expand_path(program_filename, working_directory)
         observe_folder(File.dirname(program_path), true, buffer)
         list_of_arguments.each do |argument|
+          # Path.new rejects NUL before File.info? can inspect the path.
+          next if argument.includes?('\0')
           observe_argument(File.expand_path(argument, working_directory), buffer)
         end
       end
@@ -227,8 +229,6 @@ module Crystal
       else
         observe_folder(File.dirname(path), false, buffer)
       end
-    rescue ArgumentError
-      # A NUL byte: no file has this name.
     rescue ex : File::Error
       unless ex.os_error == Errno::ENAMETOOLONG
         @unusable_reason ||= "the macro program argument #{path} could not be inspected: #{ex.message}"
