@@ -895,7 +895,7 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
       auto marker = function.getFnAttribute("crystal.std.unit");
       if (!marker.isValid() || !can_move(function))
         continue;
-      std_home[i] = marker.getValueAsString() == "look" ? parts - 2 : parts - 1;
+      std_home[i] = marker.getValueAsString() == "utf8" ? parts - 2 : parts - 1;
       function.removeFnAttr("crystal.std.unit");
     }
   }

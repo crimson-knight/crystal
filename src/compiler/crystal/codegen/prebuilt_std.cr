@@ -7,12 +7,12 @@ module Crystal
   # caller supplies the trusted manifest digest separately. A single bounded
   # read keeps the verified bytes identical to the ones eventually linked.
   class PrebuiltStd
-    class Refusal < Exception
+    class Refusal < CompilerError
     end
 
     FORMAT = 1
     LIMIT  = 16 * 1024 * 1024
-    UNITS  = {"look", "regex"}
+    UNITS  = {"utf8", "sha1"}
 
     record Key, compiler_commit : String, compiler_sha256 : String,
       target_triple : String, flags_sha256 : String, llvm_version : String do
@@ -158,16 +158,27 @@ module Crystal
       end
 
       def label_for(mangled : String, location : Location?) : String?
-        return unless mangled.starts_with?("*Crystal::Mica::Regex::")
-        filename = location.try(&.original_filename)
-        return unless filename && filename.starts_with?("#{@prefix}crystal/mica/regex/")
-        mangled.starts_with?("*Crystal::Mica::Regex::Look::") ? "look" : "regex"
+        # The source and receiver both have to match. Generic extensions,
+        # the app's own specializations and synthetic helpers stay local.
+        if mangled.starts_with?("*Crystal::Mica::Core::UTF8::")
+          return unless location.try(&.original_filename) == "#{@prefix}crystal/mica/core/utf8.cr"
+          if mangled.matches?(/\A\*Crystal::Mica::Core::UTF8::(valid_from\?|valid_in_two_streams\?|finish_stream\?)</)
+            "utf8"
+          end
+        elsif mangled.starts_with?("*Digest::SHA1@Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1#compress")
+          return unless location.try(&.original_filename) == "#{@prefix}crystal/vendor/beryl/crypto/compatibility/secure_hash_algorithm_1.cr"
+          "sha1"
+        end
       end
 
       def record_walk(label : String, walk : IrSkip::Walk) : Nil
         dependencies = @list_of_dependencies[label] ||= Set(String).new
+        if label == "sha1"
+          dependencies.add("Crystal::Beryl::Crypto::Compatibility::SecureHashAlgorithm1")
+          dependencies.add("Crystal::Beryl::Crypto::V1::BlockHashFunction")
+        end
         unless walk.keyable?
-          @blocked[label] ||= "incomplete dependency information"
+          @blocked[label] ||= "incomplete dependency information (#{walk.blocker})"
         end
         walk.list_of_types.each { |type| dependencies.add(type.instance_type.to_s(generic_args: false)) }
         walk.list_of_callees.each do |callee, receiver|
@@ -204,6 +215,8 @@ module Crystal
 end
 
 class Crystal::Compiler
+  property std_environment = [] of String?
+
   # This cache owns only the standard library partitions. An application's
   # shard.lock and local numbering stay with the application. The exact
   # partition input and the exported names are checked again in both waves.
@@ -217,7 +230,7 @@ class Crystal::Compiler
       current_bc_flags(count), effective_mcpu, @mattr, @mcmodel.to_s, optimization_mode.to_s,
       debug.value, frame_pointers.to_s, @dsymutil, @module_segment_instructions, @link_flags,
       static?, shared?, cross_compile?, wasm_names?, prelude, @flags.sort,
-      LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| ENV[key]? },
+      @std_environment,
     }
     key = PrebuiltStd::Key.new(commit, binary_hash, @codegen_target.to_s,
       Digest::SHA256.hexdigest(settings.to_json), LibLLVM::VERSION.to_s)

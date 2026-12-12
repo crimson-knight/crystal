@@ -839,6 +839,7 @@ class Crystal::Command
       abort! "--prebuilt-std-sha256 requires --prebuilt-std", :USAGE_ERROR
     end
     if compiler.std_units?
+      compiler.std_environment = Compiler::LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map { |key| ENV[key]? }.to_a
       unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !no_codegen
         abort! "--std-units requires a cacheable, non-incremental --release build with at least four partitions", :USAGE_ERROR
       end
