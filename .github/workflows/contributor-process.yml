@@ -60,46 +60,65 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const issue = context.payload.issue;
-            const comment = context.payload.comment;
-            const commenter = comment.user.login;
-            const lines = comment.body.split(/\r?\n/).map((line) => line.trim());
-            const wantsClaim = lines.includes('/claim');
-            const wantsRelease = lines.includes('/release');
-            if (!wantsClaim && !wantsRelease) return;
+            const {comment, issue: snapshot} = context.payload;
+            const login = comment.user.login;
+            const lines = comment.body.split(/\r?\n/).map(line => line.trim());
+            const claim = lines.includes('/claim');
+            const release = lines.includes('/release');
+            if (!claim && !release) return;
 
-            const reply = (text) => github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body: text });
-            const holders = issue.assignees.map((assignee) => assignee.login);
-            const hasClaimLabel = issue.labels.some((label) => (typeof label === 'string' ? label : label.name) === 'claimed');
-            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association);
+            const ref = {...context.repo, issue_number: snapshot.number};
+            const api = github.rest.issues;
+            const reply = body => api.createComment({...ref, body});
+            if (claim && release) return reply('Choose just one command, /claim or /release.');
 
-            if (wantsClaim) {
-              if (issue.state !== 'open') { await reply('@' + commenter + ' this issue is closed, so it cannot be claimed.'); return; }
-              if (holders.includes(commenter)) { await reply('@' + commenter + ' you already hold this issue.'); return; }
-              if (holders.length > 0 || hasClaimLabel) {
-                const who = holders.length > 0 ? holders.map((login) => '@' + login).join(', ') : 'someone';
-                await reply('@' + commenter + ' this issue is already claimed by ' + who + '. Pick another issue, or ask on this thread whether they want help. Nothing changed.');
-                return;
+            // Comment events can wait in the concurrency group with stale assignees.
+            async function read() {
+              const {data} = await api.get(ref);
+              return {
+                open: data.state === 'open',
+                holders: data.assignees.map(a => a.login),
+                labeled: data.labels.some(label => (label.name ?? label) === 'claimed')
+              };
+            }
+            const {open, holders, labeled} = await read();
+            const mine = holders.includes(login);
+            if (claim) {
+              if (!open) return reply('@' + login + ' this issue is closed, so it cannot be claimed.');
+              if (!mine && (holders.length || labeled)) {
+                const who = holders.length ? holders.map(h => '@' + h).join(', ') : 'another contributor';
+                return reply('@' + login + ' this issue is already claimed by ' + who + '. Ask here before starting work.');
               }
-              const assigned = await github.rest.issues.addAssignees({ ...context.repo, issue_number: issue.number, assignees: [commenter] });
-              await github.rest.issues.addLabels({ ...context.repo, issue_number: issue.number, labels: ['claimed'] });
-              const isAssigned = assigned.data.assignees.some((assignee) => assignee.login === commenter);
-              await reply(isAssigned
-                ? '@' + commenter + ' claimed. Open a draft pull request with `Closes #' + issue.number + '` at your first commit so nobody starts the same work. Stopping? Comment `/release`.'
-                : '@' + commenter + ' the `claimed` label is on, but GitHub would not assign you. A maintainer will assign you. Open a draft pull request with `Closes #' + issue.number + '` at your first commit.');
-              return;
+              if (!mine) {
+                const {data} = await api.addAssignees({...ref, assignees: [login]});
+                if (!data.assignees.some(a => a.login === login)) {
+                  return reply('@' + login + ' GitHub did not assign you. Ask a maintainer for help.');
+                }
+              }
+              // Retrying after an interrupted assignment repairs the missing label.
+              if (!labeled) await api.addLabels({...ref, labels: ['claimed']});
+              const after = await read();
+              if (!after.open || !after.labeled || !after.holders.includes(login)) {
+                throw new Error('Claim incomplete. Retry /claim.');
+              }
+              return reply('@' + login + ' you hold this issue. Open a draft pull request with `Closes #' +
+                snapshot.number + '` under ## Issue at your first commit. Stopping? Comment `/release`.');
             }
 
-            if (!holders.includes(commenter) && !isMaintainer) {
-              await reply('@' + commenter + ' only the person holding this issue, or a maintainer, can release it. Nothing changed.');
-              return;
+            if (!mine) {
+              const {data} = await github.rest.repos.getCollaboratorPermissionLevel({...context.repo, username: login});
+              if (!['admin', 'maintain', 'write'].includes(data.permission)) {
+                return reply('@' + login + ' only a holder or a maintainer with write access can release this issue.');
+              }
             }
-            if (holders.length === 0 && !hasClaimLabel) { await reply('Nobody holds this issue, so there is nothing to release.'); return; }
-            const toRemove = isMaintainer ? holders : holders.filter((login) => login === commenter);
-            if (toRemove.length > 0) {
-              await github.rest.issues.removeAssignees({ ...context.repo, issue_number: issue.number, assignees: toRemove });
+            if (!holders.length && !labeled) return reply('Nobody holds this issue.');
+            const remove = mine ? [login] : holders;
+            const last = remove.length === holders.length;
+            // Keep the holder authorized to retry if either write fails.
+            if (last && labeled) await api.removeLabel({...ref, name: 'claimed'});
+            if (remove.length) await api.removeAssignees({...ref, assignees: remove});
+            const after = await read();
+            if (remove.some(h => after.holders.includes(h)) || (last && after.labeled)) {
+              throw new Error('Release incomplete. Retry /release.');
             }
-            if (toRemove.length === holders.length && hasClaimLabel) {
-              await github.rest.issues.removeLabel({ ...context.repo, issue_number: issue.number, name: 'claimed' });
-            }
-            await reply('Released by @' + commenter + '. The issue is ready for someone else; a branch left behind stays, and the next person may build on it with credit.');
+            return reply('Released by @' + login + (after.holders.length ? '. Other assignees remain.' : '.'));

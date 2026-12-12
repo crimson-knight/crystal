@@ -37,17 +37,17 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 
 | Area | What you get | Guide |
 |---|---|---|
-| Incremental builds | `crystal-alpha watch` compiles, watches the files the build read, and recompiles when one changes. `build --incremental` keeps file fingerprints and a parse cache between builds. | [INCREMENTAL_PLAN.md](INCREMENTAL_PLAN.md), one article per phase (`IC_PHASE_*.md`) |
+| Incremental builds | `crystal-alpha watch` compiles, watches the files the build read, and recompiles when one changes. `build --incremental` saves file fingerprints on disk. Watch mode also keeps parsed files in memory between builds. | [INCREMENTAL_PLAN.md](INCREMENTAL_PLAN.md), one article per phase (`IC_PHASE_*.md`) |
 | WebAssembly | `--target wasm32-wasi` builds modules for wasmtime, wasmer and browsers. [WASM.md](WASM.md) is a tested map: each row has a proof that a spec runs again, so the map cannot drift. | [WASM_GUIDE.md](WASM_GUIDE.md), [WASM.md](WASM.md) |
 | Pure-Crystal libraries | Regex, YAML, text encodings and compression run on [Mica](https://github.com/amberframework/mica); Digest, OAuth and HTTP over TLS run on [Beryl](https://github.com/amberframework/beryl). Programs link no PCRE2, libyaml, zlib, iconv or OpenSSL by default. | [CHANGELOG.md](CHANGELOG.md), [doc/](doc/) |
 | Stricter checks | `crystal-alpha tool strict` converts files to strict form from inferred types, so code written by an agent is checked early and reads one way. | [SEPARATION.md](SEPARATION.md) |
 | Compatibility, measured | The [crystal-conformance](https://github.com/crimson-knight/crystal-conformance) suite runs Crystal 1.22.x programs on both compilers and compares the results. | [SEPARATION.md](SEPARATION.md) |
 
 > [!NOTE]
-> Module caching applies to multi-module builds. `--release`, `wasm32` and `--cross-compile` builds put every type in one module, so they rebuild it whole.
+> The diagram below shows multi-module builds. Release builds generate a single IR module, then by default split it into partitions so unchanged partitions can reuse compiled objects.
 
 > [!TIP]
-> The interpreter is gone. `crystal i` prints one line saying so and points to `crystal-alpha run`.
+> The interpreter is gone. Try `crystal-alpha i` to see the diagnostic. Use `crystal-alpha run FILE` to run a program.
 
 ## How an incremental rebuild works
 
@@ -56,7 +56,7 @@ flowchart LR
     save(["File saved"]) --> fingerprint["Fingerprint files<br/>(what changed?)"]
     fingerprint --> parse["Parse changed files<br/>in parallel"]
     parse --> check["Type-check<br/>read-only phases in parallel"]
-    check --> modules{"Module's source<br/>files unchanged?"}
+    check --> modules{"Cached object valid for this module<br/>and its dependencies?"}
     modules -- yes --> reuse["Reuse its object file<br/>no IR generated"]
     modules -- no --> generate["Generate IR,<br/>compile object"]
     reuse --> link(["Link"])

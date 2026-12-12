@@ -1,7 +1,7 @@
-<!-- Keep every heading. Write "None" under a heading that has nothing. The check "Contributor process (pull request)" reads the Issue section. -->
+<!-- Keep each heading. In Issue, link up to ten claimed issues. For a typo or broken link, replace the example with No issue: followed by at least three words on that line. -->
 
 ## Issue
-Closes #<!-- number -->. <!-- An issue you claimed with /claim. For an issue with several items, name the items this closes. When no issue applies (a typo, a broken link), replace this line with: No issue: <why, in a few words> -->
+Closes #<!-- number -->
 
 ## What
 <!-- One to three sentences naming the types, methods or settings this changes. -->

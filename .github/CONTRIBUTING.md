@@ -31,7 +31,7 @@ Work moves through four states, and you read each one from the issue and its pul
 
 - **Claim:** comment `/claim` on a line of its own on the issue. A workflow assigns you, adds the `claimed` label and replies. When someone else holds the issue, it says who and changes nothing. No reply after a few minutes means GitHub dropped the run: comment again.
 - **Show progress:** open a draft pull request with `Closes #N` at your first commit. It appears on the issue at once, so nobody starts the same work.
-- **Release:** comment `/release` on a line of its own when you stop. The workflow removes you and the `claimed` label, and the issue is Ready again. A maintainer's `/release` releases any holder. Your branch stays, and the next person may build on it with credit.
+- **Release:** comment `/release` on a line of its own when you stop. The workflow removes you and drops the `claimed` label when the last holder leaves. A maintainer with write access who is not a holder can release all holders. Your branch stays, and the next person may build on it with credit.
 - **A claim gone quiet:** ask on the issue whether the holder is still working on it. A maintainer may release a claim after an unanswered question in public. Nobody takes over a claim without that question asked first.
 
 ## What the pull request check does
@@ -63,3 +63,11 @@ Every pull request is reviewed by a fresh reviewer who did not write it, whoever
 - Compiler and standard library specs live in `spec/`, mirroring `src/`; the build and test commands are in the root [CONTRIBUTING.md](../CONTRIBUTING.md) and [UPGRADING.md](../UPGRADING.md).
 
 The root [CONTRIBUTING.md](../CONTRIBUTING.md) is upstream Crystal's guide to the compiler and its specs; it still describes how to build and test. Where it names upstream's issue tracker, RFC process or core team, this repository's issue tracker and this process apply.
+
+## Pull request inputs
+
+Under `## Issue`, write `Closes #N` or `Part of #N` for each of up to ten distinct issues in this repository. For a typo or broken link, use `No issue:` followed by at least three words on the same line. A reason never overrides a linked issue in that section. Bots are exempt.
+
+Use one command per comment. Retry `/claim` if assignment succeeds but the label is missing. A holder's `/release` removes only their assignment. A maintainer with write access who is not a holder can release all assignments. Retry an interrupted release with `/release`.
+
+Run `node --test .github/contributor.test.cjs` from the repository root with Node.js and Ruby to exercise both workflow scripts against simulated GitHub responses.
