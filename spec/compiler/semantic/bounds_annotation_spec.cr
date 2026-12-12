@@ -269,6 +269,28 @@ describe Crystal::BoundsAnnotation do
       CRYSTAL
   end
 
+  ["String", "Array(Int8)"].each do |type|
+    it "rejects a count one above Int32::MAX for #{type}" do
+      expect_raises(Crystal::TypeException, "outside 0..2147483647") { checked_bound(type, "0..2147483648") }
+    end
+  end
+
+  it "checks a field-specific reason on a range or enum" do
+    checked_bound("UInt8", %({0..255, "Bad byte"})).maximum.should eq(255)
+    checked_bound("String?", %({["A"], "Bad name"})).list_of_values.should eq(["A"])
+    expect_raises(Crystal::TypeException, "outside 0..255") { checked_bound("UInt8", %({0..256, "Bad byte"})) }
+  end
+
+  ["{1..2}", "{1..2, nil}", "{1..2, 1}", %({1..2, " "}), %({1..2, "A", "B"}), %({:non_nil, "no"})].each do |rule|
+    it "rejects an invalid rejection contract #{rule}" do
+      expect_raises(Crystal::TypeException, "expected a range or list and a nonempty rejection message") { checked_bound("Int32", rule) }
+    end
+  end
+
+  it "rejects a rejection message on a return value" do
+    assert_error %(@[Bounds(returns: {1..2, "bad"})]\ndef read : Int32\nend), "rejection message only applies to parameters"
+  end
+
   {
     "x: 0..256"       => "outside 0..255",
     "x: -1..255"      => "outside 0..255",

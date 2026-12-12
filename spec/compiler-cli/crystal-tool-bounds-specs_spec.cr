@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-private def run_boundary_specs(fixture : String, examples : Int32) : String
+private def run_boundary_specs(fixture : String, examples : UInt8) : String
   with_tempfile("edges.cr", "edges_spec.cr") do |source, output|
     File.write(source, fixture)
     capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
@@ -63,7 +63,7 @@ describe "crystal tool bounds-specs" do
   end
 
   it "executes both Int128 extremes, an Int128 enum nonmember and UInt64::MAX" do
-    run = run_boundary_specs(<<-CRYSTAL, 15)
+    run = run_boundary_specs(<<-CRYSTAL, 15_u8)
       @[Bounds(number: #{Int128::MIN}_i128..#{Int128::MAX}_i128, returns: #{Int128::MIN}_i128..#{Int128::MAX}_i128)]
       def wide(number : Int128) : Int128
         number
@@ -71,12 +71,12 @@ describe "crystal tool bounds-specs" do
 
       @[Bounds(choice: [1])]
       def select_one(choice : Int128)
-        raise ArgumentError.new unless choice == 1
+        raise ArgumentError.new("Invalid choice") unless choice == 1
       end
 
       @[Bounds(limit: #{UInt64::MAX}_u64..#{UInt64::MAX}_u64)]
       def maximum(limit : UInt64)
-        raise ArgumentError.new unless limit == UInt64::MAX
+        raise ArgumentError.new("Invalid limit") unless limit == UInt64::MAX
       end
       CRYSTAL
     run.should contain("accepts number = #{Int128::MIN}_i128")
@@ -87,10 +87,11 @@ describe "crystal tool bounds-specs" do
   end
 
   it "executes calls and compiler probes with quoted external names" do
-    run = run_boundary_specs(<<-'CRYSTAL', 12)
+    run = run_boundary_specs(<<-'CRYSTAL', 12_u8)
       @[Bounds(count: 1..1, size: 2..2)]
       def read_items("item-count" count : Int32, "item\"size" size : Int32)
-        raise ArgumentError.new unless count == 1 && size == 2
+        raise ArgumentError.new("Invalid count") unless count == 1
+        raise ArgumentError.new("Invalid size") unless size == 2
       end
       CRYSTAL
     run.should contain("refuses missing count")
@@ -98,7 +99,7 @@ describe "crystal tool bounds-specs" do
   end
 
   it "checks only the result when a String parameter is named returns" do
-    run = run_boundary_specs(<<-CRYSTAL, 1)
+    run = run_boundary_specs(<<-CRYSTAL, 1_u8)
       @[Bounds(returns: 1..3)]
       def measured_size(returns : String) : Int32
         returns.size
@@ -109,7 +110,7 @@ describe "crystal tool bounds-specs" do
   end
 
   it "accepts only nil for a required Nil parameter" do
-    run = run_boundary_specs(<<-CRYSTAL, 3)
+    run = run_boundary_specs(<<-CRYSTAL, 3_u8)
       @[Bounds(value: :nilable)]
       def only_nil(value : Nil)
       end
@@ -119,12 +120,113 @@ describe "crystal tool bounds-specs" do
     run.should contain("refuses missing value")
   end
 
+  it "executes both neighbors of the signed 64-bit range for abstract Int" do
+    run = run_boundary_specs(<<-CRYSTAL, 7_u8)
+      @[Bounds(value: #{Int64::MIN}_i64..#{Int64::MAX}_i64)]
+      def signed_window(value : Int)
+        raise ArgumentError.new("Invalid value") unless Int64::MIN <= value <= Int64::MAX
+      end
+      CRYSTAL
+    run.should contain("accepts value = #{Int64::MIN}_i64")
+    run.should contain("accepts value = #{Int64::MAX}_i64")
+    run.should contain("refuses value = -9223372036854775809_i128")
+    run.should contain("refuses value = 9223372036854775808_u64")
+  end
+
+  it "executes abstract Int extrema and a UInt128 neighbor across the signed 128-bit limit" do
+    run = run_boundary_specs(<<-CRYSTAL, 11_u8)
+      @[Bounds(value: #{Int128::MIN}_i128..#{UInt128::MAX}_u128, returns: #{Int128::MIN}_i128..#{UInt128::MAX}_u128)]
+      def widest(value : Int) : Int
+        value
+      end
+
+      @[Bounds(high: #{Int128::MAX}_u128..#{Int128::MAX}_u128)]
+      def unsigned_window(high : UInt128)
+        raise ArgumentError.new("Invalid high") unless high == Int128::MAX
+      end
+      CRYSTAL
+    run.should contain("accepts value = #{UInt128::MAX}_u128")
+    run.should contain("accepts value = #{Int128::MIN}_i128")
+    run.should contain("refuses high = 170141183460469231731687303715884105728_u128")
+  end
+
+  it "executes nullable fixtures with a bound, without one and on a return-only method" do
+    run = run_boundary_specs(<<-CRYSTAL, 7_u8)
+      alias Label = String?
+      @[Bounds(count: 1..1)]
+      def labeled(count : Int32?, label : Label, flag : Bool | Nil)
+        raise "fixture" unless label.nil? && flag.nil?
+        raise ArgumentError.new("Invalid count") unless count.nil? || count == 1
+      end
+
+      @[Bounds(returns: [true])]
+      def empty_label(label : String?, key : Int32 | String | Nil) : Bool
+        label.nil? && key.nil?
+      end
+      CRYSTAL
+    run.should contain("accepts count = nil")
+    run.should contain("checks the return value")
+  end
+
+  it "refuses ambiguous probes for local, annotated and inherited overloads" do
+    [
+      "def select_edge(value : Bool)\nend",
+      "@[Bounds(value: :nilable)]\ndef select_edge(value : Nil)\nend",
+      "def select_edge\nend",
+    ].each do |competitor|
+      with_tempfile("overload.cr", "overload_spec.cr") do |source, output|
+        File.write(source, "#{competitor}\n@[Bounds(value: 1..2)]\ndef select_edge(value : Int32)\nend")
+        result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output])
+        result.should(be_failure(1)).error.should contain("ambiguous overloaded specs for ::select_edge")
+        File.exists?(output).should be_false
+      end
+    end
+    with_tempfile("inherited.cr", "inherited_spec.cr") do |source, output|
+      File.write(source, <<-CRYSTAL)
+        class Parent
+          def read(value : Bool)
+          end
+        end
+        class Child < Parent
+          @[Bounds(value: 1..2)]
+          def read(value : Int32)
+          end
+        end
+        CRYSTAL
+      result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output])
+      result.should(be_failure(1)).error.should contain("ambiguous overloaded specs for Child#read")
+      File.exists?(output).should be_false
+    end
+  end
+
+  it "catches an unrelated ArgumentError and a longer message containing the expected reason" do
+    with_tempfile("reason.cr", "reason_spec.cr") do |source, output|
+      fixture = <<-'CRYSTAL'
+        @[Bounds(month: {1..12, "Month \"out of range\""})]
+        def calendar(month : Int32)
+          raise ArgumentError.new("Month \"out of range\"") unless 1 <= month <= 12
+        end
+        CRYSTAL
+      File.write(source, fixture)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "--output=#{output}"]).should be_success
+      args = [crystal, "spec", output, "--no-color", "-e", "refuses month ="]
+      capture_result_within(args).should(be_success).output.should contain("2 examples, 0 failures")
+      ["Invalid year", "Month \\\"out of range\\\" today"].each do |reason|
+        File.write(source, fixture.gsub(%(ArgumentError.new("Month \\"out of range\\"")), %(ArgumentError.new("#{reason}"))))
+        run = capture_result_within(args)
+        run.should(be_failure(1)).output.should contain("2 examples, 2 failures")
+        run.output.should contain("refuses month = 0")
+        run.output.should contain("refuses month = 13")
+      end
+    end
+  end
+
   it "runs the generated cases and catches an implementation accepting the next value" do
     with_tempfile("bounded.cr", "bounded_spec.cr", "bounded.json") do |source, output, schema|
       fixture = <<-CRYSTAL
         @[Bounds(count: 1..2, returns: 2..4)]
         def double_count(count : Int32) : Int32
-          raise ArgumentError.new unless 1 <= count <= 2
+          raise ArgumentError.new("Invalid count") unless 1 <= count <= 2
           count * 2
         end
         CRYSTAL

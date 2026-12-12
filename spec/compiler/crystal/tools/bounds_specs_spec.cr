@@ -250,8 +250,8 @@ describe Crystal::BoundsSpecs::Generator do
     specs.should contain("result = twice(count: 1)")
     specs.should contain("result = twice(count: 3)")
     specs.should contain("2 <= result <= 6")
-    specs.should contain("expect_raises(ArgumentError) { twice(count: 0) }")
-    specs.should contain("expect_raises(ArgumentError) { twice(count: 4) }")
+    specs.should contain(%(expect_raises(ArgumentError) { twice(count: 0) }.message.should eq("Invalid count")))
+    specs.should contain(%(expect_raises(ArgumentError) { twice(count: 4) }.message.should eq("Invalid count")))
     specs.should contain(%|expect_bounds_diagnostic("twice(count: false)"|)
     specs.should contain(%|expect_bounds_diagnostic("twice(count: nil)"|)
     specs.should contain(%|expect_bounds_diagnostic("twice()"|)
@@ -300,5 +300,49 @@ describe Crystal::BoundsSpecs::Generator do
     expect_raises(Crystal::BoundsSpecs::Error, "exceeds 65536") { generator.specs("./example") }
     bounds_generator("@[Bounds(s: 1..65535)]\ndef read(s : String)\nend")
       .specs("./example").should contain(%("é" * 65536))
+  end
+
+  it "retains all 128 unsigned bits in JSON and respects exclusive neighbors" do
+    code = "@[Bounds(x: 0..#{UInt128::MAX}_u128)]\ndef widest(x : UInt128)\nend"
+    bounds_generator(code).schemas.to_json.should contain(%("maximum":#{UInt128::MAX}))
+    bound_samples("0..#{UInt128::MAX}_u128", "UInt128").refused.should be_empty
+    bound_samples("#{Int128::MIN}_i128..#{UInt128::MAX}_u128", "Int").refused.should be_empty
+    bound_samples("#{Int128::MAX}_i128...170141183460469231731687303715884105728_u128", "Int").accepted.should eq(["#{Int128::MAX}_i128"])
+    bound_samples("#{Int128::MAX}_i128..#{Int128::MAX}_i128", "Int").refused.should eq(["#{Int128::MAX - 1}_i128", "170141183460469231731687303715884105728_u128"])
+  end
+
+  it "preserves the maximum String and Array counts without allocating them" do
+    generator = bounds_generator <<-CRYSTAL
+      @[Bounds(text: 2147483647..2147483647, items: 2147483647..2147483647)]
+      def edges(text : String, items : Array(UInt8))
+      end
+      CRYSTAL
+    schema = generator.schemas.to_json
+    schema.should contain(%("minLength":2147483647,"maxLength":2147483647))
+    schema.should contain(%("minItems":2147483647,"maxItems":2147483647))
+    expect_raises(Crystal::BoundsSpecs::Error, "generated length 2147483647 exceeds 65536") { generator.specs("./edges") }
+  end
+
+  it "detects competing class methods inherited from an ancestor" do
+    generator = bounds_generator <<-CRYSTAL
+      class Parent
+        def self.read(value : Bool = false)
+        end
+      end
+      class Child < Parent
+        @[Bounds(value: 1..2)]
+        def self.read(value : Int32)
+        end
+      end
+      CRYSTAL
+    expect_raises(Crystal::BoundsSpecs::Error, "ambiguous overloaded specs for Child.read") { generator.specs("./sample") }
+  end
+
+  it "keeps nullable item schemas and nil fixtures separate from array nilability" do
+    generator = bounds_generator("@[Bounds(a: 0..1)]\ndef read(a : Array(String?)?)\nend")
+    generator.specs("./sample").should contain("read(a: Array(String | Nil).new(1, nil))")
+    schema = generator.schemas.to_json
+    schema.should contain(%("type":["array","null"]))
+    schema.should contain(%("items":{"type":["string","null"]}))
   end
 end
