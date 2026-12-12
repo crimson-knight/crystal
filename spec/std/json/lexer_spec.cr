@@ -75,13 +75,17 @@ private def it_lexes_float(string, float_value, file = __FILE__, line = __LINE__
   end
 end
 
-private def it_errors_to_lex(string, *, file = __FILE__, line = __LINE__)
+private def it_errors_to_lex(string, message, *, io_message = message, file = __FILE__, line = __LINE__)
   it "errors if lexing #{string} from String", file: file, line: line do
-    expect_raises(Exception) { JSON::Lexer.new(string).next_token }
+    error = expect_raises(JSON::ParseException) { JSON::Lexer.new(string).next_token }
+    error.class.should eq(JSON::ParseException)
+    error.message.should eq(message)
   end
 
   it "errors if lexing #{string} from IO", file: file, line: line do
-    expect_raises(Exception) { JSON::Lexer.new(IO::Memory.new(string)).next_token }
+    error = expect_raises(JSON::ParseException) { JSON::Lexer.new(IO::Memory.new(string)).next_token }
+    error.class.should eq(JSON::ParseException)
+    error.message.should eq(io_message)
   end
 end
 
@@ -92,8 +96,8 @@ describe JSON::Lexer do
   end
 
   it_lexes_string "\" \"", " "
-  it_errors_to_lex "\"\u001f\""
-  it_errors_to_lex "\" "
+  it_errors_to_lex "\"\u001f\"", "Unexpected char '\u001f' at line 1, column 2"
+  it_errors_to_lex "\" ", "Unterminated string at line 1, column 3"
   it_lexes "", :EOF, expected_to_s: "<EOF>"
   it_lexes "{", :begin_object
   it_lexes "}", :end_object
@@ -119,10 +123,12 @@ describe JSON::Lexer do
   it_lexes_string "\"\\uD840\\uDC00\"", 0x20000.unsafe_chr.to_s
   it_lexes_string "\"\\uDBFF\\uDFFF\"", 0x10ffff.unsafe_chr.to_s
   it_lexes_string "\"\\uD834\\uDD1E\"", "𝄞"
-  it_errors_to_lex %("\\uD800")
-  it_errors_to_lex %("\\uDC00")
-  it_errors_to_lex %("\\uD800\\u0020")
-  it_errors_to_lex "2\x003"
+  it_errors_to_lex %("\\uD800"), "Unterminated UTF-16 sequence at line 1, column 8"
+  it_errors_to_lex %("\\uDC00"), "Invalid UTF-16 sequence at line 1, column 7"
+  it_errors_to_lex %("\\uD800\\u0020"), "Invalid UTF-16 sequence at line 1, column 13"
+  # The IO reader detects NUL before updating its current character.
+  it_errors_to_lex "2\x003", "Unexpected char '\0' at line 1, column 2",
+    io_message: "Unexpected char '2' at line 1, column 2"
   it_lexes_int "0", 0
   it_lexes_int "1", 1
   it_lexes_int "1234", 1234

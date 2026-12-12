@@ -150,6 +150,33 @@ describe "IO::Sized" do
   end
 
   describe "#skip" do
+    it "preserves the position and remaining count when skipping zero bytes" do
+      source = IO::Memory.new("abc")
+      sized = IO::Sized.new(source, 3)
+      sized.skip(1)
+      sized.skip(0)
+      source.pos.should eq(1)
+      sized.read_remaining.should eq(2_u64)
+    end
+
+    it "rejects a negative count without rewinding or increasing the limit" do
+      source = IO::Memory.new("abc")
+      sized = IO::Sized.new(source, 3)
+      sized.skip(1)
+      error = expect_raises(ArgumentError) { sized.skip(-1) }
+      error.message.should eq("Negative bytes_count")
+      source.pos.should eq(1)
+      sized.read_remaining.should eq(2_u64)
+    end
+
+    it "advances by one byte for the smallest positive count" do
+      source = IO::Memory.new("abc")
+      sized = IO::Sized.new(source, 3)
+      sized.skip(1)
+      source.pos.should eq(1)
+      sized.read_remaining.should eq(2_u64)
+    end
+
     it "accepts the exact limit and leaves the next byte for the underlying IO" do
       source = IO::Memory.new("abc!")
       sized = IO::Sized.new(source, 3)
@@ -161,14 +188,16 @@ describe "IO::Sized" do
     it "rejects one byte past the limit before consuming input" do
       source = IO::Memory.new("abc!")
       sized = IO::Sized.new(source, 3)
-      expect_raises(IO::EOFError) { sized.skip(4_i64) }
+      error = expect_raises(IO::EOFError) { sized.skip(4_i64) }
+      error.message.should eq("End of file reached")
       sized.read_remaining.should eq(3_u64)
       source.pos.should eq(0)
     end
 
     it "keeps the remaining count when the underlying byte is missing" do
       sized = IO::Sized.new(IO::Memory.new, 1)
-      expect_raises(IO::EOFError) { sized.skip(1) }
+      error = expect_raises(IO::EOFError) { sized.skip(1) }
+      error.message.should eq("End of file reached")
       sized.read_remaining.should eq(1_u64)
     end
   end
@@ -179,8 +208,9 @@ describe "IO::Sized" do
     sized.skip(3)
     sized.read_char.should eq('4')
 
-    expect_raises(IO::EOFError) do
+    error = expect_raises(IO::EOFError) do
       sized.skip(6)
     end
+    error.message.should eq("End of file reached")
   end
 end

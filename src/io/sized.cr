@@ -1,5 +1,7 @@
 # crystal: strict
 require "strict"
+# The bootstrap compiler loads IO through String before the prelude loads annotations.
+require "annotations"
 
 # An `IO` that wraps another `IO`, setting a limit for the number of bytes that can be read.
 #
@@ -67,9 +69,13 @@ class IO::Sized < IO
     peek
   end
 
+  # Skips *bytes_count* bytes and reduces `#read_remaining` by that amount.
+  # Raises `ArgumentError` for a negative count and `IO::EOFError` if the count
+  # exceeds the remaining limit or the underlying IO ends early.
   @[Override]
   def skip(bytes_count : Int) : Nil
     check_open
+    raise ArgumentError.new "Negative bytes_count" if bytes_count < 0
 
     if bytes_count <= @read_remaining
       @io.skip(bytes_count)
