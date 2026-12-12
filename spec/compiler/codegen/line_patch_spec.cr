@@ -35,10 +35,10 @@ private MODEL_SOURCE = <<-CRYSTAL
 private LIST_OF_SOURCES = {
   "macros.cr" => <<-CRYSTAL,
     macro define_reader(name, value)
-      @[NoInline]
       def {{name}} : Int32
-        raise "raised inside generated answer" if ARGV[0]? == "macro"
-        {{value}} &+ @base
+        result = {{value}} &+ @base
+        raise "raised inside generated answer" if @base < 0
+        result
       end
     end
     CRYSTAL
@@ -56,7 +56,7 @@ private LIST_OF_SOURCES = {
     require "./bystander"
 
     mode = ARGV[0]? || ""
-    model = Model.new(mode == "boom" ? 1000 : 0)
+    model = Model.new(mode == "boom" ? 1000 : (mode == "macro" ? -1 : 0))
     puts model.total
     puts model.answer
     puts model.narrow(mode == "cast" ? "text" : 3)
