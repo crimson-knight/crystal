@@ -107,8 +107,11 @@ end
 # ```
 #
 # The compiler checks declarations. Methods enforce their own limits and
-# raise `ArgumentError` for invalid values. `crystal tool bounds-specs`
-# generates executable examples and OpenAPI 3.1 schemas.
+# raise `ArgumentError` for invalid values. Generated tests expect the exact
+# message `Invalid <parameter>` by default. Pair a range or list with a
+# message to override it, as in `@[Bounds(month: {1..12, "Bad month"})]`.
+# `crystal tool bounds-specs` generates executable examples and OpenAPI
+# 3.1 schemas.
 annotation Bounds
 end
 

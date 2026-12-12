@@ -1,12 +1,14 @@
 module Crystal
   class Program
+    # Declarations to check after the top-level pass has resolved aliases.
     getter list_of_bounded_methods = [] of Def
   end
 
-  # One checked field of @[Bounds]. Keep integer arithmetic exact, including
-  # the neighbors of Int64::MIN and UInt64::MAX. Never evaluate expressions.
+  # One checked field of @[Bounds]. The integer domain of Int spans both
+  # Int128::MIN and UInt128::MAX. Floats would lose integer neighbors.
   struct BoundsAnnotation
-    alias Edge = Int128 | Float64
+    alias IntegerEdge = Int128 | UInt128
+    alias Edge = IntegerEdge | Float64
     alias Scalar = Edge | String | Bool
 
     getter field : String
@@ -16,7 +18,10 @@ module Crystal
     getter maximum : Edge?
     getter list_of_values : Array(Scalar)?
     getter element_type : Type?
+    getter rejection_message : String
 
+    # Resolves all constraints on a method. Raises TypeException for
+    # duplicate, untyped, unknown or incompatible fields.
     def self.from(method : Def, program : Program) : Hash(String, self)
       by_field = {} of String => BoundsAnnotation
       method.annotations(program.bounds_annotation).try &.each do |ann|
@@ -42,7 +47,20 @@ module Crystal
       by_field
     end
 
+    # Validates a literal rule and normalizes exclusive ends to inclusive ones.
     def initialize(@field : String, type : Type, rule : ASTNode)
+      @rejection_message = "Invalid #{@field}"
+      if rule.is_a?(TupleLiteral)
+        rule.raise "a rejection message only applies to parameters" if @field == "returns"
+        parts = rule.elements
+        message = parts.last?
+        unless parts.size == 2 && (parts.first.is_a?(RangeLiteral) || parts.first.is_a?(ArrayLiteral)) &&
+               message.is_a?(StringLiteral) && !message.value.blank?
+          rule.raise "expected a range or list and a nonempty rejection message for '#{@field}'"
+        end
+        @rejection_message = message.value
+        rule = parts.first
+      end
       @nullable = type.nilable?
       if type.is_a?(UnionType)
         members = type.union_types
@@ -54,7 +72,7 @@ module Crystal
       end
       @value_type = type.devirtualize
       if (array = @value_type.as?(GenericClassInstanceType)) && array.generic_type == type.program.array
-        @element_type = array.type_vars.values.first.type.devirtualize
+        @element_type = array.type_vars.values.first.type.remove_alias.devirtualize
       end
 
       case rule
@@ -62,9 +80,9 @@ module Crystal
         first = endpoint(rule.from)
         last = endpoint(rule.to)
         if rule.exclusive?
-          if last.is_a?(Int128)
+          if last.is_a?(IntegerEdge)
             rule.raise "empty range for '#{@field}'" if last <= first
-            last -= 1
+            last = BoundsAnnotation.previous_integer(last)
           else
             last = previous_float(last)
           end
@@ -87,27 +105,46 @@ module Crystal
       end
     end
 
+    # Whether a range measures characters or array items.
     def length? : Bool
       @value_type == @value_type.program.string || !@element_type.nil?
     end
 
+    # Whether the field is a concrete integer or abstract Int.
     def integer? : Bool
       @value_type.is_a?(IntegerType) || @value_type == @value_type.program.int
     end
 
-    def integer_limits : Tuple(Int128, Int128)
+    # Returns the inclusive representable domain of an integer or length.
+    def integer_limits : Tuple(Int128, IntegerEdge)
       return {0_i128, Int32::MAX.to_i128} if length?
       if integer = @value_type.as?(IntegerType)
+        return {0_i128, UInt128::MAX} if integer == @value_type.program.uint128
         low, high = integer.range
         return {low.to_i128, high.to_i128}
       end
-      {Int64::MIN.to_i128, Int64::MAX.to_i128}
+      {Int128::MIN, UInt128::MAX}
     end
 
+    # Steps down from an edge above the domain minimum. Canonicalizes the
+    # first unsigned-only value's predecessor for comparisons and emission.
+    def self.previous_integer(value : IntegerEdge) : IntegerEdge
+      return Int128::MAX if value == Int128::MAX.to_u128 + 1_u128
+      value - 1
+    end
+
+    # Steps up from an edge below the domain maximum, widening at Int128::MAX.
+    def self.next_integer(value : IntegerEdge) : IntegerEdge
+      return Int128::MAX.to_u128 + 1_u128 if value == Int128::MAX
+      value + 1
+    end
+
+    # Returns the predecessor at the field's declared precision.
     def previous_float(value : Float64) : Float64
       @value_type == @value_type.program.float32 ? value.to_f32.prev_float.to_f64 : value.prev_float
     end
 
+    # Returns the successor at the field's declared precision.
     def next_float(value : Float64) : Float64
       @value_type == @value_type.program.float32 ? value.to_f32.next_float.to_f64 : value.next_float
     end
@@ -117,10 +154,7 @@ module Crystal
         unless node.is_a?(NumberLiteral) && (node.kind.signed_int? || node.kind.unsigned_int?)
           node.raise "expected an integer for '#{@field}'"
         end
-        if @value_type == @value_type.program.uint128
-          node.raise "@[Bounds] supports unsigned integer limits through UInt64"
-        end
-        number = node.value.to_i128?
+        number = node.value.to_i128? || node.value.to_u128?
         low, high = integer_limits
         unless number && low <= number <= high
           node.raise "limit for '#{@field}' is outside #{low}..#{high}"

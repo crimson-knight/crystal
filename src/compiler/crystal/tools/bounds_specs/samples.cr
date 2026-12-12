@@ -1,11 +1,14 @@
 module Crystal::BoundsSpecs
   # Samples are source expressions. Literal strings always go through inspect.
   struct Samples
-    MAX_LENGTH = 65_536
+    MAX_LENGTH = 65_536_u32
 
+    # Uses the same validated field for inputs and result predicates.
     def initialize(@bound : BoundsAnnotation)
     end
 
+    # Returns values at both inclusive edges, every enum member or a single
+    # fixture. Raises Error for unsupported fixtures and oversized examples.
     def accepted : Array(String)
       if values = @bound.list_of_values
         values.map { |value| literal(value) }
@@ -18,6 +21,7 @@ module Crystal::BoundsSpecs
       end
     end
 
+    # Samples only representable neighbors, or a nonmember of an enum.
     def refused : Array(String)
       if values = @bound.list_of_values
         return [nonmember(values)].compact
@@ -25,10 +29,10 @@ module Crystal::BoundsSpecs
       low = @bound.minimum
       high = @bound.maximum
       outside = [] of String
-      if low.is_a?(Int128) && high.is_a?(Int128)
+      if low.is_a?(BoundsAnnotation::IntegerEdge) && high.is_a?(BoundsAnnotation::IntegerEdge)
         first, last = @bound.integer_limits
-        outside << example(low - 1) if low > first
-        outside << example(high + 1) if high < last
+        outside << example(BoundsAnnotation.previous_integer(low)) if low > first
+        outside << example(BoundsAnnotation.next_integer(high)) if high < last
       elsif low.is_a?(Float64) && high.is_a?(Float64)
         before = @bound.previous_float(low)
         after = @bound.next_float(high)
@@ -38,6 +42,7 @@ module Crystal::BoundsSpecs
       outside
     end
 
+    # Builds the assertion for a result, including its declared nilability.
     def result_check : String
       check = if values = @bound.list_of_values
                 "[#{values.join(", ") { |value| literal(value) }}].includes?(result)"
@@ -54,11 +59,16 @@ module Crystal::BoundsSpecs
       "(#{check}).should be_true"
     end
 
+    # Chooses a scalar fixture or nil for a required nullable union.
+    # Raises Error when the caller must supply a domain-specific value.
     def self.default(type : Type) : String
+      return "nil" if type.is_a?(UnionType) && type.nilable?
       case type
       when type.program.nil_type then "nil"
       when type.program.string   then %("x")
       when type.program.bool     then "false"
+      when type.program.char     then "'x'"
+      when type.program.symbol   then ":x"
       when type.program.int      then "0"
       when IntegerType, FloatType
         "#{type}.new(0)"
@@ -73,7 +83,7 @@ module Crystal::BoundsSpecs
         raise Error.new("generated length #{value} exceeds #{MAX_LENGTH} for '#{@bound.field}'")
       end
       if element = @bound.element_type
-        "Array(#{element}).new(#{value}, #{Samples.default(element)})"
+        "#{@bound.value_type}.new(#{value}, #{Samples.default(element)})"
       else
         %("é" * #{value})
       end
@@ -84,8 +94,16 @@ module Crystal::BoundsSpecs
       type = @bound.value_type
       # The lexer checks the literal's width before a constructor can convert it.
       return "#{value}_i128" if type == type.program.int128
+      return "#{value}_u128" if type == type.program.uint128
       return "#{value}_u64" if type == type.program.uint64
-      return value.to_s if type == type.program.int || type == type.program.int32 || type == type.program.float64
+      if type == type.program.int
+        return "#{value}_u128" if value > Int128::MAX
+        return "#{value}_i128" if value < Int64::MIN || value > UInt64::MAX
+        return "#{value}_u64" if value > Int64::MAX
+        return "#{value}_i64" if value < Int32::MIN || value > Int32::MAX
+        return value.to_s
+      end
+      return value.to_s if type == type.program.int32 || type == type.program.float64
       "#{type}.new(#{value})"
     end
 

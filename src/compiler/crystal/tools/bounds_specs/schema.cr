@@ -1,4 +1,5 @@
 module Crystal::BoundsSpecs
+  # Raised when a checked declaration cannot be exported or exercised.
   class Error < Exception
   end
 
@@ -10,31 +11,42 @@ module Crystal::BoundsSpecs
     @minimum : BoundsAnnotation::Edge?
     @maximum : BoundsAnnotation::Edge?
     @[JSON::Field(key: "minLength")]
-    @minimum_length : Int128?
+    @minimum_length : UInt32?
     @[JSON::Field(key: "maxLength")]
-    @maximum_length : Int128?
+    @maximum_length : UInt32?
     @[JSON::Field(key: "minItems")]
-    @minimum_items : Int128?
+    @minimum_items : UInt32?
     @[JSON::Field(key: "maxItems")]
-    @maximum_items : Int128?
-    @items : Schema?
+    @maximum_items : UInt32?
+    @[JSON::Field(key: "items")]
+    @item_schema : Schema?
     @[JSON::Field(key: "enum")]
     @list_of_values : Array(BoundsAnnotation::Scalar | Nil)?
 
-    def initialize(@type : String)
+    # Describes an array item, preserving nullable scalar elements.
+    def initialize(element : Type)
+      if element.is_a?(UnionType) && element.union_types.size == 2 && element.union_types.any?(&.nil_type?)
+        members = element.union_types
+        scalar = members.first.nil_type? ? members.last : members.first
+        @type = [Schema.scalar_type(scalar.devirtualize), "null"]
+      else
+        @type = Schema.scalar_type(element)
+      end
     end
 
+    # Maps a checked field to a JSON Schema fragment. Lengths have already
+    # passed the compiler's 0..Int32::MAX check before conversion.
     def initialize(bound : BoundsAnnotation)
       if element = bound.element_type
         kind = "array"
-        @items = Schema.new(Schema.scalar_type(element))
-        @minimum_items = bound.minimum.as?(Int128)
-        @maximum_items = bound.maximum.as?(Int128)
+        @item_schema = Schema.new(element)
+        @minimum_items = bound.minimum.as?(Int128).try(&.to_u32)
+        @maximum_items = bound.maximum.as?(Int128).try(&.to_u32)
       else
         kind = Schema.scalar_type(bound.value_type)
         if bound.length?
-          @minimum_length = bound.minimum.as?(Int128)
-          @maximum_length = bound.maximum.as?(Int128)
+          @minimum_length = bound.minimum.as?(Int128).try(&.to_u32)
+          @maximum_length = bound.maximum.as?(Int128).try(&.to_u32)
         else
           @minimum = bound.minimum
           @maximum = bound.maximum
@@ -49,6 +61,8 @@ module Crystal::BoundsSpecs
       end
     end
 
+    # Maps Nil, strings, booleans, integers and floats. Raises Error for
+    # types without a scalar wire representation.
     def self.scalar_type(type : Type) : String
       case type
       when type.program.nil_type         then "null"

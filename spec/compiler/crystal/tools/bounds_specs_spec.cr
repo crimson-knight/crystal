@@ -1,17 +1,17 @@
 require "../../../spec_helper"
 
-private def bounds_generator(code : String)
+private def bounds_generator(code : String) : Crystal::BoundsSpecs::Generator
   program = top_level_semantic(code).program
   Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
 end
 
-private def bound_samples(rule : String, type : String = "Int32")
+private def bound_samples(rule : String, type : String = "Int32") : Crystal::BoundsSpecs::Samples
   program = top_level_semantic("@[Bounds(value: #{rule})]\ndef sample(value : #{type})\nend").program
   bound = Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.first, program)["value"]
   Crystal::BoundsSpecs::Samples.new(bound)
 end
 
-private def bounded_doc(rule : String)
+private def bounded_doc(rule : String) : Crystal::Doc::Method
   program = top_level_semantic("@[Bounds(text: #{rule})]\ndef display(text : String)\nend", wants_doc: true).program
   generator = Doc::Generator.new(program, ["."])
   Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false)
@@ -344,5 +344,71 @@ describe Crystal::BoundsSpecs::Generator do
     schema = generator.schemas.to_json
     schema.should contain(%("type":["array","null"]))
     schema.should contain(%("items":{"type":["string","null"]}))
+  end
+
+  it "describes typed counts and nil markers in HTML and JSON alongside prose" do
+    program = top_level_semantic(<<-CRYSTAL, wants_doc: true).program
+      # Count selected items.
+      @[Bounds(tags: {0...3, "Bad list"}, flag: :non_nil, returns: :nilable)]
+      def chosen("tag-list" tags : Array(Bool)?, flag : Bool) : String?
+      end
+      CRYSTAL
+    generator = Doc::Generator.new(program, ["."])
+    method = Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false)
+    html = method.formatted_doc || fail "expected bounds"
+    html.should contain("Count selected items.")
+    html.should contain("<code>tags</code> 0..2 items or nil")
+    html.should contain("<code>flag</code> Bool (non-nil)")
+    html.should contain("<code>returns</code> String or nil")
+    method.to_json.should contain(%("bounds":{"tags":"0..2 items or nil","flag":"Bool (non-nil)","returns":"String or nil"}))
+  end
+
+  it "emits at the allocation edge and rejects the first excessive item or character" do
+    ["Array(UInt8)", "String"].each do |type|
+      bound_samples("0..65535", type).refused.first.should contain("65536")
+      bound_samples("65536..65536", type).accepted.first.should contain("65536")
+      expect_raises(Crystal::BoundsSpecs::Error, "generated length 65537 exceeds 65536") { bound_samples("0..65536", type).refused }
+      expect_raises(Crystal::BoundsSpecs::Error, "generated length 65537 exceeds 65536") { bound_samples("65537..65537", type).accepted }
+    end
+  end
+
+  it "rejects a bounded multi-type fixture even if nil or false would match" do
+    {"String | Bool" => ":non_nil", "String | Bool | Nil" => ":nilable"}.each do |type, marker|
+      generator = bounds_generator("@[Bounds(value: #{marker})]\ndef read(value : #{type})\nend")
+      expect_raises(Crystal::BoundsSpecs::Error, "single fixture type") { generator.specs("./sample") }
+      expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
+    end
+    generator = bounds_generator("@[Bounds(returns: 0..1)]\ndef read(value : Int32 | String) : Int32\nend")
+    expect_raises(Crystal::BoundsSpecs::Error, "scalar fixture") { generator.specs("./sample") }
+  end
+
+  it "distinguishes marker fixtures from unsupported wire types" do
+    {"Char" => "'x'", "Symbol" => ":x"}.each do |type, fixture|
+      generator = bounds_generator("@[Bounds(value: :non_nil)]\ndef edge(value : #{type})\nend")
+      generator.specs("./sample").should contain("edge(value: #{fixture})")
+      expect_raises(Crystal::BoundsSpecs::Error, "scalar schema for #{type}") { generator.schemas }
+    end
+  end
+
+  {
+    "private def read(value : Int32)"   => "public concrete method",
+    "protected def read(value : Int32)" => "public concrete method",
+    "def read(value : Int32, *others)"  => "public concrete method",
+    "def read(value : Int32, **others)" => "public concrete method",
+    "def read(value : Int32, &block)"   => "public concrete method",
+    "def read(_ value : Int32)"         => "expected a named argument",
+    "def read=(value : Int32)"          => "ordinary method name",
+  }.each do |signature, reason|
+    it "refuses unsupported signature #{signature}" do
+      generator = bounds_generator("class Reader\n@[Bounds(value: 1..2)]\n#{signature}\nend\nend")
+      expect_raises(Crystal::BoundsSpecs::Error, reason) { generator.specs("./sample") }
+    end
+  end
+
+  ["abstract class Shape", "module Shape", "class Shape(T)"].each do |declaration|
+    it "rejects an unconstructible receiver in #{declaration}" do
+      generator = bounds_generator("#{declaration}\n@[Bounds(value: 1..2)]\ndef read(value : Int32)\nend\nend")
+      expect_raises(Crystal::BoundsSpecs::Error, "concrete receiver") { generator.specs("./sample") }
+    end
   end
 end

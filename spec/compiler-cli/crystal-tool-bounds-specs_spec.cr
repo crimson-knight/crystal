@@ -18,6 +18,7 @@ describe "crystal tool bounds-specs" do
 
     it "explains the two output choices" do
       help = Process.capture_result(crystal, "tool", "bounds-specs", "--help").should(be_success).output
+      Process.capture_result(crystal, "tool", "bounds-specs", "-h").should(be_success).output.should eq(help)
       help.should contain("FILE [-o FILE_spec.cr] [--openapi FILE.json]")
       help.should contain("Specify at least one of -o or --openapi")
     end
@@ -33,6 +34,47 @@ describe "crystal tool bounds-specs" do
     end
 
     context "just past the boundary" do
+      it "refuses unknown options and missing option arguments" do
+        {"--other" => "Invalid option", "-o" => "Missing option", "--output" => "Missing option", "--openapi" => "Missing option"}.each do |flag, message|
+          result = capture_result_within([crystal, "tool", "bounds-specs", flag])
+          result.should(be_failure(1)).error.should contain("#{message}: #{flag}")
+        end
+      end
+
+      it "preflights both destinations and preserves existing entries" do
+        with_tempfile("input file.cr", "first_spec.cr", "second.json", "absent") do |source, output, schema, missing|
+          args = [crystal, "tool", "bounds-specs", source]
+          capture_result_within(args + ["-o", output]).should(be_failure(1)).error.should contain("expected a Crystal source file:")
+          File.write(source, "@[Bounds(value: :non_nil)]\ndef read_value(value : Bool)\nend")
+          {
+            ["-o", output, "--output", schema]                  => "only one spec destination",
+            ["--openapi", output, "--openapi", schema]          => "only one schema destination",
+            ["-o", output, "--openapi", "#{missing}/file.json"] => "missing output directory",
+            ["-o", output, "--openapi", " "]                    => "expected an output path",
+          }.each do |flags, reason|
+            capture_result_within(args + flags).should(be_failure(1)).error.should contain(reason)
+            File.exists?(output).should be_false
+            File.exists?(schema).should be_false
+          end
+          File.write(schema, "keep")
+          capture_result_within(args + ["-o", output, "--openapi=#{schema}"]).should(be_failure(1)).error.should contain("output already exists")
+          File.exists?(output).should be_false
+          File.read(schema).should eq("keep")
+          capture_result_within(args + ["--output", output]).should be_success
+          File.read(output).should contain(%(require "./input file.cr"))
+        end
+      end
+
+      it "leaves both outputs absent on a schema failure after spec rendering" do
+        with_tempfile("letter.cr", "letter_spec.cr", "letter.json") do |source, output, schema|
+          File.write(source, "@[Bounds(letter: :non_nil)]\ndef letter_choice(letter : Char)\nend")
+          result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi=#{schema}"])
+          result.should(be_failure(1)).error.should contain("cannot derive a scalar schema for Char")
+          File.exists?(output).should be_false
+          File.exists?(schema).should be_false
+        end
+      end
+
       it "refuses two sources before writing either output" do
         with_tempfile("one.cr", "two.cr", "two_spec.cr", "two.json") do |first, second, output, schema|
           File.write(first, "@[Bounds(x: 1..1)]\ndef one(x : Int32)\nend")
@@ -219,6 +261,59 @@ describe "crystal tool bounds-specs" do
         run.output.should contain("refuses month = 13")
       end
     end
+  end
+
+  it "runs the real Time contracts with both exact field messages" do
+    with_tempfile("time_edges_spec.cr") do |output|
+      source = File.expand_path("../../src/time.cr", __DIR__)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      generated = File.read(output)
+      generated.should contain(%(Time.days_in_month(year: 1, month: 13) }.message.should eq("Invalid month")))
+      generated.should contain(%(Time.days_in_month(year: 0, month: 1) }.message.should eq("Invalid year")))
+      run = capture_result_within([crystal, "spec", output, "--no-color"], limit: 3.minutes)
+      run.should(be_success).output.should contain("28 examples, 0 failures, 0 errors, 0 pending")
+    end
+  end
+
+  it "executes instance, class, predicate and default calls with scalar fixtures" do
+    run = run_boundary_specs(<<-'CRYSTAL', 12_u8)
+      class SampleEdges
+        @[Bounds(returns: [true])]
+        def fixtures?(tiny : Int8, small : Int16, regular : Int32, large : Int64, largest : Int128,
+                      byte : UInt8, short : UInt16, word : UInt32, long : UInt64, huge : UInt128,
+                      integer : Int, single : Float32, double : Float64, letter : Char, tag : Symbol, flag : Bool, text : String, empty : Nil) : Bool
+          letter == 'x' && tag == :x && !flag && text == "x" && empty.nil?
+        end
+
+        @[Bounds(mode: {["open"], "Unsupported mode"}, returns: :nilable)]
+        def self.open?("operation mode" mode : String? = nil) : Bool?
+          raise ArgumentError.new("Unsupported mode") unless mode.nil? || mode == "open"
+          true unless mode.nil?
+        end
+
+        @[Bounds(entries: 0..1, returns: 0..1)]
+        def self.entries(entries : Array(String?)?) : Array(String?)?
+          raise ArgumentError.new("Invalid entries") if entries && entries.size > 1
+          entries
+        end
+      end
+      CRYSTAL
+    run.should contain("checks the return value")
+    run.should contain("uses the default for mode")
+    run.should contain("accepts entries = nil")
+  end
+
+  it "executes floating-point neighbors and an exhaustive Boolean enumeration" do
+    run = run_boundary_specs(<<-CRYSTAL, 17_u8)
+      @[Bounds(single: 0.5..0.5, double: 1.0..1.0, flag: [true, false])]
+      def numeric_edges(single : Float32, double : Float64, flag : Bool)
+        raise ArgumentError.new("Invalid single") unless single == 0.5_f32
+        raise ArgumentError.new("Invalid double") unless double == 1.0
+      end
+      CRYSTAL
+    run.should contain("refuses single = Float32.new(")
+    run.should contain("refuses double = #{1.0.next_float}")
+    run.should contain("accepts flag = false")
   end
 
   it "runs the generated cases and catches an implementation accepting the next value" do

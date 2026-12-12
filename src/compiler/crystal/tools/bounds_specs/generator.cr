@@ -48,8 +48,20 @@ module Crystal::BoundsSpecs
     end
 
     private def write_method(io : IO, method : Def) : Nil
+      # A missing, nil or wrong-type argument can select a different
+      # overload. Include inherited and unannotated definitions in this check.
+      if method.owner.lookup_defs(method.name).size > 1
+        raise Error.new("ambiguous overloaded specs for #{method.short_reference}")
+      end
       if method.splat_index || method.double_splat || method.block_arg || method.block_arity || method.abstract? || !method.visibility.public?
         raise Error.new("expected a public concrete method with ordinary parameters: #{method.short_reference}")
+      end
+      owner = method.owner
+      if !owner.is_a?(Program) && (owner.module? || owner.abstract? || owner.instance_type.is_a?(GenericType))
+        raise Error.new("expected a concrete receiver for #{method.short_reference}")
+      end
+      unless method.name.matches?(/\A[\p{L}_][\p{L}\p{N}_]*[?!]?\z/)
+        raise Error.new("expected an ordinary method name for #{method.short_reference}")
       end
       bounds = BoundsAnnotation.from(method, @program)
       # A parameter named returns still needs its own unconstrained fixture.
@@ -57,11 +69,14 @@ module Crystal::BoundsSpecs
       baseline = {} of String => String
       method.args.each do |arg|
         if bound = bounds[arg.name]?
+          if bound.value_type.is_a?(UnionType)
+            raise Error.new("expected a single fixture type with optional Nil for '#{arg.name}'")
+          end
           baseline[arg.name] = Samples.new(bound).accepted.first
         elsif !arg.default_value
           restriction = arg.restriction || raise Error.new("missing fixture for '#{arg.name}'")
           type = method.owner.instance_type.lookup_type(restriction)
-          baseline[arg.name] = Samples.default(type.remove_alias)
+          baseline[arg.name] = Samples.default(type.remove_alias.devirtualize)
         end
       end
 
@@ -83,7 +98,7 @@ module Crystal::BoundsSpecs
         samples.refused.each do |value|
           call = invocation(method, baseline, arg, value)
           io.puts "  it #{"refuses #{arg.name} = #{value}".inspect} do"
-          io.puts "    expect_raises(ArgumentError) { #{call} }"
+          io.puts "    expect_raises(ArgumentError) { #{call} }.message.should eq(#{bound.rejection_message.inspect})"
           io.puts "  end"
         end
         wrong = bound.value_type.bool_type? ? %("wrong") : "false"
@@ -130,7 +145,7 @@ module Crystal::BoundsSpecs
       io.puts "  end"
     end
 
-    private def write_probe(io : IO, description : String, call : String, *, missing = false) : Nil
+    private def write_probe(io : IO, description : String, call : String, *, missing : Bool = false) : Nil
       diagnostic = missing ? "wrong number of arguments|missing argument|no overload matches" : "expected argument|no overload matches"
       io.puts "  it #{"refuses #{description}".inspect} do"
       io.puts "    expect_bounds_diagnostic(#{call.inspect}, /Error: (#{diagnostic})/)"

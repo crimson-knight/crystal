@@ -1,6 +1,6 @@
 require "../../spec_helper"
 
-private def checked_bound(type : String, rule : String)
+private def checked_bound(type : String, rule : String) : Crystal::BoundsAnnotation
   program = top_level_semantic("@[Bounds(value: #{rule})]\ndef read(value : #{type})\nend").program
   Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.first, program)["value"]
 end
@@ -289,6 +289,53 @@ describe Crystal::BoundsAnnotation do
 
   it "rejects a rejection message on a return value" do
     assert_error %(@[Bounds(returns: {1..2, "bad"})]\ndef read : Int32\nend), "rejection message only applies to parameters"
+  end
+
+  {
+    "Int8"   => {"-128", "127", "-129", "128"},
+    "UInt8"  => {"0", "255", "-1", "256"},
+    "Int16"  => {"-32768", "32767", "-32769", "32768"},
+    "UInt16" => {"0", "65535", "-1", "65536"},
+    "Int32"  => {"-2147483648", "2147483647", "-2147483649", "2147483648"},
+    "UInt32" => {"0", "4294967295", "-1", "4294967296"},
+    "Int64"  => {"#{Int64::MIN}_i64", "#{Int64::MAX}_i64", "-9223372036854775809_i128", "9223372036854775808_u64"},
+    "UInt64" => {"0", "#{UInt64::MAX}_u64", "-1", "18446744073709551616_u128"},
+  }.each do |type, limits|
+    it "checks both #{type} edges, both neighbors and an absent endpoint" do
+      low, high, below, above = limits
+      bound = checked_bound(type, "#{low}..#{high}")
+      bound.integer_limits.should eq({bound.minimum, bound.maximum})
+      expect_raises(Crystal::TypeException, "outside") { checked_bound(type, "#{below}..#{high}") }
+      expect_raises(Crystal::TypeException, "outside") { checked_bound(type, "#{low}..#{above}") }
+      expect_raises(Crystal::TypeException, "expected an integer") { checked_bound(type, "#{low}..") }
+    end
+  end
+
+  it "checks the outermost 128-bit limits and signedness" do
+    checked_bound("Int128", "#{Int128::MIN}_i128..#{Int128::MAX}_i128").maximum.should eq(Int128::MAX)
+    checked_bound("UInt128", "0..#{UInt128::MAX}_u128").maximum.should eq(UInt128::MAX)
+    checked_bound("Int", "#{Int128::MIN}_i128..#{UInt128::MAX}_u128").integer_limits.should eq({Int128::MIN, UInt128::MAX})
+    expect_raises(Crystal::TypeException, "outside") { checked_bound("Int128", "0..170141183460469231731687303715884105728_u128") }
+    expect_raises(Crystal::TypeException, "outside") { checked_bound("UInt128", "-1..0") }
+    expect_raises(Crystal::TypeException, "expected an integer") { checked_bound("Int", "0..") }
+    expect_raises(Crystal::SyntaxException, "doesn't fit in an Int128") { checked_bound("Int", "-170141183460469231731687303715884105729_i128..0") }
+    expect_raises(Crystal::SyntaxException, "doesn't fit in an UInt128") { checked_bound("Int", "0..340282366920938463463374607431768211456_u128") }
+  end
+
+  ["Char", "Symbol", "Bool", "Pointer(UInt8)", "Tuple(Int32)", "NamedTuple(key: Int32)"].each do |type|
+    it "accepts only a matching nilability marker for a nonnumeric #{type} range" do
+      checked_bound(type, ":non_nil").nullable?.should be_false
+      expect_raises(Crystal::TypeException, "expected a numeric range") { checked_bound(type, "0..1") }
+      expect_raises(Crystal::TypeException, "is :non_nil") { checked_bound(type, ":nilable") }
+    end
+  end
+
+  it "rejects wrong scalar kinds and nonliteral expressions" do
+    expect_raises(Crystal::TypeException, "Char literal") { checked_bound("Char", "['a']") }
+    expect_raises(Crystal::TypeException, "Symbol literal") { checked_bound("Symbol", "[:a]") }
+    expect_raises(Crystal::TypeException, "expected an integer") { checked_bound("Int32", "0..(1 + 1)") }
+    expect_raises(Crystal::TypeException, "single type") { checked_bound("String | Int32", "[1]") }
+    expect_raises(Crystal::TypeException, "expected a finite limit") { checked_bound("Float32", "0.0..1.0e40") }
   end
 
   {
