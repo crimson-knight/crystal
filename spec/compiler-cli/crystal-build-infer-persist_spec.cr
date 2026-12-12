@@ -212,6 +212,27 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "rebuilds a missing generator with its own compiler after loading the snapshot" do
+    with_project("infer-persist-missing-generator") do |project|
+      project.write("number.cr", %(puts {{ flag?(:release) ? 7 : 9 }}\n))
+      project.write("main.cr", MAIN + %(puts {{ run("./number") }}\n))
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+      generators = Dir.glob(File.join(project.cache_directory, "**", "macro_run"))
+      generators.size.should eq(1)
+      generator = generators.first
+      File.delete(generator)
+      File.exists?(generator).should be_false
+
+      # The helper is also a sibling of the generator. Replaying the
+      # generator must preserve its release flag and the new helper body.
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\n7\n", reused: true)
+      File.exists?(generator).should be_true
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: true)
+    end
+  end
+
   it "types the program fresh when a macro's program prints something else" do
     with_project("infer-persist-macro-run") do |project|
       project.write("number.cr", "puts File.read(ARGV[0]).strip\n")
