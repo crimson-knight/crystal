@@ -19,7 +19,7 @@ private class IncrementalProject
 
   # Builds `main.cr` and returns the build result and what the program
   # printed (`nil` when the build failed).
-  def build(extra_env = {} of String => String) : {Process::Result, String?}
+  def build(extra_env : Hash(String, String) = {} of String => String) : {Process::Result, String?}
     env = {"CRYSTAL_CACHE_DIR" => @cache_directory}.merge(extra_env)
     result = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
       env: env, chdir: @directory)
@@ -42,7 +42,7 @@ private NO_CHANGES_LINE = "No source changes detected"
 
 # Builds and expects *printed*, compiled again (`rebuilt: true`) or the
 # previous executable kept.
-private def expect_build(project : IncrementalProject, printed : String, *, rebuilt : Bool, extra_env = {} of String => String) : Nil
+private def expect_build(project : IncrementalProject, printed : String, *, rebuilt : Bool, extra_env : Hash(String, String) = {} of String => String) : Nil
   result, actual_printed = project.build(extra_env)
   result.should be_success
   if rebuilt
@@ -246,6 +246,60 @@ describe "`crystal build --incremental` without a build server" do
       # build compiles again.
       expect_build(project, "two\n", rebuilt: true, extra_env: env)
       expect_build(project, "two\n", rebuilt: false, extra_env: env)
+    end
+  end
+
+  if {{ flag?(:unix) }}
+    # POSIX resolves the link before walking to its parent. Keep a matching
+    # file on the shorter path so a lexical comparison can falsely succeed.
+    context "when a parent component follows a symbolic link" do
+      it "checks the file a macro read through the link" do
+        with_tempfile("linked-read", "linked-cache") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          project.write("main.cr", %(puts {{ read_file("route/../message.txt") }}\n))
+          Dir.mkdir_p(File.join(directory, "actual/nested"))
+          File.symlink("actual/nested", File.join(directory, "route"))
+          project.write("message.txt", "one")
+          project.write("actual/message.txt", "one")
+          expect_build(project, "one\n", rebuilt: true)
+          expect_build(project, "one\n", rebuilt: false)
+          project.write_keeping_mtime("actual/message.txt", "two")
+          expect_build(project, "two\n", rebuilt: true)
+          expect_build(project, "two\n", rebuilt: false)
+        end
+      end
+
+      it "checks the path of an absent file when it appears empty" do
+        with_tempfile("linked-check", "linked-cache") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          project.write("main.cr", %(puts {{ file_exists?("route/../flag") }}\n))
+          Dir.mkdir_p(File.join(directory, "actual/nested"))
+          File.symlink("actual/nested", File.join(directory, "route"))
+          expect_build(project, "false\n", rebuilt: true)
+          expect_build(project, "false\n", rebuilt: false)
+          project.write("actual/flag", "")
+          expect_build(project, "true\n", rebuilt: true)
+          File.delete(File.join(directory, "actual/flag"))
+          expect_build(project, "false\n", rebuilt: true)
+        end
+      end
+
+      it "observes the argument directory the generator opens" do
+        with_tempfile("linked-argument", "linked-cache") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          project.write("main.cr", %({{ run("./tools/emit", "route/../data/value") }}\n))
+          project.write("tools/emit.cr", %(print "puts " + File.read(ARGV[0]).inspect\n))
+          Dir.mkdir_p(File.join(directory, "actual/nested"))
+          File.symlink("actual/nested", File.join(directory, "route"))
+          project.write("data/value", "one")
+          project.write("actual/data/value", "one")
+          expect_build(project, "one\n", rebuilt: true)
+          expect_build(project, "one\n", rebuilt: false)
+          project.write_keeping_mtime("actual/data/value", "two")
+          expect_build(project, "two\n", rebuilt: true)
+          expect_build(project, "two\n", rebuilt: false)
+        end
+      end
     end
   end
 end
