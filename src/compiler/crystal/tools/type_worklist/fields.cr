@@ -95,7 +95,7 @@ class Crystal::TypeWorklist
     typer = @program.llvm_typer
     original = typer.llvm_struct_type(owner, wants_size: true)
     elements = original.struct_element_types
-    index = owner.index_of_instance_var(field.name) || raise "Missing instance variable #{field.name}"
+    index = owner.index_of_instance_var(field.name) || raise Crystal::Error.new("Missing instance variable #{field.name}")
     elements[index + 1] = typer.llvm_embedded_type(candidate, wants_size: true) # element 0 is the type id
     narrower = original.context.struct(elements, packed: owner.packed?)
     before = typer.size_of(original)

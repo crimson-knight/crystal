@@ -12,15 +12,17 @@ private struct WorklistRow
   getter receiver_count : UInt32
   getter participating_copies : UInt32
   getter copies_avoided : UInt32
-  getter signatures : Array(String)
-  getter suggested : Array(String)
+  @[JSON::Field(key: "signatures")]
+  getter list_of_signatures : Array(String)
+  @[JSON::Field(key: "suggested")]
+  getter list_of_suggestions : Array(String)
   getter instance_bytes : UInt64?
   getter narrowed_bytes : UInt64?
   getter allocated_bytes : UInt64?
   getter narrowed_allocated_bytes : UInt64?
 end
 
-private def worklist(source : String, flags = [] of String) : Array(WorklistRow)
+private def worklist(source : String, flags : Array(String) = [] of String) : Array(WorklistRow)
   with_tempfile("worklist.cr") do |path|
     File.write(path, source)
     result = capture_result_within([crystal, "tool", "type-worklist", path, "--format", "json", "--scope", "app", "--prelude", "empty"] + flags)
@@ -30,12 +32,12 @@ private def worklist(source : String, flags = [] of String) : Array(WorklistRow)
 end
 
 private METHODS_FOR_WORKLIST = <<-CRYSTAL
-  def single(x)
-    x
+  def single(value)
+    value
   end
 
-  def varied(x)
-    x
+  def varied(value)
+    value
   end
 
   single(3)
@@ -55,13 +57,13 @@ describe "crystal tool type-worklist" do
     first.participating_copies.should eq(2)
     first.copies_avoided.should eq(1)
     first.receiver_count.should eq(1)
-    first.signatures.size.should eq(2)
-    first.signatures.join.should contain("Int32")
-    first.signatures.join.should contain("Int64")
-    first.suggested.should eq(["(Int64)"])
+    first.list_of_signatures.size.should eq(2)
+    first.list_of_signatures.join.should contain("Int32")
+    first.list_of_signatures.join.should contain("Int64")
+    first.list_of_suggestions.should eq(["(Int64)"])
     second.typed_copies.should eq(1)
     second.copies_avoided.should eq(0)
-    second.suggested.should eq(["(Int32)"])
+    second.list_of_suggestions.should eq(["(Int32)"])
   end
 
   it "limits the sorted result at zero, one, above the row count and UInt32::MAX" do
@@ -118,7 +120,10 @@ describe "crystal tool type-worklist" do
     box.typed_copies.should eq(3)
     box.participating_copies.should eq(2)
     box.copies_avoided.should eq(1)
-    rows.select { |row| row.subject == "::keyed" }.sum(&.copies_avoided).should eq(0)
+    named = rows.find { |row| row.subject == "::keyed" } || fail "Missing named calls"
+    named.copies_avoided.should eq(0)
+    named.list_of_signatures.join.should contain("left:")
+    named.list_of_signatures.join.should contain("right:")
   end
 
   it "drops Nil only with assignment evidence and recalculates padding and GC granules" do
@@ -141,10 +146,10 @@ describe "crystal tool type-worklist" do
       Sample.new.reset
       CRYSTAL
     tag = rows.find { |row| row.subject == "Sample#@tag" } || fail "Missing non-nil write"
-    tag.suggested.should eq(["Int32"])
+    tag.list_of_suggestions.should eq(["Int32"])
     tag.line.should eq(2)
     count = rows.find { |row| row.subject == "Sample#@count" } || fail "Missing bounded count"
-    count.suggested.should eq(["UInt8"])
+    count.list_of_suggestions.should eq(["UInt8"])
     rows.map(&.subject).should_not contain("Sample#@other")
     rows.map(&.subject).should_not contain("Sample#@unknown")
 
@@ -178,10 +183,73 @@ describe "crystal tool type-worklist" do
         CRYSTAL
       field = rows.find { |row| row.subject == "Counter#@count" }
       if expected = ["UInt8", "UInt8", "UInt16", "UInt16", "UInt32"][index]?
-        field.try(&.suggested).should eq([expected])
+        field.try(&.list_of_suggestions).should eq([expected])
       else
         field.should be_nil
       end
     end
+  end
+  it "covers mixed signs and floating widths and preserves unrepresentable integer pairs" do
+    rows = worklist(<<-CRYSTAL)
+      def signed(value)
+        value
+      end
+      def huge(value)
+        value
+      end
+      def fraction(value)
+        value
+      end
+      def nullable(value : Int32?)
+        value
+      end
+      signed(1_u32)
+      signed(-1)
+      huge(1_u128)
+      huge(-1_i128)
+      fraction(1_f32)
+      fraction(1_f64)
+      nullable(1)
+      CRYSTAL
+    rows.find { |row| row.subject == "::signed" }.try(&.list_of_suggestions).should eq(["(Int64)"])
+    rows.find { |row| row.subject == "::huge" }.try(&.copies_avoided).should eq(0)
+    rows.find { |row| row.subject == "::fraction" }.try(&.list_of_suggestions).should eq(["(Float64)"])
+    rows.find { |row| row.subject == "::nullable" }.try(&.list_of_suggestions).should eq(["(Int32)"])
+  end
+
+  it "selects shard, application and standard definitions before ranking and prints text" do
+    with_tempdir do
+      Dir.mkdir_p("lib/example/src")
+      File.write("lib/example/src/example.cr", "def dependency(value)\n value\nend\ndependency(3)")
+      File.write("main.cr", "require \"./lib/example/src/example\"\n" + METHODS_FOR_WORKLIST)
+      command = [crystal, "tool", "type-worklist", "main.cr", "--prelude", "empty"]
+      text = capture_result_within(command + ["--scope", "app", "--top", "1", "--format", "text"])
+      text.should be_success
+      text.output.should contain("::varied main.cr:")
+      text.output.should contain("1 avoidable")
+      text.output.should contain("(Int64)")
+      shards = capture_result_within(command + ["--scope", "shards", "--format", "json"])
+      shards.should be_success
+      Array(WorklistRow).from_json(shards.output).map(&.subject).should eq(["::dependency"])
+      std = capture_result_within([crystal, "tool", "type-worklist", "main.cr", "--scope", "std", "--format", "json", "--top", "1"])
+      std.should be_success
+      Array(WorklistRow).from_json(std.output).map(&.scope).should eq(["std"])
+    end
+  end
+
+  it "accepts a checked unsigned bound and rejects a signed value without that proof" do
+    rows = worklist(<<-CRYSTAL, ["--prelude", "prelude"])
+      class Bounded
+        @count : Int32 = 0
+        @loose : Int32 = 0
+        def update(value : Int32)
+          @count = value.to_u8.to_i32
+          @loose = value
+        end
+      end
+      Bounded.new.update(255)
+      CRYSTAL
+    rows.find { |row| row.subject == "Bounded#@count" }.try(&.list_of_suggestions).should eq(["UInt8"])
+    rows.map(&.subject).should_not contain("Bounded#@loose")
   end
 end

@@ -108,7 +108,7 @@ module Crystal
       @[JSON::Field(emit_null: true)]
       getter code_bytes_avoided : UInt64?
 
-      def initialize(@kind : String, @subject : String, site : Site, @typed_copies = 0_u32, @receiver_count = 0_u32)
+      def initialize(@kind : String, @subject : String, site : Site, @typed_copies : UInt32 = 0_u32, @receiver_count : UInt32 = 0_u32)
         @scope, @file, @line, @column, @expansion_line = site.scope, site.file, site.line, site.column, site.expansion_line
       end
 
@@ -140,7 +140,8 @@ module Crystal
     end
 
     def rank(top : UInt32) : Array(Entry)
-      return @list_of_entries if top == 0
+      return [] of Entry if top == 0
+      return @list_of_entries.first(top) unless @list_of_entries.empty?
       collect_methods
       collect_fields
       @list_of_entries.sort_by! do |entry|
@@ -156,7 +157,7 @@ module Crystal
       return unless expanded
       filename = expanded.filename
       return unless filename.is_a?(String)
-      path = filename.tr('\\', '/')
+      path = filename.tr("\\", "/")
       root = @std_root
       if root && (relative = filename.lchop?(File.join(root, ""))) && !relative.starts_with?("compiler/")
         scope = "std"
