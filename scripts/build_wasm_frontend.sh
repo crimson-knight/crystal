@@ -225,6 +225,12 @@ grep -q '"line":5' "$SMOKE_DIR/bad.err"
 
 build_wasm_module src/compiler/frontend_reactor.cr .build/crystal-frontend-reactor.wasm -Dwithout_main "$OPT_LEVEL"
 
+echo "→ Verifying WASI command and reactor modules with Node test suite"
+node --test \
+  spec/wasm32/pack_assets_spec.mjs \
+  spec/wasm32/crystal_wasi_fs_spec.mjs \
+  spec/wasm32/frontend_reactor_spec.mjs
+
 # Remove any previous compressed outputs first so skipped optional compressors
 # can never leave stale artifacts behind for the manifest to hash.
 rm -f \
@@ -254,7 +260,19 @@ if command -v brotli >/dev/null 2>&1; then
   BROTLI_PRODUCED=1
 fi
 
-BROTLI_PRODUCED="$BROTLI_PRODUCED" python3 - <<PY > .build/wasm-build-manifest.json
+BROTLI_PRODUCED="$BROTLI_PRODUCED" \
+SOURCE_TREE_STAMP="$SOURCE_TREE_STAMP" \
+OPT_LEVEL="$OPT_LEVEL" \
+ACTUAL_BOOTSTRAP_SHA256="$ACTUAL_BOOTSTRAP_SHA256" \
+BOOTSTRAP_VERSION_LINE="$BOOTSTRAP_VERSION_LINE" \
+BUILT_HOST_BIN_SHA256="$BUILT_HOST_BIN_SHA256" \
+LLVM_CONFIG_SHA256="$LLVM_CONFIG_SHA256" \
+LLVM_VER="$LLVM_VER" \
+CRYSTAL_WASM_LD_SHA256="$CRYSTAL_WASM_LD_SHA256" \
+CRYSTAL_WASM_OPT_SHA256="$CRYSTAL_WASM_OPT_SHA256" \
+WASMTIME_SHA256="$WASMTIME_SHA256" \
+NODE_SHA256="$NODE_SHA256" \
+python3 - <<'PY' > .build/wasm-build-manifest.json
 import hashlib, json, os, subprocess
 
 def info(path):
@@ -281,18 +299,18 @@ brotli_produced = os.environ.get("BROTLI_PRODUCED") == "1"
 
 manifest = {
     "git_head": git_head_or_unknown(),
-    "source_tree_sha256": "$SOURCE_TREE_STAMP",
-    "opt_level": "$OPT_LEVEL",
+    "source_tree_sha256": os.environ["SOURCE_TREE_STAMP"],
+    "opt_level": os.environ["OPT_LEVEL"],
     "tools": {
-        "bootstrap_crystal_sha256": "$ACTUAL_BOOTSTRAP_SHA256",
-        "bootstrap_crystal_version": "$BOOTSTRAP_VERSION_LINE",
-        "host_crystal_sha256": "$BUILT_HOST_BIN_SHA256",
-        "llvm_config_sha256": "$LLVM_CONFIG_SHA256",
-        "llvm_version": "$LLVM_VER",
-        "wasm_ld_sha256": "$CRYSTAL_WASM_LD_SHA256",
-        "wasm_opt_sha256": "$CRYSTAL_WASM_OPT_SHA256",
-        "wasmtime_sha256": "$WASMTIME_SHA256",
-        "node_sha256": "$NODE_SHA256",
+        "bootstrap_crystal_sha256": os.environ["ACTUAL_BOOTSTRAP_SHA256"],
+        "bootstrap_crystal_version": os.environ["BOOTSTRAP_VERSION_LINE"],
+        "host_crystal_sha256": os.environ["BUILT_HOST_BIN_SHA256"],
+        "llvm_config_sha256": os.environ["LLVM_CONFIG_SHA256"],
+        "llvm_version": os.environ["LLVM_VER"],
+        "wasm_ld_sha256": os.environ["CRYSTAL_WASM_LD_SHA256"],
+        "wasm_opt_sha256": os.environ["CRYSTAL_WASM_OPT_SHA256"],
+        "wasmtime_sha256": os.environ["WASMTIME_SHA256"],
+        "node_sha256": os.environ["NODE_SHA256"],
         "wasmtime_version": subprocess.check_output(["wasmtime", "--version"], text=True).strip(),
         "wasm_opt_version": subprocess.check_output(["wasm-opt", "--version"], text=True).strip(),
         "node_version": subprocess.check_output(["node", "--version"], text=True).strip(),

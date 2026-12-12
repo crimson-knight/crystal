@@ -707,5 +707,360 @@ describe Crystal::FrontendIncrementalSession do
         end
       end
     end
+
+    it "excludes warnings under lib/ and /lib CRYSTAL_PATH entries by default, honors list_of_excluded_warning_paths, and refuses reuse when it changes" do
+      with_tempfile("incremental-warning-exclusions") do |raw_root_dir|
+        Dir.mkdir_p(raw_root_dir)
+        root_dir = File.realpath(raw_root_dir)
+
+        app_dir = File.join(root_dir, "app")
+        local_lib_dep_dir = File.join(app_dir, "lib", "local_dep")
+        custom_warn_dir = File.join(app_dir, "src", "custom_warn")
+        ext_lib_dir = File.join(root_dir, "external_shards", "lib")
+        ext_dep_dir = File.join(ext_lib_dir, "ext_dep")
+
+        Dir.mkdir_p(local_lib_dep_dir)
+        Dir.mkdir_p(custom_warn_dir)
+        Dir.mkdir_p(ext_dep_dir)
+
+        File.write(File.join(local_lib_dep_dir, "old_api.cr"), <<-CRYSTAL)
+          module LocalDep
+            @[Deprecated("use modern_local")]
+            def self.legacy_local : Int32
+              1
+            end
+
+            def self.current_value : Int32
+              legacy_local
+            end
+          end
+          CRYSTAL
+
+        File.write(File.join(ext_dep_dir, "old_api.cr"), <<-CRYSTAL)
+          module ExtDep
+            @[Deprecated("use modern_ext")]
+            def self.legacy_ext : Int32
+              2
+            end
+
+            def self.current_value : Int32
+              legacy_ext
+            end
+          end
+          CRYSTAL
+
+        File.write(File.join(custom_warn_dir, "helper.cr"), <<-CRYSTAL)
+          module CustomWarn
+            @[Deprecated("use modern_custom")]
+            def self.legacy_custom : Int32
+              3
+            end
+
+            def self.current_value : Int32
+              legacy_custom
+            end
+          end
+          CRYSTAL
+
+        lib_only_entry = File.join(app_dir, "src", "lib_only.cr")
+        File.write(lib_only_entry, <<-CRYSTAL)
+          require "../lib/local_dep/old_api"
+          require "ext_dep/old_api"
+
+          LocalDep.current_value + ExtDep.current_value
+          CRYSTAL
+
+        all_three_entry = File.join(app_dir, "src", "all_three.cr")
+        File.write(all_three_entry, <<-CRYSTAL)
+          require "../lib/local_dep/old_api"
+          require "ext_dep/old_api"
+          require "./custom_warn/helper"
+
+          LocalDep.current_value + ExtDep.current_value + CustomWarn.current_value
+          CRYSTAL
+
+        stdlib_src = File.expand_path("src")
+        previous_crystal_path = ENV["CRYSTAL_PATH"]?
+        begin
+          ENV["CRYSTAL_PATH"] = "#{stdlib_src}:#{ext_lib_dir}"
+          Dir.cd(app_dir) do
+            session = Crystal::FrontendIncrementalSession.new
+
+            # Default exclusions suppress warnings under both ./lib and /lib on CRYSTAL_PATH.
+            cold_lib_only = session.check(Crystal::FrontendCheckRequest.new(
+              entry_filename: lib_only_entry,
+              prelude: "empty",
+            ))
+            cold_lib_only.ok?.should be_true
+            cold_lib_only.mode.should eq("cold_full")
+            cold_lib_only.warnings_count.should eq(0)
+
+            unchanged_lib_only = session.check(Crystal::FrontendCheckRequest.new(
+              entry_filename: lib_only_entry,
+              prelude: "empty",
+            ))
+            unchanged_lib_only.ok?.should be_true
+            unchanged_lib_only.mode.should eq("unchanged")
+
+            # Changing only list_of_excluded_warning_paths refuses reuse on its own.
+            refused_change = session.check(Crystal::FrontendCheckRequest.new(
+              entry_filename: lib_only_entry,
+              prelude: "empty",
+              list_of_excluded_warning_paths: ["src/custom_warn"],
+            ))
+            refused_change.refused?.should be_true
+            refused_change.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
+            refused_change.refusal_reason.should eq("excluded warning paths changed")
+
+            # Default mode on all_three.cr reports only src/custom_warn (warnings_count == 1).
+            default_all = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(
+              entry_filename: all_three_entry,
+              prelude: "empty",
+            ))
+            default_all.ok?.should be_true
+            default_all.warnings_count.should eq(1)
+
+            # Explicit list_of_excluded_warning_paths suppresses src/custom_warn and surfaces
+            # both ./lib and /lib CRYSTAL_PATH warnings (warnings_count == 2).
+            override_all = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(
+              entry_filename: all_three_entry,
+              prelude: "empty",
+              list_of_excluded_warning_paths: ["src/custom_warn"],
+            ))
+            override_all.ok?.should be_true
+            override_all.warnings_count.should eq(2)
+          end
+        ensure
+          if previous_crystal_path
+            ENV["CRYSTAL_PATH"] = previous_crystal_path
+          else
+            ENV.delete("CRYSTAL_PATH")
+          end
+        end
+      end
+    end
+
+    it "refuses incremental reuse when an ECR.render template changes" do
+      with_tempfile("incremental-ecr-template-invalidation") do |dir|
+        views_dir = File.join(dir, "views")
+        Dir.mkdir_p(views_dir)
+        template_path = File.join(views_dir, "greeting.ecr")
+        entry_path = File.join(dir, "app.cr")
+
+        File.write(template_path, "Hello <%= user_name %>!\n")
+        File.write(entry_path, <<-CRYSTAL)
+          require "ecr"
+
+          class GreetingView
+            def user_name : String
+              "Amber"
+            end
+
+            def render : String
+              ECR.render(#{template_path.inspect})
+            end
+          end
+
+          GreetingView.new.render
+          CRYSTAL
+
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry_path)
+
+        cold = session.check(request)
+        cold.ok?.should be_true
+        cold.mode.should eq("cold_full")
+
+        unchanged = session.check(request)
+        unchanged.ok?.should be_true
+        unchanged.mode.should eq("unchanged")
+
+        File.write(template_path, "Welcome back, <%= user_name %>!\n")
+        after_template_edit = session.check(request)
+        after_template_edit.refused?.should be_true
+        after_template_edit.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
+      end
+    end
+
+    it "refuses incremental reuse when a macro backtick command output changes" do
+      with_tempfile("incremental-macro-command-invalidation") do |dir|
+        Dir.mkdir_p(dir)
+        stamp_path = File.join(dir, "stamp.txt")
+        entry_path = File.join(dir, "app.cr")
+
+        File.write(stamp_path, "release-1\n")
+        File.write(entry_path, <<-CRYSTAL)
+          class BuildStamp
+            def current : String
+              {{ `cat #{Process.quote(stamp_path)}`.strip.stringify }}
+            end
+          end
+
+          BuildStamp.new.current
+          CRYSTAL
+
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(
+          entry_filename: entry_path,
+          prelude: "empty",
+        )
+
+        cold = session.check(request)
+        cold.ok?.should be_true
+        cold.mode.should eq("cold_full")
+
+        unchanged = session.check(request)
+        unchanged.ok?.should be_true
+        unchanged.mode.should eq("unchanged")
+
+        File.write(stamp_path, "release-2\n")
+        after_command_change = session.check(request)
+        after_command_change.refused?.should be_true
+        after_command_change.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
+        after_command_change.refusal_reason.should contain("macro command")
+      end
+    end
+
+    it "enforces MAX_AST_DEPTH on macro expansions and incremental method-body edits" do
+      with_tempfile("incremental-macro-and-edit-ast-depth") do |dir|
+        Dir.mkdir_p(dir)
+        macro_entry = File.join(dir, "macro_depth.cr")
+
+        # Macro expansion at exact MAX_AST_DEPTH (127 `&&` operators = depth 128) succeeds.
+        File.write(macro_entry, <<-CRYSTAL)
+          macro emit_chain(ops)
+            {% for i in 0...ops %}true && {% end %}true
+          end
+
+          emit_chain(#{Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1})
+          CRYSTAL
+
+        macro_session = Crystal::FrontendIncrementalSession.new
+        macro_at_limit = macro_session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: macro_entry,
+          prelude: "empty",
+        ))
+        macro_at_limit.ok?.should be_true
+        macro_at_limit.mode.should eq("cold_full")
+
+        # Macro expansion one step deeper (128 `&&` operators = depth 129) fails in parse_macro_source.
+        macro_session.reset
+        File.write(macro_entry, <<-CRYSTAL)
+          macro emit_chain(ops)
+            {% for i in 0...ops %}true && {% end %}true
+          end
+
+          emit_chain(#{Crystal::FrontendAstDepth::MAX_AST_DEPTH})
+          CRYSTAL
+
+        macro_over_limit = macro_session.check(Crystal::FrontendCheckRequest.new(
+          entry_filename: macro_entry,
+          prelude: "empty",
+        ))
+        macro_over_limit.ok?.should be_false
+        macro_over_limit.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        macro_diag = macro_over_limit.list_of_diagnostics.last?
+        macro_diag.should_not be_nil
+        if diag = macro_diag
+          diag.file.should eq(File.expand_path(macro_entry))
+          diag.message.should contain("syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})")
+        end
+
+        # Incremental method-body edit: ClassDef (depth 1) -> Def (depth 2) -> body root (depth 3).
+        edit_entry = File.join(dir, "edit_app.cr")
+        box_path = File.join(dir, "depth_box.cr")
+        File.write(edit_entry, "require \"./depth_box\"\nDepthBox.new.ok?\n")
+        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    true\n  end\nend\n")
+
+        edit_session = Crystal::FrontendIncrementalSession.new
+        edit_request = Crystal::FrontendCheckRequest.new(
+          entry_filename: edit_entry,
+          prelude: "empty",
+        )
+        warm = edit_session.check(edit_request)
+        warm.ok?.should be_true
+        warm.mode.should eq("cold_full")
+
+        # Exact MAX_AST_DEPTH inside ClassDef + Def (`MAX_AST_DEPTH - 3` `&&` operators = depth 128) retypes cleanly.
+        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 3)}\n  end\nend\n")
+        edit_at_limit = edit_session.check(edit_request)
+        edit_at_limit.ok?.should be_true
+        edit_at_limit.mode.should eq("incremental_retype")
+        edit_at_limit.retyped_defs_count.should eq(1)
+
+        # One step deeper (`MAX_AST_DEPTH - 2` `&&` operators = depth 129) fails incremental parse with exact message.
+        File.write(box_path, "class DepthBox\n  def ok? : Bool\n    #{build_left_and_source(Crystal::FrontendAstDepth::MAX_AST_DEPTH - 2)}\n  end\nend\n")
+        edit_over_limit = edit_session.check(edit_request)
+        edit_over_limit.ok?.should be_false
+        edit_over_limit.mode.should eq("incremental_retype")
+        edit_over_limit.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        edit_diag = edit_over_limit.list_of_diagnostics.last?
+        edit_diag.should_not be_nil
+        if diag = edit_diag
+          diag.file.should eq(File.expand_path(box_path))
+          diag.message.should contain("syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})")
+        end
+      end
+    end
+
+    it "refuses incremental reuse when a symlinked directory gains a file matching a wildcard require" do
+      with_tempfile("incremental-symlink-wildcard-dir") do |raw_dir|
+        Dir.mkdir_p(raw_dir)
+        dir = File.realpath(raw_dir)
+
+        stdlib_dir = File.join(dir, "minimal_stdlib")
+        real_models_dir = File.join(dir, "real_models")
+        app_dir = File.join(dir, "app")
+        Dir.mkdir_p(stdlib_dir)
+        Dir.mkdir_p(real_models_dir)
+        Dir.mkdir_p(app_dir)
+
+        empty_prelude_path = File.join(stdlib_dir, "empty.cr")
+        user_model_path = File.join(real_models_dir, "user.cr")
+        entry_path = File.join(app_dir, "app.cr")
+        symlink_models_path = File.join(app_dir, "models")
+
+        File.write(empty_prelude_path, "")
+        File.write(user_model_path, "class UserModel\nend\n")
+        File.symlink(real_models_dir, symlink_models_path)
+        File.write(entry_path, "require \"./models/*\"\nUserModel.new\n")
+
+        # Backdate timestamps 10s so `directories_unchanged?` exercises the cached directory-mtime fast path.
+        past = Time.utc - 10.seconds
+        {empty_prelude_path, stdlib_dir, user_model_path, real_models_dir, entry_path, app_dir}.each do |path|
+          File.utime(past, past, path)
+        end
+
+        previous_crystal_path = ENV["CRYSTAL_PATH"]?
+        begin
+          ENV["CRYSTAL_PATH"] = stdlib_dir
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: entry_path,
+            prelude: "empty",
+          )
+
+          cold = session.check(request)
+          cold.ok?.should be_true
+          cold.mode.should eq("cold_full")
+
+          unchanged = session.check(request)
+          unchanged.ok?.should be_true
+          unchanged.mode.should eq("unchanged")
+
+          File.write(File.join(real_models_dir, "post.cr"), "class PostModel\nend\n")
+          after_add = session.check(request)
+          after_add.refused?.should be_true
+          after_add.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
+          after_add.refusal_reason.should contain("resolves to different files")
+        ensure
+          if previous_crystal_path
+            ENV["CRYSTAL_PATH"] = previous_crystal_path
+          else
+            ENV.delete("CRYSTAL_PATH")
+          end
+        end
+      end
+    end
   end
 end

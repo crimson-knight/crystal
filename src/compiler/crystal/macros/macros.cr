@@ -94,7 +94,7 @@ class Crystal::Program
     parser.type_nest = 1 if inside_type
     parser.wants_doc = @program.wants_doc?
     generated_node = yield parser
-    FrontendAstDepth.check(generated_node, virtual_file.to_s) if @program.enforce_frontend_ast_depth?
+    FrontendAstDepth.check(generated_node, virtual_file) if @program.enforce_frontend_ast_depth?
     normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
     lazy_recorder.try &.attach_sources
     normalized_node
@@ -117,16 +117,20 @@ class Crystal::Program
   # `ecr/process.cr` in `-Dwithout_llvm` / `wasm32-wasi` front-end builds,
   # where `Process::Status` cannot inspect OS exit status without `Signal`).
   record InProcessMacroStatus, exit_code : Int32 do
+    # Returns `true` when the in-process macro helper exited with status `0`.
     def success? : Bool
       exit_code == 0
     end
 
+    # Appends the numeric exit status to *io*.
     def to_s(io : IO) : Nil
       io << exit_code
     end
   end
 
   {% if flag?(:without_llvm) %}
+    # Captured standard output, standard error, and exit status of an
+    # in-process macro helper execution.
     record MacroRunResult, stdout : String, stderr : String, status : InProcessMacroStatus
 
     # Executes supported stdlib macro helpers (`ecr/process.cr`) in-process in
@@ -166,6 +170,8 @@ class Crystal::Program
       MacroRunResult.new("", "#{ex.message}\n", InProcessMacroStatus.new(1))
     end
   {% else %}
+    # Captured standard output, standard error, and OS exit status of a
+    # compiled macro helper program execution.
     record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
     # Compiles and executes the macro helper program at *filename* with *args*,

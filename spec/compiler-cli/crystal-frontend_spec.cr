@@ -216,6 +216,115 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
     end
   end
 
+  it "excludes warnings under lib/ and /lib CRYSTAL_PATH entries by default and replaces the default when --exclude-warnings is passed" do
+    with_tempfile("crystal-frontend-warnings-bin", "warnings-fixture") do |frontend_bin, raw_root_dir|
+      build_native_frontend(frontend_bin)
+      Dir.mkdir_p(raw_root_dir)
+      root_dir = File.realpath(raw_root_dir)
+
+      app_dir = File.join(root_dir, "app")
+      local_lib_dep_dir = File.join(app_dir, "lib", "local_dep")
+      custom_warn_dir = File.join(app_dir, "src", "custom_warn")
+      ext_lib_dir = File.join(root_dir, "external_shards", "lib")
+      ext_dep_dir = File.join(ext_lib_dir, "ext_dep")
+
+      Dir.mkdir_p(local_lib_dep_dir)
+      Dir.mkdir_p(custom_warn_dir)
+      Dir.mkdir_p(ext_dep_dir)
+
+      File.write(File.join(local_lib_dep_dir, "old_api.cr"), <<-CRYSTAL)
+        module LocalDep
+          @[Deprecated("use modern_local")]
+          def self.legacy_local : Int32
+            1
+          end
+
+          def self.current_value : Int32
+            legacy_local
+          end
+        end
+        CRYSTAL
+
+      File.write(File.join(ext_dep_dir, "old_api.cr"), <<-CRYSTAL)
+        module ExtDep
+          @[Deprecated("use modern_ext")]
+          def self.legacy_ext : Int32
+            2
+          end
+
+          def self.current_value : Int32
+            legacy_ext
+          end
+        end
+        CRYSTAL
+
+      File.write(File.join(custom_warn_dir, "helper.cr"), <<-CRYSTAL)
+        module CustomWarn
+          @[Deprecated("use modern_custom")]
+          def self.legacy_custom : Int32
+            3
+          end
+
+          def self.current_value : Int32
+            legacy_custom
+          end
+        end
+        CRYSTAL
+
+      File.write(File.join(app_dir, "src", "lib_only.cr"), <<-CRYSTAL)
+        require "../lib/local_dep/old_api"
+        require "ext_dep/old_api"
+
+        LocalDep.current_value + ExtDep.current_value
+        CRYSTAL
+
+      File.write(File.join(app_dir, "src", "all_three.cr"), <<-CRYSTAL)
+        require "../lib/local_dep/old_api"
+        require "ext_dep/old_api"
+        require "./custom_warn/helper"
+
+        LocalDep.current_value + ExtDep.current_value + CustomWarn.current_value
+        CRYSTAL
+
+      env = {"CRYSTAL_PATH" => "#{File.expand_path("src")}:#{ext_lib_dir}"}
+
+      # Default (no --exclude-warnings): both ./lib and the external /lib CRYSTAL_PATH entry are excluded.
+      default_lib_only = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--no-color", "--error-format", "json", "src/lib_only.cr"],
+        env: env,
+        chdir: app_dir,
+      )
+      default_lib_only.status.exit_code.should eq(0)
+      default_lib_only.output.should contain(%("warnings":0))
+      default_lib_only.error.should eq("")
+
+      # With a third warning under src/custom_warn, default mode reports only CustomWarn (warnings: 1).
+      default_all_three = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--no-color", "--error-format", "json", "src/all_three.cr"],
+        env: env,
+        chdir: app_dir,
+      )
+      default_all_three.status.exit_code.should eq(0)
+      default_all_three.output.should contain(%("warnings":1))
+      default_all_three.error.should contain("CustomWarn.legacy_custom")
+      default_all_three.error.should_not contain("LocalDep.legacy_local")
+      default_all_three.error.should_not contain("ExtDep.legacy_ext")
+
+      # Explicit --exclude-warnings replaces default lib/ exclusion: src/custom_warn is suppressed
+      # while warnings from both ./lib and the /lib CRYSTAL_PATH entry surface (warnings: 2).
+      override_all_three = capture_result_within(
+        [frontend_bin, "--prelude=empty", "--no-color", "--error-format", "json", "--exclude-warnings", "src/custom_warn", "src/all_three.cr"],
+        env: env,
+        chdir: app_dir,
+      )
+      override_all_three.status.exit_code.should eq(0)
+      override_all_three.output.should contain(%("warnings":2))
+      override_all_three.error.should contain("LocalDep.legacy_local")
+      override_all_three.error.should contain("ExtDep.legacy_ext")
+      override_all_three.error.should_not contain("CustomWarn.legacy_custom")
+    end
+  end
+
   it "type-checks both frontend_main.cr and frontend_reactor.cr for wasm32-wasi with zero warnings" do
     _, llvm_version = host_compiler_info
     env = {

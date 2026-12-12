@@ -20,7 +20,7 @@ module Crystal
 
     # Walks *root* with an explicit heap stack and raises `SyntaxException`
     # when any node exceeds `MAX_AST_DEPTH`.
-    def self.check(root : ASTNode, filename : String) : Nil
+    def self.check(root : ASTNode, filename : String | VirtualFile) : Nil
       stack = [{root, 1}]
       until stack.empty?
         node, depth = stack.pop
@@ -29,7 +29,11 @@ module Crystal
           line_number = location ? location.line_number : 1
           column_number = location ? location.column_number : 1
           location_file = location ? location.filename : nil
-          resolved_filename = location_file.is_a?(String) ? location_file : filename
+          resolved_filename = if location_file.is_a?(String) || location_file.is_a?(VirtualFile)
+                                location_file
+                              else
+                                filename
+                              end
           raise SyntaxException.new(
             "syntax nesting too deep (exceeds #{MAX_AST_DEPTH})",
             line_number,

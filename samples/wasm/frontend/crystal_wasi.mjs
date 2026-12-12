@@ -592,11 +592,24 @@ export class WasiHost {
       instance,
       snapshotMemory: () => new Uint8Array(this.memory.buffer).slice(),
       restoreMemory: (snapshot) => {
-        const currentPages = this.memory.buffer.byteLength >>> 16;
-        const neededPages = snapshot.byteLength >>> 16;
-        if (neededPages > currentPages) this.memory.grow(neededPages - currentPages);
-        new Uint8Array(this.memory.buffer, 0, snapshot.byteLength).set(snapshot);
+        restoreLinearMemory(this.memory, snapshot);
       },
     };
+  }
+}
+
+// Restores `memory` contents to `snapshot`, growing `memory` when needed and
+// zeroing any grown tail bytes past `snapshot.byteLength` so rolled-back pages
+// never leak dirty bytes into subsequent `sbrk` / Boehm GC allocations.
+export function restoreLinearMemory(memory, snapshot) {
+  const currentPages = Math.floor(memory.buffer.byteLength / 65536);
+  const neededPages = Math.ceil(snapshot.byteLength / 65536);
+  if (neededPages > currentPages) {
+    memory.grow(neededPages - currentPages);
+  }
+  const mem = new Uint8Array(memory.buffer);
+  mem.set(snapshot, 0);
+  if (mem.byteLength > snapshot.byteLength) {
+    mem.fill(0, snapshot.byteLength);
   }
 }

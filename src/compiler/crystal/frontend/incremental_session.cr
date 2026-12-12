@@ -11,6 +11,7 @@ module Crystal
     getter target_profile_path : String = ""
     getter prelude : String = "prelude"
     getter list_of_defines : Array(String) = [] of String
+    getter list_of_excluded_warning_paths : Array(String) = [] of String
     getter memory_limit_bytes : Int64 = 0_i64
     @[JSON::Field(key: "force_full")]
     getter? forces_full_recheck : Bool = false
@@ -21,6 +22,7 @@ module Crystal
       @target_profile_path : String = "",
       @prelude : String = "prelude",
       @list_of_defines : Array(String) = [] of String,
+      @list_of_excluded_warning_paths : Array(String) = [] of String,
       @memory_limit_bytes : Int64 = 0_i64,
       @forces_full_recheck : Bool = false,
     )
@@ -78,14 +80,17 @@ module Crystal
     )
     end
 
+    # Returns `true` when the front-end check succeeded without errors or refusal.
     def ok? : Bool
       @status == "ok"
     end
 
+    # Returns `true` when incremental re-typing was refused and requires a cold check.
     def refused? : Bool
       @status == "refused"
     end
 
+    # Returns the process-style exit code (`EXIT_OK`, `EXIT_REFUSED`, or `EXIT_ERROR`).
     def exit_code : Int32
       return EXIT_OK if ok?
       return EXIT_REFUSED if refused?
@@ -175,6 +180,7 @@ module Crystal
       target_profile_content : String?,
       prelude : String,
       list_of_defines : Array(String),
+      list_of_excluded_warning_paths : Array(String),
       crystal_path_env : String?,
       file_stamp_by_filename : Hash(String, FileStamp),
       dir_mtime_by_dirname : Hash(String, Time)
@@ -260,11 +266,18 @@ module Crystal
       if loaded_profile = profile
         loaded_profile.apply(program)
       end
-      program.warnings.exclude_lib_path = true
-      program.crystal_path.entries.each do |entry|
-        expanded_entry_dir = File.expand_path(entry)
-        if File.basename(expanded_entry_dir) == "lib"
-          program.warnings.exclude_path(expanded_entry_dir)
+      if request.list_of_excluded_warning_paths.empty?
+        program.warnings.exclude_lib_path = true
+        program.crystal_path.entries.each do |entry|
+          expanded_entry_dir = File.expand_path(entry)
+          if File.basename(expanded_entry_dir) == "lib"
+            program.warnings.exclude_path(expanded_entry_dir)
+          end
+        end
+      else
+        program.warnings.exclude_lib_path = false
+        request.list_of_excluded_warning_paths.each do |path|
+          program.warnings.exclude_path(path)
         end
       end
       program.define_crystal_constants
@@ -302,6 +315,7 @@ module Crystal
           target_profile_content: target_profile_content,
           prelude: request.prelude,
           list_of_defines: request.list_of_defines.dup,
+          list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
           crystal_path_env: ENV["CRYSTAL_PATH"]?,
           file_stamp_by_filename: file_stamps,
           dir_mtime_by_dirname: dir_mtimes,
@@ -438,6 +452,9 @@ module Crystal
         end
       end
       raise InferReuse::Refusal.new("defines changed") unless request.list_of_defines == kept.list_of_defines
+      unless request.list_of_excluded_warning_paths == kept.list_of_excluded_warning_paths
+        raise InferReuse::Refusal.new("excluded warning paths changed")
+      end
       effective_target = Codegen::Target.new(resolve_effective_target(request.target, kept.profile_target)).to_s
       unless effective_target == kept.target
         raise InferReuse::Refusal.new("target changed")
@@ -485,6 +502,57 @@ module Crystal
         unless File.exists?(filename) == expected_exists
           raise InferReuse::Refusal.new("checked file #{filename} existence changed")
         end
+      end
+
+      {% if flag?(:wasm32) %}
+        unless record.output_by_command.empty?
+          raise InferReuse::Refusal.new("macro command output cannot be re-verified on WASI")
+        end
+      {% else %}
+        record.output_by_command.each do |command, expected_output|
+          current_output = begin
+            text = `#{command}`
+            $?.success? ? text : nil
+          rescue IO::Error | File::Error
+            nil
+          end
+          unless current_output == expected_output
+            raise InferReuse::Refusal.new("macro command `#{command}` output changed")
+          end
+        end
+      {% end %}
+
+      unless record.list_of_program_runs.empty?
+        {% if flag?(:without_llvm) %}
+          record.list_of_program_runs.each do |run|
+            # In-process `ecr/process.cr` runs already record their template file in
+            # `record.content_by_read_file`, verified above; re-run any other helper.
+            if run.list_of_arguments.size == 2 && record.content_by_read_file.has_key?(run.list_of_arguments[0])
+              next
+            end
+            check_macro_program_run(program, run)
+          end
+        {% else %}
+          program.compiled_macros_cache.clear
+          record.list_of_program_runs.each do |run|
+            check_macro_program_run(program, run)
+          end
+        {% end %}
+      end
+    end
+
+    private def check_macro_program_run(
+      program : Program,
+      run : InferReuse::SourceRecord::ProgramRun,
+    ) : Nil
+      current_output = begin
+        result = program.macro_run(run.filename, run.list_of_arguments)
+        result.status.success? ? result.stdout : nil
+      rescue ex : Crystal::Error | IO::Error | File::Error
+        raise InferReuse::Refusal.new("macro program #{run.filename} failed: #{ex.message}")
+      end
+      unless current_output == run.output
+        raise InferReuse::Refusal.new("macro program #{run.filename} output changed")
       end
     end
 
@@ -605,6 +673,7 @@ module Crystal
           next if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
         end
         info = File.info?(dir, follow_symlinks: false)
+        return {} of String => Time if info && info.type.symlink?
         next unless info && info.type.directory?
         mtime = info.modification_time
         return {} of String => Time if mtime == Time.unix(0)
@@ -613,6 +682,7 @@ module Crystal
           Dir.each_child(dir) do |child_name|
             child_path = File.join(dir, child_name)
             child_info = File.info?(child_path, follow_symlinks: false)
+            return {} of String => Time if child_info && child_info.type.symlink?
             if child_info && child_info.type.directory?
               queue << child_path
             end

@@ -1,7 +1,16 @@
 // node --test spec/wasm32/crystal_wasi_fs_spec.mjs
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fsNode from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as crystalWasi from "../../samples/wasm/frontend/crystal_wasi.mjs";
 import { ERRNO, MemoryFileSystem, WasiHost } from "../../samples/wasm/frontend/crystal_wasi.mjs";
+
+const SPEC_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SPEC_DIR, "../..");
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -167,4 +176,145 @@ test("path_rename enforces destination type and emptiness constraints before mut
   assert.equal(fs.nodes.has("/app/dir_src"), false);
   assert.equal(fs.readFileText("/app/empty_dir/child.ecr"), "child");
   assert.ok(fs.nodes.get("/app").mtimeNs > parentBeforeDirReplace);
+});
+
+// Minimal 52-byte WASI reactor module exporting `memory` (initial: 1 page, max: 4 pages)
+// and `_initialize` (`() -> ()`).
+const MINIMAL_REACTOR_WASM = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x03, 0x02, 0x01, 0x00,
+  0x05, 0x04, 0x01, 0x01, 0x01, 0x04,
+  0x07, 0x18, 0x02,
+  0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  0x0b, 0x5f, 0x69, 0x6e, 0x69, 0x74, 0x69, 0x61, 0x6c, 0x69, 0x7a, 0x65, 0x00, 0x00,
+  0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+]);
+
+test("WasiHost.instantiateReactor restoreMemory zeroes grown tail pages after linear-memory growth", async () => {
+  const host = new WasiHost({
+    args: ["reactor-test"],
+    env: {},
+    fs: new MemoryFileSystem(),
+    stdout: () => {},
+    stderr: () => {},
+  });
+  const module = new WebAssembly.Module(MINIMAL_REACTOR_WASM);
+  const reactor = await host.instantiateReactor(module);
+  const memory = reactor.instance.exports.memory;
+
+  const initialBytes = new Uint8Array(memory.buffer);
+  assert.equal(initialBytes.byteLength, 65536);
+  initialBytes.set([0x11, 0x22, 0x33, 0x44], 0);
+  initialBytes[65535] = 0x7f;
+
+  const snapshot = reactor.snapshotMemory();
+  assert.equal(snapshot.byteLength, 65536);
+
+  // Simulate an aborted incremental check that grew linear memory by 2 pages
+  // and dirtied both the original page and the newly grown pages.
+  memory.grow(2);
+  const grownBytes = new Uint8Array(memory.buffer);
+  assert.equal(grownBytes.byteLength, 196608);
+  grownBytes.fill(0xff, 0, 16);
+  grownBytes.fill(0xaa, 65536);
+
+  reactor.restoreMemory(snapshot);
+
+  const restored = new Uint8Array(memory.buffer);
+  assert.deepEqual([...restored.subarray(0, 4)], [0x11, 0x22, 0x33, 0x44]);
+  assert.equal(restored[65535], 0x7f);
+  assert.equal(restored[65536], 0);
+  assert.equal(restored[131072], 0);
+  assert.equal(restored[196607], 0);
+  for (let i = 65536; i < restored.byteLength; i++) {
+    if (restored[i] !== 0) {
+      assert.fail(`expected grown tail byte at offset ${i} to be zeroed, got 0x${restored[i].toString(16)}`);
+    }
+  }
+});
+
+test("restoreLinearMemory computes 65536 pages at the 4 GiB boundary without 32-bit shift wrap", () => {
+  assert.equal(typeof crystalWasi.restoreLinearMemory, "function");
+
+  const FOUR_GIB = 4_294_967_296;
+  let grownDelta = 0;
+  const smallMemory = {
+    buffer: new ArrayBuffer(65536),
+    grow(delta) {
+      grownDelta = delta;
+      throw new RangeError("stop-after-page-delta-check");
+    },
+  };
+  assert.throws(
+    () => crystalWasi.restoreLinearMemory(smallMemory, { byteLength: FOUR_GIB }),
+    /stop-after-page-delta-check/,
+  );
+  assert.equal(grownDelta, 65535);
+});
+
+test("scripts/build_wasm_frontend.sh quotes its Python heredoc, escapes quote/backslash metadata via env, and verifies frontend_reactor_spec.mjs", () => {
+  const scriptPath = path.join(REPO_ROOT, "scripts", "build_wasm_frontend.sh");
+  const scriptText = fsNode.readFileSync(scriptPath, "utf8");
+
+  assert.equal(
+    /<<\s*PY\b/.test(scriptText),
+    false,
+    "expected scripts/build_wasm_frontend.sh to avoid unquoted <<PY heredocs",
+  );
+  assert.match(scriptText, /frontend_reactor_spec\.mjs/);
+
+  // Extract the manifest-writer command block ending at `.build/wasm-build-manifest.json` .. `PY`
+  // and execute it with quotes and backslashes in BOOTSTRAP_VERSION_LINE.
+  const lines = scriptText.split("\n");
+  const startIndex = lines.findIndex((line) => line.includes(".build/wasm-build-manifest.json") && line.includes("python3"));
+  assert.notEqual(startIndex, -1, "could not locate manifest-writer python3 invocation");
+  // Include any contiguous preceding variable-assignment continuation lines (`VAR=... \`).
+  let blockStart = startIndex;
+  while (blockStart > 0 && lines[blockStart - 1].trimEnd().endsWith("\\")) {
+    blockStart--;
+  }
+  const endIndex = lines.findIndex((line, idx) => idx > startIndex && line.trim() === "PY");
+  assert.notEqual(endIndex, -1, "could not locate closing PY heredoc marker");
+  const manifestBlock = lines.slice(blockStart, endIndex + 1).join("\n");
+
+  const tmpDir = fsNode.mkdtempSync(path.join(os.tmpdir(), "wasm-manifest-heredoc-"));
+  try {
+    const stubBin = path.join(tmpDir, "bin");
+    const buildDir = path.join(tmpDir, ".build");
+    fsNode.mkdirSync(stubBin, { recursive: true });
+    fsNode.mkdirSync(buildDir, { recursive: true });
+    for (const tool of ["wasmtime", "wasm-opt"]) {
+      const toolPath = path.join(stubBin, tool);
+      fsNode.writeFileSync(toolPath, `#!/usr/bin/env bash\necho "${tool} stub 1.0"\n`, { mode: 0o755 });
+    }
+
+    const trickyVersion = 'Crystal 1.22.3 ("quoted"\\build)';
+    const result = spawnSync("bash", ["-euo", "pipefail", "-c", manifestBlock], {
+      cwd: tmpDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${stubBin}:${path.dirname(process.execPath)}:${process.env.PATH || ""}`,
+        BROTLI_PRODUCED: "0",
+        SOURCE_TREE_STAMP: "stamp-123",
+        OPT_LEVEL: "--release",
+        ACTUAL_BOOTSTRAP_SHA256: "boot-sha",
+        BOOTSTRAP_VERSION_LINE: trickyVersion,
+        BUILT_HOST_BIN_SHA256: "host-sha",
+        LLVM_CONFIG_SHA256: "llvm-sha",
+        LLVM_VER: "21.1.8",
+        CRYSTAL_WASM_LD_SHA256: "ld-sha",
+        CRYSTAL_WASM_OPT_SHA256: "opt-sha",
+        WASMTIME_SHA256: "wt-sha",
+        NODE_SHA256: "node-sha",
+        GIT_HEAD_SHA: "deadbeef",
+      },
+    });
+    assert.equal(result.status, 0, `manifest writer failed:\n${result.stderr}`);
+    const parsed = JSON.parse(fsNode.readFileSync(path.join(buildDir, "wasm-build-manifest.json"), "utf8"));
+    assert.equal(parsed.tools.bootstrap_crystal_version, trickyVersion);
+  } finally {
+    fsNode.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
