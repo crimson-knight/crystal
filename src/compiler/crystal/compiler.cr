@@ -3150,6 +3150,14 @@ module Crystal
 
       run_wasm_opt_pass(quoted, "--translate-to-exnref", "translate-to-exnref", names_flag)
 
+      # The release builder runs only the final speed pass after this
+      # process exits, keeping Binaryen's peak separate from LLVM's. All
+      # required GC and exception transformations above still run here.
+      if skip_fibers && optimization_mode.o3? && @flags.includes?("without_llvm") &&
+         @flags.includes?("frontend_external_wasm_opt")
+        return
+      end
+
       if level = Compiler.wasm_opt_level(optimization_mode)
         run_wasm_opt_pass(quoted, level, "optimization", names_flag)
       end

@@ -316,17 +316,25 @@ describe "`crystal build --target wasm32-wasi`" do
     with_tempfile("wasm32-frontend-parts.wasm") do |program_path|
       {
         { %w[-Dwithout_llvm --release-units 2], true },
+        { %w[-Dwithout_llvm --release-units 2 -Dfrontend_external_wasm_opt], true },
+        { %w[--release-units 2 -Dfrontend_external_wasm_opt], false },
         { %w[-Dwithout_llvm --release-units 1], false },
         { %w[-Dwithout_llvm], false },
         { %w[--release-units 2], false },
         { %w[-Dwithout_llvm --release-units 2 --no-release-partitions], false },
       }.each do |(extra_flags, expects_partitions)|
         build = capture_result_within([crystal, "build", *LEAN_RELEASE_FLAGS, *extra_flags,
-                                       "--stats", "--threads", "2", "--release-partition-workers", "1",
+                                       "--verbose", "--stats", "--threads", "2", "--release-partition-workers", "1",
                                        "-o", program_path, fixture_path("wasm32-lean-release.cr")],
           env: {"CRYSTAL_LIBRARY_PATH" => WASM32_LIBRARY_PATH})
         build.should be_success
         stats = build.output + build.error
+        stats.should contain("--translate-to-exnref")
+        if extra_flags.includes?("-Dfrontend_external_wasm_opt") && extra_flags.includes?("-Dwithout_llvm")
+          stats.should_not contain("-O3 --all-features")
+        else
+          stats.should contain("-O3 --all-features")
+        end
         if expects_partitions
           stats.should contain("/2 release partitions")
           stats.should contain("1 at a time")

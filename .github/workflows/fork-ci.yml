@@ -576,14 +576,16 @@ jobs:
             CRYSTAL_CONFIG_PATH=/stdlib \
             CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
             CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
-              bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers --release --release-units 16 --release-partition-workers 2 --threads 2 --no-debug
+              bin/crystal build src/compiler/frontend_main.cr -o .build/crystal-frontend.linked.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dfrontend_external_wasm_opt --release --release-units 16 --release-partition-workers 2 --threads 2 --no-debug
+            wasm-opt .build/crystal-frontend.linked.wasm -o .build/crystal-frontend.wasm -O3 --all-features
             CRYSTAL_LIBRARY_PATH=/mnt/.ci/wasm-libs \
             CRYSTAL_CONFIG_TARGET=wasm32-unknown-wasi \
             CRYSTAL_CONFIG_LLVM_VERSION="$llvm_ver" \
             CRYSTAL_CONFIG_PATH=/stdlib \
             CRYSTAL_WASM_LD_SHA256='"$WASM_LD_SHA256"' \
             CRYSTAL_WASM_OPT_SHA256='"$WASM_OPT_SHA256"' \
-              bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dwithout_main --release --release-units 16 --release-partition-workers 2 --threads 2 --no-debug
+              bin/crystal build src/compiler/frontend_reactor.cr -o .build/crystal-frontend-reactor.linked.wasm '"$WASM32_FLAGS"' -Dwithout_llvm -Dfrontend_no_fibers -Dfrontend_external_wasm_opt -Dwithout_main --release --release-units 16 --release-partition-workers 2 --threads 2 --no-debug
+            wasm-opt .build/crystal-frontend-reactor.linked.wasm -o .build/crystal-frontend-reactor.wasm -O3 --all-features
           '
 
       - name: Generate the browser bundle with build_bundle.rb and run it through the WASI reactor

@@ -69,6 +69,7 @@ COMMON_WASM_FLAGS=(
   -Dwithout_mt
   -Dwithout_llvm
   -Dfrontend_no_fibers
+  -Dfrontend_external_wasm_opt
   -Dwithout_iconv
   -Dwithout_openssl
   -Dwithout_zlib
@@ -83,6 +84,7 @@ COMMON_WASM_FLAGS=(
 build_wasm_module() {
   local entry="$1"
   local output="$2"
+  local linked="$STAGE/linked.wasm"
   shift 2
   echo "→ Building $output from $entry ($*)"
   CRYSTAL_PATH="$ROOT/src" \
@@ -94,11 +96,16 @@ build_wasm_module() {
   CRYSTAL_WASM_LD_SHA256="$CRYSTAL_WASM_LD_SHA256" \
   CRYSTAL_WASM_OPT_SHA256="$CRYSTAL_WASM_OPT_SHA256" \
     ./.build/crystal build "$entry" \
-    -o "$output" \
+    -o "$linked" \
     "${COMMON_WASM_FLAGS[@]}" "$@"
+  # LLVM and the final Binaryen optimizer must have disjoint lifetimes.
+  echo "→ Optimizing $output after the compiler exited"
+  verified_frontend_pin wasm-opt "$(command -v wasm-opt)" > /dev/null
+  wasm-opt "$linked" -o "$STAGE/optimized.wasm" -O3 --all-features
+  mv "$STAGE/optimized.wasm" "$output"
 }
 
-# Build --release (-O3); fall back to -O1 only if wasmtime Cranelift rejects post-opt output.
+# The release smoke test validates the same optimization level that ships.
 OPT_LEVEL="--release"
 build_wasm_module src/compiler/frontend_main.cr .build/crystal-frontend.wasm --release
 
@@ -111,13 +118,8 @@ if ! wasmtime run -W exceptions=y,max-wasm-stack=1048576 \
   --dir "$ROOT/src::/stdlib" --dir "$SMOKE_DIR/work::/work" --dir "$SMOKE_DIR/cache::/cache" \
   --env CRYSTAL_PATH=/stdlib --env CRYSTAL_CACHE_DIR=/cache \
   .build/crystal-frontend.wasm -Duse_pcre2 --error-format json /work/ok.cr > "$SMOKE_DIR/ok.out" 2> "$SMOKE_DIR/ok.err"; then
-  echo "! --release module trapped under wasmtime Cranelift; rebuilding with -O1"
-  OPT_LEVEL="-O1"
-  build_wasm_module src/compiler/frontend_main.cr .build/crystal-frontend.wasm -O1
-  wasmtime run -W exceptions=y,max-wasm-stack=1048576 \
-    --dir "$ROOT/src::/stdlib" --dir "$SMOKE_DIR/work::/work" --dir "$SMOKE_DIR/cache::/cache" \
-    --env CRYSTAL_PATH=/stdlib --env CRYSTAL_CACHE_DIR=/cache \
-    .build/crystal-frontend.wasm -Duse_pcre2 --error-format json /work/ok.cr > "$SMOKE_DIR/ok.out" 2> "$SMOKE_DIR/ok.err"
+  cat "$SMOKE_DIR/ok.err" >&2
+  exit 1
 fi
 
 grep -q '"status":"ok"' "$SMOKE_DIR/ok.out"
