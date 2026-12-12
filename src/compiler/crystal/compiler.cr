@@ -629,6 +629,13 @@ module Crystal
     # and delete it after running it.)
     property? straight_through = false
 
+    # New directory to receive the objects of this link while compiler.lock is held.
+    property prebuilt_export_directory : String?
+    @portable_paths = false
+    @seeded_prebuilt_cache = false
+    @export_ir_skip_salt : String?
+    @export_key : PrebuiltCache::Key?
+
     # Cached incremental data for the current compilation, loaded once.
     # Nil when incremental is disabled, no_cache is set, or no prior cache exists.
     @current_cached_data : IncrementalCacheData? = nil
@@ -827,22 +834,22 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            begin
-              info = File.info(fp.filename)
-              if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
-                any_changed = true
-                break
-              end
-            rescue IO::Error
-              # File no longer exists — treat as changed
+            file_info = File.info(fp.filename)
+            if file_info.modification_time.to_unix_ms != fp.mtime_epoch || file_info.size != fp.byte_size
               any_changed = true
               break
             end
+          rescue IO::Error
+            # File no longer exists — treat as changed
+            any_changed = true
+            break
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
           # The same sources built with other settings are another build.
           any_changed ||= cached_data.build_shape_identity != build_shape_identity
+          # Even a repeat export needs the current link roster under the lock.
+          any_changed ||= !@prebuilt_export_directory.nil?
 
           unless any_changed
             # An executable at the output path is kept only when it is the
@@ -1033,6 +1040,7 @@ module Crystal
       program.progress_tracker = @progress_tracker
       program.warnings = @warnings
       program.optimization_mode = @optimization_mode
+      configure_portable_cache_paths(program, sources)
 
       # Apply allocation hints from previous compilation
       if @incremental
@@ -1319,6 +1327,9 @@ module Crystal
         end
       end
       ir_skip_session = ir_skip_session_for(program, output_dir, is_single_module, stable_numbering, sources)
+      if @prebuilt_export_directory && !single_module? && !ir_skip_session
+        raise CompilerError.new("can't export prebuilt cache: multi-module prebuilt cache requires IR skipping")
+      end
       program.ir_skip = ir_skip_session
       @last_ir_skip_stats = ir_skip_session.try(&.stats)
 
@@ -1432,8 +1443,11 @@ module Crystal
         cross_compile link_context, units, output_filename, release_front_end_memory: release_front_end_memory
       else
         with_file_lock(output_dir) do |build_lock|
-          codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
+          linked_units = codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
             release_front_end_memory: release_front_end_memory
+          if directory = @prebuilt_export_directory
+            export_prebuilt_cache(directory, output_dir, linked_units.flat_map(&.object_filenames))
+          end
         end
 
         {% if flag?(:darwin) %}
@@ -1732,7 +1746,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -1779,7 +1792,15 @@ module Crystal
           link_flags += " -mmacosx-version-min=#{macos_version}"
         end
 
-        {DEFAULT_LINKER, %(#{DEFAULT_LINKER} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)}), object_names}
+        command = %(#{DEFAULT_LINKER} "${@}" -o #{Process.quote_posix(output_filename)} #{link_flags} #{program.lib_flags(@cross_compile)})
+        # Darwin's N_OSO records otherwise capture each object's modification
+        # time. An imported copy and a newly compiled object can have identical
+        # bytes but different times. Keep this in the recorded command so the
+        # object-stage handoff and in-process link use the same policy.
+        if @portable_paths && program.codegen_target.macos? && !debug.none?
+          command = "ZERO_AR_DATE=1 #{command}"
+        end
+        {DEFAULT_LINKER, command, object_names}
       end
     end
 
@@ -2133,6 +2154,7 @@ module Crystal
     def build_shape_identity : String
       String.build do |io|
         io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << Compiler.executable_stamp
+        io << "|portable_paths=true" if @portable_paths
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
@@ -2143,6 +2165,116 @@ module Crystal
         io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
         LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
       end
+    end
+
+    private def configure_portable_cache_paths(program : Program, sources : Array(Source)) : Nil
+      @portable_paths = false
+      @export_ir_skip_salt = nil
+      if directory = @prebuilt_export_directory
+        if File.exists?(directory, follow_symlinks: false)
+          raise CompilerError.new("can't export prebuilt cache: destination already exists")
+        end
+        # Reject unsupported configurations even if this build skips codegen.
+        @export_key = prebuilt_cache(ENV).key
+        @portable_paths = true
+      elsif @seeded_prebuilt_cache
+        # Partitioned --release can use a bundle without --incremental.
+        @portable_paths = true
+      elsif incremental? && !no_cache? && !straight_through? && !no_codegen?
+        marker = File.join(CacheDir.instance.directory_for(sources), PrebuiltCache::PORTABLE_PATHS_MARKER)
+        if File.info?(marker, follow_symlinks: false).try(&.file?)
+          @portable_paths = File.open(marker) { |file| IO::Sized.new(file, 3).gets_to_end == "1\n" }
+        end
+      end
+      return unless @portable_paths
+
+      program.portable_cache_paths = true
+      program.portable_project_root = File.expand_path(Dir.current)
+      stdlib_entry = CrystalPath.default_paths.find do |entry|
+        entry != "lib" && File.file?(File.join(entry, "prelude.cr"))
+      end
+      if stdlib_entry
+        program.portable_stdlib_root = File.expand_path(stdlib_entry)
+      end
+    rescue error : PrebuiltCache::Refusal | IO::Error
+      raise CompilerError.new("can't prepare prebuilt cache: #{error.message}")
+    end
+
+    # Builds a `PrebuiltCache` keyed to compiler version, executable SHA-256,
+    # `$TOOLCHAIN`-normalized build-shape flags, target triple, and `shard.lock`.
+    private def prebuilt_cache(environment) : PrebuiltCache
+      if no_cache? || straight_through? || no_codegen? || cross_compile? || !emit_targets.none?
+        raise PrebuiltCache::Refusal.new("requires a cacheable native build")
+      end
+      partitioned_release = single_module? && release_partitions_for?(release_units)
+      incremental_multi_module = !single_module? && incremental?
+      if incremental_multi_module && !supports_ir_skip?
+        raise PrebuiltCache::Refusal.new("multi-module prebuilt cache requires IR skipping")
+      end
+      unless partitioned_release || incremental_multi_module
+        raise PrebuiltCache::Refusal.new("requires a partitioned release build or an incremental multi-module build")
+      end
+
+      commit = Config.build_commit
+      unless commit && commit.matches?(/\A[0-9a-f]{40}\z/)
+        raise PrebuiltCache::Refusal.new("requires a compiler built with its full commit")
+      end
+      executable = Process.executable_path || raise PrebuiltCache::Refusal.new("missing compiler executable")
+      binary_hash = PrebuiltCache.sha256(executable)
+      toolchain_root = File.expand_path("..", File.dirname(executable))
+      normalized_env = LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map do |env_key|
+        raw = environment[env_key]?
+        if env_key == "CRYSTAL_PATH" || env_key == "CRYSTAL_LIBRARY_PATH"
+          PrebuiltCache.normalize_toolchain_env_value(raw, toolchain_root)
+        else
+          raw
+        end
+      end
+      mode = partitioned_release ? PrebuiltCache::MODE_RELEASE_PARTITIONS : PrebuiltCache::MODE_MULTI_MODULE
+      parts = partitioned_release ? release_units : 1
+      bc_flags_value = current_bc_flags(parts)
+      bc_flags_base = "bc_flags#{optimization_mode.suffix}"
+      # Hash every build-shape setting with toolchain install paths normalized.
+      portable_settings = {
+        mode,
+        @codegen_target.to_s, effective_mcpu, @mattr, @mcmodel.to_s,
+        optimization_mode.to_s, single_module?, @release_units, release_islands?, release_partitions?,
+        debug.value, frame_pointers.to_s, @dsymutil, @module_segment_instructions,
+        @link_flags, static?, shared?, cross_compile?, wasm_names?,
+        prelude, @flags.sort, incremental?, bc_flags_value, normalized_env,
+      }
+      flags_digest = Crystal::Digest::SHA256.hexdigest(portable_settings.to_json)
+      unless File.file?("shard.lock") && File.size("shard.lock") > 0
+        raise PrebuiltCache::Refusal.new("missing or empty shard.lock")
+      end
+      shard_lock_digest = PrebuiltCache.sha256("shard.lock")
+      key = PrebuiltCache::Key.new(Config.version, binary_hash, flags_digest, @codegen_target.to_s, shard_lock_digest, commit, LibLLVM::VERSION.to_s)
+      PrebuiltCache.new(key, parts, bc_flags_value, mode, bc_flags_base, codegen_target.object_extension)
+    end
+
+    # Seeds an empty local cache directory from *directory*; fails closed on any
+    # mismatch or corruption and continues with normal compilation from source.
+    def seed_prebuilt_cache(directory : String, sources : Array(Source), pin : String?) : Nil
+      cache = prebuilt_cache(ENV)
+      seeded_count = cache.seed(directory, CacheDir.instance.directory_for(sources), pin)
+      @seeded_prebuilt_cache = true
+      noun = cache.mode == PrebuiltCache::MODE_RELEASE_PARTITIONS ? "partitions" : "object modules"
+      stderr.puts "Prebuilt cache: verified and seeded #{seeded_count} #{noun}"
+    rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
+      stderr.puts "Prebuilt cache: #{error.message}. Continuing with normal compilation."
+    end
+
+    private def export_prebuilt_cache(directory : String, local : String, list_of_object_names : Array(String)) : Nil
+      cache = prebuilt_cache(ENV)
+      raise PrebuiltCache::Refusal.new("build inputs changed during export") unless cache.key == @export_key
+      if cache.mode == PrebuiltCache::MODE_MULTI_MODULE && !@export_ir_skip_salt
+        raise PrebuiltCache::Refusal.new("missing current IR skip manifest")
+      end
+      digest = cache.export(local, directory, list_of_object_names, include_numbering: incremental?, ir_skip_salt: @export_ir_skip_salt)
+      File.write(File.join(local, PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n") if incremental?
+      stderr.puts "Prebuilt cache: exported manifest SHA256 #{digest}"
+    rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
+      raise CompilerError.new("can't export prebuilt cache: #{error.message}")
     end
 
     # The running compiler's executable as `#build_shape_identity` tells it
@@ -2483,15 +2615,18 @@ module Crystal
       end
     end
 
+    private def supports_ir_skip? : Bool
+      # Without a hash of the bitcode there is nothing to carry over.
+      ir_skip? && !BitcodeHash.of_part(Bytes.empty).nil?
+    end
+
     # The session of an incremental build that may skip IR generation for
     # the modules whose inputs did not change (see `IrSkip`), or `nil` for
     # a build that generates everything and keeps no keys.
     # See `#ir_skip?` and `#ir_skip_verify?`.
     private def ir_skip_session_for(program, output_dir, is_single_module, stable_numbering, sources) : IrSkip::Session?
       return nil unless stable_numbering && !is_single_module
-      return nil unless ir_skip?
-      # Without a hash of the bitcode there is nothing to carry over.
-      return nil unless BitcodeHash.of_part(Bytes.empty)
+      return nil unless supports_ir_skip?
 
       # Verifying patched objects generates every module, as IR skip
       # verification does.
@@ -2541,12 +2676,29 @@ module Crystal
       started_at = Time.instant
       list_of_filenames = program.requires.to_a
       sources.each { |source| list_of_filenames << source.filename }
-      current = LinePatch.read_source_lines(list_of_filenames.uniq!)
+      raw_current = LinePatch.read_source_lines(list_of_filenames.uniq!)
+      current = if program.portable_cache_paths?
+                  mapped = Hash(String, Array(UInt64)).new(initial_capacity: raw_current.size)
+                  raw_current.each do |filename, hashes|
+                    mapped[program.portable_source_path(filename)] = hashes
+                  end
+                  mapped
+                else
+                  raw_current
+                end
       session.source_lines_by_filename = current
 
       previous = session.previous
       if line_patch? && previous && session.no_candidates_cause.nil?
         maps = LinePatch::Maps.compute(previous.source_lines_by_filename, current)
+        if program.portable_cache_paths?
+          runtime_paths = {} of String => String
+          raw_current.each_key do |filename|
+            key = program.portable_source_path(filename)
+            runtime_paths[filename] = key if maps.changed?(key)
+          end
+          maps.runtime_paths = runtime_paths
+        end
         session.line_maps = maps
         object_extension = codegen_target.object_extension
         optimization_mode = self.optimization_mode
@@ -2576,6 +2728,7 @@ module Crystal
         io << "|block_instances=" << ENV["CRYSTAL_SHARE_BLOCK_INSTANCES"]?
         # Every string constant carries the type id of String.
         io << "|string_id=" << program.llvm_id.type_id(program.string)
+        io << "|portable_paths=true" if program.portable_cache_paths?
       end
     end
 
@@ -2699,7 +2852,11 @@ module Crystal
         manifest.units_by_name[info.name] = IrSkip::RecordedUnit.new(info.name, info.list_of_recorded_funs,
           list_of_part_hashes, info.list_of_part_fun_counts, info.generated_instruction_count, info.late_generated?)
       end
-      manifest.save(output_dir)
+      if manifest.save(output_dir)
+        @export_ir_skip_salt = session.salt if @prebuilt_export_directory
+      elsif @prebuilt_export_directory
+        raise CompilerError.new("can't export prebuilt cache: failed to write current IR skip manifest")
+      end
 
       if report_filename = ENV["CRYSTAL_IR_SKIP_REPORT"]?.presence
         File.write(report_filename, stats.to_pretty_json)
@@ -2983,42 +3140,40 @@ module Crystal
       all_contents = {} of String => String
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
+        content = File.read(filename)
+        all_contents[filename] = content
+        content_hash = Crystal::Digest::MD5.hexdigest(content)
 
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
 
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_sigs = extractor.build_signatures
 
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if sig = file_sigs[filename]?
+          all_signatures[filename] = sig
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue IO::Error | CodeError | InvalidByteSequenceError
+        # If a file can't be read/parsed, skip it.
+        # This is best-effort; the main compilation already succeeded.
       end
 
       {all_signatures, all_contents}
@@ -3029,25 +3184,23 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        begin
-          if !cold_build && pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info(filename)
-            content_hash = Crystal::Digest::MD5.hexdigest(content)
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: info.modification_time.to_unix_ms,
-              content_hash: content_hash,
-              byte_size: info.size,
-            )
-          elsif cold_build
-            fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename)
-          end
-        rescue IO::Error
-          # File may have been deleted between compilation and cache save
+        if !cold_build && pre_read && (content = pre_read[filename]?)
+          # Reuse content already read during signature extraction
+          file_info = File.info(filename)
+          content_hash = Crystal::Digest::MD5.hexdigest(content)
+          fingerprints[filename] = FileFingerprint.new(
+            filename: filename,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
+            content_hash: content_hash,
+            byte_size: file_info.size,
+          )
+        elsif cold_build
+          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
+        else
+          fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
+      rescue IO::Error
+        # File may have been deleted between compilation and cache save
       end
 
       # Capture allocation sizing hints from the current compilation
@@ -3270,6 +3423,9 @@ module Crystal
         Process.run(command, args, shell: true,
           input: Process::Redirect::Close, output: Process::Redirect::Inherit, error: Process::Redirect::Pipe) do |process|
           process.error.each_line(chomp: false) do |line|
+            # Native symbols can contain arbitrary bytes. Only normalize the
+            # human-readable diagnostic, never the names exchanged at link time.
+            line = line.scrub
             missing_library_hint.read(line)
             hint_string = colorize("(this usually means you need to install the development package for lib\\1)").yellow.bold
             line = line.gsub(/cannot find -l(\S+)\b/, "cannot find -l\\1 #{hint_string}")

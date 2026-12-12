@@ -117,6 +117,9 @@ class Crystal::Command
   private getter options
   @compiler : Compiler?
   @memory_budget : MemoryBudget?
+  @prebuilt_cache : String?
+  @prebuilt_cache_sha256 : String?
+  @export_prebuilt_cache : String?
 
   def initialize(@options : Array(String), @codegen_worker_executable : String? = nil)
     @original_options = @options.dup
@@ -140,7 +143,7 @@ class Crystal::Command
         InferReuse::Client.run(options.dup)
       end
       options.shift
-      build
+      build(ENV)
       report_warnings
       exit 1 if warnings_fail_on_exit?
     when "play".starts_with?(command)
@@ -324,15 +327,47 @@ class Crystal::Command
     Init.run(options)
   end
 
-  private def build
+  private def build(environment)
     config = create_compiler "build"
-    config.compiler.object_stage_handoff = @object_stage_handoff
+    export_directory = @export_prebuilt_cache
+    seed_directory = @prebuilt_cache || environment["CRYSTAL_PREBUILT_CACHE"]?.presence
+    if seed_directory || export_directory
+      # A normal fallback would allocate the same impossible roster.
+      compiler = config.compiler
+      if compiler.single_module? && compiler.release_partitions? && compiler.optimization_mode.o3? &&
+         compiler.release_units > PrebuiltCache::MAX_PARTITION_COUNT
+        raise CompilerError.new("can't prepare prebuilt cache: oversized manifest")
+      end
+    end
+    if export_directory
+      begin
+        PrebuiltCache.check_export_destination(export_directory, config.output_filename)
+      rescue error : PrebuiltCache::Refusal | IO::Error
+        raise CompilerError.new("can't export prebuilt cache: #{error.message}")
+      end
+    end
+    config.compiler.object_stage_handoff = @object_stage_handoff && export_directory.nil?
+    config.compiler.prebuilt_export_directory = export_directory
     if handoff = InferReuse.handoff
       config.compiler.infer_reuse_handoff = handoff
       config.compiler.infer_reuse_argv = @original_options
     end
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
+    if seed_directory || export_directory
+      begin
+        CacheDir.instance.dir(config.sources.first.filename) do |candidate|
+          PrebuiltCache.check_read_only_root(seed_directory, candidate, config.output_filename, export_directory) if seed_directory
+          PrebuiltCache.check_export_root(export_directory, candidate) if export_directory
+        end
+      rescue error : PrebuiltCache::Refusal | IO::Error
+        raise CompilerError.new("unsafe prebuilt cache: #{error.message}")
+      end
+    end
+    if seed_directory
+      pin = @prebuilt_cache_sha256 || environment["CRYSTAL_PREBUILT_CACHE_SHA256"]?
+      config.compiler.seed_prebuilt_cache(seed_directory, config.sources, pin)
+    end
     config.build
   end
 
@@ -748,6 +783,17 @@ class Crystal::Command
         end
         opts.on("--incremental", "Enable incremental compilation (file fingerprinting and parse cache)") do
           compiler.incremental = true
+        end
+        if command == "build"
+          opts.on("--prebuilt-cache DIR", "Seed an empty cache from a verified prebuilt cache bundle (also CRYSTAL_PREBUILT_CACHE)") do |directory|
+            @prebuilt_cache = directory
+          end
+          opts.on("--prebuilt-cache-sha256 HEX", "Trusted manifest SHA256 (also CRYSTAL_PREBUILT_CACHE_SHA256)") do |pin|
+            @prebuilt_cache_sha256 = pin
+          end
+          opts.on("--export-prebuilt-cache DIR", "Export verified prebuilt cache objects and manifest to a new directory") do |directory|
+            @export_prebuilt_cache = directory
+          end
         end
         opts.on("--no-cache", "Disable all compilation caching (force full rebuild)") do
           compiler.no_cache = true

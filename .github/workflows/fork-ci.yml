@@ -103,7 +103,9 @@ env:
     spec/compiler/infer_reuse/*_spec.cr
     spec/compiler/codegen/module_segments_spec.cr
     spec/compiler/codegen/module_spill_spec.cr
+    spec/compiler/codegen/cache_dir_spec.cr
     spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler/codegen/prebuilt_cache_spec.cr
     spec/compiler/codegen/stable_numbering_spec.cr
     spec/compiler/codegen/released_body_spec.cr
     spec/compiler/memory_budget_spec.cr
@@ -295,7 +297,7 @@ jobs:
         # below runs with this optimized compiler.
         run: |
           touch src/compiler/crystal.cr
-          "$RUNNER_TEMP/in-image" 'make crystal release=1 stats=1 FLAGS=--no-debug'
+          "$RUNNER_TEMP/in-image" "make crystal release=1 stats=1 FLAGS=--no-debug CRYSTAL_CONFIG_BUILD_COMMIT=$(git rev-parse HEAD)"
           "$RUNNER_TEMP/in-image" 'bin/crystal --version'
 
       - name: Check formatting with this branch's formatter
@@ -784,7 +786,7 @@ jobs:
         # As on Linux: the branch's compiler builds itself in release mode.
         run: |
           touch src/compiler/crystal.cr
-          make crystal release=1 stats=1 FLAGS=--no-debug
+          make crystal release=1 stats=1 FLAGS=--no-debug CRYSTAL_CONFIG_BUILD_COMMIT="$(git rev-parse HEAD)"
           bin/crystal --version
 
       - name: Standard library specs

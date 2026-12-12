@@ -98,8 +98,8 @@ module Crystal::LinePatch
         has_changes = !maps.nil? && !maps.empty?
         if has_changes && maps
           collect_scopes
-          maps.maps_by_filename.each_key do |filename|
-            if escaped = escaped_ir_string(filename)
+          maps.each_message_path do |absolute, filename|
+            if escaped = escaped_ir_string(absolute)
               @list_of_message_patterns << {"#{escaped}:".to_slice, filename}
             end
           end
@@ -147,7 +147,7 @@ module Crystal::LinePatch
           if string.includes?("!DIFile(")
             filename = field_string(string, "filename") || next
             directory = field_string(string, "directory") || ""
-            @filename_by_file_slot[slot] = directory.empty? || directory == "." || filename.starts_with?('/') ? filename : File.join(directory, filename)
+            @filename_by_file_slot[slot] = directory.empty? || filename.starts_with?('/') ? filename : File.join(directory, filename)
           elsif string.includes?("!DILocation(")
             if scope = reference_field(string, "scope")
               @scope_slot_by_location_slot[slot] = scope
