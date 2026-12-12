@@ -7,6 +7,7 @@ require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
+require "./codegen/prebuilt_cache"
 require "./codegen/link_record"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
@@ -559,6 +560,10 @@ module Crystal
     # and delete it after running it.)
     property? straight_through = false
 
+    # Whether this build is exporting a prebuilt cache (`--export-prebuilt-cache`)
+    # and therefore normalizes project and stdlib paths in debug/IrSkip metadata.
+    property? wants_prebuilt_cache_export = false
+
     # Cached incremental data for the current compilation, loaded once.
     # Nil when incremental is disabled, no_cache is set, or no prior cache exists.
     @current_cached_data : IncrementalCacheData? = nil
@@ -852,6 +857,7 @@ module Crystal
       program.progress_tracker = @progress_tracker
       program.warnings = @warnings
       program.optimization_mode = @optimization_mode
+      configure_portable_cache_paths(program, sources)
 
       # Apply allocation hints from previous compilation
       if @incremental
@@ -1925,9 +1931,9 @@ module Crystal
     # `spec/compiler/incremental/build_shape_identity_spec.cr`. Settings that
     # only change how the compiler works (thread counts, memory budgets) stay
     # out, so that changing them reuses everything.
-    def build_shape_identity : String
+    def build_shape_identity(compiler_stamp : String = Compiler.executable_stamp) : String
       String.build do |io|
-        io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << Compiler.executable_stamp
+        io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << compiler_stamp
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
@@ -1938,6 +1944,85 @@ module Crystal
         io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
         LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
       end
+    end
+
+    private def configure_portable_cache_paths(program : Program, sources : Array(Source)) : Nil
+      return if no_cache? || straight_through? || no_codegen?
+      cache_directory = CacheDir.instance.directory_for(sources)
+      marker_path = File.join(cache_directory, PrebuiltCache::PORTABLE_PATHS_MARKER)
+      if @wants_prebuilt_cache_export
+        File.write(marker_path, "1\n")
+      end
+      return unless @wants_prebuilt_cache_export || File.file?(marker_path)
+
+      program.portable_cache_paths = true
+      program.portable_project_root = File.expand_path(Dir.current)
+      stdlib_entry = CrystalPath.default_paths.find do |entry|
+        entry != "lib" && File.file?(File.join(entry, "prelude.cr"))
+      end
+      if stdlib_entry
+        program.portable_stdlib_root = File.expand_path(stdlib_entry)
+      end
+    end
+
+    # Builds a `PrebuiltCache` keyed to compiler version, executable SHA-256,
+    # `$TOOLCHAIN`-normalized build-shape flags, target triple, and `shard.lock`.
+    private def prebuilt_cache : PrebuiltCache
+      if no_cache? || straight_through? || no_codegen? || cross_compile? || !emit_targets.none?
+        raise PrebuiltCache::Refusal.new("requires a cacheable native build")
+      end
+      is_partitioned_release = single_module? && release_partitions_for?(release_units)
+      is_incremental_multi_module = !single_module? && incremental?
+      unless is_partitioned_release || is_incremental_multi_module
+        raise PrebuiltCache::Refusal.new("requires a partitioned release build or an incremental multi-module build")
+      end
+
+      executable = Process.executable_path || raise PrebuiltCache::Refusal.new("missing compiler executable")
+      binary_hash = PrebuiltCache.sha256(executable)
+      toolchain_root = File.expand_path("..", File.dirname(executable))
+      normalized_env = LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.map do |env_key|
+        raw = ENV[env_key]?
+        if env_key == "CRYSTAL_PATH" || env_key == "CRYSTAL_LIBRARY_PATH"
+          PrebuiltCache.normalize_toolchain_env_value(raw, toolchain_root)
+        else
+          raw
+        end
+      end
+      mode = is_partitioned_release ? PrebuiltCache::MODE_RELEASE_PARTITIONS : PrebuiltCache::MODE_MULTI_MODULE
+      parts = is_partitioned_release ? release_units : 1
+      bc_flags_value = current_bc_flags(parts)
+      bc_flags_base = "bc_flags#{optimization_mode.suffix}"
+      # Hash every build-shape setting with toolchain install paths normalized.
+      portable_settings = {
+        Config.version, Config.build_commit, binary_hash, mode,
+        @codegen_target.to_s, effective_mcpu, @mattr, @mcmodel.to_s,
+        optimization_mode.to_s, single_module?, @release_units, release_islands?, release_partitions?,
+        debug.value, frame_pointers.to_s, @dsymutil, @module_segment_instructions,
+        @link_flags, static?, shared?, cross_compile?, wasm_names?,
+        prelude, @flags.sort, incremental?, bc_flags_value, normalized_env,
+      }
+      flags_digest = Crystal::Digest::SHA256.hexdigest(portable_settings.to_json)
+      shard_lock_digest = PrebuiltCache.sha256("shard.lock")
+      key = PrebuiltCache::Key.new(Config.version, binary_hash, flags_digest, @codegen_target.to_s, shard_lock_digest)
+      PrebuiltCache.new(key, parts, bc_flags_value, mode, bc_flags_base, codegen_target.object_extension)
+    end
+
+    # Seeds an empty local cache directory from *directory*; fails closed on any
+    # mismatch or corruption and continues with normal compilation from source.
+    def seed_prebuilt_cache(directory : String, sources : Array(Source)) : Nil
+      cache = prebuilt_cache
+      seeded_count = cache.seed(directory, CacheDir.instance.directory_for(sources))
+      noun = cache.mode == PrebuiltCache::MODE_RELEASE_PARTITIONS ? "partitions" : "object modules"
+      stderr.puts "Prebuilt cache: verified and seeded #{seeded_count} #{noun}"
+    rescue error : PrebuiltCache::Refusal | IO::Error | JSON::ParseException
+      stderr.puts "Prebuilt cache: #{error.message}. Continuing with normal compilation."
+    end
+
+    def export_prebuilt_cache(directory : String, sources : Array(Source)) : Nil
+      cache = prebuilt_cache
+      cache.export(CacheDir.instance.directory_for(sources), directory)
+    rescue error : PrebuiltCache::Refusal | IO::Error
+      raise CompilerError.new("can't export prebuilt cache: #{error.message}")
     end
 
     # The running compiler's executable as `#build_shape_identity` tells it
@@ -2328,7 +2413,16 @@ module Crystal
       started_at = Time.instant
       list_of_filenames = program.requires.to_a
       sources.each { |source| list_of_filenames << source.filename }
-      current = LinePatch.read_source_lines(list_of_filenames.uniq!)
+      raw_current = LinePatch.read_source_lines(list_of_filenames.uniq!)
+      current = if program.portable_cache_paths?
+                  mapped = Hash(String, Array(UInt64)).new(initial_capacity: raw_current.size)
+                  raw_current.each do |filename, hashes|
+                    mapped[program.portable_source_path(filename)] = hashes
+                  end
+                  mapped
+                else
+                  raw_current
+                end
       session.source_lines_by_filename = current
 
       previous = session.previous
@@ -2363,6 +2457,7 @@ module Crystal
         io << "|block_instances=" << ENV["CRYSTAL_SHARE_BLOCK_INSTANCES"]?
         # Every string constant carries the type id of String.
         io << "|string_id=" << program.llvm_id.type_id(program.string)
+        io << "|portable_paths=true" if program.portable_cache_paths?
       end
     end
 

@@ -1004,9 +1004,10 @@ module Crystal
 
       private def file_entry(filename : String) : FileEntry
         @file_entries[filename] ||= begin
-          digest = Hasher.digest_of(filename)
-          if (line_maps = @line_maps) && line_maps.changed?(filename)
-            FileEntry.new(digest, true, line_maps.map_of?(filename))
+          key_filename = @program.portable_cache_paths? ? @program.portable_source_path(filename) : filename
+          digest = Hasher.digest_of(key_filename)
+          if (line_maps = @line_maps) && line_maps.changed?(key_filename)
+            FileEntry.new(digest, true, line_maps.map_of?(key_filename))
           else
             FileEntry.new(digest, false, nil)
           end
@@ -1016,7 +1017,8 @@ module Crystal
       private def virtual_file_entry(filename : VirtualFile) : VirtualFileEntry
         @virtual_file_entries[filename] ||= begin
           expanded = filename.expanded_location.try(&.expanded_location)
-          original_filename = expanded.try(&.filename.as?(String)) || ""
+          raw_original = expanded.try(&.filename.as?(String)) || ""
+          original_filename = (@program.portable_cache_paths? && !raw_original.empty?) ? @program.portable_source_path(raw_original) : raw_original
           expanded_filename = expanded.try(&.filename.as?(String))
           expanded_line = expanded.try(&.line_number)
           mapped_line = expanded_line
@@ -1043,7 +1045,9 @@ module Crystal
         if expanded && line
           hasher.mix(line)
           hasher.mix(expanded.column_number) if with_column
-          hasher.mix(expanded.filename.as?(String) || "")
+          raw_expanded_file = expanded.filename.as?(String) || ""
+          expanded_file = (@program.portable_cache_paths? && !raw_expanded_file.empty?) ? @program.portable_source_path(raw_expanded_file) : raw_expanded_file
+          hasher.mix(expanded_file)
         end
         hasher.mix(original_filename)
         hasher.digest
