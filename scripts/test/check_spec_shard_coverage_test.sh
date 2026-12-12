@@ -248,7 +248,7 @@ expect_platforms() {
   local description="$1" expected_status="$2" expected_text="$3"
   case_count=$((case_count + 1))
   local output status=0
-  output="$("${CHECK_PLATFORMS}" "$4" "$5" "$6" 2>&1)" || status=$?
+  output="$("${CHECK_PLATFORMS}" "${@:4}" 2>&1)" || status=$?
   if [ "${status}" != "${expected_status}" ]; then
     echo "FAIL ${description}: exit status ${status}, expected ${expected_status}"
     print_indented "${output}"
@@ -340,6 +340,37 @@ expect_platforms "Linux result empty" 1 "the Linux jobs' result is '', not passe
 write_linux_slices "${fixture_directory}/platforms-linux-case"
 expect_platforms "Linux result Passed, one character off in case" 1 "the Linux jobs' result is 'Passed', not passed or failed" \
   "${fixture_directory}/platforms-linux-case" run Passed
+
+# Release runs on macOS even when only the compiler slices are skipped.
+release="${fixture_directory}/release"
+for platform in linux-x86_64 linux-aarch64 macos-arm64; do
+  for index in 0 1; do
+    slice="${release}/spec-coverage-${platform}-release-${index}of2"
+    write_report "${slice}/all-examples.xml" "${list_of_suite_examples[@]}"
+    write_report "${slice}/examples-run.xml" "${list_of_suite_examples[index]}" "${list_of_suite_examples[index+2]}"
+  done
+done
+expect_platforms "release runs with compiler slices skipped" 0 "release specs, macos-arm64: every example ran exactly once" \
+  "$release" skip passed release
+expect_platforms "release runs with compiler slices enabled" 0 "release specs, linux-aarch64: every example ran exactly once" \
+  "$release" run passed release
+mac="${release}/spec-coverage-macos-arm64-release"
+mv "${mac}-1of2" "${fixture_directory}/held"
+expect_platforms "one macOS release slice missing" 1 "release-1of2/all-examples.xml is missing" \
+  "$release" skip passed release
+mv "${mac}-0of2" "${fixture_directory}/held-too"
+expect_platforms "all macOS release slices missing" 1 "release specs, macos-arm64: no slice" \
+  "$release" skip passed release
+expect_platforms "Linux failed before macOS release" 0 "release specs, linux-x86_64: every example ran exactly once" \
+  "$release" run failed release
+first="${release}/spec-coverage-linux-x86_64-release-0of2"
+cp -R "$first" "${release}/spec-coverage-linux-x86_64-release-2of2"
+expect_platforms "release index just outside the matrix" 1 "unexpected slice" "$release" run failed release
+mv "${release}/spec-coverage-linux-x86_64-release-2of2" "${fixture_directory}/extra"
+write_report "$first/examples-run.xml" "${list_of_suite_examples[0]}" "${list_of_suite_examples[1]}"
+expect_platforms "one duplicate hides a missing release example by count" 1 "1 examples run in no slice, 1 extra runs" \
+  "$release" run failed release
+expect_platforms "unknown suite" 1 "unknown suite" "$release" run failed releases
 
 echo "${case_count} cases, ${failure_count} failures"
 [ "${failure_count}" = 0 ]

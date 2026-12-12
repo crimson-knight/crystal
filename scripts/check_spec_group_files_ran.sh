@@ -21,7 +21,11 @@
 #   SPEC_FILES_SKIPPED_HERE="..." SPEC_EXAMPLES_ALLOWED_PENDING="..." \
 #     scripts/check_spec_group_files_ran.sh LISTED_REPORT RUN_REPORT SPEC_FILE...
 #
-#   LISTED_REPORT              the report of `--dry-run --junit_output`
+#   LISTED_REPORT              the report of `--dry-run --junit_output` with
+#                              the same split as the run
+#   SPEC_GROUP_ALL_EXAMPLES    for a slice, the unsplit dry run. Every file
+#                              must register in the group even if all its
+#                              examples belong to a different slice.
 #   RUN_REPORT                 the report of the run (`--junit_output`)
 #   SPEC_FILE                  each spec file the group was built from, as the
 #                              build was given it (relative to the checkout)
@@ -100,6 +104,9 @@ examples_of() {
 
 listed_examples="$(examples_of "${listed_report}")"
 readonly listed_examples
+if [ -n "${SPEC_GROUP_ALL_EXAMPLES:-}" ]; then
+  group_examples="$(examples_of "$SPEC_GROUP_ALL_EXAMPLES")"
+fi
 run_examples="$(examples_of "${run_report}")"
 readonly run_examples
 
@@ -140,13 +147,17 @@ done
 
 for spec_file in "${list_of_group_files[@]}"; do
   listed_count="$(count_examples_of "${spec_file}" "${listed_examples}")"
+  group_count="$listed_count"
+  if [ -n "${SPEC_GROUP_ALL_EXAMPLES:-}" ]; then
+    group_count="$(count_examples_of "$spec_file" "$group_examples")"
+  fi
   ran_count="$(count_examples_of "${spec_file}" "${run_examples}" ran)"
   pending_count="$(count_examples_of "${spec_file}" "${run_examples}" pending)"
   allowed_pending_count="$(count_examples_of "${spec_file}" "${run_examples}" allowed)"
   ran_count=$((ran_count + allowed_pending_count))
   case "${list_of_skipped_files}" in
     *" ${spec_file} "*)
-      if [ "${listed_count}" != 0 ] || [ "${ran_count}" != 0 ] || [ "${pending_count}" != 0 ]; then
+      if [ "$group_count" != 0 ] || [ "${listed_count}" != 0 ] || [ "${ran_count}" != 0 ] || [ "${pending_count}" != 0 ]; then
         echo "::error::${spec_file} is listed as skipping this platform but has examples here (${listed_count} listed, ${ran_count} ran, ${pending_count} pending): take it off the list"
         failure_count=$((failure_count + 1))
       else
@@ -154,7 +165,7 @@ for spec_file in "${list_of_group_files[@]}"; do
       fi
       ;;
     *)
-      if [ "${listed_count}" = 0 ]; then
+      if [ "$group_count" = 0 ]; then
         echo "::error::${spec_file} was built into the spec group but the spec binary lists no example of it"
         failure_count=$((failure_count + 1))
       elif [ "${ran_count}" -lt "${listed_count}" ]; then
