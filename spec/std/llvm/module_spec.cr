@@ -192,3 +192,70 @@ describe LLVM::Module do
     end
   end
 end
+
+{% unless LibLLVM::IS_LT_170 %}
+  private def with_batch_module(&) : Nil
+    LLVM.init_native_target
+    triple = LLVM.default_target_triple
+    target = LLVM::Target.from_triple(triple).create_target_machine(triple)
+    context = LLVM::Context.new
+    begin
+      mod = parse_ir_module(context, <<-LLVM)
+        declare void @external()
+        define i32 @first(i32 %x) {
+          %a = add i32 %x, 0
+          ret i32 %a
+        }
+        define i32 @second(i32 %y) {
+          %b = add i32 %y, 0
+          ret i32 %b
+        }
+        LLVM
+      yield mod, target
+    ensure
+      context.dispose
+      target.dispose
+    end
+  end
+
+  describe "LLVM::Module#run_function_passes_in_batches" do
+    it "optimizes every definition across single-function batches" do
+      with_batch_module do |mod, target|
+        mod.run_function_passes_in_batches("instcombine", target, batch_size: 1)
+        mod.to_s.should contain("ret i32 %x")
+        mod.to_s.should contain("ret i32 %y")
+        mod.to_s.should contain("declare void @external()")
+      end
+    end
+
+    it "leaves an empty selection alone and optimizes only selected definitions by default" do
+      with_batch_module do |mod, target|
+        original = mod.to_s
+        mod.run_function_passes_in_batches("instcombine", target, list_of_functions: [] of LLVM::Function)
+        mod.to_s.should eq(original)
+        mod.run_function_passes_in_batches("instcombine", target,
+          list_of_functions: [mod.functions["external"], mod.functions["first"]])
+        mod.to_s.should contain("ret i32 %x")
+        mod.to_s.should contain("add i32 %y, 0")
+      end
+    end
+
+    [0, -1].each do |size|
+      it "rejects batch size #{size} before unsigned conversion" do
+        with_batch_module do |mod, target|
+          expect_raises(ArgumentError, "batch_size must be at least 1, got #{size}") do
+            mod.run_function_passes_in_batches("instcombine", target, size)
+          end
+        end
+      end
+    end
+
+    it "reports the offending pass" do
+      with_batch_module do |mod, target|
+        expect_raises(ArgumentError, "invalid-batch-pass") do
+          mod.run_function_passes_in_batches("invalid-batch-pass", target)
+        end
+      end
+    end
+  end
+{% end %}

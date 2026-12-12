@@ -171,6 +171,38 @@ describe Crystal::MemoryBudget do
   end
 
   describe ".default_ceiling and .for_command" do
+    it "uses the decimal cap when the RAM reading is missing or unusable" do
+      [nil, 0_i64, -1_i64].each do |physical|
+        Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(4_000_000_000_i64)
+        Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(4_000_000_000_i64)
+      end
+    end
+
+    it "floors both byte and budget results for small system and physical limits" do
+      minimum = Crystal::MemoryBudget::MINIMUM_BYTES
+      [minimum - 1, minimum, minimum + 1].each do |limit|
+        system = Crystal::MemoryBudget.new(limit)
+        expected = Math.max(limit, minimum)
+        Crystal::MemoryBudget.default_ceiling_bytes(PHYSICAL, system).should eq(expected)
+        Crystal::MemoryBudget.default_ceiling(PHYSICAL, system).bytes.should eq(expected)
+      end
+      physical = (minimum // 3) * 4
+      Crystal::MemoryBudget.default_ceiling_bytes(physical, nil).should eq(minimum)
+      Crystal::MemoryBudget.default_ceiling(physical, nil).bytes.should eq(minimum)
+      Crystal::MemoryBudget.default_ceiling_bytes(physical + 4, nil).should eq(minimum + 2)
+    end
+
+    it "tightens resident IR and suppresses the floor one byte below the unflagged cap" do
+      compiler = Crystal::Compiler.new
+      cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
+      Crystal::MemoryBudget.new(cap).apply(compiler, explicit: false)
+      compiler.resident_ir_megabytes.should eq(256)
+      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+      Crystal::MemoryBudget.new(cap - 1).apply(compiler, explicit: false)
+      compiler.resident_ir_megabytes.should eq(119)
+      Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_false
+    end
+
     it "caps the default ceiling at min(4 GB, 3/4 of physical RAM, system limit)" do
       default_cap = Crystal::MemoryBudget::DEFAULT_CEILING_BYTES
       # Smallest physical memory whose 3/4 share reaches default_cap:
@@ -199,7 +231,7 @@ describe Crystal::MemoryBudget do
       Crystal::MemoryBudget.for_command(Crystal::MemoryBudget.parse("8G"), 16_i64 * GIBIBYTE, nil).bytes.should eq(default_cap)
     end
 
-    it "keeps the front-end allocation floor and default 512 MB resident-IR limit under the unflagged 4 GB default ceiling" do
+    it "keeps the front-end allocation floor and default 256 MB resident-IR limit under the unflagged 4 GB default ceiling" do
       compiler = Crystal::Compiler.new
       Crystal::MemoryBudget.for_command(nil, 16_i64 * GIBIBYTE, nil).apply(compiler, explicit: false)
       Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
@@ -247,6 +279,36 @@ describe Crystal::MemoryBudget do
         list_of_input_filenames: ["/tmp/p0.input.bc", "/tmp/p1.input.bc"],
       )
       Crystal::Compiler::ObjectStage::ReleasePartitionsJob.from_json(post_split_job.to_json).should eq(post_split_job)
+    end
+
+    it "reloads raw bitcode when exec fails before simplification and removes all scratch files" do
+      with_tempfile("raw-handoff-fallback") do |directory|
+        Dir.mkdir_p(directory)
+        source = "fun main(argc : Int32, argv : UInt8**) : Int32; 42; end"
+        program = File.join(directory, "main.cr")
+        File.write(program, source)
+        executable = File.join(directory, "main")
+        with_env("CRYSTAL_CACHE_DIR": directory) do
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.release_units = 2
+          compiler.release_partitions = true
+          compiler.release_module_bitcode = false
+          compiler.object_stage_handoff = true
+          compiler.codegen_worker_executable = File.join(directory, "missing-worker")
+          compiler.prelude = "empty"
+          compiler.debug = Crystal::Debug::None
+          # Force the 3/5 trigger even in a small spec process. An implicit
+          # budget permits the minimum one-worker fallback.
+          compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
+          compiler.memory_budget_explicit = false
+          compiler.compile(Crystal::Compiler::Source.new(program, source), executable)
+          Process.run(executable).exit_code.should eq(42)
+          %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
+            Dir.glob(File.join(directory, "**", pattern)).should be_empty
+          end
+        end
+      end
     end
 
     it "compiles a partitioned release program end-to-end when Wave 1 spills bitcode, and refuses an impossible ceiling" do

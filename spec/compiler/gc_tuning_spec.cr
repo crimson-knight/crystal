@@ -67,6 +67,33 @@ describe Crystal::GCTuning do
         with_gc_tuning_state_restored { example.run }
       end
 
+      it "keeps the floor until the exact heap threshold and restores it on block exit" do
+        previous = LibGC.get_min_bytes_allocd
+        threshold = Int64::MAX
+        divisor = Crystal::MemoryBudget::TIGHT_FREE_SPACE_DIVISOR
+        Crystal::GCTuning.tighten_above(threshold, divisor, keeps_front_end_floor: true)
+        with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
+          Crystal::GCTuning.with_front_end_floor do
+            Crystal::GCTuning.heap_resized(threshold.to_u64 - 1)
+            LibGC.get_min_bytes_allocd.should eq(123_456_789)
+            Crystal::GCTuning.ir_generation_divisor.should be_nil
+            Crystal::GCTuning.heap_resized(threshold.to_u64)
+            LibGC.get_min_bytes_allocd.should eq(0)
+            Crystal::GCTuning.ir_generation_divisor.should eq(divisor)
+            LibGC.get_free_space_divisor.should be >= divisor
+          end
+        end
+        LibGC.get_min_bytes_allocd.should eq(previous)
+      end
+
+      it "suppresses the floor when the heap already exceeds the threshold" do
+        Crystal::GCTuning.tighten_above(1_i64, 40_u64, keeps_front_end_floor: true)
+        with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do
+          Crystal::GCTuning.with_front_end_floor { LibGC.get_min_bytes_allocd }.should eq(0)
+        end
+        Crystal::GCTuning.ir_generation_divisor.should eq(40_u64)
+      end
+
       it "sets the floor inside the block and gives the previous one back" do
         previous_floor = LibGC.get_min_bytes_allocd
         with_env("CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED": "123456789") do

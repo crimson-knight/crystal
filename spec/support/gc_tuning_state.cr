@@ -12,6 +12,7 @@ def with_gc_tuning_state_restored(&) : Nil
   previous_keeps_floor = Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?
   previous_ir_generation_divisor = Crystal::GCTuning.ir_generation_divisor
   {% unless flag?(:gc_none) || flag?(:wasm32) %}
+    previous_resize_hook = LibGC.get_on_heap_resize
     previous_free_space_divisor = LibGC.get_free_space_divisor
     previous_min_bytes_allocated = LibGC.get_min_bytes_allocd
   {% end %}
@@ -25,6 +26,7 @@ def with_gc_tuning_state_restored(&) : Nil
     Crystal::GCTuning.keeps_front_end_floor_below_tight_heap = previous_keeps_floor
     Crystal::GCTuning.ir_generation_divisor = previous_ir_generation_divisor
     {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      LibGC.set_on_heap_resize(previous_resize_hook)
       LibGC.set_free_space_divisor(previous_free_space_divisor)
       LibGC.set_min_bytes_allocd(previous_min_bytes_allocated)
     {% end %}
