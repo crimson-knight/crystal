@@ -54,7 +54,7 @@ describe "Program#macro_compile with an ordinary cache" do
       path = File.join(File.dirname(first.filename), "requires")
       new_program.macro_compile(tool).reused.should be_true
 
-      %w[compiler_identity host_build_identity list_of_flags].each do |field|
+      %w[compiler_identity host_build_identity list_of_flags executable_hash working_directory inputs list_of_sources].each do |field|
         original = File.read(path)
         damaged = original.sub(%("#{field}":), %("missing_#{field}":))
         damaged.should_not eq(original)

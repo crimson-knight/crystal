@@ -62,6 +62,13 @@ module Crystal
     total_defs_count : UInt64 = 0_u64,
     module_count : UInt32 = 0_u32 do
     include JSON::Serializable
+
+    # Returns the initial pool size with 25% headroom. Bound the count
+    # before multiplying, even when an old cache supplies UInt32::MAX.
+    def initial_string_pool_capacity : UInt32
+      return 8_u32 if string_pool_capacity <= 8_u32
+      string_pool_capacity.clamp(8_u32, 800_000_u32) * 5_u32 // 4_u32
+    end
   end
 
   # Fingerprint of a single source file for incremental compilation tracking.
@@ -95,6 +102,7 @@ module Crystal
     # Roots in command-line order, including duplicates. Old records have
     # none and cannot match a build, which always has at least one root.
     getter list_of_source_roots = [] of String
+    getter list_of_root_hashes = [] of String
 
     # Per-file top-level signatures extracted after the TopLevelVisitor pass.
     # Used by Phase 6 signature tracking to determine whether a changed file
@@ -171,7 +179,8 @@ module Crystal
                    @macro_program_inputs : MacroProgramInputs? = nil,
                    @macro_read_files : Hash(String, String?)? = nil,
                    @macro_file_checks : Hash(String, Bool)? = nil,
-                   @list_of_source_roots : Array(String) = [] of String)
+                   @list_of_source_roots : Array(String) = [] of String,
+                   @list_of_root_hashes : Array(String) = [] of String)
     end
   end
 
@@ -314,8 +323,8 @@ module Crystal
       stat_changed = [] of FileFingerprint
       stat_unchanged = [] of FileFingerprint
 
-      fingerprints.each_value do |fp|
-        return true if fp.content_hash.empty?
+      fingerprints.each do |path, fp|
+        return true if fp.filename != path || fp.content_hash.empty?
 
         if precomputed_digests && (digest_entry = precomputed_digests[fp.filename]?)
           actual_hash, actual_size = digest_entry

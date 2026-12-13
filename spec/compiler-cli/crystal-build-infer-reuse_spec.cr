@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "json"
+require "./support/inference_report"
 require "file_utils"
 
 # Only the fields the server-to-ordinary-build check reads.
@@ -33,7 +33,7 @@ private class InferReuseProject
 
   # Builds `main.cr` and returns the build result, what the program printed
   # (or `nil` when the build failed) and the build server's report.
-  def build(list_of_extra_args = [] of String) : {Process::Result, String?, JSON::Any}
+  def build(list_of_extra_args = [] of String) : {Process::Result, String?, InferenceReport?}
     File.delete?(report_filename)
     env = {
       "CRYSTAL_CACHE_DIR"                 => File.join(@directory, "cache"),
@@ -43,8 +43,8 @@ private class InferReuseProject
       "CRYSTAL_INFER_SERVER_IDLE_SECONDS" => "120",
     }
     result = capture_result_within([crystal, "build", "--incremental", *list_of_extra_args, "main.cr", "-o", "app"], env: env, chdir: @directory)
-    report = JSON.parse(File.exists?(report_filename) ? File.read(report_filename) : "{}")
-    report["server_pid"]?.try { |pid| @list_of_server_pids << pid.as_i64 }
+    report = InferenceReport.from_json(File.read(report_filename)) if File.exists?(report_filename)
+    @list_of_server_pids << report.server_pid.to_i64 if report
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed, report}
   end
@@ -125,9 +125,10 @@ private def expect_build(project, expected_output, reused : Bool, list_of_extra_
   result, printed, report = project.build(list_of_extra_args)
   result.should be_success
   printed.should eq(expected_output)
-  report["reused"].as_bool.should eq(reused)
+  report ||= fail "missing inference decision"
+  report.reused?.should eq(reused)
   if reused
-    report["verify_differences"].as_i.should eq(0)
+    report.verify_differences.should eq(0_u32)
   end
   report
 end
@@ -136,11 +137,11 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   it "re-types an edited method body, and a restore, in the kept program" do
     with_project("infer-reuse-body") do |project|
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("no typed program")
+      report.reason.should contain("no typed program")
 
       project.write("main.cr", MAIN.sub(%("Hello \#{name}"), %("Hi \#{name}")))
       report = expect_build(project, "Hi world\n11\n0\n", reused: true)
-      report["retyped_instances"].as_i.should eq(1)
+      report.retyped_instances.should eq(1_u32)
 
       project.write("main.cr", MAIN)
       expect_build(project, "Hello world\n11\n0\n", reused: true)
@@ -156,7 +157,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n", reused: false)
       project.write("helper.cr", HELPER.sub("def self.value : Int32\n", "def self.value(offset : Int32 = 0) : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("removed method 'value' is still called")
+      report.reason.should contain("removed method 'value' is still called")
     end
   end
 
@@ -167,11 +168,11 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # A body that assigns an instance variable is not re-typed alone.
       project.write("main.cr", MAIN.sub("    @count\n", "    @count = 7\n"))
       report = expect_build(project, "Hello world\n11\n7\n", reused: false)
-      report["reason"].as_s.should contain("assigns instance variable @count")
+      report.reason.should contain("assigns instance variable @count")
 
       project.write("main.cr", MAIN.sub("@count : Int32 = 0", "@count : Int32 | String = 0").sub("def count : Int32", "def count : Int32 | String"))
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("outside a method body")
+      report.reason.should contain("outside a method body")
     end
   end
 
@@ -184,12 +185,12 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # Another line of the body changes; the assignment stays as it was.
       project.write("main.cr", main.sub(%("reset \#{name}"), %("cleared \#{name}")))
       report = expect_build(project, "Hello world\n11\n0\ncleared a\n", reused: true)
-      report["retyped_instances"].as_i.should eq(1)
+      report.retyped_instances.should eq(1_u32)
 
       # The assigned value changes: the type guess could change, so it types fresh.
       project.write("main.cr", main.sub("    @count = 0\n", "    @count = 1\n"))
       report = expect_build(project, "Hello world\n11\n0\nreset a\n", reused: false)
-      report["reason"].as_s.should contain("assigns instance variable @count")
+      report.reason.should contain("assigns instance variable @count")
     end
   end
 
@@ -199,7 +200,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", MAIN.sub("  def total : Int32\n", "  def greet(name : Int32) : String\n    \"Number \#{name}\"\n  end\n\n  def total : Int32\n")
         .sub(%(puts counter.count\n), %(puts counter.count\nputs counter.greet(3)\n)))
       report = expect_build(project, "Hello world\n11\n0\nNumber 3\n", reused: false)
-      report["reason"].as_s.should contain("outside a method body")
+      report.reason.should contain("outside a method body")
     end
   end
 
@@ -209,7 +210,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       grown = MAIN.sub("    Helper.value + 10\n", "    base = Helper.value\n    offset = 10\n    base + offset\n")
       project.write("main.cr", grown)
       report = expect_build(project, "Hello world\n11\n0\n", reused: true)
-      report["reason"].as_s.should contain("lines moved")
+      report.reason.should contain("lines moved")
 
       # A second move on top of the first, then back to the start.
       project.write("main.cr", grown.sub(%("Hello \#{name}"), %(greeting = "Hello"\n    "\#{greeting} \#{name}")))
@@ -225,17 +226,17 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       added = MAIN.sub("  def total : Int32\n    Helper.value + 10\n", "  def bonus : Int32\n    5\n  end\n\n  def total : Int32\n    Helper.value + 10 + bonus\n")
       project.write("main.cr", added)
       report = expect_build(project, "Hello world\n16\n0\n", reused: true)
-      report["added_methods"].as_i.should eq(1)
+      report.added_methods.should eq(1_u32)
 
       # An overload of an existing method whose calls keep their target.
       overload = added.sub("  def bonus : Int32\n", "  def greet(name : Int32) : String\n    \"Number \#{name}\"\n  end\n\n  def bonus : Int32\n")
       project.write("main.cr", overload)
       report = expect_build(project, "Hello world\n16\n0\n", reused: true)
-      report["added_methods"].as_i.should eq(1)
+      report.added_methods.should eq(1_u32)
 
       project.write("main.cr", MAIN)
       report = expect_build(project, "Hello world\n11\n0\n", reused: true)
-      report["removed_methods"].as_i.should eq(2)
+      report.removed_methods.should eq(2_u32)
     end
   end
 
@@ -246,7 +247,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\nany\n", reused: false)
       project.write("main.cr", main.sub("  def total : Int32\n", "  def describe(value : Int32) : String\n    \"number\"\n  end\n\n  def total : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\nnumber\n", reused: false)
-      report["reason"].as_s.should contain("matches the call")
+      report.reason.should contain("matches the call")
     end
   end
 
@@ -257,7 +258,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\nfalse\n", reused: false)
       project.write("main.cr", main.sub("  def total : Int32\n", "  def bonus : Int32\n    5\n  end\n\n  def total : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\ntrue\n", reused: false)
-      report["reason"].as_s.should contain("responds_to?")
+      report.reason.should contain("responds_to?")
     end
   end
 
@@ -269,14 +270,14 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # One listing writes the same code with the new method, the other does not.
       project.write("main.cr", main.sub("  def total : Int32\n", "  def bonus : Int32\n    5\n  end\n\n  def total : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\n1\n4\n", reused: false)
-      report["reason"].as_s.should contain("writes other code with the edit")
+      report.reason.should contain("writes other code with the edit")
 
       selective = MAIN + "puts {{ Counter.methods.select(&.name.starts_with?(\"to\")).size }}\n"
       project.write("main.cr", selective)
       expect_build(project, "Hello world\n11\n0\n1\n", reused: false)
       project.write("main.cr", selective.sub("  def total : Int32\n", "  def bonus : Int32\n    5\n  end\n\n  def total : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\n1\n", reused: true)
-      report["replayed_expansions"].as_i.should eq(1)
+      report.replayed_expansions.should eq(1_u32)
     end
   end
 
@@ -285,7 +286,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n", reused: false)
       project.write("main.cr", MAIN.sub("class Counter\n", "def bonus : Int32\n  5\nend\n\nclass Counter\n"))
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("top-level method")
+      report.reason.should contain("top-level method")
     end
   end
 
@@ -339,23 +340,23 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # A block in an edited body, and the block of a call to a method that yields.
       project.write("main.cr", main.sub("sum += item }", "sum += item * 2 }").sub("value * 10 }", "value * 100 }"))
       report = expect_build(project, "12\n300\ncrate of 1\ncrate of a\n", reused: true)
-      report["retyped_instances"].as_i.should eq(2)
+      report.retyped_instances.should eq(2_u32)
 
       # A method of a generic type: one instance per type argument (and the
       # two bodies above, back as they were).
       project.write("main.cr", main.sub(%("crate of \#{@value}"), %("a crate of \#{@value}")))
       report = expect_build(project, "6\n30\na crate of 1\na crate of a\n", reused: true)
-      report["retyped_instances"].as_i.should eq(4)
+      report.retyped_instances.should eq(4_u32)
 
       # One that needs a generic instance the program did not have.
       project.write("main.cr", main.sub(%("crate of \#{@value}"), %("crate of \#{Wrapper.new(@value).item}")))
       report = expect_build(project, "6\n30\ncrate of 1\ncrate of a\n", reused: false)
-      report["reason"].as_s.should contain("new generic instances")
+      report.reason.should contain("new generic instances")
 
       # A method that yields.
       project.write("main.cr", main.sub("yield(1) + yield(2)", "yield(1) + yield(3)"))
       report = expect_build(project, "6\n40\ncrate of 1\ncrate of a\n", reused: false)
-      report["reason"].as_s.should contain("takes a block")
+      report.reason.should contain("takes a block")
     end
   end
 
@@ -367,7 +368,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n#{line}\n", reused: false)
       project.write("main.cr", main.sub("    Helper.value + 10\n", "    base = Helper.value\n    base + 10\n"))
       report = expect_build(project, "Hello world\n11\n0\n#{line + 1}\n", reused: false)
-      report["reason"].as_s.should contain("__LINE__")
+      report.reason.should contain("__LINE__")
     end
   end
 
@@ -377,7 +378,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # A reopening after the class: its method replaces the original.
       project.write("main.cr", MAIN.sub("counter = Counter.new\n", "class Counter\n  def greet(name : String) : String\n    \"Reopened \#{name}\"\n  end\nend\n\ncounter = Counter.new\n"))
       report = expect_build(project, "Reopened world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("outside a method body")
+      report.reason.should contain("outside a method body")
     end
   end
 
@@ -390,12 +391,12 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # The macro's argument (outside any method body).
       project.write("main.cr", macro_main.sub("make_value(1)", "make_value(2)"))
       report = expect_build(project, "Hello world\n11\n0\n2\n", reused: false)
-      report["reason"].as_s.should contain("outside a method body")
+      report.reason.should contain("outside a method body")
 
       # The macro's own body.
       project.write("main.cr", macro_main.sub("make_value(1)", "make_value(2)").sub("    {{n}}\n", "    {{n}} + 1\n"))
       report = expect_build(project, "Hello world\n11\n0\n3\n", reused: false)
-      report["reason"].as_s.should contain("outside a method body")
+      report.reason.should contain("outside a method body")
     end
   end
 
@@ -407,8 +408,9 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", reading_main.sub(%("Hello \#{name}"), %("Hi there \#{name}")))
       result, printed, report = project.build
       result.should be_success
-      report["reused"].as_bool.should be_false
-      report["reason"].as_s.should contain("read the body")
+      report ||= fail "missing inference decision"
+      report.reused?.should be_false
+      report.reason.should contain("read the body")
       printed.should_not eq(first_output)
     end
   end
@@ -423,8 +425,9 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
       result, printed, report = project.build
       result.should be_success
-      report["reused"].as_bool.should be_true
-      report["verify_differences"].as_i.should eq(0)
+      report ||= fail "missing inference decision"
+      report.reused?.should be_true
+      report.verify_differences.should eq(0_u32)
       printed.should eq(first_output.try &.sub("11\n", "15\n"))
     end
   end
@@ -461,7 +464,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         project.write("number.txt", "8\n")
         project.write("helper.cr", HELPER)
         report = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
-        report["reason"].as_s.should contain("whose output changed")
+        report.reason.should contain("whose output changed")
       end
     end
 
@@ -479,15 +482,15 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
           File.touch(File.join(project.directory, "data", "number.txt"), Time.utc + 1.hour)
           project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
           report = expect_build(project, "Hello world\n15\n0\n7\n", reused: true)
-          (report["program_runs"]?.try(&.as_i?) || 0).should eq(0)
-          report["reason"].as_s.should contain("macro program runs kept")
+          report.program_runs.should eq(0_u32)
+          report.reason.should contain("macro program runs kept")
 
           # A file the program reads changed: the program runs again.
           project.write("data/number.txt", "8\n")
           project.write("helper.cr", HELPER)
           report = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
-          report["reason"].as_s.should contain("whose output changed")
-          report["reused"].as_bool.should be_false
+          report.reason.should contain("whose output changed")
+          report.reused?.should be_false
         end
       end
     end
@@ -507,8 +510,8 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
           project.write("data/number.txt", "8\n")
           File.utime(modification_time, modification_time, number_path)
           report = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
-          report["reason"].as_s.should contain("whose output changed")
-          report["reused"].as_bool.should be_false
+          report.reason.should contain("whose output changed")
+          report.reused?.should be_false
         end
       end
     end
@@ -553,7 +556,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n", reused: false)
       project.write("main.cr", untyped_main.sub("Helper.value + 10", "\"ten\""))
       report = expect_build(project, "Hello world\nten\n0\n", reused: false)
-      report["reason"].as_s.should contain("now returns")
+      report.reason.should contain("now returns")
     end
   end
 
@@ -660,7 +663,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       # for every instance, so the program is typed fresh.
       project.write("main.cr", main.sub("LIMIT \#{@limit}", "TOP \#{@limit}"))
       report = expect_build(project, "FROM posts TOP 1\nFROM users TOP 2\n", reused: false)
-      report["reason"].as_s.should contain("typed once for every instance")
+      report.reason.should contain("typed once for every instance")
     end
   end
 
@@ -696,12 +699,12 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
 
         project.write("routes.cr", routes.sub("  add \"/a\"\n", "  add \"/c\"\n  add \"/a\"\n"))
         report = expect_build(project, "/c,/a,/b\n", reused: true)
-        report["reason"].as_s.should contain("top-level code of 1 files typed again")
+        report.reason.should contain("top-level code of 1 files typed again")
 
         # A constant in the file types the whole program again.
         project.write("routes.cr", "EXTRA = \"/e\"\n" + routes)
         report = expect_build(project, "/a,/b\n", reused: false)
-        report["reason"].as_s.should contain("assigns EXTRA")
+        report.reason.should contain("assigns EXTRA")
       ensure
         project.stop_servers
       end
@@ -753,7 +756,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
           CRYSTAL
         project.write("main.cr", main.sub(%("Hello \#{person.first_name}"), %("Hello \#{PersonLabel.new(person)}")))
         report = expect_build(project, "Hello label: Ada\n", reused: true)
-        report["reason"].as_s.should contain("1 new files")
+        report.reason.should contain("1 new files")
 
         # The next edit compares with the file the server took in.
         project.write("main.cr", main.sub(%("Hello \#{person.first_name}"), %("Hi \#{PersonLabel.new(person)}")))
@@ -793,7 +796,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         project.write("models/person_badge.cr", "struct PersonBadge\n  def text : String\n    \"badge\"\n  end\nend\n")
         project.write("main.cr", main.sub("puts Person.new.name", "puts Person.new.name.upcase"))
         report = expect_build(project, "badge\nADA\n", reused: false)
-        report["reason"].as_s.should contain("which a macro asked")
+        report.reason.should contain("which a macro asked")
       ensure
         project.stop_servers
       end
@@ -811,7 +814,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
 
         project.write("models/person_more.cr", "class Person\n  def other : String\n    \"Bob\"\n  end\nend\n")
         report = expect_build(project, "Ada\n", reused: false)
-        report["reason"].as_s.should contain("which the program has")
+        report.reason.should contain("which the program has")
       ensure
         project.stop_servers
       end

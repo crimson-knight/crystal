@@ -119,6 +119,8 @@ describe Crystal::MacroProgramInputs do
         inputs.flat_listing_by_folder.should be_empty
         inputs.tree_listing_by_folder.should be_empty
         inputs.inputs_by_program.should be_empty
+        inputs.source_filenames_by_program.should be_empty
+        inputs.list_of_requires.should be_empty
         inputs.list_of_excluded_paths.should eq([File.join(directory, "views", "app")])
 
         write_keeping_mtime(layout, "LAYOUT\n")
@@ -149,6 +151,8 @@ describe Crystal::MacroProgramInputs do
           inputs.inputs_by_program[tool].should be(manifest)
           inputs.clear
           inputs.inputs_by_program.should be_empty
+          inputs.source_filenames_by_program.should be_empty
+          inputs.list_of_requires.should be_empty
           inputs.observe_run(tool, [] of String, directory, nil)
           inputs.reason_changed.should_not be_nil
         end

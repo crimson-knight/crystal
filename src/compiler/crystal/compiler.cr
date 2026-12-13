@@ -658,6 +658,7 @@ module Crystal
     # (`#adopt_source_record`).
     getter parsed_source_digests = {} of String => {String, UInt32}
     @list_of_source_roots = [] of String
+    @list_of_root_hashes = [] of String
 
     # Whether a compilation that is not incremental also records
     # `#parsed_source_digests`: a macro run program's compiler does, so its
@@ -713,6 +714,12 @@ module Crystal
       @parsed_source_digests.clear
       record.text_by_filename.each do |filename, text|
         record_parsed_source_content(filename, text)
+      end
+
+      # A server child inherits the original invocation's ordered roots,
+      # but its source text may have been retyped since that invocation.
+      @list_of_root_hashes = @list_of_source_roots.map do |filename|
+        @parsed_source_digests[filename]?.try(&.[0]) || ""
       end
 
       @macro_read_files.clear
@@ -879,22 +886,6 @@ module Crystal
     end
 
     private def prepare_front_end(source : Array(Source), output_filename : String, *, keep_result : Bool, & : Program -> Nil) : FrontEndOutcome
-      program = new_program(source)
-      yield program
-
-      # Reset incremental state from previous compilation (watch mode)
-      @compilation_skipped = false
-      @link_skipped = false
-      @list_of_source_roots = source.map(&.filename)
-      @parsed_source_digests.clear
-      @macro_read_files.clear
-      @macro_file_checks.clear
-      if @incremental || @records_source_digests || program.infer_reuse_record
-        program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
-      end
-
-      node = parse program, source
-
       # Load incremental cache data once for the entire compilation
       if @incremental && !@no_cache
         output_dir_for_cache = CacheDir.instance.directory_for(source)
@@ -904,6 +895,25 @@ module Crystal
       else
         @current_cached_data = nil
       end
+
+      program = new_program(source)
+      yield program
+
+      # Reset incremental state from previous compilation (watch mode)
+      @compilation_skipped = false
+      @link_skipped = false
+      # A filename-keyed map cannot certify distinct occurrences of a root.
+      # Retain each occurrence's own digest, including input supplied on stdin.
+      @list_of_source_roots = [] of String
+      @list_of_root_hashes = [] of String
+      @parsed_source_digests.clear
+      @macro_read_files.clear
+      @macro_file_checks.clear
+      if @incremental || @records_source_digests || program.infer_reuse_record
+        program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
+      end
+
+      node = parse program, source
 
       # Incremental optimization: detect if any source files changed since
       # the last compilation. If nothing changed and the output binary exists,
@@ -920,6 +930,7 @@ module Crystal
 
         if cached_data && !cached_data.file_fingerprints.empty?
           any_changed = cached_data.list_of_source_roots != @list_of_source_roots
+          any_changed ||= cached_data.list_of_root_hashes != @list_of_root_hashes
           any_changed ||= source.any? { |entry| !cached_data.file_fingerprints.has_key?(entry.filename) }
           any_changed ||= IncrementalCache.any_file_changed?(
             cached_data.file_fingerprints,
@@ -1131,10 +1142,8 @@ module Crystal
       if @incremental
         if hints = @current_cached_data.try(&.allocation_hints)
           # Pre-size the string pool (add 25% headroom)
-          if hints.string_pool_capacity > 8
-            # Bound the cached count before adding 25% headroom.
-            capacity = hints.string_pool_capacity.clamp(8_u32, 800_000_u32).to_i32 * 5 // 4
-            program.string_pool = StringPool.new(capacity)
+          if hints.string_pool_capacity > 8_u32
+            program.string_pool = StringPool.new(hints.initial_string_pool_capacity.to_i32)
           end
         end
       end
@@ -1185,7 +1194,18 @@ module Crystal
     end
 
     private def parse(program, source : Source)
-      record_parsed_source_content(source.filename, source.code) if @incremental || @records_source_digests
+      if @incremental || @records_source_digests
+        if record = program.infer_reuse_record
+          if prior = record.text_by_filename[source.filename]?
+            record.block("different sources share the root #{source.filename}") if prior != source.code
+          end
+        end
+        digest = record_parsed_source_content(source.filename, source.code)
+        if @incremental
+          @list_of_source_roots << source.filename
+          @list_of_root_hashes << digest
+        end
+      end
       program.infer_reuse_record.try &.add_source(source.filename, source.code)
       parser = program.new_parser(source.code)
       parser.filename = source.filename
@@ -2993,7 +3013,7 @@ module Crystal
           return "the cache has incomplete observations for #{run.filename}"
         end
       end
-      macro_program_inputs.reason_changed(@parsed_source_digests, n_threads.to_u32, program)
+      macro_program_inputs.reason_changed(n_threads.to_u32, program)
     end
 
     private def print_compilation_skip_stats
@@ -3169,7 +3189,7 @@ module Crystal
       set_of_macro_program_runs = program.set_of_macro_program_runs
       macro_program_inputs = program.macro_program_inputs
       unless set_of_macro_program_runs.empty?
-        if macro_program_inputs && macro_program_inputs.reason_changed(nil, n_threads.to_u32, program)
+        if macro_program_inputs && macro_program_inputs.reason_changed(n_threads.to_u32, program)
           macro_program_inputs = nil
         end
       end
@@ -3181,6 +3201,7 @@ module Crystal
         prelude: @prelude,
         file_fingerprints: fingerprints,
         list_of_source_roots: @list_of_source_roots,
+        list_of_root_hashes: @list_of_root_hashes,
         file_signatures: @last_file_signatures,
         allocation_hints: hints,
         file_dependencies: file_deps,

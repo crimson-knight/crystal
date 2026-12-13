@@ -669,14 +669,14 @@ module Crystal
       static_array.instantiate([type, NumberLiteral.new(size)] of TypeVar)
     end
 
-    record RecordedRequire, filename : String, relative_to : String? do
+    record RecordedRequire, filename : String, relative_to : String?, list_of_found_filenames : Array(String) do
       include JSON::Serializable
     end
     property recorded_requires = [] of RecordedRequire
 
     # Remembers that the program depends on this require.
-    def record_require(filename, relative_to) : Nil
-      recorded_requires << RecordedRequire.new(filename, relative_to)
+    def record_require(filename : String, relative_to : String?, files : Array(String)?) : Nil
+      recorded_requires << RecordedRequire.new(filename, relative_to, files || [] of String)
     end
 
     # A glob require (`require "./models/**"`) and the files it found, in

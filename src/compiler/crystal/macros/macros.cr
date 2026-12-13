@@ -113,7 +113,7 @@ class Crystal::Program
       compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
       # Compiling the macro program made its own virtual files the current ones.
       VirtualFile.current_program_files = @program.virtual_files
-      compiled_file = compiled_macro_run.filename
+      compiled_file = compiled_macro_run.execution_filename
 
       # What the program can read is observed before it runs, so an edit
       # made while it runs cannot be recorded as the input of its output.
@@ -133,7 +133,7 @@ class Crystal::Program
   # A generator executable and its required provenance, indexed by source
   # filename for the lifetime of this compilation. Elapsed time is for stats.
   record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
-    manifest : MacroCompilation
+    manifest : MacroCompilation, execution_filename : String
   property compiled_macros_cache = {} of String => CompiledMacroRun
 
   # A file a macro run program was compiled from: its modification time in
@@ -160,8 +160,28 @@ class Crystal::Program
   def macro_compile(filename : String) : CompiledMacroRun
     time = Time.instant
 
-    # Ordinary builds share the cached generator across invocations.
+    # Serialize publication of the executable and its two metadata files.
+    # Release the lock before running the tool, which may launch other builds.
     program_dir = CacheDir.instance.directory_for(filename)
+    File.open(File.join(program_dir, "macro_run.lock"), "w") do |lock|
+      lock.flock_exclusive { compile_macro_under_lock(filename, program_dir, time) }
+    end
+  end
+
+  # Each published digest has its own link. A subsequent compile detaches
+  # the shared name before linking, so even a caller paused between two
+  # runs keeps executing the exact inode its manifest describes.
+  private def execution_filename(executable : String, digest : String) : String
+    path = "#{executable}-#{digest.sub(":", "-")}"
+    if File.file?(path)
+      return path if IncrementalCache.hash_file(path) == digest
+      File.delete(path)
+    end
+    File.link(executable, path)
+    path
+  end
+
+  private def compile_macro_under_lock(filename : String, program_dir : String, time : Time::Instant) : CompiledMacroRun
     executable_path = File.join(program_dir, "macro_run")
     recorded_requires_path = File.join(program_dir, "recorded_requires")
     requires_path = File.join(program_dir, "requires")
@@ -177,17 +197,18 @@ class Crystal::Program
     # files. Even a valid local executable can lack both of them.
     unless writing_macro_run_seed?
       if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
-        return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest)
+        return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, execution_filename(executable_path, manifest.executable_hash))
       end
 
       if seed = seeded_macro_run(filename)
         seeded_executable_path, manifest = seed
-        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest)
+        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, seeded_executable_path)
       end
     end
 
     source = File.read(filename)
     host = host_compiler
+    File.delete?(executable_path)
     result = host.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
@@ -235,7 +256,7 @@ class Crystal::Program
       end
     end
 
-    CompiledMacroRun.new(executable_path, time.elapsed, false, manifest)
+    CompiledMacroRun.new(executable_path, time.elapsed, false, manifest, execution_filename(executable_path, manifest.executable_hash))
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -434,9 +455,10 @@ class Crystal::Program
     return if manifest.inputs.reason_changed(program: self)
 
     required_files = Set{filename}
-    Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path)).each do |recorded_require|
-      files = find_in_path(recorded_require.filename, recorded_require.relative_to)
-      required_files.concat(files) if files
+    dependencies = Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path))
+    return unless dependencies == manifest.inputs.list_of_requires
+    dependencies.each do |dependency|
+      required_files.concat(dependency.list_of_found_filenames)
     end
 
     sources = manifest.list_of_sources

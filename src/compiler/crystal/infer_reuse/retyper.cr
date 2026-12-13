@@ -270,7 +270,7 @@ module Crystal::InferReuse
 
       inputs = program.macro_program_inputs
       return "the kept build recorded no inputs of its macro programs" unless inputs
-      inputs.reason_changed(nil, @kept.compiler.n_threads.to_u32, program)
+      inputs.reason_changed(@kept.compiler.n_threads.to_u32, program)
     end
 
     # How many programs a macro ran at once while the build is checked, at

@@ -45,9 +45,6 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
     @program.record_strict_require(filename, relative_to)
 
-    # Remember that the program depends on this require
-    @program.record_require(filename, relative_to)
-
     filenames = begin
       @program.find_in_path(filename, relative_to)
     rescue ex : CrystalPath::NotFoundError
@@ -69,6 +66,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       node.raise "#{message}\n\n#{notes.join("\n")}"
     end
 
+    @program.record_require(filename, relative_to, filenames)
     @program.infer_reuse_record.try &.add_require(filename, relative_to, filenames)
 
     if filenames
