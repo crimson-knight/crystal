@@ -2636,13 +2636,18 @@ module Crystal
       # Spawns *block* as a fiber tracked by *workers*, rolling back
       # `workers.done` if fiber creation raises so `workers.wait` cannot hang.
       def spawn_partition_fiber(workers : WaitGroup, &block : ->) : Nil
+        # Either the callback owns completion or the failed registration
+        # rolls it back. A spawner may invoke the callback before returning.
+        claimed = Atomic(Bool).new(false)
         workers.add
         begin
           wrapped = -> do
-            begin
-              block.call
-            ensure
-              workers.done
+            unless claimed.swap(true)
+              begin
+                block.call
+              ensure
+                workers.done
+              end
             end
           end
           if spawner = @release_partition_fiber_spawner
@@ -2651,7 +2656,7 @@ module Crystal
             ::spawn(&wrapped)
           end
         rescue ex
-          workers.done
+          workers.done unless claimed.swap(true)
           raise ex
         end
       end
@@ -3344,7 +3349,6 @@ module Crystal
 
       program.requires.each do |filename|
         content = File.read(filename)
-        all_contents[filename] = content
         content_hash = Crystal::Digest::MD5.hexdigest(content)
 
         # Reuse cached AST from the parse stage if available (avoids re-parsing)
@@ -3359,6 +3363,7 @@ module Crystal
         extractor = SignatureExtractor.new
         parsed.accept(extractor)
         file_sigs = extractor.build_signatures
+        all_contents[filename] = content
 
         # The extractor may produce signatures for the file and for other
         # files referenced by location. We only take the one for this file.
@@ -3387,6 +3392,12 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
+        # If the signature pass missed a file, even a successful stat now
+        # could describe a replacement the compiler never saw.
+        if pre_read && !pre_read.has_key?(filename)
+          fingerprints.clear
+          break
+        end
         if !cold_build && pre_read && (content = pre_read[filename]?)
           # Reuse content already read during signature extraction
           file_metadata = File.info(filename)
@@ -4701,7 +4712,7 @@ module Crystal
         process = on_partition
         {% if flag?(:without_mt) %}
           list_of_partitions.each do |partition|
-            unless compiler.straight_through?
+            unless compiler.no_cache?
               compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::ReadingRecord)
               partition.reusable_record = PartitionObjectRecord.read?(partition.record_name)
             end
@@ -4727,11 +4738,10 @@ module Crystal
           # drops unused promotions, emits each object, disposes its LLVM
           # module and context right after emit, and returns freed pages.
           #
-          # Lane 0 runs directly on the calling thread (reusing its pre-split
-          # allocator cache and keeping total OS threads equal to
-          # `@partition_worker_count`), and Wave 2 pins each remote lane back
-          # to the pool thread that prepared its partition(s) in Wave 1 so
-          # contexts are disposed on the thread that allocated them.
+          # Lane 0 reuses the caller's allocator. With one pool lane per
+          # remote partition and its original slot still idle, each context
+          # goes back to its allocating thread. Busy slots can fall back to
+          # other threads. Narrower waves can also steal outstanding work.
           prepared_by_lane = Array(Array(ReleasePartition)).new(@partition_worker_count) { [] of ReleasePartition }
           pool_slot_by_lane = Array(UInt8?).new(@partition_worker_count, nil)
           # Fiber builds accept the full positive Int32 release-unit range.
@@ -4773,7 +4783,7 @@ module Crystal
               prepared_by_lane[lane] << partition
               # File.open can detach the caller fiber. Read the record before
               # allocating the context whose thread we must preserve.
-              unless compiler.straight_through?
+              unless compiler.no_cache?
                 compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::ReadingRecord)
                 partition.reusable_record = PartitionObjectRecord.read?(partition.record_name)
               end
@@ -4826,7 +4836,7 @@ module Crystal
         # Wave 2: emits each partition, disposes its LLVM module and context
         # right after emit, and returns freed C-allocator pages on each worker
         # before it exits the wave. Each lane drains the partition(s) it
-        # prepared in Wave 1 first (pinned to the same pool thread when
+        # prepared in Wave 1 first (preferring the same pool thread when
         # available) before helping with any remaining partitions from other
         # lanes.
         private def run_finish_wave(list_of_partitions : Array(ReleasePartition),
@@ -5005,11 +5015,11 @@ module Crystal
         partition.optimize_seconds = (Time.instant - started_at).total_seconds
       end
 
+      # :nodoc:
       # One partition of a unit split by `#compile_partitions_to_objects`:
       # its bitcode, parsed into an LLVM context of its own so that it can be
       # optimized and emitted on any thread, and what the exchange of names
       # with the other partitions needs.
-      # :nodoc:
       class ReleasePartition
         getter index : Int32
         getter object_name : String
