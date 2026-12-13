@@ -16,15 +16,15 @@ class LLVM::PartitionPlan
   # where there is no native write or hash event.
   property after_load : Proc(UInt32, Nil)?
 
-  def load_part(index : Int32, *, hashes : Bool = true) : {LLVM::Context, LLVM::Module, String?}
+  def load_part(index : UInt32, *, hashes : Bool = true) : {LLVM::Context, LLVM::Module, String?}
     loaded = previous_def
     if observe = @after_load
-      observe.call(index.to_u32)
+      observe.call(index)
     end
     loaded
   end
 
-  private def checked_index(index : Int32) : UInt32
+  private def checked_index(index : UInt32) : UInt32
     part_index = previous_def
     if observe = @before_native_read
       return observe.call(part_index)
@@ -40,6 +40,9 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   property before_prepare : Proc(UInt32, LLVM::Module, Nil)?
   @plan : LLVM::PartitionPlan?
   @split_at = StaticArray(Time::Instant?, 2).new(nil)
+  @written_at = StaticArray(Time::Instant?, 2).new(nil)
+  @ready_at = StaticArray(Time::Instant?, 2).new(nil)
+  @read_before_prepare = StaticArray(Float64?, 2).new(nil)
   @hashed_at = StaticArray(Time::Instant?, 2).new(nil)
   @loaded_at = StaticArray(Time::Instant?, 2).new(nil)
 
@@ -77,6 +80,7 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
       @hashed_at[index] = Time.instant
       @hashes[index] += 1_u8
     else
+      @written_at[index] = Time.instant
       @writes[index] += 1_u8
     end
   end
@@ -84,28 +88,53 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   # Compare timestamps recorded on each worker with the timings actually
   # exported in the summary. No sleep or machine-dependent threshold is needed.
   def assert_timing_order : Nil
+    returned = Time.instant
     timings = summary.list_of_partition_timings
     timings.size.should eq(2)
     timings.each_with_index do |timing, index|
       start = @split_at[index] || fail "missing split time for part #{index}"
       loaded = @loaded_at[index] || fail "missing load time for part #{index}"
       if compiler.straight_through?
+        @written_at[index].should be_nil
         @hashed_at[index].should be_nil
       else
         hashed = @hashed_at[index] || fail "missing hash time for part #{index}"
+        written = @written_at[index] || fail "missing serialization time for part #{index}"
+        written.should be >= start
+        hashed.should be >= written
+        loaded.should be >= hashed
+        timing.read_seconds.should be >= (written - start).total_seconds
         timing.read_seconds.should be >= (hashed - start).total_seconds
       end
       timing.read_seconds.should be >= (loaded - start).total_seconds
-      timing.finished_seconds.should be >= timing.read_seconds
+      timing.read_seconds.should eq(@read_before_prepare[index])
+      ready = @ready_at[index] || fail "missing object for part #{index}"
+      timing.finished_seconds.should be >= (ready - start).total_seconds
+      timing.finished_seconds.should be <= (returned - start).total_seconds
     end
   end
 
   private def prepare_partition(partition : ReleasePartition) : Nil
     @split_at[partition.index] = partition.started_at
+    @read_before_prepare[partition.index] = partition.read_seconds
+    partition.read_seconds.should be <= (Time.instant - partition.started_at).total_seconds
+    partition.finished_seconds.should eq(0.0)
     if observe = @before_prepare
       observe.call(partition.index, partition.llvm_mod)
     end
     super
+  end
+
+  # The test directory starts empty. Observe the file transition across
+  # the real optimizer, emitter and optional record writer.
+  private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
+    partition.finished_seconds.should eq(0.0)
+    File.exists?(partition.object_name).should be_false
+    super
+    File.size(partition.object_name).should be > 0
+    File.exists?(partition.record_name).should eq(!compiler.straight_through?)
+    @ready_at[partition.index] = Time.instant
+    partition.finished_seconds.should eq(0.0)
   end
 end
 
@@ -276,7 +305,7 @@ describe Crystal::Compiler::CompilationUnit do
     end
 
     context "at the boundary" do
-      it "reports the cached read after hashing and completion after both loads" do
+      it "reports the cached read after serialization and hashing and completion after the object and record exist" do
         with_partition_unit do |unit|
           unit.before_prepare = ->(_index : UInt32, _mod : LLVM::Module) {
             pending = unit.summary
@@ -292,7 +321,7 @@ describe Crystal::Compiler::CompilationUnit do
         end
       end
 
-      it "reports the straight-through read after materialization and before completion" do
+      it "reports the straight-through read after loading and completion after the object exists" do
         with_partition_unit(straight_through: true) do |unit|
           unit.compile
           unit.summary.partition_count.should eq(2)

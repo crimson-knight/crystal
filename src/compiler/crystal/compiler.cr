@@ -4276,7 +4276,8 @@ module Crystal
       private def compile_partitions_to_objects : Nil
         list_of_part_object_names = object_names
         list_of_partitions = Array.new(@part_count) do |index|
-          ReleasePartition.new(index.to_u32, list_of_part_object_names[index], partition_record_name(index))
+          part_index = index.to_u32
+          ReleasePartition.new(part_index, list_of_part_object_names[part_index], partition_record_name(part_index))
         end
 
         simplification_started_at = Time.instant
@@ -4498,7 +4499,7 @@ module Crystal
         # is true (a straight-through build keeps no record, so it needs no
         # hash).
         def load(plan : LLVM::PartitionPlan, *, hashes : Bool) : Nil
-          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index.to_i32, hashes: hashes)
+          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index, hashes: hashes)
           @read_seconds = (Time.instant - @started_at).total_seconds
         end
 
@@ -4764,7 +4765,7 @@ module Crystal
 
       # The record of what the object of partition *index* was built from
       # (see `PartitionObjectRecord`).
-      private def partition_record_name(index : Int32) : String
+      private def partition_record_name(index : UInt32) : String
         Crystal.relative_filename("#{@output_dir}/#{@name}.p#{index}of#{@part_count}#{PartitionObjectRecord::FILE_EXTENSION}")
       end
 

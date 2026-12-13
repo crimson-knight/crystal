@@ -183,6 +183,95 @@ private ALIAS_AND_IFUNC_IR = <<-LLVM
   }
   LLVM
 
+# The alias is a promotion witness. The last root calls it from part one,
+# while the resolver in part zero takes the address of a remote implementation.
+private INDIRECT_IR = <<-LLVM
+  @payload = internal global i32 41
+  @data_alias = hidden alias i32, ptr @payload
+  @local_call = internal alias i32 (i32), ptr @base
+  @dispatch = hidden ifunc i32 (i32), ptr @resolver
+  @forward = alias i32 (i32), ptr @dispatch
+
+  define i32 @base(i32 %x) { ret i32 %x }
+  define ptr @resolver() { ret ptr @zzzz_impl }
+  define internal i32 @zzzz_impl(i32 %x) { ret i32 %x }
+  define i32 @zzz_root() {
+    %x = load i32, ptr @data_alias
+    %a = call i32 @local_call(i32 %x)
+    %b = call i32 @dispatch(i32 %a)
+    %c = call i32 @forward(i32 %b)
+    ret i32 %c
+  }
+  LLVM
+
+{% unless LibLLVM::IS_LT_170 %}
+  private def indirect_plan(mod : LLVM::Module) : LLVM::PartitionPlan?
+    mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+      local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+  end
+
+  # LLVM's linker consumes the second module and requires a shared context.
+  # Transfer the direct reader's second part only after verifying it in isolation.
+  private def verified_indirect_parts(source : String) : {String, String}
+    context = LLVM::Context.new
+    mod = parse_ir_module(context, source)
+    mod.verify
+    plan = indirect_plan(mod) || fail "expected a split for valid indirect symbols"
+    first_ctx, first, first_hash = plan.load_part(0)
+    last_ctx, last, last_hash = plan.load_part(1)
+    first.verify
+    last.verify
+    first_buffer = plan.part_bitcode(0)
+    last_buffer = plan.part_bitcode(1)
+    first_hash.should eq(LLVM::Blake3.hexdigest(first_buffer.to_slice))
+    last_hash.should eq(LLVM::Blake3.hexdigest(last_buffer.to_slice))
+    parsed_ctx = LLVM::Context.new
+    parsed_first = LLVM::Module.parse(first_buffer, parsed_ctx)
+    parsed_last = LLVM::Module.parse(last_buffer, parsed_ctx)
+    parsed_first.verify
+    parsed_last.verify
+    home = first.to_s
+    caller = last.to_s
+    home.should eq(parsed_first.to_s)
+    caller.should eq(parsed_last.to_s)
+
+    transfer = last.write_bitcode_to_memory_buffer
+    first.link(LLVM::Module.parse(transfer, first_ctx))
+    parsed_first.link(parsed_last)
+    first.verify
+    parsed_first.verify
+    first.list_of_referenced_declaration_names.should be_empty
+    parsed_first.list_of_referenced_declaration_names.should be_empty
+    first.to_s.should eq(parsed_first.to_s)
+    first.to_s.should contain("define i32 @zzz_root(")
+    {home, caller}
+  ensure
+    transfer.try(&.dispose)
+    first_buffer.try(&.dispose)
+    last_buffer.try(&.dispose)
+    first_ctx.try(&.dispose)
+    last_ctx.try(&.dispose)
+    parsed_ctx.try(&.dispose)
+    plan.try(&.dispose)
+    context.try(&.dispose)
+  end
+
+  private def assert_indirect_refusal(valid : String, invalid : String, diagnostic : String) : Nil
+    home, caller = verified_indirect_parts(INDIRECT_IR)
+    home.should contain("@__crystal_local.local_call = hidden alias")
+    caller.should contain("@__crystal_local.local_call(i32")
+    context = LLVM::Context.new
+    mod = parse_ir_module(context, INDIRECT_IR.sub(valid, invalid))
+    before = mod.to_s
+    before.should contain("@local_call = internal alias")
+    expect_raises(Exception, diagnostic) { mod.verify }
+    indirect_plan(mod).should be_nil
+    mod.to_s.should eq(before)
+  ensure
+    context.try(&.dispose)
+  end
+{% end %}
+
 private NAMED_STRUCT_IR = <<-LLVM
   %struct.SharedBox = type { i32, i32 }
 
@@ -272,70 +361,86 @@ describe LLVM::Module do
         end
       end
 
-      it "keeps early and late resolvers with their ifunc and verifies both readers in each part" do
+      it "keeps early and late resolvers with their ifunc and links both readers" do
         {"aa_resolver", "zzzz_resolver"}.each do |resolver|
-          context = LLVM::Context.new
-          mod = parse_ir_module(context, ALIAS_AND_IFUNC_IR.gsub("aa_resolver", resolver))
-          mod.verify
-          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
-            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
-          fail "the alias/ifunc module was not split" unless plan
-          begin
-            2.times do |index|
-              direct_ctx, direct_mod, direct_hash = plan.load_part(index)
-              parsed_ctx = LLVM::Context.new
-              bitcode = plan.part_bitcode(index)
-              begin
-                direct_mod.verify
-                expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
-                parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
-                parsed_mod.verify
-                ir = direct_mod.to_s
-                direct_hash.should eq(expected_hash)
-                ir.should eq(parsed_mod.to_s)
-                if index == 0
-                  ir.should contain("define i32 @aaa_root(")
-                  ir.should contain("define i32 @fn_target(")
-                  ir.should contain("define ptr @#{resolver}(")
-                  ir.should contain("@fn_alias = alias i32 (ptr), ptr @fn_target")
-                  ir.should contain("@fn_ifunc = ifunc i32 (ptr), ptr @#{resolver}")
-                else
-                  ir.should contain("define i32 @zzz_root(")
-                  ir.should contain("declare i32 @fn_alias(ptr)")
-                  ir.should contain("declare i32 @fn_ifunc(ptr)")
-                  ir.should_not contain("@fn_alias = alias")
-                  ir.should_not contain("@fn_ifunc = ifunc")
-                  ir.should_not contain("define ptr @#{resolver}(")
-                end
-              ensure
-                bitcode.dispose
-                direct_ctx.dispose
-                parsed_ctx.dispose
-              end
-            end
-          ensure
-            plan.dispose
-            context.dispose
-          end
+          home, caller = verified_indirect_parts(ALIAS_AND_IFUNC_IR.gsub("aa_resolver", resolver))
+          home.should contain("define i32 @aaa_root(")
+          home.should contain("define i32 @fn_target(")
+          home.should contain("define ptr @#{resolver}(")
+          home.should contain("@fn_alias = alias i32 (ptr), ptr @fn_target")
+          home.should contain("@fn_ifunc = ifunc i32 (ptr), ptr @#{resolver}")
+          caller.should contain("define i32 @zzz_root(")
+          caller.should contain("declare i32 @fn_alias(ptr)")
+          caller.should contain("declare i32 @fn_ifunc(ptr)")
+          caller.should_not contain("@fn_alias = alias")
+          caller.should_not contain("@fn_ifunc = ifunc")
+          caller.should_not contain("@#{resolver}(")
         end
       end
 
-      it "refuses an ifunc with only a resolver declaration before changing the module" do
-        context = LLVM::Context.new
-        begin
-          mod = parse_ir_module(context, <<-LLVM)
-            declare ptr @missing()
-            @dispatch = ifunc void (), ptr @missing
-            define void @root() { ret void }
-            define void @other() { ret void }
-            LLVM
-          before = mod.to_s
-          mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
-            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7).should be_nil
-          mod.to_s.should eq(before)
-        ensure
-          context.dispose
-        end
+      it "keeps a chain of resolver aliases with the function definition" do
+        source = INDIRECT_IR.sub("ptr @resolver", "ptr @second\n@second = alias ptr (), ptr @first\n@first = alias ptr (), ptr @resolver")
+        home, caller = verified_indirect_parts(source)
+        home.should contain("@dispatch = hidden ifunc i32 (i32), ptr @second")
+        home.should contain("@second = alias ptr (), ptr @first")
+        home.should contain("@first = alias ptr (), ptr @resolver")
+        home.should contain("define ptr @resolver()")
+        caller.should_not contain("@resolver")
+      end
+
+      it "keeps callable and data alias types and visibility on live declarations" do
+        home, caller = verified_indirect_parts(INDIRECT_IR)
+        home.should contain("@forward = alias i32 (i32), ptr @dispatch")
+        home.should contain("@data_alias = hidden alias i32, ptr @payload")
+        caller.should contain("@data_alias = external hidden global i32")
+        caller.should contain("declare hidden i32 @__crystal_local.local_call(i32)")
+        caller.should contain("declare hidden i32 @dispatch(i32)")
+        caller.should contain("declare i32 @forward(i32)")
+      end
+
+      it "links a remote implementation while keeping the resolver's comdat in the owner" do
+        source = INDIRECT_IR.sub("define ptr @resolver()", "$group = comdat any\ndefine ptr @resolver() comdat($group)")
+        home, caller = verified_indirect_parts(source)
+        home.should contain("define ptr @resolver() comdat($group)")
+        home.should contain("declare hidden i32 @__crystal_local.zzzz_impl(i32)")
+        caller.should contain("define hidden i32 @__crystal_local.zzzz_impl(")
+        caller.should_not contain("@resolver")
+      end
+
+      it "refuses invalid ifunc linkage before promotion" do
+        assert_indirect_refusal("hidden ifunc", "available_externally ifunc", "IFunc should have")
+      end
+
+      it "refuses a data object as resolver before promotion" do
+        assert_indirect_refusal("ptr @resolver", "ptr @payload", "IFunc must have a Function resolver")
+      end
+
+      it "refuses a missing resolver body before promotion" do
+        assert_indirect_refusal("define ptr @resolver() { ret ptr @zzzz_impl }", "declare ptr @resolver()", "IFunc resolver must be a definition")
+      end
+
+      it "refuses an available_externally resolver body before promotion" do
+        assert_indirect_refusal("define ptr @resolver", "define available_externally ptr @resolver", "IFunc resolver must be a definition")
+      end
+
+      it "refuses an integer return from a resolver before promotion" do
+        assert_indirect_refusal("ptr @resolver() { ret ptr @zzzz_impl", "i32 @resolver() { ret i32 0", "IFunc resolver must return a pointer")
+      end
+
+      it "refuses a declaration as an alias target before promotion" do
+        assert_indirect_refusal("define i32 @base(i32 %x) { ret i32 %x }", "declare i32 @base(i32)", "Alias must point to a definition")
+      end
+
+      it "refuses an alias cycle before promotion" do
+        assert_indirect_refusal("ptr @base", "ptr @loop\n@loop = alias i32 (i32), ptr @local_call", "Aliases cannot form a cycle")
+      end
+
+      it "refuses an interposable intermediate alias before promotion" do
+        assert_indirect_refusal("ptr @base", "ptr @weak\n@weak = weak alias i32 (i32), ptr @base", "Alias cannot point to an interposable alias")
+      end
+
+      it "refuses an ordinary alias to an available_externally body before promotion" do
+        assert_indirect_refusal("define i32 @base", "define available_externally i32 @base", "Alias must point to a definition")
       end
 
       it "drops declarations used only by a discarded initializer and preserves live references" do

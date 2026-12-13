@@ -94,7 +94,10 @@ describe LLVM::PartitionPlan do
           expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.part_bitcode(-1) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.part_bitcode(2) }
           expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2147483647: no such release partition") { plan.part_bitcode(Int32::MAX) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2: no such release partition") { plan.part_bitcode(2_u32) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 4294967295: no such release partition") { plan.part_bitcode(UInt32::MAX) }
           plan.dispose
+          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.part_bitcode(0_u32) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.part_bitcode(0) }
         end
       end
@@ -117,7 +120,7 @@ describe LLVM::PartitionPlan do
     context "at the boundary" do
       it "matches the bitcode IR and BLAKE3 digest at both ends of the plan" do
         with_two_part_plan do |plan|
-          2.times do |index|
+          {0_u32, 1_u32}.each do |index|
             direct_ctx, direct_mod, direct_hash = plan.load_part(index)
             parsed_ctx = LLVM::Context.new
             unhashed_ctx, unhashed_mod, unhashed_digest = plan.load_part(index, hashes: false)
@@ -149,7 +152,10 @@ describe LLVM::PartitionPlan do
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2, hashes: false) }
           expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2147483647: no such release partition") { plan.load_part(Int32::MAX) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2: no such release partition") { plan.load_part(2_u32) }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 4294967295: no such release partition") { plan.load_part(UInt32::MAX) }
           plan.dispose
+          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0_u32) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0) }
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0, hashes: false) }
         end

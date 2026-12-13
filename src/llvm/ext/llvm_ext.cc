@@ -19,6 +19,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #if LLVM_VERSION_MAJOR >= 17
+#include <llvm/IR/Verifier.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/TargetParser/Triple.h>
 #else
@@ -314,6 +315,10 @@ Expected<std::unique_ptr<Module>> LLVMExtMaterializePartitionModule(const Partit
         declaration = new GlobalVariable(module, value.getValueType(), false,
                                          GlobalValue::ExternalLinkage, nullptr, "", nullptr,
                                          value.getThreadLocalMode(), value.getAddressSpace());
+      // Keep the same binding for hidden and promoted symbols at the
+      // call site as at the definition in part zero.
+      declaration->setVisibility(value.getVisibility());
+      declaration->setDSOLocal(value.isDSOLocal());
       declaration->takeName(&value);
       value.replaceAllUsesWith(declaration);
     };
@@ -984,7 +989,8 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // does not refer to it) and of the plan (`LLVMExtDisposePartitionPlan`).
 //
 // Returns null without changing the module when `parts` is less than 2,
-// `LLVMExtModuleCanBeSplit` is false, or an ifunc has no resolver definition.
+// `LLVMExtModuleCanBeSplit` is false, or a module with aliases or ifuncs
+// fails LLVM verification.
 LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned parts,
                                                     double cluster_share,
                                                     unsigned import_instruction_limit,
@@ -997,17 +1003,25 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
 
+  // Validate before promotion can rename a local or change its linkage.
+  // Delegate alias chains, resolver types and linkage rules to this version
+  // of LLVM. Ordinary modules pay only the two list checks.
+  if ((!module.ifunc_empty() || !module.alias_empty()) && verifyModule(module))
+    return nullptr;
+
   SmallPtrSet<const GlobalObject *, 16> pinned_objects;
+  SmallPtrSet<const Constant *, 32> aliasees;
   for (const GlobalAlias &alias : module.aliases())
-    if (const GlobalObject *object = alias.getAliaseeObject())
-      pinned_objects.insert(object);
+    LLVMExtForEachGlobalIn(alias.getAliasee(), aliasees, [&](GlobalValue *value) {
+      if (auto *object = dyn_cast<GlobalObject>(value))
+        pinned_objects.insert(object);
+    });
   // LLVM requires the resolver definition in the same module as its
   // ifunc. Both live in part zero regardless of the resolver's name.
   for (const GlobalIFunc &ifunc : module.ifuncs()) {
-    const Function *resolver = ifunc.getResolverFunction();
-    if (!resolver || resolver->isDeclaration())
-      return nullptr;
-    pinned_objects.insert(resolver);
+    // The verifier has followed casts and aliases and required a
+    // definition for the linker, including in the presence of imports.
+    pinned_objects.insert(ifunc.getResolverFunction());
   }
   auto can_move = [&](const Function &function) {
     return !function.isDeclaration() && !function.hasAvailableExternallyLinkage() &&

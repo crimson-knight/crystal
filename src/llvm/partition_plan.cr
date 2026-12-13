@@ -21,8 +21,13 @@ class LLVM::PartitionPlan
   # Raises `ArgumentError` when *index* is negative, and raises `Error` when the plan
   # has been disposed or *index* is out of range.
   def part_bitcode(index : Int32) : MemoryBuffer
-    part_index = checked_index(index)
+    part_bitcode(unsigned_index(index))
+  end
 
+  # Reads a part by its native unsigned index. Raises `Error` for a missing part
+  # or a disposed plan.
+  def part_bitcode(index : UInt32) : MemoryBuffer
+    part_index = checked_index(index)
     buffer = LibLLVMExt.partition_plan_part_bitcode(self, part_index, out error_message)
     if buffer.null?
       raise_read_error(part_index, error_message)
@@ -45,8 +50,13 @@ class LLVM::PartitionPlan
   # Raises `ArgumentError` when *index* is negative, and raises `Error` when the plan
   # has been disposed or *index* is out of range.
   def load_part(index : Int32, *, hashes : Bool = true) : {Context, Module, String?}
-    part_index = checked_index(index)
+    load_part(unsigned_index(index), hashes: hashes)
+  end
 
+  # Materializes a part by its native unsigned index, optionally computing
+  # its digest. Raises `Error` for a missing part or a disposed plan.
+  def load_part(index : UInt32, *, hashes : Bool = true) : {Context, Module, String?}
+    part_index = checked_index(index)
     context = Context.new
     digest = uninitialized UInt8[BLAKE3_DIGEST_BYTESIZE]
     hash_ptr = hashes ? digest.to_unsafe : Pointer(UInt8).null
@@ -62,10 +72,17 @@ class LLVM::PartitionPlan
     raise Error.new("BUG: release partition plan was disposed") if @disposed
   end
 
-  private def checked_index(index : Int32) : UInt32
-    check_live
-    raise ArgumentError.new("release partition index cannot be negative: #{index}") if index < 0
+  private def unsigned_index(index : Int32) : UInt32
+    if index < 0
+      check_live
+      raise ArgumentError.new("release partition index cannot be negative: #{index}")
+    end
     index.to_u32
+  end
+
+  private def checked_index(index : UInt32) : UInt32
+    check_live
+    index
   end
 
   private def raise_read_error(index : UInt32, error_message : UInt8*) : NoReturn

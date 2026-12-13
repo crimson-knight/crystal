@@ -188,8 +188,9 @@ class LLVM::Module
   # This module is changed by the promotion and the plan does not refer to
   # it: the caller may dispose of it at once. Returns `nil`, leaving the
   # module unchanged, when *parts* is less than 2, `#can_be_split?` is
-  # false, or an ifunc lacks a resolver definition. An ifunc and its
-  # resolver stay together in part zero.
+  # false, or a module with aliases or ifuncs fails LLVM verification.
+  # Part zero keeps each ifunc with its resolver definition. A declaration
+  # or an `available_externally` body cannot serve as that definition.
   def plan_partitions(parts : Int32, *, cluster_share : Float64, import_instruction_limit : Int32,
                       import_depth : Int32, local_import_instruction_limit : Int32,
                       wider_import_instruction_limit : Int32, import_limit_decay : Float64) : PartitionPlan?
