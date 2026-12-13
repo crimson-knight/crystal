@@ -116,15 +116,15 @@ end
 # Changes only the compiler identity, keeping the snapshot bytes intact.
 private def rewrite_header(filename : String) : Nil
   bytes = File.read(filename).to_slice
-  magic = 8_u8
+  magic = 8_u32
   size = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[magic, 4])
-  header = SnapshotHeader.from_json(String.new(bytes[magic + 4_u8, size]))
+  header = SnapshotHeader.from_json(String.new(bytes[magic + 4_u32, size]))
   new_header = header.copy_with(compiler_identity: "another-compiler").to_json
   File.open(filename, "w") do |file|
     file.write(bytes[0, magic])
     file.write_bytes(new_header.bytesize.to_u32, IO::ByteFormat::LittleEndian)
     file.write(new_header.to_slice)
-    file.write(bytes[(magic + 4_u8 + size)..])
+    file.write(bytes[(magic + 4_u32 + size)..])
   end
 end
 

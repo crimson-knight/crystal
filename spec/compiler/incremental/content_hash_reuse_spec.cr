@@ -776,6 +776,13 @@ describe Crystal::AllocationHints do
         Crystal::AllocationHints.new(800_001_u32).initial_string_pool_capacity.should eq(1_000_000_u32)
         Crystal::AllocationHints.new(UInt32::MAX).initial_string_pool_capacity.should eq(1_000_000_u32)
       end
+
+      it "rejects a capacity outside the unsigned representation before allocation" do
+        encoded = Crystal::AllocationHints.new(UInt32::MAX).to_json
+        expect_raises(JSON::ParseException, /UInt32/) do
+          Crystal::AllocationHints.from_json(encoded.sub("4294967295", "4294967296"))
+        end
+      end
     end
   end
 

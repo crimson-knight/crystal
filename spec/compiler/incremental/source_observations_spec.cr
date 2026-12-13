@@ -178,3 +178,47 @@ describe Crystal::SemanticVisitor do
     end
   end
 end
+
+describe Crystal::Program do
+  describe "#record_require" do
+    it "retains the spelling, lookup origin and ordered result of the original lookup" do
+      program = Crystal::Program.new
+      program.record_require("./parts/*", "src/main.cr", ["src/parts/b.cr", "src/parts/a.cr"])
+      dependency = program.recorded_requires.first
+      dependency.filename.should eq("./parts/*")
+      dependency.relative_to.should eq("src/main.cr")
+      dependency.list_of_found_filenames.should eq(["src/parts/b.cr", "src/parts/a.cr"])
+    end
+
+    context "at the boundary of an empty result" do
+      it "preserves the original query even without a relative location" do
+        program = Crystal::Program.new
+        program.record_require("prelude", nil, nil)
+        dependency = program.recorded_requires.first
+        dependency.relative_to.should be_nil
+        dependency.list_of_found_filenames.should be_empty
+      end
+    end
+
+    context "just past the boundary when a previously selected file is missing" do
+      it "refuses reuse after loading the stored observations" do
+        with_tempfile("removed_dependency") do |directory|
+          Dir.mkdir_p(directory)
+          tool = File.join(directory, "tool.cr")
+          helper = File.join(directory, "helper.cr")
+          File.write(helper, "")
+          program = Crystal::Program.new
+          program.record_require("./helper", tool, [helper])
+          inputs = Crystal::MacroProgramInputs.new([] of String)
+          inputs.record_compilation(Crystal::Compiler.new, program)
+          saved = Crystal::MacroProgramInputs.from_json(inputs.to_json)
+          saved.reason_changed(program: program).should be_nil
+          File.delete(helper)
+          reason = saved.reason_changed(program: program)
+          reason.should_not be_nil
+          reason.should eq("generator require ./helper is missing")
+        end
+      end
+    end
+  end
+end
