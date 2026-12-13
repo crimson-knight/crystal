@@ -7,6 +7,15 @@ require "file_utils"
 private struct SavedSources
   include JSON::Serializable
   getter file_fingerprints : Hash(String, Fingerprint)
+  getter macro_program_inputs : InputTree
+
+  record InputTree, direct_evidence : DirectRecord do
+    include JSON::Serializable
+  end
+
+  record DirectRecord, count : UInt32 do
+    include JSON::Serializable
+  end
 
   record Fingerprint, content_hash : String, byte_size : UInt64 do
     include JSON::Serializable
@@ -18,7 +27,7 @@ end
 # the program from scratch and fails when the two differ.
 private class InferReuseProject
   getter directory : String
-  getter list_of_server_pids = [] of Int64
+  getter list_of_server_pids = [] of UInt32
 
   def initialize(@directory : String)
     Dir.mkdir_p(@directory)
@@ -45,14 +54,14 @@ private class InferReuseProject
     }
     result = capture_result_within([crystal, "build", "--incremental", *list_of_extra_args, "main.cr", "-o", "app"], env: env, chdir: @directory)
     report = InferenceReport.from_json(File.read(report_filename)) if File.exists?(report_filename)
-    @list_of_server_pids << report.server_pid.to_i64 if report
+    @list_of_server_pids << report.server_pid if report
     printed = result.status.success? ? Process.capture_result(File.join(@directory, "app")).output : nil
     {result, printed, report}
   end
 
   def stop_servers : Nil
     @list_of_server_pids.uniq.each do |pid|
-      Process.signal(Signal::TERM, pid) rescue nil
+      Process.signal(Signal::TERM, pid.to_i64) rescue nil
     end
   end
 
@@ -1003,6 +1012,26 @@ describe "server observations after replay" do
       build.should be_success
       build.output.should_not contain("No source changes detected")
       Process.capture(File.join(project.directory, "app")).should eq("Hello world\n11\n0\nB\n7\n")
+    end
+  end
+end
+
+describe "method listing lifetime" do
+  it "keeps one retained observation across repeated add and remove cycles" do
+    with_project("bounded-method-list") do |project|
+      original = MAIN + %|puts {{ Counter.methods.select(&.name.starts_with?("to")).size + (env("OBSERVED_LABEL") ? 0 : 0) }}\n|
+      added = original.sub("  def total : Int32\n", "  def bonus : Int32\n    5\n  end\n\n  def total : Int32\n")
+      project.write("main.cr", original)
+      expect_build(project, "Hello world\n11\n0\n1\n", reused: false)
+      path = Dir.glob(File.join(project.directory, "cache", "**", "incremental_cache.json")).first
+      count = SavedSources.from_json(File.read(path)).macro_program_inputs.direct_evidence.count
+      count.should be > 0_u32
+      {added, original, added, original}.each do |text|
+        project.write("main.cr", text)
+        report = expect_build(project, "Hello world\n11\n0\n1\n", reused: true)
+        report.replayed_expansions.should eq(1_u32)
+        SavedSources.from_json(File.read(path)).macro_program_inputs.direct_evidence.count.should eq(count)
+      end
     end
   end
 end

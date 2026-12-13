@@ -749,7 +749,7 @@ module Crystal
     # folder is named the same way (on macOS `/var` is a link to
     # `/private/var`).
     private def macro_input_excluded_paths(output_filename : String) : Array(String)
-      output_path = File.expand_path(output_filename)
+      output_path = LinkRecord.destination(output_filename)
       cache_directory = File.expand_path(CacheDir.instance.dir)
       cache_directory = File.realpath(cache_directory) if File.directory?(cache_directory)
       [output_path, "#{output_path}.dwarf", "#{output_path}.dwarf.tmp", "#{output_path}.dSYM", cache_directory]
@@ -907,6 +907,9 @@ module Crystal
       yield program
 
       reset_source_observations
+      # Unsaved editor buffers are invocation-local and cannot be
+      # reconstructed by a disk-backed inference snapshot.
+      @current_cached_data = nil if program.source_overrides
       if @incremental || @records_source_digests || program.infer_reuse_record
         program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
       end
@@ -929,6 +932,33 @@ module Crystal
           end
         end
       end
+      # Only an otherwise valid, fully selected application reaches command
+      # expansion. Preserve each consumed result for a possible fallback.
+      # No command runs while holding a build or destination lock.
+      if compilation_skipped && (cache_record = @current_cached_data)
+        direct = cache_record.macro_program_inputs.direct_evidence
+        unless direct.commands.empty?
+          if reason = direct.reason_changed(true, program.pending_macro_commands)
+            raise CompilerError.new(reason, :FAILURE) if reason == "macro command failed"
+            compilation_skipped = false
+          else
+            # A command can modify an earlier input or replace the product.
+            cache = CacheDir.instance.directory_for(source)
+            output = LinkRecord.destination(output_filename)
+            compilation_skipped = false
+            if cache_record.inputs_match?(program, @list_of_source_roots, @list_of_root_hashes,
+                 @parsed_source_digests, build_shape_identity, n_threads.to_u32)
+              with_file_lock(cache) do
+                LinkRecord.with_output_lock(output) do
+                  if link = LinkRecord.read?(cache)
+                    compilation_skipped = link.matches_inputs?(cache_record.serialized_hash) && link.describes_executable?(cache, output)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
       @compilation_skipped = compilation_skipped
 
       units = nil
@@ -937,7 +967,9 @@ module Crystal
       persist = nil
 
       unless compilation_skipped
-        persist = persists_type_inference? ? InferPersist::Session.for(self, CacheDir.instance.directory_for(source)) : nil
+        if persists_type_inference? && !program.source_overrides && program.pending_macro_commands.empty?
+          persist = InferPersist::Session.for(self, CacheDir.instance.directory_for(source))
+        end
         @infer_persist_session = persist
         if persist && (loaded = persist.load(program))
           program, node = loaded
@@ -1034,7 +1066,7 @@ module Crystal
 
       {% if flag?(:darwin) %}
         # The executable from the previous build was kept as is.
-        update_dwarf_companion(File.expand_path(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
+        update_dwarf_companion(LinkRecord.destination(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
       {% end %}
 
       @progress_tracker.clear
@@ -1231,7 +1263,7 @@ module Crystal
               local_pool = StringPool.new
               while filename = channel.receive?
                 begin
-                  content = File.read(filename)
+                  content = program.read_source(filename)
                   digest = IncrementalCache.content_hash(content)
                   parser = Parser.new(content, local_pool)
                   parser.filename = filename
@@ -1256,7 +1288,7 @@ module Crystal
           # Single thread -- parse sequentially
           filenames.each do |filename|
             begin
-              content = File.read(filename)
+              content = program.read_source(filename)
               @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_u32}
               program.infer_reuse_record.try &.add_source(filename, content)
               parser = program.new_parser(content)
@@ -1272,7 +1304,7 @@ module Crystal
         # Sequential fallback without preview_mt
         filenames.each do |filename|
           begin
-            content = File.read(filename)
+            content = program.read_source(filename)
             @parsed_source_digests[filename] ||= {IncrementalCache.content_hash(content), content.bytesize.to_u32}
             program.infer_reuse_record.try &.add_source(filename, content)
             parser = program.new_parser(content)
@@ -1541,7 +1573,7 @@ module Crystal
         with_file_lock(output_dir) do |build_lock|
           codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
             release_front_end_memory: release_front_end_memory
-          if keeps_link_record? && program
+          if keeps_link_record? && program && !program.source_overrides
             @progress_tracker.stage("Signatures") { extract_and_compare_signatures(program) }
             @progress_tracker.stage("Cache save") do
               save_incremental_cache(program, output_dir)
@@ -1551,7 +1583,7 @@ module Crystal
         end
 
         {% if flag?(:darwin) %}
-          update_dwarf_companion(output_filename, linked: !@link_skipped)
+          update_dwarf_companion(LinkRecord.destination(output_filename), linked: !@link_skipped)
         {% end %}
 
         {% if flag?(:msvc) %}
@@ -2365,7 +2397,7 @@ module Crystal
         writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
-        if keeps_link_record? && program
+        if keeps_link_record? && program && !program.source_overrides
           # This process ends with the handoff, so the incremental cache is
           # written now, under a pending name. The object stage gives it its
           # real name once the executable is linked: a build that fails

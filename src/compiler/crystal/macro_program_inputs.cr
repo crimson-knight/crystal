@@ -112,8 +112,18 @@ module Crystal
       nil
     end
 
+    # The prelude asks the trusted host toolchain for the installed GC
+    # version (gc/boehm.cr). All other commands require current-source
+    # expansion or an exact, single-use application command prefix.
+    GC_VERSION_PROBES = {
+      %(pkg-config bdw-gc --silence-errors --modversion || printf "0.0.0"),
+      %(pkg-config bdw-gc-threaded --silence-errors --modversion || printf "0.0.0"),
+      %(pkg-config "bdw-gc" --silence-errors --modversion || printf "0.0.0"),
+      %(pkg-config "bdw-gc-threaded" --silence-errors --modversion || printf "0.0.0"),
+    }
+
     # Compares observed environment values and, on reuse, every command result.
-    def reason_changed(replay_commands : Bool) : String?
+    def reason_changed(replay_commands : Bool, expansions : Array({String, String}) = [] of {String, String}) : String?
       @environment.each do |key, hash|
         current = Config.environment_value(key).try { |value| IncrementalCache.content_hash(value) }
         return "macro environment changed" unless current == hash
@@ -126,7 +136,11 @@ module Crystal
         command = event.key
         hash = @commands[command]? || return "missing macro command"
         output = `#{command}`
-        return "macro command output changed" unless $?.success? && IncrementalCache.content_hash(output) == hash
+        unless $?.success?
+          return "macro command failed"
+        end
+        expansions << {command, output}
+        return "macro command output changed" unless IncrementalCache.content_hash(output) == hash
       end
       nil
     rescue IO::Error | ArgumentError
@@ -430,7 +444,10 @@ module Crystal
         return reason
       end
       unless direct_checked
-        if reason = @direct_evidence.reason_changed(replay_commands)
+        # A retained generator never executes shell commands from its old
+        # manifest. Its compiler expands the current source in source order.
+        return "macro commands require fresh expansion" if replay_commands && @direct_evidence.commands.any? { |key, _| !DirectMacroEvidence::GC_VERSION_PROBES.includes?(key) }
+        if reason = @direct_evidence.reason_changed(false)
           return reason
         end
       end
@@ -604,7 +621,15 @@ module Crystal
         return {IncrementalCache.content_hash(folder_info ? "not a folder" : "no folder"), [] of String}
       end
 
+      # A generator can inspect the directory entry itself. Two symlink
+      # targets with identical children still name different inputs.
       walk = FolderWalk.new(recursive, list_of_excluded_paths, maximum_entry_count)
+      root = File.info(folder, follow_symlinks: false)
+      if root.symlink?
+        walk.list_of_entries << "root link #{File.readlink(folder)}"
+      elsif !root.directory?
+        return nil
+      end
       walk.run(folder, "")
       return nil if walk.incomplete?
 

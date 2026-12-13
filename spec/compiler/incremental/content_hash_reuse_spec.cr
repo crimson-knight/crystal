@@ -1088,3 +1088,33 @@ describe ".snapshot_hash" do
     end
   end
 end
+
+describe "effective source bytes" do
+  it "uses required source overrides in both parsing modes and returns to disk" do
+    {"0", "1"}.each do |parallel|
+      with_env("CRYSTAL_PARALLEL_PARSE": parallel) do
+        with_tempfile("editor_source") do |directory|
+          Dir.mkdir_p(directory)
+          path = File.join(directory, "main.cr")
+          helper = File.join(directory, "value.cr")
+          output = File.join(directory, "app")
+          File.write(path, END_BYTE_PROGRAM_SOURCE)
+          File.write(helper, "VALUE = 1")
+          compiler = build_incremental(path, output)
+          Process.capture(output).should eq("1\n")
+          {2_u8, 3_u8}.each do |value|
+            compiler.compile_configure_program(Crystal::Compiler::Source.new(path, File.read(path)), output) do |program|
+              program.source_overrides = {helper => "VALUE = #{value}"}
+            end
+            compiler.compilation_skipped?.should be_false
+            Process.capture(output).should eq("#{value}\n")
+            File.read(helper).should eq("VALUE = 1")
+          end
+          build_incremental(path, output).compilation_skipped?.should be_false
+          Process.capture(output).should eq("1\n")
+          build_incremental(path, output).compilation_skipped?.should be_true
+        end
+      end
+    end
+  end
+end

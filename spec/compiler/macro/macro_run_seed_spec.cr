@@ -7,7 +7,7 @@ require "../../support/env"
 # Then compiles the program into the cache once and copies that cache entry
 # to `<root>/macro_run_seed`, as `scripts/seed_macro_run.cr` does for an
 # installed compiler.
-private def with_seeded_macro_run(&)
+private def with_seeded_macro_run(source : String = %(print "seeded tool output"\n), &)
   real_stdlib_dir = File.dirname(Crystal::CrystalPath.new.find("prelude").first)
   with_tempfile("macro_run_seed") do |root|
     stdlib_dir = File.join(root, "src")
@@ -16,7 +16,7 @@ private def with_seeded_macro_run(&)
       File.symlink(File.join(real_stdlib_dir, entry), File.join(stdlib_dir, entry))
     end
     tool = File.join(stdlib_dir, "seeded_tool.cr")
-    File.write(tool, %(print "seeded tool output"\n))
+    File.write(tool, source)
 
     with_env("CRYSTAL_PATH": stdlib_dir) do
       compiled = with_env("CRYSTAL_MACRO_RUN_SEED": "write") { new_program.macro_compile(tool) }
@@ -124,6 +124,9 @@ describe "Program#macro_compile with an ordinary cache" do
         damaged = original.sub(%("#{field}":), %("missing_#{field}":))
         damaged.should_not eq(original)
         File.write(path, damaged)
+        seal_path = File.join(File.dirname(path), "recorded_requires")
+        seal = Crystal::Program::MacroPublication.from_json(File.read(seal_path))
+        File.write(seal_path, seal.copy_with(manifest_hash: Crystal::IncrementalCache.content_hash(damaged)).to_json)
         repaired = new_program.macro_compile(tool)
         repaired.reused.should be_false
         Process.capture(repaired.filename).should eq("current")
@@ -271,6 +274,27 @@ describe "seed execution lifetime" do
       File.exists?(selected.execution_filename).should be_false
       program.macro_run(tool, [] of String).stdout.should eq("replacement")
       program.cleanup_files
+    end
+  end
+end
+
+describe "seed directory identity" do
+  it "keeps a relative compile-time read anchored to the current build" do
+    with_tempdir("seed_origin") do
+      File.write("config", "first")
+      with_seeded_macro_run(%(print {{ read_file("config") }}\n)) do |tool, installed|
+        new_program.macro_compile(tool).filename.should eq(installed)
+        Dir.mkdir_p("other")
+        File.write("other/config", "second")
+        Dir.cd("other") do
+          other = new_program.macro_compile(tool)
+          other.reused.should be_false
+          Process.capture(other.filename).should eq("second")
+          new_program.macro_compile(tool).reused.should be_true
+        end
+        original = new_program.macro_compile(tool)
+        Process.capture(original.filename).should eq("first")
+      end
     end
   end
 end

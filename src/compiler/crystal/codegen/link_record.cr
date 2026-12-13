@@ -96,11 +96,17 @@ module Crystal
     # An existing final symlink designates the target for both locking
     # and linking. A dangling link cannot safely identify its destination.
     def self.destination(filename : String) : String
-      path = File.expand_path(filename)
       {% if flag?(:unix) %}
+        path = MacroProgramInputs.input_path(filename, Dir.current)
         return File.realpath(path) if File.symlink?(path)
+        # Keep the kernel's traversal through an intermediate symlink.
+        # The final component need not exist until the first link.
+        parent = File.dirname(path)
+        if parent.split('/').includes?("..")
+          return File.join(File.realpath(parent), File.basename(path))
+        end
       {% end %}
-      path
+      File.expand_path(filename)
     end
 
     # A writer with another cache root still opens the same physical
@@ -140,6 +146,7 @@ module Crystal
       # An absent association cannot authorize an early return.
     end
 
+    # Requires a nonempty association with exactly the input bytes read.
     def matches_inputs?(digest : String) : Bool
       !digest.empty? && @inputs_hash == digest
     end

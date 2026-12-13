@@ -813,10 +813,10 @@ class Crystal::Command
 
     if output_path.ends_with_separator? || File.directory?(output_path)
       first_filename = sources.first.filename
-      output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").normalize.to_s
+      output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").to_s
 
       # Check if we'll overwrite the main source file
-      if !compiler.no_codegen? && !run && first_filename == File.expand_path(output_filename)
+      if !compiler.no_codegen? && !run && first_filename == LinkRecord.destination(output_filename)
         abort! "compilation will overwrite source file '#{Crystal.relative_filename(first_filename)}', either change its extension to '.cr' or specify an output file with '-o'", :USAGE_ERROR
       end
     else

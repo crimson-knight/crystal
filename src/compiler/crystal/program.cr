@@ -207,6 +207,10 @@ module Crystal
     # output, to record a target profile (see `FrontendTargetProfile`).
     property recorded_macro_shell_output_by_command : Hash(String, String)? = nil
 
+    # Ordered command expansions already consumed by this invocation.
+    # Semantic fallback consumes the matching prefix exactly once.
+    getter pending_macro_commands = [] of {String, String}
+
     {% unless flag?(:without_llvm) %}
       # Read only by codegen (fun.cr); a frontend-only build has no Compiler.
       property optimization_mode = Compiler::OptimizationMode::O0
@@ -721,6 +725,7 @@ module Crystal
       list_of_macro_program_runs.to_set
     end
 
+    # Returns distinct selection queries. Mutations affect only this copy.
     def set_of_generator_queries : Set(RecordedRequire)
       list_of_generator_queries.to_set
     end

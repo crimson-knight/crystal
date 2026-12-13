@@ -690,3 +690,121 @@ describe ".parse_with_crystal_opts" do
     end
   end
 end
+
+private ROOT_LINK_CALL       = %({{ run("./tools/emit", "current") }}\n)
+private COUNTER_SHELL_SOURCE = "print {{ `sh count.sh` }}\n"
+
+private def with_command_sequence(&) : Nil
+  with_tempfile("sequence", "cache-sequence") do |directory, cache|
+    project = IncrementalProject.new(directory, cache)
+    project.write("first", "7")
+    project.write("last", "7")
+    project.write("a.sh", "printf A >> trace; if test -f turn; then rm turn; cat last; else touch turn; cat first; fi\n")
+    project.write("b.sh", "printf B >> trace; printf 1\n")
+    project.write("main.cr", "print {{ `sh a.sh` }}\nprint {{ `sh b.sh` }}\nprint {{ `sh a.sh` }}\n")
+    yield project, directory
+  end
+end
+
+describe "#interpret_system" do
+  it "uses each counter result once and skips a removed command" do
+    with_tempfile("counter-inputs", "cache-counter") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("count.sh", "n=$(cat count); n=$((n+1)); echo $n > count; printf %s $n\n")
+      project.write("count", "0\n")
+      project.write("main.cr", COUNTER_SHELL_SOURCE)
+      expect_build(project, "1", rebuilt: true)
+      expect_build(project, "2", rebuilt: true)
+      expect_build(project, "3", rebuilt: true)
+      project.write("main.cr", "print 4\n")
+      expect_build(project, "4", rebuilt: true)
+      File.read(File.join(directory, "count")).should eq("3\n")
+      expect_build(project, "4", rebuilt: false)
+    end
+  end
+
+  it "checks a generator's sources before considering commands from the earlier tool" do
+    with_tempfile("counter-generator", "cache-counter-tool") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("count.sh", "echo run >> observed; printf 7\n")
+      project.write("tools/emit.cr", "print \"print \", {{ `sh count.sh` }}\n")
+      project.write("main.cr", %({{ run("./tools/emit") }}\n))
+      expect_build(project, "7", rebuilt: true)
+      project.write("tools/emit.cr", %(print "print 8"\n))
+      expect_build(project, "8", rebuilt: true)
+      File.read(File.join(directory, "observed")).should eq("run\n")
+    end
+  end
+
+  context "at the boundary with equal repeated results" do
+    it "runs both occurrences in source order on a cache hit" do
+      with_command_sequence do |project, directory|
+        expect_build(project, "717", rebuilt: true)
+        expect_build(project, "717", rebuilt: false)
+        File.read(File.join(directory, "trace")).should eq("ABAABA")
+      end
+    end
+  end
+
+  context "just past the boundary with one divergent result" do
+    it "consumes only the prefix that actually executed on the miss" do
+      {"first", "last"}.each do |position|
+        with_command_sequence do |project, directory|
+          expect_build(project, "717", rebuilt: true)
+          project.write_keeping_mtime(position, "8")
+          result, printed = project.build
+          result.should be_success
+          result.output.should_not contain(NO_CHANGES_LINE)
+          printed.should eq(position == "first" ? "817" : "718")
+          File.read(File.join(directory, "trace")).should eq("ABAABA")
+          project.write_keeping_mtime(position, "7")
+          expect_build(project, "717", rebuilt: true)
+          File.read(File.join(directory, "trace")).should eq("ABAABAABA")
+        end
+      end
+    end
+  end
+end
+
+{% if flag?(:unix) %}
+  describe "symlink directory identity" do
+    it "checks the argument link independently of its identical children" do
+      with_tempfile("root-symlink", "cache-root-symlink") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("tools/emit.cr", %(print "print ", File.readlink(ARGV[0]).inspect\n))
+        project.write("main.cr", ROOT_LINK_CALL)
+        Dir.mkdir_p(File.join(directory, "a"))
+        Dir.mkdir_p(File.join(directory, "b"))
+        link = File.join(directory, "current")
+        {"a", "b", "a"}.each do |target|
+          File.delete?(link)
+          File.symlink(target, link)
+          expect_build(project, target, rebuilt: true)
+          expect_build(project, target, rebuilt: false)
+        end
+      end
+    end
+
+    it "links to the physical parent across a symlink and parent traversal" do
+      {false, true}.each do |handoff|
+        with_tempfile("actual-output", "cache-actual-output") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          project.write("main.cr", "puts 719\n")
+          project.write("app", "untouched")
+          Dir.mkdir_p(File.join(directory, "actual", "nested"))
+          File.symlink("actual/nested", File.join(directory, "route"))
+          env = {"CRYSTAL_CACHE_DIR" => cache}
+          command = [crystal, "build", "--incremental", "--stats", "--threads", "4"]
+          command << "--no-object-stage-handoff" unless handoff
+          command.concat(["main.cr", "-o", "route/../app"])
+          result = capture_result_within(command, env: env, chdir: directory)
+          result.should be_success
+          result.output.includes?("object files were built and linked by a compiler process of their own").should eq(handoff)
+          Process.capture(File.join(directory, "actual", "app")).should eq("719\n")
+          File.read(File.join(directory, "app")).should eq("untouched")
+          capture_result_within(command, env: env, chdir: directory).output.should contain(NO_CHANGES_LINE)
+        end
+      end
+    end
+  end
+{% end %}

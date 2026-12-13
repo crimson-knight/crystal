@@ -504,8 +504,14 @@ class Crystal::Program
     return unless manifest.list_of_flags == host.flags
     return unless manifest.compiler_identity == generator_compiler_identity
     return unless seed || manifest.host_build_identity == host.build_shape_identity
-    return unless seed || manifest.working_directory == Dir.current
-    return if manifest.inputs.reason_changed(program: self)
+    if manifest.working_directory != Dir.current
+      return unless seed
+      # Absolute source identities can travel with the installed stdlib.
+      # A relative macro input, nested invocation or shell command cannot.
+      inputs = manifest.inputs
+      return unless inputs.macro_read_files.empty? && inputs.macro_file_checks.empty? &&
+                    inputs.macro_program_runs.empty? && inputs.direct_evidence.commands.all? { |key, _| DirectMacroEvidence::GC_VERSION_PROBES.includes?(key) }
+    end
 
     required_files = Set{filename}
     dependencies = publication.list_of_requires
@@ -528,6 +534,7 @@ class Crystal::Program
     end
 
     return unless manifest.executable_hash == IncrementalCache.hash_file(executable_path, buffer)
+    return if manifest.inputs.reason_changed(program: self)
     manifest
   rescue IO::Error | JSON::Error | CrystalPath::NotFoundError | OverflowError | ArgumentError
     nil

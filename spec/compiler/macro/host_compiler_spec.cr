@@ -9,17 +9,21 @@ describe "Program#host_compiler" do
       File.write(first, %(print "A"\n))
       File.write(second, %(print "B"\n))
       program = Crystal::Program.new
-      program.macro_run(first, [] of String).stdout.should eq("A")
-      original = program.compiled_macros_cache[first]
-      Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
-      program.macro_run(second, [] of String).stdout.should eq("B")
-      other = program.compiled_macros_cache[second]
-      original.filename.should eq(other.filename)
-      original.execution_filename.should_not eq(other.execution_filename)
-      Crystal::IncrementalCache.hash_file(other.execution_filename).should eq(other.manifest.executable_hash)
-      Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
-      program.macro_run(first, [] of String).stdout.should eq("A")
-      program.compiled_macros_cache[first].execution_filename.should eq(original.execution_filename)
+      begin
+        program.macro_run(first, [] of String).stdout.should eq("A")
+        original = program.compiled_macros_cache[first]
+        Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
+        program.macro_run(second, [] of String).stdout.should eq("B")
+        other = program.compiled_macros_cache[second]
+        original.filename.should eq(other.filename)
+        original.execution_filename.should_not eq(other.execution_filename)
+        Crystal::IncrementalCache.hash_file(other.execution_filename).should eq(other.manifest.executable_hash)
+        Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
+        program.macro_run(first, [] of String).stdout.should eq("A")
+        program.compiled_macros_cache[first].execution_filename.should eq(original.execution_filename)
+      ensure
+        program.cleanup_files
+      end
     end
   end
 
@@ -58,15 +62,20 @@ describe "Program#host_compiler" do
       File.write(tool, %(print {{ flag?(:custom) }}\n))
       first = Crystal::Program.new
       second = Crystal::Program.new
-      custom = Crystal::Compiler.new
-      custom.flags = ["custom"]
-      second.compiler = custom
-      first.macro_run(tool, [] of String).stdout.should eq("false")
-      original = first.compiled_macros_cache[tool].manifest.executable_hash
-      second.macro_run(tool, [] of String).stdout.should eq("true")
-      second.compiled_macros_cache[tool].manifest.executable_hash.should_not eq(original)
-      first.macro_run(tool, [] of String).stdout.should eq("false")
-      second.macro_run(tool, [] of String).stdout.should eq("true")
+      begin
+        custom = Crystal::Compiler.new
+        custom.flags = ["custom"]
+        second.compiler = custom
+        first.macro_run(tool, [] of String).stdout.should eq("false")
+        original = first.compiled_macros_cache[tool].manifest.executable_hash
+        second.macro_run(tool, [] of String).stdout.should eq("true")
+        second.compiled_macros_cache[tool].manifest.executable_hash.should_not eq(original)
+        first.macro_run(tool, [] of String).stdout.should eq("false")
+        second.macro_run(tool, [] of String).stdout.should eq("true")
+      ensure
+        first.cleanup_files
+        second.cleanup_files
+      end
     end
   end
 
@@ -248,7 +257,7 @@ describe "#top_level_semantic" do
         compiler = Crystal::Compiler.new
         compiler.incremental = true
         source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), %({{ run("./emit") }}\n))
-        expect_raises(Crystal::CodeError, /error executing/) { compiler.top_level_semantic(source) }
+        expect_raises(Crystal::TypeException, /Error executing run \(exit code: 1\)/) { compiler.top_level_semantic(source) }
         slot = Crystal::CacheDir.instance.directory_for(tool)
         Dir.glob(File.join(slot, "macro_run-pin-*")).should be_empty
         compiler.top_level_semantic(Crystal::Compiler::Source.new("next.cr", ""))

@@ -146,12 +146,13 @@ module Crystal
     # product check is separate so it runs under the destination lock.
     def inputs_match?(program : Program, roots : Array(String), hashes : Array(String),
                       digests : Hash(String, {String, UInt32}), shape : String, threads : UInt32) : Bool
-      return false if roots.empty? || roots.size != hashes.size
+      return false if program.source_overrides || roots.empty? || roots.size != hashes.size
       return false unless @working_directory == Dir.current && @build_shape_identity == shape
       return false unless @list_of_source_roots == roots && @list_of_root_hashes == hashes
       return false unless @macro_program_inputs.required_sources(roots) == @file_fingerprints.keys.to_set
       return false if IncrementalCache.any_file_changed?(@file_fingerprints, precomputed_digests: digests, n_threads: threads)
-      @macro_program_inputs.reason_changed(threads, program).nil?
+      return false if @macro_program_inputs.direct_evidence.reason_changed(false)
+      @macro_program_inputs.reason_changed(threads, program, direct_checked: true).nil?
     rescue IO::Error | ArgumentError | CrystalPath::NotFoundError
       false
     end

@@ -750,15 +750,31 @@ describe "evidence decoding" do
     %w[lookup_evidence selection_evidence direct_evidence macro_program_runs run_count list_of_execution_digests working_directory].each do |field|
       expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(%("#{field}":), %("lost_#{field}":))) }
     end
-    %w[count run_count].each do |field|
-      key = %("#{field}":0)
-      maximum = Crystal::MacroProgramInputs.from_json(data.sub(key, %("#{field}":4294967295)))
+    %w[lookup_evidence selection_evidence direct_evidence run_count].each do |field|
+      prefix = field == "run_count" ? %("run_count":) : %("#{field}":{"count":)
+      key = "#{prefix}0"
+      data.includes?(key).should be_true
+      maximum = Crystal::MacroProgramInputs.from_json(data.sub(key, "#{prefix}4294967295"))
+      case field
+      when "lookup_evidence"
+        maximum.lookup_evidence.count.should eq(UInt32::MAX)
+      when "selection_evidence"
+        maximum.selection_evidence.count.should eq(UInt32::MAX)
+      when "direct_evidence"
+        maximum.direct_evidence.count.should eq(UInt32::MAX)
+      else
+        maximum.run_count.should eq(UInt32::MAX)
+      end
       maximum.reason_incomplete.should_not be_nil
       {"-1", "4294967296"}.each do |value|
-        expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(key, %("#{field}":#{value}))) }
+        expect_raises(JSON::ParseException, /UInt32/) do
+          Crystal::MacroProgramInputs.from_json(data.sub(key, "#{prefix}#{value}"))
+        end
+      end
+      expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+        Crystal::MacroProgramInputs.from_json(data.sub(key, key.sub("count", "lost")))
       end
     end
-    expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(%("count":0), %("lost":0))) }
   end
 end
 
@@ -898,6 +914,42 @@ describe "#record_generator_selection" do
       program.record_generator_selection(query)
       program.list_of_generator_queries.clear
       program.selection_evidence.matches?(program.list_of_generator_queries).should be_false
+    end
+  end
+end
+
+describe "unsigned server reporting" do
+  it "round-trips exact replay counts through the producer and consumer" do
+    {0_u32, UInt32::MAX}.each do |count|
+      producer = Crystal::InferReuse::Report.new(false, "replayed")
+      producer.program_runs = count
+      restored = Crystal::InferReuse::Report.from_json(producer.to_json)
+      restored.program_runs.should eq(count)
+      restored.server_pid.should eq(Process.pid.to_u32)
+      %w[program_runs server_pid].each do |field|
+        current = field == "program_runs" ? count : producer.server_pid
+        {"-1", "4294967296"}.each do |invalid|
+          text = producer.to_json.sub(%("#{field}":#{current}), %("#{field}":#{invalid}))
+          text.should_not eq(producer.to_json)
+          expect_raises(JSON::ParseException, /UInt32/) { Crystal::InferReuse::Report.from_json(text) }
+        end
+      end
+    end
+    Crystal::InferReuse::Report.new(false, "fresh").program_runs.should be_nil
+  end
+end
+
+describe "repository data in a directory walk" do
+  it "charges the metadata folder and its first file against the same budget" do
+    with_tempdir("repository_entries") do
+      Dir.mkdir_p(".git")
+      excluded = [] of String
+      Crystal::MacroProgramInputs.read_listing(".", true, excluded, 1_u32).should_not be_nil
+      File.write(".git/HEAD", "A")
+      Crystal::MacroProgramInputs.read_listing(".", true, excluded, 1_u32).should be_nil
+      Crystal::MacroProgramInputs.read_listing(".", true, excluded, 2_u32).should_not be_nil
+      File.delete(".git/HEAD")
+      Crystal::MacroProgramInputs.read_listing(".", true, excluded, 1_u32).should_not be_nil
     end
   end
 end

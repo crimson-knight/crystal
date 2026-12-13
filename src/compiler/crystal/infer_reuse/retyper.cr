@@ -88,7 +88,7 @@ module Crystal::InferReuse
       report.removed_methods = @removed_def_count
       report.retyped_instances = @retyped_instance_count
       report.new_typed_defs = @new_typed_def_count
-      report.program_runs = @program_run_count.get(:acquire).to_i32
+      report.program_runs = @program_run_count.get(:acquire)
       report.program_run_seconds = @program_run_seconds
       report.program_run_reason = @program_run_reason
       report.build_child_footprint_bytes = Footprint.of(::Process.pid)
@@ -211,7 +211,10 @@ module Crystal::InferReuse
       unless inputs.direct_evidence.commands.keys.to_set == record.output_by_command.keys.to_set
         raise Refusal.new("incomplete command observations")
       end
-      if reason = inputs.direct_evidence.reason_changed(true)
+      if record.output_by_command.any? { |cmd, _| !DirectMacroEvidence::GC_VERSION_PROBES.includes?(cmd) }
+        raise Refusal.new("macro commands require fresh expansion")
+      end
+      if reason = inputs.direct_evidence.reason_changed(false)
         raise Refusal.new(reason)
       end
       if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again)
@@ -434,26 +437,29 @@ module Crystal::InferReuse
         @kept.record.add_source(new_file.filename, new_file.text)
         program.requires << new_file.filename
       end
+      return if @list_of_grown_requires.empty?
+      updates = {} of {String, String?} => Array(String)
       @list_of_grown_requires.each do |(index, result)|
         @kept.record.list_of_requires[index] = result
-        # SourceRecord also contains generator selections, so its index
-        # is not an index into the program's ordinary require vector.
-        program.recorded_requires.each_with_index do |query, position|
-          next unless query.filename == result.filename && query.relative_to == result.relative_to
-          updated = query.copy_with(list_of_found_filenames: result.list_of_found_files.dup)
-          program.lookup_evidence.list_of_digests[position] = IncrementalCache.content_hash(updated.to_json)
-          program.recorded_requires[position] = updated
-          if inputs = program.macro_program_inputs
-            inputs.list_of_requires[position] = updated
-          end
+        updates[{result.filename, result.relative_to}] = result.list_of_found_files
+      end
+      # SourceRecord also contains generator selections. Index updates by
+      # original query and apply each one to all occurrences in one pass.
+      program.recorded_requires.each_with_index do |query, position|
+        next unless files = updates[{query.filename, query.relative_to}]?
+        updated = query.copy_with(list_of_found_filenames: files.dup)
+        program.lookup_evidence.list_of_digests[position] = IncrementalCache.content_hash(updated.to_json)
+        program.recorded_requires[position] = updated
+        if inputs = program.macro_program_inputs
+          inputs.list_of_requires[position] = updated
         end
-        program.list_of_glob_requires.each_with_index do |glob, position|
-          next unless glob.filename == result.filename && glob.relative_to == result.relative_to
-          updated_glob = glob.copy_with(list_of_found_filenames: result.list_of_found_files.dup)
-          program.list_of_glob_requires[position] = updated_glob
-          if inputs = program.macro_program_inputs
-            inputs.list_of_glob_requires[position] = updated_glob
-          end
+      end
+      program.list_of_glob_requires.each_with_index do |glob, position|
+        next unless files = updates[{glob.filename, glob.relative_to}]?
+        updated_glob = glob.copy_with(list_of_found_filenames: files.dup)
+        program.list_of_glob_requires[position] = updated_glob
+        if inputs = program.macro_program_inputs
+          inputs.list_of_glob_requires[position] = updated_glob
         end
       end
     end
@@ -590,13 +596,24 @@ module Crystal::InferReuse
         place = expansion.site.try(&.expanded_location)
         output = expansion.output || raise Refusal.new("a macro that listed methods (#{place}) left no output")
         record.method_list_replay = MethodListReplay.new(expansion.list_of_reads, affected_added, affected_removed)
+        # A comparison is not another occurrence in the retained build.
+        # Verify its reads against the original observations and discard
+        # them whether the comparison succeeds or raises.
+        retained = @kept.compiler.direct_evidence
+        checked = DirectMacroEvidence.new
+        @kept.compiler.direct_evidence = checked
         new_output = begin
-          expansion.rerun
+          text = expansion.rerun
+          unless checked.list_of_events.all? { |event| retained.list_of_events.includes?(event) }
+            raise Refusal.new("a macro listing acquired new inputs")
+          end
+          text
         rescue ex : Refusal
           raise ex
         rescue ex
           raise Refusal.new("a macro that listed methods (#{place}) raised when run again: #{ex.message}")
         ensure
+          @kept.compiler.direct_evidence = retained
           record.method_list_replay = nil
         end
         shift = MethodListExpansion.compare(program, output, new_output)

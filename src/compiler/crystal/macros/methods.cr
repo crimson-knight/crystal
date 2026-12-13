@@ -267,6 +267,18 @@ module Crystal
         end
       end
 
+      {% unless flag?(:without_llvm) %}
+        if previous = @program.pending_macro_commands.shift?
+          unless previous[0] == cmd
+            node.raise "macro command order changed during incremental compilation"
+          end
+          result = previous[1]
+          @program.infer_reuse_record.try &.add_command_output(cmd, result)
+          @program.compiler.try &.direct_evidence.record_command(cmd, result)
+          @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
+          return @last = MacroId.new(result)
+        end
+      {% end %}
       run_macro_system_command(node, cmd)
     end
 
