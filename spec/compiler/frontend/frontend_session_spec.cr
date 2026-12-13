@@ -1134,6 +1134,110 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "checks a deleted import against the current entry in either discovery order" do
+      with_tempfile("graph.cr", "gone.cr") do |entry, gone|
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        { %(require "./gone"\n), %({{ read_file(#{gone.inspect}).size }}\n) }.each do |read|
+          session = Crystal::FrontendIncrementalSession.new
+          File.write(gone, "1\n")
+          File.write(entry, read)
+          session.check(request).ok?.should be_true
+          File.delete(gone)
+          File.write(entry, "2\n")
+          result = session.check(request)
+          if result.refused?
+            session.@kept_state.should be_nil
+            result = session.check(request)
+          end
+          result.ok?.should be_true
+          result.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+        end
+      end
+    end
+
+    it "rejects a missing witness before anything on disk changes" do
+      with_tempfile("missing.cr", "optional.txt") do |entry, optional|
+        File.write(entry, %({% raise "appeared" if file_exists?(#{optional.inspect}) %}\n))
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session.check(request).ok?.should be_true
+        4_u8.times do |index|
+          kept = session.@kept_state || fail "expected complete generation"
+          kept.source_record.existence_by_checked_file[optional].should be_false
+          case index
+          when 0 then kept.source_record.existence_by_checked_file.delete(optional)
+          when 1 then kept.source_record.text_by_filename.delete(entry)
+          when 2 then kept.source_record.list_of_requires.clear
+          when 3 then kept.file_stamp_by_filename.delete(entry)
+          end
+          response = session.check(request)
+          response.refusal_reason.should contain("incomplete")
+          session.@kept_state.should be_nil
+          session.check(request).mode.should eq("cold_full")
+        end
+        File.write(optional, "")
+        session.check(request).refused?.should be_true
+        session.check(request).list_of_diagnostics.last.message.should contain("appeared")
+      end
+    end
+
+    it "rotates the entire graph on warm request 64 with current literal values in both specializations" do
+      with_tempfile("rotate.cr") do |entry|
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        source = "def number(arg) : Int32\n  0\nend\nnumber(1)\nnumber(true)\n"
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        original = session.@kept_state || fail "missing original"
+        1.upto(65) do |step|
+          File.write(entry, source.sub("  0", "  #{step}"))
+          checked = session.check(request)
+          checked.mode.should eq("incremental_retype")
+          checked.retyped_defs_count.should eq(2_u32)
+          live = session.@kept_state || fail "missing replacement"
+          live.program.same?(original.program).should eq(step < 64)
+          live.root_node.same?(original.root_node).should eq(step < 64)
+          live.source_record.same?(original.source_record).should eq(step < 64)
+          live.cold_pool.same?(original.cold_pool).should eq(step < 64)
+          live.locations.same?(original.locations).should eq(step < 64)
+          live.file_stamp_by_filename.same?(original.file_stamp_by_filename).should eq(step < 64)
+          next unless step <= 3 || step.in?(9, 10, 63, 64, 65)
+          reference = Crystal::FrontendIncrementalSession.new
+          reference.check(request).ok?.should be_true
+          cold = reference.@kept_state || fail "missing cold graph"
+          literal_snapshots(live.program).should eq(literal_snapshots(cold.program))
+          literal_snapshots(live.program).size.should eq(3)
+          literal_snapshots(live.program).each { |item| item[0].should eq(step.to_s) }
+        end
+        File.write(entry, source.sub("  0", "  9"))
+        session.check(request).ok?.should be_true
+        latest = session.@kept_state || fail "missing narrowed literal"
+        literal_snapshots(latest.program).each { |item| item[0].should eq("9") }
+      end
+    end
+
+    it "retires unchanged and equal-content generations on the same request budget as edits" do
+      with_tempfile("equal.cr") do |entry|
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        source = "def current : Int32\n  0\nend\ncurrent\n"
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        previous = session.@kept_state || fail "missing initial generation"
+        1.upto(2000) do |step|
+          File.write(entry, source) if step > 1000
+          reply = session.check(request)
+          reply.ok?.should be_true
+          live = session.@kept_state || fail "lost generation"
+          live.program.same?(previous.program).should eq(step % 64 != 0)
+          live.source_record.text_by_filename[entry].should eq(source)
+          live.locations.entry_count.should eq(previous.locations.entry_count)
+          live.cold_pool.size.should eq(previous.cold_pool.size)
+          previous = live
+        end
+      end
+    end
+
     it "drops the unreachable tail after the first of two sequential edits" do
       with_tempfile("reachability.cr") do |entry|
         source = "def leaf : Int32\n  1\nend\ndef middle : Int32\n  leaf\nend\ndef root : Int32\n  middle\nend\nroot\n"
@@ -2055,5 +2159,19 @@ describe Crystal::FrontendLocationTable do
         expect_raises(IndexError) { table.overflow_at(1_u32) }
       end
     end
+  end
+end
+
+private def literal_snapshots(program : Crystal::Program) : Array({String, Crystal::NumberKind, Int32, Int32})
+  definitions = program.defs || fail "missing declarations"
+  list_of_defs = [definitions["number"].first.def]
+  program.def_instances.each_value do |instance|
+    list_of_defs << instance if instance.name == "number"
+  end
+  list_of_defs.map do |definition|
+    node = definition.body
+    fail "expected a literal, got #{node.class}" unless node.is_a?(Crystal::NumberLiteral)
+    location = node.location || fail "missing literal location"
+    {node.value, node.kind, location.line_number, location.column_number}
   end
 end
