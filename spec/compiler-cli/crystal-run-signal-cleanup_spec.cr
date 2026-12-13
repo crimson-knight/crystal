@@ -226,7 +226,7 @@ describe "`crystal run` sent a signal while the program runs" do
   {% unless flag?(:win32) %}
     it "keeps a sibling in the spec's group alive when the run's group receives TERM" do
       with_tempfile("group-term") do |work_directory|
-        sibling = Process.new("/bin/cat", input: Process::Redirect::Pipe)
+        sibling = Process.new("cat", input: Process::Redirect::Pipe)
         begin
           Process.pgid(sibling.pid).should eq(Process.pgid)
           run = SignaledRun.new(work_directory, program_path: write_waiting_program(work_directory))
