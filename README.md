@@ -8,13 +8,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="doc/brand/badges-dark.svg">
-    <img src="doc/brand/badges-light.svg" width="860" alt="Crystal 1.22.x programs run unchanged · LLVM 21 · wasm32 target · macOS and Linux bottles · Apache-2.0">
+    <img src="doc/brand/badges-light.svg" width="860" alt="Targets Crystal 1.22.x compatibility · LLVM 21 · wasm32 target · macOS and Linux bottles · Apache-2.0">
   </picture>
 </p>
 
 <p align="center">
   <b>crystal-alpha is the Crystal compiler and standard library, maintained here on its own since 2026-12-09.</b><br>
-  A program that compiles and runs on Crystal 1.22.x compiles and runs the same on it.
+  The goal is compatibility with Crystal 1.22.x. See the <a href="doc/http_tls_opt_in.md">HTTP and TLS differences</a>.
 </p>
 
 <br>
@@ -83,7 +83,7 @@ It began as a fork of upstream Crystal and separated fully on 2026-12-09. The wh
 <summary><b>Where is the language reference?</b></summary>
 <br>
 
-crystal-alpha keeps Crystal's language and standard library API, so the [Language Reference](https://crystal-lang.org/reference) and the [standard library API](https://crystal-lang.org/api) apply.
+Start with the upstream [Language Reference](https://crystal-lang.org/reference) and [standard library API](https://crystal-lang.org/api). See [HTTP and TLS differences](doc/http_tls_opt_in.md) for changes to client accessors and protocol support.
 
 </details>
 
@@ -101,7 +101,7 @@ Discuss your plan on the issue, then link it from your pull request for a fresh 
 
 ## License
 
-Apache License 2.0 ([LICENSE](LICENSE), [NOTICE.md](NOTICE.md)). crystal-alpha is derived from [Crystal](https://crystal-lang.org), created by Manas Technology Solutions and the Crystal contributors. The Crystal authors do not maintain or endorse it. The README art is built by `doc/brand/source/`.
+Apache License 2.0 ([LICENSE](LICENSE), [NOTICE.md](NOTICE.md)). crystal-alpha is derived from [Crystal](https://crystal-lang.org), created by Manas Technology Solutions and the Crystal contributors. The Crystal authors do not maintain or endorse it.
 
 <br>
 

@@ -53,6 +53,6 @@ Every pull request is reviewed by a fresh reviewer who did not write it, whoever
 
 - [Crystal coding style](https://crystal-lang.org/reference/latest/conventions/coding_style.html), enforced by `crystal-alpha tool format --check` and the Lint workflow.
 - [Documenting code](https://crystal-lang.org/reference/latest/conventions/documenting_code.html): every public type and method.
-- Compiler and standard library specs live in `spec/`, mirroring `src/`; the build and test commands are in the root [CONTRIBUTING.md](../CONTRIBUTING.md) and [UPGRADING.md](../UPGRADING.md).
+- Compiler and standard library specs live in `spec/`, mirroring `src/`; see the [standard library tests](../CONTRIBUTING.md#the-standard-library) and [compiler build and tests](../CONTRIBUTING.md#the-compiler-itself). [UPGRADING.md](../UPGRADING.md) covers migration between releases.
 
 The root [CONTRIBUTING.md](../CONTRIBUTING.md) is upstream Crystal's guide to the compiler and its specs; it still describes how to build and test. Where it names upstream's issue tracker, RFC process or core team, this repository's issue tracker and this process apply.
