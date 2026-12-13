@@ -894,7 +894,7 @@ if can_split_release_fixture?
         Process.capture(output).should eq("42\n" + PARTITION_RECORDS_OUTPUT)
         rebuilt = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
         refreshed = rebuilt || raise "expected the replacement dependency in the cache"
-        refreshed.file_fingerprints.has_key?(File.real_path(helper)).should be_true
+        refreshed.file_fingerprints.has_key?(File.realpath(helper)).should be_true
         compiler.build(Crystal::Compiler::Source.new(program, source), output)
         compiler.compilation_skipped?.should be_true
 
