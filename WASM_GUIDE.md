@@ -557,7 +557,10 @@ Use `scripts/build_wasm_frontend.sh` for the release pair. Its internal
 exception conversion. Once Crystal exits, the builder runs the verified
 `wasm-opt -O3 --all-features` on the intermediate module. Separating those
 processes reduces peak resident memory. A failed release smoke test stops
-the build and prints the Wasmtime diagnostic.
+the build and prints the Wasmtime diagnostic. The test suite receives
+absolute paths to the staged command and reactor. After both encodings
+pass a round trip, the builder installs all outputs with the manifest last.
+A failed test leaves the previous release in place.
 
 ### Upgrading the browser frontend
 
@@ -572,8 +575,10 @@ collector's heap, so allow room for stacks and other allocations.
 The reactor keeps a program only after a warning-free check with complete
 input evidence. A simple Int32 edit can reuse the current program in place.
 More complex eligible edits run a fresh semantic pass to confirm the result.
-The response reports `incremental_retype` when a retype ran, including
-confirmed edits. A direct rebuild reports `cold_full`. Every 64th warm
+The mode describes the request path. `incremental_retype` covers a body
+edit, including fresh confirmation and a cold retry after a read failure.
+It can report zero retyped definitions. `cold_full` covers initial checks,
+explicit resets and direct rebuilds such as line moves. Every 64th warm
 request replaces the generation, including a run of identical requests.
 A refused request drops the program. Retry it cold. A malformed request
 also drops the retained program. Each check clears its heap cap on return. A request with `"force_full": true` discards the retained
@@ -599,8 +604,13 @@ exported WebAssembly function continues to return an `i32`. Its values
 remain 0 for success, 1 for errors, and 2 for a refused edit.
 
 A directory passed to `samples/wasm/frontend/build_bundle.rb` publishes
-Crystal source, ECR templates and shard manifests. Mount each public
-non-source input separately. For example, an app requiring Beryl's bundled
+Crystal source, ECR templates and shard manifests. Earlier directory mounts
+could also include files from development directories. A directory mount
+now prunes nested `spec`, `samples`, `examples`, `benchmarks`, `docs`,
+`.git`, `.build`, `node_modules`, `.amber`, `.minecart` and `tmp` directories.
+It skips `compiler` except for the stdlib syntax helpers. To include a
+specific public source tree, mount it as its own root, for example
+`/work/examples=app/examples`. Mount each public non-source input separately. For example, an app requiring Beryl's bundled
 root certificates and public suffix data can include those two files by
 their exact paths.
 
