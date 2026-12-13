@@ -123,7 +123,7 @@ describe TLS::CertificateVerifier do
 end
 
 # Read an application byte so both peers have finished logging before inspection.
-private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::NamedGroup?
+private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::NamedGroup
   server = TLS::Context::Server.new
   server.certificate_chain = datapath("beryl_client_certificates", "server.pem")
   server.private_key = datapath("beryl_client_certificates", "server.key")
@@ -139,12 +139,12 @@ private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::
           socket.read_timeout = 5_u8.seconds
           socket.write_timeout = 5_u8.seconds
         end
-        result = Channel(TLS::NamedGroup? | Exception).new(1_u8)
+        result = Channel(TLS::NamedGroup | Exception).new(1_u8)
         spawn(name: "beryl-warning-server") do
           server_group = TLS::Socket::Server.open(tcp, server) do |socket|
             socket.write_byte(42_u8)
             socket.flush
-            socket.group
+            socket.group || fail "The TLS server completed the handshake without a negotiated group"
           end
           result.send(server_group)
         rescue error
@@ -155,7 +155,8 @@ private def negotiate_group(group : TLS::NamedGroup, hostname : String?) : TLS::
           socket.read_byte.should eq 42_u8
           negotiated = result.receive
           raise negotiated if negotiated.is_a?(Exception)
-          socket.group.should eq negotiated
+          client_group = socket.group || fail "The TLS client completed the handshake without a negotiated group"
+          client_group.should eq negotiated
           negotiated
         end
       end
