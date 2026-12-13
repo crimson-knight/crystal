@@ -182,3 +182,50 @@ os.replace(os.path.join(stage, "crystal"), binary)
 os.replace(os.path.join(stage, "stamp"), stamp)
 PY
 }
+
+# Bind the integration suite to the two absolute paths being certified.
+test_frontend_modules() {
+  local release="$1"
+  shift
+  CRYSTAL_FRONTEND_COMMAND_WASM="$release/crystal-frontend.wasm" \
+  CRYSTAL_FRONTEND_REACTOR_WASM="$release/crystal-frontend-reactor.wasm" \
+    "$@"
+}
+
+# Stage all products before changing the prior release. Retire the old
+# certificate and encodings before any module replacement. The manifest
+# moves last, so interruption cannot certify a partially installed pair.
+publish_frontend_release() {
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+from pathlib import Path
+stage, output = map(Path, sys.argv[1:])
+modules = ["crystal-frontend.wasm", "crystal-frontend-reactor.wasm"]
+encodings = [module + suffix for module in modules for suffix in [".gz", ".br"]]
+manifest = "wasm-build-manifest.json"
+files = [manifest, *encodings, *modules, "crystal-frontend"]
+for name in files:
+    item = stage / name
+    if not item.is_file() or item.is_symlink() or not item.stat().st_size:
+        sys.exit("incomplete frontend release: " + name)
+    existing = output / name
+    if existing.is_symlink() or (existing.exists() and not existing.is_file()):
+        sys.exit("invalid frontend destination: " + name)
+previous = stage / "previous"
+previous.mkdir()
+try:
+    for name in files:
+        if (output / name).exists():
+            os.replace(output / name, previous / name)
+    for name in reversed(files):
+        os.replace(stage / name, output / name)
+except OSError:
+    for name in files:
+        if not (stage / name).exists() and (output / name).exists():
+            os.replace(output / name, stage / name)
+    for name in reversed(files):
+        if (previous / name).exists():
+            os.replace(previous / name, output / name)
+    raise
+PY
+}

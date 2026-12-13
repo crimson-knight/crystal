@@ -60,8 +60,10 @@ export CRYSTAL_WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256
 # application and other compiler invocations keep their own defaults.
 export CRYSTAL_MEMORY_BUDGET=1600M BINARYEN_CORES=2 GC_FORCE_UNMAP_ON_GCOLLECT=1
 prepare_frontend_host "$STAGE"
+RELEASE="$STAGE/.build"
+mkdir "$RELEASE"
 
-echo "→ Building native LLVM-free frontend (.build/crystal-frontend) for $HOST_TRIPLE"
+echo "→ Building native LLVM-free frontend (staged) for $HOST_TRIPLE"
 CRYSTAL_PATH="$ROOT/src" \
 LLVM_CONFIG="$LLVM_CONFIG" \
 CRYSTAL_LIBRARY_PATH="$NATIVE_LIB_PATH" \
@@ -69,7 +71,7 @@ CRYSTAL_CONFIG_TARGET="$HOST_TRIPLE" \
 CRYSTAL_CONFIG_LLVM_VERSION="$LLVM_VER" \
 CRYSTAL_CONFIG_PATH="$ROOT/src" \
   ./.build/crystal build src/compiler/frontend_main.cr \
-  -o .build/crystal-frontend \
+  -o "$RELEASE/crystal-frontend" \
   -Dwithout_llvm --release --no-debug --threads 2 --release-partition-workers 2 --error-on-warnings
 
 COMMON_WASM_FLAGS=(
@@ -115,7 +117,7 @@ build_wasm_module() {
 
 # The release smoke test validates the same optimization level that ships.
 OPT_LEVEL="--release"
-build_wasm_module src/compiler/frontend_main.cr .build/crystal-frontend.wasm --release
+build_wasm_module src/compiler/frontend_main.cr "$RELEASE/crystal-frontend.wasm" --release
 
 SMOKE_DIR="$STAGE/smoke"
 mkdir -p "$SMOKE_DIR/work" "$SMOKE_DIR/cache"
@@ -125,7 +127,7 @@ printf 'def add(a : Int32, b : Int32) : Int32\n  a + b\nend\n\nputs add(1, "bad"
 if ! wasmtime run -W exceptions=y,max-wasm-stack=1048576 \
   --dir "$ROOT/src::/stdlib" --dir "$SMOKE_DIR/work::/work" --dir "$SMOKE_DIR/cache::/cache" \
   --env CRYSTAL_PATH=/stdlib --env CRYSTAL_CACHE_DIR=/cache \
-  .build/crystal-frontend.wasm -Duse_pcre2 --error-format json /work/ok.cr > "$SMOKE_DIR/ok.out" 2> "$SMOKE_DIR/ok.err"; then
+  "$RELEASE/crystal-frontend.wasm" -Duse_pcre2 --error-format json /work/ok.cr > "$SMOKE_DIR/ok.out" 2> "$SMOKE_DIR/ok.err"; then
   cat "$SMOKE_DIR/ok.err" >&2
   exit 1
 fi
@@ -137,19 +139,19 @@ set +e
 wasmtime run -W exceptions=y,max-wasm-stack=1048576 \
   --dir "$ROOT/src::/stdlib" --dir "$SMOKE_DIR/work::/work" --dir "$SMOKE_DIR/cache::/cache" \
   --env CRYSTAL_PATH=/stdlib --env CRYSTAL_CACHE_DIR=/cache \
-  .build/crystal-frontend.wasm -Duse_pcre2 --error-format json /work/bad.cr > "$SMOKE_DIR/bad.out" 2> "$SMOKE_DIR/bad.err"
+  "$RELEASE/crystal-frontend.wasm" -Duse_pcre2 --error-format json /work/bad.cr > "$SMOKE_DIR/bad.out" 2> "$SMOKE_DIR/bad.err"
 BAD_STATUS=$?
 set -e
 test "$BAD_STATUS" -eq 1
 grep -q '"line":5' "$SMOKE_DIR/bad.err"
 
-build_wasm_module src/compiler/frontend_reactor.cr .build/crystal-frontend-reactor.wasm -Dwithout_main "$OPT_LEVEL"
+build_wasm_module src/compiler/frontend_reactor.cr "$RELEASE/crystal-frontend-reactor.wasm" -Dwithout_main "$OPT_LEVEL"
 
 verified_frontend_pin wasm-opt "$(command -v wasm-opt)" > /dev/null
-wasm-opt .build/crystal-frontend-reactor.wasm --all-features --print | audit_frontend_checkpoint
+wasm-opt "$RELEASE/crystal-frontend-reactor.wasm" --all-features --print | audit_frontend_checkpoint
 
 echo "→ Verifying WASI command and reactor modules with Node test suite"
-node --test --test-concurrency=1 \
+test_frontend_modules "$RELEASE" "$tools/node/bin/node" --test --test-concurrency=1 \
   spec/wasm32/build_bundle_spec.mjs \
   spec/wasm32/frontend_build_spec.mjs \
   spec/wasm32/pack_assets_spec.mjs \
@@ -158,8 +160,10 @@ node --test --test-concurrency=1 \
 
 # Both encodings come from the same verified Node release used for tests.
 compress_frontend_modules "$tools/node/bin/node" "$ROOT/scripts/compress_wasm_frontend.mjs" \
-  .build/crystal-frontend.wasm .build/crystal-frontend-reactor.wasm
+  "$RELEASE/crystal-frontend.wasm" "$RELEASE/crystal-frontend-reactor.wasm"
 
+(
+cd "$STAGE"
 SOURCE_TREE_STAMP="$SOURCE_TREE_STAMP" \
 OPT_LEVEL="$OPT_LEVEL" \
 ACTUAL_BOOTSTRAP_SHA256="$ACTUAL_BOOTSTRAP_SHA256" \
@@ -225,4 +229,6 @@ manifest = {
 print(json.dumps(manifest, indent=2))
 PY
 
+)
+publish_frontend_release "$RELEASE" "$ROOT/.build"
 cat .build/wasm-build-manifest.json

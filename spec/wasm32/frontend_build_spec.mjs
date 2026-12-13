@@ -193,3 +193,33 @@ test("the checkpoint audit rejects additional persistent state, dropped segments
   }
   assert.notEqual(run("audit_frontend_checkpoint < /dev/null").status, 0);
 });
+
+test("release testing binds both staged modules and publication waits for a complete generation", t => {
+  const { root, run } = fixture(t);
+  const stage = join(root, "stage");
+  const build = join(root, ".build");
+  mkdirSync(stage);
+  mkdirSync(build);
+  const command = "crystal-frontend.wasm";
+  const reactor = "crystal-frontend-reactor.wasm";
+  const outputs = [command, reactor].flatMap(file => [file, file + ".gz", file + ".br"])
+    .concat(["crystal-frontend", "wasm-build-manifest.json"]);
+  for (const file of outputs) writeFileSync(join(build, file), "previous " + file);
+  for (const file of outputs.slice(0, -1)) writeFileSync(join(stage, file), "new " + file);
+  const env = { RELEASE: stage, BUILD: build, TEST_NODE: process.execPath,
+    CRYSTAL_FRONTEND_COMMAND_WASM: "old-command", CRYSTAL_FRONTEND_REACTOR_WASM: "old-reactor" };
+  const testModules = run(`test_frontend_modules "$RELEASE" "$TEST_NODE" -e 'console.log(process.env.CRYSTAL_FRONTEND_COMMAND_WASM, process.env.CRYSTAL_FRONTEND_REACTOR_WASM)'`, env);
+  assert.equal(testModules.status, 0, testModules.stderr);
+  assert.equal(testModules.stdout.trim(), join(stage, command) + " " + join(stage, reactor));
+  const testFailure = run('test_frontend_modules "$RELEASE" "$TEST_NODE" -e "process.exit(9)"\npublish_frontend_release "$RELEASE" "$BUILD"', env);
+  assert.equal(testFailure.status, 9);
+  const publish = () => run('publish_frontend_release "$RELEASE" "$BUILD"', env);
+  const incomplete = publish();
+  assert.notEqual(incomplete.status, 0);
+  assert.match(incomplete.stderr, /incomplete frontend release/);
+  for (const file of outputs) assert.equal(readFileSync(join(build, file), "utf8"), "previous " + file);
+  writeFileSync(join(stage, "wasm-build-manifest.json"), "new wasm-build-manifest.json");
+  const result = publish();
+  assert.equal(result.status, 0, result.stderr);
+  for (const file of outputs) assert.equal(readFileSync(join(build, file), "utf8"), "new " + file);
+});
