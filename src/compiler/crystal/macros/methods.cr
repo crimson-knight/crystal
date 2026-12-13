@@ -258,6 +258,15 @@ module Crystal
       end
       cmd = cmd.join " "
 
+      # A project version is a live filesystem input, including when an
+      # older target profile contains a recorded answer for this spelling.
+      if @program.frontend_check? && (directory = shards_version_directory(cmd))
+        if version = resolve_shards_version_from_manifest(directory)
+          return @last = MacroId.new(version)
+        end
+        node.raise "cannot resolve shards version from shard.yml in #{directory}"
+      end
+
       # A target profile (see `Program#macro_shell_answers_by_command`) answers the
       # commands a target's std library runs at macro time, such as
       # `pkg-config bdw-gc --modversion`, so a program can be checked for a
@@ -269,13 +278,6 @@ module Crystal
         end
       end
 
-      if @program.frontend_check?
-        if answer = resolve_shards_version_from_manifest(cmd)
-          @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, answer)
-          return @last = MacroId.new(answer)
-        end
-      end
-
       run_macro_system_command(node, cmd)
     end
 
@@ -283,15 +285,16 @@ module Crystal
     # in the virtual or local file system so shards invoking `shards version`
     # at macro time (for example Grant) type-check on WASI and in
     # `FrontendIncrementalSession` without spawning a subprocess.
-    private def resolve_shards_version_from_manifest(cmd : String) : String?
+    private def shards_version_directory(cmd : String) : String?
       stripped = cmd.strip
-      raw_dir = if stripped == "shards version"
-                  Dir.current
-                elsif stripped.starts_with?("shards version ")
-                  extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
-                end
-      return nil unless raw_dir
+      if stripped == "shards version"
+        Dir.current
+      elsif stripped.starts_with?("shards version ")
+        extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
+      end
+    end
 
+    private def resolve_shards_version_from_manifest(raw_dir : String) : String?
       current_dir = File.expand_path(raw_dir)
       loop do
         manifest_path = File.join(current_dir, "shard.yml")

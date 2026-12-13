@@ -1448,9 +1448,9 @@ module Crystal
 
     # The number of parts the single optimized module is emitted as: more than
     # one only for an optimized single-module build of an executable or shared
-    # library for this host on macOS or Linux, where every part's object goes
-    # straight to the linker, and only when LLVM can split the module and
-    # compile the parts on several threads; at most `n_threads` unless the
+    # library on macOS or Linux, or the fiber-free LLVM-free wasm32-wasi
+    # frontend with explicit release partitions. Other targets emit one object.
+    # LLVM must support the split. The count is at most `n_threads` unless the
     # build is partitioned (see `#release_partitions?`).
     private def release_parts_for(program, is_single_module, llvm_modules) : Int32
       return 1 unless is_single_module && llvm_modules.size == 1

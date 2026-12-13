@@ -592,3 +592,20 @@ test("changing identities, deleting inputs and restoring a small project keep re
   assert.equal(runCheck(request).response.mode, "cold_full");
   assert.equal(host.fds.size, 4);
 });
+
+test("unsupported explicit and profile targets report errors and permit recovery", async () => {
+  const { writeText, runCheck } = await createReactorHarness();
+  const entry = "/work/target.cr";
+  const request = { entry_filename: entry, prelude: "empty" };
+  const target = "riscv64-unknown-linux-gnu";
+  writeText(entry, "1\n");
+  writeText("/work/profile.json", JSON.stringify({ target }));
+  for (const invalid of [{ target }, { target_profile_path: "/work/profile.json" }]) {
+    const reply = runCheck({ ...request, ...invalid, force_full: true });
+    assert.equal(reply.exitCode, 1);
+    assert.equal(reply.response.status, "error");
+    assert.match(reply.response.list_of_diagnostics.at(-1).message, /unsupported target architecture: riscv64/);
+    assert.equal(runCheck(request).response.mode, "cold_full");
+    assert.equal(runCheck(request).response.mode, "unchanged");
+  }
+});

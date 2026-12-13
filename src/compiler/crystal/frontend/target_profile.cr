@@ -19,6 +19,16 @@ module Crystal
     def initialize(@target, @list_of_flags = [] of String, @macro_shell_answers_by_command = {} of String => String)
     end
 
+    # Resolves aliases before checking the architectures supported by
+    # Target#pointer_bit_width and Target#size_bit_width.
+    def self.checked_target(triple : String) : Codegen::Target
+      target = Codegen::Target.new(triple)
+      unless target.architecture.in?("aarch64", "x86_64", "arm", "i386", "wasm32", "avr")
+        raise Codegen::Target::Error.new("unsupported target architecture: #{target.architecture}")
+      end
+      target
+    end
+
     def self.load(path : String) : self
       from_json(File.read(path))
     end

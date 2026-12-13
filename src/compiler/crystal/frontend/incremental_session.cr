@@ -180,6 +180,7 @@ module Crystal
     # at interpreter boundaries, before dispatch into the recording methods.
     class CheckedSourceRecord < InferReuse::SourceRecord
       @completed = 0_u64
+      @run_by_input = {} of Program::MacroProgramRun => ProgramRun
 
       # Records an ordered lookup, including successful empty matches.
       def add_require(filename : String, relative_to : String?, list_of_found_files : Array(String)?) : Nil
@@ -190,10 +191,18 @@ module Crystal
 
       # Checks that repeated invocations agree on successful output.
       def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
-        before = list_of_program_runs.size
-        super
-        complete(output != nil && list_of_program_runs.includes?(ProgramRun.new(filename, list_of_arguments, output)))
-        block("conflicting helper observations") if before != list_of_program_runs.size && list_of_program_runs.any? { |run| run.filename == filename && run.list_of_arguments == list_of_arguments && run.output != output }
+        key = Program::MacroProgramRun.new(filename, list_of_arguments)
+        run = ProgramRun.new(filename, list_of_arguments, output)
+        if previous = @run_by_input[key]?
+          if previous.output != output
+            list_of_program_runs << run
+            block("conflicting helper observations")
+          end
+        else
+          list_of_program_runs << run
+          @run_by_input[key] = run
+        end
+        complete(!output.nil? && @run_by_input.has_key?(key))
       end
 
       # Records unset variables separately from empty strings.
@@ -230,6 +239,9 @@ module Crystal
         return false if blocked_reason || @completed != program.frontend_observations
         return false unless program.requires.size == text_by_filename.size
         return false unless program.requires.all? { |file| text_by_filename.has_key?(file) }
+        return false unless content_by_read_file.all? do |path, value|
+                              !text_by_filename.has_key?(path) || text_by_filename[path] == value
+                            end
         runs = program.set_of_macro_program_runs
         runs.size == list_of_program_runs.size && list_of_program_runs.all? do |run|
           runs.includes?(Program::MacroProgramRun.new(run.filename, run.list_of_arguments))
@@ -329,7 +341,7 @@ module Crystal
 
       expanded_entry = File.expand_path(request.entry_filename)
       unless File.file?(expanded_entry)
-        @kept_state = nil
+        reset
         return error_response(expanded_entry, request.target, "cold_full", started, [
           FrontendDiagnostic.new(file: expanded_entry, message: "file '#{request.entry_filename}' does not exist"),
         ])
@@ -347,9 +359,20 @@ module Crystal
 
     # Drops any kept program state so the next check runs a cold full pass.
     def reset : Nil
+      if previous = @kept_state
+        @kept_state = nil
+        retire_program(previous.program)
+      end
       @warm_requests = 0_u8
       @verified_tree_generation = nil
-      @kept_state = nil
+    end
+
+    # The conservative collector can keep a whole generation alive through
+    # a stray pointer into a single type. Cut the program's cycles after its
+    # last reader has converted diagnostics to plain values.
+    private def retire_program(program : Program) : Nil
+      program.infer_reuse_record = nil
+      program.release_after_codegen
     end
 
     # Returns the number of replaced definition IDs retained on the kept
@@ -391,7 +414,7 @@ module Crystal
       program.frontend_check = true
       program.enforce_frontend_ast_depth = true
       program.filename = expanded_entry
-      program.codegen_target = Codegen::Target.new(resolved_target)
+      program.codegen_target = FrontendTargetProfile.checked_target(resolved_target)
       program.color = false
       program.progress_tracker = progress_tracker
       program.user_flags.concat(request.list_of_defines)
@@ -436,6 +459,13 @@ module Crystal
       typed_root = program.semantic(node)
       warnings_count = program.warnings.infos.size.to_u32
 
+      profile_path = request.target_profile_path
+      if target_profile_content
+        if (source_record.text_by_filename.has_key?(profile_path) && source_record.text_by_filename[profile_path] != target_profile_content) ||
+           (source_record.content_by_read_file.has_key?(profile_path) && source_record.content_by_read_file[profile_path] != target_profile_content)
+          source_record.block("target profile conflicts with another input")
+        end
+      end
       if warnings_count == 0 && source_record.complete_for?(program)
         file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
         @verified_tree_generation = tree_generation
@@ -484,6 +514,10 @@ module Crystal
       error_response(expanded_entry, request.target, mode, started, [
         FrontendDiagnostic.new(file: expanded_entry, message: "#{ex.class}: #{ex.message}"),
       ])
+    ensure
+      if program && !@kept_state
+        retire_program(program)
+      end
     end
 
     # A simple literal can change width only on a line devoted to the
@@ -627,8 +661,8 @@ module Crystal
 
       simple = literal_edit?(list_of_edits, list_of_modified_files)
       symbol_count = program.symbols.size.to_u32
-      type_count = program.after_inference_types.size
-      generic_count = program.generic_instance_count
+      type_count = program.after_inference_types.size.to_u32
+      generic_count = program.generic_instance_count.to_u32
       observations = program.frontend_observations
       simultaneous = list_of_edits.size > 1 || list_of_edits.first.list_of_changed_defs.size > 1
       retyped_count = begin
@@ -645,7 +679,7 @@ module Crystal
       # The incremental pass verified each old specialization. Only a
       # fixed-shape edit can certify reachability and lifetime on its own.
       unless simple && retyped_count > 0 && @warm_requests < MAX_WARM_REQUESTS &&
-             type_count == program.after_inference_types.size && generic_count == program.generic_instance_count &&
+             type_count == program.after_inference_types.size.to_u32 && generic_count == program.generic_instance_count.to_u32 &&
              observations == program.frontend_observations && record.complete_for?(program) && kept.inventory == record.inventory
         return run_full_check(expanded_entry, request, started, "incremental_retype", retyped_count)
       end
@@ -681,7 +715,12 @@ module Crystal
     rescue Crystal::Error | IO::Error
       run_full_check(expanded_entry, request, started, "incremental_retype")
     ensure
-      kept.program.string_pool = kept.cold_pool
+      published = @kept_state
+      if published && published.program.same?(kept.program)
+        kept.program.string_pool = kept.cold_pool
+      else
+        retire_program(kept.program)
+      end
     end
 
     private def resolve_effective_target(request_target : String, profile_target : String) : String
@@ -722,7 +761,7 @@ module Crystal
       unless request.list_of_excluded_warning_paths == kept.list_of_excluded_warning_paths
         raise InferReuse::Refusal.new("excluded warning paths changed")
       end
-      effective_target = Codegen::Target.new(resolve_effective_target(request.target, kept.profile_target)).to_s
+      effective_target = FrontendTargetProfile.checked_target(resolve_effective_target(request.target, kept.profile_target)).to_s
       unless effective_target == kept.target
         raise InferReuse::Refusal.new("target changed")
       end

@@ -16,8 +16,15 @@ module Crystal
     MAX_BYTES = UInt32::MAX.to_i64
 
     lib LibGCLimit
-      fun set_oom_fn = GC_set_oom_fn(handler : LibC::SizeT -> Void*)
+      alias Handler = LibC::SizeT -> Void*
+      fun get_oom_fn = GC_get_oom_fn : Handler
+      fun set_oom_fn = GC_set_oom_fn(handler : Handler)
     end
+
+    # The Boehm callback belongs to the embedding process. Keep the
+    # original across changes of the same active limit.
+    private CALLBACK_LOCK = Mutex.new
+    @@previous_handler : LibGCLimit::Handler?
 
     # Returns an error message when *bytes* lies outside `MIN_BYTES..MAX_BYTES`,
     # or `nil` when valid.
@@ -39,20 +46,29 @@ module Crystal
         return
       end
 
-      LibGC.set_max_heap_size(LibGC::Word.new(bytes))
-      LibGCLimit.set_oom_fn(->(size : LibC::SizeT) do
-        # Allocating here would fail too: write with no allocation.
-        message = "Error: out of memory: the type check needs more than the memory limit (--memory-limit)\n"
-        LibC.write(2, message.to_unsafe, message.bytesize)
-        LibC.exit(EXIT_STATUS)
-        Pointer(Void).null
-      end)
+      CALLBACK_LOCK.synchronize do
+        @@previous_handler ||= LibGCLimit.get_oom_fn
+        LibGCLimit.set_oom_fn(->(size : LibC::SizeT) do
+          # Allocating here would fail too: write with no allocation.
+          message = "Error: out of memory: the type check needs more than the memory limit (--memory-limit)\n"
+          LibC.write(2, message.to_unsafe, message.bytesize)
+          LibC.exit(EXIT_STATUS)
+          Pointer(Void).null
+        end)
+        LibGC.set_max_heap_size(LibGC::Word.new(bytes))
+      end
     end
 
     # Clears any previously installed Boehm GC maximum heap size (`0` means
     # unlimited in `GC_set_max_heap_size`).
     def self.reset : Nil
-      LibGC.set_max_heap_size(LibGC::Word.new(0))
+      CALLBACK_LOCK.synchronize do
+        LibGC.set_max_heap_size(LibGC::Word.new(0))
+        if previous = @@previous_handler
+          LibGCLimit.set_oom_fn(previous)
+          @@previous_handler = nil
+        end
+      end
     end
   end
 end

@@ -201,7 +201,7 @@ module Crystal
       program = Program.new
       program.filename = filename
       target_triple = target # local copy: closured vars don't flow-narrow
-      program.codegen_target = Codegen::Target.new(target_triple || Config.host_target.to_s)
+      program.codegen_target = FrontendTargetProfile.checked_target(target_triple || Config.host_target.to_s)
       program.color = color
       program.progress_tracker = progress_tracker
       program.user_flags.concat(defines)
@@ -240,7 +240,7 @@ module Crystal
         program.normalize(nodes)
       end
 
-      node = program.semantic(node)
+      program.semantic(node)
 
       program.warnings.report(STDERR)
 
