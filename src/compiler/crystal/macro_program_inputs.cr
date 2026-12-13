@@ -36,15 +36,15 @@ module Crystal
 
     # The content hash of every file a macro program can read, observed
     # before each run that can read it.
-    getter fingerprint_by_filename = {} of String => FileFingerprint
+    getter fingerprint_by_filename : Hash(String, FileFingerprint)
 
     # The listing hash of every folder whose whole tree a macro program can
     # read (its own folder, a folder argument).
-    getter tree_listing_by_folder = {} of String => String
+    getter tree_listing_by_folder : Hash(String, String)
 
     # The listing hash of every folder whose files, but not subfolders, a
     # macro program can read (the folder of an argument file).
-    getter flat_listing_by_folder = {} of String => String
+    getter flat_listing_by_folder : Hash(String, String)
 
     # Why the observations cannot certify a build (a source without a
     # recorded content hash), or `nil`.
@@ -53,12 +53,12 @@ module Crystal
 
     # The generator itself can expand macros while being compiled. Keep
     # those observations with its executable and with every caller.
-    getter inputs_by_program = {} of String => MacroProgramInputs
-    getter macro_read_files = {} of String => String?
-    getter macro_file_checks = {} of String => Bool
-    getter list_of_glob_requires = [] of Program::GlobRequire
-    getter list_of_requires = [] of Program::RecordedRequire
-    getter source_filenames_by_program = {} of String => Array(String)
+    getter inputs_by_program : Hash(String, MacroProgramInputs)
+    getter macro_read_files : Hash(String, String?)
+    getter macro_file_checks : Hash(String, Bool)
+    getter list_of_glob_requires : Array(Program::GlobRequire)
+    getter list_of_requires : Array(Program::RecordedRequire)
+    getter source_filenames_by_program : Hash(String, Array(String))
 
     # Copies a host compiler's observations before it compiles another tool.
     def record_compilation(host : Compiler, program : Program) : Nil
@@ -136,6 +136,17 @@ module Crystal
     # MAXIMUM_ENTRY_COUNT raises ArgumentError before any directory is read.
     def initialize(@list_of_excluded_paths : Array(String), *, @maximum_entry_count : UInt32 = MAXIMUM_ENTRY_COUNT)
       raise ArgumentError.new("Macro folder limit exceeds #{MAXIMUM_ENTRY_COUNT}") if @maximum_entry_count > MAXIMUM_ENTRY_COUNT
+      # Fresh observations start empty. Decoding instead requires every
+      # field so a lost collection cannot masquerade as an empty one.
+      @fingerprint_by_filename = {} of String => FileFingerprint
+      @tree_listing_by_folder = {} of String => String
+      @flat_listing_by_folder = {} of String => String
+      @inputs_by_program = {} of String => MacroProgramInputs
+      @macro_read_files = {} of String => String?
+      @macro_file_checks = {} of String => Bool
+      @list_of_glob_requires = [] of Program::GlobRequire
+      @list_of_requires = [] of Program::RecordedRequire
+      @source_filenames_by_program = {} of String => Array(String)
     end
 
     # Forgets every observation, before the build server runs the programs
