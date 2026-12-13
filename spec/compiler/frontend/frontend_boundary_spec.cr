@@ -1124,7 +1124,36 @@ describe Crystal::FrontendIncrementalSession do
       session.check(request).refused?.should be_true
       session.check(request).list_of_diagnostics.first.message.should contain("live version")
       File.delete(manifest)
-      session.check(request).list_of_diagnostics.first.message.should contain("cannot resolve shards version")
+      session.check(request).list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "hands off cold work before publication and preserves only the completed retype count" do
+    with_tempfile("checkout.cr") do |entry|
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      session = Crystal::FrontendIncrementalSession.new
+      File.write(entry, "def number : Int32\n  8\nend\nnumber\n")
+      cold = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "fresh heap") do
+        session.check(request, pause_before_full: true)
+      end
+      cold.retyped.should be_nil
+      session.@kept_state.should be_nil
+      session.check(request).mode.should eq("cold_full")
+      File.write(entry, "def number : Int32\n  9\nend\nnumber\n")
+      session.check(request, pause_before_full: true).mode.should eq("incremental_retype")
+      File.write(entry, "def number : Int32\n  x = 10; x\nend\nnumber\n")
+      handoff = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "fresh heap") do
+        session.check(request, pause_before_full: true)
+      end
+      handoff.retyped.should eq(1_u32)
+      session.@kept_state.should be_nil
+      fresh = Crystal::FrontendIncrementalSession.new
+      confirmed = fresh.check(request, confirming: handoff.retyped)
+      confirmed.mode.should eq("incremental_retype")
+      confirmed.retyped_defs_count.should eq(1_u32)
+      fresh.check(request).mode.should eq("unchanged")
     end
   end
 end
