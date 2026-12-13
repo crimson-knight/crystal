@@ -64,7 +64,7 @@ describe HTTP::FormData do
     end
   end
 
-  describe ".parse_content_disposition(String)" do
+  describe ".parse_content_disposition" do
     context "at the boundary: form-data tokens and quoted values (RFC 7578 section 4.2)" do
       it "matches disposition and parameter names in any ASCII case" do
         ["Form-Data; NAME=a", "form-data ; Name=a", "FORM-DATA; name=a"].each do |header|
