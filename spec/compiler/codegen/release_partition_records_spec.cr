@@ -837,7 +837,7 @@ end
       calls = 0_u8
       compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) : Nil do
         body.call
-        raise "spawner failed after completion"
+        raise RuntimeError.new("spawner failed after completion")
       end
       expect_raises(RuntimeError, "spawner failed after completion") do
         compiler.spawn_partition_fiber(workers) { calls += 1 }
@@ -848,7 +848,7 @@ end
       queued = [] of Proc(Nil)
       compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) : Nil do
         queued << body
-        raise "spawner rejected the callback"
+        raise RuntimeError.new("spawner rejected the callback")
       end
       expect_raises(RuntimeError, "spawner rejected the callback") do
         compiler.spawn_partition_fiber(workers) { calls += 1 }
