@@ -51,8 +51,21 @@ Every pull request is reviewed by a fresh reviewer who did not write it, whoever
 
 ## Style
 
-- [Crystal coding style](https://crystal-lang.org/reference/latest/conventions/coding_style.html), enforced by `crystal-alpha tool format --check` and the Lint workflow.
+- [Crystal coding style](https://crystal-lang.org/reference/latest/conventions/coding_style.html), checked on pull requests by [Fork CI](workflows/fork-ci.yml) with this branch’s formatter. [Lint](workflows/lint.yml) runs nightly and on manual dispatch.
 - [Documenting code](https://crystal-lang.org/reference/latest/conventions/documenting_code.html): every public type and method.
 - Compiler and standard library specs live in `spec/`, mirroring `src/`; see the [standard library tests](../CONTRIBUTING.md#the-standard-library) and [compiler build and tests](../CONTRIBUTING.md#the-compiler-itself). [UPGRADING.md](../UPGRADING.md) covers migration between releases.
 
-The root [CONTRIBUTING.md](../CONTRIBUTING.md) is upstream Crystal's guide to the compiler and its specs; it still describes how to build and test. Where it names upstream's issue tracker, RFC process or core team, this repository's issue tracker and this process apply.
+### Build and test this fork
+
+Fork [crimson-knight/crystal](https://github.com/crimson-knight/crystal), clone your fork and start a feature branch from `incremental-compilation`. Use this checkout for the build instructions in the root guide. Its checkout, issue tracker, RFC and core team instructions describe upstream Crystal.
+
+Install crystal-alpha and the build prerequisites first. From the repository root on Unix, build the local compiler and check the standard library path before running a focused spec.
+
+```sh
+export CRYSTAL=crystal-alpha
+export CRYSTAL_PATH="./lib:$PWD/src"
+make CRYSTAL=crystal-alpha crystal
+test -x .build/crystal && bin/crystal env CRYSTAL_PATH
+```
+
+Confirm the wrapper reports the compiled compiler in `.build/` and the printed search path includes this checkout’s absolute `src/` directory. Then run `bin/crystal spec spec/std/string_spec.cr` or substitute the spec for your change.

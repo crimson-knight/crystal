@@ -42,8 +42,8 @@ body:
       label: What done looks like
       description: Checks a contributor can run, one per line. Each is a spec name or a command, with its expected result.
       placeholder: |
-        - [ ] `crystal-alpha spec spec/std/string_spec.cr`: "splits on a comma" passes.
-        - [ ] `crystal-alpha build hello.cr && ./hello` prints `hello`.
+        - [ ] Follow the local build steps in .github/CONTRIBUTING.md. Confirm `bin/crystal env CRYSTAL_PATH` includes this checkout’s `src/`.
+        - [ ] `bin/crystal spec spec/std/string_spec.cr` uses `.build/crystal` and reports zero failures and errors.
     validations:
       required: true
   - type: textarea
