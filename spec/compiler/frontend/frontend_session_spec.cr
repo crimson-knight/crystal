@@ -1109,6 +1109,111 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "invalidates empty wildcards when the watched directory disappears and restores" do
+      with_tempfile("wild.cr", "wild_models") do |entry, models|
+        {"*", "**"}.each do |wildcard|
+          Dir.mkdir_p(models)
+          File.write(entry, "require \"./wild_models/#{wildcard}\"\n")
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          force = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", forces_full_recheck: true)
+          session = Crystal::FrontendIncrementalSession.new
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          Dir.delete(models)
+          warm = session.check(request)
+          cold = session.check(force)
+          cold.status.should eq("error")
+          cold.list_of_diagnostics.last.message.should contain("can't find file './wild_models/#{wildcard}'")
+          warm.refused?.should be_true
+          warm.refusal_reason.should contain("wild_models/#{wildcard}")
+          Dir.mkdir_p(models)
+          session.check(request).ok?.should be_true
+          session.check(force).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+
+    it "drops the unreachable tail after the first of two sequential edits" do
+      with_tempfile("reachability.cr") do |entry|
+        source = "def leaf : Int32\n  1\nend\ndef middle : Int32\n  leaf\nend\ndef root : Int32\n  middle\nend\nroot\n"
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        disconnected = source.sub("  middle", "  2")
+        File.write(entry, disconnected)
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        File.write(entry, disconnected.sub("  1", "  false"))
+        hidden = session.check(request)
+        cold = Crystal::FrontendIncrementalSession.new.check(request)
+        cold.ok?.should be_true
+        hidden.status.should eq(cold.status)
+        hidden.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+        session.check(request).mode.should eq("unchanged")
+        File.write(entry, source.sub("  1", "  false"))
+        reachable = session.check(request)
+        reachable.status.should eq("error")
+        reachable.list_of_diagnostics.last.message.should contain("must return Int32")
+        reachable.list_of_diagnostics.last.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics.last)
+      end
+    end
+
+    it "rebases on each new symbol while keeping numeric edits incremental" do
+      with_tempfile("symbols.cr") do |entry|
+        source = "def state : Symbol\n  :original\nend\nstate\n"
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        kept = session.@kept_state || fail "missing symbol program"
+        original = kept.program.symbols
+        original.includes?("original").should be_true
+        count = original.size.to_u32
+        16_u8.times do |index|
+          current = "state_#{index}"
+          File.write(entry, source.sub("original", current))
+          checked = session.check(request)
+          checked.ok?.should be_true
+          latest = session.@kept_state || fail "lost symbol program"
+          latest.program.symbols.size.to_u32.should eq(count)
+          latest.program.symbols.includes?(current).should be_true
+          latest.program.symbols.includes?("original").should be_false
+          session.check(request).mode.should eq("unchanged")
+        end
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        restored = session.@kept_state || fail "missing restored program"
+        restored.program.symbols.size.to_u32.should eq(count)
+        restored.program.symbols.includes?("original").should be_true
+        session.reset
+        session.@kept_state.should be_nil
+      end
+    end
+
+    it "retires each caller of a surviving recursive cycle after retyping" do
+      with_tempfile("recursion.cr") do |entry|
+        source = "def descend(n : Int32) : Int32\n  n == 0 ? 0 : descend(n - 1)\nend\ndef invoke : Int32\n  descend(1)\nend\ninvoke\n"
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(entry, source)
+        session.check(request).ok?.should be_true
+        kept = session.@kept_state || fail "missing recursive program"
+        cleanup = kept.program.cleanup_transformer
+        targets = cleanup.@pending_callees
+        recursive = targets.values.find { |item| item.name == "descend" } || fail "expected pending recursion"
+        24_u8.times do |index|
+          File.write(entry, source.sub("descend(1)", "descend(#{index + 2_u8})"))
+          session.check(request).mode.should eq("incremental_retype")
+          callers = cleanup.@pending_callers[recursive]
+          callers.size.should eq(1)
+          targets[callers.first].should be(recursive)
+          targets[recursive].should be(recursive)
+        end
+      end
+    end
+
     it "retires only the replaced virtual call and keeps later dispatch live" do
       with_tempfile("dispatch.cr") do |entry|
         source = <<-'CRYSTAL'
@@ -1572,7 +1677,7 @@ describe Crystal::FrontendIncrementalSession do
         File.symlink(real_models_dir, symlink_models_path)
         File.write(entry_path, "require \"./models/*\"\nUserModel.new\n")
 
-        # Backdate timestamps 10s so `directories_unchanged?` exercises the cached directory-mtime fast path.
+        # A backdated directory still requires fresh native wildcard resolution.
         past = Time.utc - 10.seconds
         {empty_prelude_path, stdlib_dir, user_model_path, real_models_dir, entry_path, app_dir}.each do |path|
           File.utime(past, past, path)

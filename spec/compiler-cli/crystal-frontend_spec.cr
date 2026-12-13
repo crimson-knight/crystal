@@ -164,6 +164,12 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
 
       env = {"CRYSTAL_PATH" => File.expand_path("src")}
 
+      {"9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809", "", "NaN"}.each do |invalid|
+        rejected = capture_result_within([frontend_bin, "--prelude=empty", "--memory-limit", invalid, entry_path], env: env)
+        rejected.status.exit_code.should eq(1)
+        rejected.error.should eq("Error: memory_limit_bytes must be between 0 and 4294967295, got #{invalid}\n")
+      end
+
       # Below smallest valid (--memory-limit -1): exit 1 with exact range message.
       below = capture_result_within(
         [frontend_bin, "--prelude=empty", "--memory-limit", "-1", entry_path],

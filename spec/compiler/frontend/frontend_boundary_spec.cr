@@ -113,6 +113,33 @@ end
 
 describe Crystal::CleanupTransformer do
   describe "#forget_replaced_def" do
+    it "removes all pending edges incident to a replaced member and keeps live edges" do
+      cleanup = Crystal::Program.new.cleanup_transformer
+      retired = Crystal::Def.new("retired")
+      live = Crystal::Def.new("live")
+      other = Crystal::Def.new("other")
+      dependents = cleanup.@pending_callers
+      targets = cleanup.@pending_callees
+      callers = Set(Crystal::Def).new.compare_by_identity
+      callers << retired << live
+      dependents[live] = callers
+      dependents[retired] = Set(Crystal::Def).new.compare_by_identity << other
+      targets[other] = retired
+      targets[retired] = live
+      targets[live] = live
+      callers.size.should eq(2)
+      cleanup.forget_replaced_def(retired)
+      callers.size.should eq(1)
+      callers.first.should be(live)
+      dependents.has_key?(retired).should be_false
+      targets.has_key?(other).should be_false
+      targets.has_key?(retired).should be_false
+      targets[live].should be(live)
+      cleanup.forget_replaced_def(live)
+      dependents.empty?.should be_true
+      targets.empty?.should be_true
+    end
+
     it "forgets only the replaced definition even if its replacement has the same name" do
       cleanup = Crystal::Program.new.cleanup_transformer
       original = Crystal::Def.new("answer")
@@ -295,6 +322,29 @@ end
 
 describe Crystal::MacroInterpreter do
   describe "#interpret_run" do
+    it "checks content at the same timestamp for the helper and a transitive source" do
+      with_tempfile("invoke.cr", "tool.cr", "tool_input.cr") do |entry, helper, dependency|
+        File.write(entry, %({{ run("./tool") }}\n))
+        File.write(helper, "require \"./tool_input\"\nputs VALUE\n")
+        File.write(dependency, "VALUE = 41\n")
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        { {dependency, "VALUE = 42\n"}, {helper, "require \"./tool_input\"\nputs false\n"} }.each do |(path, replacement)|
+          stamp = File.info(path).modification_time
+          replacement.bytesize.should eq(File.read(path).bytesize)
+          File.write(path, replacement)
+          File.utime(stamp, stamp, path)
+          changed = session.check(request)
+          changed.refused?.should be_true
+          changed.refusal_reason.should contain("macro program #{helper} output changed")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+
     it "records the original relative helper lookup alongside its resolved path" do
       with_tempfile("caller.cr", "helper.cr") do |entry, helper|
         File.write(helper, "puts 42\n")
