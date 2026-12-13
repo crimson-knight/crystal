@@ -44,6 +44,37 @@ private def new_program(flags = [] of String)
 end
 
 describe "Program#macro_compile with an ordinary cache" do
+  it "refuses a missing child manifest after its external macro input changes" do
+    with_tempfile("child_manifest") do |directory|
+      Dir.mkdir_p(File.join(directory, "tools"))
+      tool = File.join(directory, "tools", "outer.cr")
+      child = File.join(directory, "tools", "inner.cr")
+      message = File.join(directory, "value.txt")
+      File.write(message, "one")
+      File.write(child, %(print {{ read_file(#{message.inspect}) }}.inspect\n))
+      File.write(tool, %(print {{ run("./inner") }}\n))
+      first = new_program.macro_compile(tool)
+      Process.capture(first.filename).should eq("one")
+      new_program.macro_compile(tool).reused.should be_true
+
+      path = File.join(File.dirname(first.filename), "requires")
+      manifest = Crystal::Program::MacroCompilation.from_json(File.read(path))
+      manifest.inputs.inputs_by_program.size.should eq(1)
+      key = manifest.inputs.inputs_by_program.keys.first
+      manifest.inputs.source_filenames_by_program.has_key?(key).should be_true
+      manifest.inputs.inputs_by_program.delete(key)
+      File.write(path, manifest.to_json)
+      stamp = File.info(message).modification_time
+      File.write(message, "two")
+      File.utime(stamp, stamp, message)
+
+      repaired = new_program.macro_compile(tool)
+      repaired.reused.should be_false
+      Process.capture(repaired.filename).should eq("two")
+      new_program.macro_compile(tool).reused.should be_true
+    end
+  end
+
   it "recompiles after losing only a nested read map before an external edit" do
     with_tempfile("nested_missing") do |directory|
       Dir.mkdir_p(File.join(directory, "tools"))

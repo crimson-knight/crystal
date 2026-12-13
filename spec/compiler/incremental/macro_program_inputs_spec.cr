@@ -161,6 +161,17 @@ describe Crystal::MacroProgramInputs do
   end
 
   describe "#observe_run" do
+    it "refuses a missing child manifest on the very first observation" do
+      with_tempfile("missing_child") do |directory|
+        tool = File.join(directory, "tool.cr")
+        write_file(tool, "print 1")
+        inputs = Crystal::MacroProgramInputs.new([] of String)
+        inputs.observe_run(tool, [] of String, directory, [compiled_source(tool)], nil)
+        inputs.unusable_reason.should eq("missing compilation inputs for #{tool}")
+        inputs.reason_changed.should_not be_nil
+      end
+    end
+
     it "finds a same-size edit with restored mtime in each kind of input" do
       {
         "tools/render.cr", "tools/helper.cr", "views/page.txt", "views/layout.txt",
