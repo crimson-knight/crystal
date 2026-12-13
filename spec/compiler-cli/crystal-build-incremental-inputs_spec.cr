@@ -27,10 +27,10 @@ private class IncrementalProject
     {result, printed}
   end
 
-  def build_stdin(text : String, list_of_extra_roots : Array(String), expected : String) : Process::Result
+  def build_stdin(text : String, list_of_extra_roots : Array(String), expected : String, extra_env : Hash(String, String) = {} of String => String) : Process::Result
     filename = File.join(File.realpath(@directory), "main.cr")
     result = Process.capture_result([crystal, "build", "--incremental", "--stats", "--stdin-filename", filename, *list_of_extra_roots, "-o", "app"],
-      input: IO::Memory.new(text), env: {"CRYSTAL_CACHE_DIR" => @cache_directory}, chdir: @directory)
+      input: IO::Memory.new(text), env: {"CRYSTAL_CACHE_DIR" => @cache_directory}.merge(extra_env), chdir: @directory)
     result.should be_success
     Process.capture(File.join(@directory, "app")).should eq(expected)
     result
@@ -462,6 +462,107 @@ describe "`crystal build --incremental` without a build server" do
           Dir.mkdir(flag)
           expect_build(project, "true", rebuilt: true)
         end
+      end
+    end
+  end
+
+  context "when the caller changes what it selects" do
+    it "checks a new preferred application require with both parsing modes" do
+      {"0", "1"}.each do |parallel|
+        with_tempfile("app-resolution", "app-resolution-cache") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          env = {"CRYSTAL_PARALLEL_PARSE" => parallel}
+          project.write("main.cr", %(require "./support/prefix"\nprint PREFIX\n))
+          project.write("support/prefix/prefix.cr", "PREFIX = 1\n")
+          expect_build(project, "1", rebuilt: true, extra_env: env)
+          expect_build(project, "1", rebuilt: false, extra_env: env)
+          project.write("support/prefix.cr", "PREFIX = 2\n")
+          expect_build(project, "2", rebuilt: true, extra_env: env)
+          File.delete(File.join(directory, "support/prefix.cr"))
+          expect_build(project, "1", rebuilt: true, extra_env: env)
+        end
+      end
+    end
+
+    it "resolves the original run query after adding and removing a preferred generator" do
+      with_tempfile("run-resolution", "run-resolution-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %({{ run("./tools/render") }}\n))
+        project.write("tools/render/render.cr", %(print "print 1"\n))
+        expect_build(project, "1", rebuilt: true)
+        expect_build(project, "1", rebuilt: false)
+        project.write("tools/render.cr", %(print "print 2"\n))
+        expect_build(project, "2", rebuilt: true)
+        File.delete(File.join(directory, "tools/render.cr"))
+        expect_build(project, "1", rebuilt: true)
+      end
+    end
+
+    it "keeps stdin independent from disk through persisted inference" do
+      with_tempfile("stdin-persist", "stdin-persist-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        env = {"CRYSTAL_INFER_PERSIST" => "1"}
+        first = %(print "A"\n)
+        second = %(print "B"\n)
+        project.write("main.cr", first)
+        project.build_stdin(first, [] of String, "A", env)
+        project.build_stdin(second, [] of String, "B", env).output.should_not contain(NO_CHANGES_LINE)
+        project.build_stdin(second, [] of String, "B", env).output.should contain(NO_CHANGES_LINE)
+        project.build_stdin(first, [] of String, "A", env).output.should_not contain(NO_CHANGES_LINE)
+      end
+    end
+
+    it "publishes executable evidence only after a real build" do
+      with_tempfile("check-only", "check-only-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print "A"\n))
+        expect_build(project, "A", rebuilt: true)
+        project.write_keeping_mtime("main.cr", %(print "B"\n))
+        checked, printed = project.build(arguments: %w[--incremental --no-codegen main.cr])
+        checked.should be_success
+        printed.should eq("A")
+        expect_build(project, "B", rebuilt: true)
+        expect_build(project, "B", rebuilt: false)
+      end
+    end
+
+    it "refuses missing caller fields one at a time before a restored-time edit" do
+      with_tempfile("lost-evidence", "lost-evidence-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print {{ read_file("data/text") }}\nprint {{ file_exists?("flag") }}\n{{ run("./tools/emit", "data/value") }}\n))
+        project.write("tools/emit.cr", %(print "print ", File.read(ARGV[0]).inspect\n))
+        project.write("data/text", "A")
+        project.write("data/value", "1")
+        expect_build(project, "Afalse1", rebuilt: true)
+        expect_build(project, "Afalse1", rebuilt: false)
+        path = Dir.glob(File.join(cache, "**", "incremental_cache.json")).first
+        %w[macro_program_runs macro_read_files macro_file_checks].each do |field|
+          complete = File.read(path)
+          # Nested generator observations carry their own maps. Damage
+          # only the last occurrence, which belongs to the application.
+          key = %("#{field}":)
+          index = complete.rindex(key) || fail "missing #{field} in the control"
+          File.write(path, complete.byte_slice(0, index) + complete.byte_slice(index, complete.bytesize - index).sub(key, %("lost_#{field}":)))
+          expect_build(project, "Afalse1", rebuilt: true)
+          expect_build(project, "Afalse1", rebuilt: false)
+        end
+        complete = File.read(path)
+        File.write(path, complete.sub(%("macro_program_runs":), %("lost_runs":)))
+        project.write_keeping_mtime("data/value", "2")
+        expect_build(project, "Afalse2", rebuilt: true)
+      end
+    end
+
+    it "finishes nested generators whose filenames share the same cache folder" do
+      with_tempfile("nested-collision", "nested-collision-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %({{ run("./tools/a-b") }}\n))
+        project.write("tools/a-b.cr", %(print "print ", {{ run("./a/b") }}\n))
+        project.write("tools/a/b.cr", %(print "1"\n))
+        expect_build(project, "1", rebuilt: true)
+        project.write_keeping_mtime("tools/a/b.cr", %(print "2"\n))
+        expect_build(project, "2", rebuilt: true)
+        expect_build(project, "2", rebuilt: false)
       end
     end
   end

@@ -235,6 +235,21 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "rechecks the original generator query before replaying a retained caller" do
+    with_project("generator-selection-persist") do |project|
+      Dir.mkdir_p(File.join(project.directory, "tools/number"))
+      project.write("tools/number/number.cr", "puts 7\n")
+      project.write("main.cr", MAIN + %(puts {{ run("./tools/number") }}\n))
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+      project.write("tools/number.cr", "puts 8\n")
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\n8\n", reused: false)
+      File.delete(File.join(project.directory, "tools/number.cr"))
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+    end
+  end
+
   it "rechecks a newly preferred dependency before keeping generator output" do
     with_project("preferred-persist") do |project|
       Dir.mkdir_p(File.join(project.directory, "tools"))

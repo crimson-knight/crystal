@@ -23,6 +23,34 @@ describe "Program#host_compiler" do
     end
   end
 
+  it "reclaims execution links after replacement without invalidating the earlier caller" do
+    with_tempfile("generator_lifetime") do |directory|
+      Dir.mkdir_p(directory)
+      tool = File.join(directory, "tool.cr")
+      File.write(tool, %(print "original"\n))
+      first = Crystal::Program.new
+      first.macro_run(tool, [] of String).stdout.should eq("original")
+      previous = first.compiled_macros_cache[tool].execution_filename
+      File.exists?(previous).should be_true
+      {"one", "two", "three"}.each do |text|
+        File.write(tool, %(print #{text.inspect}\n))
+        other = Crystal::Program.new
+        other.macro_run(tool, [] of String).stdout.should eq(text)
+        link = other.compiled_macros_cache[tool].execution_filename
+        link.should_not eq(previous)
+        File.exists?(link).should be_true
+        other.cleanup_files
+        File.exists?(link).should be_false
+        first.macro_run(tool, [] of String).stdout.should eq("original")
+      end
+      first.cleanup_files
+      File.exists?(previous).should be_false
+      first.macro_run(tool, [] of String).stdout.should eq("three")
+      first.cleanup_files
+      Dir.glob(File.join(File.dirname(previous), "macro_run-*")).should be_empty
+    end
+  end
+
   it "keeps each generator bound to its own flags across replacement" do
     with_tempfile("replace_host") do |directory|
       Dir.mkdir_p(directory)
