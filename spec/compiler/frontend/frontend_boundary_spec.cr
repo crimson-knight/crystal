@@ -250,6 +250,49 @@ private def check_expansion(operators : UInt8) : Crystal::FrontendCheckResponse
 end
 
 describe Crystal::Program do
+  describe "#macro_compile" do
+    it "keeps disk reuse available for ordinary compiler runs" do
+      with_tempfile("ordinary_tool.cr") do |helper|
+        File.write(helper, "puts 10\n")
+        program = Crystal::Program.new
+        program.frontend_check?.should be_false
+        program.macro_compile(helper).reused.should be_false
+        program.macro_compile(helper).reused.should be_true
+      end
+    end
+
+    context "at the boundary of a native frontend check" do
+      it "rebuilds a cached helper even when its length and mtime are preserved" do
+        with_tempfile("fresh_tool.cr") do |helper|
+          File.write(helper, "puts 10\n")
+          program = Crystal::Program.new
+          program.frontend_check = true
+          initial = program.macro_compile(helper)
+          Process.capture(initial.filename).should eq("10\n")
+          stamp = File.info(helper).modification_time
+          File.write(helper, "puts 11\n")
+          File.utime(stamp, stamp, helper)
+          fresh = program.macro_compile(helper)
+          fresh.reused.should be_false
+          Process.capture(fresh.filename).should eq("11\n")
+        end
+      end
+    end
+
+    context "just past the boundary of a readable helper" do
+      it "reports a missing source before executing a cached binary" do
+        with_tempfile("removed_tool.cr") do |helper|
+          program = Crystal::Program.new
+          program.frontend_check = true
+          File.write(helper, "puts 10\n")
+          program.macro_compile(helper).reused.should be_false
+          File.delete(helper)
+          expect_raises(File::NotFoundError) { program.macro_compile(helper) }
+        end
+      end
+    end
+  end
+
   describe "#parse_macro_source" do
     it "checks a generated expression" do
       check_expansion(2_u8).ok?.should be_true

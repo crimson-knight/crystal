@@ -129,8 +129,15 @@ module Crystal
     # superseded AST subtree to be collected.
     def forget_replaced_def(old_typed_def : Def) : Nil
       @transformed.delete(old_typed_def)
-      @pending_callers.delete(old_typed_def)
-      @pending_callees.delete(old_typed_def)
+      # A definition can occur on either side of a pending cycle. Its
+      # last reverse edge alone cannot identify all the sets it joined.
+      @pending_callers.reject! do |target, callers|
+        callers.delete(old_typed_def)
+        target.same?(old_typed_def) || callers.empty?
+      end
+      @pending_callees.reject! do |caller, target|
+        caller.same?(old_typed_def) || target.same?(old_typed_def)
+      end
     end
 
     # Returns the number of `Def` entries currently retained in `#@transformed`.

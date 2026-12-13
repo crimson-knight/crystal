@@ -301,6 +301,7 @@ module Crystal
       source_code = File.read(expanded_entry)
       progress_tracker = ProgressTracker.new
       program = Program.new
+      program.frontend_check = true
       program.enforce_frontend_ast_depth = true
       program.filename = expanded_entry
       program.codegen_target = Codegen::Target.new(resolved_target)
@@ -452,9 +453,14 @@ module Crystal
         return run_full_check(expanded_entry, request, started)
       end
 
+      symbol_count = program.symbols.size.to_u32
       simultaneous = list_of_edits.size > 1 || list_of_edits.first.list_of_changed_defs.size > 1
       retyped_count = begin
         apply_method_body_edits(kept, list_of_edits)
+      rescue LostCallee
+        # An old instance and all of its descendants may now be dead.
+        # Recompute reachability before accepting further body edits.
+        return run_full_check(expanded_entry, request, started)
       rescue ex : CodeError | InferReuse::Refusal
         # A previously reachable instance can become dead, and the path to
         # an error may change. Only the new call graph can decide either.
@@ -464,7 +470,9 @@ module Crystal
       # Newly expanded macros and overflowing source coordinates also
       # allocate table slots. Rebase on growth instead of retaining an edit
       # history. An ordinary inline location costs no slot.
-      if kept.locations.entry_count != kept.location_count
+      # Symbol literals also enter a program-wide set outside the parser
+      # pool. Give a new spelling a fresh, exactly reachable symbol set.
+      if kept.locations.entry_count != kept.location_count || program.symbols.size != symbol_count
         return run_full_check(expanded_entry, request, started)
       end
       list_of_modified_files.each do |(filename, _old_text, new_text)|
@@ -592,8 +600,8 @@ module Crystal
           rescue Crystal::Error
             nil
           end
-          list_of_found = found || [] of String
-          unless list_of_found == result.list_of_found_files
+          # Empty wildcard matches are valid. A failed lookup is distinct.
+          unless found && found == result.list_of_found_files
             raise InferReuse::Refusal.new("require \"#{result.filename}\" resolves to different files")
           end
         end
@@ -631,15 +639,19 @@ module Crystal
       {% end %}
 
       return if record.list_of_program_runs.empty?
-      {% unless flag?(:without_llvm) %}
+      {% if flag?(:without_llvm) %}
+        verified_helpers = Set(String).new
+      {% else %}
         program.compiled_macros_cache.clear
       {% end %}
       record.list_of_program_runs.each do |run|
         {% if flag?(:without_llvm) %}
           # A relative helper lookup participates in require verification.
           # Absolute paths and the stdlib marker still need validation.
-          unless File.file?(run.filename) && program.stdlib_ecr_process_script?(run.filename)
-            raise InferReuse::Refusal.new("macro program #{run.filename} is no longer a stdlib helper")
+          if verified_helpers.add?(run.filename)
+            unless File.file?(run.filename) && program.stdlib_ecr_process_script?(run.filename)
+              raise InferReuse::Refusal.new("macro program #{run.filename} is no longer a stdlib helper")
+            end
           end
           next if run.list_of_arguments.size == 2 && record.content_by_read_file.has_key?(run.list_of_arguments[0])
         {% end %}
@@ -1105,13 +1117,32 @@ module Crystal
 
       list_of_callers.each(&.retarget(old_typed_def, typed_def))
       program.cleanup_transformer.forget_replaced_def(old_typed_def)
-      detach_replaced_def_calls(old_typed_def)
+      detach_replaced_def_calls(old_typed_def, typed_def)
       if collected_defs = program.infer_reuse_new_typed_defs
         collected_defs << typed_def
       end
     end
 
+    private class LostCallee < Exception
+    end
+
+    private class SurvivingCallVisitor < Visitor
+      def initialize(@retired_targets : Set(UInt64))
+      end
+
+      def visit(node : ASTNode) : Bool
+        true
+      end
+
+      def visit(node : Call) : Bool
+        node.each_target_def { |target| @retired_targets.delete(target.object_id) }
+        true
+      end
+    end
+
     private class ReplacedCallDetachVisitor < Visitor
+      getter retired_targets = Set(UInt64).new
+
       def visit(node : ASTNode) : Bool
         unless node.dependencies.empty?
           node.unbind_from(node.dependencies.to_a)
@@ -1127,6 +1158,7 @@ module Crystal
           node.subclass_notifier = nil
         end
         node.each_target_def do |callee|
+          @retired_targets << callee.object_id
           callee.remove_observer(node)
         end
         unless node.dependencies.empty?
@@ -1136,8 +1168,13 @@ module Crystal
       end
     end
 
-    private def detach_replaced_def_calls(old_typed_def : Def) : Nil
-      old_typed_def.body.accept(ReplacedCallDetachVisitor.new)
+    private def detach_replaced_def_calls(old_typed_def : Def, replacement : Def) : Nil
+      detach = ReplacedCallDetachVisitor.new
+      old_typed_def.body.accept(detach)
+      retired_targets = detach.retired_targets
+      return if retired_targets.empty?
+      replacement.body.accept(SurvivingCallVisitor.new(retired_targets))
+      raise LostCallee.new unless retired_targets.empty?
     end
 
     private def generic_owner?(owner : Type) : Bool

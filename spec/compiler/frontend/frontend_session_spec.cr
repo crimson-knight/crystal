@@ -1194,7 +1194,7 @@ describe Crystal::FrontendIncrementalSession do
 
     it "retires each caller of a surviving recursive cycle after retyping" do
       with_tempfile("recursion.cr") do |entry|
-        source = "def descend(n : Int32) : Int32\n  n == 0 ? 0 : descend(n - 1)\nend\ndef invoke : Int32\n  descend(1)\nend\ninvoke\n"
+        source = "def descend(n : Int32, stop : Bool) : Int32\n  stop ? n : descend(n, true)\nend\ndef invoke : Int32\n  descend(1, false)\nend\ninvoke\n"
         request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
         session = Crystal::FrontendIncrementalSession.new
         File.write(entry, source)
@@ -1204,7 +1204,7 @@ describe Crystal::FrontendIncrementalSession do
         targets = cleanup.@pending_callees
         recursive = targets.values.find { |item| item.name == "descend" } || fail "expected pending recursion"
         24_u8.times do |index|
-          File.write(entry, source.sub("descend(1)", "descend(#{index + 2_u8})"))
+          File.write(entry, source.sub("descend(1, false)", "descend(#{index + 2_u8}, false)"))
           session.check(request).mode.should eq("incremental_retype")
           callers = cleanup.@pending_callers[recursive]
           callers.size.should eq(1)
@@ -2050,7 +2050,7 @@ describe Crystal::FrontendLocationTable do
         table = Crystal::FrontendLocationTable.new
         first = table.file_index("first.cr")
         table.filename_at(first + 1_u32).should be_nil
-        table.add_overflow(first, 1, 65_536).should eq(0_u64)
+        table.add_overflow(first, 1, 65_536).should eq(0_u32)
         table.overflow_at(0_u32).should eq({first, 1, 65_536})
         expect_raises(IndexError) { table.overflow_at(1_u32) }
       end

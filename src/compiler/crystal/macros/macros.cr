@@ -229,12 +229,17 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true)
-    end
+    # Native frontend verification must reread helper sources and their
+    # transitive requires even when all filesystem timestamps are restored.
+    # Keep the ordinary compiler's disk and seed policies unchanged.
+    unless frontend_check?
+      if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+        return CompiledMacroRun.new(executable_path, time.elapsed, true)
+      end
 
-    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+      if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
+        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+      end
     end
 
     result = host_compiler.compile Compiler::Source.new(filename, source), executable_path

@@ -13,6 +13,20 @@ private def with_frontend_locations(& : Crystal::FrontendLocationTable ->) : Nil
   end
 end
 
+# Model an Int32-sized table with just its final slot backed by storage.
+private class OverflowEdgeTable < Crystal::FrontendLocationTable
+  private LAST_SLOT = 2_147_483_646_u32
+
+  protected def overflow_count : UInt32
+    LAST_SLOT + super
+  end
+
+  def overflow_at(index : UInt32) : {UInt32, Int32, Int32}
+    raise IndexError.new if index < LAST_SLOT
+    super(index - LAST_SLOT)
+  end
+end
+
 describe Crystal::FrontendLocationTable do
   describe "#append_file" do
     it "keeps the original index when a macro expansion is registered" do
@@ -74,11 +88,25 @@ describe Crystal::FrontendLocationTable do
       table = Crystal::FrontendLocationTable.new
       file = table.file_index("main.cr")
       table.entry_count.should eq(3_u32)
-      table.add_overflow(file, 1, 65_536).should eq(0_u64)
+      table.add_overflow(file, 1, 65_536).should eq(0_u32)
       table.entry_count.should eq(4_u32)
-      table.add_overflow(file, 2, 65_536).should eq(1_u64)
+      table.add_overflow(file, 2, 65_536).should eq(1_u32)
       table.overflow_at(0_u32).should eq({file, 1, 65_536})
       table.overflow_at(1_u32).should eq({file, 2, 65_536})
+    end
+
+    it "returns the last legal array index and protects it on exhaustion" do
+      table = OverflowEdgeTable.new
+      expect_raises(IndexError) { table.overflow_at(2_147_483_646_u32) }
+      held = table.add_overflow(1_u32, 1, 65_536)
+      held.should be_a(UInt32)
+      held.should eq(2_147_483_646_u32)
+      table.overflow_at(held).should eq({1_u32, 1, 65_536})
+      expect_raises(IndexError, "frontend location overflow table is full") do
+        table.add_overflow(1_u32, 2, 65_536)
+      end
+      expect_raises(IndexError) { table.overflow_at(held + 1_u32) }
+      table.overflow_at(held).should eq({1_u32, 1, 65_536})
     end
 
     context "at the boundary of a column overflow" do

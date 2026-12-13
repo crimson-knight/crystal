@@ -100,6 +100,10 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Selects in-process manifest resolution and fresh native macro runs
+    # for a frontend check independently of syntax depth enforcement.
+    property? frontend_check : Bool = {{ flag?(:without_llvm) || flag?(:wasm32) }}
+
     # Enforces `FrontendAstDepth.check` on every parsed source and macro
     # expansion before normalization. Enabled automatically in LLVM-free
     # builds and in `FrontendIncrementalSession`.

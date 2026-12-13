@@ -24,6 +24,9 @@ module Crystal
       request_path : String = REQUEST_PATH,
       response_path : String = RESPONSE_PATH,
     ) : UInt8
+      # The previous program's budget ends before request ingestion.
+      # Session#check validates and installs this request's own limit.
+      FrontendMemoryLimit.reset
       request = FrontendCheckRequest.from_json(File.read(request_path))
       response = SESSION.check(request)
       # Writing Bytes avoids a per-request IO::Buffered output allocation

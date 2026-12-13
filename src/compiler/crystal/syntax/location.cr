@@ -326,7 +326,7 @@ struct Crystal::Location
   protected def self.add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt64
     {% if Crystal.has_constant?("FrontendLocationTable") %}
       if table = Fiber.current.frontend_location_table
-        return table.add_overflow(file_index, line_number, column_number)
+        return table.add_overflow(file_index, line_number, column_number).to_u64
       end
     {% end %}
     synchronize do

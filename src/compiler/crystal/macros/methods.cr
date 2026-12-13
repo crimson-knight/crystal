@@ -267,7 +267,7 @@ module Crystal
         end
       end
 
-      if ({% if flag?(:without_llvm) || flag?(:wasm32) %}true{% else %}@program.enforce_frontend_ast_depth?{% end %})
+      if @program.frontend_check?
         if answer = resolve_shards_version_from_manifest(cmd)
           @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, answer)
           return @last = MacroId.new(answer)

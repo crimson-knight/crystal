@@ -28,9 +28,16 @@ class Crystal::FrontendLocationTable
     @list_of_files[index]?
   end
 
-  # Records coordinates that exceed the inline bit fields.
-  def add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt64
-    index = @list_of_overflows.size.to_u64
+  protected def overflow_count : UInt32
+    @list_of_overflows.size.to_u32
+  end
+
+  # Records coordinates that exceed the inline bit fields. The last slot
+  # in an Int32-sized array is Int32::MAX - 1.
+  def add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt32
+    index = overflow_count
+    raise IndexError.new("frontend location overflow table is full") if index >= Int32::MAX
+
     @list_of_overflows << {file_index, line_number, column_number}
     index
   end
