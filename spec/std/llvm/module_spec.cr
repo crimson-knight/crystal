@@ -544,6 +544,75 @@ describe LLVM::Module do
         end
       end
 
+      it "promotes a function used only by the prefix of a pinned weak alias caller" do
+        # A relative address keeps the text segment free of dynamic relocations.
+        home, other = optimize_and_link_indirect(<<-LLVM)
+          @dispatch = weak alias i32 (), ptr @b_target
+          define i32 @a_caller() prefix i64 sub (i64 ptrtoint (ptr @z_payload to i64), i64 ptrtoint (ptr @a_caller to i64)) {
+            %answer = call i32 @dispatch()
+            ret i32 %answer
+          }
+          define i32 @b_target() { ret i32 42 }
+          define internal i32 @z_payload() { ret i32 17 }
+          LLVM
+        home.should contain("prefix i64 sub (i64 ptrtoint (ptr @__crystal_local.z_payload to i64), i64 ptrtoint (ptr @a_caller to i64))")
+        home.should contain("declare hidden i32 @__crystal_local.z_payload()")
+        other.should contain("define hidden i32 @__crystal_local.z_payload()")
+      end
+
+      {% if (flag?(:aarch64) || flag?(:x86_64)) && !flag?(:big_endian) %}
+        it "promotes a function used only by prologue data on a pinned caller" do
+          # LLVM requires a valid entry sequence that skips the metadata.
+          # Jump over all 16 bytes with B +16 (arm64) or JMP +14 (x86-64).
+          branch = {{ flag?(:aarch64) ? "335544324" : "3819" }}
+          home, other = optimize_and_link_indirect(<<-LLVM)
+            @dispatch = weak alias i32 (), ptr @b_target
+            define i32 @a_caller() prologue { i32, i32, i64 } { i32 #{branch}, i32 0, i64 sub (i64 ptrtoint (ptr @z_payload to i64), i64 ptrtoint (ptr @a_caller to i64)) } {
+              %answer = call i32 @dispatch()
+              ret i32 %answer
+            }
+            define i32 @b_target() { ret i32 42 }
+            define internal i32 @z_payload() { ret i32 17 }
+            LLVM
+          home.should contain("prologue { i32, i32, i64 } { i32 #{branch}, i32 0, i64 sub (i64 ptrtoint (ptr @__crystal_local.z_payload to i64), i64 ptrtoint (ptr @a_caller to i64)) }")
+          home.should contain("declare hidden i32 @__crystal_local.z_payload()")
+          other.should contain("define hidden i32 @__crystal_local.z_payload()")
+        end
+      {% end %}
+
+      it "leaves an unreferenced payload local when the caller has no attached data" do
+        home, other = optimize_and_link_indirect(<<-LLVM)
+          @dispatch = weak alias i32 (), ptr @b_target
+          define i32 @a_caller() {
+            %answer = call i32 @dispatch()
+            ret i32 %answer
+          }
+          define i32 @b_target() { ret i32 42 }
+          define internal i32 @z_payload() { ret i32 17 }
+          LLVM
+        home.should_not contain("z_payload")
+        other.should contain("define internal i32 @z_payload()")
+      end
+
+      it "refuses a declarations-only module and accepts its first function definition" do
+        context = LLVM::Context.new
+        begin
+          empty = parse_ir_module(context, "declare i32 @root()")
+          before = empty.to_s
+          indirect_plan(empty).should be_nil
+          empty.to_s.should eq(before)
+          defined = parse_ir_module(context, "define i32 @root() { ret i32 42 }")
+          plan = indirect_plan(defined) || fail "expected a split with one definition"
+          begin
+            first_part_ir(plan).should contain("define i32 @root()")
+          ensure
+            plan.dispose
+          end
+        ensure
+          context.dispose
+        end
+      end
+
       it "keeps a weak indirect address in its owner without importing its initializer" do
         source = RESOLVED_CALL.sub("define i32 @a_caller", "@slot = constant ptr @dispatch\ndefine i32 @a_caller")
         source = source.sub("%answer = call i32 @dispatch()", "%fn = load volatile ptr, ptr @slot\n  %answer = call i32 %fn()")

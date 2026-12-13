@@ -154,13 +154,17 @@ void LLVMExtForEachGlobalIn(const Constant *constant,
 }
 
 // Calls `callback` with every global value that the body of `function`
-// refers to (its instructions' operands and its personality function).
+// refers to (instruction operands, personality, prefix and prologue data).
 template <typename Callback>
 void LLVMExtForEachGlobalUsedBy(const Function &function,
                                 SmallPtrSetImpl<const Constant *> &visited,
                                 Callback &&callback) {
   if (function.hasPersonalityFn())
     LLVMExtForEachGlobalIn(function.getPersonalityFn(), visited, callback);
+  if (function.hasPrefixData())
+    LLVMExtForEachGlobalIn(function.getPrefixData(), visited, callback);
+  if (function.hasPrologueData())
+    LLVMExtForEachGlobalIn(function.getPrologueData(), visited, callback);
   for (const BasicBlock &block : function)
     for (const Instruction &instruction : block)
       for (const Use &operand : instruction.operands())
@@ -990,7 +994,7 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 //
 // Returns null without changing the module when `parts` is less than 2,
 // `LLVMExtModuleCanBeSplit` is false, or a module with aliases or ifuncs
-// fails LLVM verification.
+// fails LLVM verification, or the module has no function definitions.
 LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned parts,
                                                     double cluster_share,
                                                     unsigned import_instruction_limit,
