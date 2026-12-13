@@ -41,7 +41,11 @@ export class MemoryFileSystem {
   touchParent(path) {
     if (path === "/") return;
     const parentNode = this.nodes.get(MemoryFileSystem.parent(path));
-    if (parentNode) parentNode.mtimeNs = this.nextTickNs();
+    // The root also stamps the entire namespace. A new file can outrank
+    // a resolved require even when it lives outside every search root.
+    const generation = this.nextTickNs();
+    if (parentNode) parentNode.mtimeNs = generation;
+    this.nodes.get("/").mtimeNs = generation;
   }
 
   static normalize(path) {
@@ -71,7 +75,8 @@ export class MemoryFileSystem {
 
   writeFile(path, bytes) {
     // A caller retaining the input buffer cannot mutate a stamped file.
-    bytes = new Uint8Array(bytes);
+    // Constructing a view of an ArrayBuffer alone would share its storage.
+    bytes = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
     path = MemoryFileSystem.normalize(path);
     const existing = this.nodes.get(path);
     if (existing && existing.type === "file") {
@@ -181,7 +186,12 @@ export class WasiHost {
     this.args = args;
     // The guest can skip rehashing only on this host, which assigns every
     // write a distinct generation in the WASI modification-time field.
-    const environment = { ...env, CRYSTAL_WASI_VFS_GENERATIONS: fs instanceof MemoryFileSystem ? "1" : "0" };
+    const generations = fs instanceof MemoryFileSystem ? "1" : "0";
+    const environment = {
+      ...env,
+      CRYSTAL_WASI_VFS_GENERATIONS: generations,
+      CRYSTAL_WASI_TREE_GENERATIONS: generations,
+    };
     this.env = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
     this.fs = fs;
     this.stdout = stdout;

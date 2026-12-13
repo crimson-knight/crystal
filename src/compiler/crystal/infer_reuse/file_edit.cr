@@ -88,6 +88,10 @@ module Crystal::InferReuse
       @list_of_new_lines = new_text.split('\n')
     end
 
+    # Compares both sources and normally starts a new Location version so
+    # earlier locations can be shifted independently. Only callers owning a
+    # private location table may disable *track_versions*. They must rebase
+    # or rebuild the program themselves when the edit moves lines.
     def run(*, track_versions : Bool = true) : FileEdit
       # The old text's locations get the file's current index; locations of
       # the new text a new one, so that shifting the old ones leaves the new

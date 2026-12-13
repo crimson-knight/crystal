@@ -96,6 +96,36 @@ test("only VFS mutations change stamped bytes, including equal-length writes", (
   assert.equal(fs.readFileText("/main.cr"), "two");
 });
 
+test("the root generation advances on every namespace change, including nested moves", () => {
+  const { fs, host } = makeWasiSyscallHarness();
+  assert.ok(host.env.includes("CRYSTAL_WASI_TREE_GENERATIONS=1"));
+  const root = fs.nodes.get("/");
+  const generation = () => root.mtimeNs;
+  let previous = generation();
+  const changed = () => {
+    assert.ok(generation() > previous);
+    previous = generation();
+  };
+  fs.mkdirs("/a/b");
+  changed();
+  const parent = fs.nodes.get("/a/b");
+  fs.writeFile("/a/b/c.cr", encoder.encode("1"));
+  changed();
+  const firstFile = fs.nodes.get("/a/b/c.cr");
+  fs.writeFile("/a/b/c.cr", encoder.encode("2"));
+  assert.equal(generation(), previous);
+  assert.equal(fs.renameNode("/missing", "/a/b/c.cr"), ERRNO.NOENT);
+  assert.equal(generation(), previous);
+  assert.equal(fs.renameNode("/a/b/c.cr", "/a/b/d.cr"), ERRNO.SUCCESS);
+  changed();
+  assert.equal(fs.nodes.get("/a/b/d.cr"), firstFile);
+  assert.ok(fs.deleteNode("/a/b/d.cr"));
+  changed();
+  assert.equal(fs.nodes.get("/a/b"), parent);
+  assert.equal(fs.deleteNode("/a/b/d.cr"), false);
+  assert.equal(generation(), previous);
+});
+
 test("ArrayBuffer writes snapshot the source at every generation", () => {
   const { fs } = makeWasiSyscallHarness();
   const input = encoder.encode("one");

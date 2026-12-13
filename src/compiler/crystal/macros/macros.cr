@@ -116,7 +116,15 @@ class Crystal::Program
   # Portable exit-status value for in-process macro helpers (such as stdlib
   # `ecr/process.cr` in `-Dwithout_llvm` / `wasm32-wasi` front-end builds,
   # where `Process::Status` cannot inspect OS exit status without `Signal`).
-  record InProcessMacroStatus, exit_code : Int32 do
+  struct InProcessMacroStatus
+    # Returns zero for success or one for an in-process failure.
+    getter exit_code : UInt8
+
+    # Accepts the two outcomes produced by the built-in helper.
+    def initialize(@exit_code : UInt8)
+      raise ArgumentError.new("invalid helper exit code #{@exit_code}") if @exit_code > 1_u8
+    end
+
     # Returns `true` when the in-process macro helper exited with status `0`.
     def success? : Bool
       exit_code == 0
@@ -146,7 +154,9 @@ class Crystal::Program
       raise "macro `run` is not supported in a frontend-only (without_llvm) compiler build"
     end
 
-    private def stdlib_ecr_process_script?(filename : String) : Bool
+    # Checks that *filename* is the ECR helper of an active stdlib root.
+    # :nodoc:
+    def stdlib_ecr_process_script?(filename : String) : Bool
       expanded = File.expand_path(filename)
       crystal_path.entries.each do |entry|
         stdlib_dir = File.expand_path(entry)
@@ -161,13 +171,13 @@ class Crystal::Program
       template_source = File.read(template_filename)
       infer_reuse_record.try &.add_file_read(template_filename, template_source)
       processed = ::ECR.process_string(template_source, template_filename, buffer_name)
-      MacroRunResult.new("#{processed}\n", "", InProcessMacroStatus.new(0))
+      MacroRunResult.new("#{processed}\n", "", InProcessMacroStatus.new(0_u8))
     rescue ex : ::ECR::Lexer::SyntaxException
       error_line = "Syntax error in #{template_filename}:#{ex.line_number}:#{ex.column_number}: #{ex.message}"
-      MacroRunResult.new("", "#{error_line}\n", InProcessMacroStatus.new(1))
+      MacroRunResult.new("", "#{error_line}\n", InProcessMacroStatus.new(1_u8))
     rescue ex : File::Error
       infer_reuse_record.try &.add_file_read(template_filename, nil)
-      MacroRunResult.new("", "#{ex.message}\n", InProcessMacroStatus.new(1))
+      MacroRunResult.new("", "#{ex.message}\n", InProcessMacroStatus.new(1_u8))
     end
   {% else %}
     # Captured standard output, standard error, and OS exit status of a

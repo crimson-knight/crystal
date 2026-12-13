@@ -58,9 +58,9 @@ module Crystal
   struct FrontendCheckResponse
     include JSON::Serializable
 
-    EXIT_OK      = 0
-    EXIT_ERROR   = 1
-    EXIT_REFUSED = 2
+    EXIT_OK      = 0_u8
+    EXIT_ERROR   = 1_u8
+    EXIT_REFUSED = 2_u8
 
     getter status : String = "ok"
     getter mode : String = "cold_full"
@@ -97,7 +97,7 @@ module Crystal
     end
 
     # Returns the process-style exit code (`EXIT_OK`, `EXIT_REFUSED`, or `EXIT_ERROR`).
-    def exit_code : Int32
+    def exit_code : UInt8
       return EXIT_OK if ok?
       return EXIT_REFUSED if refused?
       EXIT_ERROR
@@ -181,6 +181,7 @@ module Crystal
       locations : FrontendLocationTable,
       location_count : UInt32,
       program : Program,
+      cold_pool : StringPool,
       root_node : ASTNode,
       source_record : InferReuse::SourceRecord,
       entry_filename : String,
@@ -192,12 +193,12 @@ module Crystal
       list_of_excluded_warning_paths : Array(String),
       working_directory : String,
       body_reads_by_filename : Hash(String, Array(BodyRead)),
-      file_stamp_by_filename : Hash(String, FileStamp),
-      dir_mtime_by_dirname : Hash(String, Time)
+      file_stamp_by_filename : Hash(String, FileStamp)
 
     @kept_state : KeptState? = nil
     @host_tracks_generations : Bool = false
-    @excluded_cache_dir : String?
+    @host_tracks_tree : Bool = false
+    @verified_tree_generation : Time?
 
     # Captures the host's filesystem contract once. Macro inputs are live
     # and must be read again by name on each check.
@@ -205,8 +206,7 @@ module Crystal
       @environment = ENV
       {% if flag?(:wasm32) %}
         @host_tracks_generations = @environment["CRYSTAL_WASI_VFS_GENERATIONS"]? == "1"
-        cache_dir = @environment["CRYSTAL_CACHE_DIR"]?
-        @excluded_cache_dir = File.expand_path(cache_dir) if cache_dir && !cache_dir.empty?
+        @host_tracks_tree = @host_tracks_generations && @environment["CRYSTAL_WASI_TREE_GENERATIONS"]? == "1"
       {% end %}
     end
 
@@ -348,11 +348,12 @@ module Crystal
 
       if warnings_count == 0 && source_record.blocked_reason.nil?
         file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
-        dir_mtimes = collect_directory_mtimes(program, source_record, expanded_entry)
+        @verified_tree_generation = tree_generation
         @kept_state = KeptState.new(
           locations: locations,
           location_count: locations.entry_count,
           program: program,
+          cold_pool: program.string_pool,
           root_node: typed_root,
           source_record: source_record,
           entry_filename: expanded_entry,
@@ -365,7 +366,6 @@ module Crystal
           working_directory: Dir.current,
           body_reads_by_filename: index_body_reads(source_record),
           file_stamp_by_filename: file_stamps,
-          dir_mtime_by_dirname: dir_mtimes,
         )
       end
 
@@ -423,6 +423,10 @@ module Crystal
           elapsed_milliseconds: elapsed_ms_since(started),
         )
       end
+
+      # The depth check and both FileEditComparison parsers share one
+      # temporary pool. The surviving AST owns the strings it uses.
+      program.string_pool = StringPool.new
 
       # Parse each modified file first so syntax and AST-depth violations
       # surface as direct line-numbered diagnostics rather than a generic refusal.
@@ -502,6 +506,8 @@ module Crystal
       error_response(expanded_entry, kept.target, "incremental_retype", started, [
         file_read_diagnostic(expanded_entry, ex),
       ])
+    ensure
+      kept.program.string_pool = kept.cold_pool
     end
 
     private def resolve_effective_target(request_target : String, profile_target : String) : String
@@ -578,7 +584,8 @@ module Crystal
       record = kept.source_record
       program = kept.program
 
-      unless directories_unchanged?(kept)
+      generation = tree_generation
+      unless generation && generation == @verified_tree_generation
         record.list_of_requires.each do |result|
           found = begin
             program.find_in_path(result.filename, result.relative_to)
@@ -590,6 +597,7 @@ module Crystal
             raise InferReuse::Refusal.new("require \"#{result.filename}\" resolves to different files")
           end
         end
+        @verified_tree_generation = generation
       end
 
       record.env_value_by_name.each do |var_name, expected_value|
@@ -628,7 +636,11 @@ module Crystal
       {% end %}
       record.list_of_program_runs.each do |run|
         {% if flag?(:without_llvm) %}
-          # The in-process ECR helper already recorded the template contents.
+          # A relative helper lookup participates in require verification.
+          # Absolute paths and the stdlib marker still need validation.
+          unless File.file?(run.filename) && program.stdlib_ecr_process_script?(run.filename)
+            raise InferReuse::Refusal.new("macro program #{run.filename} is no longer a stdlib helper")
+          end
           next if run.list_of_arguments.size == 2 && record.content_by_read_file.has_key?(run.list_of_arguments[0])
         {% end %}
         check_macro_program_run(program, run)
@@ -696,13 +708,11 @@ module Crystal
       contents
     end
 
-    private def directories_unchanged?(kept : KeptState) : Bool
-      return false if kept.dir_mtime_by_dirname.empty?
-      kept.dir_mtime_by_dirname.each do |dirname, expected_mtime|
-        directory_info = File.info?(dirname)
-        return false unless directory_info && directory_info.type.directory? && directory_info.modification_time == expected_mtime
-      end
-      true
+    # The browser stamps the preopened root on every namespace mutation,
+    # including creation outside the directory containing a resolved file.
+    # Older hosts and native filesystems always repeat the lookups.
+    private def tree_generation : Time?
+      File.info("/").modification_time if @host_tracks_tree
     end
 
     private def collect_file_stamps(
@@ -723,68 +733,22 @@ module Crystal
       stamps
     end
 
-    private def collect_directory_mtimes(
-      program : Program,
-      source_record : InferReuse::SourceRecord,
-      expanded_entry : String,
-    ) : Hash(String, Time)
-      # A native directory timestamp can be restored just like a file's.
-      # Only the reactor's monotonic VFS can skip require resolution.
-      return {} of String => Time unless @host_tracks_generations
-      roots = Set(String).new
-      roots << File.expand_path(File.dirname(expanded_entry))
-      program.crystal_path.entries.each do |entry|
-        next if entry.empty?
-        roots << File.expand_path(entry)
-      end
-      source_record.text_by_filename.each_key do |filename|
-        roots << File.expand_path(File.dirname(filename))
-      end
-      source_record.list_of_requires.each do |req|
-        if rel = req.relative_to
-          base_dir = File.directory?(rel) ? rel : File.dirname(rel)
-          expanded_base = File.expand_path(base_dir)
-          roots << expanded_base
-          if req.filename.starts_with?('.')
-            candidate = File.expand_path(req.filename, expanded_base)
-            ancestor = File.directory?(candidate) ? candidate : File.dirname(candidate)
-            roots << ancestor if File.directory?(ancestor)
-          end
-        end
-      end
-
-      mtimes = {} of String => Time
-      queue = roots.to_a
-      until queue.empty?
-        dir = queue.pop
-        next if mtimes.has_key?(dir)
-        if cache_dir = @excluded_cache_dir
-          return {} of String => Time if dir == cache_dir || dir.starts_with?("#{cache_dir}/")
-        end
-        directory_info = File.info?(dir, follow_symlinks: false)
-        return {} of String => Time unless directory_info && directory_info.type.directory?
-        mtime = directory_info.modification_time
-        return {} of String => Time if mtime == Time.unix(0)
-        mtimes[dir] = mtime
-        begin
-          Dir.each_child(dir) do |child_name|
-            child_path = File.join(dir, child_name)
-            child_info = File.info?(child_path, follow_symlinks: false)
-            return {} of String => Time if child_info && child_info.type.symlink?
-            if child_info && child_info.type.directory?
-              queue << child_path
-            end
-          end
-        rescue File::Error
-          return {} of String => Time
-        end
-      end
-      mtimes
-    end
-
+    # Keep the outermost ranges. In ascending end order, a new range
+    # covers every previous range that starts at or after its start.
+    # Both endpoints then increase, so only one candidate needs testing.
     private def index_body_reads(record : InferReuse::SourceRecord) : Hash(String, Array(BodyRead))
-      by_filename = record.list_of_def_body_reads.group_by(&.filename)
-      by_filename.each_value { |reads| reads.sort_by!(&.last_line) }
+      by_filename = {} of String => Array(BodyRead)
+      record.list_of_def_body_reads.group_by(&.filename).each do |filename, reads|
+        ranges = [] of BodyRead
+        reads.sort_by!(&.last_line).each do |read|
+          while previous = ranges.last?
+            break if previous.first_line < read.first_line
+            ranges.pop
+          end
+          ranges << read
+        end
+        by_filename[filename] = ranges
+      end
       by_filename
     end
 
@@ -801,13 +765,9 @@ module Crystal
           edit.list_of_changed_defs.each do |changed|
             first_overlap = reads.bsearch_index { |read| read.last_line >= changed.old_line }
             next unless first_overlap
-            index = first_overlap.to_u32
-            while index < reads.size
-              read = reads[index]
-              if read.first_line <= changed.old_last_line + 1
-                raise InferReuse::Refusal.new("a macro inspected method '#{read.name}'")
-              end
-              index += 1_u32
+            read = reads[first_overlap]
+            if read.first_line <= changed.old_last_line + 1
+              raise InferReuse::Refusal.new("a macro inspected method '#{read.name}'")
             end
           end
         end
@@ -1159,6 +1119,12 @@ module Crystal
       end
 
       def visit(node : Call) : Bool
+        if notifier = node.subclass_notifier
+          if notifier.is_a?(SubclassObservable)
+            notifier.remove_subclass_observer(node)
+          end
+          node.subclass_notifier = nil
+        end
         node.each_target_def do |callee|
           callee.remove_observer(node)
         end

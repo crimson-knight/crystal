@@ -32,6 +32,9 @@ module Crystal
           return yield "#{filename.inspect} is a directory"
         end
 
+        # A higher-priority helper can appear while the template and
+        # previously selected file both remain byte-for-byte identical.
+        @program.infer_reuse_record.try &.add_require(filename, relative_to, found_filenames)
         filename = found_filenames.first
       end
       filename

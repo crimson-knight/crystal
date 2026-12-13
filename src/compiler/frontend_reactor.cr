@@ -50,7 +50,7 @@ require "./crystal/frontend/frontend_reactor"
 
 {% if flag?(:without_main) %}
   fun crystal_frontend_check : Int32
-    Crystal::FrontendReactor.check_from_files
+    Crystal::FrontendReactor.check_from_files.to_i32
   end
 
   fun crystal_frontend_reset : Nil

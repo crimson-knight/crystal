@@ -23,10 +23,12 @@ module Crystal
     def self.check_from_files(
       request_path : String = REQUEST_PATH,
       response_path : String = RESPONSE_PATH,
-    ) : Int32
+    ) : UInt8
       request = FrontendCheckRequest.from_json(File.read(request_path))
       response = SESSION.check(request)
-      File.write(response_path, response.to_json)
+      # Writing Bytes avoids a per-request IO::Buffered output allocation
+      # kept alive with the closed descriptor until finalization.
+      File.write(response_path, response.to_json.to_slice)
       response.exit_code
     rescue ex : JSON::Error | IO::Error | Crystal::Error | ::ECR::Lexer::SyntaxException | OverflowError | ArgumentError
       fallback = FrontendCheckResponse.new(
@@ -37,7 +39,7 @@ module Crystal
         ],
       )
       begin
-        File.write(response_path, fallback.to_json)
+        File.write(response_path, fallback.to_json.to_slice)
       rescue IO::Error
         # Response path is unwritable; exit_code communicates failure to host.
       end
