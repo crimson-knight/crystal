@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ERRNO, MemoryFileSystem, WasiHost } from "../../samples/wasm/frontend/crystal_wasi.mjs";
+import { ERRNO, MemoryFileSystem, ProcessExit, WasiHost } from "../../samples/wasm/frontend/crystal_wasi.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const reactorWasmPath = process.env.CRYSTAL_FRONTEND_REACTOR_WASM
@@ -61,7 +61,7 @@ function getCommandModule() {
   return cachedCommandModule;
 }
 
-async function createReactorHarness() {
+async function createReactorHarness(crystalPath = bundle.crystal_path) {
   const fs = new MemoryFileSystem();
   fs.mkdirs("/cache");
   fs.loadBundle(bundle);
@@ -71,7 +71,7 @@ async function createReactorHarness() {
   const host = new WasiHost({
     args: ["crystal-frontend-reactor.wasm"],
     env: {
-      CRYSTAL_PATH: bundle.crystal_path,
+      CRYSTAL_PATH: crystalPath,
       CRYSTAL_CACHE_DIR: "/cache",
     },
     fs,
@@ -382,9 +382,102 @@ test("WASI reactor sustains 1,000 consecutive incremental edits with flat WebAss
   }
 
   const bytesAt1000 = host.memory.buffer.byteLength;
+  console.log("WASI memory at edits 100 and 1000 (bytes)", bytesAt100, bytesAt1000);
   // Linear memory across 900 sustained re-types must stay flat (at most 16 MiB drift).
   assert.ok(
     bytesAt1000 <= bytesAt100 + 16 * 1024 * 1024,
     `expected flat linear memory across 1,000 edits (at 100: ${bytesAt100}, at 1000: ${bytesAt1000})`,
   );
+});
+
+test("relative directory fallback yields to a new sibling .cr in its parent", async () => {
+  const { fs, writeText, runCheck } = await createReactorHarness();
+  const request = { entry_filename: "/app/main.cr", prelude: "empty" };
+  writeText("/app/main.cr", 'require "../shared"\nVALUE\n');
+  writeText("/shared/shared.cr", "VALUE = 1\n");
+  assert.equal(runCheck(request).exitCode, 0);
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  const child = fs.nodes.get("/shared").mtimeNs;
+  writeText("/shared.cr", ")\n");
+  assert.equal(fs.nodes.get("/shared").mtimeNs, child);
+  const warm = runCheck(request);
+  const cold = runCheck({ ...request, force_full: true });
+  assert.equal(cold.exitCode, 1);
+  assert.equal(cold.response.list_of_diagnostics.at(-1).file, "/shared.cr");
+  assert.equal(warm.exitCode, 2);
+  assert.match(warm.response.refusal_reason, /require "\.\.\/shared" resolves to different files/);
+  assert.ok(fs.deleteNode("/shared.cr"));
+  assert.equal(runCheck(request).exitCode, 0);
+  assert.equal(runCheck(request).response.mode, "unchanged");
+});
+
+test("input buffer ownership keeps generation-based checks consistent with cold parsing", async () => {
+  const { fs, runCheck } = await createReactorHarness();
+  const request = { entry_filename: "/work/owned.cr", prelude: "empty" };
+  for (const raw of [false, true]) {
+    const bytes = encoder.encode("1\n");
+    const node = fs.writeFile(request.entry_filename, raw ? bytes.buffer : bytes);
+    const stamp = node.mtimeNs;
+    assert.equal(runCheck({ ...request, force_full: true }).exitCode, 0);
+    bytes[0] = 41; // ')'
+    assert.equal(node.mtimeNs, stamp);
+    assert.equal(runCheck(request).response.mode, "unchanged");
+    assert.equal(runCheck({ ...request, force_full: true }).exitCode, 0);
+    fs.writeFile(request.entry_filename, bytes);
+    assert.ok(node.mtimeNs > stamp);
+    assert.equal(runCheck(request).exitCode, 1);
+  }
+});
+
+for (const change of ["removed", "shadowed"]) {
+  test("ECR helper lookup is checked when the helper is " + change, async () => {
+    const { fs, runCheck, writeText } = await createReactorHarness("/work/lib:/stdlib");
+    const request = { entry_filename: "/work/view.cr", list_of_defines: ["use_pcre2"] };
+    writeText(request.entry_filename, 'require "ecr"\nECR.render("/work/view.ecr")\n');
+    writeText("/work/view.ecr", "hello\n");
+    const helper = "/stdlib/ecr/process.cr";
+    const shadow = "/work/lib/ecr/process.cr";
+    const original = fs.readFileBytes(helper);
+    assert.ok(original);
+    const initial = runCheck(request);
+    assert.equal(initial.exitCode, 0, JSON.stringify(initial.response));
+    assert.equal(runCheck(request).response.mode, "unchanged");
+    if (change === "removed") assert.ok(fs.deleteNode(helper));
+    else writeText(shadow, "# different helper\n");
+    const warm = runCheck(request);
+    const cold = runCheck({ ...request, force_full: true });
+    assert.equal(cold.exitCode, 1, JSON.stringify(cold.response));
+    assert.match(cold.response.list_of_diagnostics.map(d => d.message).join("\n"),
+      change === "removed" ? /can't find.*ecr\/process/ : /run.*not supported/);
+    assert.equal(warm.exitCode, 2);
+    assert.match(warm.response.refusal_reason, /ecr\/process/);
+    if (change === "removed") fs.writeFile(helper, original);
+    else assert.ok(fs.deleteNode(shadow));
+    assert.equal(runCheck(request).exitCode, 0);
+    assert.equal(runCheck(request).response.mode, "unchanged");
+  });
+}
+
+test("a retained heap cap blocks growth until zero or an omitted field resets it", async () => {
+  const cap = 32 * 1024 * 1024;
+  const request = { entry_filename: "/work/cap.cr", prelude: "empty" };
+  const large = "#" + "a".repeat(cap + 1) + "\n1\n";
+  for (const reset of [{ memory_limit_bytes: cap }, { memory_limit_bytes: 0 }, {}]) {
+    const { host, writeText, runCheck, getStderr } = await createReactorHarness();
+    writeText(request.entry_filename, "1\n");
+    assert.equal(runCheck(request).response.mode, "cold_full");
+    assert.equal(runCheck({ ...request, memory_limit_bytes: cap }).response.mode, "unchanged");
+    assert.ok(host.memory.buffer.byteLength < cap);
+    writeText(request.entry_filename, large);
+    const grow = () => runCheck({ ...request, ...reset, force_full: true });
+    if (reset.memory_limit_bytes === cap) {
+      assert.throws(grow, error => error instanceof ProcessExit && error.code === 3);
+      assert.match(getStderr(), /out of memory: the type check needs more than the memory limit/);
+    } else {
+      const result = grow();
+      assert.equal(result.exitCode, 0, JSON.stringify(result.response));
+      assert.ok(host.memory.buffer.byteLength > cap);
+      assert.equal(runCheck(request).response.mode, "unchanged");
+    }
+  }
 });

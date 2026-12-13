@@ -96,6 +96,21 @@ test("only VFS mutations change stamped bytes, including equal-length writes", (
   assert.equal(fs.readFileText("/main.cr"), "two");
 });
 
+test("ArrayBuffer writes snapshot the source at every generation", () => {
+  const { fs } = makeWasiSyscallHarness();
+  const input = encoder.encode("one");
+  const node = fs.writeFile("/main.cr", input.buffer);
+  const original = node.mtimeNs;
+  input.fill(0);
+  assert.equal(node.mtimeNs, original);
+  assert.equal(fs.readFileText("/main.cr"), "one");
+  const next = encoder.encode("two");
+  fs.writeFile("/main.cr", next.buffer);
+  assert.ok(node.mtimeNs > original);
+  next.fill(0);
+  assert.equal(fs.readFileText("/main.cr"), "two");
+});
+
 test("syscalls preserve signed i32 pointer bits across 2 GiB and at the final 1, 4, 8 and 64 byte slots", () => {
   const { host } = makeWasiSyscallHarness();
   // Reserve virtual address space. Only the pages containing the probes are touched.
