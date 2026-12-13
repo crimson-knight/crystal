@@ -1011,3 +1011,120 @@ describe Crystal::FrontendReactor do
     end
   end
 end
+
+describe Crystal::FrontendTargetProfile do
+  describe ".checked_target" do
+    it "recognizes architecture aliases" do
+      Crystal::FrontendTargetProfile.checked_target("amd64-unknown-linux-gnu").architecture.should eq("x86_64")
+    end
+
+    context "at the boundary of supported targets" do
+      it "accepts the WASI frontend target and the smallest supported pointer width" do
+        Crystal::FrontendTargetProfile.checked_target("wasm32-unknown-wasi").pointer_bit_width.should eq(32)
+        Crystal::FrontendTargetProfile.checked_target("avr-unknown-unknown").pointer_bit_width.should eq(16)
+      end
+    end
+
+    context "just past the boundary of supported targets" do
+      it "rejects missing and unsupported triples with a named error" do
+        expect_raises(Crystal::Codegen::Target::Error, "Invalid target triple") { Crystal::FrontendTargetProfile.checked_target("") }
+        expect_raises(Crystal::Codegen::Target::Error, "unsupported target architecture: riscv64") do
+          Crystal::FrontendTargetProfile.checked_target("riscv64-unknown-linux-gnu")
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendMemoryLimit do
+  describe ".reset" do
+    it "restores the host callback after replacing a positive budget" do
+      original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+      Crystal::FrontendMemoryLimit.apply(4_294_967_295_i64)
+      active = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+      active.pointer.should_not eq(original.pointer)
+      Crystal::FrontendMemoryLimit.apply(4_294_967_294_i64)
+      Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(active.pointer)
+      Crystal::FrontendMemoryLimit.reset
+      Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+    ensure
+      Crystal::FrontendMemoryLimit.reset
+    end
+
+    context "at the boundary of an absent limit" do
+      it "leaves an uncapped callback unchanged through repeated resets" do
+        original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+        Crystal::FrontendMemoryLimit.apply(0_i64)
+        Crystal::FrontendMemoryLimit.reset
+        Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+      end
+    end
+
+    context "just past the boundary of a valid request" do
+      it "restores the callback on an invalid entry after installing a limit" do
+        original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+        response = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(memory_limit_bytes: 4_294_967_295_i64))
+        response.ok?.should be_false
+        response.list_of_diagnostics.first.message.should eq("entry_filename is required")
+        Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession::CheckedSourceRecord do
+  it "refuses a missing or conflicting second role for the same parsed file" do
+    {"1", "2", nil}.each do |value|
+      program, record = build_checked_frontend_record
+      program.requires.add("both.cr")
+      record.add_source("both.cr", "1")
+      program.begin_frontend_observation
+      record.add_file_read("both.cr", value)
+      record.complete_for?(program).should eq(value == "1")
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "discards a conflicting cold read and rechecks the modified file" do
+    with_tempfile("dual-role.cr", "dual-input.cr") do |entry, input|
+      File.write(input, "1\n")
+      File.write(entry, <<-'CRYSTAL'.sub("INPUT_FILE", input).sub("INPUT_FILE", input))
+        require "./dual-input"
+        {{ `printf ')\\n' > 'INPUT_FILE'` }}
+        {{ read_file("INPUT_FILE").size }}
+        CRYSTAL
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      session = Crystal::FrontendIncrementalSession.new
+      session.check(request).ok?.should be_true
+      session.@kept_state.should be_nil
+      retry_result = session.check(request)
+      retry_result.mode.should eq("cold_full")
+      retry_result.ok?.should be_false
+      retry_result.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+    end
+  end
+
+  it "resolves manifest commands ahead of legacy target profile output" do
+    with_tempfile("profile-app") do |dir|
+      Dir.mkdir_p(dir)
+      entry = File.join(dir, "main.cr")
+      profile = File.join(dir, "target.json")
+      manifest = File.join(dir, "shard.yml")
+      File.write(manifest, "version: 1.0.0\n")
+      File.write(profile, Crystal::FrontendTargetProfile.new("wasm32-unknown-wasi", macro_shell_answers_by_command: {"shards version #{dir}" => "1.0.0\n"}).to_json)
+      File.write(entry, <<-'CRYSTAL')
+        {% raise "live version" unless `shards version #{__DIR__}`.strip == "1.0.0" %}
+        CRYSTAL
+      session = Crystal::FrontendIncrementalSession.new
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, target_profile_path: profile, prelude: "empty")
+      session.check(request).ok?.should be_true
+      session.check(request).mode.should eq("unchanged")
+      File.write(manifest, "version: 2.0.0\n")
+      session.check(request).refused?.should be_true
+      session.check(request).list_of_diagnostics.first.message.should contain("live version")
+      File.delete(manifest)
+      session.check(request).list_of_diagnostics.first.message.should contain("cannot resolve shards version")
+    end
+  end
+end

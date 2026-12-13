@@ -83,6 +83,20 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
       clean.output.should contain(%("status":"ok"))
       clean.output.should contain(%("warnings":0))
 
+      profile_path = File.join(app_dir, "profile.json")
+      env = {"CRYSTAL_PATH" => crystal_path}
+      recorded = capture_result_within([frontend_bin, "--record-target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+      recorded.should be_success
+      File.read(profile_path).should_not contain("shards version")
+      manifest = File.join(app_dir, "lib", "sample_shard", "shard.yml")
+      File.write(manifest, "name: sample_shard\nversion: 1.4.3\n")
+      changed = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+      changed.status.exit_code.should eq(1)
+      changed.error.should contain("got 1.4.3")
+      File.write(manifest, "name: sample_shard\nversion: 1.4.2\n")
+      restored = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+      restored.should be_success
+
       # Introduce a real type error on line 8 and verify JSON diagnostic line numbers.
       File.write(controller_path, <<-CRYSTAL)
         require "ecr"

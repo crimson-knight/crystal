@@ -1375,7 +1375,7 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
-    it "keeps only the cold parser pool across new local spellings" do
+    it "retires the previous parser pool across new local spellings" do
       with_tempfile("rename.cr") do |entry|
         initial = "def answer : Int32\n  original = 42\n  original\nend\nanswer\n"
         File.write(entry, initial)
@@ -1386,17 +1386,33 @@ describe Crystal::FrontendIncrementalSession do
         pool = kept.program.string_pool
         count = pool.size.to_u32
         original = pool.get?("original".to_slice) || fail "missing original"
+        previous = kept
+        previous_spelling = "original"
         128_u8.times do |index|
           local = "local_#{index}"
           File.write(entry, "def answer : Int32\n  #{local} = 42\n  #{local}\nend\nanswer\n")
           session.check(request).mode.should eq("incremental_retype")
-          kept.program.string_pool.should be(pool)
+          active = session.@kept_state || fail "missing live program"
+          active.program.should_not be(previous.program)
+          active.cold_pool.should_not be(previous.cold_pool)
+          active.program.string_pool.should be(active.cold_pool)
+          active.cold_pool.size.to_u32.should eq(count)
+          active.cold_pool.get?(local.to_slice).should eq(local)
+          active.cold_pool.get?(previous_spelling.to_slice).should be_nil
+          previous.program.requires.empty?.should be_true
+          previous.program.infer_reuse_record.should be_nil
+          previous_spelling = local
+          previous = active
           pool.size.to_u32.should eq(count)
           pool.get?(local.to_slice).should be_nil
           pool.get?("original".to_slice).should be(original)
         end
         File.write(entry, initial)
         session.check(request).mode.should eq("incremental_retype")
+        restored = session.@kept_state || fail "missing restored program"
+        restored.cold_pool.get?("original".to_slice).should eq(original)
+        restored.cold_pool.get?(previous_spelling.to_slice).should be_nil
+        restored.cold_pool.size.to_u32.should eq(count)
         pool.size.to_u32.should eq(count)
         session.check(request).mode.should eq("unchanged")
       end
@@ -1569,10 +1585,10 @@ describe Crystal::FrontendIncrementalSession do
             refused_change.refusal_reason.should eq("excluded warning paths changed")
 
             # Default mode on all_three.cr reports only src/custom_warn (warnings_count == 1).
-            default_all = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(
-              entry_filename: all_three_entry,
-              prelude: "empty",
-            ))
+            warning_request = Crystal::FrontendCheckRequest.new(entry_filename: all_three_entry, prelude: "empty")
+            default_all = session.check(warning_request)
+            session.@kept_state.should be_nil
+            session.check(warning_request).mode.should eq("cold_full")
             default_all.ok?.should be_true
             default_all.warnings_count.should eq(1)
 
@@ -2173,5 +2189,34 @@ private def literal_snapshots(program : Crystal::Program) : Array({String, Cryst
     fail "expected a literal, got #{node.class}" unless node.is_a?(Crystal::NumberLiteral)
     location = node.location || fail "missing literal location"
     {node.value, node.kind, location.line_number, location.column_number}
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "keeps exactly the Int32 decimal edge and checks one past and eleven digits cold" do
+    with_tempfile("literal-width.cr") do |entry|
+      session = Crystal::FrontendIncrementalSession.new
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      source = "def number : Int32\n  0\nend\nnumber\n"
+      File.write(entry, source)
+      session.check(request).ok?.should be_true
+      base = session.@kept_state || fail "missing initial program"
+      File.write(entry, source.sub("  0", "  2147483647"))
+      session.check(request).mode.should eq("incremental_retype")
+      edge = session.@kept_state || fail "missing Int32 maximum"
+      edge.program.should be(base.program)
+      literal_snapshots(edge.program).each { |item| item[0].should eq("2147483647") }
+      {"2147483648", "10000000000", "false"}.each do |outside|
+        File.write(entry, source.sub("  0", "  #{outside}"))
+        result = session.check(request)
+        cold = Crystal::FrontendIncrementalSession.new.check(request)
+        result.ok?.should be_false
+        result.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+        result.list_of_diagnostics.last.message.should contain("must return Int32")
+        session.@kept_state.should be_nil
+        File.write(entry, source)
+        session.check(request).mode.should eq("cold_full")
+      end
+    end
   end
 end
