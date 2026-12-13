@@ -1,6 +1,10 @@
+require "log"
 require "../error"
 
 module Crystal::Beryl::TLS
+  # The log source for TLS (`beryl.tls`).
+  Log = ::Log.for(self)
+
   # The base of every TLS error. `alert_description` is the alert the
   # connection sends (or, for `PeerAlert`, received) when it fails.
   class Error < Crystal::Beryl::Error

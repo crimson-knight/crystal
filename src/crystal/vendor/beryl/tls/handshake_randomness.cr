@@ -24,6 +24,11 @@ module Crystal::Beryl::TLS
       Crypto::V1::P256::PrivateKey.generate
     end
 
+    # Returns a new P-384 key.
+    def generate_p384_key : Crypto::V1::P384::PrivateKey
+      Crypto::V1::P384::PrivateKey.generate
+    end
+
     # Returns a new ML-KEM-768 decapsulation key.
     def generate_mlkem768_key : Crypto::V1::MLKEM768::DecapsulationKey
       Crypto::V1::MLKEM768::DecapsulationKey.generate
@@ -58,6 +63,7 @@ module Crystal::Beryl::TLS
       case group
       when NamedGroup::X25519         then X25519Exchange.new(randomness.generate_x25519_key)
       when NamedGroup::Secp256r1      then Secp256r1Exchange.new(randomness.generate_p256_key)
+      when NamedGroup::Secp384r1      then Secp384r1Exchange.new(randomness.generate_p384_key)
       when NamedGroup::X25519MLKEM768 then X25519MLKEM768Exchange.new(randomness.generate_mlkem768_key, randomness.generate_x25519_key)
       when NamedGroup::MLKEM1024      then MLKEM1024Exchange.new(randomness.generate_mlkem1024_key)
       else
@@ -82,6 +88,24 @@ module Crystal::Beryl::TLS
         ensure
           exchange.wipe
         end
+      end
+    end
+
+    # :nodoc:
+    # Decodes an ECDHE share on *group_name*, which §4.2.8.2 requires to
+    # be an uncompressed point of *bytesize* bytes, with the block, which
+    # raises `Crypto::Error` for a point off the curve. Raises
+    # `illegal_parameter` for a share of another length or form, and for
+    # one the block refuses: off the curve, a coordinate not below p, or
+    # the point at infinity.
+    def self.decode_uncompressed_point(peer_key_exchange : Bytes, group_name : String, bytesize : Int32, & : Bytes -> K) : K forall K
+      unless peer_key_exchange.size == bytesize && peer_key_exchange.first? == 4
+        raise Error.new("a #{group_name} share that is not an uncompressed point of #{bytesize} bytes", AlertDescription::IllegalParameter)
+      end
+      begin
+        yield peer_key_exchange
+      rescue error : Crypto::Error
+        raise Error.new("a #{group_name} share off the curve: #{error.message}", AlertDescription::IllegalParameter)
       end
     end
 
@@ -290,17 +314,47 @@ module Crystal::Beryl::TLS
     end
 
     def shared_secret(peer_key_exchange : Bytes) : Bytes
-      unless peer_key_exchange.size == 65 && peer_key_exchange[0] == 4
-        raise Error.new("a secp256r1 share that is not an uncompressed point", AlertDescription::IllegalParameter)
-      end
-      peer = begin
-        Crypto::V1::P256::PublicKey.new(peer_key_exchange)
-      rescue error : Crypto::Error
-        raise Error.new("a secp256r1 share off the curve: #{error.message}", AlertDescription::IllegalParameter)
+      peer = KeyExchange.decode_uncompressed_point(peer_key_exchange, "secp256r1", 65) do |encoded|
+        Crypto::V1::P256::PublicKey.new(encoded)
       end
       @private_key.shared_secret(peer)
     end
 
+    def wipe : Nil
+      @private_key.wipe
+    end
+  end
+
+  # secp384r1 with uncompressed points (§4.2.8.2): a share is 0x04, then
+  # X and Y of 48 bytes each, 97 bytes in all. Listed last by default, so
+  # a connection uses it only when the peer has nothing better, such as a
+  # server that takes secp384r1 alone and asks for it with
+  # HelloRetryRequest.
+  class Secp384r1Exchange < KeyExchange
+    # The size of an uncompressed P-384 point.
+    SHARE_BYTESIZE = 1 + 2 * Crypto::V1::P384::Arithmetic::BYTESIZE
+
+    # Creates a secp384r1 exchange holding *private_key*.
+    def initialize(@private_key : Crypto::V1::P384::PrivateKey)
+      super(NamedGroup::Secp384r1)
+    end
+
+    # Returns the 97-byte uncompressed P-384 public key for a key_share entry.
+    def public_key_bytes : Bytes
+      @private_key.public_key.to_uncompressed
+    end
+
+    # Computes the 48-byte secp384r1 shared secret for *peer_key_exchange*, or
+    # raises `Error` with `illegal_parameter` when the peer share is not a
+    # 97-byte uncompressed point on P-384.
+    def shared_secret(peer_key_exchange : Bytes) : Bytes
+      peer = KeyExchange.decode_uncompressed_point(peer_key_exchange, "secp384r1", SHARE_BYTESIZE) do |encoded|
+        Crypto::V1::P384::PublicKey.new(encoded)
+      end
+      @private_key.shared_secret(peer)
+    end
+
+    # Overwrites the P-384 private scalar with zeros.
     def wipe : Nil
       @private_key.wipe
     end
