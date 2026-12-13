@@ -24,9 +24,10 @@ private class SignaledRun
     env = {"CRYSTAL_CACHE_DIR" => @cache_directory, "TMPDIR" => @temporary_directory, "SIGNAL_MARKER_DIRECTORY" => @work_directory}
     env["CC"] = write_stalled_linker if stalled_link
 
-    # `exec` keeps the ignored signals for the compiler.
+    # The probe starts a session before the shell can spawn anything. Both
+    # execs preserve the pid, and the shell passes ignored signals on.
     command = list_of_ignored_signals.empty? ? %(exec "$@") : %(trap "" #{list_of_ignored_signals.join(' ')}; exec "$@")
-    @process = Process.new("/bin/sh", ["-c", command, "sh", crystal, "run", *list_of_options, program_path],
+    @process = Process.new(signal_cleanup_probe, ["run", "-c", command, "sh", crystal, "run", *list_of_options, program_path],
       env: env, input: Process::Redirect::Close, output: @output, error: @output)
   end
 
@@ -35,11 +36,14 @@ private class SignaledRun
     File.write(linker, <<-SH)
       #!/bin/sh
       cc "$@" || exit $?
-      touch #{Process.quote_posix(marker_path("linked"))}
-      # Let go of the compiler's output, which then ends with the compiler.
-      exec < /dev/null > /dev/null 2>&1
+      # The compiler can delete its working directory on a signal. Wait in
+      # the fixture directory and keep stdout open so the spec drains this
+      # linker before removing the release file.
+      cd #{Process.quote_posix(@work_directory)} || exit 1
+      touch linked
       tries=0
-      while [ ! -f #{Process.quote_posix(marker_path("release"))} ] && [ $tries -lt 3000 ]; do sleep 0.1; tries=$((tries + 1)); done
+      while [ ! -f release ] && [ $tries -lt 3000 ]; do sleep 0.1; tries=$((tries + 1)); done
+      [ -f release ] && touch linker-released
       SH
     File.chmod(linker, 0o755)
     linker
@@ -60,6 +64,7 @@ private class SignaledRun
   end
 
   def signal(signal : Signal) : Nil
+    Process.pgid(@process.pid).should eq(@process.pid)
     @process.signal(signal)
   end
 
@@ -73,18 +78,19 @@ private class SignaledRun
     @status ||= @process.wait
   end
 
-  # Waits until a signal has ended the compiler, then releases the linker
-  # and returns how the compiler ended. The shell that started the linker
-  # holds the compiler's output until the linker ends, so the release comes
-  # after the compiler has ended and before its output is read to the end.
+  # Waits for the compiler to end before releasing the linker. The linker
+  # keeps stdout open, so reading to EOF must come after the release.
   def status_after_signal : Process::Status
     deadline = Time.instant + 60.seconds
     until @process.terminated? || Time.instant > deadline
       sleep 50.milliseconds
     end
     @process.terminated?.should be_true
+    File.exists?(marker_path("linker-released")).should be_false
     release
-    status
+    result = status
+    File.exists?(marker_path("linker-released")).should be_true
+    result
   end
 
   # Releases the linker and the program, stops the compiler when it still
@@ -218,6 +224,32 @@ end
 
 describe "`crystal run` sent a signal while the program runs" do
   {% unless flag?(:win32) %}
+    it "keeps a sibling in the spec's group alive when the run's group receives TERM" do
+      with_tempfile("group-term") do |work_directory|
+        sibling = Process.new("/bin/cat", input: Process::Redirect::Pipe)
+        begin
+          Process.pgid(sibling.pid).should eq(Process.pgid)
+          run = SignaledRun.new(work_directory, program_path: write_waiting_program(work_directory))
+          begin
+            run.wait_for("program-started")
+            # Only target a new group led by this child, even if isolation regresses.
+            Process.pgid(run.process.pid).should eq(run.process.pid)
+            run.process.pid.should_not eq(Process.pgid)
+            Process.signal(Signal::TERM, -run.process.pid)
+            run.wait_for("program-got-TERM")
+            run.release
+            run.status.success?.should be_true
+            sibling.terminated?.should be_false
+          ensure
+            run.stop
+          end
+        ensure
+          sibling.input.close
+          sibling.wait.success?.should be_true
+        end
+      end
+    end
+
     {Signal::TERM, Signal::HUP}.each do |signal|
       it "passes #{signal} on to the program, keeps its executable while it runs, then deletes it" do
         with_tempfile("forwarded-#{signal}") do |work_directory|
@@ -274,9 +306,9 @@ describe "`crystal run` sent a signal while the program runs" do
 end
 
 # Builds, once per spec run, a program that exercises `Crystal::SignalCleanup`
-# in a process of its own, so the spec runner's signal handlers stay as
-# they are. Its first argument picks the case; its second names a marker
-# directory.
+# in a session of its own. Its first argument picks the case. In "run" mode
+# the rest are shell arguments. In "second-signal" the next argument names
+# the marker directory.
 private def signal_cleanup_probe : String
   directory = File.join(SPEC_TEMPFILE_PATH, "signal-cleanup-probe")
   probe = File.join(directory, "probe")
@@ -287,8 +319,17 @@ private def signal_cleanup_probe : String
   File.write(source, <<-CRYSTAL)
     require "compiler/crystal/signal_cleanup"
 
+    lib LibC
+      fun setsid : PidT
+    end
+
+    # A runner can terminate the whole group of an orphaned linker.
+    raise RuntimeError.from_errno("setsid") if LibC.setsid == -1
+
     marker_directory = ARGV[1]? || "."
     case ARGV[0]
+    when "run"
+      Process.exec("/bin/sh", ARGV[1..])
     when "empty"
       Crystal::SignalCleanup.run_cleanups
       puts "returned"
@@ -371,6 +412,7 @@ describe "Crystal::SignalCleanup" do
         probe = Process.new(signal_cleanup_probe, ["second-signal", marker_directory])
         begin
           wait_for_file(File.join(marker_directory, "ready"), probe)
+          Process.pgid(probe.pid).should eq(probe.pid)
           probe.signal(Signal::INT)
           wait_for_file(File.join(marker_directory, "cleanup-started"), probe)
           probe.signal(Signal::TERM)
