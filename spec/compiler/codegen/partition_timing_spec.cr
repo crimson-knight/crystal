@@ -28,7 +28,7 @@ private def with_partition_report(code : String = "puts 42", &)
   end
 end
 
-private READ_EXPLANATION = "read times start at the split and include bitcode serialization and BLAKE3 hashing when caching is enabled"
+private READ_EXPLANATION = "read times start at the split and include bitcode serialization and BLAKE3 hashing unless the build is straight-through"
 
 private def assert_partition_report(compiler : PartitionTimingSpecCompiler) : Nil
   report = compiler.report.to_s
@@ -54,6 +54,15 @@ describe Crystal::Compiler do
     end
 
     context "at the boundary" do
+      it "reports partition hashing even with --no-cache" do
+        with_partition_report do |compiler, source, executable|
+          compiler.no_cache = true
+          compiler.straight_through?.should be_false
+          compiler.build(source, executable)
+          assert_partition_report(compiler)
+        end
+      end
+
       it "explains the optional hash at the first two-part cached build" do
         with_partition_report do |compiler, source, executable|
           compiler.build(source, executable)

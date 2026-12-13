@@ -23,7 +23,7 @@ module Crystal
 
       # Seconds from the start of the split until the partition finished
       # loading and until its object was ready. Loading includes bitcode
-      # serialization and BLAKE3 hashing when caching is enabled. A
+      # serialization and BLAKE3 hashing even with --no-cache. Only a
       # straight-through build skips both. Optimization and emission are
       # durations in seconds (zero for a step the partition skipped).
       record PartitionTiming, read_seconds : Float64, optimize_seconds : Float64,

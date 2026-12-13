@@ -2791,7 +2791,7 @@ module Crystal
         puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s, " \
              "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode, " \
              "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)\n" \
-             "   read times start at the split and include bitcode serialization and BLAKE3 hashing when caching is enabled"
+             "   read times start at the split and include bitcode serialization and BLAKE3 hashing unless the build is straight-through"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"

@@ -1006,7 +1006,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   // Validate before promotion can rename a local or change its linkage.
   // Delegate alias chains, resolver types and linkage rules to this version
   // of LLVM. Ordinary modules pay only the two list checks.
-  if ((!module.ifunc_empty() || !module.alias_empty()) && verifyModule(module))
+  const bool has_indirect_symbols = !module.ifunc_empty() || !module.alias_empty();
+  if (has_indirect_symbols && verifyModule(module))
     return nullptr;
 
   SmallPtrSet<const GlobalObject *, 16> pinned_objects;
@@ -1022,6 +1023,34 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
     // The verifier has followed casts and aliases and required a
     // definition for the linker, including in the presence of imports.
     pinned_objects.insert(ifunc.getResolverFunction());
+  }
+  // A linkonce symbol can disappear when its last local use goes away.
+  // On Mach-O, even weak aliases and ifuncs are emitted as weak references,
+  // so another object cannot rely on finding their definitions. Keep each
+  // use in the owner, including uses through constant expressions. Pinned
+  // functions are also ineligible for import into another part.
+  SmallPtrSet<const GlobalVariable *, 8> pinned_initializers;
+  SmallVector<const Value *, 8> indirect_uses;
+  for (const GlobalAlias &alias : module.aliases())
+    if (alias.hasLinkOnceLinkage() || alias.hasWeakLinkage())
+      indirect_uses.push_back(&alias);
+  for (const GlobalIFunc &ifunc : module.ifuncs())
+    if (ifunc.hasLinkOnceLinkage() || ifunc.hasWeakLinkage())
+      indirect_uses.push_back(&ifunc);
+  SmallPtrSet<const Constant *, 16> seen_expressions;
+  while (!indirect_uses.empty()) {
+    const Value *value = indirect_uses.pop_back_val();
+    for (const User *user : value->users()) {
+      if (auto *instruction = dyn_cast<Instruction>(user))
+        pinned_objects.insert(instruction->getFunction());
+      else if (auto *variable = dyn_cast<GlobalVariable>(user))
+        pinned_initializers.insert(variable);
+      else if (auto *function = dyn_cast<Function>(user))
+        pinned_objects.insert(function);
+      else if (auto *constant = dyn_cast<Constant>(user))
+        if (!isa<GlobalValue>(constant) && seen_expressions.insert(constant).second)
+          indirect_uses.push_back(constant);
+    }
   }
   auto can_move = [&](const Function &function) {
     return !function.isDeclaration() && !function.hasAvailableExternallyLinkage() &&
@@ -1185,7 +1214,8 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   for (const GlobalIFunc &ifunc : module.ifuncs())
     LLVMExtForEachGlobalIn(ifunc.getResolver(), visited, note_named_by_initializer);
   for (GlobalVariable &variable : module.globals()) {
-    if (variable.isDeclaration() || variable.hasComdat() || shared_variables.contains(&variable))
+    if (variable.isDeclaration() || variable.hasComdat() || shared_variables.contains(&variable) ||
+        pinned_initializers.contains(&variable))
       continue;
     auto entry = using_part_of_variable.find(&variable);
     if (entry != using_part_of_variable.end())
@@ -1367,7 +1397,7 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
         continue;
       if (home_of(variable) != part) {
         if (!variable->isConstant() || variable->hasAvailableExternallyLinkage() ||
-            variable->hasComdat() || variable->isThreadLocal())
+            variable->hasComdat() || variable->isThreadLocal() || pinned_initializers.contains(variable))
           continue;
         imported_constants.insert(variable);
       }
@@ -1425,6 +1455,16 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
   LinkPromoter promoter(module);
   std::vector<SmallVector<GlobalValue *, 0>> promotions_of_part(parts);
   auto promote = [&](GlobalValue &value) {
+    // Pinning indirect symbols can separate a resolver from the definitions
+    // it selects. Keep cross-part linkonce definitions alive in these
+    // modules, preserving merging and the ODR guarantee. Ordinary modules
+    // keep their existing split and linkage.
+    if (has_indirect_symbols) {
+      if (value.hasLinkOnceAnyLinkage())
+        value.setLinkage(GlobalValue::WeakAnyLinkage);
+      else if (value.hasLinkOnceODRLinkage())
+        value.setLinkage(GlobalValue::WeakODRLinkage);
+    }
     bool was_local = value.hasLocalLinkage();
     promoter.promote(value);
     if (was_local)

@@ -56,15 +56,6 @@ class LLVM::PartitionPlan
   # skips serializing and hashing the part's bitcode and returns `nil` for the
   # digest.
   #
-  # Raises `ArgumentError` when *index* is negative, and raises `Error` when the plan
-  # has been disposed or *index* is out of range.
-  def load_part(index : Int32, *, hashes : Bool = true) : {Context, Module, String?}
-    load_part(unsigned_index(index), hashes: hashes)
-  end
-
-  # Materializes a part by its native unsigned index, optionally computing
-  # its BLAKE3 digest. The caller owns the fresh context and disposes of
-  # it after using the module. The digest is `nil` when *hashes* is false.
   # Raises `Error` for a missing part or a disposed plan.
   #
   # ```

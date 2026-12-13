@@ -132,7 +132,7 @@ ensure
 end
 
 private def first_part_ir(plan : LLVM::PartitionPlan) : String
-  context, mod, _ = plan.load_part(0)
+  context, mod, _ = plan.load_part(0_u32)
   mod.to_s
 ensure
   context.try(&.dispose)
@@ -205,6 +205,77 @@ private INDIRECT_IR = <<-LLVM
   LLVM
 
 {% unless LibLLVM::IS_LT_170 %}
+  # Pinning b_resolver alone moves the two-instruction caller across the
+  # cut. Independent O3 passes can then discard the only dispatch definition.
+  private RESOLVED_CALL = <<-LLVM
+    @flag = internal global i1 true
+    @dispatch = linkonce ifunc i32 (), ptr @b_resolver
+    define i32 @a_caller() {
+      %answer = call i32 @dispatch()
+      ret i32 %answer
+    }
+    define ptr @b_resolver() {
+      %flag = load volatile i1, ptr @flag
+      %impl = select i1 %flag, ptr @z0, ptr @z1
+      ret ptr %impl
+    }
+    define i32 @z0() { ret i32 42 }
+    define i32 @z1() { ret i32 17 }
+    LLVM
+
+  private def run_indirect_objects(machine : LLVM::TargetMachine, home : LLVM::Module, other : LLVM::Module) : Nil
+    driver = File.tempfile("dispatch", ".c", &.print("extern int a_caller(void); int main(void) { return a_caller(); }"))
+    first = "#{driver.path}.0.o"
+    last = "#{driver.path}.1.o"
+    executable = "#{driver.path}.exe"
+    machine.emit_obj_to_file(home, first)
+    machine.emit_obj_to_file(other, last)
+    Process.run("cc", [driver.path, first, last, "-o", executable], error: Process::Redirect::Inherit).success?.should be_true
+    Process.run(executable).exit_code.should eq(42)
+  ensure
+    File.delete?(executable) if executable
+    File.delete?(last) if last
+    File.delete?(first) if first
+    driver.try(&.delete)
+  end
+
+  private def optimize_and_link_indirect(source : String) : {String, String}
+    LLVM.init_native_target
+    triple = LLVM.default_target_triple
+    machine = LLVM::Target.from_triple(triple).create_target_machine(triple)
+    context = LLVM::Context.new
+    mod = parse_ir_module(context, source)
+    mod.target = triple
+    mod.data_layout = machine.data_layout
+    mod.verify
+    plan = indirect_plan(mod) || fail "expected two independently optimized modules"
+    first_ctx, home, _ = plan.load_part(0_u32, hashes: false)
+    last_ctx, other, _ = plan.load_part(1_u32, hashes: false)
+    parts = {home.to_s, other.to_s}
+    {home, other}.each do |part|
+      part.verify
+      LLVM::PassBuilderOptions.new do |options|
+        LLVM.run_passes(part, "default<O3>", machine, options)
+      end
+      part.verify
+    end
+    {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android) && !flag?(:musl) && (flag?(:x86_64) || flag?(:aarch64))) %}
+      run_indirect_objects(machine, home, other)
+    {% end %}
+    transfer = other.write_bitcode_to_memory_buffer
+    home.link(LLVM::Module.parse(transfer, first_ctx))
+    home.verify
+    home.list_of_referenced_declaration_names.should be_empty
+    parts
+  ensure
+    transfer.try(&.dispose)
+    first_ctx.try(&.dispose)
+    last_ctx.try(&.dispose)
+    plan.try(&.dispose)
+    context.try(&.dispose)
+    machine.try(&.dispose)
+  end
+
   private def indirect_plan(mod : LLVM::Module) : LLVM::PartitionPlan?
     mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
       local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
@@ -217,8 +288,8 @@ private INDIRECT_IR = <<-LLVM
     mod = parse_ir_module(context, source)
     mod.verify
     plan = indirect_plan(mod) || fail "expected a split for valid indirect symbols"
-    first_ctx, first, first_hash = plan.load_part(0)
-    last_ctx, last, last_hash = plan.load_part(1)
+    first_ctx, first, first_hash = plan.load_part(0_u32)
+    last_ctx, last, last_hash = plan.load_part(1_u32)
     first.verify
     last.verify
     first_buffer = plan.part_bitcode(0)
@@ -443,6 +514,63 @@ describe LLVM::Module do
         assert_indirect_refusal("define ptr @resolve", "define available_externally ptr @resolve", "IFunc resolver must be a definition", source)
       end
 
+      it "keeps the only caller of a discardable or weak ifunc with its definition through O3" do
+        {"linkonce", "linkonce_odr", "weak", "weak_odr"}.each do |linkage|
+          home, caller = optimize_and_link_indirect(RESOLVED_CALL.sub("linkonce", linkage))
+          home.should contain("@dispatch = #{linkage} ifunc")
+          home.should contain("define i32 @a_caller()")
+          home.should contain("define ptr @b_resolver()")
+          caller.should_not contain("@dispatch")
+          caller.should contain("define i32 @z0(")
+          caller.should contain("define i32 @z1(")
+        end
+      end
+
+      it "keeps a discardable or weak alias with its caller through O3" do
+        {"linkonce", "linkonce_odr", "weak", "weak_odr"}.each do |linkage|
+          home, other = optimize_and_link_indirect(<<-LLVM)
+            @dispatch = #{linkage} alias i32 (), ptr @b_target
+            define i32 @a_caller() {
+              %answer = call i32 @dispatch()
+              ret i32 %answer
+            }
+            define i32 @b_target() { ret i32 42 }
+            define i32 @z1() { ret i32 17 }
+            LLVM
+          home.should contain("@dispatch = #{linkage} alias")
+          home.should contain("define i32 @a_caller()")
+          other.should_not contain("@dispatch")
+          other.should contain("define i32 @z1(")
+        end
+      end
+
+      it "keeps a weak indirect address in its owner without importing its initializer" do
+        source = RESOLVED_CALL.sub("define i32 @a_caller", "@slot = constant ptr @dispatch\ndefine i32 @a_caller")
+        source = source.sub("%answer = call i32 @dispatch()", "%fn = load volatile ptr, ptr @slot\n  %answer = call i32 %fn()")
+        home, other = optimize_and_link_indirect(source)
+        home.should contain("@slot = constant ptr @dispatch")
+        other.should contain("define i32 @a_caller()")
+        other.should contain("@slot = external constant ptr")
+        other.should_not contain("@dispatch")
+      end
+
+      it "emits both discardable implementations when only a remote resolver takes their addresses" do
+        source = RESOLVED_CALL.sub("define i32 @z0", "define linkonce i32 @z0")
+        source = source.sub("define i32 @z1", "define linkonce_odr i32 @z1")
+        home, other = optimize_and_link_indirect(source)
+        home.should contain("declare i32 @z0()")
+        home.should contain("declare i32 @z1()")
+        other.should contain("define weak i32 @z0(")
+        other.should contain("define weak_odr i32 @z1(")
+      end
+
+      it "leaves a strong ifunc callable from the other object after independent O3" do
+        home, other = optimize_and_link_indirect(RESOLVED_CALL.sub("linkonce ifunc", "ifunc"))
+        home.should contain("@dispatch = ifunc")
+        other.should contain("define i32 @a_caller()")
+        other.should contain("declare i32 @dispatch()")
+      end
+
       it "refuses invalid ifunc linkage before promotion" do
         assert_indirect_refusal("hidden ifunc", "available_externally ifunc", "IFunc should have")
       end
@@ -500,7 +628,7 @@ describe LLVM::Module do
         first.should contain("@addresses = global")
         first.should contain("ptrtoint (ptr @aaa_root to i64)")
         first.should contain("ptrtoint (ptr @data to i64)")
-        direct_context, direct_mod, digest = plan.load_part(1)
+        direct_context, direct_mod, digest = plan.load_part(1_u32)
         bitcode = plan.part_bitcode(1)
         parsed_context = LLVM::Context.new
         second = direct_mod.to_s
@@ -530,7 +658,7 @@ describe LLVM::Module do
         begin
           populated_ctx.struct([populated_ctx.int64], "struct.SharedBox")
 
-          2.times do |index|
+          {0_u32, 1_u32}.each do |index|
             direct_ctx, direct_mod, direct_hash = plan.load_part(index)
             parsed_ctx = LLVM::Context.new
             bitcode = plan.part_bitcode(index)

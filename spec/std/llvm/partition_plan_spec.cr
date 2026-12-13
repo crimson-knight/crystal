@@ -34,7 +34,7 @@ describe LLVM::PartitionPlan do
         with_two_part_plan do |plan|
           size = plan.bitcode_bytesize
           size.should be_a(UInt64)
-          context, mod, _ = plan.load_part(1)
+          context, mod, _ = plan.load_part(1_u32)
           begin
             plan.bitcode_bytesize.should eq(size)
             plan.dispose
@@ -107,7 +107,7 @@ describe LLVM::PartitionPlan do
   describe "#load_part" do
     it "returns the requested root without a digest when hashing is off" do
       with_two_part_plan do |plan|
-        context, mod, digest = plan.load_part(0, hashes: false)
+        context, mod, digest = plan.load_part(0_u32, hashes: false)
         begin
           mod.to_s.should contain("define void @aaa_root(")
           digest.should be_nil
@@ -148,16 +148,12 @@ describe LLVM::PartitionPlan do
     context "just past the boundary" do
       it "rejects invalid indices and a disposed plan even without hashing" do
         with_two_part_plan do |plan|
-          expect_raises(ArgumentError, "release partition index cannot be negative: -1") { plan.load_part(-1) }
-          expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2) }
-          expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2, hashes: false) }
-          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2147483647: no such release partition") { plan.load_part(Int32::MAX) }
+          expect_raises(LLVM::PartitionPlan::Error, "BUG: failed to read release partition 2: no such release partition") { plan.load_part(2_u32, hashes: false) }
           expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2: no such release partition") { plan.load_part(2_u32) }
           expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 4294967295: no such release partition") { plan.load_part(UInt32::MAX) }
           plan.dispose
           expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0_u32) }
-          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0) }
-          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0, hashes: false) }
+          expect_raises(LLVM::PartitionPlan::Error, "BUG: release partition plan was disposed") { plan.load_part(0_u32, hashes: false) }
         end
       end
     end

@@ -327,6 +327,17 @@ describe Crystal::Compiler::CompilationUnit do
     end
 
     context "at the boundary" do
+      it "still writes and hashes both parts with --no-cache" do
+        with_partition_unit do |unit|
+          unit.compiler.no_cache = true
+          unit.compiler.straight_through?.should be_false
+          unit.compile
+          unit.writes.should eq(StaticArray[1_u8, 1_u8])
+          unit.hashes.should eq(StaticArray[1_u8, 1_u8])
+          unit.assert_timing_order
+        end
+      end
+
       it "reports the cached read after serialization and hashing and completion after the object and record exist" do
         with_partition_unit do |unit|
           unit.before_prepare = ->(_index : UInt32, _mod : LLVM::Module) {
