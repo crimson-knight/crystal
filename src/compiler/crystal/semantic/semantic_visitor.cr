@@ -110,6 +110,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     if (compiler = @program.compiler) && compiler.incremental?
       parse_cache = compiler.parse_cache
       content = @program.read_source(filename)
+      if @program.frontend_check? && !content.valid_encoding?
+        node.raise "while requiring \"#{node.string}\"", SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       @program.infer_reuse_record.try &.add_source(filename, content)
       content_hash = Crystal::Digest::MD5.hexdigest(content)
 
@@ -148,6 +151,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     else
       # Original code path (no incremental compilation)
       content = @program.read_source(filename)
+      if @program.frontend_check? && !content.valid_encoding?
+        node.raise "while requiring \"#{node.string}\"", SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       @program.infer_reuse_record.try &.add_source(filename, content)
       parser = @program.new_parser(content)
       parser.filename = filename

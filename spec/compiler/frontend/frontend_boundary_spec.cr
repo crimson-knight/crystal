@@ -1157,3 +1157,89 @@ describe Crystal::FrontendIncrementalSession do
     end
   end
 end
+
+describe Crystal::FrontendIncrementalSession do
+  it "rejects malformed bytes in cold and warm entry and required sources and recovers" do
+    with_tempfile("utf-main.cr", "utf-dep.cr") do |entry, dependency|
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      {entry, dependency}.each do |file|
+        session = Crystal::FrontendIncrementalSession.new
+        valid_entry = "require \"./utf-dep\"\n"
+        File.write(entry, valid_entry)
+        File.write(dependency, "1\n")
+        2_u8.times do
+          File.write(file, Bytes[0xff_u8])
+          error = session.check(request)
+          error.exit_code.should eq(1_u8)
+          error.list_of_diagnostics.last.file.should eq(file)
+          error.list_of_diagnostics.last.message.should eq("malformed UTF-8 source")
+          session.@kept_state.should be_nil
+          File.write(file, file == entry ? valid_entry : "1\n")
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+  end
+
+  it "keeps the parent call and helper expansion filenames in their own frames" do
+    with_tempfile("origin.cr", "nested_helper.cr") do |entry, helper|
+      File.write(entry, %({{ run("./nested_helper") }}\n))
+      File.write(helper, <<-'CRYSTAL')
+        macro outer
+          inner
+        end
+        macro inner
+          missing_from_generated_helper
+        end
+        outer
+        CRYSTAL
+      result = check_frontend_snippet(entry, File.read(entry))
+      result.exit_code.should eq(1_u8)
+      frames = result.list_of_diagnostics
+      frames.first.file.should eq(entry)
+      frames.last.message.should contain("missing_from_generated_helper")
+      frames.last.file.should eq(helper)
+      frames.each { |frame| frame.file.in?(entry, helper).should be_true }
+      frames.count { |frame| frame.file == helper }.should be >= 2
+    end
+  end
+end
+
+describe Crystal::MacroInterpreter do
+  it "reads a quoted top-level key in flow and block mappings" do
+    check_shard_version(%("version": "2.1.0"\n)).ok?.should be_true
+    check_shard_version(%({dependencies: {dep: {version: 9}}, 'version': 2.1.0})).ok?.should be_true
+  end
+
+  it "rejects duplicate keys, malformed mappings and missing version fields" do
+    duplicate = check_shard_version(%(version: 2.1.0\n"version": 3.0.0\n))
+    duplicate.ok?.should be_false
+    duplicate.list_of_diagnostics.last.message.should contain("duplicate shard.yml key: version")
+    broken = check_shard_version("version: 2.1.0\nother: [\n")
+    broken.ok?.should be_false
+    broken.list_of_diagnostics.last.message.should contain("invalid shard.yml")
+    absent = check_shard_version("dependencies:\n  dep:\n    version: 2.1.0\n")
+    absent.ok?.should be_false
+    absent.list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+  end
+
+  it "starts the ancestor search only from an existing directory" do
+    with_tempfile("version-root") do |root|
+      Dir.mkdir_p(root)
+      File.write(File.join(root, "shard.yml"), "version: 2.1.0\n")
+      entry = File.join(root, "main.cr")
+      source = <<-'CRYSTAL'
+        {{ `shards version "#{__DIR__}/child"`.strip.stringify }}
+        CRYSTAL
+      missing = check_frontend_snippet(entry, source)
+      missing.ok?.should be_false
+      missing.list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+      Dir.mkdir_p(File.join(root, "child"))
+      check_frontend_snippet(entry, source).ok?.should be_true
+      Dir.delete(File.join(root, "child"))
+      File.write(File.join(root, "child"), "1")
+      check_frontend_snippet(entry, source).ok?.should be_false
+    end
+  end
+end

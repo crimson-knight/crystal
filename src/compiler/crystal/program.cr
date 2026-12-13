@@ -100,6 +100,9 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Directories that must still exist before a manifest search can start.
+    getter list_of_manifest_directories = Set(String).new
+
     # Charges each observed input independently of evidence registration.
     # :nodoc:
     getter frontend_observations = 0_u64

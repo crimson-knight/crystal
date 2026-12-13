@@ -36,7 +36,7 @@ module Crystal
       # kept alive with the closed descriptor until finalization.
       File.write(response_path, response.to_json.to_slice)
       response.exit_code
-    rescue ex : JSON::Error | IO::Error | Crystal::Error | ::ECR::Lexer::SyntaxException | OverflowError | ArgumentError
+    rescue ex : JSON::Error | IO::Error | Crystal::Error | ::ECR::Lexer::SyntaxException | OverflowError | ArgumentError | InvalidByteSequenceError
       SESSION.reset
       fallback = FrontendCheckResponse.new(
         status: "error",

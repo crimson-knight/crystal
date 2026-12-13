@@ -273,6 +273,7 @@ module Crystal
       source_record : CheckedSourceRecord,
       inventory : Array(UInt32),
       stamp_count : UInt32,
+      directory_count : UInt32,
       entry_filename : String,
       target : String,
       profile_target : String,
@@ -390,6 +391,7 @@ module Crystal
     # last reader has converted diagnostics to plain values.
     private def retire_program(program : Program) : Nil
       program.infer_reuse_record = nil
+      program.list_of_manifest_directories.clear
       program.release_after_codegen
     end
 
@@ -430,6 +432,9 @@ module Crystal
       resolved_target = resolve_effective_target(request.target, profile_target)
 
       source_code = File.read(expanded_entry)
+      unless source_code.valid_encoding?
+        raise SyntaxException.new("malformed UTF-8 source", 1, 1, expanded_entry)
+      end
       progress_tracker = ProgressTracker.new
       program = Program.new
       program.frontend_check = true
@@ -499,6 +504,7 @@ module Crystal
           source_record: source_record,
           inventory: source_record.inventory,
           stamp_count: file_stamps.size.to_u32,
+          directory_count: program.list_of_manifest_directories.size.to_u32,
           entry_filename: expanded_entry,
           target: program.codegen_target.to_s,
           profile_target: profile_target,
@@ -526,7 +532,7 @@ module Crystal
       diagnostics = program ? direct_read_errors(program, expanded_entry, entry_ast) : [] of FrontendDiagnostic
       diagnostics.concat(diagnostics_from_code_error(ex))
       error_response(expanded_entry, request.target, mode, started, diagnostics)
-    rescue ex : Crystal::Error | JSON::ParseException | IO::Error
+    rescue ex : Crystal::Error | JSON::ParseException | IO::Error | InvalidByteSequenceError
       @kept_state = nil
       if program
         diagnostics = direct_read_errors(program, expanded_entry, entry_ast)
@@ -616,7 +622,7 @@ module Crystal
       VirtualFile.current_program_files = program.virtual_files
 
       record = kept.source_record
-      unless record.complete_for?(program) && kept.inventory == record.inventory && kept.stamp_count == kept.file_stamp_by_filename.size
+      unless record.complete_for?(program) && kept.inventory == record.inventory && kept.stamp_count == kept.file_stamp_by_filename.size && kept.directory_count == program.list_of_manifest_directories.size
         raise InferReuse::Refusal.new("incomplete frontend evidence")
       end
       @warm_requests += 1_u8
@@ -659,6 +665,9 @@ module Crystal
       # Parse each modified file first so syntax and AST-depth violations
       # surface as direct line-numbered diagnostics rather than a generic refusal.
       list_of_modified_files.each do |(filename, _old_text, new_text)|
+        unless new_text.valid_encoding?
+          return run_full_check(expanded_entry, request, started, "incremental_retype")
+        end
         parser = program.new_parser(new_text)
         parser.filename = filename
         parsed = parser.parse
@@ -733,7 +742,7 @@ module Crystal
         elapsed_milliseconds: elapsed_ms_since(started),
         refusal_reason: ex.message || "incremental re-typing refused",
       )
-    rescue Crystal::Error | IO::Error
+    rescue Crystal::Error | IO::Error | InvalidByteSequenceError
       run_full_check(expanded_entry, request, started, "incremental_retype")
     ensure
       published = @kept_state
@@ -832,6 +841,12 @@ module Crystal
           end
         end
         @verified_tree_generation = generation
+      end
+
+      program.list_of_manifest_directories.each do |directory|
+        unless Dir.exists?(directory)
+          raise InferReuse::Refusal.new("manifest directory #{directory} disappeared")
+        end
       end
 
       record.env_value_by_name.each do |var_name, expected_value|

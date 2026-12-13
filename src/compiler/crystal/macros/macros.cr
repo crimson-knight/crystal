@@ -192,14 +192,11 @@ class Crystal::Program
         # The selected program and all recursive runs must come from
         # this check. An ordinary compiler may own the shared cache path.
         private_file = File.tempfile("frontend-helper", nil)
-        {% if Crystal.has_constant?("FrontendLocationTable") %}
-          checking_fiber = Fiber.current
-          active_table = checking_fiber.frontend_location_table
-        {% end %}
+        # Cold helpers share the current check's location arena. Their
+        # CodeError frames can contain virtual expansion locations that
+        # must resolve in that same arena until serialization is complete.
+        # A replay has an independent arena at its outer boundary.
         begin
-          {% if Crystal.has_constant?("FrontendLocationTable") %}
-            checking_fiber.frontend_location_table = FrontendLocationTable.new
-          {% end %}
           private_file.close
           source = Compiler::Source.new(filename, File.read(filename))
           host_compiler.compile_configure_program(source, private_file.path) do |child|
@@ -208,9 +205,6 @@ class Crystal::Program
           VirtualFile.current_program_files = @program.virtual_files
           return execute_macro_helper(private_file.path, args)
         ensure
-          {% if Crystal.has_constant?("FrontendLocationTable") %}
-            checking_fiber.frontend_location_table = active_table
-          {% end %}
           File.delete?(private_file.path)
           @host_compiler = nil
           VirtualFile.current_program_files = @program.virtual_files

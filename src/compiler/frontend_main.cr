@@ -65,18 +65,8 @@ Log.setup_from_env(default_level: :warn, default_sources: "crystal.*")
 
 module Crystal
   module FrontendMain
-    # C-4 fix (docs_c4_implementation_notes.md §Completeness): maximum AST
-    # nesting depth accepted by the frontend. The parser's call-depth guard
-    # (Parser::MAX_PARSE_RECURSION) bounds recursion that traps DURING parse,
-    # but constructs that parse ITERATIVELY into a deep LEFT-NESTED AST
-    # (`a && b && c…`, `a.b.c…`, `a[0][0]…`, `a rescue b rescue c…`,
-    # `Int32****…`) complete parsing and would then trap later, in
-    # normalize/semantic, while a recursive visitor walks the deep spine
-    # (observed browser/wasmtime@1MB trap floor ≈ 500–1000 levels). This cap
-    # sits far below that floor and is checked with an ITERATIVE walk (below)
-    # right after parse, so such input degrades to a clean SyntaxException
-    # instead of an uncatchable VM call-stack trap. Frontend-only: this file is
-    # never compiled into the native compiler, so native builds are unaffected.
+    # After parsing, a bounded recursive visitor rejects depths above 128
+    # before normalization and semantic visitors walk the source.
     MAX_AST_DEPTH = FrontendAstDepth::MAX_AST_DEPTH
 
     # Validates that *root* does not exceed `MAX_AST_DEPTH` levels, raising
@@ -96,7 +86,7 @@ module Crystal
       defines = [] of String
       filenames = [] of String
       profile_path = nil
-      memory_limit : Int64? = nil
+      memory_limit = 0_u32
       record_profile_path = nil
       excluded_warning_paths = [] of String
 
@@ -120,7 +110,7 @@ module Crystal
             STDERR.puts "Error: #{limit_error}"
             exit 1
           end
-          memory_limit = parsed_limit
+          memory_limit = parsed_limit.to_u32
         end
         opts.on("--stats", "Print elapsed time of each phase") { stats = true }
         opts.on("--version", "Show version") do
@@ -149,7 +139,7 @@ module Crystal
       end
       source_code = File.read(filename)
 
-      memory_limit.try { |bytes| FrontendMemoryLimit.apply(bytes) }
+      FrontendMemoryLimit.apply(memory_limit.to_i64) unless memory_limit.zero?
 
       profile = profile_path.try { |path| FrontendTargetProfile.load(path) }
       target ||= profile.try(&.target)
@@ -195,6 +185,9 @@ module Crystal
       record_profile_path : String? = nil,
       excluded_warning_paths : Array(String) = [] of String,
     ) : Nil
+      unless source_code.valid_encoding?
+        raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       progress_tracker = ProgressTracker.new
       progress_tracker.stats = stats
 

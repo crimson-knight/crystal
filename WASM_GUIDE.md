@@ -591,6 +591,15 @@ also advances the root directory generation so the reactor rechecks
 require paths and macro helper selection. Hosts that omit the tree
 generation capability repeat those lookups on every check.
 
+Earlier LLVM-free frontends relied on external helpers or recorded shell
+answers. The frontend now processes the standard ECR helper in process and
+checks the live template and helper selection. Other external macro programs
+need a native compiler. For a supported `shards version [DIR]` command, the
+starting directory must exist. The frontend reads the closest `shard.yml`
+as a YAML mapping and checks duplicate keys. A manifest answer takes
+precedence over old profile data. New profiles record platform answers
+and leave manifest selection to the project.
+
 For a long-lived browser session call `reactor.check()` on the object
 returned by `WasiHost.instantiateReactor` after writing
 `/cache/request.json`. Read `/cache/response.json` after it returns 0, 1 or 2.

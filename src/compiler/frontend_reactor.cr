@@ -49,12 +49,12 @@ require "./crystal/frontend/ast_depth"
 require "./crystal/frontend/frontend_reactor"
 
 {% if flag?(:without_main) %}
-  fun crystal_frontend_check : Int32
-    Crystal::FrontendReactor.check_from_files.to_i32
+  fun crystal_frontend_check : UInt32
+    Crystal::FrontendReactor.check_from_files.to_u32
   end
 
-  # The host can finish a warm check in one call, or rewind to its
-  # initialized image before cold work. 0..2 are completed responses.
+  # The host can finish a warm check in one call, or start with a fresh
+  # instance before cold work. 0..2 are completed responses.
   # 3 requests a cold pass. 4 + n confirms n retyped definitions.
   fun crystal_frontend_try_warm : UInt64
     Crystal::FrontendReactor.check_from_files(pause_before_full: true).to_u64
@@ -67,10 +67,11 @@ rescue request : Crystal::FrontendIncrementalSession::ColdPassRequired
   end
 
   # Finishes semantic confirmation using the same request in a fresh heap.
-  fun crystal_frontend_confirm(count : UInt32) : Int32
-    Crystal::FrontendReactor.check_from_files(confirming: count).to_i32
+  fun crystal_frontend_confirm(count : UInt32) : UInt32
+    Crystal::FrontendReactor.check_from_files(confirming: count).to_u32
   end
 
+  # Discards the typed program and cap. The next check starts cold.
   fun crystal_frontend_reset : Nil
     Crystal::FrontendReactor.reset_session
   end

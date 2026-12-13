@@ -1,6 +1,7 @@
 require "../semantic/ast"
 require "./macros"
 require "semantic_version"
+require "crystal/mica/yaml"
 
 module Crystal
   class MacroInterpreter
@@ -261,8 +262,14 @@ module Crystal
       # A project version is a live filesystem input, including when an
       # older target profile contains a recorded answer for this spelling.
       if @program.frontend_check? && (directory = shards_version_directory(cmd))
-        if version = resolve_shards_version_from_manifest(directory)
-          return @last = MacroId.new(version)
+        begin
+          if version = resolve_shards_version_from_manifest(directory)
+            return @last = MacroId.new(version)
+          end
+        rescue ex : ::Crystal::Mica::Error
+          node.raise "invalid shard.yml: #{ex.message}"
+        rescue ex : Crystal::Error
+          node.raise ex.message.to_s
         end
         node.raise "cannot resolve shards version from shard.yml in #{directory}"
       end
@@ -296,6 +303,10 @@ module Crystal
 
     private def resolve_shards_version_from_manifest(raw_dir : String) : String?
       current_dir = File.expand_path(raw_dir)
+      return nil unless Dir.exists?(current_dir)
+      if @program.infer_reuse_record
+        @program.list_of_manifest_directories.add(current_dir)
+      end
       loop do
         manifest_path = File.join(current_dir, "shard.yml")
         @program.begin_frontend_observation
@@ -336,24 +347,31 @@ module Crystal
     end
 
     private def parse_top_level_shard_version(manifest_content : String) : String?
-      manifest_content.each_line do |line|
-        next unless line.starts_with?("version:")
-
-        raw_value = line.byte_slice("version:".bytesize).strip
-        next if raw_value.empty?
-
-        value = if raw_value.starts_with?('"')
-                  closing = raw_value.index('"', 1)
-                  closing ? raw_value[1...closing] : nil
-                elsif raw_value.starts_with?('\'')
-                  closing = raw_value.index('\'', 1)
-                  closing ? raw_value[1...closing] : nil
-                else
-                  raw_value.split(/[ \t#]/, 2).first
-                end
-        return value if value && !value.empty?
+      # Mica decodes quoted and flow keys with the vendored, bounded
+      # scanner. Consume the entire mapping so a later duplicate or syntax
+      # error cannot be hidden by an earlier version.
+      parser = ::Crystal::Mica::YAML::PullParser.new(manifest_content,
+        limits: ::Crystal::Mica::YAML::ParseLimits::CONFIG_FILE, timeout: nil)
+      return nil unless parser.read_next.document_start?
+      return nil unless parser.read_next.mapping_start?
+      keys = Set(String).new
+      version = nil
+      parser.read_next
+      until parser.kind.mapping_end?
+        raise Crystal::Error.new("invalid shard.yml: expected a scalar key") unless parser.kind.scalar?
+        key = parser.value
+        raise Crystal::Error.new("duplicate shard.yml key: #{key}") unless keys.add?(key)
+        parser.read_next
+        if key == "version"
+          raise Crystal::Error.new("invalid shard.yml: expected a scalar version") unless parser.kind.scalar?
+          version = parser.value
+        end
+        parser.skip
       end
-      nil
+      unless parser.read_next.document_end? && parser.read_next.stream_end?
+        raise Crystal::Error.new("invalid shard.yml: expected one mapping")
+      end
+      version unless version.try(&.empty?)
     end
 
     {% if flag?(:wasm32) %}
@@ -448,7 +466,12 @@ module Crystal
       end
 
       @program.begin_frontend_observation
-      result = @program.macro_run(filename, run_args)
+      result = begin
+        @program.macro_run(filename, run_args)
+      rescue ex : CodeError
+        raise ex unless @program.frontend_check?
+        node.raise "error executing macro 'run' for #{filename}", ex
+      end
       @program.infer_reuse_record.try &.add_program_run(filename, run_args, result.status.success? ? result.stdout : nil)
       @program.record_macro_program_run(filename, run_args)
       if result.status.success?
