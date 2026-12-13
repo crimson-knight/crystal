@@ -110,7 +110,10 @@ class Crystal::Program
     end
   {% else %}
     def macro_run(filename, args)
-      compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
+      compiled_macro_run = @compiled_macros_cache[filename]?
+      unless compiled_macro_run && File.file?(compiled_macro_run.execution_filename)
+        @compiled_macros_cache[filename] = compiled_macro_run = macro_compile(filename, for_execution: true)
+      end
       # Compiling the macro program made its own virtual files the current ones.
       VirtualFile.current_program_files = @program.virtual_files
       compiled_file = compiled_macro_run.execution_filename
@@ -157,31 +160,10 @@ class Crystal::Program
   # Reuse requires matching host settings, compiler, sources, macro inputs
   # and executable bytes. Explicit seed writes always rebuild the generator
   # and refresh its installation metadata.
-  def macro_compile(filename : String) : CompiledMacroRun
+  def macro_compile(filename : String, *, for_execution : Bool = false) : CompiledMacroRun
     time = Time.instant
-
-    # Serialize publication of the executable and its two metadata files.
-    # Release the lock before running the tool, which may launch other builds.
     program_dir = CacheDir.instance.directory_for(filename)
-    File.open(File.join(program_dir, "macro_run.lock"), "w") do |lock|
-      lock.flock_exclusive { compile_macro_under_lock(filename, program_dir, time) }
-    end
-  end
-
-  # Each published digest has its own link. A subsequent compile detaches
-  # the shared name before linking, so even a caller paused between two
-  # runs keeps executing the exact inode its manifest describes.
-  private def execution_filename(executable : String, digest : String) : String
-    path = "#{executable}-#{digest.sub(":", "-")}"
-    if File.file?(path)
-      return path if IncrementalCache.hash_file(path) == digest
-      File.delete(path)
-    end
-    File.link(executable, path)
-    path
-  end
-
-  private def compile_macro_under_lock(filename : String, program_dir : String, time : Time::Instant) : CompiledMacroRun
+    lock_path = File.join(program_dir, "macro_run.lock")
     executable_path = File.join(program_dir, "macro_run")
     recorded_requires_path = File.join(program_dir, "recorded_requires")
     requires_path = File.join(program_dir, "requires")
@@ -196,8 +178,13 @@ class Crystal::Program
     # Writing a seed also produces the compiler identity and source digest
     # files. Even a valid local executable can lack both of them.
     unless writing_macro_run_seed?
-      if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
-        return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, execution_filename(executable_path, manifest.executable_hash))
+      File.open(lock_path, "w") do |lock|
+        lock.flock_exclusive do
+          if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+            path = for_execution ? execution_filename(executable_path, manifest.executable_hash) : executable_path
+            return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, path)
+          end
+        end
       end
 
       if seed = seeded_macro_run(filename)
@@ -208,15 +195,10 @@ class Crystal::Program
 
     source = File.read(filename)
     host = host_compiler
-    File.delete?(executable_path)
-    result = host.compile Compiler::Source.new(filename, source), executable_path
-
-    # Write the new files from which 'filename' depends into the cache dir
-    # (here we store how to obtain these files, because a require might use
-    # '/*' or '/**' and we need to recompile if a file is added or removed)
-    File.open(recorded_requires_path, "w") do |file|
-      result.program.recorded_requires.to_json(file)
-    end
+    # A nested run can share the flattened cache path. Compile outside the
+    # publication lock into a private file so it can publish independently.
+    staged = "#{executable_path}.#{Process.pid}.#{Random::Secure.hex(12)}"
+    result = host.compile Compiler::Source.new(filename, source), staged
 
     # Together with their timestamp and the content hash of the text the
     # compilation read (this is the list of all effective files that were
@@ -235,28 +217,48 @@ class Crystal::Program
 
     inputs = result.program.macro_program_inputs || raise Error.new("Missing macro compiler observations")
     inputs.record_compilation(host, result.program)
-    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(executable_path),
+    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(staged),
       Dir.current, host.build_shape_identity, generator_compiler_identity, host.flags.dup)
-    File.open(requires_path, "w") do |file|
-      manifest.to_json(file)
-    end
+    File.open(lock_path, "w") do |lock|
+      lock.flock_exclusive do
+        File.rename(staged, executable_path)
+        File.open(recorded_requires_path, "w") do |file|
+          result.program.recorded_requires.to_json(file)
+        end
+        File.open(requires_path, "w") do |file|
+          manifest.to_json(file)
+        end
 
-    # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
-    # seed (see `#seeded_macro_run`): record the compiler that built the
-    # program and the content of every file it was built from.
-    if writing_macro_run_seed?
-      if identity = macro_run_compiler_identity
-        File.write(File.join(program_dir, MACRO_RUN_SEED_COMPILER_FILE), identity)
-      end
-      source_digests = result.program.requires.map do |required_file|
-        SourceDigest.new(required_file, Crystal::Digest::MD5.hexdigest(File.read(required_file)))
-      end
-      File.open(File.join(program_dir, MACRO_RUN_SEED_SOURCES_FILE), "w") do |file|
-        source_digests.to_json(file)
+        # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
+        # seed (see `#seeded_macro_run`): record the compiler that built the
+        # program and the content of every file it was built from.
+        if writing_macro_run_seed?
+          if identity = macro_run_compiler_identity
+            File.write(File.join(program_dir, MACRO_RUN_SEED_COMPILER_FILE), identity)
+          end
+          source_digests = result.program.requires.map do |required_file|
+            SourceDigest.new(required_file, Crystal::Digest::MD5.hexdigest(File.read(required_file)))
+          end
+          File.open(File.join(program_dir, MACRO_RUN_SEED_SOURCES_FILE), "w") do |file|
+            source_digests.to_json(file)
+          end
+        end
+
+        path = for_execution ? execution_filename(executable_path, manifest.executable_hash) : executable_path
+        CompiledMacroRun.new(executable_path, time.elapsed, false, manifest, path)
       end
     end
+  ensure
+    File.delete?(staged) if staged
+  end
 
-    CompiledMacroRun.new(executable_path, time.elapsed, false, manifest, execution_filename(executable_path, manifest.executable_hash))
+  # Pins the published inode until this program finishes its semantic pass.
+  # Other callers own distinct links, even when their digests match.
+  private def execution_filename(executable : String, digest : String) : String
+    path = "#{executable}-#{digest.sub(":", "-")}-#{Random::Secure.hex(12)}"
+    File.link(executable, path)
+    tempfiles << path
+    path
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -420,9 +422,8 @@ class Crystal::Program
       # directory will be the oldest).
       host_compiler.cleanup = false
 
-      # Macro run programs are compiled only when a source changed
-      # (`#reusable_previous_compilation`), which compares the content
-      # hash of the text each compilation read.
+      # Reuse compares the host settings, compiler and executable identity,
+      # resolved sources and macro observations. A seed write always rebuilds.
       host_compiler.records_source_digests = true
 
       # No need to generate debug info for macro run programs

@@ -58,6 +58,7 @@ module Crystal
     getter macro_file_checks : Hash(String, Bool)
     getter list_of_glob_requires : Array(Program::GlobRequire)
     getter list_of_requires : Array(Program::RecordedRequire)
+    getter list_of_generator_queries : Array(Program::RecordedRequire)
     getter source_filenames_by_program : Hash(String, Array(String))
 
     # Copies a host compiler's observations before it compiles another tool.
@@ -66,6 +67,7 @@ module Crystal
       @macro_file_checks = host.macro_file_checks.dup
       @list_of_glob_requires = program.list_of_glob_requires.dup
       @list_of_requires = program.recorded_requires.dup
+      @list_of_generator_queries = program.set_of_generator_queries.to_a
     end
 
     # Keeps the path the operating system opens. On POSIX, walking up from
@@ -146,6 +148,7 @@ module Crystal
       @macro_file_checks = {} of String => Bool
       @list_of_glob_requires = [] of Program::GlobRequire
       @list_of_requires = [] of Program::RecordedRequire
+      @list_of_generator_queries = [] of Program::RecordedRequire
       @source_filenames_by_program = {} of String => Array(String)
     end
 
@@ -157,6 +160,7 @@ module Crystal
         @macro_file_checks.clear
         @list_of_glob_requires.clear
         @list_of_requires.clear
+        @list_of_generator_queries.clear
         @source_filenames_by_program.clear
         @inputs_by_program.clear
         @fingerprint_by_filename.clear
@@ -205,7 +209,7 @@ module Crystal
       # Validation runs after the workers have joined. A nested generator
       # has its own observations, so validation never holds the writer lock.
       if program
-        @list_of_requires.each do |dependency|
+        (@list_of_requires + @list_of_generator_queries).each do |dependency|
           resolved = program.find_in_path(dependency.filename, dependency.relative_to) || [] of String
           unless resolved == dependency.list_of_found_filenames
             return "generator require #{dependency.filename} resolves to different files"
@@ -216,7 +220,7 @@ module Crystal
         if reason = MacroProgramInputs.reason_files_changed(program, @list_of_glob_requires, @macro_read_files, @macro_file_checks)
           return reason
         end
-      elsif !@list_of_requires.empty? || !@list_of_glob_requires.empty? || !@macro_read_files.empty? || !@macro_file_checks.empty?
+      elsif !@list_of_generator_queries.empty? || !@list_of_requires.empty? || !@list_of_glob_requires.empty? || !@macro_read_files.empty? || !@macro_file_checks.empty?
         return "the program for checking macro reads is missing"
       end
       @source_filenames_by_program.each do |tool, filenames|

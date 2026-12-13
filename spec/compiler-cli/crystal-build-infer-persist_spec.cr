@@ -325,3 +325,56 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 end
+
+describe InferenceReport do
+  it "decodes zero and the largest representable count for every observation" do
+    zero = InferenceReport.from_json(%({"reused":true,"reason":"hit","server_pid":0,"retyped_instances":0,"added_methods":0,"removed_methods":0,"replayed_expansions":0,"program_runs":0,"verify_differences":0,"snapshot_load_seconds":0.0}))
+    zero.server_pid.should eq(0_u32)
+    zero.retyped_instances.should eq(0_u32)
+    zero.added_methods.should eq(0_u32)
+    zero.removed_methods.should eq(0_u32)
+    zero.replayed_expansions.should eq(0_u32)
+    zero.program_runs.should eq(0_u32)
+    zero.verify_differences.should eq(0_u32)
+    zero.snapshot_load_seconds.should eq(0.0)
+
+    full = InferenceReport.from_json(%({"reused":false,"reason":"miss","server_pid":4294967295,"retyped_instances":4294967295,"added_methods":4294967295,"removed_methods":4294967295,"replayed_expansions":4294967295,"program_runs":4294967295,"verify_differences":4294967295,"snapshot_load_seconds":1.7976931348623157e308}))
+    full.server_pid.should eq(UInt32::MAX)
+    full.retyped_instances.should eq(UInt32::MAX)
+    full.added_methods.should eq(UInt32::MAX)
+    full.removed_methods.should eq(UInt32::MAX)
+    full.replayed_expansions.should eq(UInt32::MAX)
+    full.program_runs.should eq(UInt32::MAX)
+    full.verify_differences.should eq(UInt32::MAX)
+    full.snapshot_load_seconds.should eq(Float64::MAX)
+  end
+
+  it "distinguishes absent optional evidence from an observed zero" do
+    report = InferenceReport.from_json(%({"reused":false,"reason":"no snapshot","server_pid":1}))
+    report.reused?.should be_false
+    report.reason.should eq("no snapshot")
+    report.retyped_instances.should be_nil
+    report.added_methods.should be_nil
+    report.removed_methods.should be_nil
+    report.replayed_expansions.should be_nil
+    report.program_runs.should be_nil
+    report.verify_differences.should be_nil
+    report.snapshot_load_seconds.should be_nil
+  end
+
+  it "rejects every missing required field and each out-of-range count independently" do
+    sample = %({"reused":true,"reason":"hit","server_pid":1,"retyped_instances":1,"added_methods":1,"removed_methods":1,"replayed_expansions":1,"program_runs":1,"verify_differences":1})
+    %w[reused reason server_pid].each do |key|
+      expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+        InferenceReport.from_json(sample.sub(%("#{key}":), %("absent_#{key}":)))
+      end
+    end
+    %w[server_pid retyped_instances added_methods removed_methods replayed_expansions program_runs verify_differences].each do |key|
+      {"-1", "4294967296"}.each do |value|
+        expect_raises(JSON::ParseException, /UInt32/) do
+          InferenceReport.from_json(sample.sub(%("#{key}":1), %("#{key}":#{value})))
+        end
+      end
+    end
+  end
+end

@@ -93,6 +93,10 @@ module Crystal
   class IncrementalCacheData
     include JSON::Serializable
 
+    INPUT_FORMAT = "ordered-inputs-v1"
+
+    getter input_format : String
+    getter list_of_requires : Array(Program::RecordedRequire)
     getter compiler_version : String
     getter codegen_target : String
     getter flags : Array(String)
@@ -136,8 +140,7 @@ module Crystal
 
     # The programs and arguments used by the previous build. Reuse requires
     # the same working directory and complete, matching content observations.
-    @[JSON::Field(emit_null: false)]
-    getter macro_program_runs : Array(Program::MacroProgramRun)? = nil
+    getter macro_program_runs : Array(Program::MacroProgramRun)
 
     # The content of every input of those programs, observed before each
     # run and compared again when the cache was saved
@@ -148,10 +151,8 @@ module Crystal
 
     # The content hash of every file a macro read (`read_file`, or `nil` when
     # `read_file?` found none), and the answer of every `file_exists?`.
-    @[JSON::Field(emit_null: false)]
-    getter macro_read_files : Hash(String, String?)? = nil
-    @[JSON::Field(emit_null: false)]
-    getter macro_file_checks : Hash(String, Bool)? = nil
+    getter macro_read_files : Hash(String, String?)
+    getter macro_file_checks : Hash(String, Bool)
     @[JSON::Field(emit_null: false)]
     getter working_directory : String? = nil
 
@@ -172,15 +173,17 @@ module Crystal
                    @allocation_hints : AllocationHints? = nil,
                    @file_dependencies : Hash(String, Array(String))? = nil,
                    @glob_requires : Array(Program::GlobRequire)? = nil,
-                   @macro_program_runs : Array(Program::MacroProgramRun)? = nil,
+                   @macro_program_runs : Array(Program::MacroProgramRun) = [] of Program::MacroProgramRun,
                    @working_directory : String? = nil,
                    @sources_checked_at_unix_ms : Int64? = nil,
                    @build_shape_identity : String? = nil,
                    @macro_program_inputs : MacroProgramInputs? = nil,
-                   @macro_read_files : Hash(String, String?)? = nil,
-                   @macro_file_checks : Hash(String, Bool)? = nil,
+                   @macro_read_files : Hash(String, String?) = {} of String => String?,
+                   @macro_file_checks : Hash(String, Bool) = {} of String => Bool,
                    @list_of_source_roots : Array(String) = [] of String,
-                   @list_of_root_hashes : Array(String) = [] of String)
+                   @list_of_root_hashes : Array(String) = [] of String,
+                   @list_of_requires : Array(Program::RecordedRequire) = [] of Program::RecordedRequire)
+      @input_format = INPUT_FORMAT
     end
   end
 
@@ -262,6 +265,7 @@ module Crystal
       data = IncrementalCacheData.from_json(File.read(path))
 
       # Invalidate if compiler version, target, flags, or prelude changed
+      return nil unless data.input_format == IncrementalCacheData::INPUT_FORMAT
       return nil unless data.compiler_version == compiler_version
       return nil unless data.codegen_target == codegen_target
       return nil unless data.flags == flags

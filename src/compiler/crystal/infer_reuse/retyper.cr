@@ -101,6 +101,8 @@ module Crystal::InferReuse
         report.write
       end
       decision
+    ensure
+      program.cleanup_files
     end
 
     private def decision_reason : String

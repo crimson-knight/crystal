@@ -247,6 +247,18 @@ describe "#compile_configure_program" do
         build_incremental(program, executable).compilation_skipped?.should be_false
         build_incremental(program, executable).compilation_skipped?.should be_true
 
+        %w[input_format list_of_requires macro_read_files macro_file_checks macro_program_runs].each do |field|
+          damaged = original_json.sub(%("#{field}":), %("lost_#{field}":))
+          damaged.should_not eq(original_json)
+          expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+            Crystal::IncrementalCacheData.from_json(damaged)
+          end
+          File.write(cache_file, damaged)
+          build_incremental(program, executable).compilation_skipped?.should be_false
+        end
+        File.write(cache_file, original_json.sub(Crystal::IncrementalCacheData::INPUT_FORMAT, "unknown"))
+        build_incremental(program, executable).compilation_skipped?.should be_false
+
         # Case 1: empty content_hash (what incremental-9 cold builds wrote).
         File.write(cache_file, original_json.sub(entry_hash, ""))
         build_incremental(program, executable).compilation_skipped?.should be_false

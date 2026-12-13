@@ -286,7 +286,7 @@ describe Crystal::MacroProgramInputs do
       Crystal::MacroProgramInputs.from_json(original).reason_changed.should be_nil
       %w[list_of_excluded_paths fingerprint_by_filename tree_listing_by_folder flat_listing_by_folder
         inputs_by_program macro_read_files macro_file_checks list_of_glob_requires list_of_requires
-        source_filenames_by_program].each do |key|
+        list_of_generator_queries source_filenames_by_program].each do |key|
         damaged = original.sub(%("#{key}":), %("lost_#{key}":))
         damaged.should_not eq(original)
         expect_raises(JSON::ParseException, /Missing JSON attribute/) do

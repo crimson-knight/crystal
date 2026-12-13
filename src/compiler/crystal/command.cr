@@ -136,7 +136,7 @@ class Crystal::Command
       options.shift
       init
     when "build".starts_with?(command)
-      if InferReuse.client?(options[1..])
+      if !reads_stdin? && InferReuse.client?(options[1..])
         InferReuse::Client.run(options.dup)
       end
       options.shift
@@ -324,6 +324,12 @@ class Crystal::Command
     Init.run(options)
   end
 
+  # A retained program can re-read disk sources. Only this process has
+  # the current stdin bytes, including when a disk file has the same name.
+  private def reads_stdin? : Bool
+    @original_options.any? { |option| option == "--stdin-filename" || option.starts_with?("--stdin-filename=") }
+  end
+
   private def build
     config = create_compiler "build"
     config.compiler.object_stage_handoff = @object_stage_handoff
@@ -331,7 +337,7 @@ class Crystal::Command
       config.compiler.infer_reuse_handoff = handoff
       config.compiler.infer_reuse_argv = @original_options
     end
-    config.compiler.infer_persist_argv = @original_options
+    config.compiler.infer_persist_argv = @original_options unless reads_stdin?
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
     config.build
   end

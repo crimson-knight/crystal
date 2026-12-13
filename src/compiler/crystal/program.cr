@@ -674,7 +674,8 @@ module Crystal
     end
     property recorded_requires = [] of RecordedRequire
 
-    # Remembers that the program depends on this require.
+    # Records the original query, its lookup origin and the ordered files
+    # selected during semantic analysis. An absent result records no files.
     def record_require(filename : String, relative_to : String?, files : Array(String)?) : Nil
       recorded_requires << RecordedRequire.new(filename, relative_to, files || [] of String)
     end
@@ -702,6 +703,7 @@ module Crystal
       include JSON::Serializable
     end
     getter set_of_macro_program_runs = Set(MacroProgramRun).new
+    getter set_of_generator_queries = Set(RecordedRequire).new
 
     def record_macro_program_run(filename : String, list_of_arguments : Array(String)) : Nil
       set_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments)

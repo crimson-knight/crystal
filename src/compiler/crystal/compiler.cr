@@ -1049,7 +1049,7 @@ module Crystal
               release_front_end_memory: outcome.front_end_released?)
           end
 
-          if @incremental && retained_program
+          if @incremental && !@no_codegen && retained_program
             @progress_tracker.stage("Signatures") do
               extract_and_compare_signatures(retained_program)
             end
@@ -2983,21 +2983,22 @@ module Crystal
     # macro read or checked reads otherwise, or an input of a program its
     # macros ran (`run`) has other content (see `MacroProgramInputs`).
     private def reason_unfingerprinted_inputs_changed(program : Program, cached_data : IncrementalCacheData) : String?
-      if cached_data.working_directory != Dir.current && (cached_data.macro_read_files || cached_data.macro_file_checks)
-        return "the working directory for macro reads changed"
+      return "the working directory changed" unless cached_data.working_directory == Dir.current
+      cached_data.list_of_requires.each do |query|
+        selected = program.find_in_path(query.filename, query.relative_to) || [] of String
+        return "the selected files for #{query.filename} changed" unless selected == query.list_of_found_filenames
+      rescue CrystalPath::NotFoundError
+        return "the selected file for #{query.filename} is missing"
       end
       if reason = MacroProgramInputs.reason_files_changed(program, cached_data.glob_requires, cached_data.macro_read_files, cached_data.macro_file_checks)
         return reason
       end
 
       list_of_runs = cached_data.macro_program_runs
-      return if list_of_runs.nil? || list_of_runs.empty?
-
-      # A program's relative arguments name files of the folder the build
-      # runs in.
-      working_directory = cached_data.working_directory
-      return "the cache does not say which folder the build ran in" unless working_directory
-      return "the build runs in #{Dir.current}, not in #{working_directory}" unless working_directory == Dir.current
+      if list_of_runs.empty?
+        return "generator inputs without recorded runs" if cached_data.macro_program_inputs
+        return nil
+      end
 
       # Every input of those programs, by content: their sources, folder
       # trees, argument files and folders, and the files next to argument
@@ -3007,6 +3008,9 @@ module Crystal
       macro_program_inputs = cached_data.macro_program_inputs
       unless macro_program_inputs
         return "the cache records no usable content hashes for the inputs of macro programs"
+      end
+      unless list_of_runs.map(&.filename).to_set == macro_program_inputs.inputs_by_program.keys.to_set
+        return "generator input set differs from recorded runs"
       end
       list_of_runs.each do |run|
         unless macro_program_inputs.inputs_by_program.has_key?(run.filename) && macro_program_inputs.fingerprint_by_filename.has_key?(run.filename)
@@ -3206,12 +3210,13 @@ module Crystal
         allocation_hints: hints,
         file_dependencies: file_deps,
         glob_requires: program.list_of_glob_requires.empty? ? nil : program.list_of_glob_requires,
-        macro_program_runs: set_of_macro_program_runs.empty? ? nil : set_of_macro_program_runs.to_a,
+        list_of_requires: program.recorded_requires + program.set_of_generator_queries.to_a,
+        macro_program_runs: set_of_macro_program_runs.to_a,
         working_directory: Dir.current,
         build_shape_identity: build_shape_identity,
         macro_program_inputs: set_of_macro_program_runs.empty? ? nil : macro_program_inputs,
-        macro_read_files: @macro_read_files.empty? ? nil : @macro_read_files.dup,
-        macro_file_checks: @macro_file_checks.empty? ? nil : @macro_file_checks.dup,
+        macro_read_files: @macro_read_files.dup,
+        macro_file_checks: @macro_file_checks.dup,
       )
 
       IncrementalCache.save(output_dir, data, cache_filename)
