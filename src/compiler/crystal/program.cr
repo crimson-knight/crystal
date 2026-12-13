@@ -104,7 +104,7 @@ module Crystal
     # :nodoc:
     getter frontend_observations = 0_u64
 
-    # :nodoc:
+    # Counts an attempt before dispatch to the dependency recorder.
     def begin_frontend_observation : Nil
       @frontend_observations += 1_u64 if frontend_check? && @infer_reuse_record
     end

@@ -179,16 +179,17 @@ module Crystal
 
     # Only this producer can publish reusable evidence. Attempts are counted
     # at interpreter boundaries, before dispatch into the recording methods.
-    # :nodoc:
     class CheckedSourceRecord < InferReuse::SourceRecord
       @completed = 0_u64
 
+      # Records an ordered lookup, including successful empty matches.
       def add_require(filename : String, relative_to : String?, list_of_found_files : Array(String)?) : Nil
         super
         last = list_of_requires.last?
         complete(last && last.filename == filename && last.relative_to == relative_to && last.list_of_found_files == list_of_found_files ? true : false)
       end
 
+      # Checks that repeated invocations agree on successful output.
       def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
         before = list_of_program_runs.size
         super
@@ -196,21 +197,25 @@ module Crystal
         block("conflicting helper observations") if before != list_of_program_runs.size && list_of_program_runs.any? { |run| run.filename == filename && run.list_of_arguments == list_of_arguments && run.output != output }
       end
 
+      # Records unset variables separately from empty strings.
       def add_env_read(name : String, value : String?) : Nil
         super
         complete(env_value_by_name.has_key?(name) && env_value_by_name[name] == value)
       end
 
+      # Records exact bytes or an explicit missing file.
       def add_file_read(filename : String, content : String?) : Nil
         super
         complete(content_by_read_file.has_key?(filename) && content_by_read_file[filename] == content)
       end
 
+      # Checks the result of an existence test, including false.
       def add_file_check(filename : String, exists : Bool) : Nil
         super
         complete(existence_by_checked_file.has_key?(filename) && existence_by_checked_file[filename] == exists)
       end
 
+      # Requires a successful, consistent command result.
       def add_command_output(command : String, output : String?) : Nil
         super
         complete(output != nil && output_by_command[command]? == output)
@@ -221,6 +226,7 @@ module Crystal
         @completed += 1_u64
       end
 
+      # Checks interpreter attempts and independent source and run inventories.
       def complete_for?(program : Program) : Bool
         return false if blocked_reason || @completed != program.frontend_observations
         return false unless program.requires.size == text_by_filename.size
@@ -468,7 +474,7 @@ module Crystal
     rescue ex : CodeError
       @kept_state = nil
       diagnostics = program ? direct_read_errors(program, expanded_entry, entry_ast) : [] of FrontendDiagnostic
-      diagnostics = diagnostics_from_code_error(ex) if diagnostics.empty?
+      diagnostics.concat(diagnostics_from_code_error(ex))
       error_response(expanded_entry, request.target, mode, started, diagnostics)
     rescue ex : Crystal::Error | JSON::ParseException | IO::Error
       @kept_state = nil
@@ -824,11 +830,19 @@ module Crystal
       program : Program,
       run : InferReuse::SourceRecord::ProgramRun,
     ) : Nil
+      # A nested compilation creates files of its own. Its locations and
+      # virtual files belong to the replay, never the retained generation.
+      fiber = Fiber.current
+      previous = fiber.frontend_location_table
       current_output = begin
+        fiber.frontend_location_table = FrontendLocationTable.new
         result = program.macro_run(run.filename, run.list_of_arguments)
         result.status.success? ? result.stdout : nil
       rescue ex : Crystal::Error | IO::Error | File::Error
         raise InferReuse::Refusal.new("macro program #{run.filename} failed: #{ex.message}")
+      ensure
+        fiber.frontend_location_table = previous
+        VirtualFile.current_program_files = program.virtual_files
       end
       unless current_output == run.output
         raise InferReuse::Refusal.new("macro program #{run.filename} output changed")
