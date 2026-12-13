@@ -38,7 +38,7 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 | Area | What you get | Guide |
 |---|---|---|
 | Incremental builds | `crystal-alpha watch` compiles, watches the files the build read, and recompiles when one changes. `build --incremental` saves file fingerprints on disk. Watch mode also keeps parsed files in memory between builds. | [INCREMENTAL_PLAN.md](INCREMENTAL_PLAN.md), one article per phase (`IC_PHASE_*.md`) |
-| WebAssembly | `--target wasm32-wasi` builds modules for wasmtime, wasmer and browsers. [WASM.md](WASM.md) is a tested map: each row has a proof that a spec runs again, so the map cannot drift. | [WASM_GUIDE.md](WASM_GUIDE.md), [WASM.md](WASM.md) |
+| WebAssembly | Use `--target wasm32-wasi -Dwithout_mt --release` with older bottles, including incremental-10. The [compatibility map](WASM.md) covers compilers built with this branch’s WebAssembly changes, which select `without_mt` automatically. | [WASM_GUIDE.md](WASM_GUIDE.md), [WASM.md](WASM.md) |
 | Pure-Crystal libraries | Regex, YAML, text encodings and compression run on [Mica](https://github.com/amberframework/mica); Digest, OAuth and HTTP over TLS run on [Beryl](https://github.com/amberframework/beryl). Programs link no PCRE2, libyaml, zlib, iconv or OpenSSL by default. | [CHANGELOG.md](CHANGELOG.md), [doc/](doc/) |
 | Stricter checks | `crystal-alpha tool strict` converts files to strict form from inferred types, so code written by an agent is checked early and reads one way. | [SEPARATION.md](SEPARATION.md) |
 | Compatibility, measured | The [crystal-conformance](https://github.com/crimson-knight/crystal-conformance) suite runs Crystal 1.22.x programs on both compilers and compares the results. | [SEPARATION.md](SEPARATION.md) |
@@ -53,9 +53,10 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 
 ```mermaid
 flowchart LR
-    save(["File saved"]) --> fingerprint["Fingerprint files<br/>(what changed?)"]
-    fingerprint --> parse["Parse changed files<br/>in parallel"]
-    parse --> check["Type-check<br/>read-only phases in parallel"]
+    save(["Build requested"]) --> parse["Parse input and discover dependencies"]
+    parse --> fingerprint{"Cached fingerprints, other inputs,<br/>build settings and output match?"}
+    fingerprint -- yes --> keep(["Keep executable and skip<br/>semantic analysis and code generation"])
+    fingerprint -- no --> check["Run semantic analysis"]
     check --> modules{"Cached object valid for this module<br/>and its dependencies?"}
     modules -- yes --> reuse["Reuse its object file<br/>no IR generated"]
     modules -- no --> generate["Generate IR,<br/>compile object"]
@@ -63,11 +64,11 @@ flowchart LR
     generate --> link
     classDef step fill:#FBF8F2,stroke:#8A6A1F,color:#23293A
     classDef gold fill:#DAB56E,stroke:#8A6A1F,color:#23293A
-    class fingerprint,parse,check,generate,reuse step
-    class save,link,modules gold
+    class parse,check,generate,reuse step
+    class save,fingerprint,keep,link,modules gold
 ```
 
-Each stage is a phase with its own article: [watch](IC_PHASE_1_WATCH.md), [cache](IC_PHASE_2_CACHE.md), [parallel parse](IC_PHASE_3_PARALLEL_PARSE.md), [codegen cache](IC_PHASE_4_CODEGEN_CACHE.md), [parallel checks](IC_PHASE_5_PARALLEL_CHECKS.md), [signatures](IC_PHASE_6_SIGNATURES.md) and [semantic](IC_PHASE_7_SEMANTIC.md).
+Each stage is a phase with its own article: [watch](IC_PHASE_1_WATCH.md), [cache](IC_PHASE_2_CACHE.md), [parallel parse](IC_PHASE_3_PARALLEL_PARSE.md), [codegen cache](IC_PHASE_4_CODEGEN_CACHE.md), [checker design](IC_PHASE_5_PARALLEL_CHECKS.md), [signatures](IC_PHASE_6_SIGNATURES.md) and [semantic](IC_PHASE_7_SEMANTIC.md).
 
 ## Questions
 
@@ -91,7 +92,7 @@ Start with the upstream [Language Reference](https://crystal-lang.org/reference)
 <summary><b>How do I build it from source?</b></summary>
 <br>
 
-The root [CONTRIBUTING.md](CONTRIBUTING.md) and [Makefile](Makefile) describe building the compiler and running its specs. Releases are source archives pinned by SHA-256; the tap's formula builds from one.
+Start with [Build and test this fork](.github/CONTRIBUTING.md#build-and-test-this-fork). The [upstream guide](CONTRIBUTING.md#the-compiler-itself) covers prerequisites. See the [Makefile](Makefile) for build targets.
 
 </details>
 

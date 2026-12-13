@@ -41,7 +41,7 @@ Every pull request is reviewed by a fresh reviewer who did not write it, whoever
 - Something listed under "What done looks like" on the issue that the change does not do.
 - A claim in the description that the diff contradicts.
 - Work that can get stuck with no recovery: a job, fiber or connection that can stop without reaching success or a visible failure.
-- A change to a public method, setting or default with no upgrade note.
+- This repository applies a stricter rule than Amber’s advisory guidance. A change to a public method, setting or default requires an upgrade note before merge.
 - A missing boundary test: for each new or changed behavior, specs for the smallest valid value, the largest valid value and one step outside each, with the specific error asserted.
 - A deleted, skipped or loosened spec without a reason and a same-layer replacement.
 - An unpinned dependency, or a CI action not pinned to a full commit SHA.
@@ -59,13 +59,23 @@ Every pull request is reviewed by a fresh reviewer who did not write it, whoever
 
 Fork [crimson-knight/crystal](https://github.com/crimson-knight/crystal), clone your fork and start a feature branch from `incremental-compilation`. Use this checkout for the build instructions in the root guide. Its checkout, issue tracker, RFC and core team instructions describe upstream Crystal.
 
-Install crystal-alpha and the build prerequisites first. From the repository root on Unix, build the local compiler and check the standard library path before running a focused spec.
+For a fresh checkout with Homebrew’s crystal-alpha and LLVM 21, run this from the repository root. The installed wrapper selects the bottled standard library. Use its compiler binary directly for the first build so it finds this checkout’s LLVM extension and library sources.
 
 ```sh
-export CRYSTAL=crystal-alpha
+(
+set -e
+CRYSTAL="$(brew --prefix agent-crystal)/libexec/agent-crystal-bin"
+LLVM_CONFIG="$(brew --prefix llvm@21)/bin/llvm-config"
+export CRYSTAL LLVM_CONFIG
 export CRYSTAL_PATH="./lib:$PWD/src"
-make CRYSTAL=crystal-alpha crystal
-test -x .build/crystal && bin/crystal env CRYSTAL_PATH
+test -x "$CRYSTAL"
+test -x "$LLVM_CONFIG"
+test "$("$CRYSTAL" env CRYSTAL_PATH)" = "$CRYSTAL_PATH"
+make CRYSTAL="$CRYSTAL" crystal
+test -x .build/crystal
+test "$(bin/crystal env CRYSTAL_PATH)" = "$CRYSTAL_PATH"
+bin/crystal spec spec/std/string_spec.cr
+)
 ```
 
-Confirm the wrapper reports the compiled compiler in `.build/` and the printed search path includes this checkout’s absolute `src/` directory. Then run `bin/crystal spec spec/std/string_spec.cr` or substitute the spec for your change.
+The local wrapper reports the compiled compiler in `.build/`. Substitute the spec for your change on the last command line.
