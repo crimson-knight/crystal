@@ -42,7 +42,7 @@ end
 private class RecordingListener
   include Socket::Server
 
-  getter completed = Channel(RecordingSocket).new(1)
+  getter completed = Channel(RecordingSocket).new(1_u8)
 
   def initialize(@listener : TCPServer)
   end
@@ -145,7 +145,7 @@ describe HTTP::Client do
       server_context.list_of_groups = [group]
 
       server = HTTP::Server.new { |context| context.response.print "ok" }
-      listener = RecordingListener.new(TCPServer.new("127.0.0.1", 0))
+      listener = RecordingListener.new(TCPServer.new("127.0.0.1", 0_u8))
       server.bind TLS::Server.new(listener, server_context)
       address = listener.local_address
       run_server(server) do
