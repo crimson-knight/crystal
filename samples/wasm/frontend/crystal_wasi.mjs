@@ -9,7 +9,7 @@
 //
 // Only the 22 functions the frontend imports are implemented.
 
-export const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
+export const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, MFILE: 33, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
 const FILETYPE = { UNKNOWN: 0, CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 4 };
 const OFLAGS = { CREAT: 1, DIRECTORY: 2, EXCL: 4, TRUNC: 8 };
 const FDFLAGS_APPEND = 1;
@@ -34,16 +34,21 @@ export class MemoryFileSystem {
   }
 
   nextTickNs() {
+    if (this.clockNs > 0xffffffffffffffffn - 1000000n) throw new RangeError("VFS generation exhausted");
     this.clockNs += 1000000n;
     return this.clockNs;
   }
 
-  touchParent(path) {
+  allocateInode() {
+    if (!Number.isSafeInteger(this.nextIno)) throw new RangeError("VFS inode exhausted");
+    return this.nextIno++;
+  }
+
+  touchParent(path, generation) {
     if (path === "/") return;
     const parentNode = this.nodes.get(MemoryFileSystem.parent(path));
     // The root also stamps the entire namespace. A new file can outrank
     // a resolved require even when it lives outside every search root.
-    const generation = this.nextTickNs();
     if (parentNode) parentNode.mtimeNs = generation;
     this.nodes.get("/").mtimeNs = generation;
   }
@@ -67,9 +72,9 @@ export class MemoryFileSystem {
     path = MemoryFileSystem.normalize(path);
     if (this.nodes.has(path)) return this.nodes.get(path);
     this.mkdirs(MemoryFileSystem.parent(path));
-    const node = { type: "dir", ino: this.nextIno++, mtimeNs: this.nextTickNs() };
+    const node = { type: "dir", ino: this.allocateInode(), mtimeNs: this.nextTickNs() };
     this.nodes.set(path, node);
-    this.touchParent(path);
+    this.touchParent(path, node.mtimeNs);
     return node;
   }
 
@@ -81,15 +86,15 @@ export class MemoryFileSystem {
     const existing = this.nodes.get(path);
     if (existing?.type === "dir") throw new TypeError("Cannot write a directory as a file");
     if (existing && existing.type === "file") {
+      existing.mtimeNs = this.nextTickNs();
       existing.data = bytes;
       existing.size = bytes.length;
-      existing.mtimeNs = this.nextTickNs();
       return existing;
     }
     this.mkdirs(MemoryFileSystem.parent(path));
-    const node = { type: "file", ino: this.nextIno++, data: bytes, size: bytes.length, mtimeNs: this.nextTickNs() };
+    const node = { type: "file", ino: this.allocateInode(), data: bytes, size: bytes.length, mtimeNs: this.nextTickNs() };
     this.nodes.set(path, node);
-    this.touchParent(path);
+    this.touchParent(path, node.mtimeNs);
     return node;
   }
 
@@ -97,8 +102,10 @@ export class MemoryFileSystem {
     path = MemoryFileSystem.normalize(path);
     if (path === "/") return false;
     if (this.nodes.get(path)?.type === "dir" && this.children(path).length > 0) return false;
-    if (!this.nodes.delete(path)) return false;
-    this.touchParent(path);
+    if (!this.nodes.has(path)) return false;
+    const generation = this.nextTickNs();
+    this.nodes.delete(path);
+    this.touchParent(path, generation);
     return true;
   }
 
@@ -136,13 +143,14 @@ export class MemoryFileSystem {
       }
     }
 
+    const generation = this.nextTickNs();
     if (dstNode) this.nodes.delete(newPath);
     for (const [oldKey] of movedEntries) this.nodes.delete(oldKey);
     for (const [, targetKey, value] of movedEntries) this.nodes.set(targetKey, value);
 
-    srcNode.mtimeNs = this.nextTickNs();
-    this.touchParent(oldPath);
-    this.touchParent(newPath);
+    srcNode.mtimeNs = generation;
+    this.touchParent(oldPath, generation);
+    this.touchParent(newPath, generation);
     return ERRNO.SUCCESS;
   }
 
@@ -297,6 +305,7 @@ export class WasiHost {
 
   fileWrite(entry, chunk) {
     const node = entry.node;
+    const generation = this.fs.nextTickNs();
     const end = entry.pos + chunk.length;
     if (end > node.data.length) {
       const grown = new Uint8Array(Math.max(end, node.data.length * 2));
@@ -306,7 +315,7 @@ export class WasiHost {
     node.data.set(chunk, entry.pos);
     entry.pos = end;
     node.size = Math.max(node.size, end);
-    node.mtimeNs = this.fs.nextTickNs();
+    node.mtimeNs = generation;
   }
 
   functions() {
@@ -410,7 +419,9 @@ export class WasiHost {
 
       fd_close(fd) {
         if (!host.fds.has(fd)) return ERRNO.BADF;
+        if (fd === 3) return ERRNO.BADF;
         host.fds.delete(fd);
+        if (fd >= 4) host.nextFd = Math.min(fd, host.nextFd);
         return ERRNO.SUCCESS;
       },
 
@@ -555,6 +566,9 @@ export class WasiHost {
       path_open(fd, _dirflags, pathPtr, pathLen, oflags, _rightsBase, _rightsInheriting, fdflags, fdPtr) {
         const path = host.resolve(fd, pathPtr, pathLen);
         if (path === null) return ERRNO.BADF;
+        // wasi-libc represents a live descriptor as a nonnegative int.
+        while (host.fds.has(host.nextFd)) host.nextFd++;
+        if (host.nextFd > 0x7fffffff) return ERRNO.MFILE;
         let node = host.fs.nodes.get(path);
         if (node && (oflags & OFLAGS.EXCL) && (oflags & OFLAGS.CREAT)) return ERRNO.EXIST;
         if (!node) {
@@ -566,8 +580,9 @@ export class WasiHost {
         }
         if ((oflags & OFLAGS.DIRECTORY) && node.type !== "dir") return ERRNO.NOTDIR;
         if (node.type === "file" && (oflags & OFLAGS.TRUNC)) {
-          node.size = 0;
           node.mtimeNs = host.fs.nextTickNs();
+          node.data = new Uint8Array(0);
+          node.size = 0;
         }
         const newFd = host.nextFd++;
         host.fds.set(newFd, node.type === "dir"
@@ -609,10 +624,26 @@ export class WasiHost {
     const instance = await WebAssembly.instantiate(module, this.imports);
     this.memory = instance.exports.memory;
     instance.exports._initialize();
+    const checkpoints = new WeakSet();
+    const descriptors = [0, 1, 2, 3].map(fd => this.fds.get(fd));
+    const requireQuiescence = () => {
+      if (this.memory !== instance.exports.memory || this.fds.size !== 4 ||
+          descriptors.some((item, fd) => !item || this.fds.get(fd) !== item) ||
+          descriptors[3].node !== this.fs.nodes.get("/") || descriptors[3].path !== "/") {
+        throw new Error("checkpoint requires the original reactor descriptors");
+      }
+    };
     return {
       instance,
-      snapshotMemory: () => new Uint8Array(this.memory.buffer).slice(),
+      snapshotMemory: () => {
+        requireQuiescence();
+        const snapshot = new Uint8Array(this.memory.buffer).slice();
+        checkpoints.add(snapshot);
+        return snapshot;
+      },
       restoreMemory: (snapshot) => {
+        requireQuiescence();
+        if (!checkpoints.has(snapshot)) throw new Error("foreign reactor checkpoint");
         restoreLinearMemory(this.memory, snapshot);
       },
     };

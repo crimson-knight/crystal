@@ -489,3 +489,100 @@ test("the root survives normalized removal and held descriptors keep their unlin
   assert.equal(api.fd_close(dir), ERRNO.SUCCESS);
   assert.equal(fs.nodes.get("/"), original);
 });
+
+// Include backing stores and application-owned containers. The WebAssembly
+// memory measurement belongs to the reactor workload.
+function retainedHostState(host) {
+  const seen = new Set();
+  let bytes = 0;
+  function visit(value) {
+    if (typeof value === "string") bytes += value.length;
+    if (!value || typeof value !== "object" || seen.has(value) || value instanceof WebAssembly.Memory) return;
+    seen.add(value);
+    if (ArrayBuffer.isView(value)) return visit(value.buffer);
+    if (value instanceof ArrayBuffer) bytes += value.byteLength;
+    if (value instanceof Map) for (const [key, item] of value) { visit(key); visit(item); }
+    if (value instanceof Set) for (const item of value) visit(item);
+    for (const key of Reflect.ownKeys(value)) visit(value[key]);
+  }
+  visit(host);
+  return [seen.size, bytes];
+}
+
+test("host retirement releases namespace entries, descriptors and truncated payloads", () => {
+  const { host, fs, openFile } = makeWasiSyscallHarness();
+  const { fd_close, path_open } = host.imports.wasi_snapshot_preview1;
+  const baseline = retainedHostState(makeWasiSyscallHarness().host);
+  for (let i = 0; i < 1000; i++) {
+    const path = "/tmp-" + i;
+    const node = fs.writeFile(path, new Uint8Array(32));
+    const fd = openFile(path);
+    assert.equal(fs.deleteNode(path), true);
+    assert.equal(host.fds.get(fd).node, node);
+    fs.writeFile(path, new Uint8Array(1));
+    assert.notEqual(host.fds.get(fd).node, fs.nodes.get(path));
+    assert.equal(fd_close(fd), ERRNO.SUCCESS);
+    assert.equal(fs.deleteNode(path), true);
+    assert.deepEqual(retainedHostState(host), baseline);
+  }
+  const retired = fs.writeFile("/huge", new Uint8Array(4 * 1024 * 1024));
+  const held = openFile("/huge");
+  host.bytes().set(encoder.encode("/huge"), 1024);
+  assert.equal(path_open(3, 0, 1024, 5, 8, 0n, 0n, 0, 40), ERRNO.SUCCESS);
+  assert.equal(host.fds.get(held).node, retired);
+  assert.equal(retired.size, 0);
+  assert.equal(retired.data.byteLength, 0);
+  assert.equal(fd_close(host.view().getUint32(40, true)), ERRNO.SUCCESS);
+  assert.equal(fd_close(held), ERRNO.SUCCESS);
+  fs.deleteNode("/huge");
+  assert.deepEqual(retainedHostState(host), baseline);
+  host.retired = [retired];
+  assert.notDeepEqual(retainedHostState(host), baseline);
+  delete host.retired;
+  assert.deepEqual(retainedHostState(host), baseline);
+});
+
+test("the last generation, inode and descriptor fail closed before wrap or truncation", () => {
+  const { host, fs, openFile } = makeWasiSyscallHarness();
+  const api = host.imports.wasi_snapshot_preview1;
+  fs.nextIno = Number.MAX_SAFE_INTEGER;
+  const last = fs.writeFile("/last", encoder.encode("ok"));
+  assert.equal(last.ino, Number.MAX_SAFE_INTEGER);
+  assert.throws(() => fs.writeFile("/past", new Uint8Array()), /inode/);
+  assert.equal(fs.nodes.has("/past"), false);
+  host.nextFd = 0x7fffffff;
+  const fd = openFile("/last");
+  assert.equal(fd, 0x7fffffff);
+  host.bytes().set(encoder.encode("/last"), 2048);
+  assert.equal(api.path_open(3, 0, 2048, 5, 8, 0n, 0n, 0, 40), ERRNO.MFILE);
+  assert.equal(fs.readFileText("/last"), "ok");
+  assert.equal(api.fd_close(fd), ERRNO.SUCCESS);
+  assert.equal(openFile("/last"), fd);
+  fs.clockNs = 0xffffffffffffffffn - 1000000n;
+  fs.writeFile("/last", encoder.encode("final"));
+  assert.equal(last.mtimeNs, 0xffffffffffffffffn);
+  assert.throws(() => fs.writeFile("/last", encoder.encode("past")), /generation/);
+  assert.throws(() => fs.renameNode("/last", "/past"), /generation/);
+  assert.equal(fs.readFileText("/last"), "final");
+  assert.equal(fs.nodes.has("/past"), false);
+});
+
+test("reactor checkpoints require original descriptors and the owning instance", async () => {
+  const { host, fs, openFile } = makeWasiSyscallHarness();
+  const module = new WebAssembly.Module(MINIMAL_REACTOR_WASM);
+  const instance = await host.instantiateReactor(module);
+  const checkpoint = instance.snapshotMemory();
+  fs.writeFile("/held", new Uint8Array(8));
+  const fd = openFile("/held");
+  assert.throws(() => instance.snapshotMemory(), /descriptor/);
+  assert.throws(() => instance.restoreMemory(checkpoint), /descriptor/);
+  host.imports.wasi_snapshot_preview1.fd_close(fd);
+  instance.restoreMemory(checkpoint);
+  const other = await makeWasiSyscallHarness().host.instantiateReactor(module);
+  assert.throws(() => other.restoreMemory(checkpoint), /checkpoint/);
+  const root = host.fds.get(3);
+  host.fds.set(3, { ...root, node: { ...root.node } });
+  assert.throws(() => instance.restoreMemory(checkpoint), /descriptor/);
+  host.fds.set(3, root);
+  instance.restoreMemory(checkpoint);
+});
