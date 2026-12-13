@@ -567,3 +567,37 @@ describe "`crystal build --incremental` without a build server" do
     end
   end
 end
+
+describe "#interpret_env" do
+  it "compares a macro environment value between invocations" do
+    with_tempfile("macro_lookup", "cache_lookup") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %(print {{ env("CRYSTAL_ENV_INPUT_TEST") || "missing" }}\n))
+      expect_build(project, "before", rebuilt: true, extra_env: {"CRYSTAL_ENV_INPUT_TEST" => "before"})
+      expect_build(project, "after", rebuilt: true, extra_env: {"CRYSTAL_ENV_INPUT_TEST" => "after"})
+    end
+  end
+  context "at the boundary of an empty variable" do
+    it "distinguishes empty from absent" do
+      with_tempfile("macro_lookup", "cache_lookup") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print {{ env("CRYSTAL_ENV_INPUT_TEST") || "missing" }}\n))
+        expect_build(project, "", rebuilt: true, extra_env: {"CRYSTAL_ENV_INPUT_TEST" => ""})
+        expect_build(project, "", rebuilt: false, extra_env: {"CRYSTAL_ENV_INPUT_TEST" => ""})
+      end
+    end
+  end
+  context "just past the boundary when the variable disappears" do
+    it "distinguishes empty from absent" do
+      with_tempfile("macro_lookup", "cache_lookup") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print {{ env("CRYSTAL_ENV_INPUT_TEST") || "missing" }}\n))
+        expect_build(project, "", rebuilt: true, extra_env: {"CRYSTAL_ENV_INPUT_TEST" => ""})
+        result, printed = project.build
+        result.should be_success
+        result.output.should_not contain(NO_CHANGES_LINE)
+        printed.should eq("missing")
+      end
+    end
+  end
+end

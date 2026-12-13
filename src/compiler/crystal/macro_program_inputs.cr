@@ -108,7 +108,7 @@ module Crystal
 
     def reason_changed(replay_commands : Bool) : String?
       @environment.each do |key, hash|
-        current = ENV[key]?.try { |value| IncrementalCache.content_hash(value) }
+        current = Config.environment_value(key).try { |value| IncrementalCache.content_hash(value) }
         return "macro environment changed" unless current == hash
       end
       return nil unless replay_commands

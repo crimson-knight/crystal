@@ -946,3 +946,141 @@ describe "executable evidence" do
     end
   end
 end
+
+describe ".environment_value" do
+  it "reads the requested variable" do
+    with_env("TEST_EVIDENCE": "A") { Crystal::Config.environment_value("TEST_EVIDENCE").should eq("A") }
+  end
+  context "at the boundary with an empty value" do
+    it "keeps the exact value" do
+      with_env("TEST_EVIDENCE": "") { Crystal::Config.environment_value("TEST_EVIDENCE").should eq("") }
+    end
+  end
+  context "just past the boundary with an absent value" do
+    it "keeps the exact value" do
+      with_env("TEST_EVIDENCE": nil) { Crystal::Config.environment_value("TEST_EVIDENCE").should be_nil }
+    end
+  end
+end
+
+describe "#inputs_match?" do
+  it "accepts one supplied empty source" do
+    source = "virtual.cr"
+    hash = Crystal::IncrementalCache.content_hash("")
+    record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty",
+      {source => Crystal::FileFingerprint.new(source, 0_i64, hash, 0_u64)},
+      build_shape_identity: "shape", list_of_source_roots: [source], list_of_root_hashes: [hash])
+    digests = {source => {hash, 0_u32}}
+    record.inputs_match?(Crystal::Program.new, [source], [hash], digests, "shape", 1_u32).should be_true
+  end
+  context "at the boundary with two workers" do
+    it "requires current ordered digests" do
+      source = "virtual.cr"
+      hash = Crystal::IncrementalCache.content_hash("")
+      record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty",
+        {source => Crystal::FileFingerprint.new(source, 0_i64, hash, 0_u64)},
+        build_shape_identity: "shape", list_of_source_roots: [source], list_of_root_hashes: [hash])
+      digests = {source => {hash, 0_u32}}
+      record.inputs_match?(Crystal::Program.new, [source], [hash], digests, "shape", 2_u32).should be_true
+    end
+  end
+  context "just past the boundary with a missing hash" do
+    it "requires current ordered digests" do
+      source = "virtual.cr"
+      hash = Crystal::IncrementalCache.content_hash("")
+      record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty",
+        {source => Crystal::FileFingerprint.new(source, 0_i64, hash, 0_u64)},
+        build_shape_identity: "shape", list_of_source_roots: [source], list_of_root_hashes: [hash])
+      digests = {source => {hash, 0_u32}}
+      record.inputs_match?(Crystal::Program.new, [source], [] of String, digests, "shape", 1_u32).should be_false
+    end
+  end
+end
+
+describe ".save" do
+  it "writes current records" do
+    with_tempdir("record") do
+      record = Crystal::IncrementalCacheData.new("1", "host", [] of String, "none", {} of String => Crystal::FileFingerprint)
+      Crystal::IncrementalCache.save(".", record)
+      Crystal::IncrementalCache.load(".", "1", "host", [] of String, "none").should_not be_nil
+    end
+  end
+  context "at the boundary of a pending write" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        record = Crystal::IncrementalCacheData.new("1", "host", [] of String, "none", {} of String => Crystal::FileFingerprint)
+        Crystal::IncrementalCache.save(".", record)
+        Crystal::IncrementalCache.save(".", record, "pending")
+        File.read("pending").should eq(record.to_json)
+      end
+    end
+  end
+  context "just past the boundary of another compiler version" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        record = Crystal::IncrementalCacheData.new("1", "host", [] of String, "none", {} of String => Crystal::FileFingerprint)
+        Crystal::IncrementalCache.save(".", record)
+        Crystal::IncrementalCache.load(".", "2", "host", [] of String, "none").should be_nil
+      end
+    end
+  end
+end
+
+describe ".atomic_write" do
+  it "replaces the previous contents" do
+    with_tempdir("record") do
+      Crystal::IncrementalCache.atomic_write("output", "a")
+      Crystal::IncrementalCache.atomic_write("output", "b")
+      File.read("output").should eq("b")
+    end
+  end
+  context "at the boundary of empty bytes" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        Crystal::IncrementalCache.atomic_write("output", "a")
+        Crystal::IncrementalCache.atomic_write("output", "")
+        File.read("output").should eq("")
+      end
+    end
+  end
+  context "just past the boundary of an unavailable directory" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        Crystal::IncrementalCache.atomic_write("output", "a")
+        expect_raises(File::Error) { Crystal::IncrementalCache.atomic_write("output/inside", "b") }
+        File.read("output").should eq("a")
+      end
+    end
+  end
+end
+
+describe ".snapshot_hash" do
+  it "hashes the whole descriptor" do
+    with_tempdir("record") do
+      File.write("snapshot", "a")
+      File.open("snapshot") { |file| Crystal::IncrementalCache.snapshot_hash(file).should eq(Crystal::IncrementalCache.content_hash("a")) }
+    end
+  end
+  context "at the boundary after reading one byte" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        File.write("snapshot", "a")
+        File.open("snapshot") do |file|
+          file.read_string(1).should eq("a")
+          Crystal::IncrementalCache.snapshot_hash(file).should eq(Crystal::IncrementalCache.content_hash("a"))
+        end
+      end
+    end
+  end
+  context "just past the boundary of a replacement" do
+    it "keeps the record consistent" do
+      with_tempdir("record") do
+        File.write("snapshot", "a")
+        File.open("snapshot") do |file|
+          Crystal::IncrementalCache.atomic_write("snapshot", "b")
+          Crystal::IncrementalCache.snapshot_hash(file).should_not eq(Crystal::IncrementalCache.hash_file("snapshot"))
+        end
+      end
+    end
+  end
+end

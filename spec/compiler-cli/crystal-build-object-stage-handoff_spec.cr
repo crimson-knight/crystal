@@ -268,3 +268,92 @@ describe "`crystal build` with the object stage handoff" do
     end
   end
 end
+
+describe "#perform" do
+  it "installs a completed pending input record" do
+    with_tempfile("stage-cache") do |cache|
+      with_temp_executable("stage-product") do |output|
+        first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+        first.should be_success
+        first.output.should contain(HANDOFF_STATS_LINE)
+        list_of_cache_files(cache, "incremental_cache.json").size.should eq(1)
+        list_of_cache_files(cache, "incremental_cache.pending.json").should be_empty
+        Process.capture(output).should eq(MULTI_TYPE_OUTPUT)
+      end
+    end
+  end
+  context "at the boundary of an unchanged build" do
+    it "keeps only a completed product" do
+      with_tempfile("stage-cache") do |cache|
+        with_temp_executable("stage-product") do |output|
+          first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          first.should be_success
+          first.output.should contain(HANDOFF_STATS_LINE)
+          again = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          again.output.should contain("No source changes detected")
+          Process.capture(output).should eq(MULTI_TYPE_OUTPUT)
+        end
+      end
+    end
+  end
+  context "just past the boundary of an interrupted pending record" do
+    it "keeps only a completed product" do
+      with_tempfile("stage-cache") do |cache|
+        with_temp_executable("stage-product") do |output|
+          first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          first.should be_success
+          first.output.should contain(HANDOFF_STATS_LINE)
+          path = list_of_cache_files(cache, "incremental_cache.json").first
+          File.rename(path, File.join(File.dirname(path), "incremental_cache.pending.json"))
+          again = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          again.should be_success
+          again.output.should_not contain("No source changes detected")
+          Process.capture(output).should eq(MULTI_TYPE_OUTPUT)
+        end
+      end
+    end
+  end
+end
+
+describe "#link_object_files" do
+  it "binds a successful handoff to the linked product" do
+    with_tempfile("stage-cache") do |cache|
+      with_temp_executable("stage-product") do |output|
+        first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+        first.should be_success
+        first.output.should contain(HANDOFF_STATS_LINE)
+        list_of_cache_files(cache, "executable.link").size.should eq(1)
+        Process.capture(output).should eq(MULTI_TYPE_OUTPUT)
+      end
+    end
+  end
+  context "at the boundary of a missing product" do
+    it "requires a completed link" do
+      with_tempfile("stage-cache") do |cache|
+        with_temp_executable("stage-product") do |output|
+          first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          first.should be_success
+          first.output.should contain(HANDOFF_STATS_LINE)
+          File.delete(output)
+          again = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          again.should be_success
+          Process.capture(output).should eq(MULTI_TYPE_OUTPUT)
+        end
+      end
+    end
+  end
+  context "just past the boundary of a failed link" do
+    it "requires a completed link" do
+      with_tempfile("stage-cache") do |cache|
+        with_temp_executable("stage-product") do |output|
+          first = build_with_four_threads("multi-type.cr", output, cache, "--incremental")
+          first.should be_success
+          first.output.should contain(HANDOFF_STATS_LINE)
+          failure = build_with_four_threads("multi-type.cr", output, cache, "--incremental", "--link-flags=-lobject_stage_handoff_spec_missing_library")
+          failure.should be_failure
+          list_of_cache_files(cache, "executable.link").should be_empty
+        end
+      end
+    end
+  end
+end

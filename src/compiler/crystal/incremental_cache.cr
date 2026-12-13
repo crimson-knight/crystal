@@ -252,17 +252,17 @@ module Crystal
       return nil unless File.exists?(path)
 
       bytes = File.read(path)
-      data = IncrementalCacheData.from_json(bytes)
-      data.serialized_hash = content_hash(bytes)
+      cache_record = IncrementalCacheData.from_json(bytes)
+      cache_record.serialized_hash = content_hash(bytes)
 
       # Invalidate if compiler version, target, flags, or prelude changed
-      return nil unless data.input_format == IncrementalCacheData::INPUT_FORMAT
-      return nil unless data.compiler_version == compiler_version
-      return nil unless data.codegen_target == codegen_target
-      return nil unless data.flags == flags
-      return nil unless data.prelude == prelude
+      return nil unless cache_record.input_format == IncrementalCacheData::INPUT_FORMAT
+      return nil unless cache_record.compiler_version == compiler_version
+      return nil unless cache_record.codegen_target == codegen_target
+      return nil unless cache_record.flags == flags
+      return nil unless cache_record.prelude == prelude
 
-      data
+      cache_record
     rescue JSON::Error | IO::Error | ArgumentError | OverflowError
       nil
     end

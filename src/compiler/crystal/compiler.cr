@@ -924,16 +924,16 @@ module Crystal
       node = parse program, source
 
       compilation_skipped = false
-      if keeps_link_record? && (data = @current_cached_data)
+      if keeps_link_record? && (cache_record = @current_cached_data)
         cache = CacheDir.instance.directory_for(source)
-        if LinkRecord.read?(cache).try(&.matches_inputs?(data.serialized_hash)) &&
-           data.inputs_match?(program, @list_of_source_roots, @list_of_root_hashes,
+        if LinkRecord.read?(cache).try(&.matches_inputs?(cache_record.serialized_hash)) &&
+           cache_record.inputs_match?(program, @list_of_source_roots, @list_of_root_hashes,
              @parsed_source_digests, build_shape_identity, n_threads.to_u32)
           output = LinkRecord.destination(output_filename)
           with_file_lock(cache) do
             LinkRecord.with_output_lock(output) do
               if link = LinkRecord.read?(cache)
-                compilation_skipped = link.matches_inputs?(data.serialized_hash) && link.describes_executable?(cache, output)
+                compilation_skipped = link.matches_inputs?(cache_record.serialized_hash) && link.describes_executable?(cache, output)
               end
             end
           end
@@ -2240,7 +2240,7 @@ module Crystal
         io << "|prelude=" << prelude.to_json << "|flags=" << @flags.to_json
         io << "|host=" << Config.host_target
         io << "|options=" << {@link_flags, @mattr, @mcpu, @mcmodel.to_s}.to_json
-        LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]?.to_json }
+        LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << Config.environment_value(name).to_json }
       end
     end
 
@@ -2288,10 +2288,10 @@ module Crystal
     # was handed to `ObjectStage`, and leaves the record of the link
     # (*link_record_command*, *list_of_object_names* and
     # *list_of_hash_record_names*, see `LinkRecord`).
-    protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
-                                    output_filename : String, output_dir : String,
-                                    link_record_command : String?, list_of_object_names : Array(String),
-                                    list_of_hash_record_names : Array(String)) : Nil
+    def link_object_files(linker_name : String, command : String, args : Array(String)?,
+                          output_filename : String, output_dir : String,
+                          link_record_command : String?, list_of_object_names : Array(String),
+                          list_of_hash_record_names : Array(String)) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end

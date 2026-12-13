@@ -585,6 +585,19 @@ describe Crystal::LookupEvidence do
       evidence.list_of_digests.clear
       evidence.matches?([query]).should be_false
     end
+
+    context "at the boundary with no query" do
+      it "accepts an explicit empty record" do
+        Crystal::LookupEvidence.new.matches?([] of Crystal::Program::RecordedRequire).should be_true
+      end
+    end
+
+    context "just past the boundary with one extra result" do
+      it "rejects an unobserved query" do
+        query = Crystal::Program::RecordedRequire.new("dep", nil, [] of String)
+        Crystal::LookupEvidence.new.matches?([query]).should be_false
+      end
+    end
   end
 end
 
@@ -632,11 +645,45 @@ describe Crystal::DirectMacroEvidence do
       changed.direct_evidence.list_of_events[1] = changed.direct_evidence.list_of_events.first
       changed.reason_incomplete.should eq("unwitnessed macro value")
     end
+
+    context "at the boundary of one absent read" do
+      it "preserves its nil value" do
+        host = Crystal::Compiler.new
+        host.records_source_digests = true
+        host.record_macro_read_file("a", nil)
+        host.direct_evidence.reason_incomplete(host.macro_read_files, host.macro_file_checks).should be_nil
+      end
+    end
+
+    context "just past the boundary of a shared key" do
+      it "rejects a contradictory value" do
+        host = Crystal::Compiler.new
+        host.records_source_digests = true
+        host.record_macro_read_file("a", nil)
+        host.record_macro_read_file("a", "")
+        host.direct_evidence.reason_incomplete(host.macro_read_files, host.macro_file_checks).should_not be_nil
+      end
+    end
   end
 end
 
 describe Crystal::MacroProgramInputs do
   describe "#reason_incomplete" do
+    context "at the boundary with an explicit leaf" do
+      it "accepts a complete empty node" do
+        Crystal::MacroProgramInputs.new([] of String).reason_incomplete.should be_nil
+      end
+    end
+
+    context "just past the boundary when only execution evidence survives" do
+      it "refuses the missing invocation" do
+        with_inputs("lost_run") do |_, inputs|
+          inputs.macro_program_runs.clear
+          inputs.reason_incomplete.should_not be_nil
+        end
+      end
+    end
+
     it "refuses each lost edge including both halves and a repeated invocation" do
       with_inputs("edge_inventory") do |directory, inputs|
         tool = inputs.inputs_by_program.keys.first
@@ -701,5 +748,145 @@ describe "evidence decoding" do
       end
     end
     expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(%("count":0), %("lost":0))) }
+  end
+end
+
+describe "#observe" do
+  it "binds the original query" do
+    proof = Crystal::LookupEvidence.new
+    query = Crystal::Program::RecordedRequire.new("dep", nil, ["a"])
+    proof.observe(query)
+    proof.matches?([query]).should be_true
+  end
+  context "at the boundary with a duplicate" do
+    it "counts and verifies each occurrence" do
+      proof = Crystal::LookupEvidence.new
+      query = Crystal::Program::RecordedRequire.new("dep", nil, ["a"])
+      proof.observe(query)
+      proof.observe(query)
+      proof.count.should eq(2_u32)
+      proof.matches?([query, query]).should be_true
+    end
+  end
+  context "just past the boundary with a different origin" do
+    it "counts and verifies each occurrence" do
+      proof = Crystal::LookupEvidence.new
+      query = Crystal::Program::RecordedRequire.new("dep", nil, ["a"])
+      proof.observe(query)
+      proof.matches?([query.copy_with(relative_to: "")]).should be_false
+    end
+  end
+end
+
+describe "#record_environment" do
+  it "retains the value by content" do
+    proof = Crystal::DirectMacroEvidence.new
+    proof.record_environment("key", "value")
+    proof.environment["key"].should eq(Crystal::IncrementalCache.content_hash("value"))
+  end
+  context "at the boundary with a missing value" do
+    it "distinguishes absence from empty input" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.record_environment("key", nil)
+      proof.environment.has_key?("key").should be_true
+      proof.environment["key"].should be_nil
+    end
+  end
+  context "just past the boundary with an empty value" do
+    it "distinguishes absence from empty input" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.record_environment("key", "")
+      proof.environment["key"].should_not be_nil
+    end
+  end
+end
+
+describe "#record_command" do
+  it "records successful output" do
+    proof = Crystal::DirectMacroEvidence.new
+    proof.record_command("echo evidence", "evidence\n")
+    proof.commands.size.should eq(1)
+  end
+  context "at the boundary with empty output" do
+    it "checks exact output" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.record_command("true", "")
+      proof.reason_changed(true).should be_nil
+    end
+  end
+  context "just past the boundary with a changed result" do
+    it "checks exact output" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.record_command("true", "different")
+      proof.reason_changed(true).should_not be_nil
+    end
+  end
+end
+
+describe "#reason_changed" do
+  it "verifies the current environment" do
+    proof = Crystal::DirectMacroEvidence.new
+    proof.record_environment("PATH", Crystal::Config.environment_value("PATH"))
+    proof.reason_changed(false).should be_nil
+  end
+  context "at the boundary of an empty event sequence" do
+    it "requires a successful observation" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.reason_changed(true).should be_nil
+    end
+  end
+  context "just past the boundary of a failed command" do
+    it "requires a successful observation" do
+      proof = Crystal::DirectMacroEvidence.new
+      proof.record_command("false", "")
+      proof.reason_changed(true).should_not be_nil
+    end
+  end
+end
+
+describe "#required_sources" do
+  it "includes resolved dependencies" do
+    inputs = Crystal::MacroProgramInputs.new([] of String)
+    inputs.list_of_requires << Crystal::Program::RecordedRequire.new("dep", nil, ["a"])
+    inputs.required_sources(["root"]).should eq(Set{"root", "a"})
+  end
+  context "at the boundary of two identical roots" do
+    it "returns the distinct source inventory" do
+      inputs = Crystal::MacroProgramInputs.new([] of String)
+      inputs.required_sources(["root", "root"]).should eq(Set{"root"})
+    end
+  end
+  context "just past the boundary with a missing dependency" do
+    it "returns the distinct source inventory" do
+      inputs = Crystal::MacroProgramInputs.new([] of String)
+      inputs.required_sources(["root"]).includes?("dep").should be_false
+    end
+  end
+end
+
+describe "#record_generator_selection" do
+  it "records the original selection" do
+    program = Crystal::Program.new
+    query = Crystal::Program::RecordedRequire.new("gen", nil, ["tool.cr"])
+    program.record_generator_selection(query)
+    program.list_of_generator_queries.should eq([query])
+  end
+  context "at the boundary of repeated selections" do
+    it "checks all selections" do
+      program = Crystal::Program.new
+      query = Crystal::Program::RecordedRequire.new("gen", nil, ["tool.cr"])
+      program.record_generator_selection(query)
+      program.record_generator_selection(query)
+      program.selection_evidence.count.should eq(2_u32)
+    end
+  end
+  context "just past the boundary of a dropped selection" do
+    it "checks all selections" do
+      program = Crystal::Program.new
+      query = Crystal::Program::RecordedRequire.new("gen", nil, ["tool.cr"])
+      program.record_generator_selection(query)
+      program.list_of_generator_queries.clear
+      program.selection_evidence.matches?(program.list_of_generator_queries).should be_false
+    end
   end
 end

@@ -413,3 +413,78 @@ describe "macro replay evidence persist" do
     end
   end
 end
+
+describe "#load" do
+  it "loads matching snapshot bytes" do
+    with_project("snapshot_inputs") do |project|
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      snapshot = project.list_of_snapshots.first
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      File.file?("#{snapshot}.digest").should be_true
+      expect_build(project, "Hello world\n15\n0\n", reused: true)
+    end
+  end
+  context "at the boundary of an intact digest" do
+    it "checks the snapshot before adopting it" do
+      with_project("snapshot_inputs") do |project|
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        snapshot = project.list_of_snapshots.first
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        File.read("#{snapshot}.digest").should_not be_empty
+        expect_build(project, "Hello world\n15\n0\n", reused: true)
+      end
+    end
+  end
+  context "just past the boundary of a missing digest" do
+    it "checks the snapshot before adopting it" do
+      with_project("snapshot_inputs") do |project|
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        snapshot = project.list_of_snapshots.first
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        File.delete("#{snapshot}.digest")
+        report = expect_build(project, "Hello world\n15\n0\n", reused: false)
+        report.reason.should contain("could not be read")
+        report.reused?.should be_false
+      end
+    end
+  end
+end
+
+describe "#finish" do
+  it "replaces the previous digest after retyping" do
+    with_project("snapshot_inputs") do |project|
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      snapshot = project.list_of_snapshots.first
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      earlier = File.read("#{snapshot}.digest")
+      expect_build(project, "Hello world\n15\n0\n", reused: true)
+      File.read("#{snapshot}.digest").should_not eq(earlier)
+    end
+  end
+  context "at the boundary after restoring the helper" do
+    it "publishes matching snapshot evidence" do
+      with_project("snapshot_inputs") do |project|
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        snapshot = project.list_of_snapshots.first
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        File.exists?(snapshot).should be_true
+        expect_build(project, "Hello world\n15\n0\n", reused: true)
+        project.write("helper.cr", HELPER)
+        expect_build(project, "Hello world\n11\n0\n", reused: true)
+      end
+    end
+  end
+  context "just past the boundary after changing only the digest" do
+    it "publishes matching snapshot evidence" do
+      with_project("snapshot_inputs") do |project|
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        snapshot = project.list_of_snapshots.first
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        File.write("#{snapshot}.digest", "")
+        report = expect_build(project, "Hello world\n15\n0\n", reused: false)
+        report.reused?.should be_false
+        File.read("#{snapshot}.digest").should_not be_empty
+      end
+    end
+  end
+end

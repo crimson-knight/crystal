@@ -141,7 +141,7 @@ module Crystal
       interpret_check_args_toplevel do |arg|
         arg.accept self
         cmd = @last.to_macro_id
-        env_value = ENV[cmd]?
+        env_value = Config.environment_value(cmd)
         @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
         {% unless flag?(:without_llvm) %}
           @program.compiler.try &.direct_evidence.record_environment(cmd, env_value) if @program.macro_program_inputs
