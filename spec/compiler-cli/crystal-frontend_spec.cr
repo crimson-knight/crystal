@@ -92,7 +92,7 @@ describe "LLVM-free frontend (`src/compiler/frontend_main.cr` and `frontend_reac
       File.write(manifest, "name: sample_shard\nversion: 1.4.3\n")
       changed = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
       changed.status.exit_code.should eq(1)
-      changed.error.should contain("got 1.4.3")
+      changed.error.should contain(%(Error: expected SampleShard::VERSION == 1.4.2, got "1.4.3"))
       File.write(manifest, "name: sample_shard\nversion: 1.4.2\n")
       restored = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
       restored.should be_success
