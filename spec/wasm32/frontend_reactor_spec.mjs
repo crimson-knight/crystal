@@ -481,3 +481,66 @@ test("a retained heap cap blocks growth until zero or an omitted field resets it
     }
   }
 });
+
+test("an empty wildcard and a missing wildcard directory require different results", async () => {
+  const { fs, runCheck, writeText } = await createReactorHarness();
+  const request = { entry_filename: "/work/wildcard.cr", prelude: "empty" };
+  for (const wildcard of ["*", "**"]) {
+    writeText(request.entry_filename, 'require "./models/' + wildcard + '"\n');
+    const forced = { ...request, force_full: true };
+    assert.equal(runCheck(forced).exitCode, 0);
+    assert.equal(runCheck(request).response.mode, "unchanged");
+    assert.ok(fs.deleteNode("/work/models"));
+    const warm = runCheck(request);
+    const cold = runCheck(forced);
+    assert.equal(cold.exitCode, 1);
+    assert.match(cold.response.list_of_diagnostics.at(-1).message, /can't find file.*models/);
+    assert.equal(warm.exitCode, 2);
+    assert.match(warm.response.refusal_reason, /models/);
+    fs.mkdirs("/work/models");
+    const restored = runCheck(request);
+    assert.equal(restored.exitCode, 0);
+    assert.equal(restored.response.mode, "cold_full");
+    assert.equal(runCheck(forced).exitCode, restored.exitCode);
+    assert.equal(runCheck(request).response.mode, "unchanged");
+  }
+});
+
+test("a previous heap cap is cleared before reading the next JSON request", async () => {
+  const cap = 32 * 1024 * 1024;
+  const request = { entry_filename: "/work/input.cr", prelude: "empty" };
+  for (const reset of [{ memory_limit_bytes: 0 }, {}]) {
+    const { host, writeText, runCheck } = await createReactorHarness();
+    writeText(request.entry_filename, "1\n");
+    assert.equal(runCheck(request).response.mode, "cold_full");
+    assert.equal(runCheck({ ...request, memory_limit_bytes: cap }).response.mode, "unchanged");
+    assert.ok(host.memory.buffer.byteLength < cap);
+    // Trailing JSON whitespace forces the allocation in the file adapter.
+    const large = JSON.stringify({ ...request, ...reset }) + " ".repeat(cap + 1);
+    const result = runCheck(large);
+    assert.equal(result.exitCode, 0, JSON.stringify(result.response));
+    assert.equal(result.response.mode, "unchanged");
+    assert.ok(host.memory.buffer.byteLength > cap);
+    assert.equal(runCheck(request).response.mode, "unchanged");
+  }
+});
+
+test("the reactor distinguishes Int64 input overflow from a representable invalid heap cap", async () => {
+  const { runCheck, writeText } = await createReactorHarness();
+  const request = { entry_filename: "/work/limits.cr", prelude: "empty" };
+  writeText(request.entry_filename, "1\n");
+  for (const value of ["9223372036854775807", "-9223372036854775808"]) {
+    const result = runCheck('{"memory_limit_bytes":' + value + '}');
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.response.list_of_diagnostics[0].message,
+      "memory_limit_bytes must be between 0 and 4294967295, got " + value);
+  }
+  for (const value of ["9223372036854775808", "-9223372036854775809", '""', '"text"']) {
+    const result = runCheck('{"memory_limit_bytes":' + value + '}');
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.response.mode, "reactor_fault");
+    const message = result.response.list_of_diagnostics[0].message;
+    assert.match(message, /JSON::.*(memory_limit_bytes|Int64|integer|number)/is);
+    assert.equal(runCheck(request).exitCode, 0);
+  }
+});
