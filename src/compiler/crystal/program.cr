@@ -669,6 +669,8 @@ module Crystal
       static_array.instantiate([type, NumberLiteral.new(size)] of TypeVar)
     end
 
+    # A lookup as written, its optional origin and the exact ordered result
+    # selected by the resolver during this compilation.
     record RecordedRequire, filename : String, relative_to : String?, list_of_found_filenames : Array(String) do
       include JSON::Serializable
     end

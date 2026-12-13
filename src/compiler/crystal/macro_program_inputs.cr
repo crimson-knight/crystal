@@ -190,6 +190,8 @@ module Crystal
           end
         elsif compile_inputs
           @inputs_by_program[program_filename] = compile_inputs
+        else
+          @unusable_reason ||= "missing compilation inputs for #{program_filename}"
         end
 
         program_path = MacroProgramInputs.input_path(program_filename, working_directory)
@@ -223,13 +225,17 @@ module Crystal
       elsif !@list_of_generator_queries.empty? || !@list_of_requires.empty? || !@list_of_glob_requires.empty? || !@macro_read_files.empty? || !@macro_file_checks.empty?
         return "the program for checking macro reads is missing"
       end
+      # Each program must retain both halves, including nested programs.
+      # Neither a source list nor a compilation alone is sufficient.
+      unless @source_filenames_by_program.keys.to_set == @inputs_by_program.keys.to_set
+        return "incomplete macro program evidence"
+      end
       @source_filenames_by_program.each do |tool, filenames|
         unless filenames.includes?(tool) && filenames.all? { |path| @fingerprint_by_filename.has_key?(path) }
           return "incomplete generator sources for #{tool}"
         end
       end
-      @inputs_by_program.each do |tool, inputs|
-        return "missing generator source list for #{tool}" unless @source_filenames_by_program.has_key?(tool)
+      @inputs_by_program.each_value do |inputs|
         if reason = inputs.reason_changed(n_threads, program)
           return reason
         end

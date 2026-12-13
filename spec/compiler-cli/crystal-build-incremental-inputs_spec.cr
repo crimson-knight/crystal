@@ -469,7 +469,7 @@ describe "`crystal build --incremental` without a build server" do
   context "when the caller changes what it selects" do
     it "checks a new preferred application require with both parsing modes" do
       {"0", "1"}.each do |parallel|
-        with_tempfile("app-resolution", "app-resolution-cache") do |directory, cache|
+        with_tempfile("app-resolution", "cache-app-resolution") do |directory, cache|
           project = IncrementalProject.new(directory, cache)
           env = {"CRYSTAL_PARALLEL_PARSE" => parallel}
           project.write("main.cr", %(require "./support/prefix"\nprint PREFIX\n))
@@ -485,7 +485,7 @@ describe "`crystal build --incremental` without a build server" do
     end
 
     it "resolves the original run query after adding and removing a preferred generator" do
-      with_tempfile("run-resolution", "run-resolution-cache") do |directory, cache|
+      with_tempfile("run-resolution", "cache-run-resolution") do |directory, cache|
         project = IncrementalProject.new(directory, cache)
         project.write("main.cr", %({{ run("./tools/render") }}\n))
         project.write("tools/render/render.cr", %(print "print 1"\n))
@@ -499,7 +499,7 @@ describe "`crystal build --incremental` without a build server" do
     end
 
     it "keeps stdin independent from disk through persisted inference" do
-      with_tempfile("stdin-persist", "stdin-persist-cache") do |directory, cache|
+      with_tempfile("stdin-persist", "cache-stdin-persist") do |directory, cache|
         project = IncrementalProject.new(directory, cache)
         env = {"CRYSTAL_INFER_PERSIST" => "1"}
         first = %(print "A"\n)
@@ -513,7 +513,7 @@ describe "`crystal build --incremental` without a build server" do
     end
 
     it "publishes executable evidence only after a real build" do
-      with_tempfile("check-only", "check-only-cache") do |directory, cache|
+      with_tempfile("check-only", "cache-check-only") do |directory, cache|
         project = IncrementalProject.new(directory, cache)
         project.write("main.cr", %(print "A"\n))
         expect_build(project, "A", rebuilt: true)
@@ -527,7 +527,7 @@ describe "`crystal build --incremental` without a build server" do
     end
 
     it "refuses missing caller fields one at a time before a restored-time edit" do
-      with_tempfile("lost-evidence", "lost-evidence-cache") do |directory, cache|
+      with_tempfile("lost-evidence", "cache-lost-evidence") do |directory, cache|
         project = IncrementalProject.new(directory, cache)
         project.write("main.cr", %(print {{ read_file("data/text") }}\nprint {{ file_exists?("flag") }}\n{{ run("./tools/emit", "data/value") }}\n))
         project.write("tools/emit.cr", %(print "print ", File.read(ARGV[0]).inspect\n))
@@ -554,7 +554,7 @@ describe "`crystal build --incremental` without a build server" do
     end
 
     it "finishes nested generators whose filenames share the same cache folder" do
-      with_tempfile("nested-collision", "nested-collision-cache") do |directory, cache|
+      with_tempfile("nested-collision", "cache-nested-collision") do |directory, cache|
         project = IncrementalProject.new(directory, cache)
         project.write("main.cr", %({{ run("./tools/a-b") }}\n))
         project.write("tools/a-b.cr", %(print "print ", {{ run("./a/b") }}\n))

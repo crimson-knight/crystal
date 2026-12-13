@@ -34,7 +34,7 @@ private def with_inputs(name : String, &)
     write_file(output, "executable\n")
 
     inputs = Crystal::MacroProgramInputs.new([output])
-    inputs.observe_run(tool, ["views/page.txt", "partials"], directory, [compiled_source(tool)])
+    inputs.observe_run(tool, ["views/page.txt", "partials"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
     inputs.reason_changed.should be_nil
     yield directory, inputs
   end
@@ -54,10 +54,10 @@ describe Crystal::MacroProgramInputs do
           tool = File.join(directory, "emit.cr")
           write_file(tool, "print 1")
           full = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 200_000_u32)
-          full.observe_run(tool, [] of String, directory, [compiled_source(tool)])
+          full.observe_run(tool, [] of String, directory, [compiled_source(tool)], full.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           full.reason_changed.should be_nil
           empty = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 0_u32)
-          empty.observe_run(tool, [] of String, directory, [compiled_source(tool)])
+          empty.observe_run(tool, [] of String, directory, [compiled_source(tool)], empty.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           empty.tree_listing_by_folder[directory].should eq(Crystal::MacroProgramInputs::UNKNOWN_LISTING)
           empty.reason_changed.should eq("the files under #{directory}, which a macro program can read, changed")
         end
@@ -124,7 +124,7 @@ describe Crystal::MacroProgramInputs do
         inputs.list_of_excluded_paths.should eq([File.join(directory, "views", "app")])
 
         write_keeping_mtime(layout, "LAYOUT\n")
-        inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+        inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
         inputs.fingerprint_by_filename[layout].content_hash.should_not eq(original.content_hash)
         inputs.reason_changed.should be_nil
         write_keeping_mtime(layout, "layout\n")
@@ -146,7 +146,7 @@ describe Crystal::MacroProgramInputs do
       it "refuses the missing evidence even for the previous tool" do
         with_inputs("reset_manifest") do |directory, inputs|
           tool = File.join(directory, "tools", "render.cr")
-          manifest = Crystal::MacroProgramInputs.new([] of String)
+          manifest = inputs.inputs_by_program[tool]
           inputs.observe_run(tool, [] of String, directory, [compiled_source(tool)], manifest)
           inputs.inputs_by_program[tool].should be(manifest)
           inputs.clear
@@ -200,7 +200,7 @@ describe Crystal::MacroProgramInputs do
         inputs = Crystal::MacroProgramInputs.new([] of String)
         path = File.join(directory, "data", "value")
         write_file(path, "a")
-        inputs.observe_run(tool, ["x" * 4096, "nul\0byte", "data/value"], directory, [compiled_source(tool)])
+        inputs.observe_run(tool, ["x" * 4096, "nul\0byte", "data/value"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
         inputs.reason_changed.should be_nil
         write_keeping_mtime(path, "b")
         inputs.reason_changed.should_not be_nil
@@ -213,7 +213,7 @@ describe Crystal::MacroProgramInputs do
           tool = File.join(directory, "tools", "render.cr")
           write_file(tool, %(puts "render"\n))
           inputs = Crystal::MacroProgramInputs.new([] of String)
-          inputs.observe_run(tool, ["data/input.txt"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["data/input.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should be_nil
 
           write_file(File.join(directory, "data", "input.txt"), "late\n")
@@ -228,15 +228,15 @@ describe Crystal::MacroProgramInputs do
           layout = File.join(directory, "views", "layout.txt")
           tool = File.join(directory, "tools", "render.cr")
           first = inputs.fingerprint_by_filename[layout]
-          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should be_nil
           write_keeping_mtime(layout, "LAYOUT\n")
-          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.fingerprint_by_filename[layout].should eq(first)
           reason = "macro runs observed different contents of #{layout}"
           inputs.reason_changed.should eq(reason)
           write_keeping_mtime(layout, "layout\n")
-          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should eq(reason)
           Crystal::MacroProgramInputs.from_json(inputs.to_json).reason_changed.should eq(reason)
         end
@@ -249,14 +249,14 @@ describe Crystal::MacroProgramInputs do
           first = inputs.tree_listing_by_folder[folder]
           path = File.join(folder, "nested", "extra")
           Dir.mkdir(path)
-          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           reason = "macro runs observed different listings of #{folder}"
           inputs.tree_listing_by_folder[folder].should eq(first)
           inputs.reason_changed.should eq(reason)
           Dir.delete(path)
           inputs.reason_changed.should eq(reason)
           inputs.clear
-          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["partials"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should be_nil
         end
       end
@@ -417,12 +417,12 @@ describe Crystal::MacroProgramInputs do
           write_file(tool, "print 1")
           Dir.mkdir_p(nested)
           inputs = Crystal::MacroProgramInputs.new([] of String, maximum_entry_count: 2_u32)
-          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should be_nil
           inputs.fingerprint_by_filename.has_key?(last).should be_false
           inputs.clear
           write_file(last, "")
-          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.reason_changed.should be_nil
           inputs.fingerprint_by_filename[last].byte_size.should eq(0_u64)
           accepted = inputs.tree_listing_by_folder[folder]
@@ -432,7 +432,7 @@ describe Crystal::MacroProgramInputs do
           # crosses the shared limit in the recursive call.
           write_file(extra, "")
           Crystal::MacroProgramInputs.read_listing(folder, true, [] of String, 2_u32).should be_nil
-          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.tree_listing_by_folder[folder].should eq(Crystal::MacroProgramInputs::UNKNOWN_LISTING)
           inputs.fingerprint_by_filename.has_key?(extra).should be_false
           reason = "the files under #{folder}, which a macro program can read, changed"
@@ -440,7 +440,7 @@ describe Crystal::MacroProgramInputs do
           File.delete(extra)
           inputs.reason_changed.should eq(reason)
           inputs.clear
-          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)])
+          inputs.observe_run(tool, ["data"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool]? || Crystal::MacroProgramInputs.new([] of String))
           inputs.tree_listing_by_folder[folder].should eq(accepted)
           inputs.reason_changed.should be_nil
         end

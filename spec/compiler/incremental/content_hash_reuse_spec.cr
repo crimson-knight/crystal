@@ -820,3 +820,44 @@ describe Crystal::AllocationHints do
     end
   end
 end
+
+describe ".load" do
+  it "loads a current record with explicitly empty observation sets" do
+    with_tempfile("current_cache") do |directory|
+      record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty", {} of String => Crystal::FileFingerprint)
+      Crystal::IncrementalCache.save(directory, record)
+      saved = Crystal::IncrementalCache.load(directory, "version", "host", [] of String, "empty") || fail "missing cache"
+      saved.macro_program_runs.should be_empty
+      saved.macro_read_files.should be_empty
+      saved.macro_file_checks.should be_empty
+    end
+  end
+
+  context "at the boundary of one recorded observation" do
+    it "distinguishes an absent input from missing evidence" do
+      with_tempfile("one_read") do |directory|
+        reads = {"absent" => nil} of String => String?
+        record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty",
+          {} of String => Crystal::FileFingerprint, macro_read_files: reads)
+        Crystal::IncrementalCache.save(directory, record)
+        saved = Crystal::IncrementalCache.load(directory, "version", "host", [] of String, "empty") || fail "missing cache"
+        saved.macro_read_files.has_key?("absent").should be_true
+        saved.macro_read_files["absent"].should be_nil
+      end
+    end
+  end
+
+  context "just past the boundary with a missing or different input format" do
+    it "refuses to load either record" do
+      with_tempfile("other_format") do |directory|
+        Dir.mkdir_p(directory)
+        path = File.join(directory, Crystal::IncrementalCache::CACHE_FILENAME)
+        record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty", {} of String => Crystal::FileFingerprint)
+        File.write(path, record.to_json.sub("input_format", "absent"))
+        Crystal::IncrementalCache.load(directory, "version", "host", [] of String, "empty").should be_nil
+        File.write(path, record.to_json.sub(Crystal::IncrementalCacheData::INPUT_FORMAT, "other"))
+        Crystal::IncrementalCache.load(directory, "version", "host", [] of String, "empty").should be_nil
+      end
+    end
+  end
+end

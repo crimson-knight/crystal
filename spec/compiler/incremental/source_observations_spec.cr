@@ -222,3 +222,98 @@ describe Crystal::Program do
     end
   end
 end
+
+private def check_generator_query(directory : String, query : String) : Crystal::Program
+  compiler = Crystal::Compiler.new
+  compiler.no_codegen = true
+  source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), %({{ run(#{query.inspect}) }}))
+  compiler.compile(source, File.join(directory, "app")).program
+end
+
+describe "#interpret_run" do
+  it "retains the original query, lookup location and selected filename" do
+    with_tempfile("selected_generator") do |directory|
+      Dir.mkdir_p(File.join(directory, "emit"))
+      selected = File.join(directory, "emit/emit.cr")
+      File.write(selected, %(print "nil"\n))
+      program = check_generator_query(directory, "./emit")
+      choice = program.set_of_generator_queries.first
+      choice.filename.should eq("./emit")
+      choice.relative_to.should eq(File.join(directory, "main.cr"))
+      choice.list_of_found_filenames.should eq([selected])
+    end
+  end
+
+  context "at the boundary of an absolute filename" do
+    it "keeps the uniquely selected path as a program run" do
+      with_tempfile("absolute_generator") do |directory|
+        Dir.mkdir_p(directory)
+        tool = File.join(directory, "emit.cr")
+        File.write(tool, %(print "nil"\n))
+        program = check_generator_query(directory, tool)
+        program.set_of_generator_queries.should be_empty
+        program.set_of_macro_program_runs.first.filename.should eq(tool)
+      end
+    end
+  end
+
+  context "just past the boundary with no matching program" do
+    it "reports the failed query" do
+      with_tempfile("missing_generator") do |directory|
+        Dir.mkdir_p(directory)
+        expect_raises(Crystal::CodeError, /missing_generator_tool/) do
+          check_generator_query(directory, "./missing_generator_tool")
+        end
+      end
+    end
+  end
+end
+
+private def compile_with_owned_link(directory : String, code : String) : Crystal::Program
+  compiler = Crystal::Compiler.new
+  compiler.prelude = "empty"
+  compiler.no_codegen = true
+  source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), code)
+  compiler.compile_configure_program(source, File.join(directory, "app")) do |program|
+    link = File.join(directory, "owned")
+    program.tempfiles.should be_empty
+    File.write(link, "owned")
+    program.tempfiles << link
+    program.tempfiles.first.should eq(link)
+    File.exists?(link).should be_true
+  end.program
+end
+
+describe "#semantic" do
+  it "clears only links owned by this program" do
+    with_tempdir("owned_link") do
+      File.write("retained", "other caller")
+      program = compile_with_owned_link(Dir.current, "nil")
+      program.tempfiles.should be_empty
+      File.exists?("owned").should be_false
+      File.read("retained").should eq("other caller")
+    end
+  end
+
+  context "at the boundary of an empty source" do
+    it "permits repeated cleanup" do
+      with_tempdir("empty_link") do
+        program = compile_with_owned_link(Dir.current, "")
+        program.cleanup_files
+        program.tempfiles.should be_empty
+        File.exists?("owned").should be_false
+      end
+    end
+  end
+
+  context "just past the boundary with a failed semantic pass" do
+    it "releases the link before returning the error" do
+      with_tempdir("failed_link") do
+        expect_raises(Crystal::CodeError, /unknown_compiler_method/) do
+          compile_with_owned_link(Dir.current, "unknown_compiler_method")
+        end
+        File.exists?("owned").should be_false
+      end
+    end
+  end
+end
