@@ -149,3 +149,47 @@ test("the verified Node runtime supplies both release encodings with no external
     assert.deepEqual(brotliDecompressSync(readFileSync(path + ".br")), originals[i]);
   });
 });
+
+test("release host verification rejects incomplete, duplicated or changed tool inventories", t => {
+  const { root, run } = fixture(t);
+  const lock = join(repo, "scripts/wasm_frontend_host.lock");
+  const source = readFileSync(lock, "utf8");
+  const rows = source.trimEnd().split("\n").filter(line => line.startsWith("/"));
+  for (const name of ["bash", "python3", "ruby", "perl", "make", "cc", "c++", "ld", "clang", "tar", "curl", "git"]) {
+    assert.ok(rows.some(row => row.split(" ")[0].endsWith("/" + name)), name);
+  }
+  const inventory = join(root, "host.lock");
+  for (const altered of ["", source + rows[0] + "\n", source.replace(rows[0], ""), source.replace(/[a-f0-9]{64}/, "0".repeat(64))]) {
+    writeFileSync(inventory, altered);
+    const result = run('verify_frontend_host_tools "$TEST_LOCK"', { TEST_LOCK: inventory });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /host tool inventory SHA-256 mismatch/);
+  }
+});
+
+test("a second release writer cannot enter another build's staging area", t => {
+  const { root, run } = fixture(t);
+  const claim = join(root, "active");
+  assert.equal(run('claim_frontend_build "$CLAIM"', { CLAIM: claim }).status, 0);
+  writeFileSync(join(claim, "owner"), "first");
+  const result = run('claim_frontend_build "$CLAIM"', { CLAIM: claim });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /already claimed/);
+  assert.equal(readFileSync(join(claim, "owner"), "utf8"), "first");
+});
+
+test("the checkpoint audit rejects additional persistent state, dropped segments and table writes", t => {
+  const { run } = fixture(t);
+  const base = "(module\n (memory $0 1)\n (global $0 (mut i32) (i32.const 65536))\n";
+  function audit(extra) {
+    return run('printf "%s" "$WAT" | audit_frontend_checkpoint', { WAT: base + extra + "\n)\n" });
+  }
+  assert.equal(audit("").status, 0);
+  for (const extra of [" (global $1 (mut i32) (i32.const 1))", " (table.set $0)", " (data.drop $1)",
+    " (memory.init $0)", " (elem.drop $0)", " (memory $1 1)", " (table.init $0)"]) {
+    const result = audit(extra);
+    assert.notEqual(result.status, 0, extra);
+    assert.match(result.stderr, /incompatible checkpoint/);
+  }
+  assert.notEqual(run("audit_frontend_checkpoint < /dev/null").status, 0);
+});

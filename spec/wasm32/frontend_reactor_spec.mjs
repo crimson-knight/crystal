@@ -544,3 +544,51 @@ test("the reactor distinguishes Int64 input overflow from a representable invali
     assert.equal(runCheck(request).exitCode, 0);
   }
 });
+
+test("changing identities, deleting inputs and restoring a small project keep reactor storage bounded", async () => {
+  const { fs, host, reactor, writeText, runCheck, resetSession } = await createReactorHarness();
+  const entry = "/work/churn.cr";
+  const request = { entry_filename: entry, prelude: "empty" };
+  const program = n => [
+    "def left : Symbol", "  :left", "end",
+    "def right : Symbol", "  :right", "end",
+    "def value : Symbol", "  local_" + n + " = :state_" + n,
+    "  " + (n % 2 ? "left" : "right"), "  local_" + n, "end", "value", "",
+  ].join("\n");
+  let baseline;
+  for (let i = 1; i <= 1000; i++) {
+    writeText(entry, program(i));
+    const result = runCheck(request);
+    assert.equal(result.exitCode, 0, JSON.stringify(result.response));
+    assert.equal(runCheck(request).response.mode, "unchanged");
+    if (i % 50 === 0) {
+      assert.ok(fs.deleteNode(entry));
+      const missing = runCheck(request);
+      assert.equal(missing.exitCode, 1);
+      assert.match(missing.response.list_of_diagnostics[0].message, /does not exist/);
+      writeText(entry, program(i));
+      assert.equal(runCheck(request).response.mode, "cold_full");
+    }
+    if (i === 100) baseline = host.memory.buffer.byteLength;
+  }
+  const final = host.memory.buffer.byteLength;
+  console.log("WASI mixed churn at edits 100 and 1000 (bytes)", baseline, final);
+  assert.ok(final <= baseline + 16 * 1024 * 1024);
+  assert.equal(host.fds.size, 4);
+  const large = "a".repeat(4 * 1024 * 1024);
+  assert.equal(runCheck('{"entry_filename":"' + large).response.mode, "reactor_fault");
+  assert.equal(runCheck({ ...request, padding: large }).response.mode, "cold_full");
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  assert.ok(fs.nodes.get("/cache/request.json").data.byteLength < 1024);
+  assert.ok(fs.nodes.get("/cache/response.json").data.byteLength < 1024);
+  const snapshot = reactor.snapshotMemory();
+  host.memory.grow(1);
+  writeText(entry, ")\n");
+  assert.equal(runCheck(request).exitCode, 1);
+  reactor.restoreMemory(snapshot);
+  writeText(entry, program(1000));
+  assert.equal(runCheck(request).response.mode, "unchanged");
+  resetSession();
+  assert.equal(runCheck(request).response.mode, "cold_full");
+  assert.equal(host.fds.size, 4);
+});

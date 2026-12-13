@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Builds the LLVM-free Crystal front-end compiler (`crystal-frontend.wasm` and
 # `crystal-frontend-reactor.wasm`) for `wasm32-wasi` using the pinned toolchain
 # fetched and SHA-256-verified by `scripts/wasm32-tools.sh`, verifies the host
@@ -10,15 +10,23 @@
 #   scripts/build_wasm_frontend.sh
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Use the pinned host inventory even when a developer shell has selected
+# a different Xcode, package manager, compiler or scripting environment.
+export PATH=/usr/bin:/bin DEVELOPER_DIR=/Library/Developer/CommandLineTools
+unset BASH_ENV ENV PERL5LIB PERL5OPT PERLLIB PYTHONPATH PYTHONHOME RUBYOPT RUBYLIB NODE_OPTIONS NODE_PATH MAKEFLAGS MFLAGS MAKEFILES CXXFLAGS CFLAGS LDFLAGS SDKROOT
+export CC=/usr/bin/cc CXX=/usr/bin/c++
+ROOT="$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)"
 cd "$ROOT"
-
-mkdir -p .build
-export CRYSTAL_CACHE_DIR="${CRYSTAL_CACHE_DIR:-$ROOT/.build/crystal-cache}"
-mkdir -p "$CRYSTAL_CACHE_DIR"
-
+frontend_platform=Darwin-arm64
 # shellcheck source=wasm_frontend_host.sh
 source "$ROOT/scripts/wasm_frontend_host.sh"
+verify_frontend_host_tools "$ROOT/scripts/wasm_frontend_host.lock"
+mkdir -p .build
+claim_frontend_build "$ROOT/.build/frontend.active"
+STAGE=
+trap 'if [[ -n "$STAGE" ]]; then /bin/rm -rf "$STAGE"; fi; /bin/rm -d "$ROOT/.build/frontend.active"' EXIT
+export CRYSTAL_CACHE_DIR="$ROOT/.build/crystal-cache"
+mkdir -p "$CRYSTAL_CACHE_DIR"
 HOST_CRYSTAL="${HOST_CRYSTAL:-/opt/homebrew/opt/agent-crystal/libexec/agent-crystal-bin}"
 export LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm@21/bin/llvm-config}"
 ACTUAL_BOOTSTRAP_SHA256="$(verified_frontend_pin agent-crystal "$HOST_CRYSTAL")"
@@ -30,9 +38,9 @@ LLVM_VER="$("$LLVM_CONFIG" --version)"
   exit 1
 }
 HOST_TRIPLE="$("$LLVM_CONFIG" --host-target)"
-NATIVE_LIB_PATH="${CRYSTAL_LIBRARY_PATH:-/opt/homebrew/lib}"
+export NATIVE_LIB_PATH=/opt/homebrew/lib
 STAGE="$(mktemp -d "$ROOT/.build/frontend.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+
 
 # Share only the approved archives. The executables and libraries always
 # come from a fresh extraction, even when a legacy cache has .sha256 markers.
@@ -41,7 +49,7 @@ export WASM32_TOOLS_DIR="$STAGE/tools"
 scripts/wasm32-tools.sh
 tools="$WASM32_TOOLS_DIR"
 export CRYSTAL_SPEC_WASM32_LIBS="$tools/wasm-libs"
-export PATH="$tools/binaryen/bin:$tools/wasmtime:$tools/wasm-ld:$tools/node/bin:$(dirname "$LLVM_CONFIG"):$PATH"
+export PATH="$tools/binaryen/bin:$tools/wasmtime:$tools/wasm-ld:$tools/node/bin:$PATH"
 CRYSTAL_WASM_LD_SHA256="$(verified_frontend_pin wasm-ld "$(command -v wasm-ld)")"
 CRYSTAL_WASM_OPT_SHA256="$(verified_frontend_pin wasm-opt "$(command -v wasm-opt)")"
 WASMTIME_SHA256="$(verified_frontend_pin wasmtime "$(command -v wasmtime)")"
@@ -136,6 +144,9 @@ test "$BAD_STATUS" -eq 1
 grep -q '"line":5' "$SMOKE_DIR/bad.err"
 
 build_wasm_module src/compiler/frontend_reactor.cr .build/crystal-frontend-reactor.wasm -Dwithout_main "$OPT_LEVEL"
+
+verified_frontend_pin wasm-opt "$(command -v wasm-opt)" > /dev/null
+wasm-opt .build/crystal-frontend-reactor.wasm --all-features --print | audit_frontend_checkpoint
 
 echo "→ Verifying WASI command and reactor modules with Node test suite"
 node --test --test-concurrency=1 \

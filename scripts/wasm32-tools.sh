@@ -73,7 +73,11 @@ if [ "${1:-}" = "--env" ]; then
 fi
 
 sha256_of() {
-  if command -v shasum >/dev/null; then shasum -a 256 "$1" | cut -d' ' -f1; else sha256sum "$1" | cut -d' ' -f1; fi
+  if [[ -x /usr/bin/perl ]]; then
+    /usr/bin/perl -MDigest::SHA -e 'open my $f, "<", $ARGV[0] or die $!; print Digest::SHA->new(256)->addfile($f)->hexdigest, "\n" ' "$1"
+  else
+    sha256sum "$1" | cut -d' ' -f1
+  fi
 }
 
 # fetch NAME URL SHA256 TAR_FLAGS [MEMBER...] checks the release archive

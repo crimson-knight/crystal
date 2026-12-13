@@ -1,12 +1,69 @@
 #!/usr/bin/env bash
 # Sourced by the release builder and Fork CI. Read expectations only from the
 # committed lock. Neither the cache marker nor PATH is an authority for pins.
-frontend_lock="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/wasm_frontend.lock"
-frontend_platform="$(uname -s)-$(uname -m)"
+frontend_script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+frontend_lock="$frontend_script_dir/wasm_frontend.lock"
+
+# The signed system shell and Perl are the bootstrap trust base. Verify
+# the exact reviewed roster, including the launchers and the CLT programs
+# behind them, before looking up or executing the remaining build tools.
+verify_frontend_host_tools() {
+  /usr/bin/perl -MDigest::SHA=sha256_hex -e '
+    use strict;
+    use warnings;
+    my ($lock, $expected) = @ARGV;
+    open my $fh, "<", $lock or die "missing host tool inventory: $!\n";
+    my $text = do { local $/; <$fh> };
+    die "host tool inventory SHA-256 mismatch\n" unless sha256_hex($text) eq $expected;
+    my %seen;
+    for (split /\n/, $text) {
+      next if /^#/;
+      my ($path, $version, $pin) = split;
+      die "bad host pin: $_\n" unless $pin =~ /^[a-f0-9]{64}$/ && !$seen{$path}++;
+      die "missing executable $path\n" unless -f $path && -x $path;
+      open my $file, "<", $path or die "$path: $!\n";
+      my $actual = Digest::SHA->new(256)->addfile($file)->hexdigest;
+      die "$path ($version) SHA-256 mismatch\n" unless $actual eq $pin;
+    }
+    print "Verified ", scalar(keys %seen), " pinned host executables\n";
+  ' "$1" 3286341be5612981d271d63f475c7ab91dd117ded00dcb28d423c751b1037b22
+}
+
+claim_frontend_build() {
+  mkdir "$1" 2>/dev/null || {
+    echo "Frontend build directory already claimed or unavailable: $1" >&2
+    return 1
+  }
+}
+
+# Binaryen prints one expression per line. A fiber-free reactor can
+# rewind memory between calls only with a static table and the ABI stack
+# pointer as its sole mutable global. Data segments must stay available.
+audit_frontend_checkpoint() {
+  LC_ALL=C awk '
+    /^\(module/ { modules++ }
+    /^ +\(memory / { memories++ }
+    /\(global .*\(mut / {
+      globals++
+      if ($0 !~ /\(mut i32\) \(i32.const [0-9]+\)/) bad++
+    }
+    /\((table\.(set|grow|fill|copy|init)|memory\.init|data\.drop|elem\.drop)[ )]/ { bad++ }
+    /\(import .*\((memory|table|global) / { bad++ }
+    END {
+      if (modules != 1 || memories != 1 || globals != 1 || bad) {
+        print "incompatible checkpoint ABI", modules, memories, globals, bad > "/dev/stderr"
+        exit 1
+      }
+      print "Verified reactor checkpoint ABI"
+    }
+  '
+}
+
+frontend_platform="${frontend_platform:-$(uname -s)-$(uname -m)}"
 
 sha256_of() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | cut -d' ' -f1
+  if [[ -x /usr/bin/perl ]]; then
+    /usr/bin/perl -MDigest::SHA -e 'open my $f, "<", $ARGV[0] or die $!; print Digest::SHA->new(256)->addfile($f)->hexdigest, "\n" ' "$1"
   else
     sha256sum "$1" | cut -d' ' -f1
   fi
@@ -40,16 +97,18 @@ compress_frontend_modules() {
 }
 
 frontend_source_stamp() {
-  python3 - "$ACTUAL_BOOTSTRAP_SHA256" "$LLVM_CONFIG_SHA256" "$frontend_lock" "${BASH_SOURCE[0]}" <<'PY'
+  python3 - "$ACTUAL_BOOTSTRAP_SHA256" "$LLVM_CONFIG_SHA256" "$frontend_lock" "$frontend_script_dir/wasm_frontend_host.lock" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib, os, sys
 
 digest = hashlib.sha256()
-for pin in sys.argv[1:3]:
+for pin in [*sys.argv[1:3], os.getcwd(), os.environ.get("NATIVE_LIB_PATH", ""), os.environ.get("LLVM_CONFIG", "")]:
     digest.update(pin.encode() + b"\0")
 
 def include(path, label):
     digest.update(os.fsencode(label) + b"\0")
     if os.path.islink(path):
+        if not os.path.realpath(path).startswith(os.getcwd() + os.sep):
+            raise ValueError("host source symlink leaves tree: " + path)
         digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
     else:
         with open(path, "rb") as source:
@@ -57,8 +116,11 @@ def include(path, label):
 
 for path in ["Makefile", "bin/crystal", *sys.argv[3:]]:
     include(path, os.path.basename(path))
+def fail_scan(error):
+    raise error
+
 for root in ["src", "lib"]:
-    for directory, dirs, files in os.walk(root):
+    for directory, dirs, files in os.walk(root, onerror=fail_scan):
         dirs.sort()
         for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(directory, d))]):
             path = os.path.join(directory, name)
@@ -78,8 +140,11 @@ prepare_frontend_host() {
   if [[ -f "$output" && -x "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" ]]; then
     BUILT_HOST_BIN_SHA256="$(sha256_of "$output")"
     if [[ "$(cat "$stamp")" == "$SOURCE_TREE_STAMP $BUILT_HOST_BIN_SHA256" ]]; then
-      echo "→ Reusing verified host $BUILT_HOST_BIN_SHA256"
-      return
+      version="$("$output" --version)"
+      if [[ "$version" == "Crystal $(cat src/VERSION) [$SOURCE_TREE_STAMP]"* ]]; then
+        echo "→ Reusing verified host $BUILT_HOST_BIN_SHA256"
+        return
+      fi
     fi
   fi
 
