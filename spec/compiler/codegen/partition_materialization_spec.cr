@@ -43,6 +43,9 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   @written_at = StaticArray(Time::Instant?, 2).new(nil)
   @ready_at = StaticArray(Time::Instant?, 2).new(nil)
   @read_before_prepare = StaticArray(Float64?, 2).new(nil)
+  {% if flag?(:without_mt) %}
+    @first_finish_before_second : Float64?
+  {% end %}
   @hashed_at = StaticArray(Time::Instant?, 2).new(nil)
   @loaded_at = StaticArray(Time::Instant?, 2).new(nil)
 
@@ -111,6 +114,12 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
       ready = @ready_at[index] || fail "missing object for part #{index}"
       timing.finished_seconds.should be >= (ready - start).total_seconds
       timing.finished_seconds.should be <= (returned - start).total_seconds
+      {% if flag?(:without_mt) %}
+        if index == 0
+          captured = @first_finish_before_second || fail "missing transition to the second emission"
+          timing.finished_seconds.should eq(captured)
+        end
+      {% end %}
     end
   end
 
@@ -129,6 +138,19 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   # the real optimizer, emitter and optional record writer.
   private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
     partition.finished_seconds.should eq(0.0)
+    {% if flag?(:without_mt) %}
+      # A serial builder must publish part zero's time before starting part
+      # one. Stamping both at the end charges the second emission twice.
+      if partition.index == 1_u32
+        entered = Time.instant
+        first = list_of_partitions[0]
+        first.index.should eq(0_u32)
+        ready = @ready_at[0] || fail "first object missing at second emission"
+        first.finished_seconds.should be >= (ready - first.started_at).total_seconds
+        first.finished_seconds.should be <= (entered - first.started_at).total_seconds
+        @first_finish_before_second = first.finished_seconds
+      end
+    {% end %}
     File.exists?(partition.object_name).should be_false
     super
     File.size(partition.object_name).should be > 0

@@ -256,14 +256,14 @@ private INDIRECT_IR = <<-LLVM
     context.try(&.dispose)
   end
 
-  private def assert_indirect_refusal(valid : String, invalid : String, diagnostic : String) : Nil
-    home, caller = verified_indirect_parts(INDIRECT_IR)
-    home.should contain("@__crystal_local.local_call = hidden alias")
-    caller.should contain("@__crystal_local.local_call(i32")
+  private def assert_indirect_refusal(valid : String, invalid : String, diagnostic : String, source : String = INDIRECT_IR) : Nil
+    home, caller = verified_indirect_parts(source)
+    home.should contain("@__crystal_local.local_call = hidden ")
+    caller.should contain("declare hidden i32 @__crystal_local.local_call(i32)")
     context = LLVM::Context.new
-    mod = parse_ir_module(context, INDIRECT_IR.sub(valid, invalid))
+    mod = parse_ir_module(context, source.sub(valid, invalid))
     before = mod.to_s
-    before.should contain("@local_call = internal alias")
+    before.should contain("@local_call = internal ")
     expect_raises(Exception, diagnostic) { mod.verify }
     indirect_plan(mod).should be_nil
     mod.to_s.should eq(before)
@@ -405,6 +405,42 @@ describe LLVM::Module do
         home.should contain("declare hidden i32 @__crystal_local.zzzz_impl(i32)")
         caller.should contain("define hidden i32 @__crystal_local.zzzz_impl(")
         caller.should_not contain("@resolver")
+      end
+
+      it "preserves explicit local binding independently of visibility" do
+        source = INDIRECT_IR.gsub("hidden", "dso_local").sub("@forward = alias", "@forward = dso_local alias")
+        home, caller = verified_indirect_parts(source)
+        home.should contain("@dispatch = dso_local ifunc")
+        home.should contain("@forward = dso_local alias")
+        home.should contain("@data_alias = dso_local alias")
+        caller.should contain("declare dso_local i32 @dispatch(i32)")
+        caller.should contain("declare dso_local i32 @forward(i32)")
+        caller.should contain("@data_alias = external dso_local global i32")
+      end
+
+      it "verifies a lone alias before promoting it for a remote caller" do
+        source = <<-LLVM
+          @local_call = internal alias i32 (i32), ptr @base
+          define i32 @base(i32 %x) { ret i32 %x }
+          define i32 @zzz_root() {
+            %x = call i32 @local_call(i32 41)
+            ret i32 %x
+          }
+          LLVM
+        assert_indirect_refusal("define i32 @base(i32 %x) { ret i32 %x }", "declare i32 @base(i32)", "Alias must point to a definition", source)
+      end
+
+      it "verifies a lone ifunc before promoting it for a remote caller" do
+        source = <<-LLVM
+          @local_call = internal ifunc i32 (i32), ptr @resolve
+          define ptr @resolve() { ret ptr @base }
+          define i32 @base(i32 %x) { ret i32 %x }
+          define i32 @zzz_root() {
+            %x = call i32 @local_call(i32 41)
+            ret i32 %x
+          }
+          LLVM
+        assert_indirect_refusal("define ptr @resolve", "define available_externally ptr @resolve", "IFunc resolver must be a definition", source)
       end
 
       it "refuses invalid ifunc linkage before promotion" do

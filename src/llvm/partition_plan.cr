@@ -24,8 +24,17 @@ class LLVM::PartitionPlan
     part_bitcode(unsigned_index(index))
   end
 
-  # Reads a part by its native unsigned index. Raises `Error` for a missing part
-  # or a disposed plan.
+  # Reads a part by its native unsigned index. The caller owns and disposes
+  # of the returned buffer. Raises `Error` for a missing part or a disposed plan.
+  #
+  # ```
+  # buffer = plan.part_bitcode(0_u32)
+  # begin
+  #   LLVM::Blake3.hexdigest(buffer.to_slice)
+  # ensure
+  #   buffer.dispose
+  # end
+  # ```
   def part_bitcode(index : UInt32) : MemoryBuffer
     part_index = checked_index(index)
     buffer = LibLLVMExt.partition_plan_part_bitcode(self, part_index, out error_message)
@@ -54,7 +63,18 @@ class LLVM::PartitionPlan
   end
 
   # Materializes a part by its native unsigned index, optionally computing
-  # its digest. Raises `Error` for a missing part or a disposed plan.
+  # its BLAKE3 digest. The caller owns the fresh context and disposes of
+  # it after using the module. The digest is `nil` when *hashes* is false.
+  # Raises `Error` for a missing part or a disposed plan.
+  #
+  # ```
+  # context, mod, _ = plan.load_part(0_u32, hashes: false)
+  # begin
+  #   mod.verify
+  # ensure
+  #   context.dispose
+  # end
+  # ```
   def load_part(index : UInt32, *, hashes : Bool = true) : {Context, Module, String?}
     part_index = checked_index(index)
     context = Context.new
