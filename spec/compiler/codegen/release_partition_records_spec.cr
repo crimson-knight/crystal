@@ -837,7 +837,7 @@ if can_split_release_fixture?
         program = File.join(directory, "program.cr")
         File.write(program, PARTITION_RECORDS_PROGRAM)
         output = File.join(directory, "program")
-        2.times do
+        2.times do |index|
           compiler = Crystal::Compiler.new
           compiler.release!
           compiler.release_units = 2
@@ -845,6 +845,7 @@ if can_split_release_fixture?
           compiler.debug = Crystal::Debug::None
           ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
           compiler.build(Crystal::Compiler::Source.new(program, PARTITION_RECORDS_PROGRAM), output)
+          compiler.compilation_skipped?.should eq(index == 1)
           partition_record_count(directory).should eq(2)
           Process.capture(output).should eq(PARTITION_RECORDS_OUTPUT)
         end
@@ -878,7 +879,33 @@ if can_split_release_fixture?
         signatures.should_not be_empty
         signatures.has_key?(helper).should be_false
         cache.file_fingerprints.has_key?(helper).should be_false
+        cache.file_fingerprints.should be_empty
         Process.capture(output).should eq(PARTITION_RECORDS_OUTPUT)
+
+        compiler.on_release_partition_plan = nil
+        expect_raises(Crystal::CodeError, "can't find file './helper'") do
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        end
+        compiler.compilation_skipped?.should be_false
+
+        File.write(helper, "puts 42\n")
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        compiler.compilation_skipped?.should be_false
+        Process.capture(output).should eq("42\n" + PARTITION_RECORDS_OUTPUT)
+        rebuilt = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
+        refreshed = rebuilt || raise "expected the replacement dependency in the cache"
+        refreshed.file_fingerprints.has_key?(File.real_path(helper)).should be_true
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        compiler.compilation_skipped?.should be_true
+
+        clean_output = File.join(directory, "clean")
+        clean = Crystal::Compiler.new
+        clean.release!
+        clean.release_units = 2
+        clean.no_cache = true
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| clean.flags.concat(flags.split) }
+        clean.build(Crystal::Compiler::Source.new(program, source), clean_output)
+        Process.capture(output).should eq(Process.capture(clean_output))
       end
     end
 
@@ -1181,6 +1208,9 @@ if can_split_release_fixture?
                 # Hold the OS thread. A channel receive would let this test
                 # itself move the caller to another scheduler after the join.
                 remote_done = Thread::WaitGroup.new(3)
+                locked = Thread::WaitGroup.new(1)
+                release_lock = Thread::WaitGroup.new(1)
+                contended = false
                 caller = 0_u64
                 result = build_partitioned_program_with(directory, label, release_partition_fibers: false) do |compiler|
                   compiler.release_partition_thread_pool = pool
@@ -1200,6 +1230,21 @@ if can_split_release_fixture?
                     when .loaded?
                       cached_before_prepare[partition.index] = !partition.reusable_record.nil?
                       prepared[partition.index] = Thread.current.object_id
+                    when .before_finish_dispatch?
+                      # Hold the actual pool lock on a different OS thread.
+                      # Release only after the first dispatch fails try_lock.
+                      pool.on_dispatch_contention = -> do
+                        pool.on_dispatch_contention = nil
+                        contended = true
+                        release_lock.done
+                      end
+                      Fiber::ExecutionContext::Isolated.new("registration contention") do
+                        pool.@mutex.synchronize do
+                          locked.done
+                          release_lock.wait(30.seconds) { raise "dispatch never attempted to take the held lock" }
+                        end
+                      end
+                      locked.wait(30.seconds) { raise "worker failed to take the registration lock" }
                     when .before_local_finish?
                       caller = Thread.current.object_id
                       # Every remote lane has finished its last chance to steal.
@@ -1216,6 +1261,7 @@ if can_split_release_fixture?
                 unit_with_partitions(result).reused_partition_count.should eq(label == "emitted" ? 0 : 4)
                 cold_reads.should eq([true, true, true, true])
                 cached_before_prepare.should eq(Array(Bool).new(4, label == "reused"))
+                contended.should be_true
                 prepared.uniq.size.should eq(4)
                 prepared.first.should eq(caller)
                 finished.should eq(prepared)
@@ -1342,7 +1388,7 @@ if can_split_release_fixture?
               elsif stage.emitting? || stage.reusing?
                 plan_states << plan.@disposed
               end
-              unless stage.before_local_finish? || stage.reading_record?
+              unless stage.before_local_finish? || stage.before_finish_dispatch? || stage.reading_record?
                 context = contexts[index] || raise "missing partition context"
                 stages[index] << stage
                 disposed[index] << disposed_partition?(partition, context)
@@ -1386,6 +1432,101 @@ if can_split_release_fixture?
     end
 
     {% unless flag?(:without_mt) %}
+      it "finishes both waves when the fiber spawner runs each body inline" do
+        with_tempfile("release_partition_inline") do |directory|
+          Dir.mkdir_p(directory)
+          completions = Channel(Exception?).new(1)
+          launches = 0_u8
+          ::spawn do
+            begin
+              build_partitioned_program_with(directory, "inline", release_units: 2, release_partition_fibers: true) do |compiler|
+                compiler.release_partition_fiber_spawner = ->(body : Proc(Nil)) do
+                  launches += 1
+                  body.call
+                end
+              end
+              completions.send(nil)
+            rescue ex
+              completions.send(ex)
+            end
+          end
+          select
+          when error = completions.receive
+            raise error if error
+          when timeout(90.seconds)
+            fail "inline fiber failed to return from registration"
+          end
+          launches.should eq(2)
+          partition_record_count(directory).should eq(2)
+          Process.capture(executable_of(directory, "inline")).should eq(PARTITION_RECORDS_OUTPUT)
+        end
+      end
+
+      it "releases every context and skips emission when preparation fails immediately after loading" do
+        with_tempfile("release_partition_prepare_failed") do |directory|
+          Dir.mkdir_p(directory)
+          failure = RuntimeError.new("prepare failed after loading partition 1")
+          {"threads", "fibers"}.each do |mode|
+            FileUtils.rm_rf(program_cache_directory(directory))
+            {% if Fiber.has_constant?(:ExecutionContext) %}
+              pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
+            {% end %}
+            contexts = Array(LLVM::Context?).new(2, nil)
+            cleaned = Array(Bool).new(2, false)
+            finished = Atomic(UInt8).new(0_u8)
+            plan_seen = [] of LLVM::PartitionPlan
+            observed = expect_raises(RuntimeError, "prepare failed after loading partition 1") do
+              build_partitioned_program_with(directory, "failed_#{mode}", release_units: 2, release_partition_fibers: mode == "fibers") do |compiler|
+                {% if Fiber.has_constant?(:ExecutionContext) %}
+                  compiler.release_partition_thread_pool = pool
+                {% end %}
+                compiler.on_release_partition_plan = ->(plan : LLVM::PartitionPlan) do
+                  plan_seen << plan
+                  nil
+                end
+                compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+                  index = partition.index
+                  if stage.loaded?
+                    contexts[index] = partition.@context
+                    raise failure if index == 1
+                  elsif stage.finished?
+                    finished.add(1)
+                  elsif stage.cleaned?
+                    context = contexts[index] || raise "missing loaded context"
+                    cleaned[index] = disposed_partition?(partition, context)
+                  end
+                  nil
+                end
+              end
+            end
+            {% if Fiber.has_constant?(:ExecutionContext) %}
+              pool.outstanding_job_count.should eq(0)
+              pool.thread_count.should eq(mode == "threads" ? 1 : 0)
+            {% end %}
+            observed.should be(failure)
+            plan_seen.first.@disposed.should be_true
+            cleaned.should eq([true, true])
+            finished.get.should eq(0)
+            partition_record_count(directory).should eq(0)
+            retry_label = "recovered_#{mode}"
+            build_partitioned_program_with(directory, retry_label, release_units: 2, release_partition_fibers: mode == "fibers") do |compiler|
+              {% if Fiber.has_constant?(:ExecutionContext) %}
+                compiler.release_partition_thread_pool = pool
+              {% end %}
+            end
+            partition_record_count(directory).should eq(2)
+            Process.capture(executable_of(directory, retry_label)).should eq(PARTITION_RECORDS_OUTPUT)
+            {% if Fiber.has_constant?(:ExecutionContext) %}
+              pool.outstanding_job_count.should eq(0)
+            {% end %}
+          ensure
+            {% if Fiber.has_constant?(:ExecutionContext) %}
+              pool.try &.close
+            {% end %}
+          end
+        end
+      end
+
       it "joins a partially emitted second wave before disposing abandoned partitions and recovers" do
         with_tempfile("release_partition_finish_abort") do |directory|
           Dir.mkdir_p(directory)

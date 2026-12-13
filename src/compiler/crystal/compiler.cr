@@ -2532,6 +2532,7 @@ module Crystal
     enum ReleasePartitionStage : UInt8
       ReadingRecord
       Loaded
+      BeforeFinishDispatch
       BeforeLocalFinish
       Emitting
       WritingRecord
@@ -2685,7 +2686,7 @@ module Crystal
           private Log = ::Log.for("crystal.release_partitions")
 
           @@shared : ReleasePartitionThreadPool?
-          @@shared_lock = Sync::Mutex.new
+          @@shared_lock = Thread::Mutex.new
 
           # Returns the process-wide pool shared by compilers unless a caller
           # supplies a pool of its own.
@@ -2711,8 +2712,14 @@ module Crystal
           # and the maximum number of concurrent jobs it will accept.
           getter maximum_thread_count : UInt8
 
-          @mutex = Sync::Mutex.new
+          # A fiber mutex can move the caller to another scheduler during
+          # Wave 2 registration, while it still owns a live LLVM context.
+          # Job channels have one free slot whenever their worker is idle.
+          @mutex = Thread::Mutex.new
           @workers = [] of Worker
+
+          # :nodoc:
+          property on_dispatch_contention : Proc(Nil)?
           @thread_count = 0_u8
           @outstanding_job_count = 0_u8
           @closed = false
@@ -2778,7 +2785,7 @@ module Crystal
           def run_on_slot(workers : WaitGroup?, preferred_slot : UInt8?, &job : ->) : UInt8
             workers.add if workers
             begin
-              @mutex.synchronize do
+              with_dispatch_lock do
                 raise Channel::ClosedError.new if @closed
                 if @outstanding_job_count >= @maximum_thread_count
                   raise CapacityExceededError.new("Release partition thread pool reached its cap of #{@maximum_thread_count} threads")
@@ -2818,6 +2825,18 @@ module Crystal
               return if @closed
               @closed = true
               @workers.each(&.job_channel.close)
+            end
+          end
+
+          private def with_dispatch_lock(&) : UInt8
+            unless @mutex.try_lock
+              @on_dispatch_contention.try &.call
+              @mutex.lock
+            end
+            begin
+              yield
+            ensure
+              @mutex.unlock
             end
           end
 
@@ -3384,7 +3403,11 @@ module Crystal
           fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
       rescue IO::Error
-        # File may have been deleted between compilation and cache save
+        # A partial roster would let the next build skip a missing or
+        # replaced dependency. Save signatures and allocation hints, but
+        # require a full check before reusing this executable.
+        fingerprints.clear
+        break
       end
 
       # Capture allocation sizing hints from the current compilation
@@ -4793,7 +4816,9 @@ module Crystal
             lane = remote_index + 1
             pool_slot_by_lane[lane] = start_partition_worker(workers, use_fibers) do
               run_lane.call(lane)
-              registered.wait
+              # A fiber spawner can complete inline, before registration
+              # returns. Only pool jobs own slots that need reserving.
+              registered.wait if join_threads
             end
           end
         end
@@ -4849,6 +4874,7 @@ module Crystal
             run_lane.call(0_u32)
           end
 
+          compiler.on_release_partition.try &.call(list_of_partitions.first, ReleasePartitionStage::BeforeFinishDispatch)
           Compiler.run_worker_wave(worker_count - 1, drain_all, local_worker) do |workers, remote_index|
             lane = remote_index + 1
             start_partition_worker(workers, use_fibers, preferred_slot: pool_slot_by_lane[lane]) do
