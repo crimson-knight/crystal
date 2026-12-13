@@ -861,3 +861,83 @@ describe ".load" do
     end
   end
 end
+
+describe "executable evidence" do
+  it "requires the inputs belonging to this link after a restored-time edit" do
+    with_tempfile("mismatched_generation") do |directory|
+      Dir.mkdir_p(directory)
+      source = File.join(directory, "test.cr")
+      output = File.join(directory, "app")
+      File.write(source, EMPTY_HELLO_WORLD_FIXTURE)
+      build_incremental(source, output).compilation_skipped?.should be_false
+      cache = File.join(Crystal::CacheDir.instance.directory_for(source), Crystal::IncrementalCache::CACHE_FILENAME)
+      earlier = File.read(cache)
+      Process.capture(output).should eq("hello world\n")
+      write_preserving_mtime(source, EMPTY_HELLO_WORLD_FIXTURE.sub("hello world", "HELLO WORLD"))
+      build_incremental(source, output).compilation_skipped?.should be_false
+      Process.capture(output).should eq("HELLO WORLD\n")
+      File.write(cache, earlier)
+      write_preserving_mtime(source, EMPTY_HELLO_WORLD_FIXTURE)
+      build_incremental(source, output).compilation_skipped?.should be_false
+      Process.capture(output).should eq("hello world\n")
+      build_incremental(source, output).compilation_skipped?.should be_true
+    end
+  end
+
+  it "repairs changed executable bytes with the same size and timestamp" do
+    with_tempfile("replaced_executable") do |directory|
+      Dir.mkdir_p(directory)
+      source = File.join(directory, "test.cr")
+      output = File.join(directory, "app")
+      File.write(source, EMPTY_HELLO_WORLD_FIXTURE)
+      build_incremental(source, output).compilation_skipped?.should be_false
+      original = File.read(output)
+      damaged = original.sub("hello world", "HELLO WORLD")
+      damaged.should_not eq(original)
+      damaged.bytesize.should eq(original.bytesize)
+      write_preserving_mtime(output, damaged)
+      rebuilt = build_incremental(source, output)
+      rebuilt.compilation_skipped?.should be_false
+      rebuilt.link_skipped?.should be_false
+      Process.capture(output).should eq("hello world\n")
+      build_incremental(source, output).compilation_skipped?.should be_true
+    end
+  end
+
+  it "distinguishes unset, empty and changed macro environment values" do
+    with_tempfile("macro_environment") do |directory|
+      Dir.mkdir_p(directory)
+      source = File.join(directory, "test.cr")
+      output = File.join(directory, "app")
+      File.write(source, MACRO_READ_PROGRAM_SOURCE.sub(%(read_file("message.txt")), %(env("CRYSTAL_TEST_427") || "absent")))
+      {nil, "", "A", "B", nil}.each do |value|
+        with_env("CRYSTAL_TEST_427": value) do
+          build_incremental(source, output).compilation_skipped?.should be_false
+          Process.capture(output).should eq("#{value || "absent"}\n")
+          build_incremental(source, output).compilation_skipped?.should be_true
+        end
+      end
+    end
+  end
+
+  it "checks every decision during a watch cycle" do
+    with_tempfile("watch_cycle") do |directory|
+      Dir.mkdir_p(directory)
+      source = File.join(directory, "test.cr")
+      output = File.join(directory, "app")
+      File.write(source, EMPTY_HELLO_WORLD_FIXTURE)
+      compiler = build_incremental(source, output)
+      compiler.compilation_skipped?.should be_false
+      Process.capture(output).should eq("hello world\n")
+      File.touch(source, Time.utc + 1.hour)
+      [{"hello world", true}, {"HELLO WORLD", false}, {"hello world", false}, {"hello world", true}].each do |text, skipped|
+        unless skipped
+          write_preserving_mtime(source, EMPTY_HELLO_WORLD_FIXTURE.sub("hello world", text))
+        end
+        compiler.compile(Crystal::Compiler::Source.new(source, File.read(source)), output)
+        compiler.compilation_skipped?.should eq(skipped)
+        Process.capture(output).should eq("#{text}\n")
+      end
+    end
+  end
+end
