@@ -10,17 +10,6 @@ class PartitionTimingSpecCompiler < Crystal::Compiler
   private def puts(line : String = "") : Nil
     @report.puts(line)
   end
-
-  protected def print_codegen_stats(units : Array(Crystal::Compiler::ObjectStage::UnitSummary)) : Nil
-    # Enable just the summary so the progress tracker stays quiet during compilation.
-    previous = progress_tracker.stats?
-    begin
-      progress_tracker.stats = true
-      super
-    ensure
-      progress_tracker.stats = previous
-    end
-  end
 end
 
 private def with_partition_report(code : String = "puts 42", &)
@@ -28,6 +17,7 @@ private def with_partition_report(code : String = "puts 42", &)
     File.write(path, code)
     compiler = PartitionTimingSpecCompiler.new
     compiler.release!
+    compiler.progress_tracker.stats = true
     compiler.release_islands = false
     compiler.release_units = 2
     compiler.debug = Crystal::Debug::None
@@ -46,7 +36,6 @@ private def assert_partition_report(compiler : PartitionTimingSpecCompiler) : Ni
   report.should contain("partition 0: read at ")
   report.should contain("partition 1: read at ")
   report.should_not contain("partition 2: read at ")
-  compiler.progress_tracker.stats?.should be_false
 end
 
 describe Crystal::Compiler do
