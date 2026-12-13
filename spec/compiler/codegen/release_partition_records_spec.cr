@@ -1202,8 +1202,89 @@ end
   end
 {% end %}
 
+# Disable discovery so each relative require goes through SemanticVisitor
+# even when the compiler has already cached a clone of the parsed AST.
+private def visit_incremental_helper(& : Crystal::Compiler, Crystal::Compiler::Source, String -> Nil) : Nil
+  with_tempfile("semantic_visitor_digest") do |directory|
+    Dir.mkdir_p(directory)
+    program = File.join(directory, "program.cr")
+    helper = File.join(File.realpath(directory), "helper.cr")
+    source = "require \"./helper\"\n"
+    File.write(program, source)
+    compiler = Crystal::Compiler.new
+    compiler.incremental = true
+    compiler.prelude = "empty"
+    with_env("CRYSTAL_PARALLEL_PARSE": "0") do
+      yield compiler, Crystal::Compiler::Source.new(program, source), helper
+    end
+  end
+end
+
+describe Crystal::SemanticVisitor do
+  describe "#visit" do
+    it "records the required bytes on a parser miss and again on a cache hit" do
+      visit_incremental_helper do |compiler, source, helper|
+        content = "class FromHelper\nend\n"
+        File.write(helper, content)
+        compiler.top_level_semantic(source)
+        compiler.parsed_source_digests[helper].should eq(Crystal::Digest::MD5.hexdigest(content))
+        compiler.parsed_source_digests.clear
+        compiler.top_level_semantic(source)
+        compiler.parsed_source_digests[helper].should eq(Crystal::Digest::MD5.hexdigest(content))
+      end
+    end
+
+    context "at the boundary of an empty required file" do
+      it "keeps the digest of zero bytes" do
+        visit_incremental_helper do |compiler, source, helper|
+          File.write(helper, "")
+          compiler.top_level_semantic(source)
+          compiler.parsed_source_digests[helper].should eq(Crystal::Digest::MD5.hexdigest(""))
+        end
+      end
+    end
+
+    context "just past the boundary of a resolvable require" do
+      it "reports the missing file and records no digest for it" do
+        visit_incremental_helper do |compiler, source, helper|
+          expect_raises(Crystal::CodeError, "can't find file './helper'") { compiler.top_level_semantic(source) }
+          compiler.parsed_source_digests.has_key?(helper).should be_false
+        end
+      end
+    end
+  end
+end
+
 if can_split_release_fixture?
   describe "#build" do
+    it "counts a same-size method body edit with unchanged modification time as body-only" do
+      with_tempfile("same_metadata_method_body") do |directory|
+        Dir.mkdir_p(directory)
+        program = File.join(directory, "program.cr")
+        helper = File.join(directory, "helper.cr")
+        output = File.join(directory, "program")
+        source = "require \"./helper\"\nputs helper_number\n"
+        File.write(program, source)
+        File.write(helper, "def helper_number\n  12\nend\n")
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 2
+        compiler.incremental = true
+        compiler.signature_tracking = true
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        Process.capture(output).should eq("12\n")
+        stamp = File.info(helper).modification_time
+        File.write(helper, "def helper_number\n  73\nend\n")
+        File.touch(helper, stamp)
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        compiler.compilation_skipped?.should be_false
+        Process.capture(output).should eq("73\n")
+        compiler.@last_body_only_count.should eq(1)
+        compiler.@last_structural_count.should eq(0)
+      end
+    end
+
     it "writes the executable and retains valid partition objects on an incremental rebuild" do
       with_tempfile("release_partition_build_reuse") do |directory|
         Dir.mkdir_p(directory)
@@ -1370,8 +1451,10 @@ if can_split_release_fixture?
           compiler.build(Crystal::Compiler::Source.new(program, source), output)
           compiler.compilation_skipped?.should be_false
           Process.capture(output).should eq("99\n" + PARTITION_RECORDS_OUTPUT)
-          compiler.@last_body_only_count.should eq(1)
-          compiler.@last_structural_count.should eq(0)
+          # SignatureExtractor treats a top-level call as potentially
+          # generating declarations, even for a change to a literal.
+          compiler.@last_body_only_count.should eq(0)
+          compiler.@last_structural_count.should eq(1)
         end
       end
     end
