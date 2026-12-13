@@ -594,26 +594,27 @@ generation capability repeat those lookups on every check.
 For a long-lived browser session call `reactor.check()` on the object
 returned by `WasiHost.instantiateReactor` after writing
 `/cache/request.json`. Read `/cache/response.json` after it returns 0, 1 or 2.
-The adapter holds one copy of initialized linear memory. When the guest
-needs a fresh program, it first returns to the host. The host restores
-that initialized image and runs the full check against the same live files.
-This discards the entire preceding allocator state, including objects
-conservatively retained through stale addresses. Keep inputs stable for
+The host compiles the module once. When the guest needs a fresh program,
+it first returns to the host. The host creates a fresh instance of the same
+compiled module and runs the full check against the same live files.
+This releases the preceding heap and allocator. Read `reactor.instance`
+again after checking. Retaining an old instance or an explicit checkpoint
+keeps that instance's memory alive. Keep inputs stable for
 the duration of the call.
 
 Hosts implementing this protocol directly use the unsigned 64-bit answer
 from `crystal_frontend_try_warm`. Codes 0 through 2 complete the request.
-Code 3 requires restoring the initialized image and invoking
-`crystal_frontend_check`. Values 4 through 4,294,967,299 request a restore
-and `crystal_frontend_confirm(value - 4)`. The count records work already
+Code 3 requires a fresh initialized instance and a call to
+`crystal_frontend_check`. Values 4 through 4,294,967,299 request a fresh
+initialized instance and `crystal_frontend_confirm(value - 4)`. The count records work already
 performed. Both full passes read the current request again. Standalone
 `crystal_frontend_check` remains available for one-shot callers. Repeated
 direct calls skip the host's heap restoration and can grow linear memory.
 
 A checkpoint belongs to one initialized, fiber-free reactor instance.
 Take it between normal calls, with just standard streams and the original
-root open. Keep the returned byte array intact. Restore it only on the same
-instance with those same descriptors. Restoration clears any grown tail.
+root open. Keep the returned byte array intact. Restore it only through the same reactor
+with those same descriptors. This selects the snapshot's owning instance. Restoration clears any grown tail.
 Source files remain live and the next request checks them again. Discard
 the instance after a trap or an out-of-memory exit. The release builder
 audits the final reactor for mutable state outside linear memory.

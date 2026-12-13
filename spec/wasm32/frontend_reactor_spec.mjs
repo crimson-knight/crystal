@@ -569,6 +569,7 @@ test("changing identities, deleting inputs and restoring a small project keep re
       writeText(entry, program(i));
       assert.equal(runCheck(request).response.mode, "cold_full");
     }
+    assert.ok(host.memory.buffer.byteLength < 64 * 1024 * 1024, "unbounded guest heap at edit " + i);
     if (i === 100) baseline = host.memory.buffer.byteLength;
   }
   const final = host.memory.buffer.byteLength;
@@ -640,4 +641,43 @@ test("the raw reactor yields before replacement and resumes on the same live inp
   set("false");
   assert.equal(reactor.check(), 1);
   assert.match(JSON.parse(fs.readFileText("/cache/response.json")).list_of_diagnostics.at(-1).message, /must return Int32/);
+});
+
+test("the managed host keeps warm heap identity and replaces it on the exact cold boundary", async () => {
+  const { host, reactor, runCheck, writeText } = await createReactorHarness();
+  const entry = "/work/heap-owner.cr";
+  const request = { entry_filename: entry, prelude: "empty" };
+  const source = n => "def number : Int32\n  " + n + "\nend\nnumber\n";
+  writeText(entry, source(0));
+  assert.equal(runCheck(request).response.mode, "cold_full");
+  const first = reactor.instance;
+  const oldMemory = first.exports.memory;
+  for (let i = 1; i <= 63; i++) {
+    writeText(entry, source(i));
+    assert.equal(runCheck(request).response.mode, "incremental_retype");
+    assert.equal(reactor.instance, first);
+    assert.equal(host.memory, oldMemory);
+  }
+  const checkpoint = reactor.snapshotMemory();
+  oldMemory.grow(64);
+  writeText(entry, source(64));
+  const replaced = runCheck(request);
+  assert.equal(replaced.exitCode, 0);
+  assert.equal(replaced.response.retyped_defs_count, 1);
+  assert.notEqual(reactor.instance, first);
+  assert.notEqual(host.memory, oldMemory);
+  assert.equal(host.memory, reactor.instance.exports.memory);
+  assert.ok(host.memory.buffer.byteLength < oldMemory.buffer.byteLength);
+  const second = reactor.instance;
+  writeText(entry, source(65));
+  assert.equal(runCheck(request).response.mode, "incremental_retype");
+  assert.equal(reactor.instance, second);
+  reactor.restoreMemory(checkpoint);
+  assert.equal(reactor.instance, first);
+  assert.equal(host.memory, oldMemory);
+  writeText(entry, source("false"));
+  assert.equal(runCheck(request).exitCode, 1);
+  assert.notEqual(reactor.instance, first);
+  writeText(entry, source(66));
+  assert.equal(runCheck(request).response.mode, "cold_full");
 });

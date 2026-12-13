@@ -621,10 +621,16 @@ export class WasiHost {
   // incremental edits.
   async instantiateReactor(module) {
     this.fillMissingImports(module);
-    const instance = await WebAssembly.instantiate(module, this.imports);
-    this.memory = instance.exports.memory;
-    instance.exports._initialize();
-    const checkpoints = new WeakSet();
+    // Compile once. Each full pass owns a new heap, stack and collector.
+    // Only the live instance and explicitly held checkpoints can own pages.
+    const createInstance = () => {
+      const current = new WebAssembly.Instance(module, this.imports);
+      this.memory = current.exports.memory;
+      current.exports._initialize();
+      return current;
+    };
+    let instance = createInstance();
+    const checkpoints = new WeakMap();
     const descriptors = [0, 1, 2, 3].map(fd => this.fds.get(fd));
     const requireQuiescence = () => {
       if (this.memory !== instance.exports.memory || this.fds.size !== 4 ||
@@ -633,38 +639,35 @@ export class WasiHost {
         throw new Error("checkpoint requires the original reactor descriptors");
       }
     };
-    // A conservative 32-bit collector can keep an entire retired program
-    // through a false pointer. The guest returns before a full pass, so
-    // the stack is empty when we rewind the allocator and guest globals.
-    // The current request and source tree stay in the host filesystem.
-    const guest = instance.exports;
-    const initial = guest.crystal_frontend_try_warm ? new Uint8Array(this.memory.buffer).slice() : null;
+    // Copying bytes back cannot shrink memory.size. Leave the old
+    // instance behind between calls, before allocating the next graph.
     const check = () => {
       requireQuiescence();
-      if (!initial) return guest.crystal_frontend_check();
-      const decision = guest.crystal_frontend_try_warm();
+      if (!instance.exports.crystal_frontend_try_warm) return instance.exports.crystal_frontend_check();
+      const decision = instance.exports.crystal_frontend_try_warm();
       requireQuiescence();
       if (decision < 0n || decision > 4n + 0xffffffffn) throw new RangeError("invalid frontend decision");
-      if (decision <= 2n) {
-        if (decision !== 0n) restoreLinearMemory(this.memory, initial);
-        return Number(decision);
-      }
-      restoreLinearMemory(this.memory, initial);
-      return decision === 3n ? guest.crystal_frontend_check() :
-        guest.crystal_frontend_confirm(Number(decision - 4n));
+      if (decision === 0n) return 0;
+      instance = createInstance();
+      if (decision <= 2n) return Number(decision);
+      return decision === 3n ? instance.exports.crystal_frontend_check() :
+        instance.exports.crystal_frontend_confirm(Number(decision - 4n));
     };
     return {
-      instance,
+      get instance() { return instance; },
       check,
       snapshotMemory: () => {
         requireQuiescence();
         const snapshot = new Uint8Array(this.memory.buffer).slice();
-        checkpoints.add(snapshot);
+        checkpoints.set(snapshot, instance);
         return snapshot;
       },
       restoreMemory: (snapshot) => {
         requireQuiescence();
-        if (!checkpoints.has(snapshot)) throw new Error("foreign reactor checkpoint");
+        const owner = checkpoints.get(snapshot);
+        if (!owner) throw new Error("foreign reactor checkpoint");
+        instance = owner;
+        this.memory = owner.exports.memory;
         restoreLinearMemory(this.memory, snapshot);
       },
     };
