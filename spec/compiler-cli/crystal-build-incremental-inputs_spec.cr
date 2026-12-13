@@ -27,6 +27,15 @@ private class IncrementalProject
     {result, printed}
   end
 
+  def build_stdin(text : String, list_of_extra_roots : Array(String), expected : String) : Process::Result
+    filename = File.join(File.realpath(@directory), "main.cr")
+    result = Process.capture_result([crystal, "build", "--incremental", "--stats", "--stdin-filename", filename, *list_of_extra_roots, "-o", "app"],
+      input: IO::Memory.new(text), env: {"CRYSTAL_CACHE_DIR" => @cache_directory}, chdir: @directory)
+    result.should be_success
+    Process.capture(File.join(@directory, "app")).should eq(expected)
+    result
+  end
+
   # Writes *text* to *name* and gives the file back the modification time
   # it had before.
   def write_keeping_mtime(name : String, text : String) : Nil
@@ -391,6 +400,67 @@ describe "`crystal build --incremental` without a build server" do
           project.write_keeping_mtime("actual/data/value", "two")
           expect_build(project, "two\n", rebuilt: true)
           expect_build(project, "two\n", rebuilt: false)
+        end
+      end
+    end
+  end
+
+  context "when generator evidence and source paths overlap" do
+    it "checks a newly preferred dependency outside the tool directory" do
+      with_tempfile("preferred-source", "preferred-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %({{ run("./tools/render") }}\n))
+        project.write("tools/render.cr", %(require "../support/prefix"\nprint "print ", PREFIX\n))
+        project.write("support/prefix/prefix.cr", "PREFIX = 1\n")
+        expect_build(project, "1", rebuilt: true)
+        expect_build(project, "1", rebuilt: false)
+        project.write("support/prefix.cr", "PREFIX = 2\n")
+        expect_build(project, "2", rebuilt: true)
+        expect_build(project, "2", rebuilt: false)
+        File.delete(File.join(directory, "support/prefix.cr"))
+        expect_build(project, "1", rebuilt: true)
+      end
+    end
+
+    it "changes only the first occurrence of a duplicated source root" do
+      with_tempfile("duplicate-source", "duplicate-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print "b"\n))
+        project.build_stdin(%(print "a"\n), ["main.cr"], "ab")
+        project.build_stdin(%(print "c"\n), ["main.cr"], "cb").output.should_not contain(NO_CHANGES_LINE)
+      end
+    end
+
+    it "checks a generator's disk file even if stdin supplies the same filename" do
+      with_tempfile("stdin-source", "stdin-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        text = %(# A\n{{ run("./tools/render", "main.cr") }}\n)
+        project.write("main.cr", text)
+        project.write("tools/render.cr", %(print "print ", File.read(ARGV[0]).lines.first.inspect\n))
+        project.build_stdin(text, [] of String, "# A")
+        project.build_stdin(text, [] of String, "# A").output.should contain(NO_CHANGES_LINE)
+        project.write_keeping_mtime("main.cr", text.sub("# A", "# B"))
+        project.build_stdin(text, [] of String, "# B").output.should_not contain(NO_CHANGES_LINE)
+        project.write_keeping_mtime("main.cr", text)
+        project.build_stdin(text, [] of String, "# A").output.should_not contain(NO_CHANGES_LINE)
+      end
+    end
+
+    if {{ flag?(:unix) }}
+      it "keeps a trailing dot when a directory is replaced by a file and restored" do
+        with_tempfile("dot-source", "dot-cache") do |directory, cache|
+          project = IncrementalProject.new(directory, cache)
+          project.write("main.cr", %(print {{ file_exists?("flag/.") }}\n))
+          flag = File.join(directory, "flag")
+          Dir.mkdir(flag)
+          expect_build(project, "true", rebuilt: true)
+          expect_build(project, "true", rebuilt: false)
+          Dir.delete(flag)
+          project.write("flag", "")
+          expect_build(project, "false", rebuilt: true)
+          File.delete(flag)
+          Dir.mkdir(flag)
+          expect_build(project, "true", rebuilt: true)
         end
       end
     end

@@ -276,6 +276,20 @@ describe Crystal::MacroProgramInputs do
   end
 
   describe "#reason_changed" do
+    it "refuses a serialized listing with a missing or miskeyed fingerprint" do
+      with_inputs("lost_evidence") do |directory, inputs|
+        path = File.join(directory, "views", "page.txt")
+        first = inputs.fingerprint_by_filename[path]
+        inputs.fingerprint_by_filename.delete(path)
+        missing = Crystal::MacroProgramInputs.from_json(inputs.to_json)
+        missing.reason_changed.should_not be_nil
+        inputs.fingerprint_by_filename[path] = first.copy_with(filename: File.join(directory, "views", "layout.txt"))
+        Crystal::MacroProgramInputs.from_json(inputs.to_json).reason_changed.should_not be_nil
+        inputs.fingerprint_by_filename[path] = first
+        Crystal::MacroProgramInputs.from_json(inputs.to_json).reason_changed.should be_nil
+      end
+    end
+
     it "survives a round trip through the incremental cache" do
       with_inputs("json") do |directory, inputs|
         copy = Crystal::MacroProgramInputs.from_json(inputs.to_json)

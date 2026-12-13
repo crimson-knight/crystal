@@ -429,6 +429,23 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "rechecks a newly preferred dependency before keeping generator output" do
+    with_project("preferred-reuse") do |project|
+      Dir.mkdir_p(File.join(project.directory, "tools"))
+      Dir.mkdir_p(File.join(project.directory, "support/prefix"))
+      project.write("tools/number.cr", %(require "../support/prefix"\nputs PREFIX\n))
+      project.write("support/prefix/prefix.cr", "PREFIX = 7\n")
+      project.write("main.cr", MAIN + %(puts {{ run("./tools/number") }}\n))
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+      project.write("support/prefix.cr", "PREFIX = 8\n")
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\n8\n", reused: false)
+      File.delete(File.join(project.directory, "support/prefix.cr"))
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+    end
+  end
+
   describe "#run" do
     it "runs a macro's program again and types the program fresh when its output changes" do
       with_project("infer-reuse-macro-run") do |project|

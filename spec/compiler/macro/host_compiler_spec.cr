@@ -1,6 +1,25 @@
 require "../../spec_helper"
 
 describe "Program#host_compiler" do
+  it "keeps each generator bound to its own flags across replacement" do
+    with_tempfile("replace_host") do |directory|
+      Dir.mkdir_p(directory)
+      tool = File.join(directory, "tool.cr")
+      File.write(tool, %(print {{ flag?(:custom) }}\n))
+      first = Crystal::Program.new
+      second = Crystal::Program.new
+      custom = Crystal::Compiler.new
+      custom.flags = ["custom"]
+      second.compiler = custom
+      first.macro_run(tool, [] of String).stdout.should eq("false")
+      original = first.compiled_macros_cache[tool].manifest.executable_hash
+      second.macro_run(tool, [] of String).stdout.should eq("true")
+      second.compiled_macros_cache[tool].manifest.executable_hash.should_not eq(original)
+      first.macro_run(tool, [] of String).stdout.should eq("false")
+      second.macro_run(tool, [] of String).stdout.should eq("true")
+    end
+  end
+
   it "compiles macro run programs without optimizations, one module per type" do
     program = Crystal::Program.new
     host_compiler = program.host_compiler
