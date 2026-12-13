@@ -90,7 +90,7 @@ async function createReactorHarness(crystalPath = bundle.crystal_path) {
       ? requestPayload
       : JSON.stringify(requestPayload);
     writeText("/cache/request.json", raw);
-    const exitCode = reactor.instance.exports.crystal_frontend_check();
+    const exitCode = reactor.check();
     const responseJson = fs.readFileText("/cache/response.json");
     assert.notEqual(responseJson, null, "expected /cache/response.json to be written");
     return { exitCode, response: JSON.parse(responseJson) };
@@ -608,4 +608,36 @@ test("unsupported explicit and profile targets report errors and permit recovery
     assert.equal(runCheck(request).response.mode, "cold_full");
     assert.equal(runCheck(request).response.mode, "unchanged");
   }
+});
+
+
+test("the raw reactor yields before replacement and resumes on the same live input", async () => {
+  const { fs, reactor, writeText } = await createReactorHarness();
+  const api = reactor.instance.exports;
+  const initial = reactor.snapshotMemory();
+  const entry = "/work/rotate.cr";
+  const request = JSON.stringify({ entry_filename: entry, prelude: "empty" });
+  writeText("/cache/request.json", request);
+  const set = body => writeText(entry, "def value : Int32\n  " + body + "\nend\nvalue\n");
+  set("1");
+  assert.equal(api.crystal_frontend_try_warm(), 3n);
+  assert.equal(fs.readFileText("/cache/response.json"), null);
+  reactor.restoreMemory(initial);
+  assert.equal(api.crystal_frontend_check(), 0);
+  set("2");
+  assert.equal(api.crystal_frontend_try_warm(), 0n);
+  assert.equal(JSON.parse(fs.readFileText("/cache/response.json")).retyped_defs_count, 1);
+  set("local = 3; local");
+  const pending = api.crystal_frontend_try_warm();
+  assert.equal(pending, 5n);
+  reactor.restoreMemory(initial);
+  assert.equal(api.crystal_frontend_confirm(Number(pending - 4n)), 0);
+  const confirmed = JSON.parse(fs.readFileText("/cache/response.json"));
+  assert.equal(confirmed.retyped_defs_count, 1);
+  assert.equal(confirmed.mode, "incremental_retype");
+  assert.equal(reactor.check(), 0);
+  assert.equal(JSON.parse(fs.readFileText("/cache/response.json")).mode, "unchanged");
+  set("false");
+  assert.equal(reactor.check(), 1);
+  assert.match(JSON.parse(fs.readFileText("/cache/response.json")).list_of_diagnostics.at(-1).message, /must return Int32/);
 });

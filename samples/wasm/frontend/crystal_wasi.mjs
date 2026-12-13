@@ -633,8 +633,29 @@ export class WasiHost {
         throw new Error("checkpoint requires the original reactor descriptors");
       }
     };
+    // A conservative 32-bit collector can keep an entire retired program
+    // through a false pointer. The guest returns before a full pass, so
+    // the stack is empty when we rewind the allocator and guest globals.
+    // The current request and source tree stay in the host filesystem.
+    const guest = instance.exports;
+    const initial = guest.crystal_frontend_try_warm ? new Uint8Array(this.memory.buffer).slice() : null;
+    const check = () => {
+      requireQuiescence();
+      if (!initial) return guest.crystal_frontend_check();
+      const decision = guest.crystal_frontend_try_warm();
+      requireQuiescence();
+      if (decision < 0n || decision > 4n + 0xffffffffn) throw new RangeError("invalid frontend decision");
+      if (decision <= 2n) {
+        if (decision !== 0n) restoreLinearMemory(this.memory, initial);
+        return Number(decision);
+      }
+      restoreLinearMemory(this.memory, initial);
+      return decision === 3n ? guest.crystal_frontend_check() :
+        guest.crystal_frontend_confirm(Number(decision - 4n));
+    };
     return {
       instance,
+      check,
       snapshotMemory: () => {
         requireQuiescence();
         const snapshot = new Uint8Array(this.memory.buffer).slice();

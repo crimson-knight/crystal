@@ -284,6 +284,17 @@ module Crystal
       body_reads_by_filename : Hash(String, Array(BodyRead)),
       file_stamp_by_filename : Hash(String, FileStamp)
 
+    # Requests a fresh heap before starting the next full pass. The
+    # optional count distinguishes confirmation from an initial check.
+    class ColdPassRequired < Exception
+      getter retyped : UInt32?
+
+      def initialize(@retyped : UInt32?)
+        super("frontend requires a fresh heap")
+      end
+    end
+
+    @pause_before_full = false
     private MAX_WARM_REQUESTS = 64_u8
     @warm_requests = 0_u8
     @kept_state : KeptState? = nil
@@ -303,15 +314,19 @@ module Crystal
 
     # Checks the program described by *request*, reusing the in-memory typed
     # program when possible unless `request.forces_full_recheck?` is set.
-    def check(request : FrontendCheckRequest) : FrontendCheckResponse
+    # A checkpoint host can pause before allocating a replacement graph.
+    # After rollback, pass the completed retype count for a confirmation.
+    def check(request : FrontendCheckRequest, *, pause_before_full : Bool = false, confirming : UInt32? = nil) : FrontendCheckResponse
+      @pause_before_full = pause_before_full
       fiber = Fiber.current
       previous_table = fiber.frontend_location_table
       previous_virtual_files = VirtualFile.current_program_files
       begin
-        response = check_in_session(request)
+        response = check_in_session(request, confirming)
         reset unless response.ok?
         response
       ensure
+        @pause_before_full = false
         FrontendMemoryLimit.reset
         fiber.frontend_location_table = previous_table
         VirtualFile.current_program_files = previous_virtual_files
@@ -323,9 +338,9 @@ module Crystal
       @kept_state.try(&.locations.entry_count) || 0_u32
     end
 
-    private def check_in_session(request : FrontendCheckRequest) : FrontendCheckResponse
+    private def check_in_session(request : FrontendCheckRequest, confirming : UInt32?) : FrontendCheckResponse
       started = Time.instant
-      reset if request.forces_full_recheck?
+      reset if request.forces_full_recheck? || confirming
       if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
         return error_response(request.entry_filename, request.target, "cold_full", started, [
           FrontendDiagnostic.new(file: request.entry_filename, message: limit_error),
@@ -354,6 +369,9 @@ module Crystal
         return run_incremental_check(kept, expanded_entry, request, started)
       end
 
+      if confirming
+        return run_full_check(expanded_entry, request, started, "incremental_retype", confirming)
+      end
       run_full_check(expanded_entry, request, started)
     end
 
@@ -394,6 +412,9 @@ module Crystal
       mode : String = "cold_full",
       retyped : UInt32 = 0_u32,
     ) : FrontendCheckResponse
+      if @pause_before_full
+        raise ColdPassRequired.new(mode == "incremental_retype" ? retyped : nil)
+      end
       reset
       locations = FrontendLocationTable.new
       Fiber.current.frontend_location_table = locations

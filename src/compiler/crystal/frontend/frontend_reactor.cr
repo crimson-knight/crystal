@@ -23,12 +23,15 @@ module Crystal
     def self.check_from_files(
       request_path : String = REQUEST_PATH,
       response_path : String = RESPONSE_PATH,
+      *,
+      pause_before_full : Bool = false,
+      confirming : UInt32? = nil,
     ) : UInt8
       # The previous program's budget ends before request ingestion.
       # Session#check validates and installs this request's own limit.
       FrontendMemoryLimit.reset
       request = FrontendCheckRequest.from_json(File.read(request_path))
-      response = SESSION.check(request)
+      response = SESSION.check(request, pause_before_full: pause_before_full, confirming: confirming)
       # Writing Bytes avoids a per-request IO::Buffered output allocation
       # kept alive with the closed descriptor until finalization.
       File.write(response_path, response.to_json.to_slice)
