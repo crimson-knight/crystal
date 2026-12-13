@@ -50,6 +50,39 @@ private METHODS_FOR_WORKLIST = <<-CRYSTAL
   CRYSTAL
 
 describe "crystal tool type-worklist" do
+  # The reference programs are external to this repository. Preserve their
+  # acceptance data as readable fixtures for consumers of the JSON schema.
+  it "reads the three ranked fixtures and accounts for every Hash specialization" do
+    fixtures = {
+      "reference_app" => 97_u32,
+      "tier_50"       => 221_u32,
+      "compiler"      => 236_u32,
+    }
+    fixtures.each do |fixture, receivers|
+      path = File.expand_path("../../ASTRA-OUT/#{fixture}.json", __DIR__)
+      rows = Array(WorklistRow).from_json(File.read(path))
+      rows.size.should eq(100)
+      first = rows.first
+      first.subject.should eq("Hash#fit_in_indices")
+      first.file.should eq("src/hash.cr")
+      first.line.should eq(869)
+      first.receiver_count.should eq(receivers)
+      first.typed_copies.should eq(receivers * 2_u32)
+      first.participating_copies.should eq(first.typed_copies)
+      first.copies_avoided.should eq(receivers)
+      first.list_of_suggestions.should eq(["(Int64)"])
+      rows.each do |row|
+        row.list_of_signatures.size.should eq(row.typed_copies)
+        row.list_of_suggestions.should_not be_empty
+        row.copies_avoided.should be <= row.participating_copies
+        row.participating_copies.should be <= row.typed_copies
+      end
+      rows.each_cons_pair do |earlier, later|
+        earlier.copies_avoided.should be >= later.copies_avoided
+      end
+    end
+  end
+
   describe "#run" do
     it "analyzes only the active release and user-defined branches" do
       source = <<-CRYSTAL

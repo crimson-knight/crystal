@@ -1,5 +1,7 @@
 # Type worklist snapshots
 
+These three JSON files are acceptance fixtures for the worklist command. The CLI suite reads them on every incremental CI run, validates the schema and ordering, and checks Hash#fit_in_indices at 194 copies across 97 receivers for Amber, 442 across 221 for tier_50 and 472 across 236 for the compiler. Keep the pinned answers tied to these source revisions. To refresh a fixture, analyze the matching input, reproduce its independent counts and update the test and this record together.
+
 These are the first 100 ranked entries of each analysis with all their signatures. The compiler was built from a85f9c7420dd83841f55fe3f323d550f9b629c2e with the Crystal 1.22.3 alpha bootstrap and LLVM 21.1.8. Its SHA-256 was `871f85af8a79cfc05b63cd93429c066588b21185aaba484268a2d91a7dcd89c2`.
 
 | Snapshot | Input | SHA-256 of the input tree or Git commit |
@@ -16,6 +18,8 @@ crystal-alpha tool type-worklist src/sized_app.cr --release --format json
 crystal-alpha tool type-worklist src/compiler/crystal.cr --format json --top 100 \
   -Dstrict_multi_assign -Dpreview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib
 ```
+
+The follow-up compiler at `024c8f3c18d5cdd29f6f40f0230d2230840d6323` reproduced the compiler snapshot after the CLI and scope fixes.
 
 The first two full reports contained 7,219 and 17,938 entries. The snapshots preserve their first 100 in rank order. [comparison.tsv](comparison.tsv) compares all 50 rows from [#441](https://github.com/crimson-knight/crystal/pull/441) against both full reports. The first seven columns transcribe #441. The lossless columns show what the tool credits after requiring one primitive that can represent every input. The observed columns count every numeric family as #441 does. The tolerance is zero for the latter comparison.
 
