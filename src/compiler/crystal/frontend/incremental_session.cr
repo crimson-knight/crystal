@@ -109,11 +109,10 @@ module Crystal
   #
   # The first check parses and type-checks the full program (recording required
   # source texts and macro-read templates in `Program#infer_reuse_record`).
-  # Subsequent edits that change only eligible method bodies re-type those
-  # method instances in place in milliseconds; syntax and type errors inside
-  # edited method bodies return structured line-numbered diagnostics directly,
-  # while structural edits return `status: "refused"` so the host can restore
-  # its clean WebAssembly linear-memory checkpoint and run a fresh full check.
+  # Subsequent requests validate the complete dependency record. A simple
+  # literal edit can retain a retyped graph. More complex method edits get
+  # fresh semantic confirmation. The 64th warm request replaces the graph.
+  # Structural edits return `status: "refused"` so the host can retry cold.
   class FrontendIncrementalSession
     private class MethodBodyEligibilityVisitor < Visitor
       getter refusal_reason : String? = nil

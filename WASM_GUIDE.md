@@ -534,10 +534,22 @@ Linux x86-64 linker and optimizer entries with its pinned build image.
 extraction and checks the final executable paths against the lock. Missing
 pins, unsupported bootstrap builds and checksum mismatches stop the build.
 
+The release host is the arm64 Studio with macOS build 26B131 and
+Command Line Tools package 27.2.0.0.1792721180. The signed system shell
+and Perl check the committed roster in `scripts/wasm_frontend_host.lock`,
+including the developer tool launchers and their underlying programs.
+A host update needs a reviewed roster from a signed reference installation.
+The build takes an exclusive claim on `.build/frontend.active`. A failed
+claim stops the second build. After an interrupted build, verify the
+original writer has exited before removing its empty claim directory.
+
 The frontend build requests 16 release partitions with two workers. On
 LLVM 17 or later the first partition owns the WASI exception tag. The
 compiler still rejects additional module assembly for partitioning. The
-ordinary single-object path remains the default for wasm32.
+ordinary single-object path remains the default for wasm32. Before LLVM
+17, `can_be_split?` returns false. On newer LLVM, a true result permits
+partition planning. The ordinary split and island operations still require
+empty module assembly. They leave a tagged module unchanged.
 
 Use `scripts/build_wasm_frontend.sh` for the release pair. Its internal
 `-Dfrontend_external_wasm_opt` flag works with `-Dfrontend_no_fibers`,
@@ -557,9 +569,14 @@ bytes. Zero clears the previous cap. The same bounds apply to
 The maximum follows the wasm32 GC word size. A heap cap covers only the
 collector's heap, so allow room for stacks and other allocations.
 
-The reactor reuses a warm program for eligible edits that preserve line
-positions. Edits moving existing lines or adding overflow locations can
-return `cold_full`. A request with `"force_full": true` discards the retained
+The reactor keeps a program only after a warning-free check with complete
+input evidence. A simple Int32 edit can reuse the current program in place.
+More complex eligible edits run a fresh semantic pass to confirm the result.
+The response reports `incremental_retype` when a retype ran, including
+confirmed edits. A direct rebuild reports `cold_full`. Every 64th warm
+request replaces the generation, including a run of identical requests.
+A refused request drops the program. Retry it cold. A malformed request
+also drops the retained program. Each check clears its heap cap on return. A request with `"force_full": true` discards the retained
 program before validation. Its successful check becomes the new baseline.
 
 The bundled host owns the bytes of every source written through
@@ -568,6 +585,14 @@ write advances its generation. Creating, deleting, and renaming entries
 also advances the root directory generation so the reactor rechecks
 require paths and macro helper selection. Hosts that omit the tree
 generation capability repeat those lookups on every check.
+
+A checkpoint belongs to one initialized, fiber-free reactor instance.
+Take it between normal calls, with just standard streams and the original
+root open. Keep the returned byte array intact. Restore it only on the same
+instance with those same descriptors. Restoration clears any grown tail.
+Source files remain live and the next request checks them again. Discard
+the instance after a trap or an out-of-memory exit. The release builder
+audits the final reactor for mutable state outside linear memory.
 
 The Crystal response and file adapter return `UInt8` exit codes. The
 exported WebAssembly function continues to return an `i32`. Its values
