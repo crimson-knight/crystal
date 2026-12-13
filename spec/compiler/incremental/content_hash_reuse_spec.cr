@@ -728,64 +728,64 @@ describe Crystal::FileFingerprint do
   end
 end
 
-describe Crystal::AllocationHints do
-  describe "#initial_string_pool_capacity" do
-    it "applies the current cache's bounded hint before parsing the first source" do
-      with_tempfile("pool_hints") do |directory|
-        Dir.mkdir_p(directory)
-        path = File.join(directory, "main.cr")
-        executable = File.join(directory, "app")
-        File.write(path, EMPTY_HELLO_WORLD_FIXTURE)
-        compiler = build_incremental(path, executable)
-        cache = File.join(Crystal::CacheDir.instance.directory_for(path), Crystal::IncrementalCache::CACHE_FILENAME)
-        original = File.read(cache)
-        source = Crystal::Compiler::Source.new(path, EMPTY_HELLO_WORLD_FIXTURE)
-        default_capacity = Crystal::Program.new.string_pool.@capacity.to_u32
-        {
-                8_u32 => default_capacity,
-                9_u32 => 16_u32,
-          799_999_u32 => 1_048_576_u32,
-          800_000_u32 => 1_048_576_u32,
-          800_001_u32 => 1_048_576_u32,
-          UInt32::MAX => 1_048_576_u32,
-        }.each do |count, expected_capacity|
-          encoded = original.sub(/"string_pool_capacity":\d+/, %("string_pool_capacity":#{count}))
-          data = Crystal::IncrementalCacheData.from_json(encoded)
-          data.allocation_hints.try(&.string_pool_capacity).should eq(count)
-          File.write(cache, encoded)
-          compiler.compile_configure_program(source, executable) do |program|
-            program.string_pool.@capacity.to_u32.should eq(expected_capacity)
-          end
-          compiler.compilation_skipped?.should be_true
+describe "#initial_string_pool_capacity" do
+  it "applies the current cache's bounded hint before parsing the first source" do
+    with_tempfile("pool_hints") do |directory|
+      Dir.mkdir_p(directory)
+      path = File.join(directory, "main.cr")
+      executable = File.join(directory, "app")
+      File.write(path, EMPTY_HELLO_WORLD_FIXTURE)
+      compiler = build_incremental(path, executable)
+      cache = File.join(Crystal::CacheDir.instance.directory_for(path), Crystal::IncrementalCache::CACHE_FILENAME)
+      original = File.read(cache)
+      source = Crystal::Compiler::Source.new(path, EMPTY_HELLO_WORLD_FIXTURE)
+      default_capacity = Crystal::Program.new.string_pool.@capacity.to_u32
+      {
+              8_u32 => default_capacity,
+              9_u32 => 16_u32,
+        799_999_u32 => 1_048_576_u32,
+        800_000_u32 => 1_048_576_u32,
+        800_001_u32 => 1_048_576_u32,
+        UInt32::MAX => 1_048_576_u32,
+      }.each do |count, expected_capacity|
+        encoded = original.sub(/"string_pool_capacity":\d+/, %("string_pool_capacity":#{count}))
+        data = Crystal::IncrementalCacheData.from_json(encoded)
+        data.allocation_hints.try(&.string_pool_capacity).should eq(count)
+        File.write(cache, encoded)
+        compiler.compile_configure_program(source, executable) do |program|
+          program.string_pool.@capacity.to_u32.should eq(expected_capacity)
         end
-      end
-    end
-
-    context "at the boundary of the default and maximum sizes" do
-      it "adds headroom up to one million slots" do
-        Crystal::AllocationHints.new.initial_string_pool_capacity.should eq(8_u32)
-        Crystal::AllocationHints.new(8_u32).initial_string_pool_capacity.should eq(8_u32)
-        Crystal::AllocationHints.new(9_u32).initial_string_pool_capacity.should eq(11_u32)
-        Crystal::AllocationHints.new(799_999_u32).initial_string_pool_capacity.should eq(999_998_u32)
-        Crystal::AllocationHints.new(800_000_u32).initial_string_pool_capacity.should eq(1_000_000_u32)
-      end
-    end
-
-    context "just past the boundary of the maximum size" do
-      it "bounds the count before multiplying" do
-        Crystal::AllocationHints.new(800_001_u32).initial_string_pool_capacity.should eq(1_000_000_u32)
-        Crystal::AllocationHints.new(UInt32::MAX).initial_string_pool_capacity.should eq(1_000_000_u32)
-      end
-
-      it "rejects a capacity outside the unsigned representation before allocation" do
-        encoded = Crystal::AllocationHints.new(UInt32::MAX).to_json
-        expect_raises(JSON::ParseException, /UInt32/) do
-          Crystal::AllocationHints.from_json(encoded.sub("4294967295", "4294967296"))
-        end
+        compiler.compilation_skipped?.should be_true
       end
     end
   end
 
+  context "at the boundary of the default and maximum sizes" do
+    it "adds headroom up to one million slots" do
+      Crystal::AllocationHints.new.initial_string_pool_capacity.should eq(8_u32)
+      Crystal::AllocationHints.new(8_u32).initial_string_pool_capacity.should eq(8_u32)
+      Crystal::AllocationHints.new(9_u32).initial_string_pool_capacity.should eq(11_u32)
+      Crystal::AllocationHints.new(799_999_u32).initial_string_pool_capacity.should eq(999_998_u32)
+      Crystal::AllocationHints.new(800_000_u32).initial_string_pool_capacity.should eq(1_000_000_u32)
+    end
+  end
+
+  context "just past the boundary of the maximum size" do
+    it "bounds the count before multiplying" do
+      Crystal::AllocationHints.new(800_001_u32).initial_string_pool_capacity.should eq(1_000_000_u32)
+      Crystal::AllocationHints.new(UInt32::MAX).initial_string_pool_capacity.should eq(1_000_000_u32)
+    end
+
+    it "rejects a capacity outside the unsigned representation before allocation" do
+      encoded = Crystal::AllocationHints.new(UInt32::MAX).to_json
+      expect_raises(JSON::ParseException, /UInt32/) do
+        Crystal::AllocationHints.from_json(encoded.sub("4294967295", "4294967296"))
+      end
+    end
+  end
+end
+
+describe Crystal::AllocationHints do
   it "treats missing hints as zero and round trips the largest collection and aggregate counts" do
     Crystal::AllocationHints.from_json("{}").should eq(Crystal::AllocationHints.new)
     hints = Crystal::AllocationHints.new(UInt32::MAX, UInt32::MAX, UInt32::MAX, UInt64::MAX, UInt32::MAX)
