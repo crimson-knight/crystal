@@ -559,3 +559,147 @@ describe Crystal::Program::RequireWithTimestamp do
     end
   end
 end
+
+describe Crystal::LookupEvidence do
+  describe "#matches?" do
+    it "checks both queries even when the two spellings initially choose one file" do
+      first = Crystal::Program::RecordedRequire.new("./dep", "/src/main.cr", ["/src/dep.cr"])
+      second = first.copy_with(filename: "dep")
+      evidence = Crystal::LookupEvidence.new
+      evidence.matches?([] of Crystal::Program::RecordedRequire).should be_true
+      evidence.observe(first)
+      evidence.matches?([first]).should be_true
+      evidence.observe(second)
+      restored = Crystal::LookupEvidence.from_json(evidence.to_json)
+      restored.matches?([first, second]).should be_true
+      restored.matches?([first, first]).should be_false
+      restored.matches?([second, first]).should be_false
+      restored.matches?([first]).should be_false
+      restored.matches?([first, second.copy_with(relative_to: nil)]).should be_false
+    end
+
+    it "rejects a missing digest while retaining the query" do
+      evidence = Crystal::LookupEvidence.new
+      query = Crystal::Program::RecordedRequire.new("dep", nil, [] of String)
+      evidence.observe(query)
+      evidence.list_of_digests.clear
+      evidence.matches?([query]).should be_false
+    end
+  end
+end
+
+describe Crystal::DirectMacroEvidence do
+  describe "#reason_incomplete" do
+    it "requires each occurrence even when both reads share a value" do
+      host = Crystal::Compiler.new
+      host.records_source_digests = true
+      copies = host.direct_evidence
+      copies.count.should eq(0_u32)
+      host.record_macro_read_file("a", "")
+      copies.count.should eq(1_u32)
+      host.record_macro_read_file("a", "")
+      copies.count.should eq(2_u32)
+      host.macro_read_files.size.should eq(1)
+      copies.reason_incomplete(host.macro_read_files, host.macro_file_checks).should be_nil
+      copies.list_of_events.pop
+      copies.reason_incomplete(host.macro_read_files, host.macro_file_checks).should eq("direct observation count differs")
+    end
+
+    it "refuses loss of each kind of value with the event inventory intact" do
+      host = Crystal::Compiler.new
+      host.records_source_digests = true
+      host.record_macro_read_file("a", nil)
+      host.record_macro_file_check("b", false)
+      host.direct_evidence.record_environment("a", nil)
+      host.direct_evidence.record_command("echo test", "test\n")
+      inputs = Crystal::MacroProgramInputs.new([] of String)
+      inputs.record_compilation(host, Crystal::Program.new)
+      inputs.reason_incomplete.should be_nil
+      serialized = inputs.to_json
+      changed = Crystal::MacroProgramInputs.from_json(serialized)
+      changed.direct_evidence.environment.clear
+      changed.reason_incomplete.should eq("missing macro environment")
+      changed = Crystal::MacroProgramInputs.from_json(serialized)
+      changed.direct_evidence.commands.clear
+      changed.reason_incomplete.should eq("missing macro command")
+      changed = Crystal::MacroProgramInputs.from_json(serialized)
+      changed.macro_read_files.clear
+      changed.reason_incomplete.should eq("missing macro read")
+      changed = Crystal::MacroProgramInputs.from_json(serialized)
+      changed.macro_file_checks.clear
+      changed.reason_incomplete.should eq("missing macro check")
+      changed = Crystal::MacroProgramInputs.from_json(serialized)
+      changed.direct_evidence.list_of_events[1] = changed.direct_evidence.list_of_events.first
+      changed.reason_incomplete.should eq("unwitnessed macro value")
+    end
+  end
+end
+
+describe Crystal::MacroProgramInputs do
+  describe "#reason_incomplete" do
+    it "refuses each lost edge including both halves and a repeated invocation" do
+      with_inputs("edge_inventory") do |directory, inputs|
+        tool = inputs.inputs_by_program.keys.first
+        inputs.observe_run(tool, ["views/page.txt"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool])
+        inputs.reason_incomplete.should be_nil
+        text = inputs.to_json
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.macro_program_runs.pop
+        copy.reason_incomplete.should eq("macro run count differs")
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.macro_program_runs[1] = copy.macro_program_runs.first
+        copy.reason_incomplete.should eq("macro invocation differs")
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.source_filenames_by_program.clear
+        copy.reason_incomplete.should eq("incomplete macro program evidence")
+        copy.inputs_by_program.clear
+        copy.reason_incomplete.should eq("incomplete macro program evidence")
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.inputs_by_program.clear
+        copy.reason_incomplete.should eq("incomplete macro program evidence")
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.flat_listing_by_folder.clear
+        copy.reason_incomplete.should eq("missing argument directory")
+        copy = Crystal::MacroProgramInputs.from_json(text)
+        copy.tree_listing_by_folder.clear
+        copy.reason_incomplete.should eq("missing program directory")
+        inputs.clear
+        inputs.run_count.should eq(0_u32)
+        inputs.reason_incomplete.should be_nil
+      end
+    end
+
+    it "checks selected query occurrences even for a shared path" do
+      with_inputs("selection_inventory") do |directory, inputs|
+        tool = inputs.inputs_by_program.keys.first
+        inputs.observe_run(tool, [] of String, directory, [compiled_source(tool)], inputs.inputs_by_program[tool])
+        query = Crystal::Program::RecordedRequire.new("./tools/render", File.join(directory, "main.cr"), [tool])
+        inputs.selection_evidence.observe(query)
+        inputs.list_of_generator_queries << query
+        inputs.reason_incomplete.should be_nil
+        inputs.list_of_generator_queries[0] = query.copy_with(filename: tool)
+        inputs.reason_incomplete.should eq("selection observations differ")
+        inputs.list_of_generator_queries.clear
+        inputs.reason_incomplete.should eq("selection observations differ")
+      end
+    end
+  end
+end
+
+describe "evidence decoding" do
+  it "requires the node inventory and rejects negative and overflowing counts" do
+    data = Crystal::MacroProgramInputs.new([] of String).to_json
+    %w[lookup_evidence selection_evidence direct_evidence macro_program_runs run_count list_of_execution_digests working_directory].each do |field|
+      expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(%("#{field}":), %("lost_#{field}":))) }
+    end
+    %w[count run_count].each do |field|
+      key = %("#{field}":0)
+      maximum = Crystal::MacroProgramInputs.from_json(data.sub(key, %("#{field}":4294967295)))
+      maximum.reason_incomplete.should_not be_nil
+      {"-1", "4294967296"}.each do |value|
+        expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(key, %("#{field}":#{value}))) }
+      end
+    end
+    expect_raises(JSON::ParseException) { Crystal::MacroProgramInputs.from_json(data.sub(%("count":0), %("lost":0))) }
+  end
+end

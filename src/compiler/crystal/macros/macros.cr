@@ -156,6 +156,12 @@ class Crystal::Program
     include JSON::Serializable
   end
 
+  # Written last under the publication lock. A partial replacement
+  # cannot pair observations with an earlier executable.
+  record MacroPublication, manifest_hash : String, list_of_requires : Array(RecordedRequire) do
+    include JSON::Serializable
+  end
+
   # Returns the generator executable with the manifest of its compilation.
   # Reuse requires matching host settings, compiler, sources, macro inputs
   # and executable bytes. Explicit seed writes always rebuild the generator
@@ -178,11 +184,18 @@ class Crystal::Program
     # Writing a seed also produces the compiler identity and source digest
     # files. Even a valid local executable can lack both of them.
     unless writing_macro_run_seed?
-      File.open(lock_path, "w") do |lock|
-        lock.flock_exclusive do
-          if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
-            path = for_execution ? execution_filename(executable_path, manifest.executable_hash) : executable_path
-            return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, path)
+      # Resolution, macro command comparisons and recursive checks may
+      # themselves start a build. Keep them outside the publication lock.
+      if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+        File.open(lock_path, "w") do |lock|
+          lock.flock_exclusive do
+            reclaim_abandoned_generators(program_dir)
+            # A racing publisher can have replaced the slot. Only the
+            # inode matching this already validated manifest may be pinned.
+            if File.file?(executable_path) && IncrementalCache.hash_file(executable_path) == manifest.executable_hash
+              path = for_execution ? execution_filename(executable_path) : executable_path
+              return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, path)
+            end
           end
         end
       end
@@ -197,7 +210,7 @@ class Crystal::Program
     host = host_compiler
     # A nested run can share the flattened cache path. Compile outside the
     # publication lock into a private file so it can publish independently.
-    staged = "#{executable_path}.#{Process.pid}.#{Random::Secure.hex(12)}"
+    staged = "#{executable_path}-stage-#{Process.pid}-#{Random::Secure.hex(12)}"
     result = host.compile Compiler::Source.new(filename, source), staged
 
     # Together with their timestamp and the content hash of the text the
@@ -221,13 +234,12 @@ class Crystal::Program
       Dir.current, host.build_shape_identity, generator_compiler_identity, host.flags.dup)
     File.open(lock_path, "w") do |lock|
       lock.flock_exclusive do
+        reclaim_abandoned_generators(program_dir)
         File.rename(staged, executable_path)
-        File.open(recorded_requires_path, "w") do |file|
-          result.program.recorded_requires.to_json(file)
-        end
-        File.open(requires_path, "w") do |file|
-          manifest.to_json(file)
-        end
+        serialized = manifest.to_json
+        publication = MacroPublication.new(IncrementalCache.content_hash(serialized), result.program.recorded_requires)
+        IncrementalCache.atomic_write(requires_path, serialized)
+        IncrementalCache.atomic_write(recorded_requires_path, publication.to_json)
 
         # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
         # seed (see `#seeded_macro_run`): record the compiler that built the
@@ -244,7 +256,7 @@ class Crystal::Program
           end
         end
 
-        path = for_execution ? execution_filename(executable_path, manifest.executable_hash) : executable_path
+        path = for_execution ? execution_filename(executable_path) : executable_path
         CompiledMacroRun.new(executable_path, time.elapsed, false, manifest, path)
       end
     end
@@ -254,11 +266,24 @@ class Crystal::Program
 
   # Pins the published inode until this program finishes its semantic pass.
   # Other callers own distinct links, even when their digests match.
-  private def execution_filename(executable : String, digest : String) : String
-    path = "#{executable}-#{digest.sub(":", "-")}-#{Random::Secure.hex(12)}"
+  private def execution_filename(executable : String) : String
+    path = "#{executable}-pin-#{Process.pid}-#{Random::Secure.hex(12)}"
     File.link(executable, path)
     tempfiles << path
     path
+  end
+
+  # Only the owning program releases a live pin. On the next locked
+  # access, reclaim remnants of an interrupted process in this slot.
+  private def reclaim_abandoned_generators(directory : String) : Nil
+    Dir.each_child(directory) do |entry|
+      match = /\Amacro_run-(?:pin|stage)-([0-9]+)-[0-9a-f]{24}\z/.match(entry)
+      next unless match
+      pid = match[1].to_u32?
+      next unless pid && pid > 0 && pid <= Int32::MAX
+      next if pid == Process.pid || Process.exists?(pid.to_i32)
+      File.delete?(File.join(directory, entry))
+    end
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -330,7 +355,7 @@ class Crystal::Program
     return unless source_digests.all? { |digest| Crystal::Digest::MD5.hexdigest(File.read(digest.filename)) == digest.md5 }
 
     {executable_path, manifest}
-  rescue IO::Error | JSON::Error
+  rescue IO::Error | JSON::Error | OverflowError | ArgumentError
     nil
   end
 
@@ -431,14 +456,9 @@ class Crystal::Program
     end
   end
 
-  # The IR cache shares its executable hash with generators. LLVM versions
-  # before 15 cannot supply that hash, so use the seed identity there.
+  # Hash once per process with the same streaming algorithm as the caller.
   private def generator_compiler_identity : String
-    {% if LibLLVM::IS_LT_150 %}
-      macro_run_compiler_identity || raise Error.new("Missing generator compiler identity")
-    {% else %}
-      IrSkip.compiler_identity
-    {% end %}
+    Compiler.executable_stamp
   end
 
   # Compares the complete source set and its contents. A packaged seed also
@@ -447,7 +467,10 @@ class Crystal::Program
                                             *, seed : Bool = false) : MacroCompilation?
     return unless File.exists?(executable_path) && File.exists?(recorded_requires_path) && File.exists?(requires_path)
 
-    manifest = MacroCompilation.from_json(File.read(requires_path))
+    publication = MacroPublication.from_json(File.read(recorded_requires_path))
+    bytes = File.read(requires_path)
+    return unless publication.manifest_hash == IncrementalCache.content_hash(bytes)
+    manifest = MacroCompilation.from_json(bytes)
     host = host_compiler
     return unless manifest.list_of_flags == host.flags
     return unless manifest.compiler_identity == generator_compiler_identity
@@ -456,7 +479,7 @@ class Crystal::Program
     return if manifest.inputs.reason_changed(program: self)
 
     required_files = Set{filename}
-    dependencies = Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path))
+    dependencies = publication.list_of_requires
     return unless dependencies == manifest.inputs.list_of_requires
     dependencies.each do |dependency|
       required_files.concat(dependency.list_of_found_filenames)
@@ -477,7 +500,7 @@ class Crystal::Program
 
     return unless manifest.executable_hash == IncrementalCache.hash_file(executable_path, buffer)
     manifest
-  rescue IO::Error | JSON::Error | CrystalPath::NotFoundError
+  rescue IO::Error | JSON::Error | CrystalPath::NotFoundError | OverflowError | ArgumentError
     nil
   end
   {% end %}

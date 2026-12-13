@@ -81,7 +81,7 @@ module Crystal::InferReuse
 
     def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
       run = ProgramRun.new(filename, list_of_arguments, output)
-      @list_of_program_runs << run unless @list_of_program_runs.includes?(run)
+      @list_of_program_runs << run
     end
 
     # Source lines whose line number macro output holds (`line_number`, a

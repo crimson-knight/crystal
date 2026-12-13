@@ -676,10 +676,19 @@ module Crystal
     end
     property recorded_requires = [] of RecordedRequire
 
+    {% unless flag?(:without_llvm) %}
+      getter lookup_evidence = LookupEvidence.new
+      getter selection_evidence = LookupEvidence.new
+    {% end %}
+
     # Records the original query, its lookup origin and the ordered files
     # selected during semantic analysis. An absent result records no files.
     def record_require(filename : String, relative_to : String?, files : Array(String)?) : Nil
-      recorded_requires << RecordedRequire.new(filename, relative_to, files || [] of String)
+      query = RecordedRequire.new(filename, relative_to, files || [] of String)
+      {% unless flag?(:without_llvm) %}
+        lookup_evidence.observe(query)
+      {% end %}
+      recorded_requires << query
     end
 
     # A glob require (`require "./models/**"`) and the files it found, in
@@ -704,11 +713,28 @@ module Crystal
     record MacroProgramRun, filename : String, list_of_arguments : Array(String) do
       include JSON::Serializable
     end
-    getter set_of_macro_program_runs = Set(MacroProgramRun).new
-    getter set_of_generator_queries = Set(RecordedRequire).new
+    getter list_of_macro_program_runs = [] of MacroProgramRun
+    getter list_of_generator_queries = [] of RecordedRequire
+
+    # Provides the distinct tools for callers that only need membership.
+    def set_of_macro_program_runs : Set(MacroProgramRun)
+      list_of_macro_program_runs.to_set
+    end
+
+    def set_of_generator_queries : Set(RecordedRequire)
+      list_of_generator_queries.to_set
+    end
+
+    # Retains repeated selections even when two queries chose the same path.
+    def record_generator_selection(query : RecordedRequire) : Nil
+      {% unless flag?(:without_llvm) %}
+        selection_evidence.observe(query)
+      {% end %}
+      list_of_generator_queries << query
+    end
 
     def record_macro_program_run(filename : String, list_of_arguments : Array(String)) : Nil
-      set_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments)
+      list_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments.dup)
     end
 
     {% unless flag?(:without_llvm) %}

@@ -669,6 +669,7 @@ module Crystal
     # recorded during the current incremental compilation.
     getter macro_read_files = {} of String => String?
     getter macro_file_checks = {} of String => Bool
+    property direct_evidence = DirectMacroEvidence.new
 
     # Records the content hash and byte size of a source file parsed during
     # incremental compilation, and returns the content hash for `ParseCache`.
@@ -685,6 +686,7 @@ module Crystal
 
       expanded = MacroProgramInputs.input_path(filename, Dir.current)
       digest = content ? IncrementalCache.content_hash(content) : nil
+      @direct_evidence.observe(DirectMacroEvidence::Kind::Read, expanded, digest)
       if @macro_read_files.has_key?(expanded) && @macro_read_files[expanded] != digest
         # Two expansions saw different contents. No single file can
         # reproduce both observations, even after a restore.
@@ -699,6 +701,7 @@ module Crystal
       return unless @incremental || @records_source_digests
 
       expanded = MacroProgramInputs.input_path(filename, Dir.current)
+      @direct_evidence.observe(DirectMacroEvidence::Kind::Check, expanded, exists.to_s)
       if @macro_file_checks.has_key?(expanded) && @macro_file_checks[expanded] != exists
         @macro_read_files[expanded] = ""
       end
@@ -722,6 +725,8 @@ module Crystal
         @parsed_source_digests[filename]?.try(&.[0]) || ""
       end
 
+      acquired = @direct_evidence
+      @direct_evidence = DirectMacroEvidence.new
       @macro_read_files.clear
       record.content_by_read_file.each do |filename, content|
         record_macro_read_file(filename, content)
@@ -731,6 +736,8 @@ module Crystal
       record.existence_by_checked_file.each do |filename, exists|
         record_macro_file_check(filename, exists)
       end
+      # Rebuilding the maps must preserve the original occurrence order.
+      @direct_evidence = acquired
       # A blocked record cannot certify a later early skip either.
       @parsed_source_digests.clear if record.blocked_reason
     end
@@ -909,51 +916,30 @@ module Crystal
       @parsed_source_digests.clear
       @macro_read_files.clear
       @macro_file_checks.clear
+      @direct_evidence = DirectMacroEvidence.new
       if @incremental || @records_source_digests || program.infer_reuse_record
         program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
       end
 
       node = parse program, source
 
-      # Incremental optimization: detect if any source files changed since
-      # the last compilation. If nothing changed and the output binary exists,
-      # skip semantic analysis and codegen entirely — they would produce
-      # identical results.
-      #
-      # We check the cached file list directly (not program.requires) because
-      # program.requires is only fully populated after semantic analysis.
-      # Reuse is decided by content hash over every input the record covers,
-      # not by mtime and size alone.
       compilation_skipped = false
-      if @incremental && !@no_codegen
-        cached_data = @current_cached_data
-
-        if cached_data && !cached_data.file_fingerprints.empty?
-          any_changed = cached_data.list_of_source_roots != @list_of_source_roots
-          any_changed ||= cached_data.list_of_root_hashes != @list_of_root_hashes
-          any_changed ||= source.any? { |entry| !cached_data.file_fingerprints.has_key?(entry.filename) }
-          any_changed ||= IncrementalCache.any_file_changed?(
-            cached_data.file_fingerprints,
-            precomputed_digests: @parsed_source_digests,
-            n_threads: n_threads.to_u32,
-          )
-          any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data).nil?
-          # The same sources built with other settings are another build.
-          any_changed ||= cached_data.build_shape_identity != build_shape_identity
-
-          unless any_changed
-            # An executable at the output path is kept only when it is the
-            # one the previous compilation linked (see `LinkRecord`).
-            expanded_output = File.expand_path(output_filename)
-            cache_directory = CacheDir.instance.directory_for(source)
-            link_record = @no_cache ? nil : LinkRecord.read?(cache_directory)
-            if link_record && link_record.describes_executable?(cache_directory, expanded_output)
-              compilation_skipped = true
-              @compilation_skipped = true
+      if keeps_link_record? && (data = @current_cached_data)
+        cache = CacheDir.instance.directory_for(source)
+        if LinkRecord.read?(cache).try(&.matches_inputs?(data.serialized_hash)) &&
+           data.inputs_match?(program, @list_of_source_roots, @list_of_root_hashes,
+             @parsed_source_digests, build_shape_identity, n_threads.to_u32)
+          output = LinkRecord.destination(output_filename)
+          with_file_lock(cache) do
+            LinkRecord.with_output_lock(output) do
+              if link = LinkRecord.read?(cache)
+                compilation_skipped = link.matches_inputs?(data.serialized_hash) && link.describes_executable?(cache, output)
+              end
             end
           end
         end
       end
+      @compilation_skipped = compilation_skipped
 
       units = nil
       link_context = nil
@@ -977,6 +963,7 @@ module Crystal
             program.macro_expansion_error_hook.try &.call(ex.cause)
           end
         end
+        program.macro_program_inputs.try &.record_compilation(self, program)
         persist.try &.save(program, node)
         begin
           if digest_filename = @infer_reuse_digest_filename
@@ -1049,14 +1036,6 @@ module Crystal
               release_front_end_memory: outcome.front_end_released?)
           end
 
-          if @incremental && !@no_codegen && retained_program
-            @progress_tracker.stage("Signatures") do
-              extract_and_compare_signatures(retained_program)
-            end
-            @progress_tracker.stage("Cache save") do
-              save_incremental_cache(retained_program, CacheDir.instance.directory_for(source))
-            end
-          end
           build_succeeded = true
         ensure
           outcome.persist.try &.finish(build_succeeded)
@@ -1553,6 +1532,13 @@ module Crystal
         with_file_lock(output_dir) do |build_lock|
           codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
             release_front_end_memory: release_front_end_memory
+          if keeps_link_record? && program
+            @progress_tracker.stage("Signatures") { extract_and_compare_signatures(program) }
+            @progress_tracker.stage("Cache save") do
+              save_incremental_cache(program, output_dir)
+              LinkRecord.bind_inputs(output_dir)
+            end
+          end
         end
 
         {% if flag?(:darwin) %}
@@ -2088,7 +2074,7 @@ module Crystal
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
-      output_filename = File.expand_path(output_filename)
+      output_filename = LinkRecord.destination(output_filename)
 
       # A unit that splits off an island (see `Compiler#release_islands?`) knows
       # whether it has an island object only once it is compiled.
@@ -2149,16 +2135,9 @@ module Crystal
       units
     end
 
-    # Runs the block holding the lock of the output path when this build
-    # keeps a link record (see `LinkRecord.with_output_lock`): from the
-    # decision to link until the record is written, no other compiler
-    # replaces the executable.
+    # Participates even for a compiler that will leave no link record.
     private def holding_the_output_lock(output_filename : String, &)
-      if keeps_link_record?
-        LinkRecord.with_output_lock(output_filename) { yield }
-      else
-        yield
-      end
+      LinkRecord.with_output_lock(output_filename) { yield }
     end
 
     private def sequential_codegen(units)
@@ -2258,21 +2237,19 @@ module Crystal
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
         io << "|wasm_names=" << wasm_names? << "|straight_through=" << straight_through?
-        io << "|prelude=" << prelude << "|flags=" << @flags.sort.join(',')
-        LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]? }
+        io << "|prelude=" << prelude.to_json << "|flags=" << @flags.to_json
+        io << "|host=" << Config.host_target
+        io << "|options=" << {@link_flags, @mattr, @mcpu, @mcmodel.to_s}.to_json
+        LIST_OF_BUILD_SHAPE_ENVIRONMENT_VARIABLES.each { |name| io << '|' << name << '=' << ENV[name]?.to_json }
       end
     end
 
-    # The running compiler's executable as `#build_shape_identity` tells it
-    # apart: its size and modification time. A development build carries no
-    # build commit, so two of them with one version differ only here. A
-    # `stat`, not a hash of the executable (`IrSkip.compiler_identity`
-    # reads and hashes all of it): a build that skips everything pays for
-    # this on every run.
+    # Hash once per process, including development compilers with no commit.
     class_getter executable_stamp : String do
       executable = Process.executable_path
-      stamp = executable ? CachedObjectRecord::FileStamp.of?(executable) : nil
-      stamp ? "#{stamp.byte_size}@#{stamp.modified_at_unix_ns}" : "unknown-#{Random::Secure.hex(8)}"
+      executable ? IncrementalCache.hash_file(executable) : "unknown-#{Random::Secure.hex(16)}"
+    rescue IO::Error
+      "unknown-#{Random::Secure.hex(16)}"
     end
 
     # Environment variables that change what a build writes: where source
@@ -2286,7 +2263,7 @@ module Crystal
     # Only an incremental build can skip the linker, so only it keeps the
     # record of the link.
     private def keeps_link_record? : Bool
-      @incremental && !@no_cache
+      @incremental && !@no_cache && !@no_codegen && !@cross_compile && @emit_targets.none?
     end
 
     # What `LinkRecord` keeps of the linker command: the command before its
@@ -2320,16 +2297,12 @@ module Crystal
       end
 
       @progress_tracker.stage("Codegen (linking)") do
-        unless link_record_command
-          LinkRecord.delete(output_dir)
-          Dir.cd(output_dir) { run_linker linker_name, command, args }
-          next
-        end
-
         LinkRecord.with_output_lock(output_filename) do
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
-          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          if link_record_command
+            LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          end
         end
       end
     end
@@ -2378,12 +2351,12 @@ module Crystal
                                       output_filename, output_dir, object_names, stage_started_at,
                                       build_lock : File) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
-        output_filename = File.expand_path(output_filename)
+        output_filename = LinkRecord.destination(output_filename)
         linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
         writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
-        if @incremental && program
+        if keeps_link_record? && program
           # This process ends with the handoff, so the incremental cache is
           # written now, under a pending name. The object stage gives it its
           # real name once the executable is linked: a build that fails
@@ -2978,48 +2951,6 @@ module Crystal
       end
     end
 
-    # Why the program can have changed though no file of the previous
-    # compilation did, or `nil`: a glob require finds other files, a file a
-    # macro read or checked reads otherwise, or an input of a program its
-    # macros ran (`run`) has other content (see `MacroProgramInputs`).
-    private def reason_unfingerprinted_inputs_changed(program : Program, cached_data : IncrementalCacheData) : String?
-      return "the working directory changed" unless cached_data.working_directory == Dir.current
-      cached_data.list_of_requires.each do |query|
-        selected = program.find_in_path(query.filename, query.relative_to) || [] of String
-        return "the selected files for #{query.filename} changed" unless selected == query.list_of_found_filenames
-      rescue CrystalPath::NotFoundError
-        return "the selected file for #{query.filename} is missing"
-      end
-      if reason = MacroProgramInputs.reason_files_changed(program, cached_data.glob_requires, cached_data.macro_read_files, cached_data.macro_file_checks)
-        return reason
-      end
-
-      list_of_runs = cached_data.macro_program_runs
-      if list_of_runs.empty?
-        return "generator inputs without recorded runs" if cached_data.macro_program_inputs
-        return nil
-      end
-
-      # Every input of those programs, by content: their sources, folder
-      # trees, argument files and folders, and the files next to argument
-      # files, with each folder's listing (see `MacroProgramInputs`, which
-      # covers every input `InferReuse::ProgramRunInputs` names). A
-      # modification time alone decides nothing.
-      macro_program_inputs = cached_data.macro_program_inputs
-      unless macro_program_inputs
-        return "the cache records no usable content hashes for the inputs of macro programs"
-      end
-      unless list_of_runs.map(&.filename).to_set == macro_program_inputs.inputs_by_program.keys.to_set
-        return "generator input set differs from recorded runs"
-      end
-      list_of_runs.each do |run|
-        unless macro_program_inputs.inputs_by_program.has_key?(run.filename) && macro_program_inputs.fingerprint_by_filename.has_key?(run.filename)
-          return "the cache has incomplete observations for #{run.filename}"
-        end
-      end
-      macro_program_inputs.reason_changed(n_threads.to_u32, program)
-    end
-
     private def print_compilation_skip_stats
       return unless @progress_tracker.stats?
       puts
@@ -3186,17 +3117,13 @@ module Crystal
         result
       end
 
-      # The inputs of the programs the macros ran were observed before each
-      # run; one that reads otherwise now may have changed while a program
-      # read it, so the cache then records no usable observations and the
-      # next build compiles again.
-      set_of_macro_program_runs = program.set_of_macro_program_runs
-      macro_program_inputs = program.macro_program_inputs
-      unless set_of_macro_program_runs.empty?
-        if macro_program_inputs && macro_program_inputs.reason_changed(n_threads.to_u32, program)
-          macro_program_inputs = nil
-        end
-      end
+      # Revalidate in place. A changed input may invalidate a generation,
+      # but it must never replace the bytes or observations that produced it.
+      path = File.join(output_dir, cache_filename)
+      File.delete?(path)
+      inputs = program.macro_program_inputs || return
+      inputs.record_compilation(self, program)
+      return if inputs.reason_changed(n_threads.to_u32, program, replay_commands: false)
 
       data = IncrementalCacheData.new(
         compiler_version: Config.version,
@@ -3209,14 +3136,9 @@ module Crystal
         file_signatures: @last_file_signatures,
         allocation_hints: hints,
         file_dependencies: file_deps,
-        glob_requires: program.list_of_glob_requires.empty? ? nil : program.list_of_glob_requires,
-        list_of_requires: program.recorded_requires + program.set_of_generator_queries.to_a,
-        macro_program_runs: set_of_macro_program_runs.to_a,
         working_directory: Dir.current,
         build_shape_identity: build_shape_identity,
-        macro_program_inputs: set_of_macro_program_runs.empty? ? nil : macro_program_inputs,
-        macro_read_files: @macro_read_files.dup,
-        macro_file_checks: @macro_file_checks.dup,
+        macro_program_inputs: inputs,
       )
 
       IncrementalCache.save(output_dir, data, cache_filename)

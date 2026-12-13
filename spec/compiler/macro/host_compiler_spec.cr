@@ -176,3 +176,35 @@ describe Crystal::Program do
     end
   end
 end
+
+{% if flag?(:unix) %}
+  describe "generator publication lifetime" do
+    it "reclaims abandoned pins and staging files while preserving live callers" do
+      with_tempfile("orphan_generator") do |directory|
+        Dir.mkdir_p(directory)
+        tool = File.join(directory, "emit.cr")
+        File.write(tool, %(print "A"\n))
+        caller = Crystal::Program.new
+        caller.macro_run(tool, [] of String).stdout.should eq("A")
+        active = caller.compiled_macros_cache[tool].execution_filename
+        worker = Process.new("true")
+        worker.wait.success?.should be_true
+        slot = File.dirname(active)
+        abandoned = File.join(slot, "macro_run-pin-#{worker.pid}-0123456789abcdef01234567")
+        staged = File.join(slot, "macro_run-stage-#{worker.pid}-0123456789abcdef01234567")
+        File.link(active, abandoned)
+        File.write(staged, "unfinished")
+        File.exists?(abandoned).should be_true
+        File.exists?(staged).should be_true
+        Crystal::Program.new.macro_compile(tool).reused.should be_true
+        File.exists?(abandoned).should be_false
+        File.exists?(staged).should be_false
+        Process.capture(active).should eq("A")
+        caller.cleanup_files
+        File.exists?(active).should be_false
+        caller.cleanup_files
+        File.exists?(active).should be_false
+      end
+    end
+  end
+{% end %}

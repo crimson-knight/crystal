@@ -764,6 +764,9 @@ describe "#initial_string_pool_capacity" do
         data = Crystal::IncrementalCacheData.from_json(encoded)
         data.allocation_hints.try(&.string_pool_capacity).should eq(count)
         File.write(cache, encoded)
+        # Simulate a completed build with that allocation hint. Keep the
+        # association valid so the test reaches the pool and the early hit.
+        Crystal::LinkRecord.bind_inputs(File.dirname(cache))
         compiler.compile_configure_program(source, executable) do |program|
           program.string_pool.@capacity.to_u32.should eq(expected_capacity)
         end
@@ -838,7 +841,9 @@ describe ".load" do
       with_tempfile("one_read") do |directory|
         reads = {"absent" => nil} of String => String?
         record = Crystal::IncrementalCacheData.new("version", "host", [] of String, "empty",
-          {} of String => Crystal::FileFingerprint, macro_read_files: reads)
+          {} of String => Crystal::FileFingerprint)
+        record.macro_read_files["absent"] = reads["absent"]
+        record.macro_program_inputs.direct_evidence.observe(Crystal::DirectMacroEvidence::Kind::Read, "absent", nil)
         Crystal::IncrementalCache.save(directory, record)
         saved = Crystal::IncrementalCache.load(directory, "version", "host", [] of String, "empty") || fail "missing cache"
         saved.macro_read_files.has_key?("absent").should be_true

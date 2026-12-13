@@ -347,3 +347,45 @@ describe "Compiler with --incremental: skipping the linker" do
     end
   end
 end
+
+{% if flag?(:unix) %}
+  describe "destination exclusion" do
+    it "locks the parent inode for alias paths and follows an uncached writer's final symlink" do
+      with_tempfile("linked_destinations") do |directory|
+        real = File.join(directory, "real")
+        other = File.join(directory, "other")
+        Dir.mkdir_p(other)
+        _, first = write_program(real)
+        _, second = write_program(other, HELPER_SOURCE.sub("110", "221"))
+        output = File.join(real, "app")
+        build_incrementally(first, output)
+        Process.capture(output).should eq("111\n")
+        link = File.join(other, "app")
+        File.symlink(output, link)
+        alias_dir = File.join(directory, "alias")
+        File.symlink(real, alias_dir)
+        Crystal::LinkRecord.destination(link).should eq(File.realpath(output))
+        completed = Channel(Bool).new
+        Crystal::LinkRecord.with_output_lock(output) do
+          File.open(alias_dir) do |parent|
+            expect_raises(IO::Error) { parent.flock_exclusive(blocking: false) }
+          end
+          spawn do
+            compiler = Crystal::Compiler.new
+            compiler.prelude = "empty"
+            compiler.debug = Crystal::Debug::None
+            compiler.compile(Crystal::Compiler::Source.new(second, File.read(second)), link)
+            completed.send(true)
+          end
+          sleep 2.seconds
+          Process.capture(output).should eq("111\n")
+        end
+        completed.receive.should be_true
+        Process.capture(output).should eq("222\n")
+        File.symlink?(link).should be_true
+        kept_the_executable?(build_incrementally(first, output)).should be_false
+        Process.capture(output).should eq("111\n")
+      end
+    end
+  end
+{% end %}

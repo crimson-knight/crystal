@@ -18,8 +18,8 @@ module Crystal
   #
   # The record is deleted before the linker runs and written once the
   # executable is finished, so it describes the executable for as long as it
-  # is there. Files are told apart by their stamps (size and modification
-  # time), as in `CachedObjectRecord`, and each unit's object files also by
+  # is there. Each output must also match a content hash taken under the
+  # destination lock. Object files are identified by stamps and by
   # the hash of the bitcode they were built from, read from the unit's
   # `.hash` record (`CachedObjectRecord`), which the reuse check has already
   # read: a build interrupted after it rewrote an object, within the
@@ -48,6 +48,8 @@ module Crystal
 
     # The stamp of the executable when it was finished.
     getter executable_stamp : CachedObjectRecord::FileStamp
+    getter executable_hash : String
+    property inputs_hash : String
 
     # The linker command before its library flags are expanded. It names the
     # object files, the output path, the libraries and the link flags.
@@ -63,7 +65,7 @@ module Crystal
     getter list_of_module_hashes : Array(String?)
 
     def initialize(@output_filename, @executable_stamp, @link_command, @list_of_object_names,
-                   @list_of_object_stamps, @list_of_module_hashes)
+                   @list_of_object_stamps, @list_of_module_hashes, @executable_hash : String, @inputs_hash : String = "")
     end
 
     def self.filename(output_dir : String) : String
@@ -75,7 +77,7 @@ module Crystal
     # other fields).
     def self.read?(output_dir : String) : LinkRecord?
       from_json(File.read(filename(output_dir)))
-    rescue File::Error | JSON::ParseException
+    rescue IO::Error | JSON::Error | ArgumentError | OverflowError
       nil
     end
 
@@ -91,13 +93,55 @@ module Crystal
       CacheDir.instance.join("executable-link-#{stripe}.lock")
     end
 
-    # Runs the block holding the lock of *output_filename* (an absolute
-    # path). Another compiler cannot replace the executable at that path
-    # between this build's link and the stamp its record takes.
+    # An existing final symlink designates the target for both locking
+    # and linking. A dangling link cannot safely identify its destination.
+    def self.destination(filename : String) : String
+      path = File.expand_path(filename)
+      {% if flag?(:unix) %}
+        return File.realpath(path) if File.symlink?(path)
+      {% end %}
+      path
+    end
+
+    # A writer with another cache root still opens the same physical
+    # directory. Take this lock last. Uncached writers participate too.
     def self.with_output_lock(output_filename : String, &)
-      File.open(output_lock_filename(output_filename), "w") do |lock_file|
-        lock_file.flock_exclusive { yield }
+      path = destination(output_filename)
+      File.open(output_lock_filename(path), "w") do |lock_file|
+        lock_file.flock_exclusive do
+          {% if flag?(:unix) %}
+            File.open(File.dirname(path)) do |parent|
+              parent.flock_exclusive do
+                if info = File.info?(path, follow_symlinks: false)
+                  if info.symlink? || (info.file? && info.@stat.st_nlink > 1)
+                    raise CompilerError.new("ambiguous output destination: #{path}", :USAGE_ERROR)
+                  end
+                end
+                yield
+              end
+            end
+          {% else %}
+            yield
+          {% end %}
+        end
       end
+    end
+
+    # The caller still owns compiler.lock, including across object-stage
+    # handoff. Keep the product digest taken at link time, even if another
+    # cache has already replaced that executable.
+    def self.bind_inputs(output_dir : String) : Nil
+      link = read?(output_dir) || return
+      path = File.join(output_dir, IncrementalCache::CACHE_FILENAME)
+      return unless File.file?(path)
+      link.inputs_hash = IncrementalCache.hash_file(path)
+      IncrementalCache.atomic_write(filename(output_dir), link.to_json)
+    rescue IO::Error
+      # An absent association cannot authorize an early return.
+    end
+
+    def matches_inputs?(digest : String) : Bool
+      !digest.empty? && @inputs_hash == digest
     end
 
     # Writes the record of *output_filename*, just linked with *link_command*
@@ -112,7 +156,7 @@ module Crystal
       list_of_module_hashes = module_hashes_of(list_of_hash_record_names)
 
       record = new(output_filename, executable_stamp, link_command, list_of_object_names,
-        list_of_object_stamps, list_of_module_hashes)
+        list_of_object_stamps, list_of_module_hashes, IncrementalCache.hash_file(output_filename))
       # Renamed into place: a reader finds a whole record or none.
       temporary_filename = "#{filename(output_dir)}.#{Process.pid}.tmp"
       File.write(temporary_filename, record.to_json)
@@ -140,7 +184,10 @@ module Crystal
       return false unless @output_filename == output_filename
       return false unless CachedObjectRecord::FileStamp.of?(output_filename) == @executable_stamp
 
-      self.class.stamps_of(output_dir, @list_of_object_names) == @list_of_object_stamps
+      return false unless self.class.stamps_of(output_dir, @list_of_object_names) == @list_of_object_stamps
+      File::Info.executable?(output_filename) && IncrementalCache.hash_file(output_filename) == @executable_hash
+    rescue IO::Error | ArgumentError
+      false
     end
 
     # The stamps of the files named *list_of_object_names* in *output_dir*,

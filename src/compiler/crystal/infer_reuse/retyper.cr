@@ -43,7 +43,7 @@ module Crystal::InferReuse
     @removed_def_count = 0
     @retyped_instance_count = 0
     @new_typed_def_count = 0
-    @program_run_count = 0
+    @program_run_count = Atomic(UInt32).new(0_u32)
     @program_run_seconds = 0.0
     @program_run_reason : String? = nil
     # When this build began to compare the sources (see `SourceRecord#sources_checked_at`).
@@ -88,7 +88,7 @@ module Crystal::InferReuse
       report.removed_methods = @removed_def_count
       report.retyped_instances = @retyped_instance_count
       report.new_typed_defs = @new_typed_def_count
-      report.program_runs = @program_run_count
+      report.program_runs = @program_run_count.get(:acquire).to_i32
       report.program_run_seconds = @program_run_seconds
       report.program_run_reason = @program_run_reason
       report.build_child_footprint_bytes = Footprint.of(::Process.pid)
@@ -161,6 +161,15 @@ module Crystal::InferReuse
     private def check_sources : Nil
       @check_started_at = Time.utc
       record = @kept.record
+      inputs = program.macro_program_inputs || raise Refusal.new("missing input observations")
+      if reason = inputs.reason_incomplete
+        raise Refusal.new(reason)
+      end
+      expected_runs = record.list_of_program_runs.map { |run| Program::MacroProgramRun.new(run.filename, run.list_of_arguments) }
+      unless inputs.macro_program_runs.tally == expected_runs.tally
+        raise Refusal.new("missing macro invocations")
+      end
+      @kept.compiler.direct_evidence = inputs.direct_evidence
 
       record.list_of_requires.each_with_index do |result, index|
         found = begin
@@ -212,7 +221,13 @@ module Crystal::InferReuse
         @program_run_reason = reason
         started = Time.instant
         run_programs_again(record.list_of_program_runs)
-        @program_run_count = record.list_of_program_runs.size
+        refreshed = program.macro_program_inputs || raise Refusal.new("missing replay inputs")
+        unless refreshed.macro_program_runs.tally == expected_runs.tally
+          raise Refusal.new("incomplete macro replay")
+        end
+        if reason = refreshed.reason_changed(@kept.compiler.n_threads.to_u32, program)
+          raise Refusal.new(reason)
+        end
         @program_run_seconds = (Time.instant - started).total_seconds
       end
       record.existence_by_checked_file.each do |filename, exists|
@@ -289,7 +304,8 @@ module Crystal::InferReuse
     private def run_programs_again(list_of_runs : Array(SourceRecord::ProgramRun)) : Nil
       program.compiled_macros_cache.clear
       # The runs observe their inputs again, as they read them now.
-      program.macro_program_inputs.try &.clear
+      previous = program.macro_program_inputs || raise Refusal.new("missing macro input tree")
+      program.macro_program_inputs = MacroProgramInputs.new(previous.list_of_excluded_paths.dup)
       compiled_filenames = Set(String).new
       list_of_other_runs = [] of SourceRecord::ProgramRun
       list_of_runs.each do |run|
@@ -333,7 +349,8 @@ module Crystal::InferReuse
       rescue ex
         raise Refusal.new("a macro program #{run.filename} no longer compiles or runs: #{ex.message}")
       end
-      raise Refusal.new("a macro ran #{run.filename}, whose output changed") unless current == run.output
+      @program_run_count.add(1_u32, :relaxed)
+      raise Refusal.new("a macro ran #{run.filename}, whose output changed") unless current && current == run.output
     end
 
     private def retype_changed_defs : Nil

@@ -901,3 +901,38 @@ describe "`crystal build --incremental` with the build server's private folder" 
     end
   end
 end
+
+describe "macro replay evidence reuse" do
+  it "requires both outputs and preserves direct observations across replay" do
+    with_project("repeat-evidence-reuse") do |project|
+      Dir.mkdir_p(File.join(project.directory, "tools"))
+      Dir.mkdir_p(File.join(project.directory, "data"))
+      project.write("tools/value.cr", "puts File.read(ARGV[0]).strip\n")
+      project.write("data/one", "7\n")
+      project.write("data/two", "8\n")
+      project.write("message", "A")
+      project.write("main.cr", MAIN + <<-CRYSTAL
+        puts {{ read_file("message") }}
+        puts {{ run("./tools/value", "data/one") }}
+        puts {{ run("./tools/value", "data/two") }}
+        CRYSTAL
+      )
+      expect_build(project, "Hello world\n11\n0\nA\n7\n8\n", reused: false)
+      project.write("data/one", "7 \n")
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      same = expect_build(project, "Hello world\n15\n0\nA\n7\n8\n", reused: true)
+      same.program_runs.should eq(2_u32)
+      project.write("helper.cr", HELPER)
+      kept = expect_build(project, "Hello world\n11\n0\nA\n7\n8\n", reused: true)
+      kept.program_runs.should eq(0_u32)
+      project.write("data/two", "9\n")
+      changed = expect_build(project, "Hello world\n11\n0\nA\n7\n9\n", reused: false)
+      changed.program_runs.should eq(2_u32)
+      changed.reason.should contain("whose output changed")
+      project.write("data/one", "7\n")
+      project.write("message", "B")
+      direct = expect_build(project, "Hello world\n11\n0\nB\n7\n9\n", reused: false)
+      direct.reason.should contain("message")
+    end
+  end
+end

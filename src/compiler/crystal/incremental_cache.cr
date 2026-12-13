@@ -93,10 +93,14 @@ module Crystal
   class IncrementalCacheData
     include JSON::Serializable
 
-    INPUT_FORMAT = "ordered-inputs-v1"
+    INPUT_FORMAT = "execution-evidence-v2"
+
+    # Hash the original bytes read once, so another writer cannot attach
+    # its own cache file to the observations this process decoded.
+    @[JSON::Field(ignore: true)]
+    property serialized_hash : String = ""
 
     getter input_format : String
-    getter list_of_requires : Array(Program::RecordedRequire)
     getter compiler_version : String
     getter codegen_target : String
     getter flags : Array(String)
@@ -105,8 +109,8 @@ module Crystal
 
     # Roots in command-line order, including duplicates. Old records have
     # none and cannot match a build, which always has at least one root.
-    getter list_of_source_roots = [] of String
-    getter list_of_root_hashes = [] of String
+    getter list_of_source_roots : Array(String)
+    getter list_of_root_hashes : Array(String)
 
     # Per-file top-level signatures extracted after the TopLevelVisitor pass.
     # Used by Phase 6 signature tracking to determine whether a changed file
@@ -132,39 +136,29 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter file_dependencies : Hash(String, Array(String))? = nil
 
-    # The glob requires of the previous compilation and the files each found:
-    # a file added to or removed from a globbed folder changes the program
-    # though no fingerprinted file changed. Nil in an old cache.
-    @[JSON::Field(emit_null: false)]
-    getter glob_requires : Array(Program::GlobRequire)? = nil
+    # A build with zero macro calls still supplies an explicit empty node.
+    getter macro_program_inputs : MacroProgramInputs
+    getter working_directory : String
+    getter build_shape_identity : String
+    delegate macro_program_runs, macro_read_files, macro_file_checks, list_of_requires, to: @macro_program_inputs
 
-    # The programs and arguments used by the previous build. Reuse requires
-    # the same working directory and complete, matching content observations.
-    getter macro_program_runs : Array(Program::MacroProgramRun)
-
-    # The content of every input of those programs, observed before each
-    # run and compared again when the cache was saved
-    # (`MacroProgramInputs`). Nil when a cache records programs but no
-    # usable observations: the next build compiles again.
-    @[JSON::Field(emit_null: false)]
-    getter macro_program_inputs : MacroProgramInputs? = nil
-
-    # The content hash of every file a macro read (`read_file`, or `nil` when
-    # `read_file?` found none), and the answer of every `file_exists?`.
-    getter macro_read_files : Hash(String, String?)
-    getter macro_file_checks : Hash(String, Bool)
-    @[JSON::Field(emit_null: false)]
-    getter working_directory : String? = nil
+    # A single positive decision for all application early returns. The
+    # product check is separate so it runs under the destination lock.
+    def inputs_match?(program : Program, roots : Array(String), hashes : Array(String),
+                      digests : Hash(String, {String, UInt32}), shape : String, threads : UInt32) : Bool
+      return false if roots.empty? || roots.size != hashes.size
+      return false unless @working_directory == Dir.current && @build_shape_identity == shape
+      return false unless @list_of_source_roots == roots && @list_of_root_hashes == hashes
+      return false unless @macro_program_inputs.required_sources(roots) == @file_fingerprints.keys.to_set
+      return false if IncrementalCache.any_file_changed?(@file_fingerprints, precomputed_digests: digests, n_threads: threads)
+      @macro_program_inputs.reason_changed(threads, program).nil?
+    rescue IO::Error | ArgumentError | CrystalPath::NotFoundError
+      false
+    end
 
     # Legacy timestamp retained for decoding older records only.
     @[JSON::Field(emit_null: false)]
     getter sources_checked_at_unix_ms : Int64? = nil
-
-    # Every setting of the previous compilation that changes what a build
-    # writes (`Compiler#build_shape_identity`): a build with unchanged sources
-    # and other settings is another build. Nil in an old cache.
-    @[JSON::Field(emit_null: false)]
-    getter build_shape_identity : String? = nil
 
     def initialize(@compiler_version : String, @codegen_target : String,
                    @flags : Array(String), @prelude : String,
@@ -172,17 +166,12 @@ module Crystal
                    @file_signatures : Hash(String, FileTopLevelSignature)? = nil,
                    @allocation_hints : AllocationHints? = nil,
                    @file_dependencies : Hash(String, Array(String))? = nil,
-                   @glob_requires : Array(Program::GlobRequire)? = nil,
-                   @macro_program_runs : Array(Program::MacroProgramRun) = [] of Program::MacroProgramRun,
-                   @working_directory : String? = nil,
+                   @working_directory : String = Dir.current,
                    @sources_checked_at_unix_ms : Int64? = nil,
-                   @build_shape_identity : String? = nil,
-                   @macro_program_inputs : MacroProgramInputs? = nil,
-                   @macro_read_files : Hash(String, String?) = {} of String => String?,
-                   @macro_file_checks : Hash(String, Bool) = {} of String => Bool,
+                   @build_shape_identity : String = "",
+                   @macro_program_inputs : MacroProgramInputs = MacroProgramInputs.new([] of String),
                    @list_of_source_roots : Array(String) = [] of String,
-                   @list_of_root_hashes : Array(String) = [] of String,
-                   @list_of_requires : Array(Program::RecordedRequire) = [] of Program::RecordedRequire)
+                   @list_of_root_hashes : Array(String) = [] of String)
       @input_format = INPUT_FORMAT
     end
   end
@@ -262,7 +251,9 @@ module Crystal
       path = File.join(cache_dir, CACHE_FILENAME)
       return nil unless File.exists?(path)
 
-      data = IncrementalCacheData.from_json(File.read(path))
+      bytes = File.read(path)
+      data = IncrementalCacheData.from_json(bytes)
+      data.serialized_hash = content_hash(bytes)
 
       # Invalidate if compiler version, target, flags, or prelude changed
       return nil unless data.input_format == IncrementalCacheData::INPUT_FORMAT
@@ -272,9 +263,7 @@ module Crystal
       return nil unless data.prelude == prelude
 
       data
-    rescue JSON::ParseException
-      nil
-    rescue IO::Error
+    rescue JSON::Error | IO::Error | ArgumentError | OverflowError
       nil
     end
 
@@ -282,9 +271,24 @@ module Crystal
     def self.save(cache_dir : String, data : IncrementalCacheData, cache_filename : String = CACHE_FILENAME) : Nil
       Dir.mkdir_p(cache_dir)
       path = File.join(cache_dir, cache_filename)
-      File.write(path, data.to_json)
+      atomic_write(path, data.to_json)
     rescue IO::Error
-      # Best effort -- don't fail compilation if cache can't be written
+      # The link cannot certify a different generation of inputs.
+    end
+
+    # Replaces a record only after all its bytes have reached the file.
+    def self.atomic_write(path : String, contents : String) : Nil
+      temporary = "#{path}.#{Process.pid}.#{Random::Secure.hex(12)}"
+      File.write(temporary, contents)
+      File.rename(temporary, path)
+    ensure
+      File.delete?(temporary) if temporary
+    end
+
+    # Streams one already-opened snapshot and leaves it ready for decoding.
+    def self.snapshot_hash(file : File) : String
+      file.rewind
+      hash_stream(file, Bytes.new(HASH_BUFFER_SIZE))[0]
     end
 
     # Computes a fingerprint for *filename* using stat info and a content hash,

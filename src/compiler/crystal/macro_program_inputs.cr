@@ -1,6 +1,127 @@
 require "json"
 
 module Crystal
+  # Serialized proof of the sequence acquired by the resolver. Count before
+  # copying into the program, preserving duplicates and lookup origins.
+  class LookupEvidence
+    include JSON::Serializable
+
+    getter count : UInt32
+    getter list_of_digests : Array(String)
+
+    def initialize
+      @count = 0_u32
+      @list_of_digests = [] of String
+    end
+
+    def observe(query : Program::RecordedRequire) : Nil
+      @count += 1_u32
+      @list_of_digests << IncrementalCache.content_hash(query.to_json)
+    end
+
+    def matches?(queries : Array(Program::RecordedRequire)) : Bool
+      return false unless @count == queries.size && @count == @list_of_digests.size
+      queries.each_with_index do |query, index|
+        return false unless @list_of_digests[index] == IncrementalCache.content_hash(query.to_json)
+      end
+      true
+    end
+  end
+
+  # Each expansion supplies one witness. A repeated key may share its
+  # value with an earlier event, but cannot erase that event or change it.
+  class DirectMacroEvidence
+    include JSON::Serializable
+
+    enum Kind
+      Read
+      Check
+      Environment
+      Command
+    end
+
+    record Observation, kind : Kind, key : String, digest : String do
+      include JSON::Serializable
+    end
+
+    getter count : UInt32
+    getter list_of_events : Array(Observation)
+    getter environment : Hash(String, String?)
+    getter commands : Hash(String, String)
+
+    def initialize
+      @count = 0_u32
+      @list_of_events = [] of Observation
+      @environment = {} of String => String?
+      @commands = {} of String => String
+    end
+
+    def observe(kind : Kind, key : String, value : String?) : Nil
+      @count += 1_u32
+      @list_of_events << Observation.new(kind, key, digest(kind, key, value))
+    end
+
+    def record_environment(key : String, value : String?) : Nil
+      hash = value.try { |text| IncrementalCache.content_hash(text) }
+      observe(Kind::Environment, key, hash)
+      @environment[key] = hash
+    end
+
+    def record_command(command : String, output : String) : Nil
+      hash = IncrementalCache.content_hash(output)
+      observe(Kind::Command, command, hash)
+      @commands[command] = hash
+    end
+
+    private def digest(kind : Kind, key : String, value : String?) : String
+      IncrementalCache.content_hash({kind, key, value}.to_json)
+    end
+
+    def reason_incomplete(reads : Hash(String, String?), checks : Hash(String, Bool)) : String?
+      return "direct observation count differs" unless @list_of_events.size == @count
+      keys = Set({Kind, String}).new
+      @list_of_events.each do |event|
+        key = event.key
+        keys << {event.kind, key}
+        value = case event.kind
+                when .read?
+                  return "missing macro read" unless reads.has_key?(key)
+                  reads[key]
+                when .check?
+                  return "missing macro check" unless checks.has_key?(key)
+                  checks[key].to_s
+                when .environment?
+                  return "missing macro environment" unless @environment.has_key?(key)
+                  @environment[key]
+                when .command?
+                  @commands[key]? || return "missing macro command"
+                else
+                  return "unknown macro observation"
+                end
+        return "macro observations disagree" unless digest(event.kind, key, value) == event.digest
+      end
+      unless keys.size == reads.size.to_u64 + checks.size + @environment.size + @commands.size
+        return "unwitnessed macro value"
+      end
+      nil
+    end
+
+    def reason_changed(replay_commands : Bool) : String?
+      @environment.each do |key, hash|
+        current = ENV[key]?.try { |value| IncrementalCache.content_hash(value) }
+        return "macro environment changed" unless current == hash
+      end
+      return nil unless replay_commands
+      @commands.each do |command, hash|
+        output = `#{command}`
+        return "macro command output changed" unless $?.success? && IncrementalCache.content_hash(output) == hash
+      end
+      nil
+    rescue IO::Error | ArgumentError
+      "macro observation failed"
+    end
+  end
+
   # The content of everything the programs a build's macros ran (`run`) can
   # read, as `InferReuse::ProgramRunInputs` lists it: the sources each
   # program was compiled from, the folder tree of each program, the files and
@@ -60,6 +181,13 @@ module Crystal
     getter list_of_requires : Array(Program::RecordedRequire)
     getter list_of_generator_queries : Array(Program::RecordedRequire)
     getter source_filenames_by_program : Hash(String, Array(String))
+    getter lookup_evidence : LookupEvidence
+    getter selection_evidence : LookupEvidence
+    getter direct_evidence : DirectMacroEvidence
+    getter macro_program_runs : Array(Program::MacroProgramRun)
+    getter run_count : UInt32
+    getter list_of_execution_digests : Array(String)
+    getter working_directory : String
 
     # Copies a host compiler's observations before it compiles another tool.
     def record_compilation(host : Compiler, program : Program) : Nil
@@ -67,7 +195,13 @@ module Crystal
       @macro_file_checks = host.macro_file_checks.dup
       @list_of_glob_requires = program.list_of_glob_requires.dup
       @list_of_requires = program.recorded_requires.dup
-      @list_of_generator_queries = program.set_of_generator_queries.to_a
+      @list_of_generator_queries = program.list_of_generator_queries.dup
+      @lookup_evidence = program.lookup_evidence
+      @selection_evidence = program.selection_evidence
+      @direct_evidence = host.direct_evidence
+      if program.macro_program_inputs && program.list_of_macro_program_runs.tally != @macro_program_runs.tally
+        @unusable_reason ||= "macro run inventory differs from executions"
+      end
     end
 
     # Keeps the path the operating system opens. On POSIX, walking up from
@@ -150,6 +284,13 @@ module Crystal
       @list_of_requires = [] of Program::RecordedRequire
       @list_of_generator_queries = [] of Program::RecordedRequire
       @source_filenames_by_program = {} of String => Array(String)
+      @lookup_evidence = LookupEvidence.new
+      @selection_evidence = LookupEvidence.new
+      @direct_evidence = DirectMacroEvidence.new
+      @run_count = 0_u32
+      @macro_program_runs = [] of Program::MacroProgramRun
+      @list_of_execution_digests = [] of String
+      @working_directory = Dir.current
     end
 
     # Forgets every observation, before the build server runs the programs
@@ -161,6 +302,12 @@ module Crystal
         @list_of_glob_requires.clear
         @list_of_requires.clear
         @list_of_generator_queries.clear
+        @lookup_evidence = LookupEvidence.new
+        @selection_evidence = LookupEvidence.new
+        @direct_evidence = DirectMacroEvidence.new
+        @run_count = 0_u32
+        @macro_program_runs.clear
+        @list_of_execution_digests.clear
         @source_filenames_by_program.clear
         @inputs_by_program.clear
         @fingerprint_by_filename.clear
@@ -182,6 +329,11 @@ module Crystal
                     list_of_sources : Array(Program::RequireWithTimestamp)?, compile_inputs : MacroProgramInputs? = nil) : Nil
       LOCK.synchronize do
         buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
+        @working_directory = working_directory if @run_count == 0
+        @unusable_reason ||= "macro working directory changed" unless @working_directory == working_directory
+        @run_count += 1_u32
+        @list_of_execution_digests << IncrementalCache.content_hash({program_filename, list_of_arguments}.to_json)
+        @macro_program_runs << Program::MacroProgramRun.new(program_filename, list_of_arguments.dup)
         observe_sources(program_filename, list_of_sources)
         if previous = @inputs_by_program[program_filename]?
           # The in-memory cache supplies the same manifest for every run.
@@ -205,9 +357,62 @@ module Crystal
       end
     end
 
+    # Reconstructs all required paths from the queries themselves.
+    def required_sources(roots : Array(String)) : Set(String)
+      files = roots.to_set
+      @list_of_requires.each { |query| files.concat(query.list_of_found_filenames) }
+      files
+    end
+
+    # Structure is checked independently of the outer transport checksum.
+    def reason_incomplete : String?
+      return @unusable_reason if @unusable_reason
+      return "require observations differ" unless @lookup_evidence.matches?(@list_of_requires)
+      return "selection observations differ" unless @selection_evidence.matches?(@list_of_generator_queries)
+      if reason = @direct_evidence.reason_incomplete(@macro_read_files, @macro_file_checks)
+        return reason
+      end
+      unless @run_count == @macro_program_runs.size && @run_count == @list_of_execution_digests.size
+        return "macro run count differs"
+      end
+      tools = Set(String).new
+      @macro_program_runs.each_with_index do |run, index|
+        return "macro invocation differs" unless @list_of_execution_digests[index] == IncrementalCache.content_hash({run.filename, run.list_of_arguments}.to_json)
+        tools << run.filename
+        folder = File.dirname(MacroProgramInputs.input_path(run.filename, @working_directory))
+        return "missing program directory" unless @tree_listing_by_folder.has_key?(folder)
+        run.list_of_arguments.each do |argument|
+          next if argument.includes?('\0')
+          path = argument.empty? ? @working_directory : MacroProgramInputs.input_path(argument, @working_directory)
+          covered = @tree_listing_by_folder.has_key?(path) || @flat_listing_by_folder.has_key?(File.dirname(path))
+          return "missing argument directory" unless covered
+        end
+      end
+      @list_of_generator_queries.each do |query|
+        selected = query.list_of_found_filenames
+        return "unmatched generator query" unless selected.size == 1 && tools.includes?(selected.first)
+      end
+      unless tools == @source_filenames_by_program.keys.to_set && tools == @inputs_by_program.keys.to_set
+        return "incomplete macro program evidence"
+      end
+      @source_filenames_by_program.each do |tool, filenames|
+        required = @inputs_by_program[tool].required_sources([tool])
+        unless required.size == filenames.size && required == filenames.to_set && filenames.all? { |path| @fingerprint_by_filename.has_key?(path) }
+          return "incomplete generator sources for #{tool}"
+        end
+      end
+      nil
+    end
+
     # Returns the reason an observed input changed. Generators open files
     # from disk even when a caller supplies source text with the same name.
-    def reason_changed(n_threads : UInt32 = 1_u32, program : Program? = nil) : String?
+    def reason_changed(n_threads : UInt32 = 1_u32, program : Program? = nil, *, replay_commands : Bool = true) : String?
+      if reason = reason_incomplete
+        return reason
+      end
+      if reason = @direct_evidence.reason_changed(replay_commands)
+        return reason
+      end
       # Validation runs after the workers have joined. A nested generator
       # has its own observations, so validation never holds the writer lock.
       if program
@@ -225,23 +430,10 @@ module Crystal
       elsif !@list_of_generator_queries.empty? || !@list_of_requires.empty? || !@list_of_glob_requires.empty? || !@macro_read_files.empty? || !@macro_file_checks.empty?
         return "the program for checking macro reads is missing"
       end
-      # Each program must retain both halves, including nested programs.
-      # Neither a source list nor a compilation alone is sufficient.
-      unless @source_filenames_by_program.keys.to_set == @inputs_by_program.keys.to_set
-        return "incomplete macro program evidence"
-      end
-      @source_filenames_by_program.each do |tool, filenames|
-        unless filenames.includes?(tool) && filenames.all? { |path| @fingerprint_by_filename.has_key?(path) }
-          return "incomplete generator sources for #{tool}"
-        end
-      end
       @inputs_by_program.each_value do |inputs|
-        if reason = inputs.reason_changed(n_threads, program)
+        if reason = inputs.reason_changed(n_threads, program, replay_commands: replay_commands)
           return reason
         end
-      end
-      if reason = @unusable_reason
-        return reason
       end
       @tree_listing_by_folder.each do |folder, listing_hash|
         unless listing_matches?(folder, true, listing_hash)

@@ -213,3 +213,33 @@ describe "Program#macro_compile with a macro run seed" do
     end
   end
 end
+
+describe "sealed generator inputs" do
+  it "detects loss of an external read independently of the transport checksum" do
+    with_tempfile("unwitnessed_input") do |directory|
+      Dir.mkdir_p(File.join(directory, "tools"))
+      tool = File.join(directory, "tools", "emit.cr")
+      message = File.join(directory, "message")
+      File.write(message, "old")
+      File.write(tool, %(print {{ read_file(#{message.inspect}) }}\n))
+      first = new_program.macro_compile(tool)
+      Process.capture(first.filename).should eq("old")
+      new_program.macro_compile(tool).reused.should be_true
+      slot = File.dirname(first.filename)
+      manifest = first.manifest
+      manifest.inputs.macro_read_files.clear
+      manifest.inputs.reason_incomplete.should eq("missing macro read")
+      damaged = manifest.to_json
+      File.write(File.join(slot, "requires"), damaged)
+      seal = Crystal::Program::MacroPublication.new(Crystal::IncrementalCache.content_hash(damaged), manifest.inputs.list_of_requires)
+      File.write(File.join(slot, "recorded_requires"), seal.to_json)
+      stamp = File.info(message).modification_time
+      File.write(message, "new")
+      File.utime(stamp, stamp, message)
+      second = new_program.macro_compile(tool)
+      second.reused.should be_false
+      Process.capture(second.filename).should eq("new")
+      new_program.macro_compile(tool).reused.should be_true
+    end
+  end
+end

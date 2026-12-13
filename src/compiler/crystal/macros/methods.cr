@@ -143,6 +143,9 @@ module Crystal
         cmd = @last.to_macro_id
         env_value = ENV[cmd]?
         @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
+        {% unless flag?(:without_llvm) %}
+          @program.compiler.try &.direct_evidence.record_environment(cmd, env_value) if @program.macro_program_inputs
+        {% end %}
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
       end
     end
@@ -289,6 +292,9 @@ module Crystal
         @program.infer_reuse_record.try &.add_command_output(cmd, $?.success? ? result : nil)
 
         if $?.success?
+          {% unless flag?(:without_llvm) %}
+            @program.compiler.try &.direct_evidence.record_command(cmd, result) if @program.macro_program_inputs
+          {% end %}
           @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
           @last = MacroId.new(result)
         elsif result.empty?
@@ -360,9 +366,8 @@ module Crystal
         origin = @location.try &.original_filename
         selected = [filename]
         query = Program::RecordedRequire.new(original_filename, origin, selected)
-        if @program.set_of_generator_queries.add?(query)
-          @program.infer_reuse_record.try &.add_require(original_filename, origin, selected)
-        end
+        @program.record_generator_selection(query)
+        @program.infer_reuse_record.try &.add_require(original_filename, origin, selected)
       end
 
       run_args = [] of String
