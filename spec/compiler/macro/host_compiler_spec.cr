@@ -1,6 +1,28 @@
 require "../../spec_helper"
 
 describe "Program#host_compiler" do
+  it "runs each generator's own binary even if their paths share a cache directory" do
+    with_tempfile("filename_collision") do |directory|
+      Dir.mkdir_p(File.join(directory, "a"))
+      first = File.join(directory, "a-b.cr")
+      second = File.join(directory, "a", "b.cr")
+      File.write(first, %(print "A"\n))
+      File.write(second, %(print "B"\n))
+      program = Crystal::Program.new
+      program.macro_run(first, [] of String).stdout.should eq("A")
+      original = program.compiled_macros_cache[first]
+      Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
+      program.macro_run(second, [] of String).stdout.should eq("B")
+      other = program.compiled_macros_cache[second]
+      original.filename.should eq(other.filename)
+      original.execution_filename.should_not eq(other.execution_filename)
+      Crystal::IncrementalCache.hash_file(other.execution_filename).should eq(other.manifest.executable_hash)
+      Crystal::IncrementalCache.hash_file(original.execution_filename).should eq(original.manifest.executable_hash)
+      program.macro_run(first, [] of String).stdout.should eq("A")
+      program.compiled_macros_cache[first].execution_filename.should eq(original.execution_filename)
+    end
+  end
+
   it "keeps each generator bound to its own flags across replacement" do
     with_tempfile("replace_host") do |directory|
       Dir.mkdir_p(directory)

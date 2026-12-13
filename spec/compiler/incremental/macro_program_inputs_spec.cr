@@ -280,6 +280,21 @@ describe Crystal::MacroProgramInputs do
   end
 
   describe "#reason_changed" do
+    it "requires each serialized collection even when an observed set is empty" do
+      empty = Crystal::MacroProgramInputs.new([] of String)
+      original = empty.to_json
+      Crystal::MacroProgramInputs.from_json(original).reason_changed.should be_nil
+      %w[list_of_excluded_paths fingerprint_by_filename tree_listing_by_folder flat_listing_by_folder
+        inputs_by_program macro_read_files macro_file_checks list_of_glob_requires list_of_requires
+        source_filenames_by_program].each do |key|
+        damaged = original.sub(%("#{key}":), %("lost_#{key}":))
+        damaged.should_not eq(original)
+        expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+          Crystal::MacroProgramInputs.from_json(damaged)
+        end
+      end
+    end
+
     it "refuses a serialized listing with a missing or miskeyed fingerprint" do
       with_inputs("lost_evidence") do |directory, inputs|
         path = File.join(directory, "views", "page.txt")

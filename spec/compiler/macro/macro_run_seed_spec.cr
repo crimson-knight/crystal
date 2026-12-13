@@ -44,6 +44,31 @@ private def new_program(flags = [] of String)
 end
 
 describe "Program#macro_compile with an ordinary cache" do
+  it "recompiles after losing only a nested read map before an external edit" do
+    with_tempfile("nested_missing") do |directory|
+      Dir.mkdir_p(File.join(directory, "tools"))
+      tool = File.join(directory, "tools", "emit.cr")
+      data = File.join(directory, "value.txt")
+      File.write(data, "one")
+      File.write(tool, %(print {{ read_file(#{data.inspect}) }}\n))
+      initial = new_program.macro_compile(tool)
+      Process.capture(initial.filename).should eq("one")
+      new_program.macro_compile(tool).reused.should be_true
+      path = File.join(File.dirname(initial.filename), "requires")
+      original = File.read(path)
+      damaged = original.sub(%("macro_read_files":), %("lost_reads":))
+      damaged.should_not eq(original)
+      File.write(path, damaged)
+      stamp = File.info(data).modification_time
+      File.write(data, "two")
+      File.utime(stamp, stamp, data)
+      repaired = new_program.macro_compile(tool)
+      repaired.reused.should be_false
+      Process.capture(repaired.filename).should eq("two")
+      new_program.macro_compile(tool).reused.should be_true
+    end
+  end
+
   it "requires the host settings, separate flags and compiler identity on each reuse" do
     with_tempfile("ordinary_manifest") do |directory|
       Dir.mkdir_p(directory)
