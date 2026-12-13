@@ -4,10 +4,29 @@ require "../../../src/compiler/crystal/frontend/memory_limit"
 require "../../../src/compiler/crystal/frontend/ast_depth"
 require "../../../src/compiler/crystal/frontend/frontend_reactor"
 
+describe Crystal::Program::InProcessMacroStatus do
+  describe "#exit_code" do
+    it "accepts only the two in-process helper outcomes" do
+      ok = Crystal::Program::InProcessMacroStatus.new(0_u8)
+      ok.exit_code.should be_a(UInt8)
+      ok.success?.should be_true
+      ok.to_s.should eq("0")
+      failure = Crystal::Program::InProcessMacroStatus.new(1_u8)
+      failure.success?.should be_false
+      failure.to_s.should eq("1")
+      expect_raises(ArgumentError, "invalid helper exit code 2") do
+        Crystal::Program::InProcessMacroStatus.new(2_u8)
+      end
+    end
+  end
+end
+
 describe Crystal::FrontendCheckResponse do
   describe "#exit_code" do
     it "reports success for a default response" do
-      Crystal::FrontendCheckResponse.from_json("{}").exit_code.should eq(0)
+      response = Crystal::FrontendCheckResponse.from_json("{}")
+      response.exit_code.should be_a(UInt8)
+      response.exit_code.should eq(0_u8)
     end
 
     context "at the boundary of a recoverable refusal" do

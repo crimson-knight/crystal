@@ -1109,6 +1109,90 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
+    it "retires only the replaced virtual call and keeps later dispatch live" do
+      with_tempfile("dispatch.cr") do |entry|
+        source = <<-'CRYSTAL'
+          abstract class DispatchBase
+            abstract def value(n : Int32) : Int32
+          end
+          class DispatchLeft < DispatchBase
+            def value(n : Int32) : Int32
+              n
+            end
+          end
+          class DispatchRight < DispatchBase
+            def value(n : Int32) : Int32
+              n
+            end
+          end
+          def pick(flag : Bool) : DispatchBase
+            flag ? DispatchLeft.new : DispatchRight.new
+          end
+          def dispatch(flag : Bool) : Int32
+            pick(flag).value(0)
+          end
+          dispatch(true)
+          CRYSTAL
+        File.write(entry, source)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        cold = session.check(request)
+        cold.ok?.should(be_true, cold.list_of_diagnostics.to_s)
+        kept = session.@kept_state || fail "missing typed program"
+        base = kept.program.types["DispatchBase"]
+        fail "expected a class" unless base.is_a?(Crystal::NonGenericClassType)
+        observers = base.@subclass_observers || fail "expected virtual dispatch"
+        observers.size.should eq(1)
+        current = observers.first
+        current.subclass_notifier.should be(base)
+        32_u8.times do |index|
+          File.write(entry, source.sub("value(0)", "value(#{index + 1_u8})"))
+          result = session.check(request)
+          result.mode.should(eq("incremental_retype"), result.refusal_reason)
+          observers.size.should eq(1)
+          current.subclass_notifier.should be_nil
+          observers.first.should_not be(current)
+          current = observers.first
+          current.subclass_notifier.should be(base)
+        end
+        base.notify_subclass_added
+        observers.size.should eq(1)
+        observers.first.should be(current)
+        File.write(entry, source.sub("value(0)", "value(false)"))
+        changed = session.check(request)
+        changed.status.should eq("error")
+        changed.list_of_diagnostics.last.message.should contain("Int32")
+        session.check(request).list_of_diagnostics.should eq(changed.list_of_diagnostics)
+      end
+    end
+
+    it "keeps only the cold parser pool across new local spellings" do
+      with_tempfile("rename.cr") do |entry|
+        initial = "def answer : Int32\n  original = 42\n  original\nend\nanswer\n"
+        File.write(entry, initial)
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session.check(request).ok?.should be_true
+        kept = session.@kept_state || fail "missing typed program"
+        pool = kept.program.string_pool
+        count = pool.size.to_u32
+        original = pool.get?("original".to_slice) || fail "missing original"
+        128_u8.times do |index|
+          local = "local_#{index}"
+          File.write(entry, "def answer : Int32\n  #{local} = 42\n  #{local}\nend\nanswer\n")
+          session.check(request).mode.should eq("incremental_retype")
+          kept.program.string_pool.should be(pool)
+          pool.size.to_u32.should eq(count)
+          pool.get?(local.to_slice).should be_nil
+          pool.get?("original".to_slice).should be(original)
+        end
+        File.write(entry, initial)
+        session.check(request).mode.should eq("incremental_retype")
+        pool.size.to_u32.should eq(count)
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
     it "keeps replaced definition bookkeeping empty and live heap flat across 1,000 consecutive edits" do
       with_gc_tuning_state_restored do
         with_tempfile("incremental-1000-edits") do |dir|

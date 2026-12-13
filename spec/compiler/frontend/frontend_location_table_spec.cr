@@ -277,3 +277,47 @@ describe Crystal::Location do
     end
   end
 end
+
+# Supply the last inline index and the first overflow index with two files.
+private class FileIndexEdgeTable < Crystal::FrontendLocationTable
+  private OFFSET = 33_554_429_u32
+
+  def append_file(file : String | Crystal::VirtualFile) : UInt32
+    super(file) + OFFSET
+  end
+
+  def filename_at(index : UInt32) : String | Crystal::VirtualFile | Nil
+    super(index - OFFSET) if index >= OFFSET
+  end
+end
+
+describe Crystal::Location do
+  describe ".new" do
+    it "keeps the last 25-bit file index readable across the first overflow" do
+      with_frontend_locations do
+        table = FileIndexEdgeTable.new
+        Fiber.current.frontend_location_table = table
+        table.entry_count.should eq(2_u32)
+        table.filename_at(33_554_431_u32).should be_nil
+        held = Crystal::Location.new("last.cr", 4_194_303, 65_535)
+        held.bits.should eq(0x7fff_ffff_ffff_ffff_u64)
+        held.filename.should eq("last.cr")
+        table.file_index("last.cr").should eq(33_554_431_u32)
+        table.entry_count.should eq(3_u32)
+        expect_raises(IndexError) { table.overflow_at(0_u32) }
+        table.filename_at(33_554_432_u32).should be_nil
+
+        first = Crystal::Location.new("overflow.cr", 1, 1)
+        first.bits.should eq(0x8000_0000_0000_0000_u64)
+        table.entry_count.should eq(5_u32)
+        table.overflow_at(0_u32).should eq({33_554_432_u32, 1, 1})
+        first.filename.should eq("overflow.cr")
+        held.filename.should eq("last.cr")
+        held.line_number.should eq(4_194_303)
+        held.column_number.should eq(65_535)
+        table.file_index("last.cr").should eq(33_554_431_u32)
+        table.entry_count.should eq(5_u32)
+      end
+    end
+  end
+end
