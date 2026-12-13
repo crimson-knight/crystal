@@ -2529,7 +2529,7 @@ module Crystal
     end
 
     # :nodoc:
-    enum ReleasePartitionStage
+    enum ReleasePartitionStage : UInt8
       ReadingRecord
       Loaded
       BeforeLocalFinish
@@ -4641,8 +4641,12 @@ module Crystal
           @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
           release_partitioned_module
           compiler.return_free_malloc_memory_to_os
-          run_partition_waves(plan, list_of_partitions) do |partition|
-            finish_partition(partition, list_of_partitions)
+          run_partition_waves(plan, list_of_partitions) do |partition, wave|
+            if wave.prepare?
+              prepare_partition(partition)
+            else
+              finish_partition(partition, list_of_partitions)
+            end
           end
         ensure
           list_of_partitions.each(&.dispose)
@@ -4664,10 +4668,14 @@ module Crystal
         end
       end
 
+      private enum PartitionWave : UInt8
+        Prepare
+        Finish
+      end
+
       private def run_partition_waves(plan : LLVM::PartitionPlan, list_of_partitions : Array(ReleasePartition),
-                                      &on_finish : ReleasePartition -> Nil) : Nil
-        finish = on_finish
-        prepare = ->(partition : ReleasePartition) { prepare_partition(partition) }
+                                      &on_partition : ReleasePartition, PartitionWave -> Nil) : Nil
+        process = on_partition
         {% if flag?(:without_mt) %}
           list_of_partitions.each do |partition|
             unless compiler.straight_through?
@@ -4678,8 +4686,8 @@ module Crystal
             compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
           end
           plan.dispose
-          list_of_partitions.each { |partition| prepare.call(partition) }
-          list_of_partitions.each { |partition| finish.call(partition) }
+          list_of_partitions.each { |partition| process.call(partition, PartitionWave::Prepare) }
+          list_of_partitions.each { |partition| process.call(partition, PartitionWave::Finish) }
         {% else %}
           use_fibers = compiler.release_partition_fibers?
           {% if Fiber.has_constant?(:ExecutionContext) %}
@@ -4707,10 +4715,10 @@ module Crystal
           worker_count = @partition_worker_count.to_u32
 
           run_prepare_wave(plan, list_of_partitions, worker_count, use_fibers,
-            prepared_by_lane, pool_slot_by_lane, prepare)
+            prepared_by_lane, pool_slot_by_lane, process)
           if list_of_partitions.none?(&.failure)
             run_finish_wave(list_of_partitions, worker_count, use_fibers,
-              prepared_by_lane, pool_slot_by_lane, finish)
+              prepared_by_lane, pool_slot_by_lane, process)
           end
         {% end %}
       end
@@ -4725,7 +4733,7 @@ module Crystal
                                      worker_count : UInt32, use_fibers : Bool,
                                      prepared_by_lane : Array(Array(ReleasePartition)),
                                      pool_slot_by_lane : Array(UInt8?),
-                                     optimize : Proc(ReleasePartition, Nil)) : Nil
+                                     process : Proc(ReleasePartition, PartitionWave, Nil)) : Nil
           # Reserve a first partition per lane. Partition 0 stays with the
           # caller and its warm allocator. Only excess work is shared.
           pending_partitions = Channel(ReleasePartition).new(list_of_partitions.size - worker_count.to_i)
@@ -4753,7 +4761,7 @@ module Crystal
               end
               partition.load(bitcode, hashes: !compiler.straight_through?)
               compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
-              optimize.call(partition)
+              process.call(partition, PartitionWave::Prepare)
             rescue ex
               partition.failure = ex
             end
@@ -4800,7 +4808,7 @@ module Crystal
                                     worker_count : UInt32, use_fibers : Bool,
                                     prepared_by_lane : Array(Array(ReleasePartition)),
                                     pool_slot_by_lane : Array(UInt8?),
-                                    finish : Proc(ReleasePartition, Nil)) : Nil
+                                    process : Proc(ReleasePartition, PartitionWave, Nil)) : Nil
           lane_queues = Array(Channel(ReleasePartition)).new(worker_count) do |lane|
             partitions = prepared_by_lane[lane]
             queue = Channel(ReleasePartition).new(partitions.size)
@@ -4819,7 +4827,7 @@ module Crystal
           run_lane = ->(lane : UInt32) do
             begin
               while partition = lane_queues[lane].receive?
-                finish_one_partition(partition, finish)
+                finish_one_partition(partition, process)
               end
               # With a worker per partition, even a delayed lane owns its
               # queue. Steal only when there are fewer workers than parts.
@@ -4827,7 +4835,7 @@ module Crystal
                 lane_queues.each_with_index do |queue, other_lane|
                   next if other_lane == lane
                   while partition = queue.receive?
-                    finish_one_partition(partition, finish)
+                    finish_one_partition(partition, process)
                   end
                 end
               end
@@ -4849,8 +4857,8 @@ module Crystal
           end
         end
 
-        private def finish_one_partition(partition : ReleasePartition, finish : Proc(ReleasePartition, Nil)) : Nil
-          finish.call(partition)
+        private def finish_one_partition(partition : ReleasePartition, process : Proc(ReleasePartition, PartitionWave, Nil)) : Nil
+          process.call(partition, PartitionWave::Finish)
         rescue ex
           partition.failure = ex
         end

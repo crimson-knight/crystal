@@ -755,7 +755,12 @@ end
         end
         completed.send(nil)
       end
-      job = final_job.receive
+      job = select
+            when body = final_job.receive
+              body
+            when timeout(10.seconds)
+              raise "missing final worker registration"
+            end
       workers = registrations.first
       begin
         deadline = Time.instant + 10.seconds
@@ -772,8 +777,12 @@ end
       ensure
         job.call
       end
-      completed.receive
-      workers.@counter.get.should eq(0)
+      select
+      when completed.receive
+        workers.@counter.get.should eq(0)
+      when timeout(10.seconds)
+        fail "wave stayed blocked after the last worker completed"
+      end
     end
 
     it "holds the wave wait group sentinel so immediate worker completion during registration never wakes early" do
@@ -1195,8 +1204,11 @@ if can_split_release_fixture?
                       caller = Thread.current.object_id
                       # Every remote lane has finished its last chance to steal.
                       remote_done.wait(90.seconds) { raise "release workers did not finish" }
-                    when .finished?
+                    when .writing_record?
+                      # Disposal has happened and record I/O can still move the caller.
                       finished[partition.index] = Thread.current.object_id
+                    when .finished?
+                      finished[partition.index] = Thread.current.object_id if partition.reused?
                     end
                     nil
                   end
