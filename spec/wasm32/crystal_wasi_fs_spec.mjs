@@ -435,11 +435,13 @@ test("scripts/build_wasm_frontend.sh quotes its Python heredoc, escapes quote/ba
         WASMTIME_SHA256: "wt-sha",
         NODE_SHA256: "node-sha",
         GIT_HEAD_SHA: "deadbeef",
+        FRONTEND_GIT_HEAD: "tested-revision",
       },
     });
     assert.equal(result.status, 0, `manifest writer failed:\n${result.stderr}`);
     const parsed = JSON.parse(fsNode.readFileSync(path.join(buildDir, "wasm-build-manifest.json"), "utf8"));
     assert.equal(parsed.tools.bootstrap_crystal_version, trickyVersion);
+    assert.equal(parsed.git_head, "tested-revision");
   } finally {
     fsNode.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -585,4 +587,50 @@ test("reactor checkpoints require original descriptors and the owning instance",
   assert.throws(() => instance.restoreMemory(checkpoint), /descriptor/);
   host.fds.set(3, root);
   instance.restoreMemory(checkpoint);
+});
+
+// Actual WebAssembly i64 and i32 boundaries, including signed host views.
+// The cold and confirmation exports store different call markers at byte 4.
+function decisionModule(decision) {
+  const section = (id, bytes) => [id, bytes.length, ...bytes];
+  const named = (name, kind, index) => [name.length, ...encoder.encode(name), kind, index];
+  const body = code => [code.length + 2, 0, ...code, 11];
+  const signed = [];
+  for (;;) {
+    const low = Number(decision & 127n);
+    decision >>= 7n;
+    const done = decision === (low & 64 ? -1n : 0n);
+    signed.push(low | (done ? 0 : 128));
+    if (done) break;
+  }
+  return new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [4, 96,0,0, 96,0,1,126, 96,0,1,127, 96,1,127,1,127]),
+    ...section(3, [4, 0,1,2,3]),
+    ...section(5, [1,0,1]),
+    ...section(7, [5, ...named("memory", 2, 0), ...named("_initialize", 0, 0),
+      ...named("crystal_frontend_try_warm", 0, 1), ...named("crystal_frontend_check", 0, 2),
+      ...named("crystal_frontend_confirm", 0, 3)]),
+    ...section(10, [4, ...body([]), ...body([66, ...signed]),
+      ...body([65,4, 65,1, 54,2,0, 65,0]),
+      ...body([65,4, 65,2, 54,2,0, 65,0, 32,0, 54,2,0, 65,0])]),
+  ]));
+}
+
+test("managed decisions retain the exact unsigned confirmation count and choose one export", async () => {
+  for (const code of [-1n, 0n, 1n, 2n, 3n, 4n, 4294967299n, 4294967300n]) {
+    const { host } = makeWasiSyscallHarness();
+    const reactor = await host.instantiateReactor(decisionModule(code));
+    const first = reactor.instance;
+    if (code < 0n || code > 4294967299n) {
+      assert.throws(reactor.check, { name: "RangeError", message: "invalid frontend decision" });
+      assert.equal(reactor.instance, first);
+      assert.equal(host.view().getUint32(4, true), 0);
+      continue;
+    }
+    assert.equal(reactor.check(), code <= 2n ? Number(code) : 0);
+    assert.equal(reactor.instance === first, code === 0n);
+    assert.equal(host.view().getUint32(4, true), code < 3n ? 0 : code === 3n ? 1 : 2);
+    assert.equal(host.view().getUint32(0, true), code >= 4n ? Number(code - 4n) : 0);
+  }
 });

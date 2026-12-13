@@ -59,6 +59,7 @@ export CRYSTAL_WASM_LD_SHA256 CRYSTAL_WASM_OPT_SHA256
 # Bound the LLVM and Binaryen worker counts to two each. The reference
 # application and other compiler invocations keep their own defaults.
 export CRYSTAL_MEMORY_BUDGET=1600M BINARYEN_CORES=2 GC_FORCE_UNMAP_ON_GCOLLECT=1
+FRONTEND_GIT_HEAD="$(frontend_git_head)"
 prepare_frontend_host "$STAGE"
 RELEASE="$STAGE/.build"
 mkdir "$RELEASE"
@@ -164,6 +165,7 @@ compress_frontend_modules "$tools/node/bin/node" "$ROOT/scripts/compress_wasm_fr
 
 (
 cd "$STAGE"
+export FRONTEND_GIT_HEAD
 SOURCE_TREE_STAMP="$SOURCE_TREE_STAMP" \
 OPT_LEVEL="$OPT_LEVEL" \
 ACTUAL_BOOTSTRAP_SHA256="$ACTUAL_BOOTSTRAP_SHA256" \
@@ -185,21 +187,8 @@ def info(path):
         data = handle.read()
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
-def git_head_or_unknown():
-    try:
-        resolved = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        if resolved:
-            return resolved
-    except Exception:
-        pass
-    return os.environ.get("GIT_HEAD_SHA", "exported-tree")
-
 manifest = {
-    "git_head": git_head_or_unknown(),
+    "git_head": os.environ["FRONTEND_GIT_HEAD"],
     "source_tree_sha256": os.environ["SOURCE_TREE_STAMP"],
     "opt_level": os.environ["OPT_LEVEL"],
     "tools": {
@@ -230,5 +219,6 @@ print(json.dumps(manifest, indent=2))
 PY
 
 )
+verify_frontend_sources
 publish_frontend_release "$RELEASE" "$ROOT/.build"
 cat .build/wasm-build-manifest.json

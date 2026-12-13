@@ -681,3 +681,41 @@ test("the managed host keeps warm heap identity and replaces it on the exact col
   writeText(entry, source(66));
   assert.equal(runCheck(request).response.mode, "cold_full");
 });
+
+test("malformed UTF-8 in an entry and dependency produces file-specific diagnostics and cold recovery", async () => {
+  const { fs, writeText, runCheck } = await createReactorHarness();
+  const entry = "/work/encoding.cr", dep = "/work/bytes.cr";
+  const request = { entry_filename: entry, prelude: "empty" };
+  const valid = 'require "./bytes"\n';
+  for (const path of [entry, dep]) {
+    writeText(entry, valid);
+    writeText(dep, "1\n");
+    for (const force_full of [true, false]) {
+      fs.writeFile(path, Uint8Array.of(0xff));
+      const result = runCheck({ ...request, force_full });
+      assert.equal(result.exitCode, 1);
+      const error = result.response.list_of_diagnostics.at(-1);
+      assert.equal(error.file, path);
+      assert.equal(error.message, "malformed UTF-8 source");
+      writeText(path, path === entry ? valid : "1\n");
+      assert.equal(runCheck(request).response.mode, "cold_full");
+      assert.equal(runCheck(request).response.mode, "unchanged");
+    }
+  }
+});
+
+test("forced full checks of identical source replace each heap and keep the same capacity", async () => {
+  const { host, writeText, runCheck } = await createReactorHarness();
+  const request = { entry_filename: "/work/identical.cr", prelude: "empty", force_full: true };
+  writeText(request.entry_filename, "1\n");
+  let baseline;
+  for (let i = 0; i < 100; i++) {
+    const previous = host.memory;
+    const result = runCheck(request);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.response.mode, "cold_full");
+    assert.notEqual(host.memory, previous);
+    baseline ??= host.memory.buffer.byteLength;
+    assert.equal(host.memory.buffer.byteLength, baseline);
+  }
+});

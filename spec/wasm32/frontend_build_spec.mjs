@@ -223,3 +223,23 @@ test("release testing binds both staged modules and publication waits for a comp
   assert.equal(result.status, 0, result.stderr);
   for (const file of outputs) assert.equal(readFileSync(join(build, file), "utf8"), "new " + file);
 });
+
+test("source bytes and checkout identity must still match at publication", t => {
+  const { root, run } = fixture(t);
+  for (const dir of ["src", "lib", "bin", ".build"]) mkdirSync(join(root, dir));
+  for (const file of ["src/main.cr", "Makefile", "bin/crystal"]) writeFileSync(join(root, file), "1\n");
+  const env = { ACTUAL_BOOTSTRAP_SHA256: "bootstrap", LLVM_CONFIG_SHA256: "llvm", GIT_HEAD_SHA: "export-first" };
+  const attempt = change => run([
+    'SOURCE_TREE_STAMP="$(frontend_source_stamp)"', 'FRONTEND_GIT_HEAD="$(frontend_git_head)"',
+    change, 'verify_frontend_sources', 'echo published > .build/published',
+  ].join("\n"), env);
+  for (const change of ["echo 2 > src/main.cr", "rm src/main.cr", "export GIT_HEAD_SHA=export-second"]) {
+    writeFileSync(join(root, "src/main.cr"), "1\n");
+    const result = attempt(change);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /frontend source generation changed/);
+    assert.equal(existsSync(join(root, ".build/published")), false);
+  }
+  assert.equal(attempt("touch src/main.cr").status, 0);
+  assert.equal(readFileSync(join(root, ".build/published"), "utf8"), "published\n");
+});

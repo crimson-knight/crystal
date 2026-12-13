@@ -96,6 +96,25 @@ compress_frontend_modules() {
   "$node" "$@"
 }
 
+frontend_git_head() {
+  if [[ -e .git ]]; then
+    git rev-parse --verify HEAD
+  else
+    printf '%s\n' "${GIT_HEAD_SHA:-exported-tree}"
+  fi
+}
+
+# Recompute both identities immediately before publication. A build from
+# an exported tree has no Git client state, so it uses the supplied SHA.
+verify_frontend_sources() {
+  local current head
+  current="$(frontend_source_stamp)" && head="$(frontend_git_head)" &&
+    [[ -n "$current" && "$current" == "$SOURCE_TREE_STAMP" && -n "$head" && "$head" == "$FRONTEND_GIT_HEAD" ]] || {
+      echo "frontend source generation changed during release" >&2
+      return 1
+    }
+}
+
 frontend_source_stamp() {
   python3 - "$ACTUAL_BOOTSTRAP_SHA256" "$LLVM_CONFIG_SHA256" "$frontend_lock" "$frontend_script_dir/wasm_frontend_host.lock" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib, os, sys
