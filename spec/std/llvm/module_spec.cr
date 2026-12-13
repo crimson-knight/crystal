@@ -138,8 +138,7 @@ ensure
   context.try(&.dispose)
 end
 
-# Sort the resolver before both roots so the existing planner keeps it
-# with the ifunc in part zero.
+# Exercise a resolver on both sides of the alphabetical partition cut.
 private ALIAS_AND_IFUNC_IR = <<-LLVM
   @fn_target_val = global i32 10
 
@@ -273,42 +272,68 @@ describe LLVM::Module do
         end
       end
 
-      it "materializes non-zero partitions referencing function aliases and ifuncs via both #part_bitcode and #load_part without out-of-bounds role reads" do
-        context = LLVM::Context.new
-        mod = parse_ir_module(context, ALIAS_AND_IFUNC_IR)
-        plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
-          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
-        fail "the alias/ifunc module was not split" unless plan
-        begin
-          part0_ir = first_part_ir(plan)
-          part0_ir.should contain("define i32 @aaa_root(")
-          part0_ir.should contain("define i32 @fn_target(")
-          part0_ir.should contain("define ptr @aa_resolver(")
-          part0_ir.should contain("@fn_alias = alias i32 (ptr), ptr @fn_target")
-          part0_ir.should contain("@fn_ifunc = ifunc i32 (ptr), ptr @aa_resolver")
-
-          direct_ctx, direct_mod, direct_hash = plan.load_part(1)
-          parsed_ctx = LLVM::Context.new
-          bitcode = plan.part_bitcode(1)
+      it "keeps early and late resolvers with their ifunc and verifies both readers in each part" do
+        {"aa_resolver", "zzzz_resolver"}.each do |resolver|
+          context = LLVM::Context.new
+          mod = parse_ir_module(context, ALIAS_AND_IFUNC_IR.gsub("aa_resolver", resolver))
+          mod.verify
+          plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+          fail "the alias/ifunc module was not split" unless plan
           begin
-            expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
-            parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
-            part1_ir = direct_mod.to_s
-
-            direct_hash.should eq(expected_hash)
-            part1_ir.should eq(parsed_mod.to_s)
-            part1_ir.should contain("define i32 @zzz_root(")
-            part1_ir.should contain("declare i32 @fn_alias(ptr)")
-            part1_ir.should contain("declare i32 @fn_ifunc(ptr)")
-            part1_ir.should_not contain("@fn_alias = alias")
-            part1_ir.should_not contain("@fn_ifunc = ifunc")
+            2.times do |index|
+              direct_ctx, direct_mod, direct_hash = plan.load_part(index)
+              parsed_ctx = LLVM::Context.new
+              bitcode = plan.part_bitcode(index)
+              begin
+                direct_mod.verify
+                expected_hash = LLVM::Blake3.hexdigest(bitcode.to_slice)
+                parsed_mod = LLVM::Module.parse(bitcode, parsed_ctx)
+                parsed_mod.verify
+                ir = direct_mod.to_s
+                direct_hash.should eq(expected_hash)
+                ir.should eq(parsed_mod.to_s)
+                if index == 0
+                  ir.should contain("define i32 @aaa_root(")
+                  ir.should contain("define i32 @fn_target(")
+                  ir.should contain("define ptr @#{resolver}(")
+                  ir.should contain("@fn_alias = alias i32 (ptr), ptr @fn_target")
+                  ir.should contain("@fn_ifunc = ifunc i32 (ptr), ptr @#{resolver}")
+                else
+                  ir.should contain("define i32 @zzz_root(")
+                  ir.should contain("declare i32 @fn_alias(ptr)")
+                  ir.should contain("declare i32 @fn_ifunc(ptr)")
+                  ir.should_not contain("@fn_alias = alias")
+                  ir.should_not contain("@fn_ifunc = ifunc")
+                  ir.should_not contain("define ptr @#{resolver}(")
+                end
+              ensure
+                bitcode.dispose
+                direct_ctx.dispose
+                parsed_ctx.dispose
+              end
+            end
           ensure
-            bitcode.dispose
-            direct_ctx.dispose
-            parsed_ctx.dispose
+            plan.dispose
+            context.dispose
           end
+        end
+      end
+
+      it "refuses an ifunc with only a resolver declaration before changing the module" do
+        context = LLVM::Context.new
+        begin
+          mod = parse_ir_module(context, <<-LLVM)
+            declare ptr @missing()
+            @dispatch = ifunc void (), ptr @missing
+            define void @root() { ret void }
+            define void @other() { ret void }
+            LLVM
+          before = mod.to_s
+          mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7).should be_nil
+          mod.to_s.should eq(before)
         ensure
-          plan.dispose
           context.dispose
         end
       end

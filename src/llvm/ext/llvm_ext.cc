@@ -972,8 +972,8 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // promoted for that part; other copies are `available_externally`. A global
 // variable lives in the one part whose functions use it, or in part 0 when
 // several do (or another variable's initializer names it). Functions that cannot move
-// (in a comdat, named by an alias, unnamed) and aliases and ifuncs stay in
-// part 0. Every function and variable keeps exactly one exported
+// (in a comdat, named by an alias, resolving an ifunc, or unnamed) stay
+// in part 0 with all aliases and ifuncs. Every function and variable keeps exactly one exported
 // definition, in its home part.
 //
 // Every definition that one part refers to in another is promoted the way
@@ -983,8 +983,8 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
 // by the promotion and is not a part: the caller disposes of it (the plan
 // does not refer to it) and of the plan (`LLVMExtDisposePartitionPlan`).
 //
-// Returns null without changing the module when `parts` is less than 2 or
-// `LLVMExtModuleCanBeSplit` is false for the module.
+// Returns null without changing the module when `parts` is less than 2,
+// `LLVMExtModuleCanBeSplit` is false, or an ifunc has no resolver definition.
 LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned parts,
                                                     double cluster_share,
                                                     unsigned import_instruction_limit,
@@ -997,14 +997,22 @@ LLVMExtPartitionPlanRef LLVMExtPlanModulePartitions(LLVMModuleRef M, unsigned pa
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
 
-  SmallPtrSet<const GlobalObject *, 16> aliased_objects;
+  SmallPtrSet<const GlobalObject *, 16> pinned_objects;
   for (const GlobalAlias &alias : module.aliases())
     if (const GlobalObject *object = alias.getAliaseeObject())
-      aliased_objects.insert(object);
+      pinned_objects.insert(object);
+  // LLVM requires the resolver definition in the same module as its
+  // ifunc. Both live in part zero regardless of the resolver's name.
+  for (const GlobalIFunc &ifunc : module.ifuncs()) {
+    const Function *resolver = ifunc.getResolverFunction();
+    if (!resolver || resolver->isDeclaration())
+      return nullptr;
+    pinned_objects.insert(resolver);
+  }
   auto can_move = [&](const Function &function) {
     return !function.isDeclaration() && !function.hasAvailableExternallyLinkage() &&
            !function.hasComdat() && function.hasName() &&
-           !aliased_objects.contains(&function);
+           !pinned_objects.contains(&function);
   };
 
   // The defined functions, numbered in module order.

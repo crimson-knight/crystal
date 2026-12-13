@@ -3982,7 +3982,7 @@ module Crystal
           partition_split_seconds: @partition_split_seconds,
           partition_simplification_seconds: @partition_simplification_seconds,
           partition_worker_count: @partition_worker_count,
-          partition_bitcode_bytesize: @partition_bitcode_bytesize,
+          partition_bitcode_bytesize: @partition_bitcode_bytesize.to_i64,
           partition_footprint_bytes: @partition_footprint_bytes,
         )
       end
@@ -4276,7 +4276,7 @@ module Crystal
       private def compile_partitions_to_objects : Nil
         list_of_part_object_names = object_names
         list_of_partitions = Array.new(@part_count) do |index|
-          ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
+          ReleasePartition.new(index.to_u32, list_of_part_object_names[index], partition_record_name(index))
         end
 
         simplification_started_at = Time.instant
@@ -4294,13 +4294,16 @@ module Crystal
           @partition_split_seconds = (Time.instant - split_started_at).total_seconds
           @partition_bitcode_bytesize = plan.bitcode_bytesize
           @partition_footprint_bytes, _ = GCTuning.footprint_bytes
-          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize.to_i64, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan, hashes: !compiler.straight_through?) }
             plan.dispose
             list_of_partitions.each { |partition| prepare_partition(partition) }
-            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
+            list_of_partitions.each do |partition|
+              finish_partition(partition, list_of_partitions)
+              partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+            end
           {% else %}
             # At most `@partition_worker_count` partitions are read and
             # optimized, or emitted, at the same time: each holds a slot of
@@ -4395,7 +4398,7 @@ module Crystal
       @partition_split_seconds = 0.0
       @partition_simplification_seconds = 0.0
       @partition_worker_count = 0
-      @partition_bitcode_bytesize = 0_i64
+      @partition_bitcode_bytesize = 0_u64
       @partition_footprint_bytes = 0_i64
 
       # Optimizes *partition*, unless its record says its object was built
@@ -4462,7 +4465,7 @@ module Crystal
       # optimized and emitted on any thread, and what the exchange of names
       # with the other partitions needs.
       private class ReleasePartition
-        getter index : Int32
+        getter index : UInt32
         getter object_name : String
         getter record_name : String
         # The hash of the partition's unoptimized bitcode (`BitcodeHash.of_part`).
@@ -4487,7 +4490,7 @@ module Crystal
         @context : LLVM::Context?
         @llvm_mod : LLVM::Module?
 
-        def initialize(@index : Int32, @object_name : String, @record_name : String)
+        def initialize(@index : UInt32, @object_name : String, @record_name : String)
         end
 
         # Materializes this partition directly from *plan* into a context of
@@ -4495,7 +4498,7 @@ module Crystal
         # is true (a straight-through build keeps no record, so it needs no
         # hash).
         def load(plan : LLVM::PartitionPlan, *, hashes : Bool) : Nil
-          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index, hashes: hashes)
+          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index.to_i32, hashes: hashes)
           @read_seconds = (Time.instant - @started_at).total_seconds
         end
 

@@ -12,6 +12,18 @@ class LLVM::PartitionPlan
   # Pause inside a real load, after validation and before using the native plan.
   property before_native_read : Proc(UInt32, UInt32)?
 
+  # Observe the real return from LLVM, including the straight-through path
+  # where there is no native write or hash event.
+  property after_load : Proc(UInt32, Nil)?
+
+  def load_part(index : Int32, *, hashes : Bool = true) : {LLVM::Context, LLVM::Module, String?}
+    loaded = previous_def
+    if observe = @after_load
+      observe.call(index.to_u32)
+    end
+    loaded
+  end
+
   private def checked_index(index : Int32) : UInt32
     part_index = previous_def
     if observe = @before_native_read
@@ -27,12 +39,16 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
   property before_native_read : Proc(UInt32, UInt32)?
   property before_prepare : Proc(UInt32, LLVM::Module, Nil)?
   @plan : LLVM::PartitionPlan?
+  @split_at = StaticArray(Time::Instant?, 2).new(nil)
+  @hashed_at = StaticArray(Time::Instant?, 2).new(nil)
+  @loaded_at = StaticArray(Time::Instant?, 2).new(nil)
 
   # The callbacks capture this unit, which retains the plan. Break that
   # cycle so the collector can reclaim the plan after the example.
   def detach_observers : Nil
     if plan = @plan
       plan.before_native_read = nil
+      plan.after_load = nil
     end
     @before_native_read = nil
     @before_prepare = nil
@@ -46,6 +62,10 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
     plan = super
     @plan = plan
     plan.before_native_read = @before_native_read
+    plan.after_load = ->(index : UInt32) {
+      @loaded_at[index] = Time.instant
+      nil
+    }
     LibLLVMExt.observe_partition_work(plan, ->(data, index, hashed) {
       Box(ObservedPartitionUnit).unbox(data).record_work(index, hashed)
     }, Box.box(self))
@@ -54,15 +74,36 @@ private class ObservedPartitionUnit < Crystal::Compiler::CompilationUnit
 
   def record_work(index : UInt32, hashed : Bool) : Nil
     if hashed
+      @hashed_at[index] = Time.instant
       @hashes[index] += 1_u8
     else
       @writes[index] += 1_u8
     end
   end
 
+  # Compare timestamps recorded on each worker with the timings actually
+  # exported in the summary. No sleep or machine-dependent threshold is needed.
+  def assert_timing_order : Nil
+    timings = summary.list_of_partition_timings
+    timings.size.should eq(2)
+    timings.each_with_index do |timing, index|
+      start = @split_at[index] || fail "missing split time for part #{index}"
+      loaded = @loaded_at[index] || fail "missing load time for part #{index}"
+      if compiler.straight_through?
+        @hashed_at[index].should be_nil
+      else
+        hashed = @hashed_at[index] || fail "missing hash time for part #{index}"
+        timing.read_seconds.should be >= (hashed - start).total_seconds
+      end
+      timing.read_seconds.should be >= (loaded - start).total_seconds
+      timing.finished_seconds.should be >= timing.read_seconds
+    end
+  end
+
   private def prepare_partition(partition : ReleasePartition) : Nil
+    @split_at[partition.index] = partition.started_at
     if observe = @before_prepare
-      observe.call(partition.index.to_u32, partition.llvm_mod)
+      observe.call(partition.index, partition.llvm_mod)
     end
     super
   end
@@ -161,6 +202,7 @@ describe Crystal::Compiler::CompilationUnit do
         unit
       end
       completed.plan.before_native_read.should be_nil
+      completed.plan.after_load.should be_nil
       completed.before_native_read.should be_nil
       completed.before_prepare.should be_nil
     end
@@ -192,6 +234,7 @@ describe Crystal::Compiler::CompilationUnit do
         unit
       end
       completed.plan.before_native_read.should be_nil
+      completed.plan.after_load.should be_nil
       completed.before_native_read.should be_nil
       completed.before_prepare.should be_nil
     end
@@ -217,6 +260,55 @@ describe Crystal::Compiler::CompilationUnit do
       it "rejects a module without any definitions" do
         with_partition_unit(empty: true) do |unit|
           expect_raises(Exception, "BUG: --release-units split a module that LLVM cannot split") { unit.compile }
+        end
+      end
+    end
+  end
+
+  describe "#summary" do
+    it "reports no bytes or timings before a plan exists" do
+      with_partition_unit do |unit|
+        summary = unit.summary
+        summary.partition_bitcode_bytesize.should eq(0_i64)
+        summary.partition_count.should eq(0)
+        summary.list_of_partition_timings.should be_empty
+      end
+    end
+
+    context "at the boundary" do
+      it "reports the cached read after hashing and completion after both loads" do
+        with_partition_unit do |unit|
+          unit.before_prepare = ->(_index : UInt32, _mod : LLVM::Module) {
+            pending = unit.summary
+            pending.partition_bitcode_bytesize.should be > 0
+            pending.partition_count.should eq(0)
+            pending.list_of_partition_timings.should be_empty
+            nil
+          }
+          unit.compile
+          unit.summary.partition_count.should eq(2)
+          unit.summary.partition_bitcode_bytesize.should be > 0
+          unit.assert_timing_order
+        end
+      end
+
+      it "reports the straight-through read after materialization and before completion" do
+        with_partition_unit(straight_through: true) do |unit|
+          unit.compile
+          unit.summary.partition_count.should eq(2)
+          unit.assert_timing_order
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "publishes no partial timings after the first missing partition" do
+        with_partition_unit do |unit|
+          unit.before_native_read = ->(_index : UInt32) { 2_u32 }
+          expect_raises(LLVM::PartitionPlan::Error, "failed to read release partition 2: no such release partition") { unit.compile }
+          unit.summary.partition_count.should eq(0)
+          unit.summary.list_of_partition_timings.should be_empty
+          assert_released(unit.plan)
         end
       end
     end

@@ -75,9 +75,9 @@ class LLVM::PartitionPlan
 
   # The size of the promoted module's bitcode, which the parts read from:
   # about the size of the whole program's bitcode. Raises `Error` after disposal.
-  def bitcode_bytesize : Int64
+  def bitcode_bytesize : UInt64
     check_live
-    LibLLVMExt.partition_plan_bitcode_size(self).to_i64
+    LibLLVMExt.partition_plan_bitcode_size(self).to_u64
   end
 
   # Frees the plan and its bitcode. A plan is disposed of once; later calls

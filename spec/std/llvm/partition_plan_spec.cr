@@ -33,6 +33,7 @@ describe LLVM::PartitionPlan do
       it "keeps the same size through the final read" do
         with_two_part_plan do |plan|
           size = plan.bitcode_bytesize
+          size.should be_a(UInt64)
           context, mod, _ = plan.load_part(1)
           begin
             plan.bitcode_bytesize.should eq(size)
