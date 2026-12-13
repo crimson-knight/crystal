@@ -48,15 +48,17 @@ module Crystal
 
       CALLBACK_LOCK.synchronize do
         @@previous_handler ||= LibGCLimit.get_oom_fn
-        LibGCLimit.set_oom_fn(->(size : LibC::SizeT) do
-          # Allocating here would fail too: write with no allocation.
-          message = "Error: out of memory: the type check needs more than the memory limit (--memory-limit)\n"
-          LibC.write(2, message.to_unsafe, message.bytesize)
-          LibC.exit(EXIT_STATUS)
-          Pointer(Void).null
-        end)
+        LibGCLimit.set_oom_fn(->exit_on_limit(LibC::SizeT))
         LibGC.set_max_heap_size(LibGC::Word.new(bytes))
       end
+    end
+
+    private def self.exit_on_limit(size : LibC::SizeT) : Void*
+      # The allocation failure handler must be allocation-free.
+      message = "Error: out of memory: the type check needs more than the memory limit (--memory-limit)\n"
+      LibC.write(2, message.to_unsafe, message.bytesize)
+      LibC.exit(EXIT_STATUS)
+      Pointer(Void).null
     end
 
     # Clears any previously installed Boehm GC maximum heap size (`0` means

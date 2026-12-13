@@ -2220,3 +2220,42 @@ describe Crystal::FrontendIncrementalSession do
     end
   end
 end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "#reset" do
+    it "severs the old program while permitting a fresh check" do
+      with_retained_session do |session, request, _path|
+        held = session.@kept_state || fail "missing original"
+        held.program.requires.empty?.should be_false
+        session.reset
+        held.program.requires.empty?.should be_true
+        held.program.infer_reuse_record.should be_nil
+        session.@kept_state.should be_nil
+        session.check(request).mode.should eq("cold_full")
+        live = session.@kept_state || fail "missing replacement"
+        live.program.should_not be(held.program)
+        live.program.requires.empty?.should be_false
+      end
+    end
+
+    context "at the boundary of an empty session" do
+      it "is idempotent before the first check" do
+        session = Crystal::FrontendIncrementalSession.new
+        2_u8.times { session.reset }
+        session.retained_location_count.should eq(0_u32)
+      end
+    end
+
+    context "just past the boundary of a valid request" do
+      it "cannot revive an invalid program" do
+        with_retained_session do |session, request, path|
+          File.write(path, ")\n")
+          session.check(request).ok?.should be_false
+          session.reset
+          session.check(request).list_of_diagnostics.last.message.should contain("unexpected token")
+          session.@kept_state.should be_nil
+        end
+      end
+    end
+  end
+end
