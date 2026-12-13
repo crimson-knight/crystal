@@ -34,6 +34,7 @@ module Crystal
       File.write(response_path, response.to_json.to_slice)
       response.exit_code
     rescue ex : JSON::Error | IO::Error | Crystal::Error | ::ECR::Lexer::SyntaxException | OverflowError | ArgumentError
+      SESSION.reset
       fallback = FrontendCheckResponse.new(
         status: "error",
         mode: "reactor_fault",
@@ -52,6 +53,7 @@ module Crystal
     # Clears any retained typed program in the reactor's `FrontendIncrementalSession`
     # so the next `check_from_files` call performs a cold full check.
     def self.reset_session : Nil
+      FrontendMemoryLimit.reset
       SESSION.reset
     end
   end

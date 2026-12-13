@@ -48,6 +48,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     # Remember that the program depends on this require
     @program.record_require(filename, relative_to)
 
+    @program.begin_frontend_observation
     filenames = begin
       @program.find_in_path(filename, relative_to)
     rescue ex : CrystalPath::NotFoundError

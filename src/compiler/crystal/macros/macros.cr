@@ -168,6 +168,7 @@ class Crystal::Program
     end
 
     private def run_ecr_process_in_process(template_filename : String, buffer_name : String) : MacroRunResult
+      begin_frontend_observation
       template_source = File.read(template_filename)
       infer_reuse_record.try &.add_file_read(template_filename, template_source)
       processed = ::ECR.process_string(template_source, template_filename, buffer_name)
@@ -187,11 +188,41 @@ class Crystal::Program
     # Compiles and executes the macro helper program at *filename* with *args*,
     # caching the compiled binary across invocations within the same build.
     def macro_run(filename : String, args : Array(String)) : MacroRunResult
+      if frontend_check?
+        # The selected program and all recursive runs must come from
+        # this check. An ordinary compiler may own the shared cache path.
+        private_file = File.tempfile("frontend-helper", nil)
+        {% if Crystal.has_constant?("FrontendLocationTable") %}
+          checking_fiber = Fiber.current
+          active_table = checking_fiber.frontend_location_table
+        {% end %}
+        begin
+          {% if Crystal.has_constant?("FrontendLocationTable") %}
+            checking_fiber.frontend_location_table = FrontendLocationTable.new
+          {% end %}
+          private_file.close
+          source = Compiler::Source.new(filename, File.read(filename))
+          host_compiler.compile_configure_program(source, private_file.path) do |child|
+            child.frontend_check = true
+          end
+          VirtualFile.current_program_files = @program.virtual_files
+          return execute_macro_helper(private_file.path, args)
+        ensure
+          {% if Crystal.has_constant?("FrontendLocationTable") %}
+            checking_fiber.frontend_location_table = active_table
+          {% end %}
+          File.delete?(private_file.path)
+          @host_compiler = nil
+          VirtualFile.current_program_files = @program.virtual_files
+        end
+      end
       compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
       # Compiling the macro program made its own virtual files the current ones.
       VirtualFile.current_program_files = @program.virtual_files
-      compiled_file = compiled_macro_run.filename
+      execute_macro_helper(compiled_macro_run.filename, args)
+    end
 
+    private def execute_macro_helper(compiled_file : String, args : Array(String)) : MacroRunResult
       out_io = IO::Memory.new
       err_io = IO::Memory.new
       Process.run(compiled_file, args: args, output: out_io, error: err_io)

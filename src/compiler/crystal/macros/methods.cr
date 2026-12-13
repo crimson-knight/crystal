@@ -19,6 +19,7 @@ module Crystal
       else
         begin
           relative_to = @location.try &.original_filename
+          @program.begin_frontend_observation
           found_filenames = @program.find_in_path(filename, relative_to)
         rescue ex
           return yield ex.message
@@ -144,6 +145,7 @@ module Crystal
       interpret_check_args_toplevel do |arg|
         arg.accept self
         cmd = @last.to_macro_id
+        @program.begin_frontend_observation
         env_value = ENV[cmd]?
         @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
@@ -293,6 +295,8 @@ module Crystal
       current_dir = File.expand_path(raw_dir)
       loop do
         manifest_path = File.join(current_dir, "shard.yml")
+        @program.begin_frontend_observation
+        @program.begin_frontend_observation
         if File.file?(manifest_path)
           content = File.read(manifest_path)
           @program.infer_reuse_record.try &.add_file_check(manifest_path, true)
@@ -359,6 +363,7 @@ module Crystal
     {% else %}
       private def run_macro_system_command(node, cmd)
         begin
+          @program.begin_frontend_observation
           result = `#{cmd}`
         rescue exc : File::Error | IO::Error
           # Taking the os_error message to avoid duplicating the "error executing process: "
@@ -394,6 +399,7 @@ module Crystal
         arg.accept self
         filename = @last.to_macro_id
 
+        @program.begin_frontend_observation
         exists = File.exists?(filename)
         @program.infer_reuse_record.try &.add_file_check(filename, exists)
         @last = BoolLiteral.new(exists)
@@ -406,6 +412,7 @@ module Crystal
         filename = @last.to_macro_id
 
         begin
+          @program.begin_frontend_observation
           content = File.read(filename)
           @program.infer_reuse_record.try &.add_file_read(filename, content)
           @last = StringLiteral.new(content)
@@ -437,6 +444,7 @@ module Crystal
         run_args << @last.to_macro_id
       end
 
+      @program.begin_frontend_observation
       result = @program.macro_run(filename, run_args)
       @program.infer_reuse_record.try &.add_program_run(filename, run_args, result.status.success? ? result.stdout : nil)
       @program.record_macro_program_run(filename, run_args)

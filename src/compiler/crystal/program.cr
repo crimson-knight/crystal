@@ -100,6 +100,15 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Charges each observed input independently of evidence registration.
+    # :nodoc:
+    getter frontend_observations = 0_u64
+
+    # :nodoc:
+    def begin_frontend_observation : Nil
+      @frontend_observations += 1_u64 if frontend_check? && @infer_reuse_record
+    end
+
     # Selects in-process manifest resolution and fresh native macro runs
     # for a frontend check independently of syntax depth enforcement.
     property? frontend_check : Bool = {{ flag?(:without_llvm) || flag?(:wasm32) }}
