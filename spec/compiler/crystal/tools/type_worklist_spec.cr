@@ -3,7 +3,7 @@ require "../../../spec_helper"
 describe Crystal::Program do
   describe "#record_worklist" do
     it "limits both recorders to the selected program across two ordinary analyses" do
-      source = "def identity(value)\n value\nend\nidentity(1)\nidentity(2_i64)\nidentity(3)"
+      source = "def identity(value)\n value\nend\ndef other(value)\n value\nend\nidentity(1)\nidentity(2_i64)\nidentity(3)\nother(true)"
       before = semantic(source).program
       before.strict_tool_recorder.should be_nil
       before.instantiation_records.should be_nil
@@ -13,18 +13,21 @@ describe Crystal::Program do
       program.record_worklist(recorder)
       recorder.list_of_targets.should be_empty
       program.semantic(program.normalize(parse(source, filename: "identity.cr")))
-      recorder.list_of_targets.size.should eq(2)
-      program.instantiation_records.try(&.size).should eq(2)
+      recorder.list_of_targets.size.should eq(3)
+      program.instantiation_records.try(&.size).should eq(3)
       worklist = Crystal::TypeWorklist.new(program, recorder, "app")
       worklist.rank(0_u32).should be_empty
-      worklist.rank(1_u32).first.copies_avoided.should eq(1)
-      worklist.rank(UInt32::MAX).size.should eq(1)
+      first = worklist.rank(1_u32)
+      first.size.should eq(1)
+      first.first.copies_avoided.should eq(1)
+      worklist.rank(UInt32::MAX).map(&.subject).should eq(["::identity", "::other"])
+      first.size.should eq(1)
       worklist.rank(0_u32).should be_empty
 
       after = semantic(source).program
       after.strict_tool_recorder.should be_nil
       after.instantiation_records.should be_nil
-      recorder.list_of_targets.size.should eq(2)
+      recorder.list_of_targets.size.should eq(3)
     end
 
     context "at the boundary before the first call" do
@@ -118,6 +121,11 @@ describe Crystal::TypeWorklist do
     end
 
     context "at the boundary of a lib path component" do
+      it "includes the first component of an already relative filename" do
+        source = "def keep(value)\n value\nend\nkeep(1)"
+        specialization_worklist(source, "shards", "lib/pkg/test.cr").rank(1_u32).first.scope.should eq("shards")
+      end
+
       it "selects the dependency" do
         source = "def keep(value)\n value\nend\nkeep(1)"
         specialization_worklist(source, "shards", "/example/lib/pkg/test.cr").rank(1_u32).first.scope.should eq("shards")
@@ -125,6 +133,18 @@ describe Crystal::TypeWorklist do
     end
 
     context "just past the boundary of a lib path component" do
+      it "rejects a missing or unrelated recorder before collecting entries" do
+        program = Crystal::Program.new
+        other = Crystal::TypeWorklist::Recorder.new
+        expect_raises(ArgumentError, "Expected the recorder installed on this program") do
+          Crystal::TypeWorklist.new(program, other, "all")
+        end
+        program.record_worklist(Crystal::TypeWorklist::Recorder.new)
+        expect_raises(ArgumentError, "Expected the recorder installed on this program") do
+          Crystal::TypeWorklist.new(program, other, "all")
+        end
+      end
+
       it "rejects unknown scopes before ranking" do
         expect_raises(ArgumentError, "Unknown worklist scope: libs") { specialization_worklist("1", "libs") }
       end

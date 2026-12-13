@@ -51,6 +51,52 @@ private METHODS_FOR_WORKLIST = <<-CRYSTAL
 
 describe "crystal tool type-worklist" do
   describe "#run" do
+    it "analyzes only the active release and user-defined branches" do
+      source = <<-CRYSTAL
+        def mode(value)
+          value
+        end
+        {% if flag?(:release) %}
+          mode(1_i64)
+        {% else %}
+          mode(1)
+        {% end %}
+        {% if flag?(:worklist_probe) %}
+          mode(1_u8)
+        {% end %}
+        CRYSTAL
+      worklist(source).first.list_of_suggestions.should eq(["(Int32)"])
+      worklist(source, ["--release"]).first.list_of_suggestions.should eq(["(Int64)"])
+      ["-D", "--define"].each do |flag|
+        row = worklist(source, [flag, "worklist_probe"]).first
+        row.list_of_signatures.join.should contain("(UInt8)")
+        row.typed_copies.should eq(2)
+        worklist(source, [flag, "different"]).first.typed_copies.should eq(1)
+      end
+    end
+
+    it "shows both help forms without a file" do
+      ["-h", "--help"].each do |flag|
+        help = capture_result_within([crystal, "tool", "type-worklist", flag])
+        help.should be_success
+        help.output.should contain("Usage: crystal tool type-worklist FILE")
+        help.output.should contain("--top N")
+        help.output.should contain("--scope SCOPE")
+      end
+    end
+
+    it "classifies an app under a lib directory relative to the project root" do
+      with_tempdir do
+        Dir.mkdir_p("lib/project")
+        Dir.cd("lib/project") do
+          File.write("main.cr", METHODS_FOR_WORKLIST)
+          result = capture_result_within([crystal, "tool", "type-worklist", "main.cr", "--format", "json", "--scope", "app", "--prelude", "empty"])
+          result.should be_success
+          Array(WorklistRow).from_json(result.output).map(&.subject).should eq(["::varied", "::single"])
+        end
+      end
+    end
+
     it "ranks typed copies, counts cache hits once and keeps single-type opportunities" do
       rows = worklist(METHODS_FOR_WORKLIST)
       rows.map(&.subject).should eq(["::varied", "::single"])
@@ -88,7 +134,12 @@ describe "crystal tool type-worklist" do
             result.should be_failure
             result.error.should contain("Invalid --top")
           end
-          ["--scope", "--format", "--top"].each do |flag|
+          ["-D", "--define"].each do |flag|
+            empty_flag = capture_result_within([crystal, "tool", "type-worklist", path, flag, ""])
+            empty_flag.should be_failure
+            empty_flag.error.should contain("Expected a nonempty compiler flag")
+          end
+          ["--scope", "--format", "--top", "--define", "-D"].each do |flag|
             result = capture_result_within([crystal, "tool", "type-worklist", path, flag])
             result.should be_failure
             result.error.should contain(flag)

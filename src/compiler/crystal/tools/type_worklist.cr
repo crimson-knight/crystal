@@ -25,7 +25,10 @@ module Crystal
           limit = value.to_u32? if value.matches?(/\A[0-9]+\z/)
           top = limit || abort!("Invalid --top (expected 0 through 4294967295)", :USAGE_ERROR)
         end
-        opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag") { |flag| compiler.flags << flag }
+        opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag") do |flag|
+          abort! "Expected a nonempty compiler flag", :USAGE_ERROR if flag.empty?
+          compiler.flags << flag
+        end
         opts.on("--prelude FILE", "Use given file as prelude") { |file| compiler.prelude = file }
         opts.on("--release", "Analyze the release configuration") { compiler.release! }
         opts.on("-h", "--help", "Show this message") do
@@ -143,6 +146,9 @@ module Crystal
 
     def initialize(@program : Program, @recorder : Recorder, @scope : String)
       raise ArgumentError.new("Unknown worklist scope: #{@scope}") unless @scope.in?(SCOPES)
+      unless @recorder.same?(@program.strict_tool_recorder)
+        raise ArgumentError.new("Expected the recorder installed on this program")
+      end
       roots = @program.crystal_path.entries.map { |path| File.expand_path(path).tr("\\", "/") }
       @std_root = roots.find { |path| File.file?(File.join(path, "prelude.cr")) }
       @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current.tr("\\", "/") }
@@ -179,9 +185,11 @@ module Crystal
         scope = "std"
         path = "src/#{relative}"
       else
-        shard = path.includes?("/lib/") || @list_of_shard_roots.any? { |prefix| path.starts_with?("#{prefix}/") }
+        relative = Crystal.relative_filename(filename).tr("\\", "/")
+        shard = relative.starts_with?("lib/") || relative.includes?("/lib/") ||
+                @list_of_shard_roots.any? { |prefix| path.starts_with?("#{prefix}/") }
         scope = shard ? "shards" : "app"
-        path = Crystal.relative_filename(filename).tr("\\", "/")
+        path = relative
       end
       return unless @scope == "all" || @scope == scope
       Site.new(scope, path, expanded.line_number.to_u32, expanded.column_number.to_u32, location.line_number.to_u32)
