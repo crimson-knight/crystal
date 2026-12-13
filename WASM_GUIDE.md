@@ -562,6 +562,17 @@ positions. Edits moving existing lines or adding overflow locations can
 return `cold_full`. A request with `"force_full": true` discards the retained
 program before validation. Its successful check becomes the new baseline.
 
+The bundled host owns the bytes of every source written through
+`MemoryFileSystem.writeFile`. Use that method to replace a source. Each
+write advances its generation. Creating, deleting, and renaming entries
+also advances the root directory generation so the reactor rechecks
+require paths and macro helper selection. Hosts that omit the tree
+generation capability repeat those lookups on every check.
+
+The Crystal response and file adapter return `UInt8` exit codes. The
+exported WebAssembly function continues to return an `i32`. Its values
+remain 0 for success, 1 for errors, and 2 for a refused edit.
+
 A directory passed to `samples/wasm/frontend/build_bundle.rb` publishes
 Crystal source, ECR templates and shard manifests. Mount each public
 non-source input separately. For example, an app requiring Beryl's bundled

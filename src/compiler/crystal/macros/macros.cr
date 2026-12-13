@@ -151,7 +151,7 @@ class Crystal::Program
         return run_ecr_process_in_process(template_filename, buffer_name)
       end
 
-      raise "macro `run` is not supported in a frontend-only (without_llvm) compiler build"
+      raise Crystal::Error.new("macro `run` is not supported in a frontend-only (without_llvm) compiler build")
     end
 
     # Checks that *filename* is the ECR helper of an active stdlib root.

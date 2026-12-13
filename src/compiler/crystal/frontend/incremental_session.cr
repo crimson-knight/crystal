@@ -1084,7 +1084,8 @@ module Crystal
       visitor.call = first_caller
       visitor.scope = lookup_self_type
       visitor.path_lookup = context.defining_type
-      typed_def.body.accept(visitor)
+      # Preserve the instantiation frame just as Call#instantiate does.
+      first_caller.bubbling_exception { typed_def.body.accept(visitor) }
       visitor.release_inference_state if program.release_inference_state?
 
       program.cleanup_transformer.transform_typed_def(typed_def)
