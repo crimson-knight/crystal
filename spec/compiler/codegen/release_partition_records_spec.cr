@@ -320,16 +320,36 @@ end
 class RestoreDependencyBeforeCacheSave < Crystal::ProgressTracker
   getter? restored = false
 
-  def initialize(@path : String)
+  def initialize(@path : String, @replace_existing : Bool = false)
   end
 
   def stage(name : String, *, started_at : Time? = nil, & : -> T) : T forall T
     if name == "Cache save" && !@restored
-      raise "helper should be absent at cache save" if File.exists?(@path)
-      File.write(@path, "puts 73\n")
+      if @replace_existing
+        raise "missing original dependency" unless File.read(@path) == "puts 12\n"
+        modified = File.info(@path).modification_time
+        File.write(@path, "puts 73\n")
+        File.touch(@path, modified)
+      else
+        raise "helper should be absent at cache save" if File.exists?(@path)
+        File.write(@path, "puts 73\n")
+      end
       @restored = true
     end
     super(name, started_at: started_at) { yield }
+  end
+end
+
+class RaisingPartitionLogOutput < IO
+  getter? attempted = false
+
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("write only")
+  end
+
+  def write(slice : Bytes) : Nil
+    @attempted = true
+    raise IO::Error.new("partition log failed")
   end
 end
 
@@ -413,6 +433,204 @@ end
 
 {% if !flag?(:without_mt) && Fiber.has_constant?(:ExecutionContext) %}
   describe Crystal::Compiler::ReleasePartitionThreadPool do
+    it "contains a synchronous backend write failure, runs the next job and closes the dispatcher" do
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
+      begin
+        backend = pool.@failure_log.backend
+        raise "expected a dedicated IO backend" unless backend.is_a?(::Log::IOBackend)
+        backend.dispatcher.should be_a(::Log::SyncDispatcher)
+        output = RaisingPartitionLogOutput.new
+        backend.io = output
+        complete = Channel(Nil).new(2)
+        workers = WaitGroup.new
+        ::spawn do
+          pool.run(workers) { raise RuntimeError.new("worker failed") }
+          workers.wait
+          complete.send(nil)
+          pool.run(workers) { complete.send(nil) }
+          workers.wait
+          backend.close
+          complete.close
+        end
+        2.times do
+          select
+          when complete.receive
+          when timeout(10.seconds)
+            fail "reporting prevented worker progress"
+          end
+        end
+        select
+        when complete.receive?
+          complete.closed?.should be_true
+        when timeout(10.seconds)
+          fail "dispatcher shutdown stalled"
+        end
+        output.attempted?.should be_true
+        pool.thread_count.should eq(1)
+        pool.outstanding_job_count.should eq(0)
+      ensure
+        pool.close
+      end
+    end
+
+    it "cancels a launched worker if its starter raises before admission" do
+      attempts = 0_u8
+      started = Thread::WaitGroup.new(1)
+      retired = Channel(Exception?).new(2)
+      failure = RuntimeError.new("starter failed after launch")
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1) do |label, body|
+        attempts += 1
+        first = attempts == 1
+        Fiber::ExecutionContext::Isolated.new(label) do
+          begin
+            started.done if first
+            body.call
+            retired.send(nil)
+          rescue ex
+            retired.send(ex)
+          end
+        end
+        if first
+          started.wait(10.seconds) { raise "startup not observed" }
+          raise failure
+        end
+        nil
+      end
+      begin
+        workers = WaitGroup.new
+        pool.thread_count.should eq(0)
+        observed = expect_raises(RuntimeError) do
+          pool.run(workers) { raise "rejected job ran" }
+        end
+        observed.should be(failure)
+        workers.@counter.get.should eq(0)
+        select
+        when error = retired.receive
+          raise error if error
+        when timeout(10.seconds)
+          fail "unadmitted worker did not exit"
+        end
+        pool.thread_count.should eq(0)
+        pool.outstanding_job_count.should eq(0)
+        ran = false
+        pool.run(workers) { ran = true }.should eq(0)
+        workers.wait
+        ran.should be_true
+        pool.thread_count.should eq(1)
+        pool.outstanding_job_count.should eq(0)
+        pool.close
+        select
+        when error = retired.receive
+          raise error if error
+        when timeout(10.seconds)
+          fail "replacement worker did not exit"
+        end
+        pool.thread_count.should eq(0)
+      ensure
+        pool.close
+      end
+    end
+
+    it "cancels deferred startup and refuses an inline worker without leaking capacity" do
+      queued = [] of Proc(Nil)
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1) do |_label, body|
+        if queued.empty?
+          queued << body
+          raise RuntimeError.new("rejected before startup")
+        end
+        body.call
+      end
+      begin
+        workers = WaitGroup.new
+        expect_raises(RuntimeError) { pool.run(workers) { } }.message.should eq("rejected before startup")
+        late = Channel(Exception?).new(1)
+        ::spawn do
+          begin
+            queued.first.call
+            late.send(nil)
+          rescue ex
+            late.send(ex)
+          end
+        end
+        select
+        when error = late.receive
+          raise error if error
+        when timeout(10.seconds)
+          fail "deferred worker did not retire"
+        end
+        pool.thread_count.should eq(0)
+        expect_raises(ArgumentError) { pool.run(workers) { } }.message.should eq("release partition workers must start in a separate fiber")
+        workers.@counter.get.should eq(0)
+        pool.outstanding_job_count.should eq(0)
+        pool.thread_count.should eq(0)
+      ensure
+        pool.close
+      end
+    end
+
+    it "admits slots 0 through 63, rejects job 65, reuses slot 63 and retires all workers" do
+      # Controlled fibers exercise all 64 live slots with the real worker
+      # loop and job channels without reserving 64 operating system threads.
+      exited = Channel(Nil).new(64)
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(64) do |label, body|
+        ::spawn(name: label) do
+          body.call
+          exited.send(nil)
+        end
+        nil
+      end
+      started = Channel(Nil).new(64)
+      release = Channel(Nil).new
+      workers = WaitGroup.new(1)
+      begin
+        pool.thread_count.should eq(0)
+        64_u8.times do |slot|
+          pool.run(workers) do
+            started.send(nil)
+            release.receive?
+          end.should eq(slot)
+          pool.thread_count.should eq(slot + 1)
+          pool.outstanding_job_count.should eq(slot + 1)
+        end
+        64.times do
+          select
+          when started.receive
+          when timeout(10.seconds)
+            fail "worker did not start"
+          end
+        end
+        refusal = expect_raises(Crystal::Compiler::ReleasePartitionThreadPool::CapacityExceededError) do
+          pool.run(workers) { raise "excess job ran" }
+        end
+        refusal.message.should eq("Release partition thread pool reached its cap of 64 threads")
+        pool.thread_count.should eq(64)
+        pool.outstanding_job_count.should eq(64)
+        workers.@counter.get.should eq(65)
+        release.close
+        workers.done
+        workers.wait
+        pool.outstanding_job_count.should eq(0)
+        pool.run(workers, preferred_slot: 63) { }.should eq(63)
+        workers.wait
+        pool.run(workers, preferred_slot: 64) { }.should eq(0)
+        workers.wait
+        pool.thread_count.should eq(64)
+        pool.close
+        64.times do
+          select
+          when exited.receive
+          when timeout(10.seconds)
+            fail "worker did not retire"
+          end
+        end
+        pool.thread_count.should eq(0)
+        pool.outstanding_job_count.should eq(0)
+      ensure
+        release.close
+        pool.close
+      end
+    end
+
     it "keeps the same worker available after the job and its exception formatter both raise" do
       pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
       begin
@@ -478,11 +696,12 @@ end
       end
     end
 
-    it "rejects caps below 1 and enforces one under the cap, at the cap, and one over the cap" do
+    it "rejects constructor caps below one" do
       expect_raises(ArgumentError) { Crystal::Compiler::ReleasePartitionThreadPool.new(0) }.message.should eq("Release partition thread pool cap must be at least 1 and at most 64, got 0")
       expect_raises(ArgumentError) { Crystal::Compiler::ReleasePartitionThreadPool.new(-1) }.message.should eq("Release partition thread pool cap must be at least 1 and at most 64, got -1")
+    end
 
-      # Smallest valid cap: 1.
+    it "balances rejected dispatch at the smallest cap" do
       small_pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1)
       begin
         started = Channel(Bool).new(1)
@@ -509,8 +728,9 @@ end
       ensure
         small_pool.close
       end
+    end
 
-      # Cap of 3: one under (2), at the cap (3), and one over (4, refused).
+    it "admits work below and at capacity and recovers after refusing the next job" do
       pool = Crystal::Compiler::ReleasePartitionThreadPool.new(3)
       begin
         # One under the cap: 2 concurrent jobs.
@@ -563,10 +783,14 @@ end
         followup.wait
         pool.thread_count.should eq(3)
         pool.outstanding_job_count.should eq(0)
+      ensure
+        pool.close
+      end
+    end
 
-        # Preferred slot pins Wave 2 back to the exact same OS thread as Wave 1,
-        # falls back cleanly when the preferred slot is busy, and ignores
-        # negative or out-of-range slot indices.
+    it "returns each wave to its preferred slot even in a different dispatch order" do
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(3)
+      begin
         wave1_started = Channel(Nil).new(3)
         wave1_release = Channel(Nil).new(3)
         wave1_threads = Array(UInt64).new(3, 0_u64)
@@ -597,7 +821,14 @@ end
         wave2_done.done
         wave2_done.wait
         wave2_threads.should eq(wave1_threads)
+      ensure
+        pool.close
+      end
+    end
 
+    it "falls back to another slot while the preferred worker is occupied" do
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(2)
+      begin
         busy_started = Channel(Nil).new(1)
         busy_release = Channel(Nil).new(1)
         fallback_wg = WaitGroup.new(1)
@@ -612,9 +843,20 @@ end
         busy_release.send(nil)
         fallback_wg.done
         fallback_wg.wait
+      ensure
+        pool.close
+      end
+    end
 
-        # Negative slot must not index from the end (@workers[-1]); with all
-        # slots idle, both -1 and out-of-range 99 fall back to slot 0.
+    it "validates signed preferences against the first and last live slots" do
+      pool = Crystal::Compiler::ReleasePartitionThreadPool.new(3)
+      begin
+        gate = Channel(Nil).new
+        seed = WaitGroup.new(1)
+        3.times { pool.run(seed) { gate.receive? } }
+        gate.close
+        seed.done
+        seed.wait
         neg_wg = WaitGroup.new(1)
         neg_slot = pool.run(neg_wg, preferred_slot: -1) { }
         neg_slot.should eq(0)
@@ -1074,6 +1316,101 @@ if can_split_release_fixture?
         compiler.build(Crystal::Compiler::Source.new(program, source), output)
         compiler.compilation_skipped?.should be_false
         Process.capture(output).should eq("73\n" + PARTITION_RECORDS_OUTPUT)
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        compiler.compilation_skipped?.should be_true
+      end
+    end
+
+    {false, true}.each do |warm|
+      it "rejects changed contents with identical file metadata between signatures and cache save (warm=#{warm})" do
+        with_tempfile("signature_changed_#{warm}") do |directory|
+          Dir.mkdir_p(directory)
+          program = File.join(directory, "program.cr")
+          helper = File.join(directory, "helper.cr")
+          output = File.join(directory, "program")
+          source = "require \"./helper\"\n" + PARTITION_RECORDS_PROGRAM
+          File.write(program, source)
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.release_units = 2
+          compiler.release_module_bitcode = false
+          compiler.incremental = true
+          compiler.signature_tracking = true
+          ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+          if warm
+            File.write(helper, "puts 1234\n")
+            compiler.build(Crystal::Compiler::Source.new(program, source), output)
+            Process.capture(output).should eq("1234\n" + PARTITION_RECORDS_OUTPUT)
+          end
+
+          File.write(helper, "puts 12\n")
+          original_mtime = File.info(helper).modification_time.to_unix_ms
+          tracker = RestoreDependencyBeforeCacheSave.new(helper, replace_existing: true)
+          compiler.progress_tracker = tracker
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          tracker.restored?.should be_true
+          File.info(helper).modification_time.to_unix_ms.should eq(original_mtime)
+          Process.capture(output).should eq("12\n" + PARTITION_RECORDS_OUTPUT)
+          cache = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
+          saved = cache || raise "missing incremental hints"
+          signatures = saved.file_signatures || raise "missing signatures"
+          signatures.has_key?(File.realpath(helper)).should be_true
+          saved.file_fingerprints.should be_empty
+          saved.allocation_hints.should_not be_nil
+
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_false
+          Process.capture(output).should eq("73\n" + PARTITION_RECORDS_OUTPUT)
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_true
+
+          stamp = File.info(helper).modification_time
+          File.write(helper, "puts 99\n")
+          File.touch(helper, stamp)
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_false
+          Process.capture(output).should eq("99\n" + PARTITION_RECORDS_OUTPUT)
+        end
+      end
+    end
+
+    it "rejects a partially fingerprinted dependency set without signature tracking" do
+      with_tempfile("missing_fingerprint") do |directory|
+        Dir.mkdir_p(directory)
+        program = File.join(directory, "program.cr")
+        first = File.join(directory, "first.cr")
+        last = File.join(directory, "last.cr")
+        output = File.join(directory, "program")
+        source = "require \"./first\"\nrequire \"./last\"\n"
+        File.write(program, source)
+        File.write(first, "puts 1\n")
+        File.write(last, "puts 2\n")
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 2
+        compiler.release_module_bitcode = false
+        compiler.incremental = true
+        compiler.signature_tracking = false
+        compiler.on_release_partition_plan = ->(_plan : LLVM::PartitionPlan) do
+          File.delete(last)
+          nil
+        end
+        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        Process.capture(output).should eq("1\n2\n")
+        cache = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
+        saved = cache || raise "missing incremental hints"
+        saved.file_signatures.should be_nil
+        saved.file_fingerprints.should be_empty
+        saved.allocation_hints.should_not be_nil
+        compiler.on_release_partition_plan = nil
+        expect_raises(Crystal::CodeError, "can't find file './last'") do
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        end
+        File.write(last, "puts 3\n")
+        compiler.build(Crystal::Compiler::Source.new(program, source), output)
+        compiler.compilation_skipped?.should be_false
+        Process.capture(output).should eq("1\n3\n")
         compiler.build(Crystal::Compiler::Source.new(program, source), output)
         compiler.compilation_skipped?.should be_true
       end
@@ -1627,6 +1964,56 @@ if can_split_release_fixture?
     end
 
     {% unless flag?(:without_mt) %}
+      {false, true}.each do |use_fibers|
+        it "disposes the shared plan on the last of two controlled readers (fibers=#{use_fibers})" do
+          with_tempfile("partition_two_readers_#{use_fibers}") do |directory|
+            Dir.mkdir_p(directory)
+            held = Channel(Nil).new(1)
+            allow_last = Channel(Nil).new(1)
+            plans = [] of LLVM::PartitionPlan
+            live_after_first = false
+            disposed_after_last = false
+            result = build_partitioned_program_with(directory, "readers", release_units: 2, n_threads: 2, release_partition_fibers: use_fibers) do |compiler|
+              compiler.on_release_partition_plan = ->(plan : LLVM::PartitionPlan) do
+                plans << plan
+                nil
+              end
+              compiler.on_release_partition = ->(partition : TrackedPartition, stage : PartitionStage) do
+                if stage.reading_record?
+                  if partition.index == 1
+                    held.send(nil)
+                    select
+                    when allow_last.receive
+                    when timeout(60.seconds)
+                      raise "first partition did not finish reading"
+                    end
+                  else
+                    select
+                    when held.receive
+                    when timeout(60.seconds)
+                      raise "second reader never reached its barrier"
+                    end
+                  end
+                elsif stage.loaded?
+                  if partition.index == 0
+                    live_after_first = !plans.first.@disposed
+                    allow_last.send(nil)
+                  else
+                    disposed_after_last = plans.first.@disposed
+                  end
+                end
+                nil
+              end
+            end
+            unit_with_partitions(result).partition_worker_count.should eq(2)
+            live_after_first.should be_true
+            disposed_after_last.should be_true
+            plans.first.@disposed.should be_true
+            Process.capture(executable_of(directory, "readers")).should eq(PARTITION_RECORDS_OUTPUT)
+          end
+        end
+      end
+
       it "finishes both waves when the fiber spawner runs each body inline" do
         with_tempfile("release_partition_inline") do |directory|
           Dir.mkdir_p(directory)

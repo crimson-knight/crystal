@@ -828,6 +828,10 @@ module Crystal
               any_changed = true
               break
             end
+            if cached_data.file_signatures && (fp.content_hash.empty? || Crystal::Digest::MD5.hexdigest(File.read(fp.filename)) != fp.content_hash)
+              any_changed = true
+              break
+            end
           rescue IO::Error
             # File no longer exists — treat as changed
             any_changed = true
@@ -2553,9 +2557,11 @@ module Crystal
     #
     # Lane zero runs on the caller. By default, remote workers use isolated
     # threads when execution contexts are available, avoiding the default
-    # scheduler's thread ramp during long LLVM calls. Other builds use fibers.
-    # `CRYSTAL_RELEASE_PARTITION_FIBERS=1` selects fibers explicitly. Either
-    # way the objects and executable are the same, so this setting is not part
+    # scheduler's thread ramp during long LLVM calls. Multithreaded builds
+    # without execution contexts use fibers, as does an explicit
+    # `CRYSTAL_RELEASE_PARTITION_FIBERS=1`. A `without_mt` build runs both
+    # stages serially. The objects and executable are the same across
+    # schedulers, so this setting is not part
     # of `#build_shape_identity`. Read when asked, unless the setter gave a
     # value.
     setter release_partition_fibers : Bool? = nil
@@ -2688,7 +2694,9 @@ module Crystal
 
           # Shared and private pools both fit 64 remote lanes plus the caller.
           MAXIMUM_THREAD_COUNT = 64_u8
-          private Log = ::Log.for("crystal.release_partitions")
+          # Keep failures in the worker's rescue scope. A separate async
+          # writer could otherwise fail later and strand its shutdown.
+          @failure_log = ::Log.new("crystal.release_partitions", ::Log::IOBackend.new(STDERR, dispatcher: :sync), ::Log::Severity::Error)
 
           @@shared : ReleasePartitionThreadPool?
           @@shared_lock = Thread::Mutex.new
@@ -2800,14 +2808,30 @@ module Crystal
                 unless worker
                   slot = @workers.index { |candidate| !candidate.alive? }
                   new_worker = Worker.new((slot || @workers.size).to_u8)
-                  @thread_starter.call("release partition thread #{new_worker.slot + 1}", -> { run_worker(new_worker) })
-                  if slot
-                    @workers[slot] = new_worker
-                  else
-                    @workers << new_worker
+                  # The starter can raise even after launching the callback.
+                  # Publish one permit after registration. Closing without a
+                  # permit retires an already running or deferred callback
+                  # without touching the accounting of an admitted worker.
+                  admission = Channel(Bool).new(1)
+                  registering_fiber = Fiber.current.object_id
+                  begin
+                    @thread_starter.call("release partition thread #{new_worker.slot + 1}", -> do
+                      if Fiber.current.object_id == registering_fiber
+                        raise ArgumentError.new("release partition workers must start in a separate fiber")
+                      end
+                      run_worker(new_worker) if admission.receive?
+                    end)
+                    if slot
+                      @workers[slot] = new_worker
+                    else
+                      @workers << new_worker
+                    end
+                    @thread_count += 1
+                    worker = new_worker
+                    admission.send(true)
+                  ensure
+                    admission.close
                   end
-                  @thread_count += 1
-                  worker = new_worker
                 end
 
                 worker.busy = true
@@ -2862,7 +2886,7 @@ module Crystal
                 # may unwind past the point where the slot becomes available.
                 begin
                   report = ex.inspect_with_backtrace
-                  Log.error { report }
+                  @failure_log.error { report }
                 rescue reporting_error : Exception
                   # Reporting is best effort. Keep servicing this channel.
                 end
@@ -3392,15 +3416,17 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        # If the signature pass missed a file, even a successful stat now
-        # could describe a replacement the compiler never saw.
-        if pre_read && !pre_read.has_key?(filename)
-          fingerprints.clear
-          break
-        end
-        if !cold_build && pre_read && (content = pre_read[filename]?)
-          # Reuse content already read during signature extraction
+        if pre_read
+          # The optional signature pass and cache save are separated by
+          # callbacks. Never pair old source bytes with replacement metadata,
+          # even for a cold build or an edit that preserved size and mtime.
+          content = pre_read[filename]?
+          checked_at = @sources_checked_at_unix_ms
           file_metadata = File.info(filename)
+          if !content || !checked_at || file_metadata.modification_time.to_unix_ms > checked_at || File.read(filename) != content
+            fingerprints.clear
+            break
+          end
           content_hash = Crystal::Digest::MD5.hexdigest(content)
           fingerprints[filename] = FileFingerprint.new(
             filename: filename,
