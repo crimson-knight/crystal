@@ -125,11 +125,9 @@ module HTTP::FormData
     parse(body, boundary) { |part| yield part }
   end
 
-  # Parses a `Content-Disposition` header string into a field name and
-  # `FileMetadata`. Please note that the `Content-Disposition` header for
-  # `multipart/form-data` is not compatible with the original definition in
-  # [RFC 2183](https://tools.ietf.org/html/rfc2183), but are instead specified
-  # in [RFC 2388](https://tools.ietf.org/html/rfc2388).
+  # Parses a multipart disposition (RFC 7578 section 4.2). The type and
+  # parameter names use ASCII case-insensitive comparison. Field names and
+  # filenames preserve their original case and quoted delimiters.
   def self.parse_content_disposition(content_disposition : String) : {String, FileMetadata}
     filename = nil
     creation_time = nil
@@ -138,17 +136,13 @@ module HTTP::FormData
     size = nil
     name = nil
 
-    parts = content_disposition.split(';')
-    type = parts.shift?
-    raise Error.new("Invalid Content-Disposition: not form-data") unless type == "form-data"
-    parts.each do |part|
-      key, _, value = part.partition('=')
-      key = key.strip
-      value = value.strip
-      if value[0] == '"'
-        value = HTTP.dequote_string(value[1...-1])
-      end
+    disposition, _, parameters = content_disposition.partition(';')
+    token = disposition.strip(" \t")
+    unless token.ascii_only? && token.compare("form-data", case_insensitive: true) == 0
+      raise Error.new("Invalid Content-Disposition: not form-data")
+    end
 
+    each_disposition_parameter(parameters) do |key, value|
       case key
       when "filename"
         filename = value
@@ -169,6 +163,61 @@ module HTTP::FormData
 
     raise Error.new("Invalid Content-Disposition: no name field") unless name
     {name, FileMetadata.new(filename, creation_time, modification_time, read_time, size)}
+  end
+
+  private MALFORMED_PARAMETER = "Invalid Content-Disposition: malformed parameter"
+
+  # RFC 9110 section 5.6.4 permits semicolons and escaped quotes inside a
+  # quoted string. An escape protects exactly the next character.
+  private def self.each_disposition_parameter(parameters : String, & : String, String ->) : Nil
+    return if parameters.empty?
+    part = IO::Memory.new
+    quoted = false
+    escaped = false
+    closed = false
+    parameters.each_char do |char|
+      if (char < ' ' && char != '\t') || char == '\u007f'
+        raise Error.new(MALFORMED_PARAMETER)
+      end
+      if escaped
+        escaped = false
+      elsif quoted && char == '\\'
+        escaped = true
+      elsif !quoted && char == ';'
+        key, value = disposition_parameter(part.to_s)
+        yield key, value
+        part.clear
+        closed = false
+        next
+      elsif closed && char != ' ' && char != '\t'
+        raise Error.new(MALFORMED_PARAMETER)
+      elsif char == '"'
+        closed = quoted
+        quoted = !quoted
+      end
+      part << char
+    end
+    raise Error.new(MALFORMED_PARAMETER) if quoted
+    key, value = disposition_parameter(part.to_s)
+    yield key, value
+  end
+
+  private def self.disposition_parameter(part : String) : {String, String}
+    attribute, separator, raw = part.partition('=')
+    key = attribute.strip(" \t")
+    value = raw.strip(" \t")
+    if separator.empty? || !HTTP.valid_token?(key)
+      raise Error.new(MALFORMED_PARAMETER)
+    end
+    if value.starts_with?('"')
+      unless value.bytesize >= 2 && value.ends_with?('"')
+        raise Error.new(MALFORMED_PARAMETER)
+      end
+      value = HTTP.dequote_string(value.byte_slice(1, value.bytesize - 2))
+    elsif !HTTP.valid_token?(value)
+      raise Error.new(MALFORMED_PARAMETER)
+    end
+    {key.downcase, value}
   end
 
   # Builds a multipart/form-data message, yielding a `FormData::Builder`
