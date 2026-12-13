@@ -2530,6 +2530,7 @@ module Crystal
 
     # :nodoc:
     enum ReleasePartitionStage
+      ReadingRecord
       Loaded
       BeforeLocalFinish
       Emitting
@@ -2549,9 +2550,10 @@ module Crystal
     # execution context instead of on isolated threads of
     # `ReleasePartitionThreadPool`.
     #
-    # By default (`false`), each partition worker runs on an isolated thread so
-    # it does not wait on the default scheduler's thread ramp during long LLVM
-    # calls. `CRYSTAL_RELEASE_PARTITION_FIBERS=1` restores the fibers. Either
+    # Lane zero runs on the caller. By default, remote workers use isolated
+    # threads when execution contexts are available, avoiding the default
+    # scheduler's thread ramp during long LLVM calls. Other builds use fibers.
+    # `CRYSTAL_RELEASE_PARTITION_FIBERS=1` selects fibers explicitly. Either
     # way the objects and executable are the same, so this setting is not part
     # of `#build_shape_identity`. Read when asked, unless the setter gave a
     # value.
@@ -2766,6 +2768,14 @@ module Crystal
           # flag have been cleared (or rolls it back if dispatch raises), so a
           # caller waiting on *workers* observes the freed slot immediately.
           def run(workers : WaitGroup? = nil, preferred_slot : Int32? = nil, &job : ->) : UInt8
+            # Signed requests include negative values, which mean no preference.
+            slot = preferred_slot.to_u8 if preferred_slot && 0 <= preferred_slot < @maximum_thread_count
+            run_on_slot(workers, slot, &job)
+          end
+
+          # :nodoc:
+          # Dispatches a normalized worker slot from a preceding compiler wave.
+          def run_on_slot(workers : WaitGroup?, preferred_slot : UInt8?, &job : ->) : UInt8
             workers.add if workers
             begin
               @mutex.synchronize do
@@ -2811,8 +2821,8 @@ module Crystal
             end
           end
 
-          private def pick_idle_worker(preferred_slot : Int32?) : Worker?
-            if preferred_slot && preferred_slot >= 0 && (preferred = @workers[preferred_slot]?) && preferred.alive? && !preferred.busy?
+          private def pick_idle_worker(preferred_slot : UInt8?) : Worker?
+            if preferred_slot && (preferred = @workers[preferred_slot]?) && preferred.alive? && !preferred.busy?
               return preferred
             end
             @workers.find { |candidate| candidate.alive? && !candidate.busy? }
@@ -4657,13 +4667,18 @@ module Crystal
       private def run_partition_waves(plan : LLVM::PartitionPlan, list_of_partitions : Array(ReleasePartition),
                                       &on_finish : ReleasePartition -> Nil) : Nil
         finish = on_finish
+        prepare = ->(partition : ReleasePartition) { prepare_partition(partition) }
         {% if flag?(:without_mt) %}
           list_of_partitions.each do |partition|
+            unless compiler.straight_through?
+              compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::ReadingRecord)
+              partition.reusable_record = PartitionObjectRecord.read?(partition.record_name)
+            end
             partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
             compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
           end
           plan.dispose
-          list_of_partitions.each { |partition| prepare_partition(partition) }
+          list_of_partitions.each { |partition| prepare.call(partition) }
           list_of_partitions.each { |partition| finish.call(partition) }
         {% else %}
           use_fibers = compiler.release_partition_fibers?
@@ -4692,7 +4707,7 @@ module Crystal
           worker_count = @partition_worker_count.to_u32
 
           run_prepare_wave(plan, list_of_partitions, worker_count, use_fibers,
-            prepared_by_lane, pool_slot_by_lane)
+            prepared_by_lane, pool_slot_by_lane, prepare)
           if list_of_partitions.none?(&.failure)
             run_finish_wave(list_of_partitions, worker_count, use_fibers,
               prepared_by_lane, pool_slot_by_lane, finish)
@@ -4709,7 +4724,8 @@ module Crystal
                                      list_of_partitions : Array(ReleasePartition),
                                      worker_count : UInt32, use_fibers : Bool,
                                      prepared_by_lane : Array(Array(ReleasePartition)),
-                                     pool_slot_by_lane : Array(UInt8?)) : Nil
+                                     pool_slot_by_lane : Array(UInt8?),
+                                     optimize : Proc(ReleasePartition, Nil)) : Nil
           # Reserve a first partition per lane. Partition 0 stays with the
           # caller and its warm allocator. Only excess work is shared.
           pending_partitions = Channel(ReleasePartition).new(list_of_partitions.size - worker_count.to_i)
@@ -4724,6 +4740,12 @@ module Crystal
           prepare = ->(lane : UInt32, partition : ReleasePartition) do
             begin
               prepared_by_lane[lane] << partition
+              # File.open can detach the caller fiber. Read the record before
+              # allocating the context whose thread we must preserve.
+              unless compiler.straight_through?
+                compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::ReadingRecord)
+                partition.reusable_record = PartitionObjectRecord.read?(partition.record_name)
+              end
               bitcode = begin
                 plan.part_bitcode(partition.index)
               ensure
@@ -4731,7 +4753,7 @@ module Crystal
               end
               partition.load(bitcode, hashes: !compiler.straight_through?)
               compiler.on_release_partition.try &.call(partition, ReleasePartitionStage::Loaded)
-              prepare_partition(partition)
+              optimize.call(partition)
             rescue ex
               partition.failure = ex
             end
@@ -4847,7 +4869,7 @@ module Crystal
                                            preferred_slot : UInt8? = nil, &block : ->) : UInt8?
           {% if Fiber.has_constant?(:ExecutionContext) %}
             unless use_fibers
-              return compiler.release_partition_thread_pool.run(workers, preferred_slot: preferred_slot.try(&.to_i), &block)
+              return compiler.release_partition_thread_pool.run_on_slot(workers, preferred_slot, &block)
             end
           {% end %}
           compiler.spawn_partition_fiber(workers, &block)
@@ -4888,12 +4910,12 @@ module Crystal
       # no record.
       private def prepare_partition(partition : ReleasePartition) : Nil
         unless compiler.straight_through?
-          if record = PartitionObjectRecord.read?(partition.record_name)
+          if record = partition.reusable_record
             if record.describes?(partition.bitcode_hash, partition.object_name)
-              partition.reusable_record = record
               partition.list_of_referenced_names = record.list_of_referenced_names
               return
             end
+            partition.reusable_record = nil
           end
           File.delete?(partition.record_name)
         end
