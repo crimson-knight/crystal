@@ -32,6 +32,13 @@ verified_frontend_pin() {
   printf '%s\n' "$pin"
 }
 
+compress_frontend_modules() {
+  local node="$1"
+  shift
+  verified_frontend_pin node "$node" > /dev/null || return 1
+  "$node" "$@"
+}
+
 frontend_source_stamp() {
   python3 - "$ACTUAL_BOOTSTRAP_SHA256" "$LLVM_CONFIG_SHA256" "$frontend_lock" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib, os, sys

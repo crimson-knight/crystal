@@ -145,36 +145,10 @@ node --test --test-concurrency=1 \
   spec/wasm32/crystal_wasi_fs_spec.mjs \
   spec/wasm32/frontend_reactor_spec.mjs
 
-# Remove any previous compressed outputs first so skipped optional compressors
-# can never leave stale artifacts behind for the manifest to hash.
-rm -f \
-  .build/crystal-frontend.wasm.gz \
-  .build/crystal-frontend.wasm.br \
-  .build/crystal-frontend-reactor.wasm.gz \
-  .build/crystal-frontend-reactor.wasm.br
+# Both encodings come from the same verified Node release used for tests.
+compress_frontend_modules "$tools/node/bin/node" "$ROOT/scripts/compress_wasm_frontend.mjs" \
+  .build/crystal-frontend.wasm .build/crystal-frontend-reactor.wasm
 
-COMMAND_WASM_SHA256="$(sha256_of .build/crystal-frontend.wasm)"
-REACTOR_WASM_SHA256="$(sha256_of .build/crystal-frontend-reactor.wasm)"
-
-gzip -9 -c .build/crystal-frontend.wasm > .build/crystal-frontend.wasm.gz
-gzip -9 -c .build/crystal-frontend-reactor.wasm > .build/crystal-frontend-reactor.wasm.gz
-gzip -d -c .build/crystal-frontend.wasm.gz > "$SMOKE_DIR/command.gunzip.wasm"
-gzip -d -c .build/crystal-frontend-reactor.wasm.gz > "$SMOKE_DIR/reactor.gunzip.wasm"
-test "$(sha256_of "$SMOKE_DIR/command.gunzip.wasm")" = "$COMMAND_WASM_SHA256"
-test "$(sha256_of "$SMOKE_DIR/reactor.gunzip.wasm")" = "$REACTOR_WASM_SHA256"
-
-BROTLI_PRODUCED=0
-if command -v brotli >/dev/null 2>&1; then
-  brotli -q 11 -f -o .build/crystal-frontend.wasm.br .build/crystal-frontend.wasm
-  brotli -q 11 -f -o .build/crystal-frontend-reactor.wasm.br .build/crystal-frontend-reactor.wasm
-  brotli -d -c .build/crystal-frontend.wasm.br > "$SMOKE_DIR/command.unbr.wasm"
-  brotli -d -c .build/crystal-frontend-reactor.wasm.br > "$SMOKE_DIR/reactor.unbr.wasm"
-  test "$(sha256_of "$SMOKE_DIR/command.unbr.wasm")" = "$COMMAND_WASM_SHA256"
-  test "$(sha256_of "$SMOKE_DIR/reactor.unbr.wasm")" = "$REACTOR_WASM_SHA256"
-  BROTLI_PRODUCED=1
-fi
-
-BROTLI_PRODUCED="$BROTLI_PRODUCED" \
 SOURCE_TREE_STAMP="$SOURCE_TREE_STAMP" \
 OPT_LEVEL="$OPT_LEVEL" \
 ACTUAL_BOOTSTRAP_SHA256="$ACTUAL_BOOTSTRAP_SHA256" \
@@ -209,8 +183,6 @@ def git_head_or_unknown():
         pass
     return os.environ.get("GIT_HEAD_SHA", "exported-tree")
 
-brotli_produced = os.environ.get("BROTLI_PRODUCED") == "1"
-
 manifest = {
     "git_head": git_head_or_unknown(),
     "source_tree_sha256": os.environ["SOURCE_TREE_STAMP"],
@@ -232,10 +204,10 @@ manifest = {
     "artifacts": {
         "crystal_frontend_wasm": info(".build/crystal-frontend.wasm"),
         "crystal_frontend_wasm_gz": info(".build/crystal-frontend.wasm.gz"),
-        "crystal_frontend_wasm_br": info(".build/crystal-frontend.wasm.br") if brotli_produced else None,
+        "crystal_frontend_wasm_br": info(".build/crystal-frontend.wasm.br"),
         "crystal_frontend_reactor_wasm": info(".build/crystal-frontend-reactor.wasm"),
         "crystal_frontend_reactor_wasm_gz": info(".build/crystal-frontend-reactor.wasm.gz"),
-        "crystal_frontend_reactor_wasm_br": info(".build/crystal-frontend-reactor.wasm.br") if brotli_produced else None,
+        "crystal_frontend_reactor_wasm_br": info(".build/crystal-frontend-reactor.wasm.br"),
         "crystal_frontend_native": info(".build/crystal-frontend"),
     },
 }

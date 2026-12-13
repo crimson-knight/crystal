@@ -444,3 +444,48 @@ test("scripts/build_wasm_frontend.sh quotes its Python heredoc, escapes quote/ba
     fsNode.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("the root survives normalized removal and held descriptors keep their unlinked nodes", () => {
+  const { fs, host, openDir, openFile, readDirNames } = makeWasiSyscallHarness();
+  const api = host.imports.wasi_snapshot_preview1;
+  const original = fs.nodes.get("/");
+  function invoke(operation, path, fd = 3) {
+    const bytes = encoder.encode(path);
+    host.bytes().set(bytes, 1000);
+    return api[operation](fd, 1000, bytes.length);
+  }
+  for (const path of ["/", ".", "x/..", "/../"]) {
+    const stamp = original.mtimeNs;
+    assert.equal(invoke("path_remove_directory", path), ERRNO.INVAL);
+    assert.equal(fs.deleteNode(path), false);
+    assert.equal(fs.nodes.get("/"), original);
+    assert.equal(original.mtimeNs, stamp);
+  }
+  assert.throws(() => fs.writeFile("/", encoder.encode("1")), /directory/);
+  fs.mkdirs("/work");
+  fs.writeFile("/work/a", encoder.encode("abc"));
+  const dir = openDir("/work");
+  const file = openFile("/work/a");
+  assert.equal(invoke("path_remove_directory", "/"), ERRNO.INVAL);
+  assert.equal(invoke("path_remove_directory", "/work"), ERRNO.NOTEMPTY);
+  assert.equal(fs.deleteNode("/work"), false);
+  assert.equal(invoke("path_remove_directory", "/work/a"), ERRNO.NOTDIR);
+  assert.equal(invoke("path_unlink_file", "/work"), ERRNO.ISDIR);
+  assert.equal(invoke("path_unlink_file", "a", dir), ERRNO.SUCCESS);
+  assert.equal(invoke("path_unlink_file", "a", dir), ERRNO.NOENT);
+  assert.equal(invoke("path_remove_directory", "/work"), ERRNO.SUCCESS);
+  assert.equal(invoke("path_remove_directory", "/work"), ERRNO.NOENT);
+  fs.writeFile("/work/a", encoder.encode("replacement"));
+  assert.equal(invoke("path_unlink_file", "a", dir), ERRNO.BADF);
+  assert.equal(invoke("path_remove_directory", ".", dir), ERRNO.BADF);
+  assert.equal(fs.readFileText("/work/a"), "replacement");
+  assert.deepEqual(readDirNames(dir).filter(n => n !== "." && n !== ".."), []);
+  host.view().setUint32(4000, 5000, true);
+  host.view().setUint32(4004, 3, true);
+  assert.equal(api.fd_read(file, 4000, 1, 6000), ERRNO.SUCCESS);
+  assert.equal(host.view().getUint32(6000, true), 3);
+  assert.equal(decoder.decode(host.bytes().subarray(5000, 5003)), "abc");
+  assert.equal(api.fd_close(file), ERRNO.SUCCESS);
+  assert.equal(api.fd_close(dir), ERRNO.SUCCESS);
+  assert.equal(fs.nodes.get("/"), original);
+});

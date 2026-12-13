@@ -79,6 +79,7 @@ export class MemoryFileSystem {
     bytes = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
     path = MemoryFileSystem.normalize(path);
     const existing = this.nodes.get(path);
+    if (existing?.type === "dir") throw new TypeError("Cannot write a directory as a file");
     if (existing && existing.type === "file") {
       existing.data = bytes;
       existing.size = bytes.length;
@@ -94,6 +95,8 @@ export class MemoryFileSystem {
 
   deleteNode(path) {
     path = MemoryFileSystem.normalize(path);
+    if (path === "/") return false;
+    if (this.nodes.get(path)?.type === "dir" && this.children(path).length > 0) return false;
     if (!this.nodes.delete(path)) return false;
     this.touchParent(path);
     return true;
@@ -522,12 +525,11 @@ export class WasiHost {
       path_remove_directory(fd, pathPtr, pathLen) {
         const path = host.resolve(fd, pathPtr, pathLen);
         if (path === null) return ERRNO.BADF;
+        if (path === "/") return ERRNO.INVAL;
         const node = host.fs.nodes.get(path);
         if (!node) return ERRNO.NOENT;
         if (node.type !== "dir") return ERRNO.NOTDIR;
-        if (host.fs.children(path).length > 0) return ERRNO.NOTEMPTY;
-        host.fs.deleteNode(path);
-        return ERRNO.SUCCESS;
+        return host.fs.deleteNode(path) ? ERRNO.SUCCESS : ERRNO.NOTEMPTY;
       },
 
       path_rename(oldFd, oldPathPtr, oldPathLen, newFd, newPathPtr, newPathLen) {

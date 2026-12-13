@@ -1,3 +1,4 @@
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -119,4 +120,32 @@ test("a newer stale compiler is replaced only by a fresh bootstrap output carryi
   writeFileSync(source, "2\n");
   assert.equal(build("fresh").status, 0);
   assert.ok(!readFileSync(stamp, "utf8").includes(sourceHash));
+});
+
+test("the verified Node runtime supplies both release encodings with no external compressor", t => {
+  const { root, run } = fixture(t);
+  const script = join(repo, "scripts/compress_wasm_frontend.mjs");
+  const modules = ["command.wasm", "reactor.wasm"].map(name => join(root, name));
+  const originals = [Buffer.from("command bytes"), Buffer.from("reactor bytes")];
+  modules.forEach((path, i) => writeFileSync(path, originals[i]));
+  const invoke = paths => spawnSync(process.execPath, [script, ...paths], {
+    env: { PATH: root }, cwd: root, encoding: "utf8",
+  });
+  assert.match(invoke(modules.slice(0, 1)).stderr, /Expected the command and reactor paths/);
+  const fake = join(root, "node");
+  writeFileSync(fake, "#!/bin/sh\necho substituted > executed\n", { mode: 0o755 });
+  const rejected = run('frontend_platform=Darwin-arm64\ncompress_frontend_modules "$PWD/node" "$COMPRESS" command.wasm reactor.wasm',
+    { COMPRESS: script });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /SHA-256 mismatch/);
+  assert.equal(existsSync(join(root, "executed")), false);
+  assert.equal(existsSync(modules[0] + ".br"), false);
+  for (const name of ["gzip", "brotli"]) copyFileSync(fake, join(root, name));
+  const result = invoke(modules);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(join(root, "executed")), false);
+  modules.forEach((path, i) => {
+    assert.deepEqual(gunzipSync(readFileSync(path + ".gz")), originals[i]);
+    assert.deepEqual(brotliDecompressSync(readFileSync(path + ".br")), originals[i]);
+  });
 });
