@@ -2790,7 +2790,8 @@ module Crystal
         puts "   #{release_units_explanation(unit.partition_count)}"
         puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s, " \
              "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode, " \
-             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)"
+             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)\n" \
+             "   read times start at the split and include bitcode serialization and BLAKE3 hashing when caching is enabled"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
@@ -4474,8 +4475,9 @@ module Crystal
         property? optimized = false
         property? reused = false
         # The seconds the partition's optimization and emission took, and
-        # when (counted from the start of the split) its bitcode was read and
-        # its object was done.
+        # when its load and object emission finished, measured from the
+        # start of the split. Loading includes the optional bitcode write
+        # and BLAKE3 hash for the partition record.
         property optimize_seconds = 0.0
         property emit_seconds = 0.0
         property read_seconds = 0.0

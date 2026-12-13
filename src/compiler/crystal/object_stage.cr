@@ -21,9 +21,11 @@ module Crystal
       # The stage of the build that starts before the handoff and ends after it.
       STAGE_NAME = "Codegen (bc+obj)"
 
-      # When a release partition's bitcode was read (counted from the start
-      # of the split), how many seconds its optimization and its emission
-      # took (0 for a step it did not need), and when its object was done.
+      # Seconds from the start of the split until the partition finished
+      # loading and until its object was ready. Loading includes bitcode
+      # serialization and BLAKE3 hashing when caching is enabled. A
+      # straight-through build skips both. Optimization and emission are
+      # durations in seconds (zero for a step the partition skipped).
       record PartitionTiming, read_seconds : Float64, optimize_seconds : Float64,
         emit_seconds : Float64, finished_seconds : Float64 do
         include JSON::Serializable
