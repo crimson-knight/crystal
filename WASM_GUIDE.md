@@ -591,6 +591,25 @@ also advances the root directory generation so the reactor rechecks
 require paths and macro helper selection. Hosts that omit the tree
 generation capability repeat those lookups on every check.
 
+For a long-lived browser session call `reactor.check()` on the object
+returned by `WasiHost.instantiateReactor` after writing
+`/cache/request.json`. Read `/cache/response.json` after it returns 0, 1 or 2.
+The adapter holds one copy of initialized linear memory. When the guest
+needs a fresh program, it first returns to the host. The host restores
+that initialized image and runs the full check against the same live files.
+This discards the entire preceding allocator state, including objects
+conservatively retained through stale addresses. Keep inputs stable for
+the duration of the call.
+
+Hosts implementing this protocol directly use the unsigned 64-bit answer
+from `crystal_frontend_try_warm`. Codes 0 through 2 complete the request.
+Code 3 requires restoring the initialized image and invoking
+`crystal_frontend_check`. Values 4 through 4,294,967,299 request a restore
+and `crystal_frontend_confirm(value - 4)`. The count records work already
+performed. Both full passes read the current request again. Standalone
+`crystal_frontend_check` remains available for one-shot callers. Repeated
+direct calls skip the host's heap restoration and can grow linear memory.
+
 A checkpoint belongs to one initialized, fiber-free reactor instance.
 Take it between normal calls, with just standard streams and the original
 root open. Keep the returned byte array intact. Restore it only on the same
