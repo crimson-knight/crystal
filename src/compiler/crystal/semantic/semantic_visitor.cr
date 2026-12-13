@@ -110,6 +110,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       content = @program.read_source(filename)
       @program.infer_reuse_record.try &.add_source(filename, content)
       content_hash = Crystal::Digest::MD5.hexdigest(content)
+      compiler.parsed_source_digests[filename] = content_hash
 
       if cached_ast = parse_cache.get(filename, content_hash)
         begin

@@ -650,9 +650,14 @@ module Crystal
     @last_structural_count : Int32 = 0
     @last_isolated_body_only_count : Int32 = 0
     @last_file_signatures : Hash(String, FileTopLevelSignature)? = nil
-    # File contents read during signature extraction, shared with save_incremental_cache
-    # to avoid double file reads. Cleared after cache save completes.
-    @last_file_contents : Hash(String, String)? = nil
+    # The hashes of the bytes supplied to each parser are authoritative.
+    # Retain only digests across codegen, including for pre-parsed requires.
+    # :nodoc:
+    getter parsed_source_digests = {} of String => String
+
+    # The optional signature pass provides a second observation. Cache
+    # publication also checks the current file against the parsed digest.
+    @signature_digests : Hash(String, String)? = nil
 
     # Whether linking was skipped in the last compilation (all .o files reused).
     getter? link_skipped : Bool = false
@@ -787,6 +792,9 @@ module Crystal
     end
 
     private def prepare_front_end(source : Array(Source), output_filename : String, *, keep_result : Bool, & : Program -> Nil) : FrontEndOutcome
+      @parsed_source_digests.clear
+      @signature_digests = nil
+      @last_file_signatures = nil
       program = new_program(source)
       yield program
 
@@ -828,7 +836,10 @@ module Crystal
               any_changed = true
               break
             end
-            if cached_data.file_signatures && (fp.content_hash.empty? || Crystal::Digest::MD5.hexdigest(File.read(fp.filename)) != fp.content_hash)
+            # Prefer the digest we just computed while parsing. Files found
+            # only during semantic analysis still need a fresh comparison.
+            digest = @parsed_source_digests[fp.filename]? || Crystal::Digest::MD5.hexdigest(File.read(fp.filename))
+            if fp.content_hash.empty? || digest != fp.content_hash
               any_changed = true
               break
             end
@@ -974,6 +985,7 @@ module Crystal
       print_compilation_skip_stats if outcome.compilation_skipped?
 
       @current_cached_data = nil
+      @parsed_source_digests.clear
     end
 
     # Runs the semantic pass on the given source, without generating an
@@ -1089,6 +1101,7 @@ module Crystal
     end
 
     private def parse(program, source : Source)
+      @parsed_source_digests[source.filename] = Crystal::Digest::MD5.hexdigest(source.code) if @incremental
       program.infer_reuse_record.try &.add_source(source.filename, source.code)
       parser = program.new_parser(source.code)
       parser.filename = source.filename
@@ -1131,7 +1144,9 @@ module Crystal
                   parser.filename = filename
                   parser.wants_doc = wants_doc?
                   parsed = parser.parse
+                  digest = Crystal::Digest::MD5.hexdigest(content)
                   mutex.synchronize do
+                    @parsed_source_digests[filename] = digest
                     result[filename] = parsed
                     program.infer_reuse_record.try &.add_source(filename, content)
                   end
@@ -1155,6 +1170,7 @@ module Crystal
               parser.filename = filename
               parser.wants_doc = wants_doc?
               result[filename] = parser.parse
+              @parsed_source_digests[filename] = Crystal::Digest::MD5.hexdigest(content)
             rescue
               # Skip files that fail to parse
             end
@@ -1170,6 +1186,7 @@ module Crystal
             parser.filename = filename
             parser.wants_doc = wants_doc?
             result[filename] = parser.parse
+            @parsed_source_digests[filename] = Crystal::Digest::MD5.hexdigest(content)
           rescue
             # Skip files that fail to parse
           end
@@ -2760,6 +2777,13 @@ module Crystal
             new(maximum_thread_count, thread_starter)
           end
 
+          # Only the built-in starter guarantees independent progress when
+          # the calling scheduler thread blocks. An injected starter may use
+          # fibers on that very scheduler.
+          def isolated_workers? : Bool
+            @thread_starter == DEFAULT_THREAD_STARTER
+          end
+
           # Returns the number of live worker threads currently in the pool.
           def thread_count : UInt8
             @mutex.synchronize { @thread_count }
@@ -3309,9 +3333,9 @@ module Crystal
       @last_isolated_body_only_count = 0
       return unless signature_tracking?
 
-      new_signatures, file_contents = extract_file_signatures(program)
+      new_signatures, signature_digests = extract_file_signatures(program)
       @last_file_signatures = new_signatures
-      @last_file_contents = file_contents
+      @signature_digests = signature_digests
 
       return if new_signatures.empty?
 
@@ -3325,6 +3349,11 @@ module Crystal
 
       if cached_data
         changed = IncrementalCache.changed_files(cached_data, current_files)
+        signature_digests.each do |filename, digest|
+          if previous = cached_data.file_fingerprints[filename]?
+            changed.add(filename) if previous.content_hash != digest
+          end
+        end
       else
         # No cached data -- all files are "new" / structural
         changed = current_files
@@ -3369,7 +3398,7 @@ module Crystal
     # and running the SignatureExtractor visitor.
     private def extract_file_signatures(program) : {Hash(String, FileTopLevelSignature), Hash(String, String)}
       all_signatures = {} of String => FileTopLevelSignature
-      all_contents = {} of String => String
+      signature_digests = {} of String => String
 
       program.requires.each do |filename|
         content = File.read(filename)
@@ -3387,7 +3416,7 @@ module Crystal
         extractor = SignatureExtractor.new
         parsed.accept(extractor)
         file_sigs = extractor.build_signatures
-        all_contents[filename] = content
+        signature_digests[filename] = content_hash
 
         # The extractor may produce signatures for the file and for other
         # files referenced by location. We only take the one for this file.
@@ -3408,37 +3437,31 @@ module Crystal
         # This is best-effort; the main compilation already succeeded.
       end
 
-      {all_signatures, all_contents}
+      {all_signatures, signature_digests}
     end
 
     private def save_incremental_cache(program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME)
       fingerprints = {} of String => FileFingerprint
-      cold_build = @current_cached_data.nil?
-      pre_read = @last_file_contents
+      signature_digests = @signature_digests
       program.requires.each do |filename|
-        if pre_read
-          # The optional signature pass and cache save are separated by
-          # callbacks. Never pair old source bytes with replacement metadata,
-          # even for a cold build or an edit that preserved size and mtime.
-          content = pre_read[filename]?
-          checked_at = @sources_checked_at_unix_ms
-          file_metadata = File.info(filename)
-          if !content || !checked_at || file_metadata.modification_time.to_unix_ms > checked_at || File.read(filename) != content
-            fingerprints.clear
-            break
-          end
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
-          fingerprints[filename] = FileFingerprint.new(
-            filename: filename,
-            mtime_epoch: file_metadata.modification_time.to_unix_ms,
-            content_hash: content_hash,
-            byte_size: file_metadata.size,
-          )
-        elsif cold_build
-          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-        else
-          fingerprints[filename] = IncrementalCache.fingerprint(filename)
+        digest = @parsed_source_digests[filename]?
+        if !digest || (signature_digests && signature_digests[filename]? != digest)
+          fingerprints.clear
+          break
         end
+        # Even a valid same-size replacement can preserve the timestamp.
+        # Publish only observations of the bytes the parser consumed.
+        file_metadata = File.info(filename)
+        if Crystal::Digest::MD5.hexdigest(File.read(filename)) != digest
+          fingerprints.clear
+          break
+        end
+        fingerprints[filename] = FileFingerprint.new(
+          filename: filename,
+          mtime_epoch: file_metadata.modification_time.to_unix_ms,
+          content_hash: digest,
+          byte_size: file_metadata.size,
+        )
       rescue IO::Error
         # A partial roster would let the next build skip a missing or
         # replaced dependency. Save signatures and allocation hints, but
@@ -3482,7 +3505,7 @@ module Crystal
       )
 
       IncrementalCache.save(output_dir, data, cache_filename)
-      @last_file_contents = nil
+      @signature_digests = nil
     end
 
     private def count_all_types(program : Program) : Int32
@@ -4847,14 +4870,20 @@ module Crystal
             run_lane.call(0_u32)
           end
 
-          join_threads = {{ Fiber.has_constant?(:ExecutionContext) }} && !use_fibers
+          {% if Fiber.has_constant?(:ExecutionContext) %}
+            uses_pool = !use_fibers
+            join_threads = uses_pool && compiler.release_partition_thread_pool.isolated_workers?
+          {% else %}
+            uses_pool = false
+            join_threads = false
+          {% end %}
           Compiler.run_worker_wave(worker_count - 1, drain_pending, local_worker, join_threads: join_threads) do |workers, remote_index|
             lane = remote_index + 1
             pool_slot_by_lane[lane] = start_partition_worker(workers, use_fibers) do
               run_lane.call(lane)
               # A fiber spawner can complete inline, before registration
               # returns. Only pool jobs own slots that need reserving.
-              registered.wait if join_threads
+              registered.wait if uses_pool
             end
           end
         end

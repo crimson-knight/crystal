@@ -1370,6 +1370,109 @@ if can_split_release_fixture?
           compiler.build(Crystal::Compiler::Source.new(program, source), output)
           compiler.compilation_skipped?.should be_false
           Process.capture(output).should eq("99\n" + PARTITION_RECORDS_OUTPUT)
+          compiler.@last_body_only_count.should eq(1)
+          compiler.@last_structural_count.should eq(0)
+        end
+      end
+    end
+
+    {false, true}.each do |warm|
+      it "rejects a post-codegen replacement before signature extraction (warm=#{warm})" do
+        with_tempfile("changed_before_signatures_#{warm}") do |directory|
+          Dir.mkdir_p(directory)
+          program = File.join(directory, "program.cr")
+          helper = File.join(directory, "helper.cr")
+          output = File.join(directory, "program")
+          source = "require \"./helper\"\n"
+          File.write(program, source)
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.release_units = 2
+          compiler.release_module_bitcode = false
+          compiler.incremental = true
+          compiler.signature_tracking = true
+          ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+          if warm
+            File.write(helper, "puts 1234\n")
+            compiler.build(Crystal::Compiler::Source.new(program, source), output)
+            Process.capture(output).should eq("1234\n")
+          end
+          File.write(helper, "puts 12\n")
+          stamp = File.info(helper).modification_time
+          compiler.on_release_partition_plan = ->(_plan : LLVM::PartitionPlan) do
+            File.write(helper, "puts 73\n")
+            File.touch(helper, stamp)
+            nil
+          end
+          with_env("CRYSTAL_PARALLEL_PARSE": warm ? "0" : "1") do
+            compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          end
+          Process.capture(output).should eq("12\n")
+          File.info(helper).modification_time.to_unix_ms.should eq(stamp.to_unix_ms)
+          cache = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
+          saved = cache || raise "expected saved hints"
+          saved.file_fingerprints.should be_empty
+
+          compiler.on_release_partition_plan = nil
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_false
+          Process.capture(output).should eq("73\n")
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_true
+          FileUtils.rm_rf(program_cache_directory(directory))
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_false
+          unit_with_partitions(compiler).reused_partition_count.should eq(0)
+          Process.capture(output).should eq("73\n")
+        end
+      end
+    end
+
+    {false, true}.each do |invalid_bytes|
+      it "keeps the finished output and rejects a malformed dependency on the next build (invalid UTF-8=#{invalid_bytes})" do
+        with_tempfile("malformed_after_codegen_#{invalid_bytes}") do |directory|
+          Dir.mkdir_p(directory)
+          program = File.join(directory, "program.cr")
+          helper = File.join(directory, "helper.cr")
+          output = File.join(directory, "program")
+          source = "require \"./helper\"\n"
+          File.write(program, source)
+          File.write(helper, "puts 12\n")
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.release_units = 2
+          compiler.incremental = true
+          compiler.signature_tracking = true
+          ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+          compiler.on_release_partition_plan = ->(_plan : LLVM::PartitionPlan) do
+            if invalid_bytes
+              File.write(helper, Bytes[0xff])
+            else
+              File.write(helper, "def unfinished(\n")
+            end
+            nil
+          end
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          Process.capture(output).should eq("12\n")
+          cache = Crystal::IncrementalCache.load(program_cache_directory(directory), Crystal::Config.version, compiler.codegen_target.to_s, compiler.flags, compiler.prelude)
+          saved = cache || raise "missing incremental hints"
+          saved.file_fingerprints.should be_empty
+          saved.allocation_hints.should_not be_nil
+          compiler.on_release_partition_plan = nil
+          if invalid_bytes
+            expect_raises(InvalidByteSequenceError, "malformed UTF-8") do
+              compiler.build(Crystal::Compiler::Source.new(program, source), output)
+            end
+          else
+            expect_raises(Crystal::CodeError, "while requiring") do
+              compiler.build(Crystal::Compiler::Source.new(program, source), output)
+            end
+          end
+          compiler.compilation_skipped?.should be_false
+          File.write(helper, "puts 73\n")
+          compiler.build(Crystal::Compiler::Source.new(program, source), output)
+          compiler.compilation_skipped?.should be_false
+          Process.capture(output).should eq("73\n")
         end
       end
     end
@@ -1723,6 +1826,43 @@ if can_split_release_fixture?
               single_pool.close
               workers_pool.close
               capped_pool.close
+            end
+          end
+        end
+
+        it "allows a custom pool to make progress on the caller's single scheduler" do
+          with_tempfile("partition_concurrent_context") do |directory|
+            Dir.mkdir_p(directory)
+            scheduler = Fiber::ExecutionContext::Concurrent.new("single scheduler")
+            complete = Channel(Exception?).new(1)
+            pool = Crystal::Compiler::ReleasePartitionThreadPool.new(1) do |label, body|
+              scheduler.spawn(name: label, &body)
+              nil
+            end
+            begin
+              pool.isolated_workers?.should be_false
+              Crystal::Compiler::ReleasePartitionThreadPool.shared.isolated_workers?.should be_true
+              scheduler.spawn do
+                begin
+                  build_partitioned_program_with(directory, "single", release_units: 2, release_partition_fibers: false) do |compiler|
+                    compiler.release_partition_thread_pool = pool
+                  end
+                  complete.send(nil)
+                rescue ex
+                  complete.send(ex)
+                end
+              end
+              select
+              when error = complete.receive
+                raise error if error
+              when timeout(90.seconds)
+                fail "a native join blocked the only scheduler"
+              end
+              pool.outstanding_job_count.should eq(0)
+              pool.thread_count.should eq(1)
+              Process.capture(executable_of(directory, "single")).should eq(PARTITION_RECORDS_OUTPUT)
+            ensure
+              pool.close
             end
           end
         end
