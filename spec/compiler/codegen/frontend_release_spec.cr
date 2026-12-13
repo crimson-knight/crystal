@@ -39,7 +39,18 @@ describe Crystal::Compiler do
           end
           Process.capture(binary).should eq("42\n")
           cache = Crystal::CacheDir.instance.directory_for(path)
-          Dir.children(cache).select(&.matches?(/\.p[01]of2\.o$/)).size.should eq(2)
+          objects = Dir.children(cache).select(&.ends_with?(".o"))
+          {% if LibLLVM::IS_LT_170 || !(flag?(:darwin) || (flag?(:linux) && !flag?(:android))) %}
+            objects.size.should eq(1)
+          {% else %}
+            {% unless flag?(:without_mt) %}
+              unless LLVM.multithreaded?
+                objects.size.should eq(1)
+                next
+              end
+            {% end %}
+            objects.select(&.matches?(/\.p[01]of2\.o$/)).size.should eq(2)
+          {% end %}
         end
       end
     end

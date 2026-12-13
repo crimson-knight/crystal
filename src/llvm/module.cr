@@ -98,6 +98,9 @@ class LLVM::Module
     LibLLVMExt.sort_by_name(self)
   end
 
+  # Reports eligibility for release partition planning. LLVM 17 and later
+  # can assign the exact wasm32-wasi exception tag to partition zero.
+  # Ordinary splitting and island extraction require empty module assembly.
   def can_be_split? : Bool
     LibLLVMExt.module_can_be_split(self) != 0
   end
@@ -116,7 +119,7 @@ class LLVM::Module
   # keep their names.
   #
   # Returns `false`, yielding nothing and leaving the module unchanged, when
-  # `#can_be_split?` is false. An exception raised by the
+  # `#can_be_split?` is false or inline assembly is present. An exception raised by the
   # block is re-raised once the split is over (the block runs inside LLVM,
   # which an exception must not unwind through); later parts are disposed of.
   def split_to_bitcode(parts : Int32, &block : Int32, MemoryBuffer ->) : Bool
@@ -151,7 +154,7 @@ class LLVM::Module
   # `#split_to_bitcode` promotes local definitions.
   #
   # Returns `nil`, leaving the module unchanged, when no function belongs to
-  # the island or `#can_be_split?` is false.
+  # the island, `#can_be_split?` is false or inline assembly is present.
   def split_off_island_to_bitcode(list_of_prefixes : Enumerable(String), import_instruction_limit : Int32,
                                   import_depth : Int32) : MemoryBuffer?
     list_of_prefix_pointers = list_of_prefixes.to_a.map(&.to_unsafe)
