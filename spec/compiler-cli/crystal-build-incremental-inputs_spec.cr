@@ -601,3 +601,92 @@ describe "#interpret_env" do
     end
   end
 end
+
+describe "stdin in CRYSTAL_OPTS" do
+  it "keeps the current stdin text through both retained inference modes" do
+    {"CRYSTAL_INFER_PERSIST", "CRYSTAL_INFER_REUSE"}.each do |mode|
+      with_tempfile("defaults-#{mode}", "cache-defaults-#{mode}") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(print "A"\n))
+        env = {mode => "1", "CRYSTAL_OPTS" => "--stdin-filename main.cr", "CRYSTAL_CACHE_DIR" => cache}
+        [{"A", false}, {"B", false}, {"B", true}, {"A", false}].each do |text, skipped|
+          build = Process.capture_result([crystal, "build", "--incremental", "--stats", "-o", "app"],
+            input: IO::Memory.new(%(print "#{text}"\n)), env: env, chdir: directory)
+          build.should be_success
+          build.output.includes?(NO_CHANGES_LINE).should eq(skipped)
+          Process.capture(File.join(directory, "app")).should eq(text)
+        end
+        Dir.glob(File.join(cache, "**", "infer_program.bin")).should be_empty
+      end
+    end
+  end
+end
+
+private REPEATED_SHELL_SOURCE = "print {{ `sh select.sh` }}\nprint {{ `sh select.sh` }}\n"
+
+describe "generator input closure" do
+  it "includes nested repository metadata in an explicit directory" do
+    with_tempfile("metadata-tree", "cache-metadata-tree") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("tools/emit.cr", %(print "print ", File.read(File.join(ARGV[0], ".git", "HEAD")).inspect\n))
+      project.write("main.cr", %({{ run("./tools/emit", "project") }}\n))
+      project.write("project/.git/HEAD", "A")
+      expect_build(project, "A", rebuilt: true)
+      expect_build(project, "A", rebuilt: false)
+      project.write_keeping_mtime("project/.git/HEAD", "B")
+      expect_build(project, "B", rebuilt: true)
+      project.write_keeping_mtime("project/.git/HEAD", "A")
+      expect_build(project, "A", rebuilt: true)
+      expect_build(project, "A", rebuilt: false)
+    end
+  end
+
+  {% if flag?(:unix) %}
+    it "checks the second invocation of a repeated command through restoration" do
+      with_tempfile("command-pair", "cache-command-pair") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("select.sh", "if test -f turn; then rm turn; cat second; else touch turn; printf 7; fi\n")
+        project.write("main.cr", REPEATED_SHELL_SOURCE)
+        project.write("second", "7")
+        expect_build(project, "77", rebuilt: true)
+        expect_build(project, "77", rebuilt: false)
+        project.write_keeping_mtime("second", "8")
+        expect_build(project, "78", rebuilt: true)
+        project.write_keeping_mtime("second", "7")
+        expect_build(project, "77", rebuilt: true)
+        expect_build(project, "77", rebuilt: false)
+      end
+    end
+  {% end %}
+end
+
+describe ".parse_with_crystal_opts" do
+  it "uses a named stdin source from the default options" do
+    with_tempfile("stdin-options") do |directory|
+      Dir.mkdir_p(directory)
+      result = Process.capture_result([crystal, "build", "-o", "app"], input: IO::Memory.new("puts 719"),
+        env: {"CRYSTAL_OPTS" => "--stdin-filename input.cr"}, chdir: directory)
+      result.should be_success
+      Process.capture(File.join(directory, "app")).should eq("719\n")
+    end
+  end
+
+  context "at the boundary with empty default options" do
+    it "reads the supplied source" do
+      with_tempfile("empty-defaults", "cache-empty-defaults") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", "puts 717")
+        expect_build(project, "717\n", rebuilt: true, extra_env: {"CRYSTAL_OPTS" => ""})
+      end
+    end
+  end
+
+  context "just past the boundary with one positional default" do
+    it "refuses the positional argument" do
+      result = capture_result_within([crystal, "build", "--incremental"], env: {"CRYSTAL_OPTS" => "input.cr"})
+      result.should be_failure
+      result.status.success?.should be_false
+      result.error.should contain("CRYSTAL_OPTS may not contain positional arguments")
+    end
+  end
+end

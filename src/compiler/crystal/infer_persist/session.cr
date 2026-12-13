@@ -69,11 +69,9 @@ module Crystal::InferPersist
         end
         # Validate the same descriptor that SnapshotReader will consume.
         # A concurrent rename can only make the companion disagree.
-        position = file.pos
         unless File.read("#{@filename}.digest") == IncrementalCache.snapshot_hash(file)
           return {"the snapshot could not be read: digest mismatch", nil, 0.0, bytesize}
         end
-        file.pos = position
         externals = [@compiler.as(Void*), STDOUT.as(Void*), STDERR.as(Void*)]
         GC.disable
         begin

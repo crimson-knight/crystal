@@ -202,7 +202,17 @@ class Crystal::Program
 
       if seed = seeded_macro_run(filename)
         seeded_executable_path, manifest = seed
-        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, seeded_executable_path)
+        unless for_execution
+          return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, seeded_executable_path)
+        end
+        File.open(lock_path, "w") do |lock|
+          lock.flock_exclusive do
+            reclaim_abandoned_generators(program_dir)
+            if path = pin_seed(seeded_executable_path, executable_path, manifest.executable_hash)
+              return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, path)
+            end
+          end
+        end
       end
     end
 
@@ -262,6 +272,25 @@ class Crystal::Program
     end
   ensure
     File.delete?(staged) if staged
+  end
+
+  # A packaged seed can be on a different volume or be replaced by
+  # installation. Execute only a private copy verified after the copy.
+  private def pin_seed(source : String, slot : String, expected : String) : String?
+    path = "#{slot}-pin-#{Process.pid}-#{Random::Secure.hex(12)}"
+    retained = false
+    begin
+      File.copy(source, path)
+      File.chmod(path, 0o500)
+      return unless IncrementalCache.hash_file(path) == expected
+      tempfiles << path
+      retained = true
+      path
+    rescue IO::Error
+      nil
+    ensure
+      File.delete?(path) unless retained
+    end
   end
 
   # Pins the published inode until this program finishes its semantic pass.

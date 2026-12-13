@@ -43,6 +43,15 @@ private def new_program(flags = [] of String)
   program
 end
 
+# Recompute only the outer transport checksum. This allows an isolated
+# invalid field to reach the corresponding semantic check.
+private def publish_manifest(path : String, manifest : Crystal::Program::MacroCompilation) : Nil
+  encoded = manifest.to_json
+  File.write(path, encoded)
+  seal = Crystal::Program::MacroPublication.new(Crystal::IncrementalCache.content_hash(encoded), manifest.inputs.list_of_requires)
+  File.write(File.join(File.dirname(path), "recorded_requires"), seal.to_json)
+end
+
 describe "Program#macro_compile with an ordinary cache" do
   it "refuses a missing child manifest after its external macro input changes" do
     with_tempfile("child_manifest") do |directory|
@@ -63,7 +72,7 @@ describe "Program#macro_compile with an ordinary cache" do
       key = manifest.inputs.inputs_by_program.keys.first
       manifest.inputs.source_filenames_by_program.has_key?(key).should be_true
       manifest.inputs.inputs_by_program.delete(key)
-      File.write(path, manifest.to_json)
+      publish_manifest(path, manifest)
       stamp = File.info(message).modification_time
       File.write(message, "two")
       File.utime(stamp, stamp, message)
@@ -122,10 +131,10 @@ describe "Program#macro_compile with an ordinary cache" do
       end
 
       manifest = Crystal::Program::MacroCompilation.from_json(File.read(path))
-      File.write(path, manifest.copy_with(compiler_identity: "other").to_json)
+      publish_manifest(path, manifest.copy_with(compiler_identity: "other"))
       new_program.macro_compile(tool).reused.should be_false
       manifest = Crystal::Program::MacroCompilation.from_json(File.read(path))
-      File.write(path, manifest.copy_with(host_build_identity: "other").to_json)
+      publish_manifest(path, manifest.copy_with(host_build_identity: "other"))
       new_program.macro_compile(tool).reused.should be_false
       new_program.macro_compile(tool).reused.should be_true
     end
@@ -240,6 +249,28 @@ describe "sealed generator inputs" do
       second.reused.should be_false
       Process.capture(second.filename).should eq("new")
       new_program.macro_compile(tool).reused.should be_true
+    end
+  end
+end
+
+describe "seed execution lifetime" do
+  it "keeps a private executable across installation replacement" do
+    with_seeded_macro_run do |tool, installed|
+      program = new_program
+      program.macro_run(tool, [] of String).stdout.should eq("seeded tool output")
+      selected = program.compiled_macros_cache[tool]
+      selected.reused.should be_true
+      selected.filename.should eq(installed)
+      selected.execution_filename.should_not eq(installed)
+      Crystal::IncrementalCache.hash_file(selected.execution_filename).should eq(selected.manifest.executable_hash)
+      File.delete(installed)
+      File.write(tool, %(print "replacement"\n))
+      program.macro_run(tool, [] of String).stdout.should eq("seeded tool output")
+      program.compiled_macros_cache[tool].execution_filename.should eq(selected.execution_filename)
+      program.cleanup_files
+      File.exists?(selected.execution_filename).should be_false
+      program.macro_run(tool, [] of String).stdout.should eq("replacement")
+      program.cleanup_files
     end
   end
 end

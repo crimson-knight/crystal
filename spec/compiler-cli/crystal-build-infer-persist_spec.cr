@@ -488,3 +488,32 @@ describe "#finish" do
     end
   end
 end
+
+describe "snapshot header length" do
+  it "accepts a header ending at EOF and rejects one extra byte before graph adoption" do
+    with_project("header-length") do |project|
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      snapshot = project.list_of_snapshots.first
+      {0_u32, 1_u32}.each do |extra|
+        bytes = File.read(snapshot).to_slice
+        size = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[8, 4])
+        File.open(snapshot, "w") do |file|
+          file.write(bytes[0, 8])
+          file.write_bytes(size + extra, IO::ByteFormat::LittleEndian)
+          file.write(bytes[12, size])
+        end
+        if extra == 0
+          project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+          report = expect_build(project, "Hello world\n15\n0\n", reused: false)
+          report.reason.should contain("digest mismatch")
+          report.snapshot_load_seconds.should be_nil
+        else
+          project.write("helper.cr", HELPER)
+          report = expect_build(project, "Hello world\n11\n0\n", reused: false)
+          report.reason.should contain("invalid header size")
+          report.snapshot_load_seconds.should be_nil
+        end
+      end
+    end
+  end
+end

@@ -1058,7 +1058,10 @@ describe ".snapshot_hash" do
   it "hashes the whole descriptor" do
     with_tempdir("record") do
       File.write("snapshot", "a")
-      File.open("snapshot") { |file| Crystal::IncrementalCache.snapshot_hash(file).should eq(Crystal::IncrementalCache.content_hash("a")) }
+      File.open("snapshot") do |file|
+        Crystal::IncrementalCache.snapshot_hash(file).should eq(Crystal::IncrementalCache.content_hash("a"))
+        file.pos.should eq(0)
+      end
     end
   end
   context "at the boundary after reading one byte" do
@@ -1068,6 +1071,7 @@ describe ".snapshot_hash" do
         File.open("snapshot") do |file|
           file.read_string(1).should eq("a")
           Crystal::IncrementalCache.snapshot_hash(file).should eq(Crystal::IncrementalCache.content_hash("a"))
+          file.pos.should eq(1)
         end
       end
     end

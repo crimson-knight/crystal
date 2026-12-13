@@ -287,8 +287,13 @@ module Crystal
 
     # Streams one already-opened snapshot and leaves it ready for decoding.
     def self.snapshot_hash(file : File) : String
-      file.rewind
-      hash_stream(file, Bytes.new(HASH_BUFFER_SIZE))[0]
+      start = file.pos
+      begin
+        file.rewind
+        hash_stream(file, Bytes.new(HASH_BUFFER_SIZE))[0]
+      ensure
+        file.pos = start
+      end
     end
 
     # Computes a fingerprint for *filename* using stat info and a content hash,

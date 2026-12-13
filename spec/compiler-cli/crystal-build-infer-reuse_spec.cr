@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../support/env"
 require "./support/inference_report"
 require "file_utils"
 
@@ -772,6 +773,10 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         project.write("main.cr", main.sub(%("Hello \#{person.first_name}"), %("Hello \#{PersonLabel.new(person)}")))
         report = expect_build(project, "Hello label: Ada\n", reused: true)
         report.reason.should contain("1 new files")
+        ordinary, printed = project.build_without_server
+        ordinary.should be_success
+        ordinary.output.should contain("No source changes detected")
+        printed.should eq("Hello label: Ada\n")
 
         # The next edit compares with the file the server took in.
         project.write("main.cr", main.sub(%("Hello \#{person.first_name}"), %("Hi \#{PersonLabel.new(person)}")))
@@ -933,6 +938,71 @@ describe "macro replay evidence reuse" do
       project.write("message", "B")
       direct = expect_build(project, "Hello world\n11\n0\nB\n7\n9\n", reused: false)
       direct.reason.should contain("message")
+    end
+  end
+end
+
+describe "#serve" do
+  it "keeps the first build's no-program report" do
+    with_project("first_decision") do |project|
+      first = expect_build(project, "Hello world\n11\n0\n", reused: false)
+      first.reason.should contain("no typed program")
+      first.program_runs.should be_nil
+    end
+  end
+
+  context "at the boundary with no generator replay" do
+    it "records a real zero on the first retype" do
+      with_project("no_replay") do |project|
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        kept = expect_build(project, "Hello world\n15\n0\n", reused: true)
+        kept.program_runs.should eq(0_u32)
+      end
+    end
+  end
+
+  context "just past the boundary after one conflicting replay" do
+    it "preserves the refusal and its count through the fresh build" do
+      with_project("reported_replay") do |project|
+        Dir.mkdir_p(File.join(project.directory, "tools"))
+        project.write("tools/emit.cr", "puts 7\n")
+        project.write("main.cr", MAIN + %(puts {{ run("./tools/emit") }}\n))
+        expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+        project.write("tools/emit.cr", "puts 8\n")
+        refused = expect_build(project, "Hello world\n11\n0\n8\n", reused: false)
+        refused.reason.should contain("whose output changed")
+        refused.program_runs.should eq(1_u32)
+        refused.reused?.should be_false
+      end
+    end
+  end
+end
+
+describe "server observations after replay" do
+  it "retains the original environment through the next server generation" do
+    with_project("replay-environment") do |project|
+      Dir.mkdir_p(File.join(project.directory, "tools"))
+      project.write("tools/number.cr", "puts 7\n")
+      project.write("main.cr", MAIN + %(puts {{ env("REPLAY_LABEL") }}\nputs {{ run("./tools/number") }}\n))
+      with_env("REPLAY_LABEL": "A") do
+        expect_build(project, "Hello world\n11\n0\nA\n7\n", reused: false)
+        project.write("tools/number.cr", "puts 7 # unchanged result\n")
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        replay = expect_build(project, "Hello world\n15\n0\nA\n7\n", reused: true)
+        replay.program_runs.should eq(1_u32)
+        project.write("helper.cr", HELPER)
+        kept = expect_build(project, "Hello world\n11\n0\nA\n7\n", reused: true)
+        kept.program_runs.should eq(0_u32)
+      end
+      project.stop_servers
+      project.list_of_server_pids.clear
+      env = {"REPLAY_LABEL" => "B", "CRYSTAL_CACHE_DIR" => File.join(project.directory, "cache")}
+      build = capture_result_within([crystal, "build", "--incremental", "--stats", "main.cr", "-o", "app"],
+        env: env, chdir: project.directory)
+      build.should be_success
+      build.output.should_not contain("No source changes detected")
+      Process.capture(File.join(project.directory, "app")).should eq("Hello world\n11\n0\nB\n7\n")
     end
   end
 end

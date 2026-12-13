@@ -481,7 +481,7 @@ describe Crystal::MacroProgramInputs do
     it "checks a saved Boolean against the current file" do
       with_tempfile("present") do |path|
         File.write(path, "")
-        Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, nil, {path => true}).should be_nil
+        Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, [] of Crystal::Program::GlobRequire, {} of String => String?, {path => true}).should be_nil
       end
     end
 
@@ -489,7 +489,7 @@ describe Crystal::MacroProgramInputs do
       it "accepts continued absence" do
         with_tempfile("optional") do |path|
           reads = {path => nil} of String => String?
-          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, reads, nil).should be_nil
+          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, [] of Crystal::Program::GlobRequire, reads, {} of String => Bool).should be_nil
         end
       end
     end
@@ -499,7 +499,7 @@ describe Crystal::MacroProgramInputs do
         with_tempfile("appeared") do |path|
           reads = {path => nil} of String => String?
           File.write(path, "")
-          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, nil, reads, nil).should_not be_nil
+          Crystal::MacroProgramInputs.reason_files_changed(Crystal::Program.new, [] of Crystal::Program::GlobRequire, reads, {} of String => Bool).should_not be_nil
         end
       end
     end
@@ -713,6 +713,17 @@ describe Crystal::MacroProgramInputs do
         inputs.clear
         inputs.run_count.should eq(0_u32)
         inputs.reason_incomplete.should be_nil
+      end
+    end
+
+    it "requires the directory tree even when an adjacent file recorded its parent" do
+      with_inputs("argument_tree") do |directory, inputs|
+        tool = inputs.inputs_by_program.keys.first
+        inputs.observe_run(tool, ["other"], directory, [compiled_source(tool)], inputs.inputs_by_program[tool])
+        inputs.flat_listing_by_folder.has_key?(directory).should be_true
+        inputs.reason_incomplete.should be_nil
+        inputs.tree_listing_by_folder.delete(File.join(directory, "partials"))
+        inputs.reason_incomplete.should eq("missing argument directory")
       end
     end
 

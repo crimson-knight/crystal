@@ -327,7 +327,11 @@ class Crystal::Command
   # A retained program can re-read disk sources. Only this process has
   # the current stdin bytes, including when a disk file has the same name.
   private def reads_stdin? : Bool
-    @original_options.any? { |option| option == "--stdin-filename" || option.starts_with?("--stdin-filename=") }
+    arguments = @original_options
+    if defaults = Command.crystal_opts
+      arguments = defaults + arguments
+    end
+    arguments.any? { |option| option == "--stdin-filename" || option.starts_with?("--stdin-filename=") }
   end
 
   private def build
@@ -1077,7 +1081,7 @@ class Crystal::Command
     Crystal.print_error(msg, @color)
   end
 
-  private def self.crystal_opts
+  protected def self.crystal_opts : Array(String)?
     ENV["CRYSTAL_OPTS"]?.try { |opts| Process.parse_arguments(opts) }
   rescue ex
     raise Error.new("Failed to parse CRYSTAL_OPTS: #{ex.message}")

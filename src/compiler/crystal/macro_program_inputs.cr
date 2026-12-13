@@ -14,11 +14,13 @@ module Crystal
       @list_of_digests = [] of String
     end
 
+    # Records the original resolver tuple before the program retains its copy.
     def observe(query : Program::RecordedRequire) : Nil
       @count += 1_u32
       @list_of_digests << IncrementalCache.content_hash(query.to_json)
     end
 
+    # Compares both occurrence order and contents, including repeated lookups.
     def matches?(queries : Array(Program::RecordedRequire)) : Bool
       return false unless @count == queries.size && @count == @list_of_digests.size
       queries.each_with_index do |query, index|
@@ -56,17 +58,20 @@ module Crystal
       @commands = {} of String => String
     end
 
+    # Records one expansion before inserting into a shared value map.
     def observe(kind : Kind, key : String, value : String?) : Nil
       @count += 1_u32
       @list_of_events << Observation.new(kind, key, digest(kind, key, value))
     end
 
+    # Stores the digest of the value observed by the macro, preserving absence.
     def record_environment(key : String, value : String?) : Nil
       hash = value.try { |text| IncrementalCache.content_hash(text) }
       observe(Kind::Environment, key, hash)
       @environment[key] = hash
     end
 
+    # Records the output of each successful command invocation in order.
     def record_command(command : String, output : String) : Nil
       hash = IncrementalCache.content_hash(output)
       observe(Kind::Command, command, hash)
@@ -77,6 +82,7 @@ module Crystal
       IncrementalCache.content_hash({kind, key, value}.to_json)
     end
 
+    # Checks each witness against its value and rejects unobserved values.
     def reason_incomplete(reads : Hash(String, String?), checks : Hash(String, Bool)) : String?
       return "direct observation count differs" unless @list_of_events.size == @count
       keys = Set({Kind, String}).new
@@ -106,13 +112,19 @@ module Crystal
       nil
     end
 
+    # Compares observed environment values and, on reuse, every command result.
     def reason_changed(replay_commands : Bool) : String?
       @environment.each do |key, hash|
         current = Config.environment_value(key).try { |value| IncrementalCache.content_hash(value) }
         return "macro environment changed" unless current == hash
       end
       return nil unless replay_commands
-      @commands.each do |command, hash|
+      # Two invocations can originally agree and later diverge. Replay
+      # in acquisition order, even for the same command and output.
+      @list_of_events.each do |event|
+        next unless event.kind.command?
+        command = event.key
+        hash = @commands[command]? || return "missing macro command"
         output = `#{command}`
         return "macro command output changed" unless $?.success? && IncrementalCache.content_hash(output) == hash
       end
@@ -218,9 +230,9 @@ module Crystal
     end
 
     # Checks direct macro observations for both the main and host compilers.
-    def self.reason_files_changed(program : Program, glob_requires : Array(Program::GlobRequire)?,
-                                  macro_read_files : Hash(String, String?)?, macro_file_checks : Hash(String, Bool)?) : String?
-      glob_requires.try &.each do |glob_require|
+    def self.reason_files_changed(program : Program, glob_requires : Array(Program::GlobRequire),
+                                  macro_read_files : Hash(String, String?), macro_file_checks : Hash(String, Bool)) : String?
+      glob_requires.each do |glob_require|
         list_of_found_filenames = begin
           program.find_in_path(glob_require.filename, glob_require.relative_to)
         rescue CrystalPath::NotFoundError
@@ -231,7 +243,7 @@ module Crystal
         end
       end
 
-      if macro_read_files && !macro_read_files.empty?
+      unless macro_read_files.empty?
         hash_buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
         macro_read_files.each do |filename, expected_hash|
           if expected_hash.nil?
@@ -246,15 +258,13 @@ module Crystal
         end
       end
 
-      if macro_file_checks
-        macro_file_checks.each do |filename, existed|
-          exists = begin
-            File.exists?(filename)
-          rescue ex : IO::Error
-            return "macro file_exists? input #{filename} could not be checked: #{ex.message}"
-          end
-          return "macro file_exists? input #{filename} changed" unless exists == existed
+      macro_file_checks.each do |filename, existed|
+        exists = begin
+          File.exists?(filename)
+        rescue ex : IO::Error
+          return "macro file_exists? input #{filename} could not be checked: #{ex.message}"
         end
+        return "macro file_exists? input #{filename} changed" unless exists == existed
       end
 
       nil
@@ -293,18 +303,21 @@ module Crystal
       @working_directory = Dir.current
     end
 
-    # Forgets every observation, before the build server runs the programs
-    # again (`InferReuse::Retyper#run_programs_again`).
-    def clear : Nil
+    # A run replay replaces only the generator subtrees. Direct reads,
+    # selections and their acquisition witnesses still belong to the
+    # retained program and must survive into the next server generation.
+    def clear(*, preserve_compilation : Bool = false) : Nil
       LOCK.synchronize do
-        @macro_read_files.clear
-        @macro_file_checks.clear
-        @list_of_glob_requires.clear
-        @list_of_requires.clear
-        @list_of_generator_queries.clear
-        @lookup_evidence = LookupEvidence.new
-        @selection_evidence = LookupEvidence.new
-        @direct_evidence = DirectMacroEvidence.new
+        unless preserve_compilation
+          @macro_read_files.clear
+          @macro_file_checks.clear
+          @list_of_glob_requires.clear
+          @list_of_requires.clear
+          @list_of_generator_queries.clear
+          @lookup_evidence = LookupEvidence.new
+          @selection_evidence = LookupEvidence.new
+          @direct_evidence = DirectMacroEvidence.new
+        end
         @run_count = 0_u32
         @macro_program_runs.clear
         @list_of_execution_digests.clear
@@ -384,8 +397,14 @@ module Crystal
         run.list_of_arguments.each do |argument|
           next if argument.includes?('\0')
           path = argument.empty? ? @working_directory : MacroProgramInputs.input_path(argument, @working_directory)
-          covered = @tree_listing_by_folder.has_key?(path) || @flat_listing_by_folder.has_key?(File.dirname(path))
+          covered = if File.info?(path).try(&.directory?)
+                      @tree_listing_by_folder.has_key?(path)
+                    else
+                      @flat_listing_by_folder.has_key?(File.dirname(path))
+                    end
           return "missing argument directory" unless covered
+        rescue ex : File::Error
+          return "unknown argument directory" unless ex.os_error == Errno::ENAMETOOLONG
         end
       end
       @list_of_generator_queries.each do |query|
@@ -406,12 +425,14 @@ module Crystal
 
     # Returns the reason an observed input changed. Generators open files
     # from disk even when a caller supplies source text with the same name.
-    def reason_changed(n_threads : UInt32 = 1_u32, program : Program? = nil, *, replay_commands : Bool = true) : String?
+    def reason_changed(n_threads : UInt32 = 1_u32, program : Program? = nil, *, replay_commands : Bool = true, direct_checked : Bool = false) : String?
       if reason = reason_incomplete
         return reason
       end
-      if reason = @direct_evidence.reason_changed(replay_commands)
-        return reason
+      unless direct_checked
+        if reason = @direct_evidence.reason_changed(replay_commands)
+          return reason
+        end
       end
       # Validation runs after the workers have joined. A nested generator
       # has its own observations, so validation never holds the writer lock.
@@ -569,8 +590,7 @@ module Crystal
     end
 
     # The listing hash of *folder* and the regular files in it (in its whole
-    # tree when *recursive*), leaving out *list_of_excluded_paths* and
-    # version control folders, or `nil` when the folder cannot be read whole.
+    # tree when *recursive*), leaving out only *list_of_excluded_paths*, or `nil` when the folder cannot be read whole.
     # A missing folder has a listing of its own, so creating it, or a file in
     # it, changes the listing. The listing names every entry with its kind
     # (and a symbolic link with its target), so a file added, removed,
@@ -627,7 +647,7 @@ module Crystal
             return
           elsif entry_info.directory?
             @list_of_entries << "folder #{relative_path}"
-            if @recursive && !InferReuse::ChangedFiles::SKIPPED_FOLDER_NAMES.includes?(name)
+            if @recursive
               run(path, relative_path)
             end
           elsif entry_info.file?

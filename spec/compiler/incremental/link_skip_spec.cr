@@ -333,6 +333,7 @@ describe "Compiler with --incremental: skipping the linker" do
 
   it "locks one output path at a time" do
     with_tempfile("link_skip_output_lock") do |directory|
+      Dir.mkdir_p(directory)
       executable = File.expand_path(File.join(directory, "program"))
 
       Crystal::LinkRecord.with_output_lock(executable) do
@@ -655,3 +656,27 @@ describe ".destination" do
     end
   {% end %}
 end
+
+{% if flag?(:unix) %}
+  describe "output link count" do
+    it "accepts one link, refuses two, and links again after the alias is removed" do
+      with_tempfile("hard_link_transition") do |directory|
+        helper, program = write_program(directory)
+        path = File.expand_path(File.join(directory, "app"))
+        other = File.join(directory, "other")
+        build_incrementally(program, path)
+        Process.capture(path).should eq("111\n")
+        File.link(path, other)
+        File.write(helper, HELPER_SOURCE.sub("110", "221"))
+        expect_raises(Crystal::CompilerError, "ambiguous output destination: #{path}") do
+          build_incrementally(program, path)
+        end
+        Process.capture(path).should eq("111\n")
+        Process.capture(other).should eq("111\n")
+        File.delete(other)
+        build_incrementally(program, path).link_skipped?.should be_false
+        Process.capture(path).should eq("222\n")
+      end
+    end
+  end
+{% end %}

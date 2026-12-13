@@ -208,3 +208,52 @@ end
     end
   end
 {% end %}
+
+describe "#top_level_semantic" do
+  it "starts each tooling invocation with its own ordered roots and releases its links" do
+    with_tempfile("top_level_tools") do |directory|
+      Dir.mkdir_p(directory)
+      tool = File.join(directory, "emit.cr")
+      File.write(tool, %(print "GENERATED = 1"\n))
+      compiler = Crystal::Compiler.new
+      compiler.incremental = true
+      {"first.cr", "second.cr"}.each do |filename|
+        path = File.join(directory, filename)
+        source = Crystal::Compiler::Source.new(path, %({{ run("./emit") }}\n))
+        result = compiler.top_level_semantic(source)
+        compiler.@list_of_source_roots.should eq([path])
+        compiler.@list_of_root_hashes.should eq([Crystal::IncrementalCache.content_hash(source.code)])
+        run = result.program.compiled_macros_cache[tool]
+        File.exists?(run.execution_filename).should be_false
+        result.program.tempfiles.should be_empty
+      end
+    end
+  end
+
+  context "at the boundary with an empty source" do
+    it "keeps only the empty root digest" do
+      compiler = Crystal::Compiler.new
+      compiler.incremental = true
+      compiler.top_level_semantic(Crystal::Compiler::Source.new("empty.cr", ""))
+      compiler.@list_of_root_hashes.should eq([Crystal::IncrementalCache.content_hash("")])
+    end
+  end
+
+  context "just past the boundary with a failed generator" do
+    it "releases the failing invocation and recovers on the next call" do
+      with_tempfile("failed_top_level") do |directory|
+        Dir.mkdir_p(directory)
+        tool = File.join(directory, "emit.cr")
+        File.write(tool, "exit 1\n")
+        compiler = Crystal::Compiler.new
+        compiler.incremental = true
+        source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), %({{ run("./emit") }}\n))
+        expect_raises(Crystal::CodeError, /error executing/) { compiler.top_level_semantic(source) }
+        slot = Crystal::CacheDir.instance.directory_for(tool)
+        Dir.glob(File.join(slot, "macro_run-pin-*")).should be_empty
+        compiler.top_level_semantic(Crystal::Compiler::Source.new("next.cr", ""))
+        compiler.@list_of_source_roots.should eq(["next.cr"])
+      end
+    end
+  end
+end

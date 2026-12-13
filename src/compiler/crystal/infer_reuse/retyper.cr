@@ -208,14 +208,11 @@ module Crystal::InferReuse
         current = File.exists?(filename) ? File.read(filename) : nil
         raise Refusal.new("a macro read #{filename}, which changed") unless current == content
       end
-      record.output_by_command.each do |command, output|
-        current = begin
-          text = `#{command}`
-          $?.success? ? text : nil
-        rescue
-          nil
-        end
-        raise Refusal.new("a macro ran `#{command}`, whose output changed") unless current == output
+      unless inputs.direct_evidence.commands.keys.to_set == record.output_by_command.keys.to_set
+        raise Refusal.new("incomplete command observations")
+      end
+      if reason = inputs.direct_evidence.reason_changed(true)
+        raise Refusal.new(reason)
       end
       if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again)
         @program_run_reason = reason
@@ -225,7 +222,7 @@ module Crystal::InferReuse
         unless refreshed.macro_program_runs.tally == expected_runs.tally
           raise Refusal.new("incomplete macro replay")
         end
-        if reason = refreshed.reason_changed(@kept.compiler.n_threads.to_u32, program)
+        if reason = refreshed.reason_changed(@kept.compiler.n_threads.to_u32, program, replay_commands: false, direct_checked: true)
           raise Refusal.new(reason)
         end
         @program_run_seconds = (Time.instant - started).total_seconds
@@ -287,7 +284,7 @@ module Crystal::InferReuse
 
       inputs = program.macro_program_inputs
       return "the kept build recorded no inputs of its macro programs" unless inputs
-      inputs.reason_changed(@kept.compiler.n_threads.to_u32, program)
+      inputs.reason_changed(@kept.compiler.n_threads.to_u32, program, direct_checked: true)
     end
 
     # How many programs a macro ran at once while the build is checked, at
@@ -305,7 +302,7 @@ module Crystal::InferReuse
       program.compiled_macros_cache.clear
       # The runs observe their inputs again, as they read them now.
       previous = program.macro_program_inputs || raise Refusal.new("missing macro input tree")
-      program.macro_program_inputs = MacroProgramInputs.new(previous.list_of_excluded_paths.dup)
+      previous.clear(preserve_compilation: true)
       compiled_filenames = Set(String).new
       list_of_other_runs = [] of SourceRecord::ProgramRun
       list_of_runs.each do |run|
@@ -439,6 +436,25 @@ module Crystal::InferReuse
       end
       @list_of_grown_requires.each do |(index, result)|
         @kept.record.list_of_requires[index] = result
+        # SourceRecord also contains generator selections, so its index
+        # is not an index into the program's ordinary require vector.
+        program.recorded_requires.each_with_index do |query, position|
+          next unless query.filename == result.filename && query.relative_to == result.relative_to
+          updated = query.copy_with(list_of_found_filenames: result.list_of_found_files.dup)
+          program.lookup_evidence.list_of_digests[position] = IncrementalCache.content_hash(updated.to_json)
+          program.recorded_requires[position] = updated
+          if inputs = program.macro_program_inputs
+            inputs.list_of_requires[position] = updated
+          end
+        end
+        program.list_of_glob_requires.each_with_index do |glob, position|
+          next unless glob.filename == result.filename && glob.relative_to == result.relative_to
+          updated_glob = glob.copy_with(list_of_found_filenames: result.list_of_found_files.dup)
+          program.list_of_glob_requires[position] = updated_glob
+          if inputs = program.macro_program_inputs
+            inputs.list_of_glob_requires[position] = updated_glob
+          end
+        end
       end
     end
 

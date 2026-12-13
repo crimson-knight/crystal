@@ -906,17 +906,7 @@ module Crystal
       program = new_program(source)
       yield program
 
-      # Reset incremental state from previous compilation (watch mode)
-      @compilation_skipped = false
-      @link_skipped = false
-      # A filename-keyed map cannot certify distinct occurrences of a root.
-      # Retain each occurrence's own digest, including input supplied on stdin.
-      @list_of_source_roots = [] of String
-      @list_of_root_hashes = [] of String
-      @parsed_source_digests.clear
-      @macro_read_files.clear
-      @macro_file_checks.clear
-      @direct_evidence = DirectMacroEvidence.new
+      reset_source_observations
       if @incremental || @records_source_digests || program.infer_reuse_record
         program.macro_program_inputs = MacroProgramInputs.new(macro_input_excluded_paths(output_filename))
       end
@@ -1061,6 +1051,22 @@ module Crystal
       @current_cached_data = nil
     end
 
+    # Both the build and tooling entry points can share one compiler over
+    # many invocations. Start each parse with an independent input record.
+    private def reset_source_observations : Nil
+      # Reset incremental state from previous compilation (watch mode)
+      @compilation_skipped = false
+      @link_skipped = false
+      # A filename-keyed map cannot certify distinct occurrences of a root.
+      # Retain each occurrence's own digest, including input supplied on stdin.
+      @list_of_source_roots = [] of String
+      @list_of_root_hashes = [] of String
+      @parsed_source_digests.clear
+      @macro_read_files.clear
+      @macro_file_checks.clear
+      @direct_evidence = DirectMacroEvidence.new
+    end
+
     # Runs the semantic pass on the given source, without generating an
     # executable nor analyzing methods. The returned `Program` in the result will
     # contain all types and methods. This can be useful to generate
@@ -1072,6 +1078,7 @@ module Crystal
     # Raises `InvalidByteSequenceError` if the source code is not
     # valid UTF-8.
     def top_level_semantic(source : Source | Array(Source)) : Result
+      reset_source_observations
       source = [source] unless source.is_a?(Array)
       program = new_program(source)
       node = parse program, source
@@ -1081,6 +1088,8 @@ module Crystal
       print_macro_run_stats(snapshot_macro_run_stats(program))
 
       Result.new program, node
+    ensure
+      program.try &.cleanup_files
     end
 
     # Set maximum level of optimization.

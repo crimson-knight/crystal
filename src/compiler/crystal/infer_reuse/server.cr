@@ -203,7 +203,6 @@ module Crystal::InferReuse
       request.env.each { |name, value| ENV[name] = value }
       ENV["CRYSTAL_WORKERS"] = "1"
 
-      reason = "the server holds no typed program yet"
       if kept
         heap_bytes_before = GC.stats.heap_size
         collection_number_before = GCTuning.collection_number
@@ -219,17 +218,19 @@ module Crystal::InferReuse
           end
           return {kept, status_writer}
         end
-        reason = decision.reason
+        # Retyper already published its refusal with the observed replay
+        # count. Only the initial child has no retype result to report.
+      else
+        Report.new(false, "the server holds no typed program yet").write
       end
 
-      run_fresh_build(request, status_writer, reason)
+      run_fresh_build(request, status_writer)
     end
 
     # Replaces the build child with a compiler that types the whole program,
     # handing it the listening socket and the status pipe so that it can
     # become the server when its build succeeds.
-    private def run_fresh_build(request : BuildRequest, status_writer : IO::FileDescriptor, reason : String) : NoReturn
-      Report.new(false, reason).write
+    private def run_fresh_build(request : BuildRequest, status_writer : IO::FileDescriptor) : NoReturn
       @listener.close_on_exec = false
       status_writer.close_on_exec = false
       env = request.env.dup
