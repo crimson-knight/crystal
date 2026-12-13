@@ -5,17 +5,28 @@ require "../../../src/compiler/crystal/frontend/ast_depth"
 require "../../../src/compiler/crystal/frontend/frontend_reactor"
 
 describe Crystal::Program::InProcessMacroStatus do
-  describe "#exit_code" do
-    it "accepts only the two in-process helper outcomes" do
+  describe ".new" do
+    it "encodes helper success in one byte" do
       ok = Crystal::Program::InProcessMacroStatus.new(0_u8)
       ok.exit_code.should be_a(UInt8)
       ok.success?.should be_true
       ok.to_s.should eq("0")
-      failure = Crystal::Program::InProcessMacroStatus.new(1_u8)
-      failure.success?.should be_false
-      failure.to_s.should eq("1")
-      expect_raises(ArgumentError, "invalid helper exit code 2") do
-        Crystal::Program::InProcessMacroStatus.new(2_u8)
+    end
+
+    context "at the boundary of the two helper outcomes" do
+      it "reports code one as failure" do
+        failure = Crystal::Program::InProcessMacroStatus.new(1_u8)
+        failure.exit_code.should eq(1_u8)
+        failure.success?.should be_false
+        failure.to_s.should eq("1")
+      end
+    end
+
+    context "just past the boundary of the two helper outcomes" do
+      it "rejects a reactor refusal as a helper status" do
+        expect_raises(ArgumentError, "invalid helper exit code 2") do
+          Crystal::Program::InProcessMacroStatus.new(2_u8)
+        end
       end
     end
   end
@@ -283,6 +294,59 @@ private def check_shard_version(manifest : String) : Crystal::FrontendCheckRespo
 end
 
 describe Crystal::MacroInterpreter do
+  describe "#interpret_run" do
+    it "records the original relative helper lookup alongside its resolved path" do
+      with_tempfile("caller.cr", "helper.cr") do |entry, helper|
+        File.write(helper, "puts 42\n")
+        File.write(entry, %({{ run("./helper") }}\n))
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        result = session.check(request)
+        result.ok?.should(be_true, result.list_of_diagnostics.to_s)
+        kept = session.@kept_state || fail "expected a typed program"
+        lookup = kept.source_record.list_of_requires.find { |item| item.filename == "./helper" }
+        fail "missing helper lookup" unless lookup
+        lookup.relative_to.should eq(entry)
+        lookup.list_of_found_files.should eq([helper])
+        session.check(request).mode.should eq("unchanged")
+        File.delete(helper)
+        refused = session.check(request)
+        refused.refused?.should be_true
+        refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+      end
+    end
+
+    context "at the boundary of directory fallback" do
+      it "invalidates a nested helper when its preferred sibling appears" do
+        with_tempfile("caller.cr", "helper", "helper.cr") do |entry, dir, preferred|
+          Dir.mkdir_p(dir)
+          File.write(File.join(dir, "helper.cr"), "puts 1\n")
+          File.write(entry, %({{ run("./helper") }}\n))
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          File.write(preferred, "puts 2\n")
+          refused = session.check(request)
+          refused.refused?.should be_true
+          refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+        end
+      end
+    end
+
+    context "just past the boundary of a resolvable helper" do
+      it "reports the missing helper at its call site" do
+        with_tempfile("caller.cr") do |entry|
+          response = check_frontend_snippet(entry, %({{ run("./absent") }}\n))
+          response.ok?.should be_false
+          response.list_of_diagnostics.last.file.should eq(entry)
+          response.list_of_diagnostics.last.message.should contain("error executing macro 'run'")
+          response.list_of_diagnostics.last.message.should contain("./absent")
+        end
+      end
+    end
+  end
+
   describe "#interpret_system" do
     it "reads a quoted path through the in-process shards helper" do
       check_shard_version("version: 2.1.0 # release\n").ok?.should be_true
