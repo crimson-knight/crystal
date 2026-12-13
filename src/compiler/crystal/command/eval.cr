@@ -32,7 +32,7 @@ class Crystal::Command
 
     output_filename = reserve_temp_executable "eval"
 
-    compiler.compile sources, output_filename
+    compiler.build sources, output_filename
     execute output_filename, program_args
   end
 end
