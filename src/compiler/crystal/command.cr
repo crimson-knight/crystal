@@ -859,11 +859,14 @@ class Crystal::Command
 
     abort! "maximum number of threads cannot be lower than 1", :USAGE_ERROR if compiler.n_threads < 1
     abort! "number of release units cannot be lower than 1", :USAGE_ERROR if compiler.release_units < 1
+    if command != "build" && (compiler.std_units? || compiler.std_pin)
+      abort! "standard library unit options require the build command", :USAGE_ERROR
+    end
     if compiler.std_pin && !compiler.std_import
       abort! "--prebuilt-std-sha256 requires --prebuilt-std", :USAGE_ERROR
     end
     if compiler.std_units?
-      unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !no_codegen
+      unless compiler.release? && compiler.release_partitions? && compiler.release_units >= 4 && !compiler.incremental? && !compiler.no_cache? && !compiler.no_codegen?
         abort! "--std-units requires a cacheable, non-incremental --release build with at least four partitions", :USAGE_ERROR
       end
       if compiler.std_export && compiler.std_import

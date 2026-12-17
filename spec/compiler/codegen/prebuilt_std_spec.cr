@@ -189,6 +189,20 @@ end
 
 describe Crystal::PrebuiltStd::Plan do
   describe "#export" do
+    it "omits an empty native slot and refuses the last unit when it loses its exports" do
+      with_tempfile("std-mixed", "std-dead") do |mixed, dead|
+        errors = IO::Memory.new
+        empty = std_unit.copy_with(label: "sha1", exports: [] of String)
+        StdBundle::Plan.new(mixed, std_key).export([std_unit, empty], errors)
+        verify_std(File.read(File.join(mixed, "manifest.json"))).should eq(std_manifest)
+        errors.to_s.should contain("prebuilt std: sha1 has no live exports, omitting")
+        expect_raises(StdBundle::Refusal, "no eligible std units") do
+          StdBundle::Plan.new(dead, std_key).export([empty], errors)
+        end
+        Dir.exists?(dead).should be_false
+      end
+    end
+
     it "round trips a unit through disk and the object stage and preserves the published directory" do
       with_tempfile("std-publish") do |directory|
         errors = IO::Memory.new
@@ -429,6 +443,40 @@ end
 
 describe Crystal::PrebuiltStd::Plan do
   describe "#load" do
+    it "explains a partial bundle and revokes the omitted unit's warm record" do
+      with_tempfile("std-partial", "partial.o", "partial.partition") do |directory, object, path|
+        errors = IO::Memory.new
+        StdBundle::Plan.new(directory, std_key).export([std_unit], errors)
+        plan = StdBundle::Plan.new(nil, std_key)
+        plan.list_of_labels << "utf8" << "sha1"
+        plan.list_of_units << std_unit.copy_with(label: "sha1")
+        plan.seed("sha1", std_unit.bitcode_hash, object, path, errors).should_not be_nil
+        File.exists?(path).should be_true
+        held = plan.list_of_units
+        plan.load(directory, Crystal::Digest::SHA256.hexdigest(std_manifest.to_json), std_key, errors)
+        held.should eq([std_unit])
+        plan.seed("sha1", std_unit.bitcode_hash, object, path, errors).should be_nil
+        File.exists?(path).should be_false
+        plan.seed("utf8", std_unit.bitcode_hash, object, path, errors).should eq(std_unit)
+        errors.to_s.should contain("prebuilt std: sha1 absent from package, rebuilding")
+      end
+    end
+
+    it "rejects a legacy empty implementation and preserves the other unit" do
+      with_tempfile("std-empty") do |directory|
+        empty = std_unit.copy_with(label: "sha1", exports: [] of String)
+        raw = std_manifest.copy_with(list_of_units: [std_unit, empty]).to_json
+        Dir.mkdir(directory)
+        File.write(File.join(directory, "manifest.json"), raw)
+        plan = StdBundle::Plan.new(nil, std_key)
+        plan.list_of_labels << "utf8" << "sha1"
+        errors = IO::Memory.new
+        plan.load(directory, Crystal::Digest::SHA256.hexdigest(raw), std_key, errors)
+        plan.list_of_units.should eq([std_unit])
+        errors.to_s.should contain("prebuilt std: sha1 has no live exports, rebuilding")
+      end
+    end
+
     it "drops prior entries on the first failed verification and recovers without duplicates" do
       with_tempfile("std-reload") do |directory|
         errors = IO::Memory.new
@@ -579,6 +627,70 @@ describe Crystal::PrebuiltStd::Plan do
 end
 
 {% skip_file unless flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+
+describe Crystal::Compiler do
+  describe "#compile" do
+    context "at the boundary" do
+      it "starts the first split program without a prior selection" do
+        with_tempfile("std-first.cr") do |filename|
+          compiler = Crystal::Compiler.new
+          compiler.std_units = true
+          compiler.no_codegen = true
+          compiler.compile_configure_program(Crystal::Compiler::Source.new(filename, "1"), filename) do |program|
+            program.std_dependencies.should_not be_nil
+            compiler.std_plan.should be_nil
+          end
+          compiler.std_plan.should be_nil
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "clears a prior import even if the next compilation stops after typing" do
+        with_tempfile("std-typed.cr") do |filename|
+          compiler = Crystal::Compiler.new
+          imported = StdBundle::Plan.new(nil, std_key)
+          imported.list_of_units << std_unit
+          compiler.std_plan = imported
+          compiler.no_codegen = true
+          compiler.compile(Crystal::Compiler::Source.new(filename, "1"), filename)
+          compiler.std_plan.should be_nil
+          imported.list_of_units.should eq([std_unit])
+        end
+      end
+    end
+
+    it "withdraws a prior publisher before an ordinary program is analyzed" do
+      with_tempfile("std-exit") do |directory|
+        Dir.mkdir(directory)
+        source = Crystal::Compiler::Source.new(File.join(directory, "app.cr"), "puts 1")
+        File.write(source.filename, "puts 1")
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.release_units = 4
+        compiler.release_partition_workers = 2
+        compiler.n_threads = 2
+        compiler.std_units = true
+        compiler.compile(source, File.join(directory, "split"))
+        # Embedded spec binaries may lack a full build commit. Use a pinned
+        # publisher to reproduce the state left by a successful export.
+        bundle = File.join(directory, "bundle")
+        publisher = StdBundle::Plan.new(bundle, std_key)
+        publisher.list_of_labels << "utf8"
+        publisher.export([std_unit], IO::Memory.new)
+        compiler.std_plan = publisher
+        compiler.std_units = false
+        compiler.std_plan.should eq(publisher)
+        compiler.compile_configure_program(source, File.join(directory, "ordinary")) do |program|
+          program.std_dependencies.should be_nil
+          compiler.std_plan.should be_nil
+        end
+        compiler.std_plan.should be_nil
+        File.read(File.join(bundle, "manifest.json")).should eq(std_manifest.to_json)
+      end
+    end
+  end
+end
 
 private def std_generated_labels(label : String, source : String) : Array(String)
   with_tempfile(label) do |directory|

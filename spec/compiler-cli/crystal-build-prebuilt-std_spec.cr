@@ -18,7 +18,7 @@ private def std_build(root : String, label : String, source : String, options : 
   cache = label == "publisher" ? "#{directory}-cache" : File.join(root, label, "cache")
   Dir.mkdir_p(directory)
   File.write(File.join(directory, "app.cr"), source)
-  capture_result_within([crystal, "build", "app.cr", "--release", "--release-units", units.to_s,
+  capture_result_within([crystal, "build", "app.cr", "--release", "-Dberyl_portable_hashes", "--release-units", units.to_s,
                          "--threads", "2", "--release-partition-workers", "2", "--stats", "--no-color", "-o", "program"] + options,
     chdir: directory, env: {"CRYSTAL_CACHE_DIR" => cache,
                             "CRYSTAL_PATH"      => "lib:#{File.expand_path("../../src", __DIR__)}"})
@@ -57,6 +57,10 @@ describe "crystal build --prebuilt-std" do
       objects = std_objects(root, "cached")
       objects.size.should eq(4)
       objects.should eq(std_objects(root, "clean"))
+      digest_object = Dir.glob(File.join(root, "cached", "cache", "*-app.cr", "*.p3of4.o")).first
+      bytes = File.read(digest_object)
+      bytes.includes?("compress_with_portable_code").should be_true
+      File.read(File.join(bundle, "manifest.json")).should contain(Crystal::Digest::SHA256.hexdigest(bytes))
       expect_std_program(root, "cached")
 
       changed = program + "module Crystal::Mica::Core::UTF8\nend\n"
@@ -126,6 +130,29 @@ describe "crystal build --prebuilt-std" do
         rebuilt.error.should_not contain("prebuilt std: kept")
         expect_std_program(root, label)
       end
+    end
+  end
+
+  it "refuses publication when code generation is disabled" do
+    with_tempfile("std-check-only") do |root|
+      bundle = File.join(root, "bundle")
+      check = std_build(root, "publisher", STD_DONOR, ["--no-codegen", "--export-prebuilt-std", bundle])
+      check.status.success?.should be_false
+      check.error.should contain("--std-units requires a cacheable, non-incremental --release build with at least four partitions")
+      File.exists?(bundle).should be_false
+    end
+  end
+
+  it "reserves the package switches for build, which captures the environment" do
+    with_tempfile("std-build-only") do |root|
+      Dir.mkdir(root)
+      File.write(File.join(root, "app.cr"), "puts 1")
+      bundle = File.join(root, "bundle")
+      invocation = capture_result_within([crystal, "run", "app.cr", "--release", "--export-prebuilt-std", bundle],
+        chdir: root, env: {"CRYSTAL_CACHE_DIR" => File.join(root, "cache")})
+      invocation.status.success?.should be_false
+      invocation.error.should contain("standard library unit options require the build command")
+      File.exists?(bundle).should be_false
     end
   end
 

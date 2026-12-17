@@ -118,11 +118,18 @@ module Crystal
         @list_of_units.clear
         path = File.join(directory, "manifest.json")
         manifest = Manifest.verify(PrebuiltStd.read_file(path), pin, expected)
+        @list_of_labels.each do |label|
+          unless manifest.list_of_units.any? { |unit| unit.label == label }
+            errors.puts "prebuilt std: #{label} absent from package, rebuilding"
+          end
+        end
         manifest.list_of_units.each do |unit|
-          if @list_of_labels.includes?(unit.label)
-            @list_of_units << unit
-          else
+          if !@list_of_labels.includes?(unit.label)
             errors.puts "prebuilt std: #{unit.label} missing or ineligible, rebuilding"
+          elsif unit.exports.empty?
+            errors.puts "prebuilt std: #{unit.label} has no live exports, rebuilding"
+          else
+            @list_of_units << unit
           end
         end
       rescue ex : Refusal | IO::Error
@@ -155,13 +162,19 @@ module Crystal
       def export(list_of_entries : Array(Unit), errors : IO) : Nil
         return unless directory = @export_directory
         return unless expected = @key
-        raise Refusal.new("no eligible std units") if list_of_entries.empty?
-        raw = Manifest.new(FORMAT, expected, list_of_entries).to_json
+        # Hardware dispatch can leave a valid object header but no live
+        # implementation. Only a slot called by another partition is useful.
+        list_of_live_units = list_of_entries.reject do |unit|
+          errors.puts "prebuilt std: #{unit.label} has no live exports, omitting" if unit.exports.empty?
+          unit.exports.empty?
+        end
+        raise Refusal.new("no eligible std units") if list_of_live_units.empty?
+        raw = Manifest.new(FORMAT, expected, list_of_live_units).to_json
         pin = Digest::SHA256.hexdigest(raw)
         Manifest.verify(raw, pin, expected)
         Dir.mkdir(directory, 0o700)
         File.write(File.join(directory, "manifest.json"), raw)
-        errors.puts "prebuilt std: exported #{list_of_entries.size} units, manifest SHA256 #{pin}"
+        errors.puts "prebuilt std: exported #{list_of_live_units.size} units, manifest SHA256 #{pin}"
       end
     end
 

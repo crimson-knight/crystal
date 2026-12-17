@@ -1057,6 +1057,9 @@ module Crystal
     end
 
     private def new_program(sources)
+      # A compiler instance may switch between publishing, importing and
+      # ordinary compilation. The object-stage worker restores its own plan.
+      @std_plan = nil
       @parse_cache.reset_stats if @incremental
 
       @program = program = Program.new
