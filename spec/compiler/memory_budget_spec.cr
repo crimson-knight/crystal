@@ -1465,3 +1465,78 @@ end
     end
   end
 {% end %}
+
+{% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+  class Crystal::Compiler::CompilationUnit
+    def check_blocked_spill(mod : LLVM::Module, path : String) : Nil
+      partition = ReleasePartition.new(1, object_names[1], partition_record_name(1))
+      begin
+        partition.load(mod.write_bitcode_to_memory_buffer, hashes: false)
+        partition.spec_resident?.should be_true
+        message = "Could not write release partition spill bitcode '#{path}'"
+        expect_raises(Crystal::CompilerError, message) { partition.spill_to_file }.message.should eq(message)
+        partition.spec_resident?.should be_true
+        partition.index.should eq(1)
+      ensure
+        partition.dispose
+      end
+      partition.spec_released?.should be_true
+    end
+  end
+
+  private def with_blocked_bitcode_path(path : String, &) : Nil
+    Dir.mkdir(path)
+    Dir.exists?(path).should be_true
+    yield
+    Dir.exists?(path).should be_true
+    Dir.delete(path)
+    File.write(path, "removable again")
+    Crystal::Compiler::ReleasePartitionScratch.delete_all
+    File.exists?(path).should be_false
+  ensure
+    Dir.delete(path) if Dir.exists?(path)
+    Crystal::Compiler::ReleasePartitionScratch.delete(path)
+  end
+
+  describe Crystal::Compiler::CompilationUnit do
+    describe "single-file bitcode cleanup" do
+      it "keeps the failed raw write diagnostic when the path cannot be removed" do
+        with_partition_waves do |_, mod, directory|
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.memory_budget = Crystal::MemoryBudget.new(1_i64)
+          unit = Crystal::Compiler::CompilationUnit.new(compiler, "", mod, directory, true, 2)
+          path = File.join(directory, "_main.o3.#{Process.pid}.handoff.bc")
+          with_blocked_bitcode_path(path) do
+            message = "Could not write release handoff bitcode '#{path}'"
+            expect_raises(Crystal::CompilerError, message) do
+              unit.compile_release_partitions { fail "expected write failure" }
+            end.message.should eq(message)
+          end
+        end
+      end
+
+      it "keeps the original LLVM read error when the raw path cannot be removed" do
+        with_partition_waves do |unit, _, directory|
+          path = File.join(directory, "failed.handoff.bc")
+          with_blocked_bitcode_path(path) do
+            original = expect_raises(RuntimeError) { LLVM::MemoryBuffer.from_file(path) }
+            expect_raises(RuntimeError) do
+              unit.compile_release_partitions(scratch_job(path, [] of String)) { fail "expected read failure" }
+            end.message.should eq(original.message)
+          end
+        end
+      end
+
+      it "keeps the failed spill write diagnostic and releases its context after failure" do
+        with_partition_waves do |unit, mod, _|
+          path = "#{unit.object_names[1]}.#{Process.pid}.spill.bc"
+          with_blocked_bitcode_path(path) do
+            unit.check_blocked_spill(mod, path)
+            Dir.exists?(path).should be_true
+          end
+        end
+      end
+    end
+  end
+{% end %}

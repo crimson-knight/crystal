@@ -4515,22 +4515,27 @@ module Crystal
       private def load_handed_off_unoptimized_module(raw_filename : String) : LLVM::Module
         ReleasePartitionScratch.track(raw_filename)
         raw_context = LLVM::Context.new
-        raw_buffer = begin
-          LLVM::MemoryBuffer.from_file(raw_filename)
+        # Always dispose the input buffer. A failed read or parse remains
+        # the primary error even when the path also resists deletion.
+        mod = begin
+          raw_buffer = LLVM::MemoryBuffer.from_file(raw_filename)
+          begin
+            LLVM::Module.parse(raw_buffer, raw_context)
+          ensure
+            raw_buffer.dispose
+          end
         rescue ex
           raw_context.dispose
-          ReleasePartitionScratch.delete(raw_filename)
+          ReleasePartitionScratch.remove_files([raw_filename])
           raise ex
         end
         begin
-          LLVM::Module.parse(raw_buffer, raw_context)
-        rescue ex
+          ReleasePartitionScratch.delete(raw_filename)
+        rescue ex : File::Error
           raw_context.dispose
           raise ex
-        ensure
-          raw_buffer.dispose
-          ReleasePartitionScratch.delete(raw_filename)
         end
+        mod
       end
 
       # Simplifies and splits the reloaded module in the replacement image
@@ -4582,7 +4587,7 @@ module Crystal
             unoptimized_bitcode_filename: raw_filename,
           )
         rescue ex
-          ReleasePartitionScratch.delete(raw_filename)
+          ReleasePartitionScratch.remove_files([raw_filename])
           raise ex
         end
       end
@@ -4984,9 +4989,13 @@ module Crystal
           @list_of_recorded_promotion_names ||= mod.list_of_recorded_promotion_names
           filename = "#{@object_name}.#{Process.pid}.spill.bc"
           ReleasePartitionScratch.track(filename)
-          unless mod.write_bitcode_to_file(filename) == 0
-            ReleasePartitionScratch.delete(filename)
-            raise CompilerError.new("Could not write release partition spill bitcode '#{filename}'")
+          begin
+            unless mod.write_bitcode_to_file(filename) == 0
+              raise CompilerError.new("Could not write release partition spill bitcode '#{filename}'")
+            end
+          rescue ex
+            ReleasePartitionScratch.remove_files([filename])
+            raise ex
           end
           @spilled_bitcode_filename = filename
           dispose
