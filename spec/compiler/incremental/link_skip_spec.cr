@@ -431,6 +431,15 @@ describe "Compiler with --incremental: skipping the linker" do
   {% end %}
 end
 
+private def with_reserved_executable(directory : String, & : Crystal::TempExecutable::Reservation ->) : Nil
+  reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
+  begin
+    yield reservation
+  ensure
+    reservation.close
+  end
+end
+
 describe ".with_output_lock" do
   it "locks one output path at a time" do
     with_tempfile("link_skip_output_lock") do |directory|
@@ -454,16 +463,18 @@ describe ".with_output_lock" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("shared_parent") do |directory|
         Dir.mkdir_p(directory)
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        stripe = Crystal::LinkRecord.output_lock_filename(reservation.path)
-        File.open(directory) do |parent|
-          parent.flock_exclusive(blocking: false) { }
-          Crystal::LinkRecord.with_output_lock(reservation.path, reservation) do
-            File.open(stripe, "w") { |file| file.flock_exclusive(blocking: false) }
-            parent.flock_shared(blocking: false) { }
-            expect_raises(IO::Error) { parent.flock_exclusive(blocking: false) }
+        with_reserved_executable(directory) do |reservation|
+          stripe = Crystal::LinkRecord.output_lock_filename(reservation.path)
+          File.open(directory) do |parent|
+            parent.flock_exclusive(blocking: false) { }
+            Crystal::LinkRecord.with_output_lock(reservation.path, reservation) do
+              reservation.@placeholder.closed?.should be_false
+              File.open(stripe, "w") { |file| file.flock_exclusive(blocking: false) }
+              parent.flock_shared(blocking: false) { }
+              expect_raises(IO::Error) { parent.flock_exclusive(blocking: false) }
+            end
+            parent.flock_exclusive(blocking: false) { }
           end
-          parent.flock_exclusive(blocking: false) { }
         end
       end
     end
@@ -474,10 +485,12 @@ describe ".with_output_lock" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("unrelated_private") do |directory|
         Dir.mkdir_p(directory)
-        first = Crystal::TempExecutable::Reservation.new("spec", directory)
-        second = Crystal::TempExecutable::Reservation.new("spec", directory)
-        expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{second.path}") do
-          Crystal::LinkRecord.with_output_lock(second.path, first) { fail "entered second link" }
+        with_reserved_executable(directory) do |first|
+          with_reserved_executable(directory) do |second|
+            expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{second.path}") do
+              Crystal::LinkRecord.with_output_lock(second.path, first) { fail "entered second link" }
+            end
+          end
         end
       end
     end
@@ -517,22 +530,26 @@ describe ".new" do
   it "gives two reservations distinct placeholders in the same directory" do
     with_tempfile("independent_names") do |directory|
       Dir.mkdir_p(directory)
-      first = Crystal::TempExecutable::Reservation.new("spec", directory)
-      second = Crystal::TempExecutable::Reservation.new("spec", directory)
-      first.path.should_not eq(second.path)
-      first.owns?(second.path).should be_false
-      second.owns?(first.path).should be_false
+      with_reserved_executable(directory) do |first|
+        with_reserved_executable(directory) do |second|
+          first.path.should_not eq(second.path)
+          first.owns?(second.path).should be_false
+          second.owns?(first.path).should be_false
+        end
+      end
     end
   end
 
   context "at the boundary of an empty reserved file" do
     it "records the name created in the cache" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("reserved_name") do |directory|
         Dir.mkdir_p(directory)
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        File.dirname(reservation.path).should eq(directory)
-        File.size(reservation.path).should eq(0)
-        reservation.owns?(reservation.path).should be_true
+        with_reserved_executable(directory) do |reservation|
+          File.dirname(reservation.path).should eq(directory)
+          File.size(reservation.path).should eq(0)
+          reservation.owns?(reservation.path).should be_true
+        end
       end
     end
   end
@@ -548,21 +565,23 @@ end
 
 describe "#owns?" do
   it "recognizes only the original empty file at the path it reserved" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
     with_tempfile("private_identity") do |directory|
       Dir.mkdir_p(directory)
-      reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-      path = reservation.path
-      moved = File.join(directory, "moved")
-      reservation.owns?(path).should be_true
-      File.rename(path, moved)
-      reservation.owns?(moved).should be_false
-      reservation.owns?(path).should be_false
-      File.write(path, "")
-      reservation.owns?(path).should be_false
-      File.rename(moved, path)
-      reservation.owns?(path).should be_true
-      File.write(path, "x")
-      reservation.owns?(path).should be_false
+      with_reserved_executable(directory) do |reservation|
+        path = reservation.path
+        moved = File.join(directory, "moved")
+        reservation.owns?(path).should be_true
+        File.rename(path, moved)
+        reservation.owns?(moved).should be_false
+        reservation.owns?(path).should be_false
+        File.write(path, "")
+        reservation.owns?(path).should be_false
+        File.rename(moved, path)
+        reservation.owns?(path).should be_true
+        File.write(path, "x")
+        reservation.owns?(path).should be_false
+      end
     end
   end
 
@@ -571,13 +590,14 @@ describe "#owns?" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("private_alias") do |directory|
         Dir.mkdir_p(directory)
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        other = File.join(directory, "other")
-        reservation.owns?(reservation.path).should be_true
-        File.link(reservation.path, other)
-        reservation.owns?(reservation.path).should be_false
-        File.delete(other)
-        reservation.owns?(reservation.path).should be_true
+        with_reserved_executable(directory) do |reservation|
+          other = File.join(directory, "other")
+          reservation.owns?(reservation.path).should be_true
+          File.link(reservation.path, other)
+          reservation.owns?(reservation.path).should be_false
+          File.delete(other)
+          reservation.owns?(reservation.path).should be_true
+        end
       end
     end
   end
@@ -587,12 +607,78 @@ describe "#owns?" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("missing_reservation") do |directory|
         Dir.mkdir_p(directory)
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        File.delete(reservation.path)
-        expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
-          Crystal::LinkRecord.with_output_lock(reservation.path, reservation) { fail "linked without a reservation" }
+        with_reserved_executable(directory) do |reservation|
+          File.delete(reservation.path)
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            Crystal::LinkRecord.with_output_lock(reservation.path, reservation) { fail "linked without a reservation" }
+          end
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
         end
-        File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+      end
+    end
+  end
+end
+
+describe "#close" do
+  it "closes the descriptor even if the caller releases it twice" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("close_twice") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        reservation.@placeholder.close_on_exec?.should be_true
+        reservation.@placeholder.closed?.should be_false
+        reservation.close
+        reservation.@placeholder.closed?.should be_true
+        reservation.close
+        reservation.owns?(reservation.path).should be_false
+      end
+    end
+  end
+
+  context "at the boundary of the link" do
+    it "keeps the original descriptor open through validation and the link" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("live_placeholder") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          Crystal::LinkRecord.with_output_lock(reservation.path, reservation) do
+            reservation.@placeholder.closed?.should be_false
+            reservation.@placeholder.info.same_file?(File.info(reservation.path)).should be_true
+          end
+          reservation.close
+          reservation.@placeholder.closed?.should be_true
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with an unlinked and recreated empty placeholder" do
+    it "refuses the replacement, closes the original and releases the parent" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("empty_replacement") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          path = reservation.path
+          reservation.owns?(path).should be_true
+          File.delete(path)
+          reservation.@placeholder.closed?.should be_false
+          reservation.owns?(path).should be_false
+          File.write(path, "")
+          replacement = File.info(path)
+          reservation.@placeholder.info.same_file?(replacement).should be_false
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.lost?.should be_true
+          reservation.@placeholder.closed?.should be_true
+          replacement.same_file?(File.info(path)).should be_true
+          File.size(path).should eq(0)
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+        end
       end
     end
   end
@@ -620,13 +706,15 @@ describe "#build" do
         compiler.prelude = "empty"
         compiler.debug = Crystal::Debug::None
         sources = [Crystal::Compiler::Source.new(program, File.read(program))]
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        reservation.owns?(reservation.path).should be_true
-        compiler.build(sources, reservation)
-        reservation.owns?(reservation.path).should be_false
-        Process.capture(reservation.path).should eq("111\n")
-        compiler.build(sources, File.join(directory, "public"))
-        Process.capture(File.join(directory, "public")).should eq("111\n")
+        with_reserved_executable(directory) do |reservation|
+          reservation.owns?(reservation.path).should be_true
+          compiler.build(sources, reservation)
+          reservation.@placeholder.closed?.should be_true
+          reservation.owns?(reservation.path).should be_false
+          Process.capture(reservation.path).should eq("111\n")
+          compiler.build(sources, File.join(directory, "public"))
+          Process.capture(File.join(directory, "public")).should eq("111\n")
+        end
       end
     end
   end
@@ -640,14 +728,17 @@ describe "#build" do
         compiler.prelude = "empty"
         compiler.debug = Crystal::Debug::None
         sources = [Crystal::Compiler::Source.new(program, File.read(program))]
-        reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
-        File.write(reservation.path, "x")
-        expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
-          compiler.build(sources, reservation)
+        with_reserved_executable(directory) do |reservation|
+          File.write(reservation.path, "x")
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.@placeholder.closed?.should be_true
+          reservation.lost?.should be_true
+          File.read(reservation.path).should eq("x")
+          compiler.build(sources, File.join(directory, "public"))
+          Process.capture(File.join(directory, "public")).should eq("111\n")
         end
-        File.read(reservation.path).should eq("x")
-        compiler.build(sources, File.join(directory, "public"))
-        Process.capture(File.join(directory, "public")).should eq("111\n")
       end
     end
   end
