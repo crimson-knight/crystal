@@ -681,6 +681,7 @@ describe "exception classes" do
       end
       CRYSTAL
     bound.exception_class.to_s.should eq("Amber::Exceptions::ConfigurationError")
+    typeof(bound.exception_class).should eq(Crystal::NonGenericClassType?)
     bound.rejection_message.should eq("server.port must be between 1 and 65535, got %{value}")
     bound.list_of_message_parts.should eq(["server.port must be between 1 and 65535, got ", ""])
     bound.declares_rejection?.should be_true
