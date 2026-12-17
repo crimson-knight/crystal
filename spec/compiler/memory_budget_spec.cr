@@ -1051,9 +1051,11 @@ class Crystal::Compiler::CompilationUnit
   getter spec_copies = [] of Int32
   getter spec_finishes = [] of Int32
   @spec_directory_failure = false
+  @spec_reload_failure = false
   @spec_previous_emission : ReleasePartition?
 
-  def run_one_permit_waves(mod : LLVM::Module, *, deletion_failure : Bool) : Nil
+  def run_one_permit_waves(mod : LLVM::Module, *, deletion_failure : Bool, reload_failure : Bool = false) : Nil
+    @spec_reload_failure = reload_failure
     @spec_directory_failure = deletion_failure
     schedule = Crystal::Compiler::ReleasePartitionSchedule.new(1, true)
     compile_partition_waves(schedule, Time.instant,
@@ -1087,13 +1089,13 @@ class Crystal::Compiler::CompilationUnit
     @spec_finishes << partition.index
     @spec_events << :finish
     partition.spec_released?.should be_true
-    if @spec_directory_failure
+    if @spec_directory_failure || @spec_reload_failure
       # A directory in place of the spill makes every unlink fail, including
       # the final retry. The other emission must still receive the permit.
       path = "#{partition.object_name}.#{Process.pid}.spill.bc"
       File.delete?(path).should be_true
       Dir.mkdir(path)
-      return
+      return unless @spec_reload_failure
     end
     previous_def
     partition.spec_resident?.should be_true
@@ -1150,6 +1152,34 @@ describe Crystal::Compiler::CompilationUnit do
     end
 
     context "just past the boundary of a removable spill file" do
+      {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+        it "preserves the real spill reload error through a second failure during deletion" do
+          with_partition_waves do |unit, mod, directory|
+            unit.spec_finishes.should be_empty
+            failure = expect_raises(Exception, "Is a directory") do
+              unit.run_one_permit_waves(mod, deletion_failure: false, reload_failure: true)
+            end
+            failure.class.should eq(Exception)
+            failure.message.should eq("Is a directory")
+            {% if flag?(:without_mt) %}
+              unit.spec_finishes.should eq([0])
+            {% else %}
+              unit.spec_finishes.sort.should eq([0, 1])
+            {% end %}
+            unit.spec_events.last.should eq(:dispose_inputs)
+            paths = Dir.glob(File.join(directory, "*.spill.bc"))
+            paths.size.should eq(unit.spec_finishes.size)
+            paths.each do |path|
+              Dir.exists?(path).should be_true
+              Dir.delete(path)
+              File.write(path, "retry")
+            end
+            Crystal::Compiler::ReleasePartitionScratch.delete_all
+            Dir.glob(File.join(directory, "*.spill.bc")).should be_empty
+          end
+        end
+      {% end %}
+
       it "propagates the deletion error and returns the sole permit to any waiting worker" do
         with_partition_waves do |unit, mod, directory|
           unit.spec_finishes.should be_empty
@@ -1521,7 +1551,7 @@ end
           path = File.join(directory, "failed.handoff.bc")
           with_blocked_bitcode_path(path) do
             # LLVM raises the base Exception with the operating system's text.
-            original = expect_raises(Exception) { LLVM::MemoryBuffer.from_file(path) }
+            original = expect_raises(Exception, "Is a directory") { LLVM::MemoryBuffer.from_file(path) }
             original.class.should eq(Exception)
             original.message.should eq("Is a directory")
             failure = expect_raises(Exception, "Is a directory") do

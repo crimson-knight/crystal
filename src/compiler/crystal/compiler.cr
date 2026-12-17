@@ -4737,12 +4737,21 @@ module Crystal
             list_of_partitions.each do |partition|
               begin
                 finish_partition(partition, list_of_partitions)
+              rescue ex
+                partition.failure = ex
               ensure
                 partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
                 partition.dispose
-                partition.cleanup_spill_file
+                begin
+                  partition.cleanup_spill_file
+                rescue ex : File::Error
+                  partition.failure ||= ex
+                end
                 compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
               end
+              # The outer cleanup drains the other spills before the original
+              # failure is raised. Serial emission stops on its first error.
+              break if partition.failure
             end
           {% else %}
             # Run in two bounded waves of at most `@partition_worker_count`
