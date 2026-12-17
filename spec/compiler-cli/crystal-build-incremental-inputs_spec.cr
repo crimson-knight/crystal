@@ -64,6 +64,25 @@ private def expect_build(project : IncrementalProject, printed : String, *, rebu
   actual_printed.should eq(printed)
 end
 
+describe "`crystal run --incremental` without an explicit output" do
+  it "runs each restored-time edit directly in the cache and removes the temporary executable" do
+    with_tempfile("run-project", "run-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("src/main.cr", "")
+      command = [crystal, "run", "--incremental", "src/main.cr"]
+      env = {"CRYSTAL_CACHE_DIR" => cache}
+
+      {"A", "B", "A"}.each do |value|
+        project.write_keeping_mtime("src/main.cr", %(print "#{value}:", File.realpath(File.dirname(PROGRAM_NAME))\n))
+        result = capture_result_within(command, env: env, chdir: directory)
+        result.should be_success
+        result.output.should eq("#{value}:#{File.realpath(cache)}")
+        Dir.children(cache).any?(&.starts_with?("crystal-run-")).should be_false
+      end
+    end
+  end
+end
+
 describe "`crystal build --incremental` without a build server" do
   it "builds again when a glob require finds a new file" do
     with_tempfile("glob-project", "glob-cache") do |project_dir, cache_dir|
