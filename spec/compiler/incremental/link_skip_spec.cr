@@ -697,11 +697,17 @@ describe "#compile_configure_program" do
         Process.capture(output).should eq("111\n")
         File.link(output, other)
         expect_raises(Crystal::CompilerError, "ambiguous output destination: #{output}") do
+          build_incrementally(first, output)
+        end
+        Process.capture(output).should eq("111\n")
+        Process.capture(other).should eq("111\n")
+        expect_raises(Crystal::CompilerError, "ambiguous output destination: #{output}") do
           build_incrementally(second, output)
         end
         Process.capture(other).should eq("111\n")
         Process.capture(output).should eq("111\n")
         File.delete(other)
+        build_incrementally(first, output).compilation_skipped?.should be_true
         build_incrementally(second, output)
         Process.capture(output).should eq("222\n")
       end
