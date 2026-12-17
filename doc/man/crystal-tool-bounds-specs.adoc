@@ -47,7 +47,10 @@ program's own types and checks. A constant's value may use number literals,
 other constants, parentheses, unary `-` and `+`, integer `+`, `-`, `*`, `//`,
 `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, `&+`, `&-` and `&*`, `/` (which gives a
 float), float `+`, `-`, `*` and `/`, and the checked conversions `to_i8`
-through `to_u128`, `to_i`, `to_u`, `to_f32`, `to_f64` and `to_f`. An overflow,
+through `to_u128`, `to_i`, `to_u`, `to_f32`, `to_f64` and `to_f`. A constant
+with a declared type, such as `LIMIT : UInt8 = 255`, has that type: a number
+literal that fits takes it, as the program autocasts it, and any other value
+must already have that type, or the constant is an error. An overflow,
 a division by zero, any other expression, a constant that depends on itself
 and a float constant for an integer field are errors that name the constant.
 The generated specs, schemas and documentation use the computed numbers; the

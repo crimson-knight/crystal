@@ -116,6 +116,9 @@ end
 # `to_u`, `to_f32`, `to_f64` and `to_f`. The result is the number the program
 # computes, with the program's types: `Int32::MAX + 1` is an overflow error
 # and `UInt16::MAX.to_i32 + 1` is 65536.
+# A constant with a declared type, such as `LIMIT : UInt8 = 255`, has that
+# type: a number literal that fits takes it, as the program autocasts it, and
+# any other value must already have that type, or the constant is an error.
 #
 # ```
 # class Pool
