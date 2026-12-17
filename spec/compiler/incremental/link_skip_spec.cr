@@ -619,6 +619,52 @@ describe "#owns?" do
   end
 end
 
+describe "#with_output_lock" do
+  it "passes the private link result through the lock" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("private_link") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        reservation.with_output_lock(reservation.path) { :linked }.should eq(:linked)
+        reservation.lost?.should be_false
+      end
+    end
+  end
+
+  context "at the boundary of a failed linker" do
+    it "releases the parent and keeps cleanup enabled for its own output" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("failed_link") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          expect_raises(IO::Error, "failed link") do
+            reservation.with_output_lock(reservation.path) { raise IO::Error.new("failed link") }
+          end
+          reservation.lost?.should be_false
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with the descriptor closed" do
+    it "refuses the link and leaves the file alone" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("released_reservation") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          reservation.close
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            reservation.with_output_lock(reservation.path) { fail "linked after close" }
+          end
+          reservation.lost?.should be_true
+          File.size(reservation.path).should eq(0)
+        end
+      end
+    end
+  end
+end
+
 describe "#close" do
   it "closes the descriptor even if the caller releases it twice" do
     pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
