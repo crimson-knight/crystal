@@ -165,6 +165,11 @@ have a slow count of their own.
   Optimize at most _NUM_ release partitions concurrently. The active ceiling
   and *--threads* may reduce this count. An explicit budget too small for a
   single spilled partition produces an error with the estimated minimum.
+*--object-memory-budget* _MEGABYTES_::
+  Lower the memory shared by object workers. By default the workers share
+  the greater of half the active ceiling and the ceiling less 256 MiB.
+  With automatic sizing disabled and no other limit, the allowance is
+  512 MiB per thread, capped at one fifth of physical memory.
 *--memory-ceiling* _SIZE_::
   Set the whole-build memory target. By default the compiler uses the smallest
   of 4,000,000,000 bytes, three quarters of physical RAM and any detected Linux

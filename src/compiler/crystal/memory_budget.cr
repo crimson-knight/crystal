@@ -79,15 +79,25 @@ module Crystal
     # Reads a size such as `4G`, `4096M`, `512m` or `4096` (megabytes).
     def self.parse(text : String) : MemoryBudget
       match = text.strip.match(/\A(\d+(?:\.\d+)?)\s*([kKmMgG]?)[bB]?\z/) || raise Error.new("Invalid memory budget: #{text} (for example 4G or 4096M)")
-      amount = match[1].to_f64
+      whole, _, fraction = match[1].partition('.')
+      amount = whole.to_u64?
       scale = case match[2].downcase
-              when "k" then 1024_i64
-              when "g" then 1024_i64 ** 3
-              else          1024_i64 ** 2
+              when "k" then 1024_u64
+              when "g" then 1024_u64 ** 3
+              else          1024_u64 ** 2
               end
-      scaled_amount = amount * scale
-      raise Error.new("Invalid memory budget: #{text} (too large)") unless scaled_amount < Int64::MAX.to_f64
-      bytes = scaled_amount.to_i64
+      raise Error.new("Invalid memory budget: #{text} (too large)") unless amount && amount <= Int64::MAX // scale
+      # Right-to-left long multiplication preserves each fractional byte that
+      # can carry into the whole part, even at the top of the numeric range.
+      carry = 0_u64
+      index = fraction.bytesize
+      while index > 0
+        index -= 1
+        carry = ((fraction.byte_at(index) - 48).to_u64 * scale + carry) // 10
+      end
+      total = amount * scale + carry
+      raise Error.new("Invalid memory budget: #{text} (too large)") if total >= UNLIMITED_BYTES
+      bytes = total.to_i64
       raise Error.new("Invalid memory budget: #{text} (at least 256M)") if bytes < MINIMUM_BYTES
       new(bytes)
     end
@@ -214,12 +224,12 @@ module Crystal
     # limit, with a floor of MINIMUM_BYTES.
     def self.default_ceiling(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
                              system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
-      new(default_ceiling_bytes(physical_memory_bytes, system_limit))
+      new(default_ceiling_bytes(physical_memory_bytes, system_limit).to_i64)
     end
 
     # Returns the same floored target for callers that work in bytes.
     def self.default_ceiling_bytes(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
-                                   system_limit : MemoryBudget? = from_system_limit) : Int64
+                                   system_limit : MemoryBudget? = from_system_limit) : UInt64
       target = default_ceiling_target_bytes
       raise Error.new("Default memory ceiling must be below #{UNLIMITED_BYTES} bytes") if target >= UNLIMITED_BYTES
       ceiling_bytes = target.to_i64
@@ -228,7 +238,7 @@ module Crystal
         ceiling_bytes = Math.min(ceiling_bytes, physical_share)
       end
       ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes) if system_limit
-      Math.max(ceiling_bytes, MINIMUM_BYTES)
+      Math.max(ceiling_bytes, MINIMUM_BYTES).to_u64
     end
 
     # Replaces automatic sizing with the explicit ceiling, then honors the

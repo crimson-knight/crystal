@@ -1600,7 +1600,9 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
                                            LLVMTargetMachineRef TM,
                                            unsigned batch_size,
                                            LLVMBool release_free_memory,
+                                           uint64_t *batches_cleared,
                                            char **error_message) {
+  *batches_cleared = 0;
   *error_message = nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   TargetMachine *target_machine = reinterpret_cast<TargetMachine *>(TM);
@@ -1628,8 +1630,19 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
   }
 
   auto flush_batch = [&]() {
-    FAM.clear();
+    // Clear the inner manager first. Destroying the function proxies can
+    // also release loop results, so check each cache before the next step.
     LAM.clear();
+    if (!LAM.empty()) {
+      *error_message = strdup("loop analysis cache survived batch");
+      return false;
+    }
+    FAM.clear();
+    if (!FAM.empty()) {
+      *error_message = strdup("function analysis cache survived batch");
+      return false;
+    }
+    ++*batches_cleared;
     if (release_free_memory) {
 #if defined(__APPLE__)
       malloc_zone_pressure_relief(nullptr, 0);
@@ -1637,6 +1650,7 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
       malloc_trim(0);
 #endif
     }
+    return true;
   };
 
   unsigned processed_in_batch = 0;
@@ -1647,7 +1661,8 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
         continue;
       FPM.run(*fn, FAM);
       if (++processed_in_batch >= batch_size) {
-        flush_batch();
+        if (!flush_batch())
+          return 0;
         processed_in_batch = 0;
       }
     }
@@ -1658,13 +1673,13 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
         continue;
       FPM.run(fn, FAM);
       if (++processed_in_batch >= batch_size) {
-        flush_batch();
+        if (!flush_batch())
+          return 0;
         processed_in_batch = 0;
       }
     }
   }
-  flush_batch();
-  return 1;
+  return processed_in_batch == 0 || flush_batch();
 #else
   (void)M;
   (void)functions;

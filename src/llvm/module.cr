@@ -236,32 +236,46 @@ class LLVM::Module
   # (or across every defined function in this module when *list_of_functions* is
   # `nil`), clearing the pass analysis caches every *batch_size* functions so
   # cached `DominatorTree` / `AssumptionCache` structures stay bounded.
+  # Returns the number of nonempty batches whose caches were cleared.
   def run_function_passes_in_batches(passes : String, target_machine : TargetMachine,
-                                     batch_size : Int32 = 512,
+                                     batch_size : UInt32 = 512_u32,
                                      *,
                                      list_of_functions : Array(Function)? = nil,
-                                     release_free_memory : Bool = true) : Nil
+                                     release_free_memory : Bool = true) : UInt64
     raise ArgumentError.new("batch_size must be at least 1, got #{batch_size}") if batch_size < 1
 
+    batches_cleared = 0_u64
     error_message = Pointer(LibC::Char).null
     succeeded = if list_of_functions
-                  return if list_of_functions.empty?
+                  return 0_u64 if list_of_functions.empty?
                   raw_functions = list_of_functions.map(&.to_unsafe)
                   LibLLVMExt.run_function_passes_in_batches(
                     self, raw_functions, raw_functions.size, passes, target_machine,
-                    batch_size, release_free_memory ? 1 : 0, pointerof(error_message)
+                    batch_size, release_free_memory ? 1 : 0, pointerof(batches_cleared), pointerof(error_message)
                   ) != 0
                 else
                   LibLLVMExt.run_function_passes_in_batches(
                     self, Pointer(LibLLVM::ValueRef).null, 0, passes, target_machine,
-                    batch_size, release_free_memory ? 1 : 0, pointerof(error_message)
+                    batch_size, release_free_memory ? 1 : 0, pointerof(batches_cleared), pointerof(error_message)
                   ) != 0
                 end
-    return if succeeded
+    return batches_cleared if succeeded
 
     message = error_message.null? ? "failed to run batched function passes" : String.new(error_message)
     LibLLVM.dispose_message(error_message) unless error_message.null?
     raise ArgumentError.new(message)
+  end
+
+  # Checks signed sizes at the caller boundary before converting to the
+  # unsigned width of the LLVM extension.
+  def run_function_passes_in_batches(passes : String, target_machine : TargetMachine,
+                                     batch_size : Int64, *,
+                                     list_of_functions : Array(Function)? = nil,
+                                     release_free_memory : Bool = true) : UInt64
+    raise ArgumentError.new("batch_size must be at least 1, got #{batch_size}") if batch_size < 1
+    raise ArgumentError.new("batch_size must be at most #{UInt32::MAX}, got #{batch_size}") if batch_size > UInt32::MAX
+    run_function_passes_in_batches(passes, target_machine, batch_size.to_u32,
+      list_of_functions: list_of_functions, release_free_memory: release_free_memory)
   end
 
   # Receives the parts of `#split_to_bitcode` without letting an exception

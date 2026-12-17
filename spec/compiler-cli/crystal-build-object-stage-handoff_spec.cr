@@ -23,42 +23,6 @@ private def list_of_cache_files(cache_dir, pattern) : Array(String)
 end
 
 describe "`crystal build` with the object stage handoff" do
-  it "builds, links and reports from the process that takes over, and the program runs" do
-    with_tempfile("handoff-cache") do |cache_dir|
-      with_temp_executable "handoff" do |output_path|
-        build = build_with_four_threads("multi-type.cr", output_path, cache_dir, "-O3", "--dsymutil", "--progress").should(be_success)
-
-        build.output.should contain(HANDOFF_STATS_LINE)
-        build.output.should contain("object files were built by 4 worker processes")
-        build.output.should contain("no previous .o files were reused")
-        build.output.should match(/modules in flight at most: \d+\.\d MB of bitcode, estimated \d+ MB of worker memory \(budget \d+ MB\)/)
-
-        # Every stage is timed once, in the order of a build without handoff.
-        list_of_stage_names = build.output.split(/[\r\n]/).compact_map { |line| line.match(/^([A-Za-z][^:\[]*): +\d\d:\d\d:\d\d\.\d+ \(/).try(&.[1]) }
-        list_of_stage_names.count("Codegen (crystal)").should eq(1)
-        list_of_stage_names.count("Codegen (bc+obj)").should eq(1)
-        list_of_stage_names.count("Codegen (linking)").should eq(1)
-        {% if flag?(:darwin) %}
-          list_of_stage_names.last(4).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)", "dsymutil"])
-        {% else %}
-          # dsymutil, which writes the debug companion, is a stage on macOS only.
-          list_of_stage_names.last(3).should eq(["Codegen (crystal)", "Codegen (bc+obj)", "Codegen (linking)"])
-          list_of_stage_names.should_not contain("dsymutil")
-        {% end %}
-        build.output.should match(/\[\d+\/17\] \[\d+\/\d+\] Codegen \(bc\+obj\)/)
-
-        list_of_cache_files(cache_dir, "object-stage-handoff.json").should be_empty
-        {% if flag?(:darwin) %}
-          File.exists?("#{output_path}.dwarf").should be_true
-        {% end %}
-
-        Process.capture_result(output_path)
-          .should(be_success)
-          .output.should(eq(MULTI_TYPE_OUTPUT))
-      end
-    end
-  end
-
   it "skips dsymutil by default in an optimized handoff build" do
     with_tempfile("handoff-no-dsymutil-cache") do |cache_dir|
       with_temp_executable "handoff-no-dsymutil" do |output_path|
@@ -249,6 +213,7 @@ describe "Crystal::Command" do
     it "documents the compiler ceiling and the disabled value" do
       help = Process.capture_result(crystal, "build", "--help").should(be_success)
       help.output.should contain("--memory-ceiling SIZE")
+      help.output.should contain("ceiling less 256 MiB")
       help.output.should contain("none to disable")
       help.output.should contain("min(4000000000 bytes, 3/4 RAM)")
     end
@@ -288,7 +253,7 @@ describe "Crystal::Compiler::ObjectStage" do
     it "builds, links and reports from the process that takes over, and the program runs" do
       with_tempfile("handoff-cache") do |cache_dir|
         with_temp_executable "handoff" do |output_path|
-          build = build_with_four_threads("multi-type.cr", output_path, cache_dir, "-O3", "--progress").should(be_success)
+          build = build_with_four_threads("multi-type.cr", output_path, cache_dir, "-O3", "--dsymutil", "--progress").should(be_success)
 
           build.output.should contain(HANDOFF_STATS_LINE)
           build.output.should contain("object files were built by 4 worker processes")
@@ -333,6 +298,8 @@ describe "Crystal::Compiler::ObjectStage" do
               ).should(be_success)
 
               first_build.output.should contain(HANDOFF_STATS_LINE)
+              first_build.output.should contain("resumed split release partitions after raw handoff (build lock inherited)")
+              first_build.output.should contain("2 partitions as given (--release-units)")
               first_build.output.should contain("0/2 release partitions of _main kept their .o files")
               list_of_cache_files(cache_dir, "*.handoff.bc").should be_empty
               list_of_cache_files(cache_dir, "*.input.bc").should be_empty

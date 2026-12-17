@@ -10,6 +10,25 @@ private def refusal_of(value : String) : String
 end
 
 describe Crystal::GCTuning do
+  describe ".process_memory_bytes" do
+    it "reports an unsigned memory charge" do
+      Crystal::GCTuning.process_memory_bytes.should be_a(UInt64)
+    end
+
+    context "at the boundary" do
+      it "reads a live process on supported hosts" do
+        supported = {{ flag?(:darwin) || flag?(:linux) }}
+        (Crystal::GCTuning.process_memory_bytes > 0_u64).should eq(supported)
+      end
+    end
+
+    context "just past the boundary" do
+      it "reports zero when the RSS line is missing" do
+        Crystal::GCTuning.linux_memory_bytes("VmHWM: 1 kB")[0].should_not be > 0_u64
+      end
+    end
+  end
+
   describe ".linux_memory_bytes" do
     it "reads VmRSS and VmHWM between unrelated status lines" do
       status = "Name:\tcrystal\nVmHWM:\t  12346 kB\nVmRSS:\t  12345 kB\nThreads:\t3\n"
@@ -17,15 +36,15 @@ describe Crystal::GCTuning do
     end
 
     context "at the boundary" do
-      it "accepts one KiB and the largest count convertible to signed bytes" do
-        largest = Int64::MAX // 1024
+      it "accepts one KiB and the largest count convertible to resident bytes" do
+        largest = UInt64::MAX // 1024
         Crystal::GCTuning.linux_memory_bytes("VmRSS: 1 kB\nVmHWM: #{largest} kB").should eq({1024_i64, largest * 1024})
       end
     end
 
     context "just past the boundary" do
       it "discards overflow, missing and malformed fields independently" do
-        too_large = Int64::MAX // 1024 + 1
+        too_large = UInt64::MAX // 1024 + 1
         ["", "VmRSS: 1 MB", "VmRSS: -1 kB", "VmRSS: #{too_large} kB", "VmRSS: 99999999999999999999 kB"].each do |line|
           usage = Crystal::GCTuning.linux_memory_bytes("#{line}\nVmHWM: 1 kB\n")
           usage[0].should_not be > 0
@@ -88,6 +107,18 @@ describe Crystal::GCTuning do
   end
 
   {% unless flag?(:gc_none) || flag?(:wasm32) %}
+    describe ".tighten_above" do
+      around_each do |example|
+        with_gc_tuning_state_restored { example.run }
+      end
+
+      it "sets the collector threshold and preserves the requested floor policy" do
+        Crystal::GCTuning.tighten_above(Int64::MAX, 40_u64, keeps_front_end_floor: true)
+        Crystal::GCTuning.tight_heap_bytes.should eq(Int64::MAX)
+        Crystal::GCTuning.keeps_front_end_floor_below_tight_heap?.should be_true
+      end
+    end
+
     describe ".with_front_end_floor" do
       around_each do |example|
         with_gc_tuning_state_restored { example.run }

@@ -279,7 +279,7 @@ module Crystal
 
     # The memory the object-file workers may use together, in bytes (see
     # `CodegenWorkerPool`). `nil` takes the default for `n_threads` and this
-    # machine's memory. Set by `--object-memory-budget`.
+    # machine's memory when automatic sizing is disabled.
     property codegen_worker_memory_budget_bytes : Int64?
 
     # The memory budget this compilation was given (see `MemoryBudget`).
@@ -299,21 +299,21 @@ module Crystal
     # Shares a single system-limit probe across partition planning and emission
     # for callers that construct the compiler directly.
     # :nodoc:
-    def release_partition_ceiling_bytes : Int64
+    def release_partition_ceiling_bytes : UInt64
       if budget = @memory_budget
-        return budget.bytes
+        return budget.bytes.to_u64
       end
       @default_partition_ceiling_bytes ||= MemoryBudget.default_ceiling_bytes
     end
 
-    @default_partition_ceiling_bytes : Int64?
+    @default_partition_ceiling_bytes : UInt64?
 
     # Hands off before simplification when the compiler's own reserve
     # consumes the entire ceiling, even if current RSS is low or unknown.
     def needs_raw_partition_handoff?(resident_bytes : UInt64) : Bool
       limit_bytes = release_partition_ceiling_bytes
       MemoryBudget::OBJECT_STAGE_RESERVE_BYTES >= limit_bytes ||
-        resident_bytes > (limit_bytes // 5_i64) * 3_i64
+        resident_bytes > (limit_bytes // 5_u64) * 3_u64
     end
 
     # The worker processes that built the object files of the last compilation.
@@ -843,7 +843,11 @@ module Crystal
 
     private def build_with_cache(source : Source | Array(Source), output_filename : String) : Nil
       source = [source] unless source.is_a?(Array)
-      outcome = prepare_front_end_for_build(source, output_filename)
+      outcome = if !@codegen_worker_executable && drops_front_end_after_ir_generation?(keep_result: false)
+                  isolated_front_end(source, output_filename)
+                else
+                  prepare_front_end_for_build(source, output_filename)
+                end
       if outcome.front_end_released?
         # An embedded build has no worker process to take over the heap.
         # Collect here, before the linker and partition dispatch frames can
@@ -855,6 +859,23 @@ module Crystal
         end
       end
       finish_compilation(outcome, source, output_filename)
+    end
+
+    # An embedded build cannot exec away the front end. Run it on a stack
+    # that leaves the collector's root set before the object stage starts.
+    private def isolated_front_end(source : Array(Source), output_filename : String) : FrontEndOutcome
+      completed = Channel(FrontEndOutcome | Exception).new(1)
+      worker = spawn do
+        completed.send(prepare_front_end_for_build(source, output_filename))
+      rescue ex : Exception
+        completed.send(ex)
+      end
+      outcome = completed.receive
+      until worker.dead?
+        Fiber.yield
+      end
+      raise outcome if outcome.is_a?(Exception)
+      outcome
     end
 
     # Zeroes 16 KiB of dead stack frames left below this frame by
@@ -2265,7 +2286,8 @@ module Crystal
     def link_object_files(linker_name : String, command : String, args : Array(String)?,
                           output_filename : String, output_dir : String,
                           link_record_command : String?, list_of_object_names : Array(String),
-                          list_of_hash_record_names : Array(String)) : Nil
+                          list_of_hash_record_names : Array(String), *,
+                          strips_private_symbols : Bool = false, reuse_link : Bool = false) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
@@ -2273,8 +2295,15 @@ module Crystal
       reclaim_pre_partition_memory if @memory_budget
       @progress_tracker.stage("Codegen (linking)") do
         LinkRecord.with_output_lock(output_filename) do
+          @link_skipped = false
+          if reuse_link && link_record_command && (record = LinkRecord.read?(output_dir))
+            @link_skipped = record.describes_link?(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          end
+          next if @link_skipped
+
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
+          remove_private_symbols(output_filename) if strips_private_symbols
           if link_record_command
             LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
           end
@@ -2382,6 +2411,7 @@ module Crystal
           list_of_warnings: warnings.infos,
           error_on_warnings: warnings.error_on_warnings?,
           list_of_line_patch_checks: @list_of_line_patch_checks,
+          release_partitions_job: release_partitions_job,
         )
         handoff_filename = File.join(output_dir, "object-stage-handoff.json")
         File.write(handoff_filename, handoff.to_json)
@@ -3277,25 +3307,28 @@ module Crystal
     # stops compilation.
     # :nodoc:
     module ReleasePartitionScratch
-      @@list_of_filenames = [] of String
+      @@list_of_filenames = Set(String).new
       @@lock = Sync::Mutex.new
       @@registered = false
 
+      # Registers a path once for cleanup if a signal interrupts the build.
       def self.track(filename : String) : Nil
         @@lock.synchronize do
           unless @@registered
             @@registered = true
             SignalCleanup.register { delete_all }
           end
-          @@list_of_filenames << filename unless @@list_of_filenames.includes?(filename)
+          @@list_of_filenames.add(filename)
         end
       end
 
+      # Forgets a path after deletion or confirmed absence. A failed removal stays tracked.
       def self.delete(filename : String) : Nil
-        @@lock.synchronize { @@list_of_filenames.delete(filename) }
         File.delete?(filename)
+        @@lock.synchronize { @@list_of_filenames.delete(filename) }
       end
 
+      # Drains the registered paths on interruption.
       def self.delete_all : Nil
         list = @@lock.synchronize do
           @@list_of_filenames.dup.tap { @@list_of_filenames.clear }
@@ -3305,122 +3338,86 @@ module Crystal
     end
 
     # Reserves one eighth of the ceiling for allocator and partition size variation.
-    RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 8_i64
+    RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR = 8_u8
 
     # :nodoc:
     property? force_release_partition_spill = false
 
     # Describes concurrent workers and whether optimized bitcode spills to disk.
-    record ReleasePartitionSchedule, worker_count : Int32, spills_optimized_bitcode : Bool do
+    record ReleasePartitionSchedule, worker_count : UInt32, spills_optimized_bitcode : Bool do
       def spills_optimized_bitcode? : Bool
         @spills_optimized_bitcode
       end
     end
 
-    # The minimum memory ceiling in bytes needed to optimize and emit one of
-    # *part_count* release partitions at a time from *bitcode_bytesize* bytes of
-    # bitcode when *footprint_bytes* is already resident in the process. Each
-    # active spilled worker holds its own live `LLVM::Context` (`HELD`) plus its
-    # pass/emission working set (`WORKING`).
-    def minimum_release_partition_ceiling_bytes(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int64
-      part_count_i64 = part_count.clamp(1..).to_i64
-      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
-      spilled_worker_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES +
-                             share_bytes * (RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE + RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE)
-      footprint_bytes + spilled_worker_bytes
+    # The estimate uses a wide intermediate so even the largest input can
+    # be rounded up, multiplied and checked before it reaches the scheduler.
+    private record PartitionEstimate, held : UInt128, working : UInt128, spilled : UInt128
+
+    private def partition_estimate(part_count : UInt32, bitcode_bytesize : UInt64) : PartitionEstimate
+      unless 1 <= part_count <= Int32::MAX
+        raise CompilerError.new("Release partition count must be between 1 and #{Int32::MAX}, got #{part_count}")
+      end
+      share = (bitcode_bytesize.to_u128 + part_count - 1) // part_count
+      held = share * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+      working = share * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE + RELEASE_PARTITION_BASE_MEMORY_BYTES
+      PartitionEstimate.new(held * part_count, working, working + held)
     end
 
-    # Whether every one of *part_count* optimized release partitions can stay
-    # resident in memory together alongside at least one active worker under the
-    # active ceiling.
-    def release_partitions_fit_in_memory?(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Bool
-      return false if @force_release_partition_spill
-      part_count_i64 = part_count.clamp(1..).to_i64
-      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
-      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
-      working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
-      limit_bytes = release_partition_ceiling_bytes
-      limit_bytes - footprint_bytes - held_bytes >= working_bytes
+    # Returns the minimum bytes for the resident process and one spilled
+    # partition. Refuses a requirement outside the byte counter's range.
+    def minimum_release_partition_ceiling_bytes(part_count : UInt32, bitcode_bytesize : UInt64, footprint_bytes : UInt64) : UInt64
+      minimum = partition_estimate(part_count, bitcode_bytesize).spilled + footprint_bytes
+      raise CompilerError.new("Release partition minimum exceeds #{UInt64::MAX} bytes") if minimum > UInt64::MAX
+      minimum.to_u64
     end
 
-    # How many of *part_count* release partitions, split from a program
-    # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
-    # at the same time, and whether Wave 1 spills optimized partition bitcode
-    # so only active workers hold an `LLVM::Module` in memory.
-    #
-    # When every partition's optimized module can stay in memory alongside at
-    # least one worker (`footprint_bytes + held_bytes + working_bytes <=
-    # limit_bytes`), partitions stay in memory (`spills_optimized_bitcode:
-    # false`). Otherwise Wave 1 writes each optimized partition to disk and
-    # frees its `LLVM::Context`, charging each active worker for both its own
-    # context and its optimizer scratch (`spilled_worker_bytes`).
-    #
-    # Raises `CompilerError` when an explicit `#memory_budget` ceiling is below
-    # `#minimum_release_partition_ceiling_bytes` (even one partition at a time
-    # would exceed the ceiling).
-    def release_partition_schedule(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : ReleasePartitionSchedule
-      part_count = part_count.clamp(1..)
-      part_count_i64 = part_count.to_i64
-      share_bytes = (bitcode_bytesize + part_count_i64 - 1_i64) // part_count_i64
-      held_bytes = share_bytes * part_count_i64 * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
-      working_bytes = RELEASE_PARTITION_BASE_MEMORY_BYTES + share_bytes * RELEASE_PARTITION_WORKING_BYTES_PER_BITCODE_BYTE
-      spilled_worker_bytes = working_bytes + share_bytes * RELEASE_PARTITION_HELD_BYTES_PER_BITCODE_BYTE
+    # Returns whether the process can hold all modules and one active worker.
+    def release_partitions_fit_in_memory?(part_count : UInt32, bitcode_bytesize : UInt64, footprint_bytes : UInt64) : Bool
+      estimate = partition_estimate(part_count, bitcode_bytesize)
+      !@force_release_partition_spill && estimate.held + estimate.working + footprint_bytes <= release_partition_ceiling_bytes
+    end
 
-      requested_workers = @release_partition_workers
-      if requested_workers && @memory_budget.nil? && !@force_release_partition_spill
-        return ReleasePartitionSchedule.new(requested_workers.clamp(1..part_count), spills_optimized_bitcode: false)
+    # Bounds workers by the request, the number of partitions, the thread
+    # limit and the memory remaining after charging the process itself.
+    def release_partition_schedule(part_count : UInt32, bitcode_bytesize : UInt64, footprint_bytes : UInt64) : ReleasePartitionSchedule
+      estimate = partition_estimate(part_count, bitcode_bytesize)
+      limit = release_partition_ceiling_bytes
+      maximum = Math.min(part_count, @n_threads.clamp(1..).to_u32)
+      if requested = @release_partition_workers
+        maximum = Math.min(maximum, requested.clamp(1..).to_u32)
       end
 
-      # The thread limit (`--threads`, `CRYSTAL_BUILD_THREADS`) and optional
-      # `--release-partition-workers` bound how many run at once, never how
-      # many partitions there are, and never raise concurrency past the RAM
-      # ceiling.
-      most_at_a_time = part_count.clamp(1..@n_threads.clamp(1..))
-      if requested_workers
-        most_at_a_time = Math.min(most_at_a_time, requested_workers.clamp(1..part_count))
+      if !@force_release_partition_spill && estimate.held + estimate.working + footprint_bytes <= limit
+        room = limit.to_u128 - footprint_bytes - estimate.held
+        return ReleasePartitionSchedule.new(Math.min(room // estimate.working, maximum).to_u32, false)
       end
 
-      active_budget = @memory_budget
-      limit_bytes = release_partition_ceiling_bytes
-
-      in_memory_room_bytes = limit_bytes - footprint_bytes - held_bytes
-      unless @force_release_partition_spill
-        if in_memory_room_bytes >= working_bytes
-          workers = (in_memory_room_bytes // working_bytes).clamp(1_i64, most_at_a_time.to_i64).to_i32
-          return ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: false)
-        end
-      end
-
-      spilled_room_bytes = limit_bytes - footprint_bytes
-      if spilled_room_bytes < spilled_worker_bytes
-        if active_budget && memory_budget_explicit?
-          megabyte = 1024_i64 * 1024_i64
-          minimum_bytes = footprint_bytes + spilled_worker_bytes
-          minimum_mb = (minimum_bytes + megabyte - 1_i64) // megabyte
-          ceiling_mb = limit_bytes // megabyte
-          held_now_mb = footprint_bytes // megabyte
-          one_part_mb = (spilled_worker_bytes + megabyte - 1_i64) // megabyte
+      minimum = estimate.spilled + footprint_bytes
+      raise CompilerError.new("Release partition minimum exceeds #{UInt64::MAX} bytes") if minimum > UInt64::MAX
+      if minimum > limit
+        if @memory_budget && memory_budget_explicit?
+          megabyte = 1024_u128 * 1024
+          minimum_mb = (minimum + megabyte - 1) // megabyte
+          one_part_mb = (estimate.spilled + megabyte - 1) // megabyte
           raise CompilerError.new(
-            "memory ceiling #{ceiling_mb} MB (#{limit_bytes} B) is below the smallest possible release partition set " \
-            "of #{minimum_mb} MB (#{minimum_bytes} B: #{held_now_mb} MB already resident + #{one_part_mb} MB for 1 partition)"
+            "memory ceiling #{limit // megabyte} MB (#{limit} B) is below the smallest possible release partition set " \
+            "of #{minimum_mb} MB (#{minimum} B: #{footprint_bytes // megabyte} MB already resident + #{one_part_mb} MB for 1 partition)"
           )
         end
-        return ReleasePartitionSchedule.new(1, spills_optimized_bitcode: true)
+        return ReleasePartitionSchedule.new(1_u32, true)
       end
 
-      # Reserve 1/8th of the ceiling when admitting multiple concurrent
-      # spilled workers so above-average partitions and per-thread C allocator
-      # arenas do not push peak RSS past the ceiling.
-      multi_worker_room_bytes = limit_bytes - (limit_bytes // RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR) - footprint_bytes
-      raw_workers = multi_worker_room_bytes >= 2_i64 * spilled_worker_bytes ? (multi_worker_room_bytes // spilled_worker_bytes) : 1_i64
-      workers = raw_workers.clamp(1_i64, most_at_a_time.to_i64).to_i32
-      ReleasePartitionSchedule.new(workers, spills_optimized_bitcode: true)
+      # Leave an eighth of the ceiling for variation between partitions.
+      reserved = limit // RELEASE_PARTITION_MULTI_WORKER_RESERVE_DIVISOR
+      usable = limit - reserved
+      room = usable > footprint_bytes ? usable - footprint_bytes : 0_u64
+      workers = (room.to_u128 // estimate.spilled).clamp(1_u128, maximum.to_u128)
+      ReleasePartitionSchedule.new(workers.to_u32, true)
     end
 
-    # How many of *part_count* release partitions, split from a program
-    # whose bitcode has *bitcode_bytesize* bytes, are optimized and emitted
-    # at the same time (see `#release_partition_schedule`).
-    def release_partition_worker_count(part_count : Int32, bitcode_bytesize : Int64, footprint_bytes : Int64) : Int32
+    # Returns the worker count after applying all scheduling limits.
+    def release_partition_worker_count(part_count : UInt32, bitcode_bytesize : UInt64, footprint_bytes : UInt64) : UInt32
       release_partition_schedule(part_count, bitcode_bytesize, footprint_bytes).worker_count
     end
 
@@ -4478,14 +4475,14 @@ module Crystal
         update_bitcode_cache unless compiler.straight_through?
         compiler.reclaim_pre_partition_memory if compiler.memory_budget
 
-        if compiler.needs_raw_partition_handoff?(GCTuning.process_memory_bytes.to_u64)
+        if compiler.needs_raw_partition_handoff?(GCTuning.process_memory_bytes)
           return write_unoptimized_module_for_handoff
         end
 
         plan, split_started_at = simplify_and_plan_partitions
         begin
-          if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
-            schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          if compiler.release_partitions_fit_in_memory?(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
+            schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
             compile_partition_waves(schedule, split_started_at,
               dispose_inputs: -> { plan.dispose },
               load_input: ->(index : Int32) { plan.part_bitcode(index) })
@@ -4557,9 +4554,10 @@ module Crystal
         plan, split_started_at = simplify_and_plan_partitions
         begin
           limit_bytes = compiler.release_partition_ceiling_bytes
-          if compiler.release_partitions_fit_in_memory?(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes) ||
-             @partition_footprint_bytes <= limit_bytes // 5_i64
-            schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          if limit_bytes > MemoryBudget::OBJECT_STAGE_RESERVE_BYTES &&
+             (compiler.release_partitions_fit_in_memory?(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes) ||
+             @partition_footprint_bytes <= limit_bytes // 5_u64)
+            schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
             compile_partition_waves(schedule, split_started_at,
               dispose_inputs: -> { plan.dispose },
               load_input: ->(index : Int32) { plan.part_bitcode(index) })
@@ -4582,9 +4580,10 @@ module Crystal
           release_partitioned_module
           compiler.return_free_malloc_memory_to_os
           ObjectStage::ReleasePartitionsJob.new(
-            part_count: @part_count,
-            release_partition_workers: compiler.release_partition_workers,
-            memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+            part_count: @part_count.to_u32,
+            release_partition_workers: compiler.release_partition_workers.try(&.to_u32),
+            explicit_units: !compiler.release_units_follow_machine?,
+            memory_budget_bytes: compiler.memory_budget.try(&.bytes.to_u64),
             memory_budget_explicit: compiler.memory_budget_explicit?,
             bc_flags_changed: @bc_flags_changed,
             no_cache: compiler.no_cache?,
@@ -4618,9 +4617,10 @@ module Crystal
         end
 
         ObjectStage::ReleasePartitionsJob.new(
-          part_count: @part_count,
-          release_partition_workers: compiler.release_partition_workers,
-          memory_budget_bytes: compiler.memory_budget.try(&.bytes),
+          part_count: @part_count.to_u32,
+          release_partition_workers: compiler.release_partition_workers.try(&.to_u32),
+          explicit_units: !compiler.release_units_follow_machine?,
+          memory_budget_bytes: compiler.memory_budget.try(&.bytes.to_u64),
           memory_budget_explicit: compiler.memory_budget_explicit?,
           bc_flags_changed: @bc_flags_changed,
           no_cache: compiler.no_cache?,
@@ -4646,7 +4646,7 @@ module Crystal
           unless job.list_of_input_filenames.size == @part_count
             raise CompilerError.new("Expected #{@part_count} release partition inputs, got #{job.list_of_input_filenames.size}")
           end
-          schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, Time.instant,
             dispose_inputs: -> { job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) } },
             load_input: ->(index : Int32) {
@@ -4663,7 +4663,7 @@ module Crystal
       private def compile_partitions_to_objects : Nil
         plan, split_started_at = simplify_and_plan_partitions
         begin
-          schedule = compiler.release_partition_schedule(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, split_started_at,
             dispose_inputs: -> { plan.dispose },
             load_input: ->(index : Int32) { plan.part_bitcode(index) })
@@ -4693,7 +4693,7 @@ module Crystal
           import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
         raise_unsplittable_module unless plan
         @partition_split_seconds = (Time.instant - split_started_at).total_seconds
-        @partition_bitcode_bytesize = plan.bitcode_bytesize
+        @partition_bitcode_bytesize = plan.bitcode_bytesize.to_u64
         release_partitioned_module
         compiler.return_free_malloc_memory_to_os
         @partition_footprint_bytes = GCTuning.process_memory_bytes
@@ -4742,7 +4742,7 @@ module Crystal
             # concurrent partitions so `plan->bitcode` (or input files) can be
             # freed before emission begins, and Wave 1 can spill finished modules
             # to disk when keeping all of them resident would exceed the ceiling.
-            wave1_slots = Channel(Nil).new(@partition_worker_count)
+            wave1_slots = Channel(Nil).new(@partition_worker_count.to_i32)
             @partition_worker_count.times { wave1_slots.send(nil) }
             # The last copy owns early disposal of the plan. A failed
             # load also consumes its slot, so the count always reaches zero.
@@ -4763,11 +4763,16 @@ module Crystal
                 rescue ex
                   partition.failure = ex
                 ensure
-                  if spills_optimized
-                    partition.dispose
-                    compiler.return_free_malloc_memory_to_os
+                  begin
+                    if spills_optimized
+                      partition.dispose
+                      compiler.return_free_malloc_memory_to_os
+                    end
+                  rescue ex
+                    partition.failure ||= ex
+                  ensure
+                    wave1_slots.send(nil)
                   end
-                  wave1_slots.send(nil)
                 end
               end
             end
@@ -4775,7 +4780,7 @@ module Crystal
             compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
 
             if list_of_partitions.none?(&.failure)
-              wave2_slots = Channel(Nil).new(@partition_worker_count)
+              wave2_slots = Channel(Nil).new(@partition_worker_count.to_i32)
               @partition_worker_count.times { wave2_slots.send(nil) }
               wave2_workers = WaitGroup.new
               list_of_partitions.each do |partition|
@@ -4786,11 +4791,16 @@ module Crystal
                   rescue ex
                     partition.failure = ex
                   ensure
-                    partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
-                    partition.dispose
-                    partition.cleanup_spill_file
-                    compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
-                    wave2_slots.send(nil)
+                    begin
+                      partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+                      partition.dispose
+                      partition.cleanup_spill_file
+                      compiler.return_free_malloc_memory_to_os if releases_malloc_each_part
+                    rescue ex
+                      partition.failure ||= ex
+                    ensure
+                      wave2_slots.send(nil)
+                    end
                   end
                 end
               end
@@ -4801,6 +4811,8 @@ module Crystal
           list_of_partitions.each do |partition|
             partition.dispose
             partition.cleanup_spill_file
+          rescue ex : File::Error
+            partition.failure ||= ex
           end
           dispose_inputs.call
         end
@@ -4839,9 +4851,9 @@ module Crystal
       @list_of_partition_timings = [] of ObjectStage::PartitionTiming
       @partition_split_seconds = 0.0
       @partition_simplification_seconds = 0.0
-      @partition_worker_count = 0
-      @partition_bitcode_bytesize = 0_i64
-      @partition_footprint_bytes = 0_i64
+      @partition_worker_count = 0_u32
+      @partition_bitcode_bytesize = 0_u64
+      @partition_footprint_bytes = 0_u64
 
       # Optimizes *partition*, unless its record says its object was built
       # from the same bitcode: then the names the record lists stand for the

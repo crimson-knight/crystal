@@ -55,16 +55,16 @@ module Crystal
         # How many partitions were optimized at the same time, the size of
         # the program's bitcode they were split from, and the compiler's
         # footprint when they started.
-        getter partition_worker_count : Int32 = 0
-        getter partition_bitcode_bytesize : Int64 = 0_i64
-        getter partition_footprint_bytes : Int64 = 0_i64
+        getter partition_worker_count : UInt32 = 0_u32
+        getter partition_bitcode_bytesize : UInt64 = 0_u64
+        getter partition_footprint_bytes : UInt64 = 0_u64
 
         def initialize(@original_name, @bitcode_name, @reused_previous_compilation, @decided_by_bitcode_hash = false,
                        @partition_count = 0, @reused_partition_count = 0,
                        @list_of_partition_timings = [] of PartitionTiming,
                        @partition_split_seconds = 0.0, @partition_simplification_seconds = 0.0,
-                       @partition_worker_count = 0, @partition_bitcode_bytesize = 0_i64,
-                       @partition_footprint_bytes = 0_i64)
+                       @partition_worker_count = 0_u32, @partition_bitcode_bytesize = 0_u64,
+                       @partition_footprint_bytes = 0_u64)
         end
       end
 
@@ -73,16 +73,18 @@ module Crystal
       # alongside the previous stage's heap and retained allocator pages would
       # push resident memory past the RAM ceiling.
       record ReleasePartitionsJob,
-        part_count : Int32,
-        release_partition_workers : Int32?,
-        memory_budget_bytes : Int64?,
+        part_count : UInt32,
+        release_partition_workers : UInt32?,
+        memory_budget_bytes : UInt64?,
         memory_budget_explicit : Bool,
         bc_flags_changed : Bool,
         no_cache : Bool,
         incremental : Bool,
         strips_private_symbols : Bool,
         unoptimized_bitcode_filename : String? = nil,
-        bitcode_bytesize : Int64 = 0_i64,
+        bitcode_bytesize : UInt64 = 0_u64,
+        explicit_units : Bool = false,
+        follows_raw_handoff : Bool = false,
         simplification_seconds : Float64 = 0.0,
         split_seconds : Float64 = 0.0,
         list_of_input_filenames : Array(String) = [] of String do
@@ -202,6 +204,7 @@ module Crystal
       # prints the reports of the build.
       def perform : Nil
         keep_build_lock
+        resumed_split = @handoff.release_partitions_job.try(&.follows_raw_handoff)
         @progress_tracker.stats = @handoff.stats?
         @progress_tracker.progress = @handoff.progress?
         @compiler.progress_tracker = @progress_tracker
@@ -211,25 +214,13 @@ module Crystal
         workers_seconds = (Time.instant - workers_started_at).total_seconds
         @compiler.verify_line_patches(@handoff.list_of_line_patch_checks)
 
-        link_skipped = false
-        if @kept_every_partition && (job = @handoff.release_partitions_job) && job.incremental && !job.no_cache &&
-           (link_command = @handoff.link_record_command)
-          LinkRecord.with_output_lock(@handoff.output_filename) do
-            if (link_record = LinkRecord.read?(@handoff.output_directory)) &&
-               link_record.describes_link?(@handoff.output_directory, @handoff.output_filename, link_command,
-                 @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
-              link_skipped = true
-              @progress_tracker.stage("Codegen (linking)") { }
-            end
-          end
-        end
-
-        unless link_skipped
-          @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
-            @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
-            @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
-        end
-        write_dwarf_companion(linked: !link_skipped)
+        job = @handoff.release_partitions_job
+        reuse_link = @kept_every_partition && job && job.incremental && !job.no_cache
+        @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
+          @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
+          @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names,
+          strips_private_symbols: job.try(&.strips_private_symbols) || false, reuse_link: !!reuse_link)
+        write_dwarf_companion(linked: !@compiler.link_skipped?)
         keep_incremental_cache
         CacheDir.instance.cleanup if @handoff.cleans_cache_directory?
 
@@ -237,7 +228,8 @@ module Crystal
         if @handoff.stats?
           print @handoff.stats_report_before_codegen
           @compiler.print_codegen_stats(@handoff.list_of_unit_summaries)
-          puts " - object files were built and linked by a compiler process of their own (object stage handoff)"
+          suffix = resumed_split && @build_lock.try(&.close_on_exec?) ? " - resumed split release partitions after raw handoff (build lock inherited)" : ""
+          puts " - object files were built and linked by a compiler process of their own (object stage handoff)#{suffix}"
           puts " - object stage, from its start to the last object file: #{workers_seconds.round(2)} s"
           print @handoff.stats_report_after_codegen
         end
@@ -247,7 +239,7 @@ module Crystal
         lock_file_descriptor = @handoff.lock_file_descriptor
         return unless lock_file_descriptor
 
-        build_lock = IO::FileDescriptor.new(lock_file_descriptor)
+        build_lock = IO::FileDescriptor.new(lock_file_descriptor, close_on_finalize: false)
         build_lock.close_on_exec = true
         @build_lock = build_lock
       end
@@ -268,14 +260,24 @@ module Crystal
       private def build_release_partitions(job : ReleasePartitionsJob) : Nil
         @compiler.release!
         @compiler.n_threads = @handoff.thread_count
-        @compiler.release_partition_workers = job.release_partition_workers
+        unless 1 <= job.part_count <= Int32::MAX
+          raise CompilerError.new("Release partition count must be between 1 and #{Int32::MAX}, got #{job.part_count}")
+        end
+        @compiler.release_units = job.part_count.to_i32 if job.explicit_units
+        if workers = job.release_partition_workers
+          unless 1 <= workers <= Int32::MAX
+            raise CompilerError.new("Invalid release partition worker count: #{workers}")
+          end
+          @compiler.release_partition_workers = workers.to_i32
+        end
         @compiler.no_cache = job.no_cache
         @compiler.incremental = job.incremental
         if budget_bytes = job.memory_budget_bytes
-          MemoryBudget.new(budget_bytes).apply(@compiler, explicit: job.memory_budget_explicit)
+          raise CompilerError.new("Invalid handoff memory budget: #{budget_bytes}") if budget_bytes > Int64::MAX
+          MemoryBudget.new(budget_bytes.to_i64).apply(@compiler, explicit: job.memory_budget_explicit)
         end
 
-        unit = CompilationUnit.new(@compiler, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count)
+        unit = CompilationUnit.new(@compiler, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count.to_i32)
         unit.compile_release_partitions(job) { |split_job| hand_off_split_partitions(split_job) }
 
         @kept_every_partition = unit.kept_every_partition?
@@ -289,7 +291,7 @@ module Crystal
       # when `Process.exec` fails, in which case compilation continues here.
       private def hand_off_split_partitions(split_job : ReleasePartitionsJob) : Nil
         {% unless flag?(:win32) || flag?(:wasm32) %}
-          @handoff.release_partitions_job = split_job
+          @handoff.release_partitions_job = split_job.copy_with(follows_raw_handoff: true)
           handoff_filename = File.join(@handoff.output_directory, "object-stage-handoff.json")
           File.write(handoff_filename, @handoff.to_json)
           if build_lock = @build_lock
@@ -323,8 +325,11 @@ module Crystal
 
       private def write_dwarf_companion(*, linked : Bool = true) : Nil
         {% if flag?(:darwin) %}
-          File.delete?("#{@handoff.output_filename}.dwarf")
-          @compiler.run_dsymutil(@handoff.output_filename) if @handoff.writes_dwarf_companion?
+          destination = LinkRecord.destination(@handoff.output_filename)
+          dwarf = "#{destination}.dwarf"
+          File.delete?(dwarf) if linked
+          return unless @handoff.writes_dwarf_companion?
+          @compiler.run_dsymutil(destination) if linked || !File.exists?(dwarf)
         {% end %}
       end
     end

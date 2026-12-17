@@ -716,7 +716,7 @@ class Crystal::Command
         opts.on("--release-partition-workers NUM", "Optimize at most NUM release partitions at the same time (by default as many as fit in the memory budget or the machine's memory)") do |worker_count|
           compiler.release_partition_workers = parse_release_partition_workers(worker_count)
         end
-        opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default 512 per thread, at most a fifth of this machine's memory)") do |megabytes|
+        opts.on("--object-memory-budget MEGABYTES", "Memory the object file workers may use together (default: ceiling less 256 MiB, at least half the ceiling)") do |megabytes|
           megabyte_count = megabytes.to_i64? || raise Error.new("Invalid object memory budget: #{megabytes}")
           raise Error.new("Invalid object memory budget: #{megabytes}") if megabyte_count < 1
           compiler.codegen_worker_memory_budget_bytes = megabyte_count * 1024 * 1024

@@ -292,29 +292,29 @@ module Crystal
 
     # The current resident set size (RSS) of this process in bytes (macOS:
     # `ri_resident_size`; Linux: `VmRSS`), or 0 where unknown.
-    def self.resident_bytes : Int64
+    def self.resident_bytes : UInt64
       {% if flag?(:darwin) %}
         usage = uninitialized StaticArray(UInt64, 64)
         if LibDarwinProcessUsage.proc_pid_rusage(Process.pid.to_i32, LibDarwinProcessUsage::RUSAGE_INFO_V4, usage.to_unsafe.as(Void*)) == 0
           # rusage_info_v4: after the 16-byte UUID, ri_resident_size is the
           # 7th 64-bit field (index 8).
-          return usage[8].to_i64
+          return usage[8]
         end
       {% elsif flag?(:linux) %}
         return footprint_bytes[0]
       {% end %}
-      0_i64
+      0_u64
     end
 
     # The active process memory charge in bytes (macOS: larger of live RSS
     # `ri_resident_size` and `ri_phys_footprint` so compressed pages count too;
     # Linux: `VmRSS`), falling back to `#footprint_bytes` where `#resident_bytes`
     # is unavailable.
-    def self.process_memory_bytes : Int64
+    def self.process_memory_bytes : UInt64
       {% if flag?(:darwin) %}
         usage = uninitialized StaticArray(UInt64, 64)
         if LibDarwinProcessUsage.proc_pid_rusage(Process.pid.to_i32, LibDarwinProcessUsage::RUSAGE_INFO_V4, usage.to_unsafe.as(Void*)) == 0
-          return {usage[8], usage[9]}.max.to_i64
+          return {usage[8], usage[9]}.max
         end
       {% end %}
       resident = resident_bytes
@@ -327,13 +327,13 @@ module Crystal
     # The process footprint now and its largest value so far, in bytes, as
     # the system counts them (macOS: `phys_footprint`; Linux: `VmRSS` and
     # `VmHWM`). Zero where neither is known.
-    def self.footprint_bytes : {Int64, Int64}
+    def self.footprint_bytes : {UInt64, UInt64}
       {% if flag?(:darwin) %}
         usage = uninitialized StaticArray(UInt64, 64)
         if LibDarwinProcessUsage.proc_pid_rusage(Process.pid.to_i32, LibDarwinProcessUsage::RUSAGE_INFO_V4, usage.to_unsafe.as(Void*)) == 0
           # rusage_info_v4: after the 16-byte UUID, ri_phys_footprint is the
           # 8th 64-bit field and ri_lifetime_max_phys_footprint the 29th.
-          return {usage[9].to_i64, usage[30].to_i64}
+          return {usage[9], usage[30]}
         end
       {% elsif flag?(:linux) %}
         begin
@@ -342,22 +342,22 @@ module Crystal
           STDERR.puts "Could not read /proc/self/status for compiler RSS: #{ex.message}"
         end
       {% end %}
-      {0_i64, 0_i64}
+      {0_u64, 0_u64}
     end
 
     # Reads current and peak resident bytes from Linux process status.
     # Each field may be missing independently. Multiline anchors keep
     # the values on their own lines even when other fields surround them.
-    def self.linux_memory_bytes(status : String) : {Int64, Int64}
+    def self.linux_memory_bytes(status : String) : {UInt64, UInt64}
       resident = status.match(/^VmRSS:[ \t]+(\d+)[ \t]+kB[ \t]*$/m)
       peak = status.match(/^VmHWM:[ \t]+(\d+)[ \t]+kB[ \t]*$/m)
       {status_field_bytes(resident), status_field_bytes(peak)}
     end
 
-    private def self.status_field_bytes(field : Regex::MatchData?) : Int64
-      return 0_i64 unless field
-      kilobytes = field[1].to_i64?
-      return 0_i64 unless kilobytes && kilobytes <= Int64::MAX // 1024
+    private def self.status_field_bytes(field : Regex::MatchData?) : UInt64
+      return 0_u64 unless field
+      kilobytes = field[1].to_u64?
+      return 0_u64 unless kilobytes && kilobytes <= UInt64::MAX // 1024
       kilobytes * 1024
     end
 

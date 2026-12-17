@@ -223,7 +223,7 @@ describe LLVM::Module do
       {% unless LibLLVM::IS_LT_170 %}
         it "optimizes every definition across single-function batches" do
           with_batch_module do |mod, target|
-            mod.run_function_passes_in_batches("instcombine", target, batch_size: 1)
+            mod.run_function_passes_in_batches("instcombine", target, batch_size: 1_u32).should eq(2_u64)
             mod.to_s.should contain("ret i32 %x")
             mod.to_s.should contain("ret i32 %y")
             mod.to_s.should contain("declare void @external()")
@@ -236,7 +236,7 @@ describe LLVM::Module do
       it "leaves an empty selection alone and optimizes only selected definitions by default" do
         with_batch_module do |mod, target|
           original = mod.to_s
-          mod.run_function_passes_in_batches("instcombine", target, list_of_functions: [] of LLVM::Function)
+          mod.run_function_passes_in_batches("instcombine", target, list_of_functions: [] of LLVM::Function).should eq(0_u64)
           mod.to_s.should eq(original)
           mod.run_function_passes_in_batches("instcombine", target,
             list_of_functions: [mod.functions["external"], mod.functions["first"]])
@@ -247,7 +247,7 @@ describe LLVM::Module do
     {% end %}
 
     context "just past the boundary" do
-      [0, -1].each do |size|
+      [0_i64, -1_i64].each do |size|
         it "rejects batch size #{size} before unsigned conversion" do
           with_batch_module do |mod, target|
             expect_raises(ArgumentError, "batch_size must be at least 1, got #{size}") do
@@ -255,6 +255,30 @@ describe LLVM::Module do
             end
           end
         end
+      end
+    end
+
+    {% unless LibLLVM::IS_LT_170 %}
+      it "clears at the trigger and after a partial batch, skipping declarations" do
+        with_batch_module do |mod, target|
+          first = mod.functions["first"]
+          second = mod.functions["second"]
+          functions = [first, mod.functions["external"], second, first]
+          mod.run_function_passes_in_batches("require<domtree>", target, 2_u32, list_of_functions: functions).should eq(2_u64)
+          mod.run_function_passes_in_batches("require<domtree>", target, UInt32::MAX).should eq(1_u64)
+          mod.functions["first"].to_unsafe.should eq(first.to_unsafe)
+          mod.functions["second"].to_unsafe.should eq(second.to_unsafe)
+        end
+      end
+    {% end %}
+
+    it "refuses one more than the LLVM unsigned batch limit before running the pipeline" do
+      with_batch_module do |mod, target|
+        original = mod.to_s
+        expect_raises(ArgumentError, "batch_size must be at most 4294967295, got 4294967296") do
+          mod.run_function_passes_in_batches("instcombine", target, 4_294_967_296_i64)
+        end
+        mod.to_s.should eq(original)
       end
     end
 
