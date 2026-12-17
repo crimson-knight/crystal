@@ -1520,10 +1520,15 @@ end
         with_partition_waves do |unit, _, directory|
           path = File.join(directory, "failed.handoff.bc")
           with_blocked_bitcode_path(path) do
-            original = expect_raises(RuntimeError) { LLVM::MemoryBuffer.from_file(path) }
-            expect_raises(RuntimeError) do
+            # LLVM raises the base Exception with the operating system's text.
+            original = expect_raises(Exception) { LLVM::MemoryBuffer.from_file(path) }
+            original.class.should eq(Exception)
+            original.message.should eq("Is a directory")
+            failure = expect_raises(Exception, "Is a directory") do
               unit.compile_release_partitions(scratch_job(path, [] of String)) { fail "expected read failure" }
-            end.message.should eq(original.message)
+            end
+            failure.class.should eq(original.class)
+            failure.message.should eq(original.message)
           end
         end
       end
