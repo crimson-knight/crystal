@@ -103,7 +103,7 @@ describe "`crystal tool strict`" do
         io/buffered/transfer.cr io/delimited.cr io/hexdump.cr io/multi_writer.cr
         json/lexer/io_based.cr time/instant.cr time/span.cr time/tz.cr uri/uri_parser.cr
         http/content.cr http/formdata/part.cr http/request.cr http/status.cr
-        http/server/context.cr http/server/response.cr http/server/handlers/compress_handler.cr
+        http/server/context.cr http/server/response.cr
         http/server/handlers/error_handler.cr http/web_socket/close_code.cr
         log/broadcast_backend.cr log/entry.cr log/io_backend.cr log/log.cr log/memory_backend.cr
         yaml/nodes.cr
