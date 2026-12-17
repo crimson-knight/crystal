@@ -3307,19 +3307,23 @@ module Crystal
         @@lock.synchronize { @@list_of_filenames.delete(filename) }
       end
 
-      # Attempts every removal and leaves failures registered for a retry.
-      # Preserve an exception already unwinding through the cleanup.
-      def self.delete_all(paths : Array(String) = @@lock.synchronize { @@list_of_filenames.to_a },
-                          *, preserving : Exception? = nil) : Nil
+      # Deletes registered paths, reporting the first error after all attempts.
+      def self.delete_all(paths : Array(String) = @@lock.synchronize { @@list_of_filenames.to_a }) : Nil
+        if failure = remove_files(paths)
+          raise failure
+        end
+      end
+
+      # Returns the first cleanup error so ensure blocks can preserve a
+      # compilation exception. Failed paths stay registered for a retry.
+      def self.remove_files(paths : Array(String)) : File::Error?
         first_error = nil
         paths.each do |filename|
           delete(filename)
         rescue ex : File::Error
           first_error ||= ex
         end
-        if failure = first_error
-          raise failure unless preserving
-        end
+        first_error
       end
     end
 
@@ -4598,7 +4602,7 @@ module Crystal
             end
           end
         rescue ex
-          ReleasePartitionScratch.delete_all(list_of_input_filenames, preserving: ex)
+          ReleasePartitionScratch.remove_files(list_of_input_filenames)
           raise ex
         end
 
@@ -4628,14 +4632,14 @@ module Crystal
         @partition_simplification_seconds = job.simplification_seconds
         @partition_split_seconds = job.split_seconds
         @partition_footprint_bytes = GCTuning.process_memory_bytes
-        original = nil
+        failure : Exception? = nil
         begin
           unless job.list_of_input_filenames.size == @part_count
             raise CompilerError.new("Expected #{@part_count} release partition inputs, got #{job.list_of_input_filenames.size}")
           end
           schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, Time.instant,
-            dispose_inputs: -> { ReleasePartitionScratch.delete_all(job.list_of_input_filenames) },
+            dispose_inputs: -> { ReleasePartitionScratch.remove_files(job.list_of_input_filenames); nil },
             load_input: ->(index : Int32) {
               filename = job.list_of_input_filenames[index]
               buffer = LLVM::MemoryBuffer.from_file(filename)
@@ -4648,10 +4652,13 @@ module Crystal
               buffer
             })
         rescue ex
-          original = ex
-          raise ex
+          failure = ex
         ensure
-          ReleasePartitionScratch.delete_all(job.list_of_input_filenames, preserving: original)
+          cleanup_error = ReleasePartitionScratch.remove_files(job.list_of_input_filenames)
+          failure ||= cleanup_error
+        end
+        if error = failure
+          raise error
         end
       end
 

@@ -93,18 +93,21 @@ module Crystal
         # A successful exec transfers ownership to the next image. On a
         # local return or error this image still owns any remaining files.
         def with_scratch_cleanup(&) : Nil
-          original = nil
+          failure : Exception? = nil
           begin
             yield
           rescue ex
-            original = ex
-            raise ex
+            failure = ex
           ensure
             paths = list_of_input_filenames.dup
             if raw_filename = unoptimized_bitcode_filename
               paths << raw_filename
             end
-            ReleasePartitionScratch.delete_all(paths, preserving: original)
+            cleanup_error = ReleasePartitionScratch.remove_files(paths)
+            failure ||= cleanup_error
+          end
+          if error = failure
+            raise error
           end
         end
 
