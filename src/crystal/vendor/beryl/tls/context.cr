@@ -24,9 +24,13 @@ module Crystal::Beryl::TLS
     # The key exchange groups, in order of preference. The hybrid
     # X25519MLKEM768 comes first, so a connection whose peer supports it
     # is safe from a later quantum attack on its recorded traffic.
-    property list_of_groups : Array(NamedGroup) = [NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::Secp256r1]
+    # Secp384r1 comes last, for a peer that takes nothing else; a client
+    # sends no share for it unless a server asks with HelloRetryRequest.
+    # Each connection that does not negotiate a post-quantum group logs a
+    # warning (see `Socket`).
+    property list_of_groups : Array(NamedGroup) = [NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::Secp256r1, NamedGroup::Secp384r1]
     # The ALPN protocol names (RFC 7301), in order of preference.
-    property list_of_alpn_protocols : Array(String) = [] of String
+    getter list_of_alpn_protocols : Array(String) = [] of String
     property limits : Limits = Limits.new
     # :nodoc:
     #
@@ -37,30 +41,40 @@ module Crystal::Beryl::TLS
     # for TLS (see `require_cnsa_2_profile`).
     getter? requires_cnsa_2_profile : Bool = false
 
-    # Holds every connection made with this context to the CNSA 2.0 profile
-    # for TLS 1.3 (draft-becker-cnsa2-tls-profile-07), with no fallback: a
-    # peer that cannot meet it gets no connection (§5, "the session MUST
-    # fail if any aspect of CNSA compliance is not achieved").
+    # Holds every connection made with this context to negotiation rules
+    # aligned with the Commercial National Security Algorithm Suite 2.0
+    # (CNSA 2.0) algorithm choices for TLS 1.3
+    # (`draft-becker-cnsa2-tls-profile-07`), with no fallback: a peer that
+    # cannot meet them gets no connection (§5, "the session MUST fail if
+    # any aspect of CNSA compliance is not achieved").
     #
     # It sets the cipher suites to TLS_AES_256_GCM_SHA384, the groups and
     # key shares to MLKEM1024 and the signature schemes to mldsa87, each on
     # its own, and from then on:
     # - a handshake does not start while any of those lists holds anything
-    #   else, while a client skips server verification, while a server
-    #   asks for client certificates without requiring one, or while a
-    #   chain this context presents is not an ML-DSA-87 chain;
-    # - a peer's chain must have an ML-DSA-87 leaf key and ML-DSA-87
-    #   signatures on every certificate, and is refused with
-    #   `unsupported_certificate` otherwise;
+    #   else, while a client skips server verification or uses a verifier
+    #   that does not declare trust-anchor validation, while a server asks
+    #   for client certificates without requiring one or uses a client
+    #   verifier that does not declare trust-anchor validation (servers
+    #   default to `ClientVerifyMode::None`), or while a chain this context
+    #   presents is not an ML-DSA-87 chain;
+    # - every certificate presented on the wire must carry an ML-DSA-87
+    #   signature algorithm and the leaf must hold an ML-DSA-87 key, else
+    #   `unsupported_certificate`; verifying those signatures and building
+    #   the path to a trust anchor stay with the configured
+    #   `CertificateVerifier` and `TrustStore`;
     # - a session is resumed only when it was established under the profile.
     #
     # Tickets and cached sessions from before this call are dropped. The
     # rest of the profile is how Beryl always behaves: TLS 1.3 alone,
     # `psk_dhe_ke` alone, no early data.
     #
-    # This is not a validation. Certificate status (§11) and the CNSA
-    # certificate profile stay with whoever issues and distributes the
-    # certificates and their revocation lists.
+    # Certification and formal validation (such as FIPS 140, NIAP, or
+    # national security system accreditation) are outside Beryl's scope:
+    # this switch enforces negotiation and presented-certificate algorithm
+    # rules only. Certificate status (§11) and the CNSA certificate profile
+    # stay with whoever issues and distributes the certificates and their
+    # revocation lists.
     def require_cnsa_2_profile : Nil
       @requires_cnsa_2_profile = true
       @list_of_cipher_suites = [Cnsa2Profile::CIPHER_SUITE]
@@ -133,15 +147,32 @@ module Crystal::Beryl::TLS
       raise Error.new("the CNSA 2.0 profile is required, and #{violation}", AlertDescription::UnsupportedCertificate) if violation
     end
 
+    # Sets the ALPN protocol names (RFC 7301), in order of preference.
+    # Raises `ArgumentError` when any name is empty or longer than 255 bytes
+    # (RFC 7301 §3.1).
+    def list_of_alpn_protocols=(list_of_protocols : Array(String)) : Array(String)
+      list_of_protocols.each { |protocol| check_alpn_protocol(protocol) }
+      @list_of_alpn_protocols = list_of_protocols
+    end
+
     # Sets one ALPN protocol, as `OpenSSL::SSL::Context#alpn_protocol=`.
+    # Raises `ArgumentError` when *protocol* is empty or longer than 255
+    # bytes (RFC 7301 §3.1).
     def alpn_protocol=(protocol : String) : String
+      check_alpn_protocol(protocol)
       @list_of_alpn_protocols = [protocol]
       protocol
     end
 
     # Alias of `list_of_alpn_protocols=`.
     def alpn_protocols=(list_of_protocols : Array(String)) : Array(String)
-      @list_of_alpn_protocols = list_of_protocols
+      self.list_of_alpn_protocols = list_of_protocols
+    end
+
+    private def check_alpn_protocol(protocol : String) : Nil
+      if protocol.bytesize == 0 || protocol.bytesize > 255
+        raise ArgumentError.new("an ALPN protocol name must be 1 to 255 bytes, not #{protocol.bytesize}")
+      end
     end
 
     # Client settings.
