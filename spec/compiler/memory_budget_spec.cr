@@ -1011,7 +1011,8 @@ class Crystal::Compiler::CompilationUnit
       partition.index.should eq(1)
       partition.reload_if_spilled
       partition.spec_resident?.should be_true
-      partition.llvm_mod.to_s.should eq(original)
+      # LLVM records the source path as the module identifier on reload.
+      partition.llvm_mod.to_s.should eq("; ModuleID = '#{path}'\n#{original}")
       File.exists?(path).should be_false
       partition.index.should eq(1)
     ensure
@@ -1093,7 +1094,10 @@ end
 describe Crystal::Compiler::CompilationUnit do
   describe "#compile_partition_waves" do
     it "disposes the context on spill and reloads exactly the same partition" do
-      with_partition_waves { |unit, mod, _| unit.check_partition_lifetime(mod) }
+      with_partition_waves do |unit, mod, directory|
+        unit.check_partition_lifetime(mod)
+        Dir.glob(File.join(directory, "*.spill.bc")).should be_empty
+      end
     end
 
     context "at the boundary of the final input copy" do
@@ -1113,8 +1117,8 @@ describe Crystal::Compiler::CompilationUnit do
       end
     end
 
-    {% unless flag?(:without_mt) %}
-      context "just past the boundary of a removable spill file" do
+    context "just past the boundary of a removable spill file" do
+      {% unless flag?(:without_mt) %}
         it "returns the sole permit and propagates the deletion error after both workers finish" do
           with_partition_waves do |unit, mod, directory|
             unit.spec_finishes.should be_empty
@@ -1127,8 +1131,14 @@ describe Crystal::Compiler::CompilationUnit do
             Dir.glob(File.join(directory, "*.spill.bc")).size.should eq(2)
           end
         end
-      end
-    {% end %}
+      {% else %}
+        it "propagates the first serial deletion error" do
+          with_partition_waves do |unit, mod, _|
+            expect_raises(File::Error, ".spill.bc") { unit.run_one_permit_waves(mod, deletion_failure: true) }
+          end
+        end
+      {% end %}
+    end
   end
 end
 
@@ -1203,3 +1213,41 @@ end
     end
   end
 {% end %}
+
+describe Crystal::Compiler::ReleasePartitionScratch do
+  describe ".track" do
+    it "registers an input only once and removes it on signal cleanup" do
+      with_tempfile("tracked-input") do |path|
+        File.write(path, "pending")
+        2.times { Crystal::Compiler::ReleasePartitionScratch.track(path) }
+        File.exists?(path).should be_true
+        Crystal::Compiler::ReleasePartitionScratch.delete_all
+        File.exists?(path).should be_false
+      end
+    end
+
+    context "at the boundary of an absent file" do
+      it "allows a consumer to remove the file first" do
+        with_tempfile("absent-input") do |path|
+          Crystal::Compiler::ReleasePartitionScratch.track(path)
+          Crystal::Compiler::ReleasePartitionScratch.delete(path)
+          File.exists?(path).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary of a removable file" do
+      it "keeps the path registered when unlink fails" do
+        with_tempfile("blocked-input") do |path|
+          Dir.mkdir_p(path)
+          Crystal::Compiler::ReleasePartitionScratch.track(path)
+          expect_raises(File::Error, "Error deleting file") { Crystal::Compiler::ReleasePartitionScratch.delete(path) }
+          Dir.delete(path)
+          File.write(path, "retry")
+          Crystal::Compiler::ReleasePartitionScratch.delete_all
+          File.exists?(path).should be_false
+        end
+      end
+    end
+  end
+end

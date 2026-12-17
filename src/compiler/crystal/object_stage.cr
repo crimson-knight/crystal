@@ -229,7 +229,8 @@ module Crystal
           print @handoff.stats_report_before_codegen
           @compiler.print_codegen_stats(@handoff.list_of_unit_summaries)
           suffix = resumed_split && @build_lock.try(&.close_on_exec?) ? " - resumed split release partitions after raw handoff (build lock inherited)" : ""
-          puts " - object files were built and linked by a compiler process of their own (object stage handoff)#{suffix}"
+          puts " - object files were built and linked by a compiler process of their own (object stage handoff)"
+          @compiler.stdout.puts(suffix) unless suffix.empty?
           puts " - object stage, from its start to the last object file: #{workers_seconds.round(2)} s"
           print @handoff.stats_report_after_codegen
         end

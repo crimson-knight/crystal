@@ -282,6 +282,33 @@ describe LLVM::Module do
       end
     end
 
+    {% unless LibLLVM::IS_LT_170 %}
+      it "clears the loop manager before releasing its function proxy" do
+        with_batch_module do |_, target|
+          context = LLVM::Context.new
+          begin
+            loop_mod = parse_ir_module(context, <<-LLVM)
+              define i32 @count(i32 %n) {
+              entry:
+                br label %loop
+              loop:
+                %i = phi i32 [0, %entry], [%next, %loop]
+                %next = add i32 %i, 1
+                %done = icmp eq i32 %next, %n
+                br i1 %done, label %exit, label %loop
+              exit:
+                ret i32 %next
+              }
+              LLVM
+            loop_mod.run_function_passes_in_batches("loop(require<iv-users>)", target, 1_u32).should eq(1_u64)
+            loop_mod.to_s.should contain("ret i32 %next")
+          ensure
+            context.dispose
+          end
+        end
+      end
+    {% end %}
+
     it "reports the offending pass or the LLVM version requirement" do
       expected = {{ LibLLVM::IS_LT_170 }} ? "batched function passes need LLVM 17 or later" : "invalid-batch-pass"
       with_batch_module do |mod, target|
