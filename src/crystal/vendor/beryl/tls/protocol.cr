@@ -113,7 +113,7 @@ module Crystal::Beryl::TLS
 
     # Returns whether `KeyExchange.generate` has an exchange for this group.
     def supported? : Bool
-      in?(X25519MLKEM768, MLKEM1024, X25519, Secp256r1)
+      in?(X25519MLKEM768, MLKEM1024, X25519, Secp256r1, Secp384r1)
     end
 
     # Returns whether the exchange on this group holds against an attacker

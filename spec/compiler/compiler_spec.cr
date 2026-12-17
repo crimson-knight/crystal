@@ -2,6 +2,34 @@ require "../spec_helper"
 require "./spec_helper"
 require "../support/gc_tuning_state"
 
+private def with_straight_through_probe(label : String, & : Crystal::Compiler, Crystal::Compiler::Source, String, String ->) : Nil
+  with_tempfile(label, "#{label}.dwarf") do |path, dwarf|
+    source_path = "spec/compiler-cli/fixtures/empty-hello-world.cr"
+    source = Crystal::Compiler::Source.new(source_path, File.read(source_path))
+    compiler = Crystal::Compiler.new
+    compiler.prelude = "empty"
+    compiler.straight_through = true
+    yield compiler, source, path, dwarf
+    Process.capture(path).should eq("hello world\n")
+  end
+end
+
+private def macos_straight_through_compiler : Crystal::Compiler
+  compiler = Crystal::Compiler.new
+  compiler.release!
+  compiler.codegen_target = Crystal::Codegen::Target.new("aarch64-apple-macosx26.0")
+  compiler.straight_through = true
+  compiler
+end
+
+# Exercise the direct linker's completion step without requiring a second
+# platform's linker. The initial companion comes from a native build.
+class CompanionRelinkCompiler < Crystal::Compiler
+  def finish_link(output : String, *, linked : Bool) : Nil
+    update_dwarf_companion(output, linked: linked)
+  end
+end
+
 describe "Compiler" do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -33,31 +61,281 @@ describe "Compiler" do
     end
   end
 
-  describe "dsymutil" do
-    it "is skipped for unoptimized builds and runs for optimized builds" do
+  describe "#dsymutil?" do
+    it "is skipped by default for both unoptimized and optimized builds" do
       compiler = Crystal::Compiler.new
       compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
 
-      compiler.optimization_mode = Crystal::Compiler::OptimizationMode::O2
-      compiler.dsymutil?.should be_true
+      compiler.debug = Crystal::Debug::All
+      compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
+
+      Crystal::Compiler::OptimizationMode.each do |mode|
+        compiler = Crystal::Compiler.new
+        compiler.optimization_mode = mode
+        compiler.dsymutil?.should be_false
+        compiler.writes_dwarf_companion?.should be_false
+      end
 
       compiler = Crystal::Compiler.new
       compiler.release!
-      compiler.dsymutil?.should be_true
+      compiler.dsymutil?.should be_false
+      compiler.writes_dwarf_companion?.should be_false
     end
 
-    it "follows an explicit setting" do
+    context "at the boundary" do
+      it "accepts an explicit opt-in" do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.dsymutil = true
+        compiler.dsymutil?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "honors a later opt-out" do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.dsymutil = true
+        compiler.dsymutil?.should be_true
+        compiler.dsymutil = false
+        compiler.dsymutil?.should be_false
+      end
+    end
+  end
+
+  describe "#writes_dwarf_companion?" do
+    it "requires opt-in even with debug information" do
       compiler = Crystal::Compiler.new
+      compiler.debug = Crystal::Debug::All
+      compiler.writes_dwarf_companion?.should be_false
+    end
+
+    context "at the boundary" do
+      it "requires a macOS host and target with debug info" do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.dsymutil = true
+        compiler.codegen_target = Crystal::Codegen::Target.new("aarch64-apple-macosx26.0")
+        compiler.writes_dwarf_companion?.should eq({{ flag?(:darwin) }})
+      end
+    end
+
+    context "just past the boundary" do
+      it "skips a cross-link, disabled debug or another target independently" do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.dsymutil = true
+        compiler.cross_compile = true
+        compiler.writes_dwarf_companion?.should be_false
+        compiler.cross_compile = false
+        compiler.debug = Crystal::Debug::None
+        compiler.writes_dwarf_companion?.should be_false
+        compiler.debug = Crystal::Debug::Default
+        compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-unknown-linux-gnu")
+        compiler.dsymutil?.should be_true
+        compiler.writes_dwarf_companion?.should be_false
+        compiler.codegen_target = Crystal::Codegen::Target.new("wasm32-unknown-wasi")
+        compiler.writes_dwarf_companion?.should be_false
+      end
+    end
+  end
+
+  describe "#debug" do
+    it "defaults to source debug for a release build" do
+      compiler = Crystal::Compiler.new
+      compiler.release!
+      compiler.debug.should eq(Crystal::Debug::Default)
+    end
+
+    context "at the boundary" do
+      it "keeps default debug for straight-through source branches" do
+        compiler = macos_straight_through_compiler
+        compiler.debug.should eq(Crystal::Debug::Default)
+      end
+    end
+
+    context "just past the boundary" do
+      it "disables source debug on explicit request" do
+        compiler = macos_straight_through_compiler
+        compiler.debug = Crystal::Debug::None
+        compiler.debug.should_not eq(Crystal::Debug::Default)
+        compiler.debug.should eq(Crystal::Debug::None)
+      end
+    end
+  end
+
+  describe "#debug=" do
+    it "sets the source and object levels together" do
+      compiler = Crystal::Compiler.new
+      compiler.debug = Crystal::Debug::All
+      compiler.debug.should eq(Crystal::Debug::All)
+      compiler.effective_debug.should eq(Crystal::Debug::All)
+    end
+
+    context "at the boundary" do
+      it "distinguishes explicit default DWARF from disposable DWARF" do
+        compiler = macos_straight_through_compiler
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.debug = Crystal::Debug::Default
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+        compiler.debug = Crystal::Debug::All
+        compiler.effective_debug.should eq(Crystal::Debug::All)
+      end
+    end
+
+    context "just past the boundary" do
+      it "disables emission even after enabling the companion" do
+        compiler = macos_straight_through_compiler
+        compiler.dsymutil = true
+        compiler.debug = Crystal::Debug::None
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.writes_dwarf_companion?.should be_false
+      end
+    end
+  end
+
+  describe "#effective_debug" do
+    it "keeps DWARF when straight-through linking requests a companion" do
+      compiler = Crystal::Compiler.new
+      compiler.straight_through = true
       compiler.dsymutil = true
-      compiler.dsymutil?.should be_true
-
-      compiler = Crystal::Compiler.new
-      compiler.release!
-      compiler.dsymutil = false
-      compiler.dsymutil?.should be_false
+      compiler.effective_debug.should eq(Crystal::Debug::Default)
     end
 
-    {% if flag?(:darwin) %}
+    context "at the boundary" do
+      it "retains DWARF for ordinary release objects" do
+        compiler = Crystal::Compiler.new
+        compiler.release!
+        compiler.debug.should eq(Crystal::Debug::Default)
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+      end
+    end
+
+    context "just past the boundary" do
+      it "omits only disposable macOS DWARF and restores it for each consumer" do
+        compiler = macos_straight_through_compiler
+        compiler.dsymutil?.should be_false
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.dsymutil = true
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+        compiler.dsymutil = false
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.cross_compile = true
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+        compiler.cross_compile = false
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.emit_targets = Crystal::Compiler::EmitTarget::OBJ
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+        compiler.emit_targets = Crystal::Compiler::EmitTarget::None
+        compiler.effective_debug.should eq(Crystal::Debug::None)
+        compiler.codegen_target = Crystal::Codegen::Target.new("x86_64-unknown-linux-gnu")
+        compiler.effective_debug.should eq(Crystal::Debug::Default)
+      end
+    end
+  end
+
+  describe "#build" do
+    it "runs a straight-through program without a companion by default" do
+      with_straight_through_probe("dsym_build_default") do |compiler, source, path, dwarf|
+        compiler.build(source, path)
+        File.exists?(dwarf).should be_false
+      end
+    end
+
+    context "at the boundary" do
+      it "writes the requested companion on macOS before discarding objects" do
+        with_straight_through_probe("dsym_build_optin") do |compiler, source, path, dwarf|
+          compiler.dsymutil = true
+          compiler.build(source, path)
+          File.exists?(dwarf).should eq({{ flag?(:darwin) }})
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "skips a requested companion when debug is disabled" do
+        with_straight_through_probe("dsym_build_disabled") do |compiler, source, path, dwarf|
+          compiler.dsymutil = true
+          compiler.debug = Crystal::Debug::None
+          compiler.build(source, path)
+          File.exists?(dwarf).should be_false
+        end
+      end
+    end
+  end
+
+  describe "#compile_configure_program" do
+    it "runs a straight-through program without a companion by default" do
+      with_straight_through_probe("dsym_compile_configure_program_default") do |compiler, source, path, dwarf|
+        compiler.compile_configure_program(source, path) do |program|
+          program.flags.should contain("debug")
+        end
+        File.exists?(dwarf).should be_false
+      end
+    end
+
+    context "at the boundary" do
+      it "writes the requested companion on macOS before discarding objects" do
+        with_straight_through_probe("dsym_compile_configure_program_optin") do |compiler, source, path, dwarf|
+          compiler.dsymutil = true
+          compiler.compile_configure_program(source, path) do |program|
+            program.flags.should contain("debug")
+          end
+          File.exists?(dwarf).should eq({{ flag?(:darwin) }})
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "skips a requested companion when debug is disabled" do
+        with_straight_through_probe("dsym_compile_configure_program_disabled") do |compiler, source, path, dwarf|
+          compiler.dsymutil = true
+          compiler.debug = Crystal::Debug::None
+          compiler.compile_configure_program(source, path) do |program|
+            program.flags.should_not contain("debug")
+          end
+          File.exists?(dwarf).should be_false
+        end
+      end
+    end
+  end
+
+  {% if flag?(:darwin) %}
+    describe "#update_dwarf_companion" do
+      it "removes the previous companion when a non-macOS target replaces the executable" do
+        with_tempfile("retarget", "retarget.dwarf") do |path, dwarf|
+          source_path = "spec/compiler-cli/fixtures/empty-hello-world.cr"
+          compiler = CompanionRelinkCompiler.new
+          compiler.prelude = "empty"
+          compiler.dsymutil = true
+          compiler.build(Crystal::Compiler::Source.new(source_path, File.read(source_path)), path)
+          File.exists?(dwarf).should be_true
+          previous = File.read(dwarf)
+
+          compiler.codegen_target = Crystal::Codegen::Target.new("wasm32-unknown-wasi")
+          compiler.writes_dwarf_companion?.should be_false
+          compiler.finish_link(path, linked: false)
+          File.read(dwarf).should eq(previous)
+
+          compiler.finish_link(path, linked: true)
+          File.exists?(dwarf).should be_false
+        end
+      end
+
+      it "skips the .dwarf file by default in a release build and writes it with --dsymutil" do
+        with_tempfile("compiler_spec_dsymutil_release", "compiler_spec_dsymutil_release.dwarf") do |path, dwarf_path|
+          Crystal::Command.run ["build", "--release"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_false
+
+          Crystal::Command.run ["build", "--release", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_true
+        end
+      end
+
       it "writes the .dwarf file only when asked for in a development build" do
         # The tempfile helper removes both files afterward.
         with_tempfile("compiler_spec_dsymutil", "compiler_spec_dsymutil.dwarf") do |path, dwarf_path|
@@ -65,39 +343,54 @@ describe "Compiler" do
           Process.capture(path).should eq("Hello!")
           File.exists?(dwarf_path).should be_false
 
+          Crystal::Command.run ["build", "--debug"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+          Process.capture(path).should eq("Hello!")
+          File.exists?(dwarf_path).should be_false
+
           Crystal::Command.run ["build", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
           Process.capture(path).should eq("Hello!")
           File.exists?(dwarf_path).should be_true
         end
       end
 
-      it "writes the .dwarf file when asked for after an incremental build that reuses the program" do
-        with_tempfile("compiler_spec_dsymutil_incremental", "compiler_spec_dsymutil_incremental.dwarf") do |path, dwarf_path|
-          # `Crystal::Command.run` consumes its arguments: give each run a new array.
-          build = ["build", "--incremental"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
-          Crystal::Command.run build.dup
-          File.exists?(dwarf_path).should be_false
-          executable_time = File.info(path).modification_time
+      context "at the boundary" do
+        it "writes the .dwarf file when asked for after an incremental build that reuses the program" do
+          with_tempfile("compiler_spec_dsymutil_incremental", "compiler_spec_dsymutil_incremental.dwarf") do |path, dwarf_path|
+            # `Crystal::Command.run` consumes its arguments: give each run a new array.
+            build = ["build", "--incremental"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+            Crystal::Command.run build.dup
+            File.exists?(dwarf_path).should be_false
+            executable_time = File.info(path).modification_time
 
-          Crystal::Command.run build.dup.push("--dsymutil")
-          File.info(path).modification_time.should eq(executable_time)
-          Process.capture(path).should eq("Hello!")
-          File.exists?(dwarf_path).should be_true
+            Crystal::Command.run build.dup.push("--dsymutil")
+            File.info(path).modification_time.should eq(executable_time)
+            Process.capture(path).should eq("Hello!")
+            File.exists?(dwarf_path).should be_true
+          end
         end
       end
 
-      it "removes the .dwarf file of the executable a new link replaces" do
-        with_tempfile("compiler_spec_dsymutil_relink", "compiler_spec_dsymutil_relink.dwarf") do |path, dwarf_path|
-          Crystal::Command.run ["build", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
-          File.exists?(dwarf_path).should be_true
+      context "just past the boundary" do
+        it "removes the .dwarf file of the executable a new link replaces" do
+          with_tempfile("compiler_spec_dsymutil_relink", "compiler_spec_dsymutil_relink.dwarf") do |path, dwarf_path|
+            Crystal::Command.run ["build", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+            File.exists?(dwarf_path).should be_true
 
-          Crystal::Command.run ["build", "--no-debug"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
-          Process.capture(path).should eq("Hello!")
-          File.exists?(dwarf_path).should be_false
+            Crystal::Command.run ["build", "--no-debug"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+            Process.capture(path).should eq("Hello!")
+            File.exists?(dwarf_path).should be_false
+
+            Crystal::Command.run ["build", "--release", "--dsymutil"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+            File.exists?(dwarf_path).should be_true
+
+            Crystal::Command.run ["build", "--release"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])
+            Process.capture(path).should eq("Hello!")
+            File.exists?(dwarf_path).should be_false
+          end
         end
       end
-    {% end %}
-  end
+    end
+  {% end %}
 end
 
 # The functions a wasm32 build leaves out of asyncify, with and without a collector.

@@ -125,9 +125,6 @@ module Crystal
         getter output_directory : String
         getter output_filename : String
         getter? writes_dwarf_companion : Bool
-        # Whether dsymutil runs in the background (see
-        # `Compiler#start_dsymutil_in_background`).
-        getter? writes_dwarf_companion_in_background : Bool = false
         getter? cleans_cache_directory : Bool
 
         # The open, locked `compiler.lock` of the output directory, inherited
@@ -166,7 +163,6 @@ module Crystal
                        @list_of_unit_summaries, @stats_report_before_codegen, @stats_report_after_codegen,
                        @pending_incremental_cache_filename, @list_of_warnings, @error_on_warnings,
                        @list_of_line_patch_checks = [] of LinePatch::Verification::Check,
-                       @writes_dwarf_companion_in_background = false,
                        @link_record_command = nil, @list_of_object_names = [] of String,
                        @list_of_hash_record_names = [] of String,
                        @release_partitions_job : ReleasePartitionsJob? = nil)
@@ -215,7 +211,6 @@ module Crystal
         workers_seconds = (Time.instant - workers_started_at).total_seconds
         @compiler.verify_line_patches(@handoff.list_of_line_patch_checks)
 
-        strips_private_symbols = @handoff.release_partitions_job.try(&.strips_private_symbols) || false
         link_skipped = false
         if @kept_every_partition && (job = @handoff.release_partitions_job) && job.incremental && !job.no_cache &&
            (link_command = @handoff.link_record_command)
@@ -232,8 +227,7 @@ module Crystal
         unless link_skipped
           @compiler.link_object_files(@handoff.linker_name, @handoff.linker_command,
             @handoff.list_of_linker_arguments, @handoff.output_filename, @handoff.output_directory,
-            @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names,
-            strips_private_symbols: strips_private_symbols)
+            @handoff.link_record_command, @handoff.list_of_object_names, @handoff.list_of_hash_record_names)
         end
         write_dwarf_companion(linked: !link_skipped)
         keep_incremental_cache
@@ -329,15 +323,8 @@ module Crystal
 
       private def write_dwarf_companion(*, linked : Bool = true) : Nil
         {% if flag?(:darwin) %}
-          dwarf_filename = "#{@handoff.output_filename}.dwarf"
-          File.delete?(dwarf_filename) if linked
-          return unless @handoff.writes_dwarf_companion?
-          return if !linked && File.exists?(dwarf_filename)
-          if @handoff.writes_dwarf_companion_in_background?
-            @compiler.start_dsymutil_in_background(@handoff.output_filename, @build_lock)
-          else
-            @compiler.run_dsymutil(@handoff.output_filename)
-          end
+          File.delete?("#{@handoff.output_filename}.dwarf")
+          @compiler.run_dsymutil(@handoff.output_filename) if @handoff.writes_dwarf_companion?
         {% end %}
       end
     end

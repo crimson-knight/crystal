@@ -153,9 +153,41 @@ module Crystal
     # Controls generation of frame pointers.
     property frame_pointers = FramePointers::Auto
 
-    # If `true`, the executable will be generated with debug code
-    # that can be understood by `gdb` and `lldb`.
-    property debug = Debug::Default
+    @debug : Debug? = nil
+
+    # Sets the debug info level (`-d`/`--debug`, `--no-debug`). An explicit
+    # level is both what the program sees through `flag?(:debug)` and what
+    # `#effective_debug` emits, in every kind of build.
+    def debug=(debug : Debug) : Debug
+      @debug = debug
+    end
+
+    # The debug info level the program is compiled for: the level given to
+    # `#debug=`, or `Debug::Default`. It decides whether the program sees
+    # `flag?(:debug)`, so a build compiles the same source branches whatever
+    # `#effective_debug` emits.
+    def debug : Debug
+      @debug || Debug::Default
+    end
+
+    # The debug info level written into the objects: `#debug`, except that a
+    # macOS `--straight-through` build without `--dsymutil` (and without
+    # `--cross-compile` or `--emit`) and without an explicit `#debug=` writes
+    # none. Mach-O `ld` does not copy `__DWARF` into the linked executable and
+    # `--straight-through` deletes its throwaway `.o` directory after linking,
+    # so that DWARF could never be read. The program is the same either way:
+    # only the debug map and the unreadable DWARF are left out.
+    def effective_debug : Debug
+      if explicit = @debug
+        return explicit
+      end
+
+      if @codegen_target.macos? && straight_through? && !dsymutil? && !@cross_compile && @emit_targets.none?
+        Debug::None
+      else
+        Debug::Default
+      end
+    end
 
     # If `true`, `.ll` files will be generated in the default cache
     # directory for each generated LLVM module.
@@ -612,19 +644,26 @@ module Crystal
 
     # Whether to run `dsymutil` after linking on macOS. It writes the
     # `<output>.dwarf` file that exception backtraces read file and line
-    # numbers from, and adds about 0.2 s to every build of a mid-size app.
+    # numbers from.
     #
-    # `nil` (the default) runs it for optimized builds (`--release` or
-    # `-O1` and above) and skips it for unoptimized development builds.
-    # `crystal run`, `crystal spec` and `crystal eval` set it to `true`,
-    # because they run the program right away. Set by `--dsymutil` and
-    # `--no-dsymutil`. Has no effect on other platforms or without debug info.
+    # `nil` (the default) skips it for all `crystal build` builds, including
+    # `--release` and `-O1`..`-O3`/`-Os`/`-Oz`. `crystal run`, `crystal spec`,
+    # `crystal eval` and `crystal watch --run` default to `true` and accept
+    # `--no-dsymutil`. The playground always requests it. The setting has
+    # no effect on other platforms, for non-macOS targets,
+    # with `--cross-compile`, or without debug info.
     property dsymutil : Bool? = nil
 
-    # Returns whether `dsymutil` runs after linking (see `#dsymutil`).
+    # Returns whether `dsymutil` is enabled for this build (see `#dsymutil`).
     def dsymutil? : Bool
-      dsymutil = @dsymutil
-      dsymutil.nil? ? !optimization_mode.o0? : dsymutil
+      @dsymutil || false
+    end
+
+    # Returns whether this build writes a `.dwarf` companion with `dsymutil`:
+    # only on a macOS host targeting macOS, not cross-compiling, with debug
+    # information enabled and `#dsymutil?` true.
+    def writes_dwarf_companion? : Bool
+      {{ flag?(:darwin) }} && @codegen_target.macos? && !@cross_compile && !effective_debug.none? && dsymutil?
     end
 
     property dependency_printer : DependencyPrinter? = nil
@@ -655,9 +694,10 @@ module Crystal
     # object files in a throwaway directory that is deleted once the
     # executable is linked (see `CacheDir#with_throwaway_directory`), so the
     # cache directory is left as it was. It still splits a release build into
-    # partitions and keeps the thread limit, and it builds the same objects
-    # and executable as a clean build. Meant for CI, where nothing builds the
-    # program again. Mutually exclusive with `--incremental`. (`run`, `spec`
+    # partitions and keeps the thread limit. Source flags and program behavior
+    # match a clean build. On macOS, disposable objects may omit DWARF and
+    # the executable's debug map (see `#effective_debug`). Meant for CI.
+    # Mutually exclusive with `--incremental`. (`run`, `spec`
     # and `eval` still write the executable they run into the cache directory,
     # and delete it after running it.)
     property? straight_through = false
@@ -755,6 +795,18 @@ module Crystal
       CacheDir.instance.with_throwaway_directory do
         compile_with_cache(source, output_filename) { |program| yield program }
       end
+    end
+
+    @output_reservation : TempExecutable::Reservation?
+
+    # Builds into a one-use executable reserved by run, spec or eval.
+    # These commands link in this process so cleanup stays with the owner.
+    def build(source : Array(Source), reservation : TempExecutable::Reservation) : Nil
+      @output_reservation = reservation
+      build(source, reservation.path)
+    ensure
+      @output_reservation = nil
+      reservation.close
     end
 
     # Compiles the given *source* into *output_filename* without returning a
@@ -884,15 +936,17 @@ module Crystal
           # The same sources built with other settings are another build.
           any_changed ||= cached_data.build_shape_identity != build_shape_identity
 
-          unless any_changed
+          unless any_changed || @no_cache || @output_reservation
             # An executable at the output path is kept only when it is the
             # one the previous compilation linked (see `LinkRecord`).
-            expanded_output = File.expand_path(output_filename)
+            expanded_output = LinkRecord.destination(output_filename)
             cache_directory = CacheDir.instance.directory_for(source)
-            link_record = @no_cache ? nil : LinkRecord.read?(cache_directory)
-            if link_record && link_record.describes_executable?(cache_directory, expanded_output)
-              compilation_skipped = true
-              @compilation_skipped = true
+            LinkRecord.with_output_lock(expanded_output) do
+              link_record = LinkRecord.read?(cache_directory)
+              if link_record && link_record.describes_executable?(cache_directory, expanded_output)
+                compilation_skipped = true
+                @compilation_skipped = true
+              end
             end
           end
         end
@@ -999,10 +1053,9 @@ module Crystal
         end
       end
 
-      {% if flag?(:darwin) %}
-        # The executable from the previous build was kept as is.
-        update_dwarf_companion(File.expand_path(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
-      {% end %}
+      if {{ flag?(:darwin) }} && outcome.compilation_skipped? && !@cross_compile
+        update_dwarf_companion(LinkRecord.destination(output_filename), linked: false)
+      end
 
       @progress_tracker.clear
       print_macro_run_stats(outcome.macro_run_stats)
@@ -1364,7 +1417,7 @@ module Crystal
 
       llvm_modules = @progress_tracker.stage("Codegen (crystal)") do
         GCTuning.with_ir_generation_divisor do
-          program.codegen node, debug: debug, frame_pointers: frame_pointers,
+          program.codegen node, debug: effective_debug, frame_pointers: frame_pointers,
             single_module: is_single_module, release_typed_bodies: !shares_typed_program_with_build_server?,
             module_spill: module_spill, module_segment_instructions: @module_segment_instructions.to_i64
         end
@@ -1476,9 +1529,7 @@ module Crystal
             release_front_end_memory: release_front_end_memory
         end
 
-        {% if flag?(:darwin) %}
-          update_dwarf_companion(output_filename, linked: !@link_skipped)
-        {% end %}
+        update_dwarf_companion(LinkRecord.destination(output_filename), linked: !@link_skipped) if {{ flag?(:darwin) }}
 
         {% if flag?(:msvc) %}
           copy_dlls(link_context, output_filename) unless static?
@@ -1555,53 +1606,14 @@ module Crystal
     # Brings `<output>.dwarf` in line with the executable after a build. A
     # fresh link removes the companion an earlier build left, which describes
     # the executable this build replaced; then dsymutil writes a new one when
-    # `#dsymutil?` asks for it and the program has debug information. A build
-    # that reused the executable keeps its companion, or writes the missing
-    # one when asked for.
-    private def update_dwarf_companion(output_filename, *, linked : Bool)
+    # `#writes_dwarf_companion?` is true. A build that reused the executable
+    # keeps its companion, or writes the missing one when asked for.
+    private def update_dwarf_companion(output_filename : String, *, linked : Bool) : Nil
       dwarf_filename = "#{output_filename}.dwarf"
       File.delete?(dwarf_filename) if linked
-      return if debug.none? || !dsymutil?
+      return unless writes_dwarf_companion?
 
       run_dsymutil(output_filename) unless File.exists?(dwarf_filename)
-    end
-
-    # Whether dsymutil runs in the background after an incremental build
-    # links: the build ends without waiting for the `<output>.dwarf`
-    # companion, which appears a few seconds later. Only when nothing asked
-    # for dsymutil explicitly (`crystal run` and `crystal spec` ask, because
-    # they run the program right away; so does `--dsymutil`).
-    def dwarf_companion_in_background? : Bool
-      @incremental && @dsymutil.nil?
-    end
-
-    # Starts dsymutil for *filename* and returns without waiting for it. It
-    # writes the companion under a temporary name and renames it into place,
-    # so a program never reads a partial file (a program that starts before
-    # then prints its backtraces without file and line). The process keeps
-    # *build_lock*, the locked `compiler.lock` of the cache directory, until
-    # it ends: the next build of the same program waits for it before it
-    # touches the object files dsymutil reads or links a new executable.
-    protected def start_dsymutil_in_background(filename : String, build_lock : IO::FileDescriptor?) : Nil
-      dsymutil = Process.find_executable("dsymutil")
-      return unless dsymutil
-
-      reclaim_pre_partition_memory if @memory_budget
-      @progress_tracker.stage("dsymutil") do
-        # The script first closes every inherited descriptor but the lock:
-        # a pipe a caller waits on (the build server's status pipe, a
-        # client's socket) must not stay open until dsymutil ends.
-        script = %(for fd in $(ls /dev/fd); do if [ "$fd" -gt 2 ] && [ "$fd" != "$3" ]; then eval "exec $fd>&-"; fi; done 2>/dev/null; ) +
-                 %("$1" --flat -o "$2.dwarf.tmp" "$2" && mv -f "$2.dwarf.tmp" "$2.dwarf" || rm -f "$2.dwarf.tmp")
-        lock_descriptor = build_lock.try(&.fd) || -1
-        build_lock.try &.close_on_exec = false
-        begin
-          Process.new("/bin/sh", ["-c", script, "sh", dsymutil, filename, lock_descriptor.to_s],
-            input: Process::Redirect::Close, output: Process::Redirect::Close, error: Process::Redirect::Close)
-        ensure
-          build_lock.try &.close_on_exec = true
-        end
-      end
     end
 
     protected def run_dsymutil(filename)
@@ -1998,7 +2010,7 @@ module Crystal
           unless list_of_jobs.empty?
             # The process the object stage is handed to would outlive the
             # throwaway directory of a straight-through build.
-            if object_stage_handoff? && !straight_through?
+            if object_stage_handoff? && !straight_through? && !@output_reservation
               hand_off_object_stage(link_context, program, macro_run_stats, units, list_of_jobs, n_threads, worker_executable,
                 output_filename, output_dir, object_names, stage_started_at, build_lock)
             end
@@ -2023,12 +2035,14 @@ module Crystal
         end
       end
 
-      # We check again because maybe this directory was created in between (maybe with a macro run)
-      if Dir.exists?(output_filename)
-        raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
+      # A macro may have created a directory since option parsing. Private
+      # replacements must go through ownership validation before cleanup.
+      unless @output_reservation
+        if Dir.exists?(output_filename)
+          raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
+        end
+        output_filename = LinkRecord.destination(output_filename)
       end
-
-      output_filename = File.expand_path(output_filename)
 
       # A unit that splits off an island (see `Compiler#release_islands?`) knows
       # whether it has an island object only once it is compiled.
@@ -2050,7 +2064,7 @@ module Crystal
       link_command = link_record_command(link_context, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
-      holding_the_output_lock(output_filename) do
+      LinkRecord.with_output_lock(output_filename, @output_reservation) do
         @link_skipped = false
         if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
           @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
@@ -2088,18 +2102,6 @@ module Crystal
       end
 
       units
-    end
-
-    # Runs the block holding the lock of the output path when this build
-    # keeps a link record (see `LinkRecord.with_output_lock`): from the
-    # decision to link until the record is written, no other compiler
-    # replaces the executable.
-    private def holding_the_output_lock(output_filename : String, &)
-      if keeps_link_record?
-        LinkRecord.with_output_lock(output_filename) { yield }
-      else
-        yield
-      end
     end
 
     private def sequential_codegen(units)
@@ -2203,7 +2205,7 @@ module Crystal
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
-        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
+        io << "|debug=" << debug.value << "|emitted_debug=" << effective_debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << dsymutil?
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
         io << "|wasm_names=" << wasm_names? << "|straight_through=" << straight_through?
@@ -2260,30 +2262,22 @@ module Crystal
     # was handed to `ObjectStage`, and leaves the record of the link
     # (*link_record_command*, *list_of_object_names* and
     # *list_of_hash_record_names*, see `LinkRecord`).
-    protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
-                                    output_filename : String, output_dir : String,
-                                    link_record_command : String?, list_of_object_names : Array(String),
-                                    list_of_hash_record_names : Array(String),
-                                    *,
-                                    strips_private_symbols : Bool = false) : Nil
+    def link_object_files(linker_name : String, command : String, args : Array(String)?,
+                          output_filename : String, output_dir : String,
+                          link_record_command : String?, list_of_object_names : Array(String),
+                          list_of_hash_record_names : Array(String)) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
       reclaim_pre_partition_memory if @memory_budget
       @progress_tracker.stage("Codegen (linking)") do
-        unless link_record_command
-          LinkRecord.delete(output_dir)
-          Dir.cd(output_dir) { run_linker linker_name, command, args }
-          remove_private_symbols(output_filename) if strips_private_symbols
-          next
-        end
-
         LinkRecord.with_output_lock(output_filename) do
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
-          remove_private_symbols(output_filename) if strips_private_symbols
-          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          if link_record_command
+            LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          end
         end
       end
     end
@@ -2334,9 +2328,9 @@ module Crystal
                                       *,
                                       release_partitions_job : ObjectStage::ReleasePartitionsJob? = nil) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
-        output_filename = File.expand_path(output_filename)
+        output_filename = LinkRecord.destination(output_filename)
         linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
-        writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
+        writes_dwarf_companion = writes_dwarf_companion?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
         if @incremental && program
@@ -2388,8 +2382,6 @@ module Crystal
           list_of_warnings: warnings.infos,
           error_on_warnings: warnings.error_on_warnings?,
           list_of_line_patch_checks: @list_of_line_patch_checks,
-          writes_dwarf_companion_in_background: writes_dwarf_companion && dwarf_companion_in_background?,
-          release_partitions_job: release_partitions_job,
         )
         handoff_filename = File.join(output_dir, "object-stage-handoff.json")
         File.write(handoff_filename, handoff.to_json)
@@ -2643,7 +2635,7 @@ module Crystal
         io << Crystal::Config.version << '|' << Crystal::Config.build_commit << '|' << LibLLVM::VERSION
         io << "|compiler=" << IrSkip.compiler_identity
         io << '|' << @codegen_target << "|cpu=" << effective_mcpu << '|' << @mattr << '|' << @mcmodel
-        io << '|' << debug.value << '|' << frame_pointers << '|' << optimization_mode
+        io << '|' << effective_debug.value << '|' << frame_pointers << '|' << optimization_mode
         io << '|' << program.flags.to_a.sort!.join(',')
         io << "|segment=" << @module_segment_instructions
         io << "|prelude=" << prelude

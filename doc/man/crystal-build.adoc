@@ -28,22 +28,30 @@ crystal-build - Compile a Crystal program
 *--no-debug*::
   Generate the output without any symbolic debug symbols.
 *--dsymutil*::
-  On macOS, run dsymutil after linking a program that has debug information
-  (every build without *--no-debug*). It writes _output_.dwarf next to the
-  program; exception backtraces read file and line numbers from it. This is the
-  default for optimized builds (*--release*, *-O1* and above). Unoptimized
-  builds skip it, which saves about 0.2 seconds a build, and their backtraces
-  show addresses and method names without file and line numbers. Tools such as
-  lldb still find the debug information in the compiler cache. *crystal run*,
-  *crystal spec*, *crystal eval*, *crystal play* and *crystal watch --run* run
-  dsymutil by default.
+  On macOS, write _output_.dwarf after linking so exception backtraces
+  can show file and line numbers. *crystal build* skips this step by default,
+  including for *--release* and other optimized builds. Ordinary builds keep
+  DWARF in their cached objects. Use *--release --dsymutil* to produce the
+  companion as in earlier releases.
++
+  *crystal run*, *crystal spec*, *crystal eval* and *crystal watch --run*
+  request the companion by default. *crystal play* always requests it.
+  The step requires a macOS host and target, debug information and a native
+  link. It is skipped with *--cross-compile* or *--no-debug*.
++
+  A macOS *--straight-through* build discards its temporary objects after
+  linking. It omits their DWARF unless *--dsymutil*, *--debug*, *--emit*
+  or *--cross-compile* is given. This leaves the source-level
+  `flag?(:debug)` unchanged. Explicit *--no-debug* disables both.
 *--wasm-names*::
   For a wasm32 target, keep the function names (the WebAssembly `name`
   section) through Binaryen, so a profiler such as V8's names each function.
   DWARF is stripped first, so the module is optimized as it is without the
   option. Builds without it are unchanged.
 *--no-dsymutil*::
-  On macOS, skip dsymutil after linking, also for optimized builds.
+  On macOS, skip dsymutil after linking (overrides an earlier *--dsymutil*, or
+  the default of *crystal run*, *crystal spec*, *crystal eval* and *crystal
+  watch --run*).
 *-D* _FLAG_, *--define* _FLAG_::
   Define a compile-time flag. This is useful to conditionally define types,
   methods, or commands based on flags available at compile time. The default
