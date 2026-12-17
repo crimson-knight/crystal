@@ -65,6 +65,24 @@ module Crystal::Beryl::TLS
       @limits = limits
     end
 
+    # Returns the `IO` this TLS socket wraps for reading and writing records
+    # (a `TCPSocket` for a network connection).
+    #
+    # Callers that enforce connection deadlines may shut down or close this
+    # underlying transport directly without writing a `close_notify` alert:
+    #
+    # ```
+    # if tcp = socket.io.as?(TCPSocket)
+    #   tcp.read_timeout = 30.seconds
+    # end
+    # ```
+    #
+    # Reading from or writing to it directly while TLS records are in flight
+    # corrupts the TLS stream.
+    def io : IO
+      @io
+    end
+
     # The negotiated ALPN protocol, or nil.
     def alpn_protocol : String?
       handshake_outcome.alpn_protocol
@@ -90,12 +108,13 @@ module Crystal::Beryl::TLS
       handshake_outcome.resumed?
     end
 
-    # Whether this connection's handshake negotiated what the CNSA 2.0
-    # profile for TLS names and nothing else: TLS_AES_256_GCM_SHA384,
-    # ML-KEM-1024, mldsa87 in every CertificateVerify and ML-DSA-87 on
-    # every certificate presented; or, resumed, a session that did, with a
-    # fresh ML-KEM-1024 exchange. It reports what was negotiated, whether
-    # or not the context required the profile, and is not a validation.
+    # Whether this connection's handshake negotiated algorithms aligned with
+    # the CNSA 2.0 profile for TLS and nothing else: TLS_AES_256_GCM_SHA384,
+    # ML-KEM-1024, mldsa87 in every CertificateVerify and ML-DSA-87 on every
+    # certificate presented on the wire; or, resumed, a session that did,
+    # with a fresh ML-KEM-1024 exchange. It reports negotiation alignment,
+    # whether or not the context required the profile; certification and
+    # formal validation are outside Beryl's scope.
     def meets_cnsa_2_profile? : Bool
       handshake_outcome.meets_cnsa_2_profile?
     end
@@ -507,8 +526,46 @@ module Crystal::Beryl::TLS
           @record_layer.largest_incoming_inner_plaintext_bytesize = @limits.record_size_limit
         end
         take_over_secrets(outcome)
+        warn_unless_post_quantum(outcome)
         outcome
       end
+    end
+
+    # Logs one warning (source `beryl.tls`) for a handshake whose key
+    # exchange is not post-quantum: X25519, secp256r1 or secp384r1 alone,
+    # with no ML-KEM. A peer that offers nothing better still gets its
+    # connection; the line tells the operator that its traffic, if
+    # recorded, is open to a future quantum computer.
+    private def warn_unless_post_quantum(outcome : HandshakeOutcome) : Nil
+      group = outcome.group
+      return if group.nil? || group.post_quantum?
+      Log.warn do
+        "TLS #{connection_description(outcome)} negotiated #{group}, not the hybrid post-quantum key exchange " \
+        "X25519MLKEM768: traffic recorded now is open to a future quantum computer"
+      end
+    end
+
+    # Names the connection in log lines: its side and the server name.
+    private abstract def connection_description(outcome : HandshakeOutcome) : String
+
+    # The longest server name a log line repeats whole: 253 bytes, the
+    # longest DNS name (RFC 1035 §2.3.4). A longer name, which a client
+    # may send in SNI, is cut there and marked with "...".
+    LARGEST_LOGGED_SERVER_NAME_BYTESIZE = 253
+
+    # :nodoc:
+    # *server_name* as a log line shows it: whole up to
+    # `LARGEST_LOGGED_SERVER_NAME_BYTESIZE` bytes, else cut there on a
+    # UTF-8 character boundary.
+    def self.server_name_for_log(server_name : String) : String
+      return server_name if server_name.bytesize <= LARGEST_LOGGED_SERVER_NAME_BYTESIZE
+      cut = LARGEST_LOGGED_SERVER_NAME_BYTESIZE
+      unless server_name.ascii_only?
+        while cut > 0 && (server_name.byte_at(cut) & 0xC0) == 0x80
+          cut -= 1
+        end
+      end
+      "#{server_name.byte_slice(0, cut)}..."
     end
 
     # Makes the secrets of a finished handshake the connection's, under the
@@ -795,6 +852,11 @@ module Crystal::Beryl::TLS
         handshake_outcome.list_of_peer_certificates
       end
 
+      private def connection_description(outcome : HandshakeOutcome) : String
+        hostname = @hostname
+        "client connection to #{hostname ? Socket.server_name_for_log(hostname) : "a server it did not name"}"
+      end
+
       private def run_handshake : HandshakeOutcome
         if @context.verify_mode.peer? && @hostname.nil?
           raise TLS::Error.new("a client that verifies the server needs a hostname", AlertDescription::InternalError)
@@ -873,6 +935,11 @@ module Crystal::Beryl::TLS
       # The server name the client sent (SNI), or nil.
       def hostname : String?
         handshake_outcome.server_name
+      end
+
+      private def connection_description(outcome : HandshakeOutcome) : String
+        server_name = outcome.server_name
+        "server connection for #{server_name ? Socket.server_name_for_log(server_name) : "a client that sent no server name"}"
       end
 
       # The client's leaf certificate, verified by the context's
