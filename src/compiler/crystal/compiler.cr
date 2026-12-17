@@ -7,6 +7,7 @@ require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
+require "./codegen/link"
 require "./codegen/link_record"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
@@ -65,6 +66,75 @@ module Crystal
       program : Program,
       node : ASTNode
 
+    # The small pieces of `Program` that linking, cross-compiling, and Windows
+    # DLL copying still read after IR generation ends, so `Program` and the AST
+    # can be dropped before LLVM optimizes and emits object files.
+    # :nodoc:
+    class LinkContext
+      include Linkable
+
+      getter codegen_target : Codegen::Target
+      getter flags : Set(String)
+      getter link_annotations : Array(LinkAnnotation)
+
+      def initialize(@codegen_target : Codegen::Target, @flags : Set(String), @link_annotations : Array(LinkAnnotation))
+      end
+
+      def self.from(program : Program) : self
+        new(program.codegen_target, program.flags.dup, program.link_annotations)
+      end
+
+      def has_flag?(name : String)
+        @flags.includes?(name)
+      end
+    end
+
+    # One entry from `Program#compiled_macros_cache`, snapshotted before
+    # `Program` is dropped so `--stats` still prints macro run timings.
+    # :nodoc:
+    record MacroRunStat,
+      filename : String,
+      elapsed : Time::Span,
+      reused : Bool
+
+    # What front-end analysis and IR generation hand over to the object and
+    # link stages when `Program` and the AST have been dropped. Allocated as a
+    # class with no `Program` or `ASTNode` fields so returning it passes a
+    # single pointer without copying uninitialized tagged-union payload bytes
+    # onto the caller's stack frame.
+    # :nodoc:
+    class FrontEndOutcome
+      getter units : Array(CompilationUnit)?
+      getter link_context : LinkContext?
+      getter macro_run_stats : Array(MacroRunStat)
+      getter output_dir : String?
+      getter persist : InferPersist::Session?
+      getter? compilation_skipped : Bool
+      getter? front_end_released : Bool
+
+      def initialize(@units : Array(CompilationUnit)?, @link_context : LinkContext?,
+                     @macro_run_stats : Array(MacroRunStat), @output_dir : String?,
+                     @persist : InferPersist::Session?, @compilation_skipped : Bool,
+                     @front_end_released : Bool)
+      end
+    end
+
+    # Front-end outcome when `Program` and the AST stay alive past IR
+    # generation (`#compile`, incremental builds, `--no-codegen`, or a build
+    # server child sharing its heap).
+    # :nodoc:
+    class RetainedFrontEndOutcome < FrontEndOutcome
+      getter program : Program
+      getter node : ASTNode
+
+      def initialize(@program : Program, @node : ASTNode,
+                     units : Array(CompilationUnit)?, link_context : LinkContext?,
+                     macro_run_stats : Array(MacroRunStat), output_dir : String?,
+                     persist : InferPersist::Session?, compilation_skipped : Bool)
+        super(units, link_context, macro_run_stats, output_dir, persist, compilation_skipped, front_end_released: false)
+      end
+    end
+
     # If `true`, doesn't generate an executable but instead
     # creates a `.o` file and outputs a command line to link
     # it in the target machine.
@@ -82,29 +152,9 @@ module Crystal
     # Controls generation of frame pointers.
     property frame_pointers = FramePointers::Auto
 
-    # The debug info level to emit. When not set explicitly through `#debug=`,
-    # a macOS `--straight-through` build without `--dsymutil` (and without
-    # `--cross-compile` or `--emit`) defaults to `Debug::None`, because Mach-O
-    # `ld` does not copy `__DWARF` into the linked executable and
-    # `--straight-through` deletes its throwaway `.o` directory after linking.
-    # Every other build defaults to `Debug::Default`.
-    @debug : Debug? = nil
-
-    def debug=(debug : Debug) : Debug
-      @debug = debug
-    end
-
-    def debug : Debug
-      if explicit = @debug
-        return explicit
-      end
-
-      if @codegen_target.macos? && straight_through? && !dsymutil? && !@cross_compile && @emit_targets.none?
-        Debug::None
-      else
-        Debug::Default
-      end
-    end
+    # If `true`, the executable will be generated with debug code
+    # that can be understood by `gdb` and `lldb`.
+    property debug = Debug::Default
 
     # If `true`, `.ll` files will be generated in the default cache
     # directory for each generated LLVM module.
@@ -529,26 +579,19 @@ module Crystal
 
     # Whether to run `dsymutil` after linking on macOS. It writes the
     # `<output>.dwarf` file that exception backtraces read file and line
-    # numbers from, and adds about 0.17 s to a release build of a mid-size app.
+    # numbers from, and adds about 0.2 s to every build of a mid-size app.
     #
-    # `nil` (the default) skips it for all `crystal build` builds, including
-    # `--release` and `-O1`..`-O3`/`-Os`/`-Oz`. `crystal run`, `crystal spec`,
-    # `crystal eval`, `crystal play` and `crystal watch --run` set it to
-    # `true`, because they run the program right away. Set by `--dsymutil` and
-    # `--no-dsymutil`. Has no effect on other platforms, for non-macOS targets,
-    # with `--cross-compile`, or without debug info.
+    # `nil` (the default) runs it for optimized builds (`--release` or
+    # `-O1` and above) and skips it for unoptimized development builds.
+    # `crystal run`, `crystal spec` and `crystal eval` set it to `true`,
+    # because they run the program right away. Set by `--dsymutil` and
+    # `--no-dsymutil`. Has no effect on other platforms or without debug info.
     property dsymutil : Bool? = nil
 
-    # Returns whether `dsymutil` is enabled for this build (see `#dsymutil`).
+    # Returns whether `dsymutil` runs after linking (see `#dsymutil`).
     def dsymutil? : Bool
-      @dsymutil || false
-    end
-
-    # Returns whether this build writes a `.dwarf` companion with `dsymutil`:
-    # only on a macOS host targeting macOS, not cross-compiling, with debug
-    # information enabled and `#dsymutil?` true.
-    def writes_dwarf_companion? : Bool
-      {{ flag?(:darwin) }} && @codegen_target.macos? && !@cross_compile && !debug.none? && dsymutil?
+      dsymutil = @dsymutil
+      dsymutil.nil? ? !optimization_mode.o0? : dsymutil
     end
 
     property dependency_printer : DependencyPrinter? = nil
@@ -681,8 +724,73 @@ module Crystal
       end
     end
 
+    # Compiles the given *source* into *output_filename* without returning a
+    # `Result`. When nothing after IR generation needs the typed `Program` or
+    # AST (a non-incremental build that does not share its heap with the build
+    # server), drops them right after `Codegen (crystal)` and hands their freed
+    # heap pages back to the OS before LLVM optimizes and emits object files.
+    def build(source : Source | Array(Source), output_filename : String) : Nil
+      return build_with_cache(source, output_filename) unless straight_through?
+
+      CacheDir.instance.with_throwaway_directory do
+        build_with_cache(source, output_filename)
+      end
+    end
+
+    # Whether this build can drop `Program` and the AST as soon as
+    # `Codegen (crystal)` ends: only when the caller does not ask for `Result`,
+    # incremental signatures and cache writes do not run after codegen, and the
+    # process does not share its heap with the build server.
+    def drops_front_end_after_ir_generation?(keep_result : Bool) : Bool
+      !keep_result && !@no_codegen && !@incremental && !shares_typed_program_with_build_server?
+    end
+
     private def compile_with_cache(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
       source = [source] unless source.is_a?(Array)
+      outcome = prepare_front_end(source, output_filename, keep_result: true) { |program| yield program }
+      finish_compilation(outcome, source, output_filename)
+      if outcome.is_a?(RetainedFrontEndOutcome)
+        Result.new outcome.program, outcome.node
+      else
+        raise "BUG: front end was released while returning a Compiler::Result"
+      end
+    end
+
+    private def build_with_cache(source : Source | Array(Source), output_filename : String) : Nil
+      source = [source] unless source.is_a?(Array)
+      outcome = prepare_front_end_for_build(source, output_filename)
+      clear_front_end_stack_residue if outcome.front_end_released?
+      finish_compilation(outcome, source, output_filename)
+    end
+
+    # Zeroes 16 KiB of dead stack frames left below this frame by
+    # `prepare_front_end_for_build` so Boehm's conservative stack scan does not
+    # pin `Program` or the AST through stale stack words. Passing each frame's
+    # buffer to the opaque external C symbol `LibGC.is_heap_ptr` after the
+    # recursive call prevents LLVM from eliminating the `memset` or folding the
+    # recursion into a single frame at `-O3`, without relying on
+    # `GC_clear_stack` (which is throttled to 1-in-13 calls in threaded bdwgc
+    # and can have its bzero optimized away in distro builds).
+    @[NoInline]
+    private def clear_front_end_stack_residue(depth : Int32 = 8) : Nil
+      {% unless flag?(:gc_none) || flag?(:wasm32) %}
+        buffer = uninitialized StaticArray(UInt64, 256)
+        ptr = buffer.to_unsafe.as(Void*)
+        Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
+        clear_front_end_stack_residue(depth - 1) if depth > 1
+        LibGC.is_heap_ptr(ptr)
+      {% end %}
+    end
+
+    # Runs front-end analysis and IR generation in a stack frame of its own so
+    # that `program`, `node`, `llvm_modules`, and `CodeGenVisitor` leave the
+    # stack before `return_free_memory_to_os` runs in `finish_compilation`.
+    @[NoInline]
+    private def prepare_front_end_for_build(source : Array(Source), output_filename : String) : FrontEndOutcome
+      prepare_front_end(source, output_filename, keep_result: false) { }
+    end
+
+    private def prepare_front_end(source : Array(Source), output_filename : String, *, keep_result : Bool, & : Program -> Nil) : FrontEndOutcome
       program = new_program(source)
       yield program
 
@@ -750,6 +858,11 @@ module Crystal
         end
       end
 
+      units = nil
+      link_context = nil
+      output_dir = nil
+      persist = nil
+
       unless compilation_skipped
         persist = persists_type_inference? ? InferPersist::Session.for(self, CacheDir.instance.directory_for(source)) : nil
         @infer_persist_session = persist
@@ -765,7 +878,6 @@ module Crystal
           end
         end
         persist.try &.save(program, node)
-        build_succeeded = false
         begin
           if digest_filename = @infer_reuse_digest_filename
             File.write(digest_filename, InferReuse::TypedProgramDigest.new(program, node).to_json)
@@ -786,42 +898,84 @@ module Crystal
 
           unless @no_codegen
             release_semantic_only_data(program, node)
-            units = codegen program, node, source, output_filename
+            units, output_dir = generate_compilation_units(program, node, source)
+            link_context = LinkContext.from(program)
+          end
+        rescue ex
+          persist.try &.finish(false)
+          raise ex
+        end
+      end
+
+      macro_run_stats = snapshot_macro_run_stats(program)
+      if !compilation_skipped && drops_front_end_after_ir_generation?(keep_result)
+        program.release_after_codegen
+        @program = nil
+        VirtualFile.current_program_files = nil if VirtualFile.current_program_files.same?(program.virtual_files)
+        FrontEndOutcome.new(
+          units: units,
+          link_context: link_context,
+          macro_run_stats: macro_run_stats,
+          output_dir: output_dir,
+          persist: persist,
+          compilation_skipped: false,
+          front_end_released: true,
+        )
+      else
+        RetainedFrontEndOutcome.new(
+          program: program,
+          node: node,
+          units: units,
+          link_context: link_context,
+          macro_run_stats: macro_run_stats,
+          output_dir: output_dir,
+          persist: persist,
+          compilation_skipped: compilation_skipped,
+        )
+      end
+    end
+
+    private def finish_compilation(outcome : FrontEndOutcome, source : Array(Source), output_filename : String) : Nil
+      retained_program = outcome.is_a?(RetainedFrontEndOutcome) ? outcome.program : nil
+      unless outcome.compilation_skipped?
+        build_succeeded = false
+        begin
+          if (units = outcome.units) && (link_context = outcome.link_context) && (output_dir = outcome.output_dir)
+            codegen_objects_and_link(link_context, retained_program, outcome.macro_run_stats, units, output_filename, output_dir,
+              release_front_end_memory: outcome.front_end_released?)
           end
 
-          if @incremental
+          if @incremental && retained_program
             @progress_tracker.stage("Signatures") do
-              extract_and_compare_signatures(program)
+              extract_and_compare_signatures(retained_program)
             end
             @progress_tracker.stage("Cache save") do
-              save_incremental_cache(program, CacheDir.instance.directory_for(source))
+              save_incremental_cache(retained_program, CacheDir.instance.directory_for(source))
             end
           end
           build_succeeded = true
         ensure
-          persist.try &.finish(build_succeeded)
+          outcome.persist.try &.finish(build_succeeded)
         end
       end
 
       {% if flag?(:darwin) %}
         # The executable from the previous build was kept as is.
-        update_dwarf_companion(File.expand_path(output_filename), linked: false) if compilation_skipped && !@cross_compile
+        update_dwarf_companion(File.expand_path(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
       {% end %}
 
       @progress_tracker.clear
-      print_macro_run_stats(program)
-      if units
+      print_macro_run_stats(outcome.macro_run_stats)
+      if units = outcome.units
         @last_list_of_rebuilt_module_names = units.reject(&.reused_previous_compilation?).map(&.original_name)
         @last_list_of_unit_summaries = units.map(&.summary)
         print_codegen_stats(@last_list_of_unit_summaries)
       end
       print_parse_cache_stats
       print_signature_stats
-      print_compilation_skip_stats if compilation_skipped
+      print_compilation_skip_stats if outcome.compilation_skipped?
 
       @current_cached_data = nil
-
-      Result.new program, node
     end
 
     # Runs the semantic pass on the given source, without generating an
@@ -841,7 +995,7 @@ module Crystal
       node, _ = program.top_level_semantic(node)
 
       @progress_tracker.clear
-      print_macro_run_stats(program)
+      print_macro_run_stats(snapshot_macro_run_stats(program))
 
       Result.new program, node
     end
@@ -1134,7 +1288,7 @@ module Crystal
       bc_flags_changed
     end
 
-    private def codegen(program, node : ASTNode, sources, output_filename)
+    private def generate_compilation_units(program, node : ASTNode, sources) : {Array(CompilationUnit), String}
       {% if LibLLVM::IS_LT_130 %}
         if @codegen_target.architecture == "aarch64"
           stderr.puts "Error: Target #{@codegen_target} requires a Crystal compiler built with LLVM 13 or a later version."
@@ -1253,7 +1407,7 @@ module Crystal
           end
           patched_object = nil
         end
-        CompilationUnit.new(self, program, type_name, llvm_mod, output_dir, bc_flags_changed, release_parts,
+        CompilationUnit.new(self, type_name, llvm_mod, output_dir, bc_flags_changed, release_parts,
           info.list_of_spill_paths, info.list_of_spill_part_hashes, list_of_carried_part_hashes, patched_object)
       end
       @ir_skip_session_to_finish = ir_skip_session
@@ -1261,6 +1415,13 @@ module Crystal
 
       @last_modules_total = units.size
 
+      {units, output_dir}
+    end
+
+    private def codegen_objects_and_link(link_context : LinkContext, program : Program?,
+                                         macro_run_stats : Array(MacroRunStat),
+                                         units : Array(CompilationUnit), output_filename : String, output_dir : String,
+                                         *, release_front_end_memory : Bool) : Nil
       {% if LibLLVM::IS_LT_170 %}
         # initialize the legacy pass manager once in the main thread/process
         # before we start codegen in threads (MT)
@@ -1268,10 +1429,11 @@ module Crystal
       {% end %}
 
       if @cross_compile
-        cross_compile program, units, output_filename
+        cross_compile link_context, units, output_filename, release_front_end_memory: release_front_end_memory
       else
-        units = with_file_lock(output_dir) do |build_lock|
-          codegen program, units, output_filename, output_dir, build_lock
+        with_file_lock(output_dir) do |build_lock|
+          codegen link_context, program, macro_run_stats, units, output_filename, output_dir, build_lock,
+            release_front_end_memory: release_front_end_memory
         end
 
         {% if flag?(:darwin) %}
@@ -1279,13 +1441,11 @@ module Crystal
         {% end %}
 
         {% if flag?(:msvc) %}
-          copy_dlls(program, output_filename) unless static?
+          copy_dlls(link_context, output_filename) unless static?
         {% end %}
       end
 
       CacheDir.instance.cleanup if @cleanup
-
-      units
     end
 
     # The number of parts the single optimized module is emitted as: more than
@@ -1305,13 +1465,11 @@ module Crystal
         return 1 unless LLVM.multithreaded?
       {% end %}
 
-      # Release partitions queue onto at most `@partition_worker_count` pool
-      # threads (at most `n_threads` unless `--release-partition-workers`
-      # overrides it, and capped by `ReleasePartitionThreadPool`), so their
-      # number is not cut to `n_threads` (the default count only picks 8 over
-      # 16 below 16 threads, see `#release_units`): with more partitions than
-      # workers, a thread that finishes early (on a performance core) takes
-      # the next one.
+      # Release partitions are optimized and emitted by fibers that share the
+      # threads, so their number is not cut to `n_threads` (the default
+      # count only picks 8 over 16 below 16 threads, see `#release_units`):
+      # with more partitions than threads, a thread that finishes early (on
+      # a performance core) takes the next one.
       return release_units.clamp(1..) if @release_partitions && @optimization_mode.o3?
 
       release_units.clamp(1..@n_threads.clamp(1..))
@@ -1357,15 +1515,52 @@ module Crystal
     # Brings `<output>.dwarf` in line with the executable after a build. A
     # fresh link removes the companion an earlier build left, which describes
     # the executable this build replaced; then dsymutil writes a new one when
-    # `#writes_dwarf_companion?` is true. A build that reused the executable
-    # keeps its companion, or writes the missing one when asked for.
+    # `#dsymutil?` asks for it and the program has debug information. A build
+    # that reused the executable keeps its companion, or writes the missing
+    # one when asked for.
     private def update_dwarf_companion(output_filename, *, linked : Bool)
-      return unless @codegen_target.macos?
       dwarf_filename = "#{output_filename}.dwarf"
       File.delete?(dwarf_filename) if linked
-      return unless writes_dwarf_companion?
+      return if debug.none? || !dsymutil?
 
       run_dsymutil(output_filename) unless File.exists?(dwarf_filename)
+    end
+
+    # Whether dsymutil runs in the background after an incremental build
+    # links: the build ends without waiting for the `<output>.dwarf`
+    # companion, which appears a few seconds later. Only when nothing asked
+    # for dsymutil explicitly (`crystal run` and `crystal spec` ask, because
+    # they run the program right away; so does `--dsymutil`).
+    def dwarf_companion_in_background? : Bool
+      @incremental && @dsymutil.nil?
+    end
+
+    # Starts dsymutil for *filename* and returns without waiting for it. It
+    # writes the companion under a temporary name and renames it into place,
+    # so a program never reads a partial file (a program that starts before
+    # then prints its backtraces without file and line). The process keeps
+    # *build_lock*, the locked `compiler.lock` of the cache directory, until
+    # it ends: the next build of the same program waits for it before it
+    # touches the object files dsymutil reads or links a new executable.
+    protected def start_dsymutil_in_background(filename : String, build_lock : IO::FileDescriptor?) : Nil
+      dsymutil = Process.find_executable("dsymutil")
+      return unless dsymutil
+
+      @progress_tracker.stage("dsymutil") do
+        # The script first closes every inherited descriptor but the lock:
+        # a pipe a caller waits on (the build server's status pipe, a
+        # client's socket) must not stay open until dsymutil ends.
+        script = %(for fd in $(ls /dev/fd); do if [ "$fd" -gt 2 ] && [ "$fd" != "$3" ]; then eval "exec $fd>&-"; fi; done 2>/dev/null; ) +
+                 %("$1" --flat -o "$2.dwarf.tmp" "$2" && mv -f "$2.dwarf.tmp" "$2.dwarf" || rm -f "$2.dwarf.tmp")
+        lock_descriptor = build_lock.try(&.fd) || -1
+        build_lock.try &.close_on_exec = false
+        begin
+          Process.new("/bin/sh", ["-c", script, "sh", dsymutil, filename, lock_descriptor.to_s],
+            input: Process::Redirect::Close, output: Process::Redirect::Close, error: Process::Redirect::Close)
+        ensure
+          build_lock.try &.close_on_exec = true
+        end
+      end
     end
 
     protected def run_dsymutil(filename)
@@ -1399,11 +1594,12 @@ module Crystal
       end
     end
 
-    private def cross_compile(program, units, output_filename)
+    private def cross_compile(program : Linkable, units, output_filename, *, release_front_end_memory : Bool = false)
       unit = units.first
       llvm_mod = unit.llvm_mod
 
       @progress_tracker.stage("Codegen (bc+obj)") do
+        return_free_memory_to_os if release_front_end_memory
         optimize llvm_mod, target_machine unless @optimization_mode.o0?
 
         emit_filename = emit_base_filename || output_filename
@@ -1420,7 +1616,7 @@ module Crystal
       stdout.puts command.sub(%("${@}"), args && Process.quote(args))
     end
 
-    private def linker_command(program : Program, object_names, output_filename, output_dir, expand = false, source_dir : String? = nil)
+    private def linker_command(program : Linkable, object_names, output_filename, output_dir, expand = false, source_dir : String? = nil)
       if program.has_flag? "msvc"
         lib_flags = program.lib_flags(@cross_compile)
         lib_flags = expand_lib_flags(lib_flags) if expand
@@ -1717,7 +1913,10 @@ module Crystal
       end
     end
 
-    private def codegen(program, units : Array(CompilationUnit), output_filename, output_dir, build_lock : File)
+    private def codegen(link_context : LinkContext, program : Program?,
+                        macro_run_stats : Array(MacroRunStat),
+                        units : Array(CompilationUnit), output_filename, output_dir, build_lock : File,
+                        *, release_front_end_memory : Bool)
       object_names = units.flat_map &.object_filenames
 
       @progress_tracker.stage(ObjectStage::STAGE_NAME) do
@@ -1727,6 +1926,7 @@ module Crystal
         n_threads = @n_threads.clamp(1..units.size)
 
         if n_threads == 1
+          return_free_memory_to_os if release_front_end_memory
           sequential_codegen(units)
         elsif (worker_executable = @codegen_worker_executable) && units.size > 1
           units_started_at = Time.instant
@@ -1741,7 +1941,7 @@ module Crystal
             # The process the object stage is handed to would outlive the
             # throwaway directory of a straight-through build.
             if object_stage_handoff? && !straight_through?
-              hand_off_object_stage(program, units, list_of_jobs, n_threads, worker_executable,
+              hand_off_object_stage(link_context, program, macro_run_stats, units, list_of_jobs, n_threads, worker_executable,
                 output_filename, output_dir, object_names, stage_started_at, build_lock)
             end
 
@@ -1754,6 +1954,7 @@ module Crystal
             build_objects_in_workers(list_of_jobs, n_threads, worker_executable)
           end
         else
+          return_free_memory_to_os if release_front_end_memory
           parallel_codegen(units, n_threads)
         end
         finish_ir_skip_session(output_dir, units)
@@ -1788,7 +1989,7 @@ module Crystal
       # partition counts as reused: its objects are the ones the last link
       # read, and the link record still checks each object's stamp.
       all_reused = @incremental && !@no_cache && units.all? { |unit| (unit.reused_previous_compilation? || unit.kept_every_partition?) && !unit.patched_lines? }
-      link_command = link_record_command(program, units, object_names, output_filename, output_dir) if keeps_link_record?
+      link_command = link_record_command(link_context, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
       holding_the_output_lock(output_filename) do
@@ -1802,22 +2003,22 @@ module Crystal
         else
           @progress_tracker.stage("Codegen (linking)") do
             LinkRecord.delete(output_dir)
-            linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
+            linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
             Dir.cd(output_dir) { run_linker linker_name, command, args }
             split_into_parts = units.any? { |unit| unit.part_count > 1 }
-            remove_private_symbols(output_filename) if split_into_parts && program.codegen_target.linux?
+            remove_private_symbols(output_filename) if split_into_parts && link_context.codegen_target.linux?
           end
         end
 
-        if program.has_flag?("wasm32")
+        if link_context.has_flag?("wasm32")
           @progress_tracker.stage("Codegen (wasm-opt)") do
             # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
             # asyncify layer, so skip the --asyncify pass and the asyncify_helper
             # merge. This is a runtime check of the *target* program's flags, not
             # a macro flag on the compiler binary itself.
             run_wasm_opt(output_filename, @optimization_mode,
-              skip_fibers: program.has_flag?("frontend_no_fibers"),
-              needs_pointer_spills: !program.has_flag?("gc_none"))
+              skip_fibers: link_context.has_flag?("frontend_no_fibers"),
+              needs_pointer_spills: !link_context.has_flag?("gc_none"))
           end
         end
 
@@ -1855,9 +2056,20 @@ module Crystal
       end
     end
 
+    # Whether `Semantic (release)` forces a full unmap collection right before
+    # `Codegen (crystal)`: only when a memory budget is active and the process
+    # does not share its heap with the build server. Without a budget, forcing
+    # three full collections traces the still-live front-end graph right before
+    # IR generation allocates again; front-end memory is reclaimed once
+    # `Codegen (crystal)` ends instead.
+    def returns_semantic_memory_before_codegen? : Bool
+      !@memory_budget.nil? && @infer_reuse_handoff.nil?
+    end
+
     # Releases what only semantic analysis needed (untyped def and macro
-    # bodies) and hands the freed heap pages back to the OS, so the memory
-    # LLVM allocates during codegen does not stack on top of it.
+    # bodies) and, when a memory budget is set, hands the freed heap pages back
+    # to the OS so the memory LLVM allocates during codegen does not stack on
+    # top of it.
     #
     # Incremental mode's signature pass, which runs after codegen, reads the
     # list of required files and parses them again; it reads no def body.
@@ -1865,11 +2077,7 @@ module Crystal
       @progress_tracker.stage("Semantic (release)") do
         next if shares_typed_program_with_build_server?
         program.release_semantic_only_data(node)
-        # The code generation child of the build server (`InferReuse`)
-        # shares its heap pages with the server, which keeps the typed
-        # program: unmapping free blocks there returns nothing to the
-        # system, and the three full collections took about 3 s on Grant300.
-        return_free_memory_to_os unless @infer_reuse_handoff
+        return_free_memory_to_os if returns_semantic_memory_before_codegen?
       end
     end
 
@@ -1877,9 +2085,14 @@ module Crystal
       {% if flag?(:gc_none) || flag?(:wasm32) %}
         # no collector, nothing to return
       {% else %}
+        clear_front_end_stack_residue
         LibGC.set_force_unmap_on_gcollect(1)
-        # The first collection frees the released bodies; the next ones
-        # coalesce the free blocks so they can be unmapped.
+        # The first collection frees the released front-end graph and clears
+        # the disappearing links of dead `VirtualFile` entries in `Location`.
+        # Dropping those dead `WeakRef` shells lets the next collections
+        # reclaim their pages, coalesce the free blocks, and unmap them.
+        GC.collect
+        Location.prune_dead_virtual_files
         3.times { GC.collect }
         LibGC.set_force_unmap_on_gcollect(0)
       {% end %}
@@ -1923,7 +2136,7 @@ module Crystal
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
         io << "|release_units=" << @release_units << "|islands=" << release_islands? << "|partitions=" << release_partitions?
-        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << dsymutil?
+        io << "|debug=" << debug.value << "|frame_pointers=" << frame_pointers << "|dsymutil=" << @dsymutil
         io << "|segment=" << @module_segment_instructions
         io << "|link_flags=" << @link_flags << "|static=" << static? << "|shared=" << shared? << "|cross_compile=" << cross_compile?
         io << "|wasm_names=" << wasm_names? << "|straight_through=" << straight_through?
@@ -2041,16 +2254,18 @@ module Crystal
     #
     # Returns only when the process image could not be replaced; the build
     # then goes on in this process.
-    private def hand_off_object_stage(program, units, list_of_jobs, thread_count, worker_executable,
+    private def hand_off_object_stage(link_context : LinkContext, program : Program?,
+                                      macro_run_stats : Array(MacroRunStat),
+                                      units, list_of_jobs, thread_count, worker_executable,
                                       output_filename, output_dir, object_names, stage_started_at,
                                       build_lock : File) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
         output_filename = File.expand_path(output_filename)
-        linker_name, command, args = linker_invocation(program, units, object_names, output_filename, output_dir)
-        writes_dwarf_companion = writes_dwarf_companion?
+        linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
+        writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
         pending_incremental_cache_filename = nil
         incremental_stats_report = ""
-        if @incremental
+        if @incremental && program
           # This process ends with the handoff, so the incremental cache is
           # written now, under a pending name. The object stage gives it its
           # real name once the executable is linked: a build that fails
@@ -2076,7 +2291,7 @@ module Crystal
           linker_name: linker_name,
           linker_command: command,
           list_of_linker_arguments: args,
-          link_record_command: keeps_link_record? ? link_record_command(program, units, object_names, output_filename, output_dir) : nil,
+          link_record_command: keeps_link_record? ? link_record_command(link_context, units, object_names, output_filename, output_dir) : nil,
           list_of_object_names: object_names,
           list_of_hash_record_names: units.map(&.hash_record_name),
           output_directory: output_dir,
@@ -2093,12 +2308,13 @@ module Crystal
           stage_progress: @progress_tracker.stage_progress,
           stage_progress_total: units.size,
           list_of_unit_summaries: units.map(&.summary),
-          stats_report_before_codegen: String.build { |io| print_macro_run_stats(program, io) },
+          stats_report_before_codegen: String.build { |io| print_macro_run_stats(macro_run_stats, io) },
           stats_report_after_codegen: incremental_stats_report,
           pending_incremental_cache_filename: pending_incremental_cache_filename,
           list_of_warnings: warnings.infos,
           error_on_warnings: warnings.error_on_warnings?,
           list_of_line_patch_checks: @list_of_line_patch_checks,
+          writes_dwarf_companion_in_background: writes_dwarf_companion && dwarf_companion_in_background?,
         )
         handoff_filename = File.join(output_dir, "object-stage-handoff.json")
         File.write(handoff_filename, handoff.to_json)
@@ -2166,18 +2382,24 @@ module Crystal
       wg.wait
     end
 
-    private def print_macro_run_stats(program, io : IO = STDOUT)
+    private def snapshot_macro_run_stats(program : Program) : Array(MacroRunStat)
+      program.compiled_macros_cache.map do |filename, compiled_macro_run|
+        MacroRunStat.new(filename, compiled_macro_run.elapsed, compiled_macro_run.reused)
+      end
+    end
+
+    private def print_macro_run_stats(macro_run_stats : Array(MacroRunStat), io : IO = STDOUT)
       return unless @progress_tracker.stats?
-      return if program.compiled_macros_cache.empty?
+      return if macro_run_stats.empty?
 
       io.puts
       io.puts "Macro runs:"
-      program.compiled_macros_cache.each do |filename, compiled_macro_run|
-        io << " - " << filename << ": "
-        if compiled_macro_run.reused
-          io << "reused previous compilation (#{compiled_macro_run.elapsed})"
+      macro_run_stats.each do |stat|
+        io << " - " << stat.filename << ": "
+        if stat.reused
+          io << "reused previous compilation (#{stat.elapsed})"
         else
-          io << compiled_macro_run.elapsed
+          io << stat.elapsed
         end
         io.puts
       end
@@ -2307,189 +2529,6 @@ module Crystal
       release_module_bitcode = @release_module_bitcode
       release_module_bitcode.nil? ? ENV["CRYSTAL_RELEASE_MODULE_BC"]? == "1" : release_module_bitcode
     end
-
-    # Whether the partitions of a release build run as fibers of the default
-    # execution context instead of on isolated threads of
-    # `ReleasePartitionThreadPool`.
-    #
-    # By default (`false`), each partition worker runs on an isolated thread so
-    # it does not wait on the default scheduler's thread ramp during long LLVM
-    # calls. `CRYSTAL_RELEASE_PARTITION_FIBERS=1` restores the fibers. Either
-    # way the objects and executable are the same, so this setting is not part
-    # of `#build_shape_identity`. Read when asked, unless the setter gave a
-    # value.
-    setter release_partition_fibers : Bool? = nil
-
-    # :ditto:
-    def release_partition_fibers? : Bool
-      release_partition_fibers = @release_partition_fibers
-      release_partition_fibers.nil? ? ENV["CRYSTAL_RELEASE_PARTITION_FIBERS"]? == "1" : release_partition_fibers
-    end
-
-    {% unless flag?(:without_mt) %}
-      {% if Fiber.has_constant?(:ExecutionContext) %}
-        # :nodoc:
-        #
-        # A bounded pool of isolated execution contexts that runs release
-        # partition workers, kept for the life of the process.
-        #
-        # Threads are started on demand up to `#maximum_thread_count` and
-        # reused across waves and across builds in one process: an isolated
-        # context that waits allocates an event-loop descriptor (kqueue/epoll)
-        # that is not closed when it exits, so creating new contexts per build
-        # exhausts file descriptors in processes that compile many programs
-        # (such as the compiler specs).
-        #
-        # A request that would exceed `#maximum_thread_count` concurrent jobs
-        # is refused with `CapacityExceededError` rather than growing the pool
-        # past its cap. When a build needs fewer workers than the threads
-        # already started, the extra threads sit idle waiting on the job
-        # channel.
-        class ReleasePartitionThreadPool
-          # Raised when a request would exceed the pool's thread cap.
-          class CapacityExceededError < Crystal::Error
-          end
-
-          # Hard upper bound on the number of isolated OS threads the shared
-          # process-wide pool may keep alive.
-          MAXIMUM_THREAD_COUNT = 64
-
-          @@shared : ReleasePartitionThreadPool?
-          @@shared_lock = Sync::Mutex.new
-
-          # Returns the process-wide pool shared by compilers unless a caller
-          # supplies a pool of its own.
-          def self.shared : self
-            @@shared_lock.synchronize do
-              @@shared ||= new(MAXIMUM_THREAD_COUNT)
-            end
-          end
-
-          # The maximum number of isolated worker threads this pool may create
-          # and the maximum number of concurrent jobs it will accept.
-          getter maximum_thread_count : Int32
-
-          @mutex = Sync::Mutex.new
-          @thread_count = 0
-          @outstanding_job_count = 0
-          @closed = false
-          @list_of_jobs : Channel({Proc(Nil), WaitGroup?})
-          @thread_starter : Proc(String, Proc(Nil), Nil)
-
-          private DEFAULT_THREAD_STARTER = ->(name : String, body : Proc(Nil)) do
-            Fiber::ExecutionContext::Isolated.new(name, &body)
-            nil
-          end
-
-          # Creates a pool capped at *maximum_thread_count* worker threads,
-          # invoking *thread_starter* to start each new thread.
-          def initialize(@maximum_thread_count : Int32 = MAXIMUM_THREAD_COUNT,
-                         @thread_starter : Proc(String, Proc(Nil), Nil) = DEFAULT_THREAD_STARTER)
-            if @maximum_thread_count < 1
-              raise ArgumentError.new("Release partition thread pool cap must be at least 1, got #{@maximum_thread_count}")
-            end
-            @list_of_jobs = Channel({Proc(Nil), WaitGroup?}).new(@maximum_thread_count)
-          end
-
-          # Creates a pool capped at *maximum_thread_count* worker threads,
-          # invoking the block to start each new thread.
-          def self.new(maximum_thread_count : Int32 = MAXIMUM_THREAD_COUNT,
-                       &thread_starter : String, Proc(Nil) -> Nil) : self
-            new(maximum_thread_count, thread_starter)
-          end
-
-          # Returns the number of live worker threads currently in the pool.
-          def thread_count : Int32
-            @mutex.synchronize { @thread_count }
-          end
-
-          # Returns the number of jobs currently queued or running in the pool.
-          def outstanding_job_count : Int32
-            @mutex.synchronize { @outstanding_job_count }
-          end
-
-          # Runs *job* on a thread of the pool, starting a new thread only when
-          # every existing thread already has a job and `#thread_count` is
-          # below `#maximum_thread_count`.
-          #
-          # Raises `CapacityExceededError` if `#maximum_thread_count` jobs are
-          # already queued or running, without starting another thread.
-          #
-          # When *workers* is given, increments it before dispatch and
-          # decrements it after `@outstanding_job_count` has been released (or
-          # rolls it back if dispatch raises), so a caller waiting on *workers*
-          # observes the freed slot immediately.
-          def run(workers : WaitGroup? = nil, &job : ->) : Nil
-            workers.add if workers
-            begin
-              @mutex.synchronize do
-                raise Channel::ClosedError.new if @closed
-                if @outstanding_job_count >= @maximum_thread_count
-                  raise CapacityExceededError.new("Release partition thread pool reached its cap of #{@maximum_thread_count} threads")
-                end
-
-                next_outstanding = @outstanding_job_count + 1
-                if @thread_count < next_outstanding
-                  @thread_starter.call("release partition thread #{@thread_count + 1}", ->run_jobs)
-                  @thread_count += 1
-                end
-                @list_of_jobs.send({job, workers})
-                @outstanding_job_count = next_outstanding
-              end
-            rescue ex
-              workers.done if workers
-              raise ex
-            end
-          end
-
-          # Closes the job channel so idle worker threads exit once any
-          # already-queued jobs finish. Intended for isolated test pools; the
-          # shared process-wide pool stays open for the life of the process.
-          def close : Nil
-            @mutex.synchronize do
-              return if @closed
-              @closed = true
-              @list_of_jobs.close
-            end
-          end
-
-          private def run_jobs : Nil
-            while entry = @list_of_jobs.receive?
-              job, workers = entry
-              begin
-                job.call
-              rescue ex
-                # As for an unhandled exception in a fiber: report it, and
-                # keep the thread for the next partition.
-                begin
-                  ex.inspect_with_backtrace(STDERR)
-                  STDERR.flush
-                rescue IO::Error
-                  # Ignore reporting failures (such as a closed STDERR) so the
-                  # worker thread stays alive for future jobs.
-                end
-              ensure
-                begin
-                  @mutex.synchronize { @outstanding_job_count -= 1 }
-                ensure
-                  workers.done if workers
-                end
-              end
-            end
-          ensure
-            @mutex.synchronize { @thread_count -= 1 }
-          end
-        end
-
-        # :nodoc:
-        setter release_partition_thread_pool : ReleasePartitionThreadPool? = nil
-
-        # :nodoc:
-        def release_partition_thread_pool : ReleasePartitionThreadPool
-          @release_partition_thread_pool || ReleasePartitionThreadPool.shared
-        end
-      {% end %}
-    {% end %}
 
     # Whether an incremental build keeps the objects of modules whose lines
     # only moved, with patched debug info (see `LinePatch`).
@@ -3555,7 +3594,7 @@ module Crystal
       # *llvm_mod* is the unit's module, unless IR generation spilled it to
       # disk: then *list_of_spilled_bitcode_paths* are the files that hold
       # the bitcode of its parts, in the order they are linked.
-      def initialize(@compiler : Compiler, program : Program, @name : String,
+      def initialize(@compiler : Compiler, @name : String,
                      @llvm_mod : LLVM::Module?, @output_dir : String, @bc_flags_changed : Bool,
                      @part_count : Int32 = 1,
                      list_of_spilled_bitcode_paths : Array(String) = [] of String,
@@ -4265,33 +4304,53 @@ module Crystal
           release_partitioned_module
           {% if flag?(:without_mt) %}
             list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
+            plan.dispose
             list_of_partitions.each { |partition| prepare_partition(partition) }
             list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
           {% else %}
-            use_fibers = compiler.release_partition_fibers?
-            {% if Fiber.has_constant?(:ExecutionContext) %}
-              unless use_fibers
-                @partition_worker_count = @partition_worker_count.clamp(1..compiler.release_partition_thread_pool.maximum_thread_count)
-              end
-            {% end %}
-            # Run in two waves of at most `@partition_worker_count` workers so
-            # pool threads never wait on each other: Wave 1 loads and optimizes
-            # every partition, the main fiber waits for Wave 1 to finish, and
-            # Wave 2 drops unused promotions and emits each object.
-            run_partition_wave(list_of_partitions, @partition_worker_count, use_fibers) do |partition|
-              partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?)
-              prepare_partition(partition)
-            end
-            if list_of_partitions.none?(&.failure)
-              run_partition_wave(list_of_partitions, @partition_worker_count, use_fibers) do |partition|
+            # At most `@partition_worker_count` partitions are read and
+            # optimized, or emitted, at the same time: each holds a slot of
+            # *slots* while it does. Once the last partition has copied its
+            # bitcode out of *plan*, the plan and its whole-module bitcode are
+            # freed before the partitions hit peak memory during optimization.
+            slots = Channel(Nil).new(@partition_worker_count)
+            @partition_worker_count.times { slots.send(nil) }
+            everyone_prepared = WaitGroup.new(@part_count)
+            remaining_to_load = Atomic(Int32).new(@part_count)
+            workers = WaitGroup.new
+            list_of_partitions.each do |partition|
+              workers.spawn do
+                prepared = false
+                slots.receive
                 begin
-                  finish_partition(partition, list_of_partitions)
+                  bitcode = begin
+                    plan.part_bitcode(partition.index)
+                  ensure
+                    plan.dispose if remaining_to_load.sub(1) == 1
+                  end
+                  partition.load(bitcode, hashes: !compiler.straight_through?)
+                  prepare_partition(partition)
+                  prepared = true
+                rescue ex
+                  partition.failure = ex
+                ensure
+                  slots.send(nil)
+                  everyone_prepared.done
+                end
+                everyone_prepared.wait
+                slots.receive
+                begin
+                  finish_partition(partition, list_of_partitions) if prepared && list_of_partitions.none?(&.failure)
+                rescue ex
+                  partition.failure = ex
                 ensure
                   partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
                   partition.dispose
+                  slots.send(nil)
                 end
               end
             end
+            workers.wait
           {% end %}
         ensure
           list_of_partitions.each(&.dispose)
@@ -4308,60 +4367,6 @@ module Crystal
             emit_seconds: partition.emit_seconds, finished_seconds: partition.finished_seconds)
         end
       end
-
-      {% unless flag?(:without_mt) %}
-        # Runs *block* across every partition in *list_of_partitions* using at
-        # most *worker_count* concurrent workers, waiting for every started
-        # worker to finish even if starting a later worker raises.
-        private def run_partition_wave(list_of_partitions : Array(ReleasePartition), worker_count : Int32,
-                                       use_fibers : Bool, &block : ReleasePartition -> Nil) : Nil
-          pending_partitions = Channel(ReleasePartition).new(list_of_partitions.size)
-          list_of_partitions.each { |partition| pending_partitions.send(partition) }
-          pending_partitions.close
-
-          workers = WaitGroup.new
-          begin
-            worker_count.times do
-              start_partition_worker(workers, use_fibers) do
-                while partition = pending_partitions.receive?
-                  begin
-                    block.call(partition)
-                  rescue ex
-                    partition.failure = ex
-                  end
-                end
-              end
-            end
-          rescue ex
-            # Drain any unstarted partitions so already-started workers finish
-            # their current partition and exit instead of starting more work.
-            while pending_partitions.receive?
-            end
-            raise ex
-          ensure
-            workers.wait
-          end
-        end
-
-        # Runs *block*, one worker of a release partition wave, and marks it
-        # done in *workers*.
-        #
-        # Unless *use_fibers* is true (see `Compiler#release_partition_fibers?`)
-        # or `Fiber::ExecutionContext` is unavailable, the worker runs on an
-        # isolated thread of `ReleasePartitionThreadPool` so it starts at once
-        # instead of waiting on the default execution context's 100 ms thread
-        # ramp during long LLVM calls. The threads change only when each
-        # partition runs, never what it produces.
-        private def start_partition_worker(workers : WaitGroup, use_fibers : Bool, &block : ->) : Nil
-          {% if Fiber.has_constant?(:ExecutionContext) %}
-            unless use_fibers
-              compiler.release_partition_thread_pool.run(workers, &block)
-              return
-            end
-          {% end %}
-          workers.spawn(&block)
-        end
-      {% end %}
 
       # Frees the unit's module once it is split into partitions, which hold
       # the whole program from then on, unless `--ll` prints it afterwards.

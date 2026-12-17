@@ -40,6 +40,14 @@ module Crystal::Beryl::TLS
     # inner plaintext (content and type, no padding) and the tag.
     LARGEST_PROTECTED_RECORD_BYTESIZE = RecordProtection::HEADER_BYTESIZE + RecordProtection::LARGEST_INNER_PLAINTEXT_BYTESIZE + 16
 
+    # The most content bytes a record sent to a peer that announced
+    # *peer_record_size_limit* may carry: the limit less the content type
+    # (RFC 8449 §4), never over 2^14. A peer that sent no limit gets 2^14.
+    def self.largest_fragment_bytesize_within(peer_record_size_limit : Int32?) : Int32
+      return LARGEST_FRAGMENT_BYTESIZE unless peer_record_size_limit
+      Math.min(LARGEST_FRAGMENT_BYTESIZE, peer_record_size_limit - 1)
+    end
+
     # Keys for reading, or `nil` before the ServerHello.
     property read_protection : RecordProtection? = nil
     # Keys for writing, or `nil` before the ServerHello.

@@ -1,10 +1,75 @@
 require "../spec_helper"
 require "http/server"
 require "http/client"
+require "log/spec"
 require "http/web_socket"
 require "http/server/handlers/websocket_handler"
 require "../../../support/ssl"
 require "../../../support/http_tls"
+
+private alias TLS = Crystal::Beryl::TLS
+private alias ExtensionCodec = TLS::Messages::ExtensionCodec
+
+# Capture the two directions below Beryl on this connection. Replay each
+# through its own record layer so TCP splits and compatibility records do
+# not determine where a hello starts.
+private class RecordingSocket < IO
+  getter from_client = IO::Memory.new
+  getter from_server = IO::Memory.new
+
+  def initialize(@socket : TCPSocket, @completed : Channel(RecordingSocket))
+  end
+
+  # Preserve the Int32 return required by callers of IO#read.
+  def read(slice : Bytes) : Int32
+    @socket.read(slice).tap { |count| @from_client.write(slice[0_u8, count]) }
+  end
+
+  def write(slice : Bytes) : Nil
+    @from_server.write(slice)
+    @socket.write(slice)
+  end
+
+  def close : Nil
+    return if closed?
+    @socket.close
+    @completed.send(self)
+  end
+
+  delegate closed?, flush, local_address, remote_address, to: @socket
+end
+
+private class RecordingListener
+  include Socket::Server
+
+  getter completed = Channel(RecordingSocket).new(1_u8)
+
+  def initialize(@listener : TCPServer)
+  end
+
+  def accept? : RecordingSocket?
+    if socket = @listener.accept?
+      RecordingSocket.new(socket, completed)
+    end
+  end
+
+  def accept : RecordingSocket
+    accept? || raise Socket::Error.new("Closed stream")
+  end
+
+  delegate close, local_address, to: @listener
+end
+
+private def read_client_hello(records : TLS::RecordLayer) : TLS::Messages::ClientHello
+  type, body = TLS::Messages.unwrap(records.read_handshake_message)
+  type.should eq TLS::HandshakeType::ClientHello
+  TLS::Messages::ClientHello.decode(body)
+end
+
+private def list_of_share_groups(hello : TLS::Messages::ClientHello) : Array(UInt16)
+  shares = hello.extension(TLS::ExtensionType::KeyShare) || fail "ClientHello omitted key_share"
+  ExtensionCodec.decode_client_key_shares(shares).map(&.group_value)
+end
 
 # HTTP::Client's TLS on Beryl, the default: certificates are verified by
 # default, and a server that stops at TLS 1.2 gets an error that names
@@ -71,6 +136,59 @@ end
 
 describe HTTP::Client do
   describe "TLS on Beryl" do
+    it "negotiates secp384r1 on retry with a P-384-only server and warns at both ends" do
+      server_context, client_context = http_server_tls_context_pair
+      group = Crystal::Beryl::TLS::NamedGroup::Secp384r1
+      server_context.list_of_groups.last.should eq group
+      client_context.list_of_groups.last.should eq group
+      client_context.list_of_key_share_groups.includes?(group).should be_false
+      server_context.list_of_groups = [group]
+
+      server = HTTP::Server.new { |context| context.response.print "ok" }
+      listener = RecordingListener.new(TCPServer.new("127.0.0.1", 0_u8))
+      server.bind TLS::Server.new(listener, server_context)
+      address = listener.local_address
+      run_server(server) do
+        Log.capture("crystal.beryl.tls", :warn) do |logs|
+          HTTP::Client.get("https://#{address}/", tls: client_context).body.should eq "ok"
+          # The client and server fibers can finish in either order.
+          first = logs.next(:warn, /negotiated Secp384r1,/).entry.message
+          second = logs.next(:warn, /negotiated Secp384r1,/).entry.message
+          logs.empty
+          warning = "negotiated Secp384r1, not the hybrid post-quantum key exchange X25519MLKEM768: traffic recorded now is open to a future quantum computer"
+          [first, second].sort.should eq [
+            "TLS client connection to 127.0.0.1 #{warning}",
+            "TLS server connection for a client that sent no server name #{warning}",
+          ]
+        end
+      end
+
+      # The server can still be closing the accepted socket after listen returns.
+      recording = select
+      when socket = listener.completed.receive
+        socket
+      when timeout(5_u8.seconds)
+        fail "The TLS connection did not close"
+      end
+      client_records = TLS::RecordLayer.new(recording.from_client.rewind)
+      server_records = TLS::RecordLayer.new(recording.from_server.rewind)
+      initial = read_client_hello(client_records)
+      groups = initial.extension(TLS::ExtensionType::SupportedGroups) || fail "ClientHello omitted supported_groups"
+      ExtensionCodec.decode_u16_list(groups).should contain(group.value)
+      list_of_share_groups(initial).should_not contain(group.value)
+
+      type, body = TLS::Messages.unwrap(server_records.read_handshake_message)
+      type.should eq TLS::HandshakeType::ServerHello
+      request = TLS::Messages::ServerHello.decode(body)
+      request.hello_retry_request?.should be_true
+      selection = request.extension(TLS::ExtensionType::KeyShare) || fail "HelloRetryRequest omitted key_share"
+      requested_group = ExtensionCodec.decode_selected_group(selection)
+      requested_group.should eq group.value
+
+      replacement = read_client_hello(client_records)
+      list_of_share_groups(replacement).should eq [requested_group]
+    end
+
     it "verifies the server's certificate by default" do
       server_context, _ = http_tls_context_pair
       with_tls_server(server_context) do |address|

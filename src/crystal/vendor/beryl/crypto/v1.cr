@@ -2,8 +2,11 @@ require "./v1/secure_hash_with_224_bit_digest"
 require "./v1/secure_hash_with_256_bit_digest"
 require "./v1/secure_hash_with_384_bit_digest"
 require "./v1/secure_hash_with_512_bit_digest"
+require "./v1/secure_hash_with_512_bit_state_and_224_bit_digest"
 require "./v1/secure_hash_with_512_bit_state_and_256_bit_digest"
+require "./v1/secure_hash3_with_224_bit_digest"
 require "./v1/secure_hash3_with_256_bit_digest"
+require "./v1/secure_hash3_with_384_bit_digest"
 require "./v1/secure_hash3_with_512_bit_digest"
 require "./v1/extendable_output_function_with_128_bit_security"
 require "./v1/extendable_output_function_with_256_bit_security"
@@ -32,8 +35,11 @@ require "./v1/module_lattice_digital_signature_87"
 # | `SHA256` | `SecureHashWith256BitDigest` | FIPS 180-4 |
 # | `SHA384` | `SecureHashWith384BitDigest` | FIPS 180-4 |
 # | `SHA512` | `SecureHashWith512BitDigest` | FIPS 180-4 |
+# | `SHA512_224` | `SecureHashWith512BitStateAnd224BitDigest` | FIPS 180-4 |
 # | `SHA512_256` | `SecureHashWith512BitStateAnd256BitDigest` | FIPS 180-4 |
+# | `SHA3_224` | `SecureHash3With224BitDigest` | FIPS 202 |
 # | `SHA3_256` | `SecureHash3With256BitDigest` | FIPS 202 |
+# | `SHA3_384` | `SecureHash3With384BitDigest` | FIPS 202 |
 # | `SHA3_512` | `SecureHash3With512BitDigest` | FIPS 202 |
 # | `SHAKE128` | `ExtendableOutputFunctionWith128BitSecurity` | FIPS 202 |
 # | `SHAKE256` | `ExtendableOutputFunctionWith256BitSecurity` | FIPS 202 |
@@ -45,7 +51,7 @@ require "./v1/module_lattice_digital_signature_87"
 # | `X25519` | `DiffieHellmanOverCurve25519` | RFC 7748 |
 # | `Ed25519` | `EdwardsCurveSignaturesOverCurve25519` | RFC 8032 |
 # | `P256` | `EllipticCurveP256` (ECDSA with RFC 6979 nonces, ECDH) | FIPS 186-5, SP 800-186, RFC 6979 |
-# | `P384` | `EllipticCurveP384` (ECDSA verification) | FIPS 186-5, SP 800-186 |
+# | `P384` | `EllipticCurveP384` (ECDSA with RFC 6979 nonces, ECDH) | FIPS 186-5, SP 800-186, RFC 6979 |
 # | `RSA` | `RivestShamirAdleman` | RFC 8017 (PKCS #1 v1.5 and PSS signatures, OAEP) |
 # | `MLKEM768` | `ModuleLatticeKeyEncapsulation768` | FIPS 203 |
 # | `MLKEM1024` | `ModuleLatticeKeyEncapsulation1024` | FIPS 203 |

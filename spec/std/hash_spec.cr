@@ -1625,7 +1625,62 @@ describe "Hash" do
     hash.@indices_size_pow2.should eq(12)
   end
 
+  describe "bucket width" do
+    # A bucket stores the entry index plus one. Zero denotes an empty bucket.
+    { {127, 1}, {128, 1}, {129, 2}, {130, 2},
+     {32_767, 2}, {32_768, 2}, {32_769, 4}, {32_770, 4} }.each do |capacity, width|
+      it "uses #{width}-byte buckets for an initial capacity of #{capacity}" do
+        hash = Hash(Int32, Int32).new(initial_capacity: capacity)
+        hash.@indices_bytesize.should eq(width)
+        capacity.times { |key| hash[key] = key }
+
+        hash[capacity]?.should be_nil
+        hash.delete(0).should eq(0)
+        hash[0]?.should be_nil
+        hash[capacity - 1].should eq(capacity - 1)
+      end
+    end
+
+    { {128, 1, 2}, {32_768, 2, 4} }.each do |capacity, before_width, after_width|
+      it "widens buckets only when growing past #{capacity} entries" do
+        hash = Hash(Int32, Int32).new
+        capacity.times { |key| hash[key] = key }
+        hash.@indices_bytesize.should eq(before_width)
+        hash[capacity]?.should be_nil
+
+        hash[capacity] = capacity
+        hash.@indices_bytesize.should eq(after_width)
+        # Fill the wider table through the first index that cannot fit in the old width.
+        capacity.times { |offset| hash[capacity + offset] = capacity + offset }
+        (capacity * 2).times { |key| hash[key].should eq(key) }
+
+        last = capacity * 2 - 1
+        copy = hash.dup
+        copy.delete(last).should eq(last)
+        copy[last]?.should be_nil
+        hash.clone[last].should eq(last)
+        hash.clear
+        hash[last]?.should be_nil
+        hash[last] = 42
+        hash[last].should eq(42)
+      end
+    end
+  end
+
   describe "#rehash" do
+    it "reuses compacted slots after deleting the first and an interior key" do
+      hash = {1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6, 7 => 7, 8 => 8}
+      power = hash.@indices_size_pow2
+      hash.delete(1)
+      hash.delete(4)
+      hash.rehash
+      hash[9] = 9
+      hash[10] = 10
+
+      hash.keys.should eq([2, 3, 5, 6, 7, 8, 9, 10])
+      hash.@indices_size_pow2.should eq(power)
+    end
+
     it "rehashes" do
       a = [1]
       h = {a => 0}
