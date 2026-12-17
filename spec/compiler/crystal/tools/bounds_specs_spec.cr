@@ -250,8 +250,8 @@ describe Crystal::BoundsSpecs::Generator do
     specs.should contain("result = twice(count: 1)")
     specs.should contain("result = twice(count: 3)")
     specs.should contain("2 <= result <= 6")
-    specs.should contain(%(expect_raises(ArgumentError) { twice(count: 0) }.message.should eq("Invalid count")))
-    specs.should contain(%(expect_raises(ArgumentError) { twice(count: 4) }.message.should eq("Invalid count")))
+    specs.should contain(%(expect_raises(::ArgumentError) { twice(count: 0) }.message.should eq("Invalid count")))
+    specs.should contain(%(expect_raises(::ArgumentError) { twice(count: 4) }.message.should eq("Invalid count")))
     specs.should contain(%|expect_bounds_diagnostic("twice(count: false)"|)
     specs.should contain(%|expect_bounds_diagnostic("twice(count: nil)"|)
     specs.should contain(%|expect_bounds_diagnostic("twice()"|)
@@ -360,7 +360,8 @@ describe Crystal::BoundsSpecs::Generator do
     html.should contain("<code>tags</code> 0..2 items or nil")
     html.should contain("<code>flag</code> Bool (non-nil)")
     html.should contain("<code>returns</code> String or nil")
-    method.to_json.should contain(%("bounds":{"tags":"0..2 items or nil","flag":"Bool (non-nil)","returns":"String or nil"}))
+    html.should contain("<code>tags</code> 0..2 items or nil; raises ArgumentError: &quot;Bad list&quot;")
+    method.to_json.should contain(%("bounds":{"tags":"0..2 items or nil; raises ArgumentError: \\"Bad list\\"","flag":"Bool (non-nil)","returns":"String or nil"}))
   end
 
   it "emits at the allocation edge and rejects the first excessive item or character" do
@@ -426,5 +427,150 @@ describe Crystal::BoundsSpecs::Generator do
     expect_raises(Crystal::BoundsSpecs::Error, "expected a named argument for 'value'") { generator.specs("./sample") }
     argument.external_name = "value-label"
     generator.specs("./sample").should contain(%(read("value-label": 1)))
+  end
+end
+
+private AMBER_SHAPED = <<-CRYSTAL
+  class ArgumentError < Exception
+  end
+  module Amber::Exceptions
+    class ConfigurationError < Exception
+    end
+  end
+  class Pool
+    MIN_BUFFER_BYTESIZE = 4_096_u32
+    MAX_BUFFER_BYTESIZE = MIN_BUFFER_BYTESIZE * 256
+    private MODE_READ = 1
+    private MODE_WRITE = 2
+    LIMIT = 10
+
+    @[Bounds(value: {MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE, "between 4096 and 1048576, got %{value}"}, returns: MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE)]
+    def self.buffer(value : UInt32) : UInt32
+      value
+    end
+
+    @[Bounds(port: {1..65_535, Amber::Exceptions::ConfigurationError, "server.port must be between 1 and 65535, got %{value}"})]
+    def self.port(port : Int64) : Int32
+      port.to_i32
+    end
+
+    @[Bounds(mode: [MODE_READ, MODE_WRITE], count: 0...LIMIT)]
+    def self.open(mode : Int32, count : Int32)
+    end
+  end
+  CRYSTAL
+
+private def pool_method(name : String) : {Crystal::Program, Crystal::Def}
+  program = top_level_semantic(AMBER_SHAPED, wants_doc: true).program
+  {program, program.list_of_bounded_methods.find! { |method| method.name == name }}
+end
+
+describe "named limits, exception classes and refused values" do
+  it "exports evaluated constant limits" do
+    program, method = pool_method("buffer")
+    generator = Crystal::BoundsSpecs::Generator.new(program, [method])
+    schema = generator.schemas.to_json
+    schema.should contain(%("value":{"type":"integer","minimum":4096,"maximum":1048576}))
+    schema.should contain(%("returns":{"type":"integer","minimum":4096,"maximum":1048576}))
+    specs = generator.specs("./pool")
+    specs.should contain("Pool.buffer(value: UInt32.new(4096))")
+    specs.should contain("Pool.buffer(value: UInt32.new(1048576))")
+    specs.should contain("refused = UInt32.new(4095)")
+    specs.should contain("refused = UInt32.new(1048577)")
+    specs.should_not contain("MIN_BUFFER_BYTESIZE")
+
+    program, method = pool_method("open")
+    specs = Crystal::BoundsSpecs::Generator.new(program, [method]).specs("./pool")
+    specs.should contain("accepts mode = 1")
+    specs.should contain("accepts mode = 2")
+    specs.should contain("refuses mode = -2147483648")
+    specs.should contain("accepts count = 9")
+    specs.should contain("refuses count = 10")
+    specs.should_not contain("MODE_READ")
+  end
+
+  it "renders constant names beside their values" do
+    program = top_level_semantic(<<-CRYSTAL, wants_doc: true).program
+      MIN_BUFFER_BYTESIZE = 4096
+      MAX_BUFFER_BYTESIZE = MIN_BUFFER_BYTESIZE * 256
+      LIMIT = 10
+      MODE_READ = 1
+      @[Bounds(text: MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE, count: 1...LIMIT, mode: [MODE_READ, 3], ratio: 0.0...LIMIT)]
+      def display(text : String, count : Int32, mode : Int32?, ratio : Float64)
+      end
+      CRYSTAL
+    generator = Doc::Generator.new(program, ["."])
+    method = Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false)
+    method.bounds.should eq({
+      "text"  => "MIN_BUFFER_BYTESIZE (4096)..MAX_BUFFER_BYTESIZE (1048576) characters (non-nil)",
+      "count" => "1...LIMIT (10) (non-nil)",
+      "mode"  => "one of MODE_READ (1), 3 or nil",
+      "ratio" => "0.0...LIMIT (10.0) (non-nil)",
+    })
+    method.formatted_doc.to_s.should contain("<code>text</code> MIN_BUFFER_BYTESIZE (4096)..MAX_BUFFER_BYTESIZE (1048576) characters (non-nil)")
+  end
+
+  it "emits the named exception class in refusals" do
+    program, method = pool_method("port")
+    specs = Crystal::BoundsSpecs::Generator.new(program, [method]).specs("./pool")
+    specs.should contain("refused = Int64.new(0)")
+    specs.should contain(%(expect_raises(::Amber::Exceptions::ConfigurationError) { Pool.port(port: refused) }.message.should eq("server.port must be between 1 and 65535, got \#{refused}")))
+    specs.should contain("refused = Int64.new(65536)")
+    bounds_generator("@[Bounds(x: 1..2)]\ndef a(x : Int32)\nend").specs("./a").should contain(%(expect_raises(::ArgumentError) { a(x: 0) }.message.should eq("Invalid x")))
+    named = bounds_generator(%(class ArgumentError < Exception\nend\n@[Bounds(x: {1..2, ArgumentError, "m"})]\ndef a(x : Int32)\nend)).specs("./a")
+    named.should eq(bounds_generator(%(class ArgumentError < Exception\nend\n@[Bounds(x: {1..2, "m"})]\ndef a(x : Int32)\nend)).specs("./a"))
+    bounds_generator(%(@[Bounds(x: {1..2, Exception})]\ndef a(x : Int32)\nend)).specs("./a").should contain(%(expect_raises(::Exception) { a(x: 3) }.message.should eq("Invalid x")))
+  end
+
+  it "refuses a file-private exception class" do
+    {
+      "private class Secret < Exception\nend"                     => "exception class Secret for 'x' is private to its file",
+      "private module Hidden\nclass Secret < Exception\nend\nend" => "exception class Hidden::Secret for 'x' is private to its file",
+    }.each do |declaration, message|
+      name = declaration.includes?("Hidden") ? "Hidden::Secret" : "Secret"
+      code = "#{declaration}\n@[Bounds(x: {1..2, #{name}})]\ndef read(x : Int32)\nend"
+      program = top_level_semantic(parse(code, filename: "secret.cr")).program
+      generator = Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
+      expect_raises(Crystal::BoundsSpecs::Error, message) { generator.specs("./secret") }
+      generator.schemas.to_json.should contain(%("x":{"type":"integer","minimum":1,"maximum":2}))
+    end
+    code = "class Outer\nprivate class Secret < Exception\nend\n@[Bounds(x: {1..2, Secret})]\ndef self.read(x : Int32)\nend\nend"
+    expect_raises(Crystal::BoundsSpecs::Error, "exception class Outer::Secret for 'x' is private to Outer") { bounds_generator(code).specs("./outer") }
+  end
+
+  it "renders the exception class and message" do
+    program, method = pool_method("port")
+    generator = Doc::Generator.new(program, ["."])
+    doc = Doc::Method.new(generator, generator.program_type, method, false)
+    description = %(1..65535 (non-nil); raises Amber::Exceptions::ConfigurationError: "server.port must be between 1 and 65535, got %{value}")
+    doc.bounds.should eq({"port" => description})
+    doc.formatted_doc.to_s.should contain(HTML.escape(description))
+    program = top_level_semantic(%(class ArgumentError < Exception\nend\n@[Bounds(x: {1..2, "Bad x"}, y: {1..2, ArgumentError}, z: 1..2)]\ndef read(x : Int32, y : Int32, z : Int32)\nend), wants_doc: true).program
+    generator = Doc::Generator.new(program, ["."])
+    Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false).bounds.should eq({
+      "x" => %(1..2 (non-nil); raises ArgumentError: "Bad x"),
+      "y" => %(1..2 (non-nil); raises ArgumentError: "Invalid y"),
+      "z" => "1..2 (non-nil)",
+    })
+  end
+
+  it "keeps the schema free of error details" do
+    plain = bounds_generator("@[Bounds(port: 1..65_535)]\ndef port(port : Int64)\nend").schemas.to_json
+    program, method = pool_method("port")
+    Crystal::BoundsSpecs::Generator.new(program, [method]).schemas.to_json.should eq(plain.sub(%("::port"), %("Pool.port")))
+  end
+
+  it "fills every value placeholder" do
+    specs = bounds_generator(%(@[Bounds(x: {1..2, "%{value} is out; got %{value}%{value}."})]\ndef a(x : Int32)\nend)).specs("./a")
+    specs.should contain(%(refused = 0\n    expect_raises(::ArgumentError) { a(x: refused) }.message.should eq("\#{refused} is out; got \#{refused}\#{refused}.")))
+    specs.should contain(%(refused = 3\n))
+    specs = bounds_generator(%(@[Bounds(x: {["a"], "%{value}"})]\ndef a(x : String)\nend)).specs("./a")
+    specs.should contain(%(refused = ""\n    expect_raises(::ArgumentError) { a(x: refused) }.message.should eq("\#{refused}")))
+  end
+
+  it "writes a literal placeholder" do
+    specs = bounds_generator(%(@[Bounds(x: {1..2, "literal %%{value}, 100%% \\" \\\\ \\\#{x}"})]\ndef a(x : Int32)\nend)).specs("./a")
+    specs.should contain(%(expect_raises(::ArgumentError) { a(x: 0) }.message.should eq("literal %{value}, 100% \\" \\\\ \\\#{x}")))
+    specs.should_not contain("refused =")
   end
 end

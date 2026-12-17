@@ -327,7 +327,7 @@ describe Crystal::BoundsAnnotation do
 
   ["{1..2}", "{1..2, nil}", "{1..2, 1}", %({1..2, " "}), %({1..2, "A", "B"}), %({:non_nil, "no"})].each do |rule|
     it "rejects an invalid rejection contract #{rule}" do
-      expect_raises(Crystal::TypeException, "expected a range or list and a nonempty rejection message") { checked_bound("Int32", rule) }
+      expect_raises(Crystal::TypeException, %(expected {limit, "message"}, {limit, ExceptionClass} or {limit, ExceptionClass, "message"} for 'value')) { checked_bound("Int32", rule) }
     end
   end
 
@@ -427,5 +427,405 @@ describe Crystal::BoundsAnnotation do
     assert_error "@[Bounds(returns: [1])]\ndef test : String\nend", "expected a String literal"
     assert_error "@[Bounds(returns: 0..1)]\ndef test : Bool\nend", "expected a numeric range"
     assert_error "@[Bounds(returns: :non_nil)]\ndef test : String?\nend", "is :nilable"
+  end
+end
+
+# Checks the last @[Bounds] method of *code*, so a program that requires the
+# prelude reads the method written after it.
+private def bound_in(code : String, field : String = "x", filename : String? = nil) : Crystal::BoundsAnnotation
+  program = top_level_semantic(parse(code, filename: filename)).program
+  Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.last, program)[field]
+end
+
+private STUB_LIMITS = <<-CRYSTAL
+  struct Int32
+    MAX = 0x7fffffff_i32
+  end
+  struct UInt16
+    MAX = 0xffff_u16
+  end
+  class ArgumentError < Exception
+  end
+  CRYSTAL
+
+describe "named limits" do
+  it "resolves a constant range end from the method's scope" do
+    bound = bound_in(<<-CRYSTAL, "port")
+      class Server
+        MAX_PORT = 65_535
+        @[Bounds(port: 1..MAX_PORT)]
+        def self.listen(port : Int32)
+        end
+      end
+      CRYSTAL
+    {bound.minimum, bound.maximum}.should eq({1, 65_535})
+    bound.minimum_name.should be_nil
+    bound.maximum_name.should eq("MAX_PORT")
+  end
+
+  it "evaluates a constant defined from another constant with arithmetic" do
+    bound = bound_in(<<-CRYSTAL, "buffer")
+      class Pool
+        MAX_BUFFER_BYTESIZE = MIN_BUFFER_BYTESIZE * 256
+        MIN_BUFFER_BYTESIZE = 4096
+        @[Bounds(buffer: MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE)]
+        def self.size(buffer : Int32)
+        end
+      end
+      CRYSTAL
+    {bound.minimum, bound.maximum}.should eq({4096, 1_048_576})
+    {bound.minimum_name, bound.maximum_name}.should eq({"MIN_BUFFER_BYTESIZE", "MAX_BUFFER_BYTESIZE"})
+  end
+
+  it "resolves a stdlib type limit" do
+    bound = bound_in(%(require "prelude"\n@[Bounds(port: 0..UInt16::MAX)]\ndef listen_on(port : UInt16)\nend), "port")
+    {bound.minimum, bound.maximum}.should eq({0, 65_535})
+    bound.maximum_name.should eq("UInt16::MAX")
+  end
+
+  it "evaluates a checked conversion before arithmetic" do
+    bound_in("#{STUB_LIMITS}\nLIMIT = UInt16::MAX.to_i32 + 1\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend").maximum.should eq(65_536)
+    expect_raises(Crystal::TypeException, "cannot evaluate constant LIMIT for 'x': Arithmetic overflow") do
+      bound_in("#{STUB_LIMITS}\nLIMIT = UInt16::MAX + 1\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend")
+    end
+  end
+
+  it "looks up constants like the method body does" do
+    code = <<-CRYSTAL
+      LIMIT = 1
+      private FILE_LIMIT = 3
+      class Base
+        INHERITED = 8
+      end
+      module Outer
+        NESTED = 4
+        class Reader < Base
+          LIMIT = 2
+          @[Bounds(own: 0..LIMIT, file: 0..FILE_LIMIT, outer: 0..NESTED, later: 0..LATER, top: 0..::LIMIT, hidden: 0..HIDDEN, inherited: 0..INHERITED)]
+          def self.read(own : Int32, file : Int32, outer : Int32, later : Int32, top : Int32, hidden : Int32, inherited : Int32)
+          end
+          LATER = 5
+          private HIDDEN = 6
+        end
+      end
+      CRYSTAL
+    program = top_level_semantic(parse(code, filename: "reader.cr")).program
+    private_limit = program.file_module("reader.cr").types["FILE_LIMIT"]?
+    private_limit.should be_a(Crystal::Const)
+    program.types["FILE_LIMIT"]?.should be_nil
+    bounds = Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.last, program)
+    {"own" => 2, "file" => 3, "outer" => 4, "later" => 5, "top" => 1, "hidden" => 6, "inherited" => 8}.each do |field, value|
+      bounds[field].maximum.should eq(value)
+    end
+    elsewhere = "module Elsewhere\nFAR = 7\nend\nclass Reader\n@[Bounds(x: 0..%s)]\ndef read(x : Int32)\nend\nend"
+    expect_raises(Crystal::TypeException, "undefined constant FAR for 'x'") { bound_in(elsewhere % "FAR") }
+    bound_in(elsewhere % "Elsewhere::FAR").maximum.should eq(7)
+  end
+
+  it "reads a constant's value from its own namespace" do
+    bound = bound_in(<<-CRYSTAL)
+      module Sizes
+        BASE = 4
+        LARGE = BASE * 2
+      end
+      BASE = 100
+      @[Bounds(x: 0..Sizes::LARGE)]
+      def read(x : Int32)
+      end
+      CRYSTAL
+    bound.maximum.should eq(8)
+  end
+
+  it "evaluates listed constants and rejects equal values" do
+    bound = bound_in("MODE_READ = 1_u8\nMODE_WRITE = 2_u8\n@[Bounds(x: [MODE_READ, MODE_WRITE, 4])]\ndef open(x : UInt8)\nend")
+    bound.list_of_values.should eq([1, 2, 4])
+    bound.list_of_value_names.should eq(["MODE_READ", "MODE_WRITE", nil])
+    expect_raises(Crystal::TypeException, "duplicate allowed value for 'x'") do
+      bound_in("ONE = 1\nUNO = 0 + 1\n@[Bounds(x: [ONE, UNO])]\ndef open(x : Int32)\nend")
+    end
+  end
+
+  it "normalizes an exclusive constant end" do
+    bound = bound_in("LIMIT = 10\n@[Bounds(x: 0...LIMIT)]\ndef read(x : Int32)\nend")
+    {bound.maximum, bound.excluded_maximum}.should eq({9, 10})
+    bound_in("@[Bounds(x: 0...10)]\ndef read(x : Int32)\nend").excluded_maximum.should be_nil
+    expect_raises(Crystal::TypeException, "empty range for 'x'") { bound_in("ZERO = 0\n@[Bounds(x: 0...ZERO)]\ndef read(x : Int32)\nend") }
+  end
+
+  it "accepts a constant character count" do
+    bound = bound_in("MAX_TITLE = 80\n@[Bounds(title: 1..MAX_TITLE)]\ndef name_post(title : String)\nend", "title")
+    {bound.length?, bound.maximum}.should eq({true, 80})
+  end
+
+  it "matches constant kinds to the field type" do
+    bound = bound_in("HALF = 0.5\nTOP = 2\n@[Bounds(x: HALF..TOP)]\ndef scale(x : Float64)\nend")
+    {bound.minimum, bound.maximum}.should eq({0.5, 2.0})
+    bound_in("TENTH = 0.1\n@[Bounds(x: 0.0..TENTH)]\ndef scale(x : Float32)\nend").maximum.should eq(0.1_f32.to_f64)
+    expect_raises(Crystal::TypeException, "constant RATIO is a Float64; expected an integer for 'x'") do
+      bound_in("RATIO = 0.5\n@[Bounds(x: 0..RATIO)]\ndef read(x : Int32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "constant HALF is a Float64; expected an integer for 'x'") do
+      bound_in("HALF = 1 / 2\n@[Bounds(x: 0..HALF)]\ndef read(x : Int32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "expected a finite limit for 'x'") do
+      bound_in("HUGE = 1.0e300\n@[Bounds(x: 0.0..HUGE)]\ndef scale(x : Float32)\nend")
+    end
+  end
+
+  it "evaluates every listed operator with Crystal's own typing" do
+    {
+      "(2 + 3) * 4"            => 20,
+      "-(7 - 9)"               => 2,
+      "+5"                     => 5,
+      "17 // 5"                => 3,
+      "17 % 5"                 => 2,
+      "2 ** 10"                => 1024,
+      "6 & 3"                  => 2,
+      "6 | 3"                  => 7,
+      "6 ^ 3"                  => 5,
+      "1 << 20"                => 1_048_576,
+      "1024 >> 3"              => 128,
+      "Int32::MAX &+ 1"        => Int32::MIN,
+      "0_u8 &- 1"              => 255,
+      "Int32::MAX &* 2"        => -2,
+      "300.to_u16.to_i8!"      => nil,
+      "200_u8.to_i"            => 200,
+      "3_000_000_000.to_u"     => 3_000_000_000,
+      "5_i64.to_i128 * 2"      => 10,
+      "UInt16::MAX.to_u64 + 1" => 65_536,
+    }.each do |expression, value|
+      code = "#{STUB_LIMITS}\nVALUE = #{expression}\n@[Bounds(x: VALUE..VALUE)]\ndef read(x : Int64)\nend"
+      if value
+        bound_in(code).maximum.should eq(value)
+      else
+        expect_raises(Crystal::TypeException, "its value is not a constant number expression") { bound_in(code) }
+      end
+    end
+    bound_in("#{STUB_LIMITS}\nVALUE = 2.5.to_f32 * 2\n@[Bounds(x: 0.0..VALUE)]\ndef read(x : Float64)\nend").maximum.should eq(5.0)
+    bound_in("VALUE = 1.5.to_i\n@[Bounds(x: 0..VALUE)]\ndef read(x : Int32)\nend").maximum.should eq(1)
+  end
+
+  it "evaluates a shared dependency twice without calling it a cycle" do
+    code = "BASE = 2\nLEFT = BASE + 1\nRIGHT = BASE * 3\nBOTH = LEFT + RIGHT + BASE\n@[Bounds(x: BASE..BOTH, y: [BOTH, LEFT])]\ndef read(x : Int32, y : Int32)\nend"
+    {bound_in(code).minimum, bound_in(code).maximum}.should eq({2, 11})
+    bound_in(code, "y").list_of_values.should eq([11, 3])
+  end
+
+  it "honors a constant's declared type" do
+    bound_in("LIMIT : UInt8 = 255\n@[Bounds(x: 0..LIMIT)]\ndef read(x : UInt8)\nend").maximum.should eq(255)
+    bound_in("LIMIT : Float32 = 1\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(1.0)
+    bound_in("LIMIT : Int32? = 5\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend").maximum.should eq(5)
+    {"LIMIT : UInt8 = 256", "OTHER = 1\nLIMIT : UInt8 = OTHER", "LIMIT : Int32 = 0.5"}.each do |declaration|
+      expect_raises(Crystal::TypeException, "cannot evaluate constant LIMIT for 'x': its value does not match its declared type") do
+        bound_in("#{declaration}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int64)\nend")
+      end
+    end
+  end
+
+  {
+    {"LIMIT = 255", "UInt8", nil},
+    {"LIMIT = 256", "UInt8", "limit LIMIT = 256 for 'x' is outside 0..255"},
+    {"LIMIT = Int32::MAX", "Int32", nil},
+    {"LIMIT = Int32::MAX.to_i64 + 1", "Int32", "limit LIMIT = 2147483648 for 'x' is outside -2147483648..2147483647"},
+    {"LIMIT = Int32::MAX + 1", "Int32", "cannot evaluate constant LIMIT for 'x': Arithmetic overflow"},
+    {"ZERO = 0\nLIMIT = 10 // ZERO", "Int32", "cannot evaluate constant LIMIT for 'x': Division by 0"},
+    {"LIMIT = 10 % 0", "Int32", "cannot evaluate constant LIMIT for 'x': Division by 0"},
+    {"LIMIT = 2 ** -1", "Int32", "cannot evaluate constant LIMIT for 'x': Cannot raise an integer to a negative integer power"},
+    {"LIMIT = compute_size", "Int32", "cannot evaluate constant LIMIT for 'x': its value is not a constant number expression"},
+    {"LIMIT = \"port\"", "Int32", "cannot evaluate constant LIMIT for 'x': its value is not a constant number expression"},
+    {"LIMIT = String", "Int32", "cannot evaluate constant LIMIT for 'x': its value is not a constant number expression"},
+    {"LIMIT = 1.min(2)", "Int32", "cannot evaluate constant LIMIT for 'x': its value is not a constant number expression"},
+    {"LIMIT = -UInt16::MAX", "Int32", "cannot evaluate constant LIMIT for 'x': its value is not a constant number expression"},
+    {"LIMIT = -Int32::MAX - 2", "Int32", "cannot evaluate constant LIMIT for 'x': Arithmetic overflow"},
+    {"LIMIT = Float64::INFINITY", "Int32", "cannot evaluate constant LIMIT for 'x': undefined constant Float64::INFINITY"},
+    {"LIMIT = OTHER\nOTHER = LIMIT", "Int32", "cannot evaluate constant LIMIT for 'x': it depends on itself"},
+    {"LIMIT = LIMIT + 1", "Int32", "cannot evaluate constant LIMIT for 'x': it depends on itself"},
+    {"LIMIT = LOOP\nLOOP = LOOP", "Int32", "cannot evaluate constant LIMIT for 'x': LOOP depends on itself"},
+    {"LIMIT = MISSING + 1", "Int32", "cannot evaluate constant LIMIT for 'x': undefined constant MISSING"},
+    {"enum Color\nRed = 1\nend\nLIMIT = Color::Red", "Int32", "cannot evaluate constant LIMIT for 'x': Color::Red is an enum member, not a number"},
+    {"LIMIT = 0.5", "Int32", "constant LIMIT is a Float64; expected an integer for 'x'"},
+    {"LIMIT = Int32::MAX", "String", nil},
+    {"LIMIT = Int32::MAX.to_i64 + 1", "String", "limit LIMIT = 2147483648 for 'x' is outside 0..2147483647"},
+    {"LIMIT = 1", "Char", "expected a numeric range or length for 'x' (Char)"},
+  }.each do |declarations, type, message|
+    it "#{message ? "refuses" : "accepts"} #{declarations.inspect} as the limit of a #{type}" do
+      code = "#{STUB_LIMITS}\n#{declarations}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : #{type})\nend"
+      if message
+        expect_raises(Crystal::TypeException, message) { bound_in(code) }
+      else
+        bound_in(code).maximum_name.should eq("LIMIT")
+      end
+    end
+  end
+
+  it "refuses a path that names a type or nothing" do
+    expect_raises(Crystal::TypeException, "undefined constant MISSING for 'x'") { bound_in("@[Bounds(x: 0..MISSING)]\ndef read(x : Int32)\nend") }
+    expect_raises(Crystal::TypeException, "expected a number or a constant for 'x', got type Int32") { bound_in("@[Bounds(x: 0..Int32)]\ndef read(x : Int32)\nend") }
+    expect_raises(Crystal::TypeException, "expected a String literal for 'x'") { bound_in("NAME = \"a\"\n@[Bounds(x: [NAME])]\ndef read(x : String)\nend") }
+    expect_raises(Crystal::TypeException, "expected an integer for 'x'") { bound_in("LIMIT = 1\n@[Bounds(x: 0..-LIMIT)]\ndef read(x : Int32)\nend") }
+  end
+end
+
+describe "exception classes" do
+  it "records a named exception class and message" do
+    bound = bound_in(<<-CRYSTAL, "port")
+      module Amber::Exceptions
+        class ConfigurationError < Exception
+        end
+      end
+      class ServerConfig
+        @[Bounds(port: {1..65_535, Amber::Exceptions::ConfigurationError, "server.port must be between 1 and 65535, got %{value}"})]
+        def self.port_within_range(port : Int64) : Int32
+          port.to_i32
+        end
+      end
+      CRYSTAL
+    bound.exception_class.to_s.should eq("Amber::Exceptions::ConfigurationError")
+    bound.rejection_message.should eq("server.port must be between 1 and 65535, got %{value}")
+    bound.list_of_message_parts.should eq(["server.port must be between 1 and 65535, got ", ""])
+    bound.declares_rejection?.should be_true
+  end
+
+  it "uses the default message with a named class" do
+    bound = bound_in("#{STUB_LIMITS}\n@[Bounds(x: {1..2, ArgumentError})]\ndef read(x : Int32)\nend")
+    {bound.exception_class.to_s, bound.rejection_message, bound.declares_rejection?}.should eq({"ArgumentError", "Invalid x", true})
+  end
+
+  it "resolves the exception class like the method body does" do
+    code = <<-CRYSTAL
+      class Failure < Exception
+      end
+      module Config
+        class Failure < Exception
+        end
+        alias Refusal = Failure
+        class Reader
+          @[Bounds(near: {1..2, Failure}, top: {1..2, ::Failure}, aliased: {1..2, Refusal})]
+          def self.read(near : Int32, top : Int32, aliased : Int32)
+          end
+        end
+      end
+      CRYSTAL
+    program = top_level_semantic(code).program
+    bounds = Crystal::BoundsAnnotation.from(program.list_of_bounded_methods.last, program)
+    bounds["near"].exception_class.to_s.should eq("Config::Failure")
+    bounds["top"].exception_class.to_s.should eq("Failure")
+    bounds["aliased"].exception_class.to_s.should eq("Config::Failure")
+  end
+
+  it "keeps ArgumentError as the default class" do
+    bare = bound_in("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend")
+    {bare.exception_class, bare.rejection_message, bare.declares_rejection?}.should eq({nil, "Invalid x", false})
+    paired = bound_in(%(@[Bounds(x: {1..2, "Bad x"})]\ndef read(x : Int32)\nend))
+    {paired.exception_class, paired.rejection_message, paired.declares_rejection?}.should eq({nil, "Bad x", true})
+  end
+
+  it "accepts the root class and a named default" do
+    bound_in(%(@[Bounds(x: {1..2, Exception})]\ndef read(x : Int32)\nend)).exception_class.to_s.should eq("Exception")
+    bound_in(%(#{STUB_LIMITS}\n@[Bounds(x: {1..2, ArgumentError, "m"})]\ndef read(x : Int32)\nend)).rejection_message.should eq("m")
+    bound_in(%(abstract class Abstract < Exception\nend\n@[Bounds(x: {[1], Abstract, "m"})]\ndef read(x : Int32)\nend)).exception_class.to_s.should eq("Abstract")
+  end
+
+  shape = %(expected {limit, "message"}, {limit, ExceptionClass} or {limit, ExceptionClass, "message"} for 'x')
+  {
+    %({1..2, String, "m"})                  => "expected an Exception class for 'x', got String",
+    %({1..2, Comparable, "m"})              => "expected an Exception class for 'x', got Comparable(T)",
+    %({1..2, Box, "m"})                     => "expected a non-generic Exception class for 'x', got Box(T)",
+    %({1..2, Specific, "m"})                => "expected a non-generic Exception class for 'x', got Box(Int32)",
+    %({1..2, Tag, "m"})                     => "expected an Exception class for 'x', got Tag",
+    %({1..2, Byte, "m"})                    => "expected an Exception class for 'x', got UInt8",
+    %({1..2, Holder, "m"})                  => "expected an Exception class for 'x', got Holder(T)",
+    %({1..2, Int32, "m"})                   => "expected an Exception class for 'x', got Int32",
+    %({1..2, MAX, "m"})                     => "expected an Exception class for 'x', got constant MAX",
+    %({1..2, Missing, "m"})                 => "undefined constant Missing for 'x'",
+    %({1..2, "m", ArgumentError})           => shape,
+    %({1..2})                               => shape,
+    %({1..2, ArgumentError, ArgumentError}) => shape,
+    %({1..2, ArgumentError, " "})           => shape,
+    %({1..2, " "})                          => shape,
+    %({1..2, nil})                          => shape,
+    %({1..2, 1})                            => shape,
+    %({1..2, Box(Int32), "m"})              => shape,
+    %({1..2, ArgumentError, "A", "B"})      => shape,
+    %({:non_nil, "no"})                     => shape,
+    %({MAX, "no"})                          => shape,
+  }.each do |rule, message|
+    it "refuses #{rule}" do
+      declarations = "#{STUB_LIMITS}\nMAX = 2\nmodule Comparable(T)\nend\nclass Box(T) < Exception\nend\nclass Holder(T)\nend\n" \
+                     "alias Specific = Box(Int32)\nenum Tag\nA\nend\nalias Byte = UInt8"
+      expect_raises(Crystal::TypeException, message) { bound_in("#{declarations}\n@[Bounds(x: #{rule})]\ndef read(x : Int32)\nend") }
+    end
+  end
+
+  it "refuses an exception class on the result" do
+    assert_error "#{STUB_LIMITS}\n@[Bounds(returns: {1..2, ArgumentError})]\ndef read : Int32\n1\nend",
+      "an exception class or rejection message only applies to parameters"
+  end
+end
+
+describe "rejection message placeholders" do
+  {
+    "got %{value}"                    => ["got ", ""],
+    "%{value}"                        => ["", ""],
+    "%{value} is out"                 => ["", " is out"],
+    "a %{value} b %{value}%{value} c" => ["a ", " b ", "", " c"],
+    "100%% sure, got %{value}"        => ["100% sure, got ", ""],
+    "literal %%{value}"               => ["literal %{value}"],
+    "%%%{value}%%"                    => ["%", "%"],
+    "quote \" slash \\ \#{x}"         => ["quote \" slash \\ \#{x}"],
+  }.each do |message, parts|
+    it "reads %% as a percent sign in #{message.inspect}" do
+      bound_in(%(@[Bounds(x: {1..2, #{message.inspect}})]\ndef read(x : Int32)\nend)).list_of_message_parts.should eq(parts)
+    end
+  end
+
+  {
+    "50% off"       => "unsupported % sequence '% ' in the rejection message for 'x'; write %% for a percent sign",
+    "got %"         => "unsupported % sequence '%' in the rejection message for 'x'; write %% for a percent sign",
+    "got %d"        => "unsupported % sequence '%d' in the rejection message for 'x'; write %% for a percent sign",
+    "got %<value>s" => "unsupported % sequence '%<' in the rejection message for 'x'; write %% for a percent sign",
+    "got %{value"   => "unsupported % sequence '%{' in the rejection message for 'x'; write %% for a percent sign",
+    "got %é"        => "unsupported % sequence '%é' in the rejection message for 'x'; write %% for a percent sign",
+    "got %{port}"   => "unknown placeholder %{port} in the rejection message for 'x'; the only placeholder is %{value}",
+    "got %{}"       => "unknown placeholder %{} in the rejection message for 'x'; the only placeholder is %{value}",
+    "got %{Value}"  => "unknown placeholder %{Value} in the rejection message for 'x'; the only placeholder is %{value}",
+    "%%%{value}%%%" => "unsupported % sequence '%' in the rejection message for 'x'; write %% for a percent sign",
+  }.each do |message, error|
+    it "refuses #{message.inspect}" do
+      expect_raises(Crystal::TypeException, error) do
+        bound_in(%(@[Bounds(x: {1..2, #{message.inspect}})]\ndef read(x : Int32)\nend))
+      end
+    end
+  end
+end
+
+private def constant_value(declarations : String) : Number::Primitive
+  program = top_level_semantic("#{STUB_LIMITS}\n#{declarations}").program
+  Crystal::BoundsAnnotation::ConstantValue.new("x").evaluate(Crystal::Path.new("LIMIT"), program)
+end
+
+describe Crystal::BoundsAnnotation::ConstantValue do
+  describe "#evaluate" do
+    it "returns the number a constant holds, in the program's type" do
+      value = constant_value("LIMIT = 4_096_u32 * 2")
+      value.should eq(8192_u32)
+      value.should be_a(UInt32)
+    end
+
+    context "at the boundary" do
+      it "computes the last value of the type" do
+        value = constant_value("LIMIT = Int32::MAX - 1 + 1")
+        value.should eq(Int32::MAX)
+        value.should be_a(Int32)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses the first value past the type" do
+        expect_raises(Crystal::TypeException, "cannot evaluate constant LIMIT for 'x': Arithmetic overflow") do
+          constant_value("LIMIT = Int32::MAX - 1 + 2")
+        end
+      end
+    end
   end
 end

@@ -370,4 +370,145 @@ describe "crystal tool bounds-specs" do
       File.read(output).should contain(%(require "./original.cr"))
     end
   end
+
+  it "executes generated specs for constant limits" do
+    run = run_boundary_specs(<<-'CRYSTAL', 14_u8)
+      private TOP_LEVEL = 3
+
+      class Limits
+        private MIN_BYTESIZE = 4_096_u32
+        private MAX_BYTESIZE = MIN_BYTESIZE * 256
+
+        @[Bounds(size: MIN_BYTESIZE..MAX_BYTESIZE, returns: MIN_BYTESIZE..MAX_BYTESIZE)]
+        def self.size(size : UInt32) : UInt32
+          raise ArgumentError.new("Invalid size") unless MIN_BYTESIZE <= size <= MAX_BYTESIZE
+          size
+        end
+
+        @[Bounds(level: 1..TOP_LEVEL)]
+        def self.level(level : Int8)
+          raise ArgumentError.new("Invalid level") unless 1 <= level <= TOP_LEVEL
+        end
+      end
+      CRYSTAL
+    run.should contain("accepts size = UInt32.new(1048576)")
+    run.should contain("refuses size = UInt32.new(4095)")
+    run.should contain("refuses size = UInt32.new(1048577)")
+    run.should contain("refuses level = Int8.new(4)")
+  end
+
+  it "checks the named exception class at both neighbors" do
+    with_tempfile("config.cr", "config_spec.cr") do |source, output|
+      fixture = <<-'CRYSTAL'
+        module Settings
+          class ConfigurationError < Exception
+          end
+
+          class PortError < ConfigurationError
+          end
+
+          @[Bounds(port: {1..65_535, ConfigurationError, "server.port must be between 1 and 65535, got %{value}"})]
+          def self.port_within_range(port : Int64) : Int32
+            unless 1 <= port <= 65_535
+              raise ConfigurationError.new("server.port must be between 1 and 65535, got #{port}")
+            end
+            port.to_i32
+          end
+        end
+        CRYSTAL
+      File.write(source, fixture)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      File.read(output).should contain("expect_raises(::Settings::ConfigurationError) { Settings.port_within_range(port: refused) }")
+      args = [crystal, "spec", output, "--no-color", "-e", "refuses port ="]
+      capture_result_within(args).should(be_success).output.should contain("2 examples, 0 failures")
+      File.write(source, fixture.sub("raise ConfigurationError.new", "raise PortError.new"))
+      capture_result_within(args).should(be_success).output.should contain("2 examples, 0 failures")
+      {"raise ArgumentError.new", "raise Exception.new"}.each do |replacement|
+        File.write(source, fixture.sub("raise ConfigurationError.new", replacement))
+        capture_result_within(args).should(be_failure(1)).output.should contain("2 examples, 2 failures")
+      end
+      File.write(source, fixture.sub("got \#{port}", "got \#{port}."))
+      capture_result_within(args).should(be_failure(1)).output.should contain("2 examples, 2 failures")
+    end
+  end
+
+  it "fills the refused value for each kind" do
+    run = run_boundary_specs(<<-'CRYSTAL', 47_u8)
+      @[Bounds(big: {1_u64..18446744073709551614_u64, "big %{value}"})]
+      def big(big : UInt64)
+        raise ArgumentError.new("big #{big}") unless 1 <= big <= 18446744073709551614_u64
+      end
+
+      @[Bounds(wide: {0..UPPER, "wide %{value}"})]
+      def wide(wide : Int)
+        raise ArgumentError.new("wide #{wide}") unless 0 <= wide <= UPPER
+      end
+
+      UPPER = Int128::MAX
+
+      @[Bounds(single: {0.5..1.5, "single %{value}"})]
+      def single(single : Float32)
+        raise ArgumentError.new("single #{single}") unless 0.5 <= single <= 1.5
+      end
+
+      @[Bounds(double: {0.1..0.2, "double %{value}"})]
+      def double(double : Float64)
+        raise ArgumentError.new("double #{double}") unless 0.1 <= double <= 0.2
+      end
+
+      @[Bounds(name: {["a", ""], "name %{value}"})]
+      def name_choice(name : String)
+        raise ArgumentError.new("name #{name}") unless name.in?("a", "")
+      end
+
+      @[Bounds(text: {0..3, "text %{value}"})]
+      def text(text : String)
+        raise ArgumentError.new("text #{text}") unless text.size <= 3
+      end
+
+      @[Bounds(items: {1..2, "items %{value}"})]
+      def items(items : Array(Int32))
+        raise ArgumentError.new("items #{items}") unless 1 <= items.size <= 2
+      end
+      CRYSTAL
+    run.should contain("refuses big = 0_u64")
+    run.should contain("refuses big = #{UInt64::MAX}_u64")
+    run.should contain("refuses wide = -1")
+    run.should contain("refuses wide = 170141183460469231731687303715884105728_u128")
+    run.should contain("refuses single = Float32.new(#{0.5_f32.prev_float.to_f64})")
+    run.should contain("refuses double = #{0.2.next_float}")
+    run.should contain(%(refuses name = "x"))
+    run.should contain(%(refuses text = "é" * 4))
+    run.should contain("refuses items = Array(Int32).new(0, Int32.new(0))")
+  end
+
+  it "keeps interpolation-like text literal" do
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      @[Bounds(count: {1..2, "say \"hi\" \\ \#{count} %%{value} 100%% got %{value}"})]
+      def quoted(count : Int32)
+        raise ArgumentError.new("say \"hi\" \\ \#{count} %{value} 100% got #{count}") unless 1 <= count <= 2
+      end
+      CRYSTAL
+    run.should contain("refuses count = 0")
+    run.should contain("refuses count = 3")
+  end
+
+  it "catches a message that reports the wrong value" do
+    with_tempfile("port.cr", "port_spec.cr") do |source, output|
+      fixture = <<-'CRYSTAL'
+        @[Bounds(port: {1..65_535, "got %{value}"})]
+        def listen(port : Int32)
+          raise ArgumentError.new("got #{port}") unless 1 <= port <= 65_535
+        end
+        CRYSTAL
+      File.write(source, fixture)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      args = [crystal, "spec", output, "--no-color", "-e", "refuses port ="]
+      capture_result_within(args).should(be_success).output.should contain("2 examples, 0 failures")
+      {"got \#{port - 1}", "got 65535", "got \#{port.clamp(1, 65_535)}"}.each do |message|
+        File.write(source, fixture.sub("got \#{port}", message))
+        capture_result_within(args).should(be_failure(1)).output.should contain("2 examples, 2 failures")
+      end
+    end
+  end
 end
