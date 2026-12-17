@@ -705,6 +705,7 @@ describe "#cleanup" do
         with_reserved_executable(directory) do |reservation|
           File.delete(reservation.path)
           File.write(reservation.path, "another writer")
+          reservation.owns?(reservation.path).should be_false
           reservation.cleanup
           reservation.lost?.should be_true
           reservation.cleanup
