@@ -375,7 +375,9 @@ class Crystal::Command
       return
     end
 
-    output_filename = reserve_temp_executable(config.output_filename)
+    # Keep directory components for explicit outputs. A temporary name
+    # goes directly in the cache, even when the default path starts with "./".
+    output_filename = reserve_temp_executable(File.basename(config.output_filename))
 
     config.build output_filename
 
