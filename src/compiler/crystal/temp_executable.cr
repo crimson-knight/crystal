@@ -41,14 +41,40 @@ module Crystal
     # match.
     RESERVED_NAME = /\A#{PREFIX}.*-pid(\d+)-[a-z0-9]{8}(?:#{LIST_OF_RESERVED_ENDINGS.join('|') { |ending| Regex.escape(ending) }})\z/
 
+    # Carries the identity of the file this compiler created exclusively.
+    # A public output can have the same spelling as a temporary one.
+    struct Reservation
+      getter path : String
+      @placeholder : File::Info
+
+      def initialize(basename : String, dir : String, random : ::Random? = nil)
+        prefix = "#{PREFIX}#{TempExecutable.name_within_limit(basename)}-pid#{Process.pid}-"
+        handle, @path, _ = Crystal::System::File.mktemp(prefix, SUFFIX, dir, random)
+        file = IO::FileDescriptor.new(handle: handle)
+        begin
+          @placeholder = file.info
+        ensure
+          file.close
+        end
+      end
+
+      # Checks the placeholder under the same lock that protects the link.
+      def owns?(filename : String) : Bool
+        return false unless filename == @path
+        current = File.info?(filename, follow_symlinks: false)
+        return false unless current && current.same_file?(@placeholder) && current.size == 0
+        {% if flag?(:unix) %}
+          return false unless current.@stat.st_nlink == 1
+        {% end %}
+        true
+      end
+    end
+
     # Creates an empty file with a name of its own in *dir* for the
     # executable of the program *basename*, and returns its path. The linker
     # replaces the file. *random* picks the random part of the name.
     def self.reserve(basename : String, dir : String, random : ::Random? = nil) : String
-      prefix = "#{PREFIX}#{name_within_limit(basename)}-pid#{Process.pid}-"
-      handle, path, _ = Crystal::System::File.mktemp(prefix, SUFFIX, dir, random)
-      IO::FileDescriptor.new(handle: handle).close
-      path
+      Reservation.new(basename, dir, random).path
     end
 
     # The executable at *path* and the files named after it: the debug

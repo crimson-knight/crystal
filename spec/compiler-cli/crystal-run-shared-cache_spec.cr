@@ -154,9 +154,10 @@ describe "`crystal spec` with a cache directory another run shares" do
           until File.exists?(first_linked) || Time.instant > deadline || first_run.terminated?
             sleep 100.milliseconds
           end
-          File.exists?(first_linked).should be_true
+          File.exists?(first_linked).should be_true, first_output.to_s
         rescue ex
-          first_run.terminate(graceful: false)
+          first_run.terminate(graceful: false) unless first_run.terminated?
+          first_run.wait
           raise ex
         end
 
@@ -175,20 +176,42 @@ describe "`crystal spec` with a cache directory another run shares" do
         Dir.children(cache_directory).select(&.starts_with?("crystal-run-")).should be_empty
       end
     end
+  {% end %}
+end
 
-    it "requires the second link marker even on the final check" do
+describe "#run" do
+  it "executes eval from its reservation and removes it" do
+    with_tempfile("eval-cache") do |cache|
+      result = capture_result_within([crystal, "eval", "puts 457"], env: {"CRYSTAL_CACHE_DIR" => cache})
+      result.should be_success
+      result.output.should eq("457\n")
+      Dir.children(cache).select(&.starts_with?("crystal-run-")).should be_empty
+    end
+  end
+
+  context "at the boundary of the second link wait" do
+    it "accepts the marker on the final check and on the first check" do
+      pending! "requires a POSIX shell" if {{ flag?(:win32) }}
       with_tempfile("second-linked") do |marker|
-        errors = IO::Memory.new
-        check = wait_for_second_link(marker, 0_u16)
-        Process.run("sh", ["-c", check], error: errors).exit_code.should eq(1)
-        errors.to_s.should eq("timed out waiting for second link\n")
-
         File.write(marker, "")
-        Process.run("sh", ["-c", check]).exit_code.should eq(0)
+        Process.run("sh", ["-c", wait_for_second_link(marker, 0_u16)]).exit_code.should eq(0)
         Process.run("sh", ["-c", wait_for_second_link(marker, UInt16::MAX)]).exit_code.should eq(0)
       end
     end
-  {% end %}
+  end
+
+  context "just past the boundary of the second link wait" do
+    it "fails the first wrapper with the timeout diagnostic" do
+      pending! "requires a POSIX shell" if {{ flag?(:win32) }}
+      with_tempfile("missing-marker") do |marker|
+        errors = IO::Memory.new
+        status = Process.run("sh", ["-c", wait_for_second_link(marker, 0_u16)], error: errors)
+        status.success?.should be_false
+        status.exit_code.should eq(1)
+        errors.to_s.should eq("timed out waiting for second link\n")
+      end
+    end
+  end
 end
 
 describe "`crystal run` stopped by a signal while it links" do

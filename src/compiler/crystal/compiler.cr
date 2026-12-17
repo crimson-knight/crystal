@@ -724,6 +724,17 @@ module Crystal
       end
     end
 
+    @output_reservation : TempExecutable::Reservation?
+
+    # Builds into a one-use executable reserved by run, spec or eval.
+    # These commands link in this process so cleanup stays with the owner.
+    def build(source : Array(Source), reservation : TempExecutable::Reservation) : Nil
+      @output_reservation = reservation
+      build(source, reservation.path)
+    ensure
+      @output_reservation = nil
+    end
+
     # Compiles the given *source* into *output_filename* without returning a
     # `Result`. When nothing after IR generation needs the typed `Program` or
     # AST (a non-incremental build that does not share its heap with the build
@@ -847,7 +858,7 @@ module Crystal
           unless any_changed
             # An executable at the output path is kept only when it is the
             # one the previous compilation linked (see `LinkRecord`).
-            expanded_output = File.expand_path(output_filename)
+            expanded_output = LinkRecord.destination(output_filename)
             cache_directory = CacheDir.instance.directory_for(source)
             link_record = @no_cache ? nil : LinkRecord.read?(cache_directory)
             if link_record && link_record.describes_executable?(cache_directory, expanded_output)
@@ -961,7 +972,7 @@ module Crystal
 
       {% if flag?(:darwin) %}
         # The executable from the previous build was kept as is.
-        update_dwarf_companion(File.expand_path(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
+        update_dwarf_companion(LinkRecord.destination(output_filename), linked: false) if outcome.compilation_skipped? && !@cross_compile
       {% end %}
 
       @progress_tracker.clear
@@ -1437,7 +1448,7 @@ module Crystal
         end
 
         {% if flag?(:darwin) %}
-          update_dwarf_companion(output_filename, linked: !@link_skipped)
+          update_dwarf_companion(LinkRecord.destination(output_filename), linked: !@link_skipped)
         {% end %}
 
         {% if flag?(:msvc) %}
@@ -1940,7 +1951,7 @@ module Crystal
           unless list_of_jobs.empty?
             # The process the object stage is handed to would outlive the
             # throwaway directory of a straight-through build.
-            if object_stage_handoff? && !straight_through?
+            if object_stage_handoff? && !straight_through? && !@output_reservation
               hand_off_object_stage(link_context, program, macro_run_stats, units, list_of_jobs, n_threads, worker_executable,
                 output_filename, output_dir, object_names, stage_started_at, build_lock)
             end
@@ -1970,7 +1981,7 @@ module Crystal
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
-      output_filename = File.expand_path(output_filename)
+      output_filename = LinkRecord.destination(output_filename)
 
       # A unit that splits off an island (see `Compiler#release_islands?`) knows
       # whether it has an island object only once it is compiled.
@@ -1992,7 +2003,7 @@ module Crystal
       link_command = link_record_command(link_context, units, object_names, output_filename, output_dir) if keeps_link_record?
       list_of_hash_record_names = units.map(&.hash_record_name)
 
-      holding_the_output_lock(output_filename) do
+      LinkRecord.with_output_lock(output_filename, @output_reservation) do
         @link_skipped = false
         if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
           @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
@@ -2029,18 +2040,6 @@ module Crystal
       end
 
       units
-    end
-
-    # Runs the block holding the lock of the output path when this build
-    # keeps a link record (see `LinkRecord.with_output_lock`): from the
-    # decision to link until the record is written, no other compiler
-    # replaces the executable.
-    private def holding_the_output_lock(output_filename : String, &)
-      if keeps_link_record?
-        LinkRecord.with_output_lock(output_filename) { yield }
-      else
-        yield
-      end
     end
 
     private def sequential_codegen(units)
@@ -2193,25 +2192,21 @@ module Crystal
     # was handed to `ObjectStage`, and leaves the record of the link
     # (*link_record_command*, *list_of_object_names* and
     # *list_of_hash_record_names*, see `LinkRecord`).
-    protected def link_object_files(linker_name : String, command : String, args : Array(String)?,
-                                    output_filename : String, output_dir : String,
-                                    link_record_command : String?, list_of_object_names : Array(String),
-                                    list_of_hash_record_names : Array(String)) : Nil
+    def link_object_files(linker_name : String, command : String, args : Array(String)?,
+                          output_filename : String, output_dir : String,
+                          link_record_command : String?, list_of_object_names : Array(String),
+                          list_of_hash_record_names : Array(String)) : Nil
       if Dir.exists?(output_filename)
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
       @progress_tracker.stage("Codegen (linking)") do
-        unless link_record_command
-          LinkRecord.delete(output_dir)
-          Dir.cd(output_dir) { run_linker linker_name, command, args }
-          next
-        end
-
         LinkRecord.with_output_lock(output_filename) do
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
-          LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          if link_record_command
+            LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+          end
         end
       end
     end
@@ -2260,7 +2255,7 @@ module Crystal
                                       output_filename, output_dir, object_names, stage_started_at,
                                       build_lock : File) : Nil
       {% unless flag?(:win32) || flag?(:wasm32) %}
-        output_filename = File.expand_path(output_filename)
+        output_filename = LinkRecord.destination(output_filename)
         linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
         writes_dwarf_companion = {{ flag?(:darwin) }} && !debug.none? && dsymutil?
         pending_incremental_cache_filename = nil

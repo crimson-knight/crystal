@@ -1,6 +1,7 @@
 require "json"
 require "./cached_object_record"
 require "./cache_dir"
+require "../temp_executable"
 require "crystal/digest/md5"
 
 module Crystal
@@ -91,12 +92,51 @@ module Crystal
       CacheDir.instance.join("executable-link-#{stripe}.lock")
     end
 
-    # Runs the block holding the lock of *output_filename* (an absolute
-    # path). Another compiler cannot replace the executable at that path
-    # between this build's link and the stamp its record takes.
-    def self.with_output_lock(output_filename : String, &)
-      File.open(output_lock_filename(output_filename), "w") do |lock_file|
-        lock_file.flock_exclusive { yield }
+    # Resolves a final symlink before forming both the link command and
+    # the lock. The linker may otherwise replace the symlink itself.
+    def self.destination(filename : String) : String
+      {% if flag?(:unix) %}
+        return File.realpath(filename) if File.symlink?(filename)
+      {% end %}
+      File.expand_path(filename)
+    end
+
+    # Each reserved executable has its own name. Its link can share the
+    # parent lock with other reservations, even on a cache stripe collision.
+    # Public writers take the parent exclusively across cache roots, from
+    # the link decision through publication of the record.
+    def self.with_output_lock(output_filename : String, reservation : TempExecutable::Reservation? = nil, & : -> T) : T forall T
+      {% if flag?(:unix) %}
+        if reservation
+          return File.open(File.dirname(output_filename)) do |parent|
+            parent.flock_shared do
+              unless reservation.owns?(output_filename)
+                raise CompilerError.new("lost temporary output reservation: #{output_filename}", :USAGE_ERROR)
+              end
+              yield
+            end
+          end
+        end
+      {% end %}
+
+      path = destination(output_filename)
+      File.open(output_lock_filename(path), "w") do |lock_file|
+        lock_file.flock_exclusive do
+          {% if flag?(:unix) %}
+            File.open(File.dirname(path)) do |parent|
+              parent.flock_exclusive do
+                if target = File.info?(path, follow_symlinks: false)
+                  if target.symlink? || (target.file? && target.@stat.st_nlink > 1)
+                    raise CompilerError.new("ambiguous output destination: #{path}", :USAGE_ERROR)
+                  end
+                end
+                yield
+              end
+            end
+          {% else %}
+            yield
+          {% end %}
+        end
       end
     end
 
