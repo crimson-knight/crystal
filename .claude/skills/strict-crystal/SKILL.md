@@ -100,6 +100,11 @@ crystal-alpha tool format --check byte_rule.cr
 crystal-alpha run byte_rule.cr
 ```
 
+Both strict commands should report `byte_rule.cr: unchanged`,
+`strict-file warnings in the program: 0 before, 0 after` and
+`methods of these files typed once: 1 before, 1 after`. The example exits
+silently on success.
+
 - [ ] Review inferred restrictions against the contract. The tool sees only
   reachable callers. Resolve differing types deliberately. Check exit status,
   an unchanged result for **each** file and zero strict warnings. Treat
@@ -113,7 +118,9 @@ crystal-alpha run byte_rule.cr
   a copy with one extra line at a time. Use `rule.accepts?(256)`,
   `rule.accepts?(-1)` and `rule.accepts?`. Check that
   `crystal-alpha build --no-codegen copy.cr` reports a `UInt8` mismatch
-  for the first two and a missing argument for the third.
+  for the first two and `wrong number of arguments` (given 0, expected 1)
+  for the third. In a separate copy, remove `@[Override]` and check for
+  `Mark this definition @[Override]`.
   Distinguish a valid byte returning false from an invalid call. Test both
   present and absent cases for optional data.
 - [ ] For every grow, rehash, compact, refill, rotate or evict operation,

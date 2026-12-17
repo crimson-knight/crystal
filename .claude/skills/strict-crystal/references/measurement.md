@@ -52,13 +52,15 @@ Each arrow runs from the comparison's own control to its candidate.
 | --- | ---: | ---: | ---: |
 | [#434 · Strict Crystal pilot: three hot std areas](https://github.com/crimson-knight/crystal/pull/434), three-file pilot | 38,300 → 38,297 semantic copies | 12.76 → 12.52 s | 1,880,834,048 → 2,009,104,384 |
 | [#440 · Extend strict Crystal across hot standard library methods](https://github.com/crimson-knight/crystal/pull/440), batch 11 (`f117e1a3b`) | 37,662 → 35,847 typed copies | 12.24 → 12.46 s | 1,947,402,240 → 1,957,609,472 |
-| [#441 · Reduce integer specializations in Hash probing and Array slicing](https://github.com/crimson-knight/crystal/pull/441), earlier Hash + Array revision (`9ebb826a5`) | 37,418 → 37,128 typed calls | 10.50 → 10.56 s | 1,683,554,304 → 1,725,153,280 |
+| [#441 · Reduce integer specializations in Hash probing and Array slicing](https://github.com/crimson-knight/crystal/pull/441), rerun of `bc3bb9a09` and `9ebb826a5` | 37,418 → 37,128 typed copies | 10.62 → 10.54 s | 1,712,324,608 → 1,725,579,264 |
 
-**Fewer copies have been measured. A faster first release has yet to be
-demonstrated.** The pilot's single faster pair also used more memory. Its
-seeded medians were 11.356 and 11.396 seconds, within the reported noise.
-Batch 11 reduced copies by 1,815 while the first release took 0.22 seconds
-longer. The first two comparisons started unseeded. The third prepared an ECR
-helper separately and counted call instantiations, excluding some compiler
-work. Compare within rows and keep those earlier measurements attached to the
-revisions that produced them.
+**All three comparisons measured fewer copies.** The pilot's faster first
+release used more memory. Its seeded medians were 11.356 and 11.396 seconds,
+within the reported noise. Batch 11 reduced copies by 1,815 while the first
+release took 0.22 seconds longer. Both comparisons started unseeded.
+
+The #441 rerun used an installed ECR seed with empty application caches.
+The reviewed revision took 0.08 seconds less and used 13,254,656 more bytes
+of peak RSS. The original pair went the other way, from 10.50 to 10.56
+seconds. Compare within each pair. These results alone do not establish
+a repeatable speedup from reducing typed copies.

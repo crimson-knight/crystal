@@ -10,17 +10,20 @@ can call each other. Preserve the [Crystal 1.22.x compatibility promise](SEPARAT
 
 The [agent-crystal tap](https://github.com/crimson-knight/homebrew-agent-crystal)
 provides the `crystal-alpha` command. For a fresh install, the following checks
-the [1.22.3-incremental-10 formula](https://github.com/crimson-knight/homebrew-agent-crystal/blob/0f9253ae5b38c046ae06eebb09461812cb59d69a/Formula/agent-crystal.rb)
-before Homebrew verifies the bottle or source archive against its SHA-256.
+the [1.22.3-incremental-11 formula](https://github.com/crimson-knight/homebrew-agent-crystal/blob/93c3baa96445b4b5117a194710614cc8065b5c3e/Formula/agent-crystal.rb)
+before trusting that formula. Homebrew then verifies the bottle or source
+archive against its SHA-256.
 
 ```sh
 (
   set -e
+  export HOMEBREW_NO_AUTO_UPDATE=1
   brew tap crimson-knight/agent-crystal
   tap=$(brew --repo crimson-knight/agent-crystal)
-  printf '%s  %s\n' 7b58ddd511aef048eda2e93803bfb207333389a1317b28af798a4f957c456187 \
+  printf '%s  %s\n' eca5254a37885dfe223a718d7f63801819bb9831dcd3528450dc3de8e649147d \
     "$tap/Formula/agent-crystal.rb" | shasum -a 256 -c -
-  HOMEBREW_NO_AUTO_UPDATE=1 brew install crimson-knight/agent-crystal/agent-crystal
+  brew trust --formula crimson-knight/agent-crystal/agent-crystal
+  brew install crimson-knight/agent-crystal/agent-crystal
   brew list --versions agent-crystal
   crystal-alpha --version
   crystal-alpha tool strict --help
