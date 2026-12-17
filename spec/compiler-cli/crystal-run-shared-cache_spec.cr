@@ -41,6 +41,22 @@ private def write_linker_wrapper(path : String, after_link : String) : String
   path
 end
 
+# The marker decides success even on the final check. A successful sleep
+# alone would let a serialized pair of links pass after the wait expires.
+private def wait_for_second_link(marker : String, retries : UInt16) : String
+  <<-SH
+    tries=#{retries}
+    until [ -f #{Process.quote_posix(marker)} ]; do
+      if [ "$tries" -eq 0 ]; then
+        echo 'timed out waiting for second link' >&2
+        exit 1
+      fi
+      sleep 0.1
+      tries=$((tries - 1))
+    done
+    SH
+end
+
 # Writes a spec file with *example_count* examples into *directory*. With
 # *wait_for*, the first example waits (up to a minute) for that file.
 private def write_counted_spec(directory : String, example_count : Int32, wait_for : String? = nil) : String
@@ -119,10 +135,13 @@ describe "`crystal spec` with a cache directory another run shares" do
         # linked, so the second link lands before the first program starts.
         first_linker = write_linker_wrapper(File.join(work_directory, "first-cc"), <<-SH)
           touch #{Process.quote_posix(first_linked)}
-          tries=0
-          while [ ! -f #{Process.quote_posix(second_linked)} ] && [ $tries -lt 3000 ]; do sleep 0.1; tries=$((tries + 1)); done
+          #{wait_for_second_link(second_linked, 3000_u16)}
           SH
-        second_linker = write_linker_wrapper(File.join(work_directory, "second-cc"), "touch #{Process.quote_posix(second_linked)}")
+        second_linker = write_linker_wrapper(File.join(work_directory, "second-cc"), <<-SH)
+          set -- #{Process.quote_posix(cache_directory)}/crystal-run-spec-*.tmp
+          [ "$#" -eq 2 ] || exit 1
+          touch #{Process.quote_posix(second_linked)}
+          SH
         first_spec = write_counted_spec(File.join(work_directory, "first"), 3)
         second_spec = write_counted_spec(File.join(work_directory, "second"), 2, wait_for: first_finished)
 
@@ -135,9 +154,10 @@ describe "`crystal spec` with a cache directory another run shares" do
           until File.exists?(first_linked) || Time.instant > deadline || first_run.terminated?
             sleep 100.milliseconds
           end
-          File.exists?(first_linked).should be_true
+          File.exists?(first_linked).should be_true, first_output.to_s
         rescue ex
-          first_run.terminate(graceful: false)
+          first_run.terminate(graceful: false) unless first_run.terminated?
+          first_run.wait
           raise ex
         end
 
@@ -157,6 +177,41 @@ describe "`crystal spec` with a cache directory another run shares" do
       end
     end
   {% end %}
+end
+
+describe "#run" do
+  it "executes eval from its reservation and removes it" do
+    with_tempfile("eval-cache") do |cache|
+      result = capture_result_within([crystal, "eval", "puts 457"], env: {"CRYSTAL_CACHE_DIR" => cache})
+      result.should be_success
+      result.output.should eq("457\n")
+      Dir.children(cache).select(&.starts_with?("crystal-run-")).should be_empty
+    end
+  end
+
+  context "at the boundary of the second link wait" do
+    it "accepts the marker on the final check and on the first check" do
+      pending! "requires a POSIX shell" if {{ flag?(:win32) }}
+      with_tempfile("second-linked") do |marker|
+        File.write(marker, "")
+        Process.run("sh", ["-c", wait_for_second_link(marker, 0_u16)]).exit_code.should eq(0)
+        Process.run("sh", ["-c", wait_for_second_link(marker, UInt16::MAX)]).exit_code.should eq(0)
+      end
+    end
+  end
+
+  context "just past the boundary of the second link wait" do
+    it "fails the first wrapper with the timeout diagnostic" do
+      pending! "requires a POSIX shell" if {{ flag?(:win32) }}
+      with_tempfile("missing-marker") do |marker|
+        errors = IO::Memory.new
+        status = Process.run("sh", ["-c", wait_for_second_link(marker, 0_u16)], error: errors)
+        status.success?.should be_false
+        status.exit_code.should eq(1)
+        errors.to_s.should eq("timed out waiting for second link\n")
+      end
+    end
+  end
 end
 
 describe "`crystal run` stopped by a signal while it links" do
