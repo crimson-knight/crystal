@@ -365,15 +365,15 @@ class Crystal::Command
       return
     end
 
-    output_filename = reserve_temp_executable(config.output_filename)
-
-    config.build output_filename
+    reservation = reserve_temp_executable(config.output_filename)
+    config.compiler.emit_base_filename = config.emit_base_filename
+    config.compiler.build config.sources, reservation
 
     unless config.compiler.no_codegen?
       report_warnings
       exit 1 if warnings_fail_on_exit?
 
-      execute output_filename, config.arguments
+      execute reservation.path, config.arguments
     end
   end
 
@@ -399,13 +399,13 @@ class Crystal::Command
   # when the compiler exits, also when it exits early with an error or a
   # signal stops it while it compiles, links or runs `dsymutil` (see
   # `SignalCleanup`); `#execute` deletes them as soon as the program ends.
-  private def reserve_temp_executable(basename : String) : String
+  private def reserve_temp_executable(basename : String) : TempExecutable::Reservation
     cache_directory = CacheDir.instance.dir
     TempExecutable.delete_stale(cache_directory)
-    output_filename = TempExecutable.reserve(basename, cache_directory)
-    at_exit { TempExecutable.delete(output_filename) }
-    SignalCleanup.register { TempExecutable.delete(output_filename) }
-    output_filename
+    reservation = TempExecutable::Reservation.new(basename, cache_directory)
+    at_exit { reservation.cleanup }
+    SignalCleanup.register { reservation.cleanup }
+    reservation
   end
 
   private def execute(output_filename, run_args, *, error_on_exit = false)
