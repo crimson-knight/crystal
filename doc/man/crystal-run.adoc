@@ -23,4 +23,4 @@ Same as the build options, except that *--dsymutil* is on by default, so
 exception backtraces show file and line numbers (unless *--no-debug* is given).
 With *--release*, the program is built in release partitions as with *crystal
 build* (see *--release-partitions*, *--no-release-partitions*,
-*--release-partition-workers* and *--memory-budget* in crystal-build(1)).
+*--release-partition-workers*, *--memory-ceiling* and *--memory-budget* in crystal-build(1)).

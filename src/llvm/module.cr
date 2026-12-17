@@ -232,6 +232,38 @@ class LLVM::Module
     LibLLVMExt.internalize_unreferenced_promotions(self, list_of_name_pointers, list_of_name_pointers.size).to_i32
   end
 
+  # Runs a function-level pass pipeline (*passes*) across *list_of_functions*
+  # (or across every defined function in this module when *list_of_functions* is
+  # `nil`), clearing the pass analysis caches every *batch_size* functions so
+  # cached `DominatorTree` / `AssumptionCache` structures stay bounded.
+  def run_function_passes_in_batches(passes : String, target_machine : TargetMachine,
+                                     batch_size : Int32 = 512,
+                                     *,
+                                     list_of_functions : Array(Function)? = nil,
+                                     release_free_memory : Bool = true) : Nil
+    raise ArgumentError.new("batch_size must be at least 1, got #{batch_size}") if batch_size < 1
+
+    error_message = Pointer(LibC::Char).null
+    succeeded = if list_of_functions
+                  return if list_of_functions.empty?
+                  raw_functions = list_of_functions.map(&.to_unsafe)
+                  LibLLVMExt.run_function_passes_in_batches(
+                    self, raw_functions, raw_functions.size, passes, target_machine,
+                    batch_size, release_free_memory ? 1 : 0, pointerof(error_message)
+                  ) != 0
+                else
+                  LibLLVMExt.run_function_passes_in_batches(
+                    self, Pointer(LibLLVM::ValueRef).null, 0, passes, target_machine,
+                    batch_size, release_free_memory ? 1 : 0, pointerof(error_message)
+                  ) != 0
+                end
+    return if succeeded
+
+    message = error_message.null? ? "failed to run batched function passes" : String.new(error_message)
+    LibLLVM.dispose_message(error_message) unless error_message.null?
+    raise ArgumentError.new(message)
+  end
+
   # Receives the parts of `#split_to_bitcode` without letting an exception
   # escape into LLVM.
   private class SplitHandoff

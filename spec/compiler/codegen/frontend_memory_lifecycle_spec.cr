@@ -38,6 +38,7 @@ end
 class FrontendMemoryReclamationCompiler < Crystal::Compiler
   getter program_ref : WeakRef(Crystal::Program)?
   getter? program_collected_before_object_codegen = false
+  getter reclamation_stage : String?
 
   private def new_program(sources)
     program = super
@@ -46,6 +47,7 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
   end
 
   private def return_free_memory_to_os : Nil
+    @reclamation_stage ||= progress_tracker.current_stage_name
     super
     if ref = @program_ref
       @program_collected_before_object_codegen = ref.value.nil?
@@ -160,6 +162,35 @@ describe "Compiler front-end memory lifecycle" do
   end
 
   describe "#build" do
+    context "at the boundary of semantic-only compilation" do
+      it "retains the program for an empty source when no IR is generated" do
+        with_tempfile("check-only") do |output|
+          compiler = FrontendMemoryReclamationCompiler.new
+          compiler.no_codegen = true
+          compiler.prelude = "empty"
+          compiler.program?.should be_nil
+          compiler.build(Crystal::Compiler::Source.new("empty.cr", ""), output)
+          compiler.program?.should_not be_nil
+          compiler.reclamation_stage.should be_nil
+          File.exists?(output).should be_false
+        end
+      end
+    end
+
+    context "just past the boundary of a valid empty program" do
+      it "rejects a stray end before reaching the release stage" do
+        with_tempfile("invalid-source") do |output|
+          compiler = FrontendMemoryReclamationCompiler.new
+          compiler.prelude = "empty"
+          expect_raises(Crystal::SyntaxException, "expecting token 'EOF', not 'end'") do
+            compiler.build(Crystal::Compiler::Source.new("invalid.cr", "end"), output)
+          end
+          compiler.reclamation_stage.should be_nil
+          File.exists?(output).should be_false
+        end
+      end
+    end
+
     {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
       it "drops @program after IR generation and produces a byte-identical release executable to #compile" do
         with_tempfile("frontend_memory_build_identity") do |directory|
@@ -177,7 +208,9 @@ describe "Compiler front-end memory lifecycle" do
           build_compiler = FrontendMemoryReclamationCompiler.new
           configure_release_compiler(build_compiler, release_units: 4, straight_through: true)
           build_exe = lifecycle_executable_path(directory, "build")
+          build_compiler.reclamation_stage.should be_nil
           build_compiler.build(source, build_exe)
+          build_compiler.reclamation_stage.should eq("Codegen (crystal)")
           build_compiler.program?.should be_nil
           Crystal::VirtualFile.current_program_files.should be_nil
           {% unless flag?(:gc_none) || flag?(:wasm32) %}
