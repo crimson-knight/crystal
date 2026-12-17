@@ -69,6 +69,46 @@ module Indexable(T)
     fetch(index) { default }
   end
 
+  # Returns the element at the given *index*.
+  #
+  # Negative indices can be used to start counting from the end of the array.
+  # Raises `IndexError` if trying to access an element outside the array's range.
+  #
+  # ```
+  # ary = ['a', 'b', 'c']
+  # ary[0]  # => 'a'
+  # ary[2]  # => 'c'
+  # ary[-1] # => 'c'
+  # ary[-2] # => 'b'
+  #
+  # ary[3]  # raises IndexError
+  # ary[-4] # raises IndexError
+  # ```
+  @[AlwaysInline]
+  def [](index : Int)
+    fetch(index) { raise IndexError.new }
+  end
+
+  # Returns the element at the given *index*.
+  #
+  # Negative indices can be used to start counting from the end of the array.
+  # Returns `nil` if trying to access an element outside the array's range.
+  #
+  # ```
+  # ary = ['a', 'b', 'c']
+  # ary[0]?  # => 'a'
+  # ary[2]?  # => 'c'
+  # ary[-1]? # => 'c'
+  # ary[-2]? # => 'b'
+  #
+  # ary[3]?  # => nil
+  # ary[-4]? # => nil
+  # ```
+  @[AlwaysInline]
+  def []?(index : Int)
+    fetch(index, nil)
+  end
+
   # Traverses the depth of a structure and returns the value.
   # Returns `nil` if not found.
   #
@@ -664,6 +704,16 @@ module Indexable(T)
     ary
   end
 
+  # Returns `true` if `self` is empty, `false` otherwise.
+  #
+  # ```
+  # ([] of Int32).empty? # => true
+  # ([1]).empty?         # => false
+  # ```
+  def empty? : Bool
+    size == 0
+  end
+
   # Optimized version of `equals?` used when `other` is also an `Indexable`.
   def equals?(other : Indexable, &) : Bool
     return false if size != other.size
@@ -803,6 +853,16 @@ module Indexable(T)
     find(offset: offset) { |i| yield i } || raise Enumerable::NotFoundError.new
   end
 
+  # Returns the last element of `self` if it's not empty, or raises `IndexError`.
+  #
+  # ```
+  # ([1, 2, 3]).last   # => 3
+  # ([] of Int32).last # raises IndexError
+  # ```
+  def last : T
+    last { raise IndexError.new }
+  end
+
   # Returns the last element of `self` if it's not empty, or the given block's value.
   #
   # ```
@@ -811,6 +871,16 @@ module Indexable(T)
   # ```
   def last(&)
     size == 0 ? yield : unsafe_fetch(size - 1)
+  end
+
+  # Returns the last element of `self` if it's not empty, or `nil`.
+  #
+  # ```
+  # ([1, 2, 3]).last?   # => 3
+  # ([] of Int32).last? # => nil
+  # ```
+  def last? : T?
+    last { nil }
   end
 
   # Same as `#each`, but works in reverse.
@@ -922,6 +992,10 @@ module Indexable(T)
   # ```
   def values_at(*indexes : Int)
     indexes.map { |index| self[index] }
+  end
+
+  private def check_index_out_of_bounds(index)
+    check_index_out_of_bounds(index) { raise IndexError.new }
   end
 
   private def check_index_out_of_bounds(index, &)
@@ -1520,5 +1594,3 @@ private def dup_as_array(a)
 end
 
 require "./indexable/*"
-
-require "./indexable/access"

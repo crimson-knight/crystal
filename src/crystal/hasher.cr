@@ -82,8 +82,46 @@ struct Crystal::Hasher
   @@seed = uninitialized UInt64[2]
   Crystal::System::Random.random_bytes(@@seed.to_slice.to_unsafe_bytes)
 
+  def initialize(@a : UInt64 = @@seed[0], @b : UInt64 = @@seed[1])
+  end
+
   private C1 = 0xacd5ad43274593b9_u64
   private C2 = 0x6956abd6ed268a3d_u64
+
+  private def permute(v : UInt64)
+    @a = (@a ^ v).rotate_left(32) &* C1
+    @b = (@b.rotate_left(32) ^ v) &* C2
+    self
+  end
+
+  def result
+    a, b = @a, @b
+    a ^= (a >> 23) ^ (a >> 40)
+    b ^= (b >> 23) ^ (b >> 40)
+    a &*= C1
+    b &*= C2
+    a ^= a >> 32
+    b ^= b >> 32
+    a &+ b
+  end
+
+  def self.reduce_num(value : Int8 | Int16 | Int32)
+    value.to_u64!
+  end
+
+  def self.reduce_num(value : UInt8 | UInt16 | UInt32)
+    value.to_u64
+  end
+
+  def self.reduce_num(value : Int::Unsigned)
+    value.remainder(HASH_MODULUS).to_u64
+  end
+
+  def self.reduce_num(value : Int)
+    # The result of `remainder(HASH_MODULUS)` is a 64-bit integer,
+    # and thus guaranteed to fit into `UInt64`
+    value.remainder(HASH_MODULUS).to_u64!
+  end
 
   # This function is for reference implementation, and it is used for `BigFloat`.
   # For `Float64` and `Float32` all supported architectures allows more effective
@@ -163,6 +201,47 @@ struct Crystal::Hasher
     end
   end
 
+  def self.reduce_num(value : Float)
+    float_normalize_wrap(value) do |value|
+      frac, exp = Math.frexp value
+      float_normalize_reference(value, frac, exp)
+    end
+  end
+
+  def nil
+    @a &+= @b
+    @b &+= 1
+    self
+  end
+
+  def bool(value)
+    (value ? 1 : 0).hash(self)
+  end
+
+  def number(value : Number)
+    permute(Hasher.reduce_num(value))
+  end
+
+  def char(value)
+    value.ord.hash(self)
+  end
+
+  def enum(value)
+    value.value.hash(self)
+  end
+
+  def symbol(value)
+    value.to_i.hash(self)
+  end
+
+  def reference(value)
+    permute(value.object_id.to_u64)
+  end
+
+  def string(value)
+    bytes(value.to_slice)
+  end
+
   private def read_u24(ptr, rest)
     ptr[0].to_u64 | (ptr[rest // 2].to_u64 << 8) | (ptr[rest - 1].to_u64 << 16)
   end
@@ -181,6 +260,30 @@ struct Crystal::Hasher
     t8
   end
 
+  def bytes(value : Bytes)
+    size = value.size
+    ptr = value.to_unsafe
+    if size <= 0
+      last = 0_u64
+    elsif size <= 3
+      last = read_u24(ptr, size)
+    elsif size <= 7
+      last = read_u32(ptr)
+      last |= read_u32(ptr + (size & 3)) << 32
+    else
+      while size >= 8
+        permute(read_u64(ptr))
+        ptr += 8
+        size -= 8
+      end
+      last = read_u64(ptr - (8 - size))
+    end
+    @a ^= size
+    @b ^= size
+    permute(last)
+    self
+  end
+
   def class(value)
     value.crystal_type_id.hash(self)
   end
@@ -189,5 +292,3 @@ struct Crystal::Hasher
     io << "#{self.class}(hidden_state)"
   end
 end
-
-require "./hasher/values"

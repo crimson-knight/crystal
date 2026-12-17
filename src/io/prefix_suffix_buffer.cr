@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "io"
 
 # `PrefixSuffixBuffer` is an `IO` that retains the first bytes in the prefix
@@ -31,12 +29,10 @@ class IO::PrefixSuffixBuffer < IO
     @pos = 0
   end
 
-  @[Override]
   def read(slice : Bytes) : NoReturn
     raise "Can't read from IO::PrefixSuffixBuffer"
   end
 
-  @[Override]
   def write(slice : Bytes) : Nil
     check_open
 
@@ -70,7 +66,7 @@ class IO::PrefixSuffixBuffer < IO
     @pos += total
   end
 
-  private def fill(buffer : Bytes, slice : Bytes, pos : Int32) : Int32
+  private def fill(buffer, slice, pos)
     max_size = buffer.bytesize - pos
 
     return 0 if max_size <= 0
@@ -79,15 +75,14 @@ class IO::PrefixSuffixBuffer < IO
     count
   end
 
-  def capacity : Int32
+  def capacity
     @prefix.bytesize + @suffix.bytesize
   end
 
-  def total_size : Int32
+  def total_size
     @pos
   end
 
-  @[Override]
   def to_s : String
     capacity = total_size.clamp(0, @prefix.bytesize + @suffix.bytesize + 50)
     String.build(capacity) do |io|
@@ -100,7 +95,6 @@ class IO::PrefixSuffixBuffer < IO
   # When the total size of the consumed data exceeds the buffer size, the middle
   # part is omitted and replaced by a message that indicates the number of
   # skipped bytes.
-  @[Override]
   def to_s(io : IO) : Nil
     prefix = @prefix
     suffix = @suffix

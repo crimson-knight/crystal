@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Crystal::BigNum
   struct Integer
     # The value of *value* truncated toward zero, decoded exactly from its

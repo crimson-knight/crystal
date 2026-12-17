@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Sync
   # General type to abstract lockable types such as `Sync::Mutex` and
   # `Sync::RWLock` to be used interchangeably by other types, for example

@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "./parser"
 
 # The YAML::Nodes module provides an implementation of an

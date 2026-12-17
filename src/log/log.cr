@@ -1,5 +1,3 @@
-# crystal: strict
-
 class Log
   getter source : String
   getter backend : Backend?
@@ -33,6 +31,11 @@ class Log
       backend.level = value
     end
     value
+  end
+
+  # :nodoc:
+  def backend=(value : Backend?) : Backend?
+    @backend = value
   end
 
   {% for method in %w(trace debug info notice warn error fatal) %}
@@ -85,5 +88,3 @@ class Log
     end
   {% end %}
 end
-
-require "./backend_assignment"

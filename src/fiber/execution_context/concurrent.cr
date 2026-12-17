@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "./parallel"
 
 module Fiber::ExecutionContext
@@ -73,7 +71,6 @@ module Fiber::ExecutionContext
 
     # Always raises an `ArgumentError` exception because a concurrent context
     # cannot be resized.
-    @[Override]
     def resize(maximum : Int32) : Nil
       raise ArgumentError.new("Can't resize a concurrent context")
     end

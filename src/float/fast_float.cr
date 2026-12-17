@@ -1,5 +1,3 @@
-# crystal: strict
-
 struct Float
   # :nodoc:
   # Source port of the floating-point part of fast_float for C++:

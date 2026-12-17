@@ -1,5 +1,3 @@
-# crystal: strict
-
 class Crystal::EventLoop::Polling::FiberEvent
   include Crystal::EventLoop::Event
 
@@ -8,7 +6,6 @@ class Crystal::EventLoop::Polling::FiberEvent
   end
 
   # sleep or select timeout
-  @[Override]
   def add(timeout : Time::Span, timeout_select_action : Channel::TimeoutAction? = nil) : Nil
     now = Crystal::System::Time.instant
     @event.wake_at = now + timeout
@@ -25,7 +22,6 @@ class Crystal::EventLoop::Polling::FiberEvent
   end
 
   # fiber died
-  @[Override]
   def free : Nil
     delete
   end

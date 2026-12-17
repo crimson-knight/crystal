@@ -1,5 +1,3 @@
-# crystal: strict
-
 class Fiber
   # :nodoc:
   #
@@ -12,7 +10,7 @@ class Fiber
 
     property resumable : LibC::Long = 0
 
-    def initialize(@stack_top : Void* = Pointer(Void).null)
+    def initialize(@stack_top = Pointer(Void).null)
     end
   end
 

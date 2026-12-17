@@ -1,5 +1,3 @@
-# crystal: strict
-
 # `Time::Span` represents one period of time.
 #
 # A `Time::Span` initializes with the specified period.
@@ -91,7 +89,7 @@ struct Time::Span
   # Time::Span.new(nanoseconds: 500_000_000)   # => 00:00:00.500000000
   # Time::Span.new(nanoseconds: 5_500_000_000) # => 00:00:05.500000000
   # ```
-  def self.new(*, nanoseconds : Int) : self
+  def self.new(*, nanoseconds : Int)
     new(seconds: 0, nanoseconds: nanoseconds)
   end
 
@@ -104,14 +102,14 @@ struct Time::Span
   # Time::Span.new(days: 1, hours: 2, minutes: 3)                             # => 1.02:03:00
   # Time::Span.new(days: 1, hours: 2, minutes: 3, seconds: 4, nanoseconds: 5) # => 1.02:03:04.000000005
   # ```
-  def self.new(*, weeks : Int = 0, days : Int = 0, hours : Int = 0, minutes : Int = 0, seconds : Int = 0, nanoseconds : Int = 0) : self
+  def self.new(*, weeks : Int = 0, days : Int = 0, hours : Int = 0, minutes : Int = 0, seconds : Int = 0, nanoseconds : Int = 0)
     new(
       seconds: compute_seconds(weeks, days, hours, minutes, seconds),
       nanoseconds: nanoseconds,
     )
   end
 
-  private def self.compute_seconds(weeks : Int, days : Int, hours : Int, minutes : Int, seconds : Int) : Int
+  private def self.compute_seconds(weeks, days, hours, minutes, seconds)
     weeks_to_seconds = SECONDS_PER_WEEK.to_i64 * weeks
     days_to_seconds = SECONDS_PER_DAY.to_i64 * days
     hours_to_seconds = SECONDS_PER_HOUR.to_i64 * hours
@@ -369,13 +367,12 @@ struct Time::Span
     total_nanoseconds.to_f64 / other.total_nanoseconds.to_f64
   end
 
-  def <=>(other : self) : Int32
+  def <=>(other : self)
     cmp = to_i <=> other.to_i
     cmp = nanoseconds <=> other.nanoseconds if cmp == 0
     cmp
   end
 
-  @[Override]
   def inspect(io : IO) : Nil
     if to_i < 0 || nanoseconds < 0
       io << '-'

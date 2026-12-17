@@ -19,6 +19,51 @@
 # NOTE: When `nil` is returned from `<=>`, `Array#sort` and related sorting
 # methods will perform slightly slower.
 module Comparable(T)
+  # Compares this object to *other* based on the receiver’s `<=>` method,
+  # returning `true` if it returns a negative number.
+  def <(other : T) : Bool
+    cmp = self <=> other
+    cmp ? cmp < 0 : false
+  end
+
+  # Compares this object to *other* based on the receiver’s `<=>` method,
+  # returning `true` if it returns a value equal or less then `0`.
+  def <=(other : T)
+    cmp = self <=> other
+    cmp ? cmp <= 0 : false
+  end
+
+  # Compares this object to *other* based on the receiver’s `<=>` method,
+  # returning `true` if it returns `0`.
+  #
+  # Also returns `true` if this and *other* are the same object.
+  def ==(other : T)
+    if self.is_a?(Reference)
+      # Need to do two different comparisons because the compiler doesn't yet
+      # restrict something like `other.is_a?(Reference) || other.nil?`.
+      # See #2461
+      return true if other.is_a?(Reference) && self.same?(other)
+      return true if other.nil? && self.same?(other)
+    end
+
+    cmp = self <=> other
+    cmp ? cmp == 0 : false
+  end
+
+  # Compares this object to *other* based on the receiver’s `<=>` method,
+  # returning `true` if it returns a value greater then `0`.
+  def >(other : T) : Bool
+    cmp = self <=> other
+    cmp ? cmp > 0 : false
+  end
+
+  # Compares this object to *other* based on the receiver’s `<=>` method,
+  # returning `true` if it returns a value equal or greater than `0`.
+  def >=(other : T)
+    cmp = self <=> other
+    cmp ? cmp >= 0 : false
+  end
+
   # The comparison operator. Returns `0` if the two objects are equal,
   # a negative number if this object is considered less than *other*,
   # a positive number if this object is considered greater than *other*,
@@ -74,5 +119,3 @@ module Comparable(T)
     self
   end
 end
-
-require "./comparable/operators"

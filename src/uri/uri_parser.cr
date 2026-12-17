@@ -1,5 +1,3 @@
-# crystal: strict
-
 class URI
   # :nodoc:
   struct Parser
@@ -14,7 +12,7 @@ class URI
 
     @input : UInt8*
 
-    def initialize(input : String)
+    def initialize(input)
       @uri = URI.new
       @input = input.strip.to_unsafe
       @ptr = 0
@@ -34,7 +32,7 @@ class URI
       self
     end
 
-    private def parse_scheme_start : Nil
+    private def parse_scheme_start
       if alpha?
         parse_scheme
       elsif c === '/' && @input[@ptr + 1] === '/'
@@ -46,7 +44,7 @@ class URI
       end
     end
 
-    private def parse_scheme : Nil
+    private def parse_scheme
       start = @ptr
       loop do
         if alpha? || numeric? || c === '-' || c === '.' || c === '+'
@@ -67,7 +65,7 @@ class URI
       end
     end
 
-    private def parse_path_or_authority : Nil
+    private def parse_path_or_authority
       if c === '/'
         @uri.host = ""
         parse_authority
@@ -77,7 +75,7 @@ class URI
       end
     end
 
-    private def parse_no_scheme : Nil
+    private def parse_no_scheme
       case c
       when '#'
         parse_fragment
@@ -86,7 +84,7 @@ class URI
       end
     end
 
-    private def parse_authority : Nil
+    private def parse_authority
       @ptr += 1
       start = @ptr
       loop do
@@ -102,7 +100,7 @@ class URI
       end
     end
 
-    private def parse_userinfo : Nil
+    private def parse_userinfo
       start = @ptr
       password_flag = false
       loop do
@@ -125,7 +123,7 @@ class URI
       end
     end
 
-    private def parse_host : Nil
+    private def parse_host
       start = @ptr
       bracket_flag = false
       return parse_path if c === '/'
@@ -145,7 +143,7 @@ class URI
       end
     end
 
-    private def parse_port : Nil
+    private def parse_port
       start = @ptr
       loop do
         if numeric?
@@ -163,7 +161,7 @@ class URI
       end
     end
 
-    private def parse_relative : Nil
+    private def parse_relative
       case c
       when '\0'
         nil
@@ -176,7 +174,7 @@ class URI
       end
     end
 
-    private def parse_path : Nil
+    private def parse_path
       start = @ptr
       loop do
         case c
@@ -195,7 +193,7 @@ class URI
       end
     end
 
-    private def parse_query : Nil
+    private def parse_query
       @ptr += 1
       start = @ptr
       loop do
@@ -212,7 +210,7 @@ class URI
       end
     end
 
-    private def parse_fragment : Nil
+    private def parse_fragment
       @ptr += 1
       start = @ptr
       loop do
@@ -226,20 +224,20 @@ class URI
       end
     end
 
-    private def from_input(start : Int32) : String
+    private def from_input(start)
       String.new(@input + start, @ptr - start)
     end
 
-    private def alpha? : Bool
+    private def alpha?
       ('a'.ord <= c && c <= 'z'.ord) ||
         ('A'.ord <= c && c <= 'Z'.ord)
     end
 
-    private def numeric? : Bool
+    private def numeric?
       '0'.ord <= c && c <= '9'.ord
     end
 
-    private def end_of_host? : Bool
+    private def end_of_host?
       c === '\0' || c === '/' || c === '?' || c === '#'
     end
   end

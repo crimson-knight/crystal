@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Crystal::System::FileInfo
   def initialize(@stat : LibC::Stat)
   end

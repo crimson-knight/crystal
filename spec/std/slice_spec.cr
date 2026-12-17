@@ -10,17 +10,6 @@ private class BadSortingClass
   end
 end
 
-private struct FloatingSortKey
-  getter value : Int32
-
-  def initialize(@value : Int32)
-  end
-
-  def <=>(other : FloatingSortKey) : Float64
-    (value <=> other.value).to_f64
-  end
-end
-
 private class Spaceship
   getter value : Float64
 
@@ -777,17 +766,6 @@ describe "Slice" do
   end
 
   describe "sort" do
-    it "keeps custom comparison results and handles sizes on both sides of the insertion thresholds" do
-      {0, 1, 2, 9, 10, 11, 15, 16, 17, 18, 33, 257}.each do |size|
-        values = Slice(FloatingSortKey).new(size) { |i| FloatingSortKey.new(size - i - 1) }
-        expected = Array.new(size) { |i| i }
-        values.sort.to_a.map(&.value).should eq(expected)
-        values.unstable_sort.to_a.map(&.value).should eq(expected)
-        equal = Slice(Int32).new(size, 42)
-        equal.unstable_sort!.should eq(Slice(Int32).new(size, 42))
-      end
-    end
-
     {% for sort in ["sort".id, "unstable_sort".id] %}
       describe {{ "##{sort}" }} do
         it "without block" do

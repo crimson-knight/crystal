@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "./digest"
 
 # :nodoc:

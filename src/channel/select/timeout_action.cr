@@ -1,5 +1,3 @@
-# crystal: strict
-
 # Timeout keyword for use in `select`.
 #
 # ```
@@ -29,12 +27,10 @@ class Channel(T)
     def initialize(@timeout : Time::Span)
     end
 
-    @[Override]
     def execute : DeliveryState
       DeliveryState::None
     end
 
-    @[Override]
     def result : Nil
       nil
     end
@@ -46,26 +42,23 @@ class Channel(T)
       event.add(@timeout, self)
     end
 
-    def wait_result_impl(context : SelectContext(Nil)) : Nil
+    def wait_result_impl(context : SelectContext(Nil))
       nil
     end
 
-    def unwait_impl(context : SelectContext(Nil)) : Nil
+    def unwait_impl(context : SelectContext(Nil))
       @timeout_event.try &.delete
       @timeout_event = nil
     end
 
-    @[Override]
     def lock_object_id : UInt64
       self.object_id
     end
 
-    @[Override]
-    def lock : Nil
+    def lock
     end
 
-    @[Override]
-    def unlock : Nil
+    def unlock
     end
 
     def time_expired(fiber : Fiber) : Nil

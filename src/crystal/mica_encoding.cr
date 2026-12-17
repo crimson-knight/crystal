@@ -1,5 +1,3 @@
-# crystal: strict
-
 # The default engine behind `String#encode`, `String.new(bytes, encoding)`
 # and `IO#set_encoding`: Mica's implementation of the WHATWG Encoding
 # Standard, vendored in `src/crystal/mica/` (see `doc/encoding_mica.md`). It

@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "./common"
 require "uri"
 require "./params"
@@ -69,7 +67,7 @@ class HTTP::Request
     new(method, resource, headers.try(&.dup), body, version, internal: nil)
   end
 
-  private def initialize(method : String, resource : String, headers : Headers? = nil, body : String | Bytes | IO | Nil = nil, version : String = "HTTP/1.1", *, internal : Nil)
+  private def initialize(method : String, resource : String, headers : Headers? = nil, body : String | Bytes | IO | Nil = nil, version : String = "HTTP/1.1", *, internal)
     @method = HTTP.validate_token(method, "Invalid HTTP method")
     @resource = HTTP.validate_resource(resource)
     @headers = headers || Headers.new
@@ -151,6 +149,9 @@ class HTTP::Request
     body
   end
 
+  def body=(@body : IO) : IO
+  end
+
   def body=(@body : Nil) : Nil
   end
 
@@ -191,7 +192,7 @@ class HTTP::Request
 
   private METHODS = %w(GET HEAD POST PUT DELETE CONNECT OPTIONS PATCH TRACE)
 
-  private def self.parse_request_line(io : IO, max_request_line_size : Int32) : RequestLine | HTTP::Status | Nil
+  private def self.parse_request_line(io : IO, max_request_line_size) : RequestLine | HTTP::Status | Nil
     # Optimization: see if we have a peek buffer
     # (avoids a string allocation for the entire request line)
     if peek = io.peek
@@ -301,6 +302,13 @@ class HTTP::Request
     uri.query
   end
 
+  # Sets request's query component.
+  def query=(value : String?) : String?
+    uri.query = value
+    update_query_params
+    value
+  end
+
   # Extracts the hostname from `Host` header.
   #
   # Returns `nil` if the `Host` header is missing, if there is more than one
@@ -358,12 +366,12 @@ class HTTP::Request
     @uri ||= URI::Parser.new(@resource).parse_request_target.uri
   end
 
-  private def update_query_params : Nil
+  private def update_query_params
     return unless @query_params
     @query_params = uri.query_params
   end
 
-  private def update_uri : Nil
+  private def update_uri
     return unless @query_params
     uri.query = query_params.to_s
   end
@@ -399,7 +407,7 @@ class HTTP::Request
     parse_etags("If-None-Match")
   end
 
-  private def parse_etags(header_name : String) : Array(String)?
+  private def parse_etags(header_name)
     header = headers[header_name]?
 
     return unless header
@@ -439,7 +447,7 @@ class HTTP::Request
     etags
   end
 
-  private def consume_etag(reader : Char::Reader) : {Char::Reader, String?}
+  private def consume_etag(reader)
     start = reader.pos
 
     if reader.current_char == 'W'
@@ -466,5 +474,3 @@ class HTTP::Request
     return reader, nil
   end
 end
-
-require "./request/assignments"

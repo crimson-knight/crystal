@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "crystal/pointer_linked_list"
 
 module Sync

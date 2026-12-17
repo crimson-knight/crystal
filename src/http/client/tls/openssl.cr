@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "openssl"
 require "../../client"
 
@@ -33,7 +31,6 @@ class HTTP::Client
     nil
   end
 
-  @[Override]
   private def remember_openssl_tls_context(tls : TLSContext) : Nil
     @openssl_tls_context = tls.as?(OpenSSL::SSL::Context::Client)
   end
@@ -42,7 +39,6 @@ class HTTP::Client
   # when the client has none; for a client given an
   # `OpenSSL::SSL::Context::Client`, the message points at
   # `#openssl_tls_context`.
-  @[Override]
   def tls : TLSClientContext
     if @openssl_tls_context && @tls.nil?
       raise NilAssertionError.new("#{self.class}#tls is the Beryl context, and this client was given an OpenSSL::SSL::Context::Client: use #openssl_tls_context")
@@ -50,7 +46,6 @@ class HTTP::Client
     previous_def
   end
 
-  @[Override]
   private def tls_context_for_connection : TLSClientContext | OpenSSL::SSL::Context::Client | Nil
     @openssl_tls_context || @tls
   end

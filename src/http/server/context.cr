@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "../request"
 require "./response"
 

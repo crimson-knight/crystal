@@ -1,5 +1,3 @@
-# crystal: strict
-
 # :nodoc:
 struct Crystal::RWLock
   private UNLOCKED = 0

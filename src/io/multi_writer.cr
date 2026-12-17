@@ -1,5 +1,3 @@
-# crystal: strict
-
 # An `IO` which writes to a number of underlying writer IOs.
 #
 # ```
@@ -21,17 +19,16 @@ class IO::MultiWriter < IO
   # Creates a new `IO::MultiWriter` which writes to *writers*. If
   # *sync_close* is set, calling `#close` calls `#close` on all underlying
   # writers.
-  def initialize(@writers : Array(IO), @sync_close : Bool = false)
+  def initialize(@writers : Array(IO), @sync_close = false)
   end
 
   # Creates a new `IO::MultiWriter` which writes to *writers*. If
   # *sync_close* is set, calling `#close` calls `#close` on all underlying
   # writers.
-  def initialize(*writers : IO, @sync_close : Bool = false)
+  def initialize(*writers : IO, @sync_close = false)
     @writers = writers.map(&.as(IO)).to_a
   end
 
-  @[Override]
   def write(slice : Bytes) : Nil
     check_open
 
@@ -40,12 +37,10 @@ class IO::MultiWriter < IO
     @writers.each(&.write(slice))
   end
 
-  @[Override]
   def read(slice : Bytes) : NoReturn
     raise IO::Error.new("Can't read from IO::MultiWriter")
   end
 
-  @[Override]
   def close : Nil
     return if @closed
     @closed = true
@@ -53,7 +48,6 @@ class IO::MultiWriter < IO
     @writers.each(&.close) if sync_close?
   end
 
-  @[Override]
   def flush : Nil
     @writers.each(&.flush)
   end

@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "crystal/system"
 
 module System

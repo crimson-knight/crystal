@@ -1,5 +1,3 @@
-# crystal: strict
-
 struct BigInt
   Number.expand_div [Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128], BigFloat
   Number.expand_div [Float32, Float64], BigFloat

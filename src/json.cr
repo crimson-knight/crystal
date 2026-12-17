@@ -1,5 +1,3 @@
-# crystal: strict
-
 # The JSON module allows parsing and generating [JSON](http://json.org/) documents.
 #
 # NOTE: To use `JSON` or its children, you must explicitly import it with `require "json"`
@@ -141,11 +139,11 @@ module JSON
     end
 
     @[Experimental]
-    def column_number_i64 : Int64
+    def column_number_i64
       @column_number
     end
 
-    def initialize(message : Object, line_number : Int, column_number : Int, cause : Exception? = nil)
+    def initialize(message, line_number, column_number, cause = nil)
       @line_number = line_number.to_i64
       @column_number = column_number.to_i64
       super "#{message} at line #{@line_number}, column #{@column_number}", cause

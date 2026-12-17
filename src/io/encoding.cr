@@ -1,5 +1,3 @@
-# crystal: strict
-
 # The engine: Mica's WHATWG Encoding Standard implementation by default
 # (`src/crystal/mica_encoding.cr`), iconv under `-Duse_libiconv` or
 # `-Duse_iconv`, nothing under `-Dwithout_iconv`.
@@ -163,7 +161,7 @@ class IO
         end
       end
 
-      private def refill_in_buffer(io : IO) : Nil
+      private def refill_in_buffer(io)
         buffer_remaining = BUFFER_SIZE - @in_buffer_left - (@in_buffer - @buffer.to_unsafe)
         if buffer_remaining < 64
           @buffer.copy_from(@in_buffer, @in_buffer_left)
@@ -284,7 +282,7 @@ class IO
       end
     end
 
-    private def gets_index(index : Int, delimiter : UInt8, chomp : Bool) : String
+    private def gets_index(index, delimiter, chomp)
       advance_increment = index
 
       if chomp && index > 0 && @out_slice[index - 1] === delimiter

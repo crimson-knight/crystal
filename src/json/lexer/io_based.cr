@@ -1,5 +1,3 @@
-# crystal: strict
-
 # :nodoc:
 class JSON::Lexer::IOBased < JSON::Lexer
   def initialize(@io : IO)
@@ -7,10 +5,9 @@ class JSON::Lexer::IOBased < JSON::Lexer
     @current_char = @io.read_char || '\0'
   end
 
-  private getter current_char : Char
+  private getter current_char
 
-  @[Override]
-  private def next_char_no_column_increment : Char
+  private def next_char_no_column_increment
     char = @io.read_char
     if char == '\0'
       unexpected_char
@@ -18,23 +15,19 @@ class JSON::Lexer::IOBased < JSON::Lexer
     @current_char = char || '\0'
   end
 
-  @[Override]
-  private def consume_string : String
+  private def consume_string
     consume_string_with_buffer
   end
 
-  @[Override]
-  private def number_start : Nil
+  private def number_start
     @buffer.clear
   end
 
-  @[Override]
-  private def append_number_char : Nil
+  private def append_number_char
     @buffer << current_char
   end
 
-  @[Override]
-  private def number_string : String
+  private def number_string
     @buffer.to_s
   end
 end

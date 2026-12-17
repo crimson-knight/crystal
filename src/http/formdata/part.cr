@@ -1,5 +1,3 @@
-# crystal: strict
-
 module HTTP::FormData
   struct Part
     getter name : String

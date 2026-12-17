@@ -1,5 +1,3 @@
-# crystal: strict
-
 # :nodoc:
 module Crystal::System::FileDescriptor
   # Enables input echoing if *enable* is true, disables it otherwise.

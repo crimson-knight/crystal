@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Crystal::BigNum
   # :nodoc:
   #

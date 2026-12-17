@@ -193,6 +193,152 @@ class Hash(K, V)
   # The optional block that triggers on non-existing keys.
   @block : (self, K -> V)?
 
+  # Creates a new empty `Hash`.
+  def initialize
+    @entries = Pointer(Entry(K, V)).null
+    @indices = Pointer(UInt8).null
+    @indices_size_pow2 = 0
+    @size = 0
+    @deleted_count = 0
+    @block = nil
+    @indices_bytesize = 1
+  end
+
+  # Creates a new empty `Hash` with a *block* for handling missing keys.
+  #
+  # ```
+  # proc = ->(hash : Hash(String, Int32), key : String) { hash[key] = key.size }
+  # hash = Hash(String, Int32).new(proc)
+  #
+  # hash.size   # => 0
+  # hash["foo"] # => 3
+  # hash.size   # => 1
+  # hash["bar"] = 10
+  # hash["bar"] # => 10
+  # ```
+  #
+  # The *initial_capacity* is useful to avoid unnecessary reallocations
+  # of the internal buffer in case of growth. If the number of elements
+  # a hash will hold is known, the hash should be initialized with that
+  # capacity for improved performance. Otherwise, the default is 8.
+  # Inputs lower than 8 are ignored.
+  def initialize(block : (Hash(K, V), K -> V)? = nil, *, initial_capacity = nil)
+    initial_capacity = (initial_capacity || 0).to_i32
+
+    # Same as the empty hash case
+    # (but this constructor is a bit more expensive in terms of code execution).
+    if initial_capacity == 0
+      @entries = Pointer(Entry(K, V)).null
+      @indices = Pointer(UInt8).null
+      @indices_size_pow2 = 0
+      @indices_bytesize = 1
+    else
+      # Translate initial capacity to the nearest power of 2, but keep it a minimum of 8.
+      if initial_capacity < 8
+        initial_entries_size = 8
+      elsif initial_capacity > 2**30
+        initial_entries_size = Int32::MAX
+      else
+        initial_entries_size = Math.pw2ceil(initial_capacity)
+      end
+
+      # Because we always keep indice_size >= entries_size * 2
+      initial_indices_size = initial_entries_size.to_u64 * 2
+
+      @entries = malloc_entries(initial_entries_size)
+
+      # Check if we can avoid allocating the `@indices` buffer for
+      # small hashes.
+      if initial_indices_size > MAX_INDICES_SIZE_LINEAR_SCAN
+        @indices_bytesize = Crystal::HashIndices.indices_bytesize(initial_indices_size)
+        @indices = Crystal::HashIndices.malloc_indices(initial_indices_size, @indices_bytesize)
+      else
+        @indices = Pointer(UInt8).null
+        @indices_bytesize = 1
+      end
+
+      @indices_size_pow2 = initial_indices_size.bit_length.to_u8 - 1
+    end
+
+    @size = 0
+    @deleted_count = 0
+    @block = block
+  end
+
+  # Creates a new empty `Hash` with a *block* that handles missing keys.
+  #
+  # ```
+  # hash = Hash(String, String).new do |hash, key|
+  #   "some default value"
+  # end
+  #
+  # hash.size           # => 0
+  # hash["foo"] = "bar" # => "bar"
+  # hash.size           # => 1
+  # hash["baz"]         # => "some default value"
+  # hash.size           # => 1
+  # hash                # => {"foo" => "bar"}
+  # ```
+  #
+  # WARNING: When the default block is invoked on a missing key, its return
+  # value is *not* implicitly stored into the hash under that key. If you want
+  # that behaviour, you need to store it explicitly:
+  #
+  # ```
+  # hash = Hash(String, Int32).new do |hash, key|
+  #   hash[key] = key.size
+  # end
+  #
+  # hash.size   # => 0
+  # hash["foo"] # => 3
+  # hash.size   # => 1
+  # hash["bar"] = 10
+  # hash["bar"] # => 10
+  # ```
+  #
+  # The *initial_capacity* is useful to avoid unnecessary reallocations
+  # of the internal buffer in case of growth. If the number of elements
+  # a hash will hold is known, the hash should be initialized with that
+  # capacity for improved performance. Otherwise, the default is 8.
+  # Inputs lower than 8 are ignored.
+  def self.new(initial_capacity = nil, &block : (Hash(K, V), K -> V))
+    new block, initial_capacity: initial_capacity
+  end
+
+  # Creates a new empty `Hash` where the *default_value* is returned if a key is missing.
+  #
+  # ```
+  # inventory = Hash(String, Int32).new(0)
+  # inventory["socks"] = 3
+  # inventory["pickles"] # => 0
+  # ```
+  #
+  # WARNING: When the default value gets returned on a missing key, it is *not*
+  # stored into the hash under that key. If you want that behaviour, please use
+  # the overload with a block.
+  #
+  # WARNING: The default value is returned as-is. It gets neither duplicated nor
+  # cloned. For types with reference semantics this means it will be exactly the
+  # *same* object every time.
+  #
+  # ```
+  # hash = Hash(String, Array(Int32)).new([1])
+  # hash["a"][0] = 2
+  # hash["b"] # => [2]
+  # ```
+  #
+  # * `.new(&block : (Hash(K, V), K -> V))` is an alternative with a block that
+  #   can return a different default value for each invocation.
+  #
+  # The *initial_capacity* is useful to avoid unnecessary reallocations
+  # of the internal buffer in case of growth. If the number of elements
+  # a hash will hold is known, the hash should be initialized with that
+  # capacity for improved performance. Otherwise, the default is 8.
+  # Inputs lower than 8 are ignored.
+  def self.new(default_value : V, initial_capacity = nil)
+    new(initial_capacity: initial_capacity) { default_value }
+  end
+
   # ===========================================================================
   # Internal implementation starts
   # ===========================================================================
@@ -200,6 +346,93 @@ class Hash(K, V)
   # Maximum number of `indices_size` for which we do a linear scan
   # (maximum of 16 entries in `@entries`)
   private MAX_INDICES_SIZE_LINEAR_SCAN = 32
+
+  # Inserts or updates a key-value pair.
+  # Returns an `Entry` if it was updated, otherwise `nil`.
+  private def upsert(key, value) : Entry(K, V)?
+    # Empty hash table so only initialize entries for now
+    if @entries.null?
+      @indices_size_pow2 = 3
+      @entries = malloc_entries(4)
+    end
+
+    hash = key_hash(key)
+
+    # No indices allocated yet so try to do a linear scan
+    if @indices.null?
+      # Try to do an update by doing a linear scan
+      updated_entry = update_linear_scan(key, value, hash)
+      return updated_entry if updated_entry
+
+      # If we still have space, add an entry.
+      if !entries_full?
+        add_entry_and_increment_size(hash, key, value)
+        return nil
+      end
+
+      # No more space so we need to do a resize
+      resize
+
+      # Now, it could happen that we are still with less than 16 elements
+      # and so `@indices` will be null, in which case we only need to
+      # add the key-value pair at the end of the `@entries` buffer.
+      if @indices.null?
+        add_entry_and_increment_size(hash, key, value)
+        return nil
+      end
+
+      # Otherwise `@indices` became non-null which means we can't do
+      # a linear scan anymore.
+    end
+
+    # Fit the hash value into an index in `@indices`
+    index = fit_in_indices(hash)
+
+    while true
+      entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, index)
+
+      # If the index entry is empty...
+      if entry_index == -1
+        # If we reached the maximum in `@entries` it's time to resize
+        if entries_full?
+          resize
+          # We have to fit the hash into an index in `@indices` again, and try again
+          index = fit_in_indices(hash)
+          next
+        end
+
+        # We have free space: store the index and then insert the entry
+        Crystal::HashIndices.set_index(@indices, @indices_bytesize, index, entries_size)
+        add_entry_and_increment_size(hash, key, value)
+        return nil
+      end
+
+      # We found a non-empty slot, let's see if the key we have matches
+      entry = get_entry(entry_index)
+      if entry_matches?(entry, hash, key)
+        # If it does we just update the entry
+        set_entry(entry_index, Entry(K, V).new(hash, key, value))
+        return entry
+      else
+        # Otherwise we have to keep looking...
+        index = next_index(index)
+      end
+    end
+  end
+
+  # Tries to update a key-value-hash triplet by doing a linear scan.
+  # Returns an old `Entry` if it was updated, otherwise `nil`.
+  private def update_linear_scan(key, value, hash) : Entry(K, V)?
+    # Just do a linear scan...
+    each_entry_with_index do |entry, index|
+      if entry_matches?(entry, hash, key)
+        set_entry(index, Entry(K, V).new(entry.hash, entry.key, value))
+        return entry
+      end
+    end
+
+    nil
+  end
 
   # Implementation of deleting a key.
   # Returns the deleted Entry, if it existed, `nil` otherwise.
@@ -315,6 +548,291 @@ class Hash(K, V)
     nil
   end
 
+  # Tries to resize the hash table in the condition that there are
+  # no more available entries to add.
+  # Might not result in a resize if there are many entries marked as
+  # deleted. In that case the entries table is simply compacted.
+  # However, in case of a resize deleted entries are also compacted.
+  private def resize : Nil
+    # Only do an actual resize (grow `@entries` buffer) if we don't
+    # have many deleted elements.
+    if @deleted_count < @size
+      # First grow `@entries`
+      realloc_entries(indices_size)
+      double_indices_size
+
+      # If we didn't have `@indices` and we still don't have 16 entries
+      # we keep doing linear scans (not using `@indices`)
+      if @indices.null? && indices_size <= MAX_INDICES_SIZE_LINEAR_SCAN
+        return
+      end
+
+      # Otherwise, we must either start using `@indices`
+      # or grow the ones we had.
+      size = indices_size.to_u64
+      @indices_bytesize = Crystal::HashIndices.indices_bytesize(size)
+      @indices = Crystal::HashIndices.resize(@indices, size, @indices_bytesize)
+    end
+
+    do_compaction
+  end
+
+  # Compacts `@entries` (only keeps non-deleted ones) and rebuilds `@indices.`
+  # If `rehash` is `true` then hash values inside each `Entry` will be recomputed.
+  private def do_compaction(rehash : Bool = false) : Nil
+    # `@indices` might still be null if we are compacting in the case where
+    # we are still doing a linear scan (and we had many deleted elements)
+    if @indices.null?
+      has_indices = false
+    else
+      # If we do have indices we must clear them because we'll rebuild
+      # them from scratch
+      has_indices = true
+      Crystal::HashIndices.clear_indices(@indices, indices_size, @indices_bytesize)
+    end
+
+    # Here we traverse the `@entries` and compute their new index in `@indices`
+    # while moving non-deleted entries to the beginning (compaction).
+    new_entry_index = 0
+    each_entry_with_index do |entry, entry_index|
+      if rehash
+        # When rehashing we always have to copy the entry
+        entry_hash = key_hash(entry.key)
+        set_entry(new_entry_index, Entry(K, V).new(entry_hash, entry.key, entry.value))
+      else
+        # First we move the entry to its new index (if we need to do that)
+        entry_hash = entry.hash
+        set_entry(new_entry_index, entry) if entry_index != new_entry_index
+      end
+
+      if has_indices
+        # Then we try to find an empty index slot
+        # (we should find one now that we have more space)
+        index = fit_in_indices(entry_hash)
+        until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == -1
+          index = next_index(index)
+        end
+        Crystal::HashIndices.set_index(@indices, @indices_bytesize, index, new_entry_index)
+      end
+
+      new_entry_index += 1
+    end
+
+    # Reset offset to first non-deleted entry
+    @first = 0
+
+    # We have to mark entries starting from the final new index
+    # as deleted so the GC can collect them.
+    entries_to_clear = entries_size - new_entry_index
+    if entries_to_clear > 0
+      (entries + new_entry_index).clear(entries_to_clear)
+    end
+
+    # Both resize and rehash now have a dense prefix of live entries.
+    @deleted_count = 0
+  end
+
+  # After this it's 1 << 28, and with entries being Int32
+  # (4 bytes) it's 1 << 30 of actual bytesize and the
+  # next value would be 1 << 31 which overflows `Int32`.
+  private MAXIMUM_INDICES_SIZE = 1 << 28
+
+  # Doubles the value of `@indices_size` but first checks
+  # whether the maximum hash size is reached.
+  private def double_indices_size : Nil
+    if indices_size == MAXIMUM_INDICES_SIZE
+      raise "Maximum Hash size reached"
+    end
+
+    @indices_size_pow2 += 1
+  end
+
+  # Implementation of clearing the hash table.
+  private def clear_impl : Nil
+    # We _could_ set all buffers to null and start like in the
+    # empty case.
+    # However, it might happen that a user calls clear and then inserts
+    # elements in a loop. In that case each insert after clear will cause
+    # a new memory allocation and that's not good.
+    # Just clearing the buffers might retain some memory but it
+    # avoids a possible constant reallocation (which is slower).
+    clear_entries unless @entries.null?
+    Crystal::HashIndices.clear_indices(@indices, indices_size, @indices_bytesize) unless @indices.null?
+    @size = 0
+    @deleted_count = 0
+    @first = 0
+  end
+
+  # Initializes a `dup` copy from the contents of `other`.
+  protected def initialize_dup(other)
+    initialize_compare_by_identity(other)
+    initialize_default_block(other)
+
+    return if other.empty?
+
+    initialize_dup_entries(other)
+    initialize_copy_non_entries_vars(other)
+  end
+
+  # Initializes a `clone` copy from the contents of `other`.
+  protected def initialize_clone(other)
+    initialize_compare_by_identity(other)
+    initialize_default_block(other)
+
+    return if other.empty?
+
+    initialize_clone_entries(other)
+    initialize_copy_non_entries_vars(other)
+  end
+
+  private def initialize_compare_by_identity(other)
+    compare_by_identity if other.compare_by_identity?
+  end
+
+  private def initialize_default_block(other)
+    @block = other.@block
+  end
+
+  # Initializes `@entries` for a dup copy.
+  # Here we only need to duplicate the buffer.
+  private def initialize_dup_entries(other)
+    return if other.@entries.null?
+
+    @entries = malloc_entries(other.entries_capacity)
+
+    # Note that we only need to copy `entries_size` which
+    # are the effective entries in use.
+    @entries.copy_from(other.@entries, other.entries_size)
+  end
+
+  # Initializes `@entries` for a clone copy.
+  # Here we need to copy entries while cloning their values.
+  private def initialize_clone_entries(other)
+    return if other.@entries.null?
+
+    @entries = malloc_entries(other.entries_capacity)
+
+    other.each_entry_with_index do |entry, index|
+      set_entry(index, entry.clone)
+    end
+  end
+
+  # Initializes all variables other than `@entries` and `@block` for a copy.
+  private def initialize_copy_non_entries_vars(other)
+    @indices_bytesize = other.@indices_bytesize
+    @first = other.@first
+    @size = other.@size
+    @deleted_count = other.@deleted_count
+    @indices_size_pow2 = other.@indices_size_pow2
+
+    unless other.@indices.null?
+      @indices = Crystal::HashIndices.copy_indices(other.@indices, other.indices_size, @indices_bytesize)
+    end
+  end
+
+  # Marks `@indices` at `index` as empty. Might also adjust subsequent index
+  # slots to ensure empty indices never appear before the natural position of
+  # any used index, in case of previous hash collisions.
+  private def delete_index(index) : Nil
+    # https://en.wikipedia.org/w/index.php?title=Open_addressing&oldid=1188919190#Example_pseudocode
+    i = index
+    Crystal::HashIndices.set_index(@indices, @indices_bytesize, i, -1)
+
+    j = i
+    while true
+      j = next_index(j)
+      entry_index = Crystal::HashIndices.get_index(@indices, @indices_bytesize, j)
+      break if entry_index == -1
+
+      entry = get_entry(entry_index)
+      k = fit_in_indices(entry.hash)
+
+      if i <= j
+        next if i < k && k <= j
+      else
+        next if k <= j || i < k
+      end
+
+      Crystal::HashIndices.set_index(@indices, @indices_bytesize, i, entry_index)
+      Crystal::HashIndices.set_index(@indices, @indices_bytesize, j, -1)
+      i = j
+    end
+  end
+
+  # Returns the capacity of `@indices`.
+  protected def indices_size
+    1 << @indices_size_pow2
+  end
+
+  # Returns the entry in `@entries` at `index`.
+  private def get_entry(index) : Entry(K, V)
+    @entries[index]
+  end
+
+  # Sets the entry in `@entries` at `index`.
+  private def set_entry(index, value) : Nil
+    @entries[index] = value
+  end
+
+  # Returns the index into `@indices` for an existing *entry_index* into
+  # `@entries`.
+  private def index_for_entry_index(entry_index)
+    index = fit_in_indices(get_entry(entry_index).hash)
+    until Crystal::HashIndices.get_index(@indices, @indices_bytesize, index) == entry_index
+      index = next_index(index)
+    end
+    index
+  end
+
+  # Adds an entry at the end and also increments this hash's size.
+  private def add_entry_and_increment_size(hash, key, value) : Nil
+    set_entry(entries_size, Entry(K, V).new(hash, key, value))
+    @size += 1
+  end
+
+  # Marks an entry in `@entries` at `index` as deleted
+  # *without* modifying any counters (`@size` and `@deleted_count`).
+  private def delete_entry(index) : Nil
+    # sets `Entry#@hash` to 0 and removes stale references to key and value
+    (@entries + index).clear
+  end
+
+  # Marks an entry in `@entries` at `index` as deleted
+  # and updates the `@size` and `@deleted_count` counters.
+  private def delete_entry_and_update_counts(index) : Nil
+    delete_entry(index)
+    @size -= 1
+    @deleted_count += 1
+
+    # If we are deleting the first entry there are some
+    # more optimizations we can do
+    return if index != @first
+
+    # If the Hash is now empty then the first effective
+    # entry starts right after all the deleted ones.
+    if @size == 0
+      @first = @deleted_count
+    else
+      # Otherwise, we bump `@first` and keep bumping it
+      # until we find a non-deleted entry. It's guaranteed
+      # that this loop will end because `@size != 0` so
+      # there will be a non-deleted entry.
+      # It's better to skip the deleted entries once here
+      # and not every next time someone accesses the Hash.
+      # With this we also keep the invariant that `@first`
+      # always points to the first non-deleted entry.
+      @first += 1
+      while @entries[@first].deleted?
+        @first += 1
+      end
+    end
+  end
+
+  # Returns true if there's no place for new entries without doing a resize.
+  private def entries_full? : Bool
+    entries_size == entries_capacity
+  end
+
   # Yields each non-deleted Entry with its index inside `@entries`.
   protected def each_entry_with_index(&) : Nil
     # Snapshot the exclusive end because the block may delete entries.
@@ -326,6 +844,68 @@ class Hash(K, V)
       yield entry, index unless entry.deleted?
       index &+= 1
     end
+  end
+
+  # Allocates `size` number of entries for `@entries`.
+  private def malloc_entries(size)
+    Pointer(Entry(K, V)).malloc(size)
+  end
+
+  private def realloc_entries(size)
+    @entries = @entries.realloc(size)
+  end
+
+  # Marks all existing entries as deleted
+  private def clear_entries
+    @entries.clear(entries_capacity)
+  end
+
+  # Computes the next index in `@indices`, needed when an index is not empty.
+  private def next_index(index : Int32) : Int32
+    fit_in_indices(index + 1)
+  end
+
+  # Fits a value inside the range of `@indices`
+  private def fit_in_indices(value) : Int32
+    # We avoid doing modulo (`%` or `remainder`) because it's much
+    # slower than `<<` + `-` + `&`.
+    # For example if `@indices_size_pow2` is 8 then `indices_size`
+    # will be 256 (1 << 8) and the mask we use is 0xFF, which is 256 - 1.
+    (value & ((1_u32 << @indices_size_pow2) - 1)).to_i32!
+  end
+
+  # Returns the first `Entry` or `nil` if non exists.
+  private def first_entry?
+    # We always make sure that `@first` points to the first
+    # non-deleted entry, so `@entries[@first]` is guaranteed
+    # to be non-deleted.
+    @size == 0 ? nil : @entries[@first]
+  end
+
+  # Returns the first `Entry` or `nil` if non exists.
+  private def last_entry?
+    return nil if @size == 0
+
+    (entries_size - 1).downto(@first).each do |i|
+      entry = get_entry(i)
+      return entry unless entry.deleted?
+    end
+
+    # Might happen if the Hash is modified concurrently
+    nil
+  end
+
+  protected getter entries
+
+  # Returns the total number of existing entries, including
+  # deleted and non-deleted ones.
+  protected def entries_size
+    @size + @deleted_count
+  end
+
+  # Returns the capacity of `@entries`.
+  protected def entries_capacity
+    indices_size // 2
   end
 
   # Computes the hash of a key.
@@ -381,6 +961,24 @@ class Hash(K, V)
   # Returns the number of elements in this Hash.
   getter size : Int32
 
+  # Makes this hash compare keys using their object identity (`object_id)`
+  # for types that define such method (`Reference` types, but also structs that
+  # might wrap other `Reference` types and delegate the `object_id` method to them).
+  #
+  # ```
+  # h1 = {"foo" => 1, "bar" => 2}
+  # h1["fo" + "o"]? # => 1
+  #
+  # h1.compare_by_identity
+  # h1.compare_by_identity? # => true
+  # h1["fo" + "o"]?         # => nil # not the same String instance
+  # ```
+  def compare_by_identity : self
+    @compare_by_identity = true
+    rehash
+    self
+  end
+
   # Returns `true` if this Hash is comparing keys by `object_id`.
   #
   # See `compare_by_identity`.
@@ -413,6 +1011,23 @@ class Hash(K, V)
   def put(key : K, value : V, &)
     updated_entry = upsert(key, value)
     updated_entry ? updated_entry.value : yield key
+  end
+
+  # Sets the value of *key* to the given *value*, unless a value for *key*
+  # already exists.
+  #
+  # If a value already exists for *key*, that (old) value is returned.
+  # Otherwise *value* is returned.
+  #
+  # ```
+  # h = {} of Int32 => String
+  # h.put_if_absent(1, "one") # => "one"
+  # h.put_if_absent(1, "uno") # => "one"
+  # h.put_if_absent(2, "two") # => "two"
+  # h                         # => {1 => "one", 2 => "two"}
+  # ```
+  def put_if_absent(key : K, value : V) : V
+    put_if_absent(key) { value }
   end
 
   # Sets the value of *key* to the value returned by the given block, unless a
@@ -687,6 +1302,19 @@ class Hash(K, V)
     entry ? entry.value : yield key
   end
 
+  # Returns `true` when hash contains no key-value pairs.
+  #
+  # ```
+  # h = Hash(String, String).new
+  # h.empty? # => true
+  #
+  # h = {"foo" => "bar"}
+  # h.empty? # => false
+  # ```
+  def empty? : Bool
+    @size == 0
+  end
+
   # Calls the given block for each key-value pair and passes in the key and the value.
   #
   # ```
@@ -793,6 +1421,26 @@ class Hash(K, V)
   # The enumeration follows the order the keys were inserted.
   def each_value
     ValueIterator(K, V).new(self)
+  end
+
+  # Returns a new `Array` with all the keys.
+  #
+  # ```
+  # h = {"foo" => "bar", "baz" => "bar"}
+  # h.keys # => ["foo", "baz"]
+  # ```
+  def keys : Array(K)
+    to_a_impl &.key
+  end
+
+  # Returns only the values as an `Array`.
+  #
+  # ```
+  # h = {"foo" => "bar", "baz" => "qux"}
+  # h.values # => ["bar", "qux"]
+  # ```
+  def values : Array(V)
+    to_a_impl &.value
   end
 
   # Returns a new `Hash` with the keys and values of this hash and *other* combined.
@@ -1122,6 +1770,121 @@ class Hash(K, V)
     self
   end
 
+  # Zips two arrays into a `Hash`, taking keys from *ary1* and values from *ary2*.
+  #
+  # ```
+  # Hash.zip(["key1", "key2", "key3"], ["value1", "value2", "value3"])
+  # # => {"key1" => "value1", "key2" => "value2", "key3" => "value3"}
+  # ```
+  def self.zip(ary1 : Array(K), ary2 : Array(V))
+    hash = Hash(K, V).new(initial_capacity: ary1.size)
+    ary1.each_with_index do |key, i|
+      hash[key] = ary2[i]
+    end
+    hash
+  end
+
+  # Returns the first key in the hash.
+  def first_key : K
+    entry = first_entry?
+    entry ? entry.key : raise "Can't get first key of empty Hash"
+  end
+
+  # Returns the first key if it exists, or returns `nil`.
+  #
+  # ```
+  # hash = {"foo1" => "bar1", "foz2" => "baz2"}
+  # hash.first_key? # => "foo1"
+  # hash.clear
+  # hash.first_key? # => nil
+  # ```
+  def first_key? : K?
+    first_entry?.try &.key
+  end
+
+  # Returns the first value in the hash.
+  def first_value : V
+    entry = first_entry?
+    entry ? entry.value : raise "Can't get first value of empty Hash"
+  end
+
+  # Returns the first value if it exists, or returns `nil`.
+  #
+  # ```
+  # hash = {"foo1" => "bar1", "foz2" => "baz2"}
+  # hash.first_value? # => "bar1"
+  # hash.clear
+  # hash.first_value? # => nil
+  # ```
+  def first_value? : V?
+    first_entry?.try &.value
+  end
+
+  # Returns the last key in the hash.
+  def last_key : K
+    entry = last_entry?
+    entry ? entry.key : raise "Can't get last key of empty Hash"
+  end
+
+  # Returns the last key if it exists, or returns `nil`.
+  #
+  # ```
+  # hash = {"foo1" => "bar1", "foz2" => "baz2"}
+  # hash.last_key? # => "foz2"
+  # hash.clear
+  # hash.last_key? # => nil
+  # ```
+  def last_key? : K?
+    last_entry?.try &.key
+  end
+
+  # Returns the last value in the hash.
+  def last_value : V
+    entry = last_entry?
+    entry ? entry.value : raise "Can't get last value of empty Hash"
+  end
+
+  # Returns the last value if it exists, or returns `nil`.
+  #
+  # ```
+  # hash = {"foo1" => "bar1", "foz2" => "baz2"}
+  # hash.last_value? # => "baz2"
+  # hash.clear
+  # hash.last_value? # => nil
+  # ```
+  def last_value? : V?
+    last_entry?.try &.value
+  end
+
+  # Deletes and returns the first key-value pair in the hash,
+  # or raises `IndexError` if the hash is empty.
+  #
+  # ```
+  # hash = {"foo" => "bar", "baz" => "qux"}
+  # hash.shift # => {"foo", "bar"}
+  # hash       # => {"baz" => "qux"}
+  #
+  # hash = {} of String => String
+  # hash.shift # raises IndexError
+  # ```
+  def shift : {K, V}
+    shift { raise IndexError.new }
+  end
+
+  # Same as `#shift`, but returns `nil` if the hash is empty.
+  #
+  # ```
+  # hash = {"foo" => "bar", "baz" => "qux"}
+  # hash.shift? # => {"foo", "bar"}
+  # hash        # => {"baz" => "qux"}
+  #
+  # hash = {} of String => String
+  # hash.shift? # => nil
+  # ```
+  def shift? : {K, V}?
+    shift { nil }
+  end
+
   # Deletes and returns the first key-value pair in the hash.
   # Yields to the given block if the hash is empty.
   #
@@ -1145,6 +1908,55 @@ class Hash(K, V)
     end
   end
 
+  # Empties a `Hash` and returns it.
+  #
+  # ```
+  # hash = {"foo" => "bar"}
+  # hash.clear # => {}
+  # ```
+  def clear : self
+    clear_impl
+    self
+  end
+
+  # Compares with *other*. Returns `true` if all key-value pairs are the same.
+  def ==(other : Hash) : Bool
+    return false unless size == other.size
+    each do |key, value|
+      entry = other.find_entry(key)
+      return false unless entry && entry.value == value
+    end
+    true
+  end
+
+  # Returns `true` if `self` is a subset of *other*.
+  def proper_subset_of?(other : Hash) : Bool
+    return false if other.size <= size
+    all? do |key, value|
+      other_value = other.fetch(key) { return false }
+      other_value == value
+    end
+  end
+
+  # Returns `true` if `self` is a subset of *other* or equals to *other*.
+  def subset_of?(other : Hash) : Bool
+    return false if other.size < size
+    all? do |key, value|
+      other_value = other.fetch(key) { return false }
+      other_value == value
+    end
+  end
+
+  # Returns `true` if *other* is a subset of `self`.
+  def superset_of?(other : Hash) : Bool
+    other.subset_of?(self)
+  end
+
+  # Returns `true` if *other* is a subset of `self` or equals to `self`.
+  def proper_superset_of?(other : Hash) : Bool
+    other.proper_subset_of?(self)
+  end
+
   # See `Object#hash(hasher)`
   def hash(hasher)
     # The hash value must be the same regardless of the
@@ -1159,6 +1971,20 @@ class Hash(K, V)
     end
 
     result.hash(hasher)
+  end
+
+  # Duplicates a `Hash`.
+  #
+  # ```
+  # hash_a = {"foo" => "bar"}
+  # hash_b = hash_a.dup
+  # hash_b.merge!({"baz" => "qux"})
+  # hash_a # => {"foo" => "bar"}
+  # ```
+  def dup : Hash(K, V)
+    hash = Hash(K, V).new
+    hash.initialize_dup(self)
+    hash
   end
 
   # Similar to `#dup`, but duplicates the values as well.
@@ -1240,6 +2066,18 @@ class Hash(K, V)
     pp.text "{...}" unless executed
   end
 
+  # Returns an `Array` of `Tuple(K, V)` with key and values belonging to this Hash.
+  #
+  # ```
+  # h = {1 => 'a', 2 => 'b', 3 => 'c'}
+  # h.to_a # => [{1, 'a'}, {2, 'b'}, {3, 'c'}]
+  # ```
+  #
+  # The order of the array follows the order the keys were inserted in the Hash.
+  def to_a : Array({K, V})
+    super
+  end
+
   # Returns an `Array` with the results of running *block* against tuples with key and values
   # belonging to this Hash.
   #
@@ -1276,6 +2114,50 @@ class Hash(K, V)
         index += 1
         yield entry
       end
+    end
+  end
+
+  # Returns `self`.
+  def to_h : self
+    self
+  end
+
+  # Rebuilds the hash table based on the current keys.
+  #
+  # When using mutable data types as keys, modifying a key after it was inserted
+  # into the `Hash` may lead to undefined behaviour. This method re-indexes the
+  # hash using the current keys.
+  def rehash : Nil
+    do_compaction(rehash: true)
+  end
+
+  # Inverts keys and values. If there are duplicated values, the last key becomes the new value.
+  #
+  # ```
+  # {"foo" => "bar"}.invert                 # => {"bar" => "foo"}
+  # {"foo" => "bar", "baz" => "bar"}.invert # => {"bar" => "baz"}
+  # ```
+  def invert : Hash(V, K)
+    hash = Hash(V, K).new(initial_capacity: @size)
+    self.each do |k, v|
+      hash[v] = k
+    end
+    hash
+  end
+
+  # :nodoc:
+  struct Entry(K, V)
+    getter key, value, hash
+
+    def initialize(@hash : UInt32, @key : K, @value : V)
+    end
+
+    def deleted? : Bool
+      @hash == 0_u32
+    end
+
+    def clone
+      Entry(K, V).new(hash, key, value.clone)
     end
   end
 
@@ -1339,9 +2221,68 @@ class Hash(K, V)
   end
 end
 
-require "./hash/storage"
+# :nodoc:
+# Buckets hold one-based entry indices, independent of the key and value types.
+# Keep these operations outside Hash(K, V) so all specializations share them.
+module Crystal::HashIndices
+  # The entry capacity is half the bucket count, and zero means empty.
+  def self.indices_bytesize(size : UInt64) : Int8
+    case
+    when size <= 256
+      1_i8
+    when size <= 65_536
+      2_i8
+    else
+      4_i8
+    end
+  end
 
-require "./hash/write"
+  def self.malloc_indices(size : UInt64, width : Int8) : UInt8*
+    Pointer(UInt8).malloc(size * width)
+  end
 
-require "./hash/construction"
-require "./hash/ordered_entries"
+  def self.resize(indices : UInt8*, size : UInt64, width : Int8) : UInt8*
+    if indices.null?
+      malloc_indices(size, width)
+    else
+      indices.realloc(size * width)
+    end
+  end
+
+  def self.copy_indices(indices : UInt8*, size : Int32, width : Int8) : UInt8*
+    copy = malloc_indices(size.to_u64, width)
+    copy.copy_from(indices, size.to_u64 * width)
+    copy
+  end
+
+  def self.clear_indices(indices : UInt8*, size : Int32, width : Int8) : Nil
+    indices.clear(size.to_u64 * width)
+  end
+
+  # Returns the entry index, or -1 for an empty bucket.
+  @[AlwaysInline]
+  def self.get_index(indices : UInt8*, width : Int8, index : Int32) : Int32
+    value = case width
+            when 1
+              indices[index].to_i32!
+            when 2
+              indices.as(UInt16*)[index].to_i32!
+            else
+              indices.as(UInt32*)[index].to_i32!
+            end
+    value - 1
+  end
+
+  @[AlwaysInline]
+  def self.set_index(indices : UInt8*, width : Int8, index : Int32, value : Int32) : Nil
+    value += 1
+    case width
+    when 1
+      indices[index] = value.to_u8!
+    when 2
+      indices.as(UInt16*)[index] = value.to_u16!
+    else
+      indices.as(UInt32*)[index] = value.to_u32!
+    end
+  end
+end

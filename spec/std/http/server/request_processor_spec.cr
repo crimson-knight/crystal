@@ -14,12 +14,12 @@ private class IOWithAddresses < IO
   def initialize(@io : IO)
   end
 
-  def read(slice : Bytes) : Int32
-    @io.read(slice)
+  def read(bytes : Bytes) : Int32
+    @io.read(bytes)
   end
 
-  def write(slice : Bytes) : Nil
-    @io.write(slice)
+  def write(bytes : Bytes) : Nil
+    @io.write(bytes)
   end
 
   def close : Nil

@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Crystal::DWARF
   module Line
     # The state machine registers used to decompress the line number
@@ -49,7 +47,7 @@ module Crystal::DWARF
       # Identifies the block to which the instruction belongs.
       property discriminator : UInt32 = 0
 
-      def initialize(@is_stmt : Bool)
+      def initialize(@is_stmt)
       end
 
       def reset : Nil

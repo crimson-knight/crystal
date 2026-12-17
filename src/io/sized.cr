@@ -1,8 +1,3 @@
-# crystal: strict
-require "strict"
-# The bootstrap compiler loads IO through String before the prelude loads annotations.
-require "annotations"
-
 # An `IO` that wraps another `IO`, setting a limit for the number of bytes that can be read.
 #
 # ```
@@ -24,13 +19,12 @@ class IO::Sized < IO
   # Creates a new `IO::Sized` which wraps *io*, and can read a maximum of
   # *read_size* bytes. If *sync_close* is set, calling `#close` calls
   # `#close` on the underlying `IO`.
-  def initialize(@io : IO, read_size : Int, @sync_close : Bool = false)
+  def initialize(@io : IO, read_size : Int, @sync_close = false)
     raise ArgumentError.new "Negative read_size" if read_size < 0
     @closed = false
     @read_remaining = read_size.to_u64
   end
 
-  @[Override]
   def read(slice : Bytes) : Int32
     check_open
 
@@ -40,7 +34,6 @@ class IO::Sized < IO
     bytes_read
   end
 
-  @[Override]
   def read_byte : UInt8?
     check_open
 
@@ -53,7 +46,6 @@ class IO::Sized < IO
     end
   end
 
-  @[Override]
   def peek : Bytes?
     check_open
 
@@ -69,13 +61,8 @@ class IO::Sized < IO
     peek
   end
 
-  # Skips *bytes_count* bytes and reduces `#read_remaining` by that amount.
-  # Raises `ArgumentError` for a negative count and `IO::EOFError` if the count
-  # exceeds the remaining limit or the underlying IO ends early.
-  @[Override]
-  def skip(bytes_count : Int) : Nil
+  def skip(bytes_count) : Nil
     check_open
-    raise ArgumentError.new "Negative bytes_count" if bytes_count < 0
 
     if bytes_count <= @read_remaining
       @io.skip(bytes_count)
@@ -85,12 +72,10 @@ class IO::Sized < IO
     end
   end
 
-  @[Override]
   def write(slice : Bytes) : NoReturn
     raise IO::Error.new "Can't write to IO::Sized"
   end
 
-  @[Override]
   def close : Nil
     return if @closed
     @closed = true

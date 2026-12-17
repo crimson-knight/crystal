@@ -1,4 +1,3 @@
-# crystal: strict
 require "./handler"
 require "log"
 

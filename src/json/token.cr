@@ -1,5 +1,3 @@
-# crystal: strict
-
 class JSON::Token
   enum Kind
     Null
@@ -44,7 +42,7 @@ class JSON::Token
     @line_number
   end
 
-  def line_number=(line_number : Int) : Int64
+  def line_number=(line_number)
     @line_number = line_number.to_i64
   end
 
@@ -53,11 +51,11 @@ class JSON::Token
   end
 
   @[Experimental]
-  def column_number_i64 : Int64
+  def column_number_i64
     @column_number
   end
 
-  def column_number=(column_number : Int) : Int64
+  def column_number=(column_number)
     @column_number = column_number.to_i64
   end
 
@@ -71,7 +69,6 @@ class JSON::Token
     @raw_value = ""
   end
 
-  @[Override]
   def to_s(io : IO) : Nil
     case @kind
     when .null?

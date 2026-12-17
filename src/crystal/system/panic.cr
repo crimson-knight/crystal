@@ -1,5 +1,3 @@
-# crystal: strict
-
 module Crystal::System
   # Prints a system error message on the standard error then exits with an error
   # status.

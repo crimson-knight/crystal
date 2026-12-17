@@ -1,5 +1,3 @@
-# crystal: strict
-
 require "./digest"
 require "./block_hash_compatibility"
 require "crystal/vendor/beryl/crypto/compatibility/message_digest_5"

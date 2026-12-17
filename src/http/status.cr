@@ -1,5 +1,3 @@
-# crystal: strict
-
 # An enum that provides additional support around HTTP status codes.
 #
 # Based on [Hypertext Transfer Protocol (HTTP) Status Code Registry](https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml)
@@ -83,7 +81,6 @@ enum HTTP::Status
   # HTTP::Status.new(123)  # => 123
   # HTTP::Status.new(1000) # raises ArgumentError
   # ```
-  @[Override]
   def self.new(status_code : Int32) : self
     raise ArgumentError.new("Invalid HTTP status code: #{status_code}") unless 100 <= status_code <= 999
     previous_def(status_code)

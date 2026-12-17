@@ -1,5 +1,3 @@
-# crystal: strict
-
 {% skip_file unless flag?(:bsd) || flag?(:darwin) %}
 
 require "c/stdlib"
