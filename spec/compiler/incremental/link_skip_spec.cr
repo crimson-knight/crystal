@@ -364,28 +364,64 @@ describe "Compiler with --incremental: skipping the linker" do
           args = ["build", second, "--prelude=empty", "--no-debug", mode, "--threads", "2", "-o", link]
           args << "--no-object-stage-handoff" if mode == "--incremental"
           errors = IO::Memory.new
+          entered = File.join(directory, "linking")
+          release = File.join(directory, "publish")
+          linker = File.join(directory, "second-cc")
+          File.write(linker, <<-SH)
+            #!/bin/sh
+            touch #{Process.quote_posix(entered)} || exit 1
+            tries=600
+            until [ -f #{Process.quote_posix(release)} ]; do
+              if [ "$tries" -eq 0 ]; then
+                echo 'timed out waiting for publication' >&2
+                exit 1
+              fi
+              sleep 0.1
+              tries=$((tries - 1))
+            done
+            exec cc "$@"
+            SH
+          File.chmod(linker, 0o755_u16)
 
           writer = Crystal::LinkRecord.with_output_lock(output) do
             File.open(real) do |parent|
               expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
             end
-            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache}, error: errors)
+            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache, "CC" => linker}, error: errors)
             begin
               deadline = Time.instant + 60.seconds
               until writer_holds_stripe?(stripe) || process.terminated? || Time.instant > deadline
                 sleep 10.milliseconds
               end
               writer_holds_stripe?(stripe).should be_true, errors.to_s
+              File.exists?(entered).should be_false
               digest_of(output).should eq(original)
               Process.capture(output).should eq("111\n")
               process
             rescue ex
+              File.write(release, "")
               process.terminate(graceful: false) unless process.terminated?
               process.wait
               raise ex
             end
           end
-          writer.wait.exit_code.should eq(0), errors.to_s
+          # The first lock is gone. Only the second writer can now keep
+          # this probe out while its linker waits to publish.
+          begin
+            deadline = Time.instant + 60.seconds
+            until File.exists?(entered) || writer.terminated? || Time.instant > deadline
+              sleep 10.milliseconds
+            end
+            File.exists?(entered).should be_true, errors.to_s
+            File.open(real) do |parent|
+              expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
+            end
+            digest_of(output).should eq(original)
+          ensure
+            File.write(release, "")
+            status = writer.wait
+          end
+          status.exit_code.should eq(0), errors.to_s
           File.symlink?(link).should be_true
           Process.capture(output).should eq("222\n")
           File.open(real) { |parent| parent.flock_exclusive(blocking: false) }
