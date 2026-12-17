@@ -843,11 +843,7 @@ module Crystal
 
     private def build_with_cache(source : Source | Array(Source), output_filename : String) : Nil
       source = [source] unless source.is_a?(Array)
-      outcome = if !@codegen_worker_executable && drops_front_end_after_ir_generation?(keep_result: false)
-                  isolated_front_end(source, output_filename)
-                else
-                  prepare_front_end_for_build(source, output_filename)
-                end
+      outcome = prepare_front_end_for_build(source, output_filename)
       if outcome.front_end_released?
         # An embedded build has no worker process to take over the heap.
         # Collect here, before the linker and partition dispatch frames can
@@ -859,23 +855,6 @@ module Crystal
         end
       end
       finish_compilation(outcome, source, output_filename)
-    end
-
-    # An embedded build cannot exec away the front end. Run it on a stack
-    # that leaves the collector's root set before the object stage starts.
-    private def isolated_front_end(source : Array(Source), output_filename : String) : FrontEndOutcome
-      completed = Channel(FrontEndOutcome | Exception).new(1)
-      worker = spawn do
-        completed.send(prepare_front_end_for_build(source, output_filename))
-      rescue ex : Exception
-        completed.send(ex)
-      end
-      outcome = completed.receive
-      until worker.dead?
-        Fiber.yield
-      end
-      raise outcome if outcome.is_a?(Exception)
-      outcome
     end
 
     # Zeroes 16 KiB of dead stack frames left below this frame by

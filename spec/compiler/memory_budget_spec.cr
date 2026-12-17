@@ -1118,26 +1118,23 @@ describe Crystal::Compiler::CompilationUnit do
     end
 
     context "just past the boundary of a removable spill file" do
-      {% unless flag?(:without_mt) %}
-        it "returns the sole permit and propagates the deletion error after both workers finish" do
-          with_partition_waves do |unit, mod, directory|
-            unit.spec_finishes.should be_empty
-            error = expect_raises(File::Error, ".spill.bc") do
-              unit.run_one_permit_waves(mod, deletion_failure: true)
-            end
-            error.message.to_s.should contain("Error deleting file")
+      it "propagates the deletion error and returns the sole permit to any waiting worker" do
+        with_partition_waves do |unit, mod, directory|
+          unit.spec_finishes.should be_empty
+          error = expect_raises(File::Error, ".spill.bc") do
+            unit.run_one_permit_waves(mod, deletion_failure: true)
+          end
+          error.message.to_s.should contain("Error deleting file")
+          {% if flag?(:without_mt) %}
+            unit.spec_finishes.should eq([0])
+            Dir.glob(File.join(directory, "*.spill.bc")).size.should eq(1)
+          {% else %}
             unit.spec_finishes.sort.should eq([0, 1])
-            unit.spec_events.last.should eq(:dispose_inputs)
             Dir.glob(File.join(directory, "*.spill.bc")).size.should eq(2)
-          end
+          {% end %}
+          unit.spec_events.last.should eq(:dispose_inputs)
         end
-      {% else %}
-        it "propagates the first serial deletion error" do
-          with_partition_waves do |unit, mod, _|
-            expect_raises(File::Error, ".spill.bc") { unit.run_one_permit_waves(mod, deletion_failure: true) }
-          end
-        end
-      {% end %}
+      end
     end
   end
 end
