@@ -765,6 +765,38 @@ describe "#build" do
     end
   end
 
+  context "just past the boundary with a directory replacing the reservation" do
+    it "refuses the directory replacement and preserves its contents" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("directory_replacement") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          path = reservation.path
+          reservation.owns?(path).should be_true
+          File.delete(path)
+          Dir.mkdir_p(path)
+          sentinel = File.join(path, "keep")
+          File.write(sentinel, "other writer")
+          reservation.owns?(path).should be_false
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.lost?.should be_true
+          reservation.@placeholder.closed?.should be_true
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+          File.read(sentinel).should eq("other writer")
+          output = File.join(directory, "public")
+          compiler.build(sources, output)
+          Process.capture(output).should eq("111\n")
+        end
+      end
+    end
+  end
+
   context "just past the boundary with a byte in the placeholder" do
     it "preserves the replacement and clears ownership after failure" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
