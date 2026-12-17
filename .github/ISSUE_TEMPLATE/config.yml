@@ -1,8 +1,14 @@
+# Every issue starts from a form, so it arrives in the shape someone with no
+# history in the project can pick up (.github/CONTRIBUTING.md, "How work is
+# stated"). Security reports never go to a public issue.
 blank_issues_enabled: false
 contact_links:
-  - name: "\U00002753 Crystal Community Forum"
-    url: https://forum.crystal-lang.org/c/help-support
-    about: Questions about installing, using Crystal and any related issues.
-  - name: "\U0001F4AC Crystal Community Chat"
-    url: https://gitter.im/crystal-lang/crystal
-    about: "Get in touch with the community, ask for help and talk about Crystal. (IRC: #crystal-lang on libera.chat)"
+  - name: Report a security vulnerability
+    url: https://github.com/crimson-knight/crystal/security/advisories/new
+    about: Report it privately through GitHub private vulnerability reporting, as SECURITY.md describes. Never in a public issue.
+  - name: Read the compiler guides
+    url: https://github.com/crimson-knight/crystal/blob/incremental-compilation/README.md
+    about: The README links the incremental-compilation, WebAssembly and upstream-separation guides.
+  - name: Need this work done for your business?
+    url: https://agentc.consulting
+    about: AgentC Consulting builds and maintains this project. Email agent_c@agentc.consulting.
