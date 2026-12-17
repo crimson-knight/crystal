@@ -22,6 +22,14 @@ private def macos_straight_through_compiler : Crystal::Compiler
   compiler
 end
 
+# Exercise the direct linker's completion step without requiring a second
+# platform's linker. The initial companion comes from a native build.
+class CompanionRelinkCompiler < Crystal::Compiler
+  def finish_link(output : String, *, linked : Bool) : Nil
+    update_dwarf_companion(output, linked: linked)
+  end
+end
+
 describe "Compiler" do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -296,6 +304,26 @@ describe "Compiler" do
 
   {% if flag?(:darwin) %}
     describe "#update_dwarf_companion" do
+      it "removes the previous companion when a non-macOS target replaces the executable" do
+        with_tempfile("retarget", "retarget.dwarf") do |path, dwarf|
+          source_path = "spec/compiler-cli/fixtures/empty-hello-world.cr"
+          compiler = CompanionRelinkCompiler.new
+          compiler.prelude = "empty"
+          compiler.dsymutil = true
+          compiler.build(Crystal::Compiler::Source.new(source_path, File.read(source_path)), path)
+          File.exists?(dwarf).should be_true
+          previous = File.read(dwarf)
+
+          compiler.codegen_target = Crystal::Codegen::Target.new("wasm32-unknown-wasi")
+          compiler.writes_dwarf_companion?.should be_false
+          compiler.finish_link(path, linked: false)
+          File.read(dwarf).should eq(previous)
+
+          compiler.finish_link(path, linked: true)
+          File.exists?(dwarf).should be_false
+        end
+      end
+
       it "skips the .dwarf file by default in a release build and writes it with --dsymutil" do
         with_tempfile("compiler_spec_dsymutil_release", "compiler_spec_dsymutil_release.dwarf") do |path, dwarf_path|
           Crystal::Command.run ["build", "--release"].concat(program_flags_options).concat([compiler_datapath("compiler_sample"), "-o", path])

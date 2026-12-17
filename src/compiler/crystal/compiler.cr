@@ -661,9 +661,10 @@ module Crystal
     # object files in a throwaway directory that is deleted once the
     # executable is linked (see `CacheDir#with_throwaway_directory`), so the
     # cache directory is left as it was. It still splits a release build into
-    # partitions and keeps the thread limit, and it builds the same objects
-    # and executable as a clean build. Meant for CI, where nothing builds the
-    # program again. Mutually exclusive with `--incremental`. (`run`, `spec`
+    # partitions and keeps the thread limit. Source flags and program behavior
+    # match a clean build. On macOS, disposable objects may omit DWARF and
+    # the executable's debug map (see `#effective_debug`). Meant for CI.
+    # Mutually exclusive with `--incremental`. (`run`, `spec`
     # and `eval` still write the executable they run into the cache directory,
     # and delete it after running it.)
     property? straight_through = false
@@ -1554,7 +1555,6 @@ module Crystal
     # `#writes_dwarf_companion?` is true. A build that reused the executable
     # keeps its companion, or writes the missing one when asked for.
     private def update_dwarf_companion(output_filename : String, *, linked : Bool) : Nil
-      return unless @codegen_target.macos?
       dwarf_filename = "#{output_filename}.dwarf"
       File.delete?(dwarf_filename) if linked
       return unless writes_dwarf_companion?
