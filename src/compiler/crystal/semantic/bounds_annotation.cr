@@ -1,3 +1,5 @@
+require "./bounds_annotation/constant_value"
+
 module Crystal
   class Program
     # Declarations to check after the top-level pass has resolved aliases.
@@ -18,7 +20,22 @@ module Crystal
     getter maximum : Edge?
     getter list_of_values : Array(Scalar)?
     getter element_type : Type?
+    # The constant named at each end, as written (`MAX_PORT`, `UInt16::MAX`).
+    getter minimum_name : String?
+    getter maximum_name : String?
+    # The declared end of an exclusive range that ends in a named constant;
+    # `maximum` holds the last value inside it.
+    getter excluded_maximum : Edge?
+    # The constant each allowed value names, or nil for a literal.
+    getter list_of_value_names : Array(String?)?
+    # The class the method raises for a refused value; nil means ArgumentError.
+    getter exception_class : Type?
+    # The rejection message as written, `%{value}` included.
     getter rejection_message : String
+    # The message split at each `%{value}`, with `%%` read as `%`.
+    getter list_of_message_parts : Array(String)
+    # Whether the declaration names an exception class or a message.
+    getter? declares_rejection : Bool = false
 
     # Resolves all constraints on a method. Raises TypeException for
     # duplicate, untyped, unknown or incompatible fields.
@@ -40,26 +57,23 @@ module Crystal
                           argument.restriction
                         end
           pair.raise "@[Bounds] requires an explicit type for '#{key}'" unless restriction
-          type = method.owner.instance_type.lookup_type(restriction, allow_typeof: false)
-          by_field[key] = new(key, type.remove_alias, pair.value)
+          scope = method.owner.instance_type
+          type = scope.lookup_type(restriction, allow_typeof: false)
+          by_field[key] = new(key, type.remove_alias, pair.value, scope)
         end
       end
       by_field
     end
 
-    # Validates a literal rule and normalizes exclusive ends to inclusive ones.
-    def initialize(@field : String, type : Type, rule : ASTNode)
+    # Validates a rule and normalizes exclusive ends to inclusive ones.
+    # Constants and exception classes are looked up from *scope*, the type
+    # that owns the method.
+    def initialize(@field : String, type : Type, rule : ASTNode, scope : Type)
       @rejection_message = "Invalid #{@field}"
-      if rule.is_a?(TupleLiteral)
-        rule.raise "a rejection message only applies to parameters" if @field == "returns"
-        parts = rule.elements
-        message = parts.last?
-        unless parts.size == 2 && (parts.first.is_a?(RangeLiteral) || parts.first.is_a?(ArrayLiteral)) &&
-               message.is_a?(StringLiteral) && !message.value.blank?
-          rule.raise "expected a range or list and a nonempty rejection message for '#{@field}'"
-        end
-        @rejection_message = message.value
-        rule = parts.first
+      @list_of_message_parts = [@rejection_message]
+      contract = rule.as?(TupleLiteral)
+      if contract && @field == "returns"
+        contract.raise "an exception class or rejection message only applies to parameters"
       end
       @nullable = type.nilable?
       if type.is_a?(UnionType)
@@ -74,12 +88,16 @@ module Crystal
       if (array = @value_type.as?(GenericClassInstanceType)) && array.generic_type == type.program.array
         @element_type = array.type_vars.values.first.type.remove_alias.devirtualize
       end
+      rule = read_rejection(contract, scope) if contract
 
       case rule
       when RangeLiteral
-        first = endpoint(rule.from)
-        last = endpoint(rule.to)
+        first = endpoint(rule.from, scope)
+        last = endpoint(rule.to, scope)
+        @minimum_name = name_of(rule.from)
+        @maximum_name = name_of(rule.to)
         if rule.exclusive?
+          @excluded_maximum = last if @maximum_name
           if last.is_a?(IntegerEdge)
             rule.raise "empty range for '#{@field}'" if last <= first
             last = BoundsAnnotation.previous_integer(last)
@@ -94,9 +112,10 @@ module Crystal
         if rule.elements.empty? || rule.of || rule.name || @element_type
           rule.raise "@[Bounds] expects a nonempty list of scalar literals for '#{@field}'"
         end
-        values = rule.elements.map { |element| scalar(element) }
+        values = rule.elements.map { |element| scalar(element, scope) }
         rule.raise "duplicate allowed value for '#{@field}'" unless values.uniq.size == values.size
         @list_of_values = values
+        @list_of_value_names = rule.elements.map { |element| name_of(element) }
       when SymbolLiteral
         expected = @nullable ? "nilable" : "non_nil"
         rule.raise "'#{@field}' is :#{expected} according to its type" unless rule.value == expected
@@ -150,7 +169,8 @@ module Crystal
       @value_type == @value_type.program.float32 ? value.to_f32.next_float.to_f64 : value.next_float
     end
 
-    private def endpoint(node : ASTNode) : Edge
+    private def endpoint(node : ASTNode, scope : Type) : Edge
+      return named_endpoint(node, scope) if node.is_a?(Path)
       if length? || integer?
         unless node.is_a?(NumberLiteral) && (node.kind.signed_int? || node.kind.unsigned_int?)
           node.raise "expected an integer for '#{@field}'"
@@ -170,13 +190,116 @@ module Crystal
       end
     end
 
-    private def scalar(node : ASTNode) : Scalar
+    # Converts the number a constant holds to the field's terms, checking it
+    # against the field's domain like a literal.
+    private def named_endpoint(path : Path, scope : Type) : Edge
+      if length? || integer?
+        value = ConstantValue.new(@field).evaluate(path, scope)
+        unless value.is_a?(Int::Primitive)
+          path.raise "constant #{path} is a #{value.class}; expected an integer for '#{@field}'"
+        end
+        # Only UInt128 holds values above Int128::MAX.
+        number = value.is_a?(UInt128) && value > Int128::MAX ? value : value.to_i128
+        low, high = integer_limits
+        unless low <= number <= high
+          path.raise "limit #{path} = #{number} for '#{@field}' is outside #{low}..#{high}"
+        end
+        number
+      elsif @value_type.is_a?(FloatType)
+        value = ConstantValue.new(@field).evaluate(path, scope).to_f64
+        value = value.to_f32!.to_f64 if @value_type == @value_type.program.float32
+        path.raise "expected a finite limit for '#{@field}'" unless value.finite?
+        value
+      else
+        path.raise "expected a numeric range or length for '#{@field}' (#{@value_type})"
+      end
+    end
+
+    private def name_of(node : ASTNode) : String?
+      node.to_s if node.is_a?(Path)
+    end
+
+    # Reads `{limit, "message"}`, `{limit, ExceptionClass}` or
+    # `{limit, ExceptionClass, "message"}` and returns the limit.
+    private def read_rejection(contract : TupleLiteral, scope : Type) : ASTNode
+      parts = contract.elements
+      limit = parts.first
+      second = parts[1]?
+      class_name = second if parts.size == 3 || second.is_a?(Path)
+      message = parts.size == 3 ? parts[2] : (second unless class_name)
+      unless parts.size.in?(2, 3) && (limit.is_a?(RangeLiteral) || limit.is_a?(ArrayLiteral)) &&
+             (class_name.nil? || class_name.is_a?(Path)) &&
+             (message.nil? || (message.is_a?(StringLiteral) && !message.value.blank?))
+        contract.raise %(expected {limit, "message"}, {limit, ExceptionClass} or {limit, ExceptionClass, "message"} for '#{@field}')
+      end
+      @exception_class = exception_class(class_name, scope) if class_name.is_a?(Path)
+      if message.is_a?(StringLiteral)
+        @rejection_message = message.value
+        @list_of_message_parts = message_parts(message)
+      end
+      @declares_rejection = true
+      limit
+    end
+
+    # Resolves *path* to Exception or a non-generic subclass of it.
+    private def exception_class(path : Path, scope : Type) : Type
+      target = scope.lookup_path(path)
+      case target
+      when Const
+        path.raise "expected an Exception class for '#{@field}', got constant #{path}"
+      when Type
+        type = target.remove_alias
+        exception = type.program.exception
+        descends = type == exception || type.ancestors.includes?(exception)
+        return type if descends && type.is_a?(NonGenericClassType)
+        # A generic class (Box(T)) or one instance of it (Box(Int32)).
+        path.raise "expected a non-generic Exception class for '#{@field}', got #{type}" if descends
+        path.raise "expected an Exception class for '#{@field}', got #{type}"
+      when Nil
+        path.raise "undefined constant #{path} for '#{@field}'"
+      else
+        path.raise "expected an Exception class for '#{@field}', got #{target}"
+      end
+    end
+
+    # Splits *message* at each `%{value}` and reads `%%` as `%`, following
+    # `String#%` named substitution with the single name `value`.
+    private def message_parts(message : StringLiteral) : Array(String)
+      text = message.value
+      list_of_parts = [] of String
+      part = String::Builder.new
+      position = 0
+      while percent = text.byte_index('%', position)
+        part << text.byte_slice(position, percent - position)
+        after = percent + 1
+        # Assigned on every pass: a trailing % has no following character.
+        following = after < text.bytesize ? Char::Reader.new(text, pos: after).current_char : nil
+        if following == '%'
+          part << '%'
+          position = after + 1
+        elsif following == '{' && (close = text.byte_index('}', after))
+          name = text.byte_slice(after + 1, close - after - 1)
+          unless name == "value"
+            message.raise "unknown placeholder %{#{name}} in the rejection message for '#{@field}'; the only placeholder is %{value}"
+          end
+          list_of_parts << part.to_s
+          part = String::Builder.new
+          position = close + 1
+        else
+          message.raise "unsupported % sequence '%#{following}' in the rejection message for '#{@field}'; write %% for a percent sign"
+        end
+      end
+      part << text.byte_slice(position)
+      list_of_parts << part.to_s
+    end
+
+    private def scalar(node : ASTNode, scope : Type) : Scalar
       if node.is_a?(StringLiteral) && @value_type == @value_type.program.string
         node.value
       elsif node.is_a?(BoolLiteral) && @value_type.bool_type?
         node.value
       elsif integer? || @value_type.is_a?(FloatType)
-        endpoint(node)
+        endpoint(node, scope)
       else
         node.raise "expected a #{@value_type} literal for '#{@field}'"
       end

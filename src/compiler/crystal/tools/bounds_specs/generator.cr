@@ -95,11 +95,9 @@ module Crystal::BoundsSpecs
           call = invocation(method, baseline, arg, value)
           write_accepted(io, "accepts #{arg.name} = #{value}", call, result)
         end
+        exception = exception_path(bound)
         samples.refused.each do |value|
-          call = invocation(method, baseline, arg, value)
-          io.puts "  it #{"refuses #{arg.name} = #{value}".inspect} do"
-          io.puts "    expect_raises(ArgumentError) { #{call} }.message.should eq(#{bound.rejection_message.inspect})"
-          io.puts "  end"
+          write_refusal(io, method, baseline, arg, value, bound, exception)
         end
         wrong = bound.value_type.bool_type? ? %("wrong") : "false"
         write_probe(io, "the wrong type for #{arg.name}", invocation(method, baseline, arg, wrong))
@@ -114,6 +112,42 @@ module Crystal::BoundsSpecs
         end
       end
       io.puts "end"
+    end
+
+    # Expects *exception* with the field's message. A message that shows the
+    # refused value binds it to a local, so the expected text renders it as
+    # `#{value}` in the method does.
+    private def write_refusal(io : IO, method : Def, baseline : Hash(String, String), arg : Arg, value : String,
+                              bound : BoundsAnnotation, exception : String) : Nil
+      io.puts "  it #{"refuses #{arg.name} = #{value}".inspect} do"
+      list_of_parts = bound.list_of_message_parts
+      if list_of_parts.size > 1
+        io.puts "    refused = #{value}"
+        call = invocation(method, baseline, arg, "refused")
+        expected = %("#{list_of_parts.join("\#{refused}") { |part| part.inspect[1...-1] }}")
+      else
+        call = invocation(method, baseline, arg, value)
+        expected = list_of_parts.first.inspect
+      end
+      io.puts "    expect_raises(#{exception}) { #{call} }.message.should eq(#{expected})"
+      io.puts "  end"
+    end
+
+    # Names the exception class from the top level, so the spec file finds
+    # it. Raises Error for a class the spec file cannot see.
+    private def exception_path(bound : BoundsAnnotation) : String
+      type = bound.exception_class
+      return "::ArgumentError" unless type
+      owner = type
+      until owner.is_a?(Program)
+        namespace = owner.namespace
+        if owner.private?
+          place = namespace.is_a?(FileModule) ? "its file" : namespace.to_s
+          raise Error.new("exception class #{type} for '#{bound.field}' is private to #{place}")
+        end
+        owner = namespace
+      end
+      "::#{type}"
     end
 
     private def invocation(method : Def, baseline : Hash(String, String), changed : Arg? = nil, value : String? = nil) : String

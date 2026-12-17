@@ -354,18 +354,40 @@ class Crystal::Doc::Method
     descriptions = {} of String => String
     BoundsAnnotation.from(@def, program).each do |field, bound|
       descriptions[field] = String.build do |io|
-        if minimum = bound.minimum
-          io << minimum << ".." << bound.maximum
+        if (minimum = bound.minimum) && (maximum = bound.maximum)
+          append_limit(io, bound.minimum_name, minimum)
+          if excluded = bound.excluded_maximum
+            io << "..."
+            append_limit(io, bound.maximum_name, excluded)
+          else
+            io << ".."
+            append_limit(io, bound.maximum_name, maximum)
+          end
           io << (bound.element_type ? " items" : " characters") if bound.length?
         elsif values = bound.list_of_values
-          io << "one of " << values.join(", ", &.inspect)
+          names = bound.list_of_value_names || [] of String?
+          io << "one of "
+          values.each_with_index do |value, index|
+            io << ", " if index > 0
+            append_limit(io, names[index]?, value)
+          end
         else
           io << bound.value_type
         end
         io << (bound.nullable? ? " or nil" : " (non-nil)")
+        if bound.declares_rejection?
+          io << "; raises " << (bound.exception_class || "ArgumentError") << ": " << bound.rejection_message.inspect
+        end
       end
     end
     descriptions
+  end
+
+  # Shows a named limit as `NAME (value)`, and a literal as itself.
+  private def append_limit(io : IO, name : String?, value : BoundsAnnotation::Scalar) : Nil
+    io << name << " (" if name
+    value.inspect(io)
+    io << ')' if name
   end
 
   def to_json(builder : JSON::Builder)

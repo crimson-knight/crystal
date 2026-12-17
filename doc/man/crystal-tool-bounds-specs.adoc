@@ -38,14 +38,47 @@ Integer ranges and lists support every signed and unsigned width through
 128 bits. Abstract `Int` spans `Int128::MIN` through `UInt128::MAX`.
 String and Array counts span zero through 2,147,483,647.
 
+A range end or a listed number may name a constant instead of a literal,
+such as `1..MAX_PORT` or `0..UInt16::MAX`. The compiler looks the constant up
+the way the method body would: the method's namespace, enclosing namespaces
+and ancestors, then the top level, including private constants and constants
+declared later in the file. It computes the value at compile time with the
+program's own types and checks. A constant's value may use number literals,
+other constants, parentheses, unary `-` and `+`, integer `+`, `-`, `*`, `//`,
+`%`, `**`, `&`, `|`, `^`, `<<`, `>>`, `&+`, `&-` and `&*`, `/` (which gives a
+float), float `+`, `-`, `*` and `/`, and the checked conversions `to_i8`
+through `to_u128`, `to_i`, `to_u`, `to_f32`, `to_f64` and `to_f`. An overflow,
+a division by zero, any other expression, a constant that depends on itself
+and a float constant for an integer field are errors that name the constant.
+The generated specs, schemas and documentation use the computed numbers; the
+documentation also shows each name, as in
+`MIN_BUFFER_BYTESIZE (4096)..MAX_BUFFER_BYTESIZE (1048576)`.
+
 Methods enforce the limits at runtime. The generated specs call the method
 with each accepted edge, exercise each representable outside neighbor with
-`expect_raises(ArgumentError)`, and check constrained results. Each exception's
-message must equal `Invalid <parameter>` by default, such as `Invalid month`.
-To specify a different message, pair the range or list with a nonblank
-string literal. For example, `@[Bounds(month: {1..12, "Bad month"})]`
-expects exactly `Bad month` for both 0 and 13. Only input ranges and lists
-accept a message.
+`expect_raises(::ArgumentError)`, and check constrained results. Each
+exception's message must equal `Invalid <parameter>` by default, such as
+`Invalid month`. A parameter's rule takes one of four forms:
+
+[source,crystal]
+----
+@[Bounds(month: 1..12)]
+@[Bounds(month: {1..12, "Bad month"})]
+@[Bounds(port: {1..65_535, ConfigurationError})]
+@[Bounds(port: {1..65_535, ConfigurationError, "port must be between 1 and 65535, got %{value}"})]
+----
+
+The exception class is looked up like a constant and must be `Exception` or a
+non-generic subclass. The generated specs expect it by its full path, as in
+`expect_raises(::Amber::Exceptions::ConfigurationError)`, so a subclass also
+passes. A class private to its file or to another type cannot be named from
+the generated spec, so generation refuses it. The message must be a nonblank
+string literal. Inside it, `%{value}` stands for the refused value as
+`#{value}` renders it, and `%%` is a percent sign: write `%%{value}` for the
+literal text `%{value}` and `100%%` for `100%`. Any other `%` sequence is an
+error. For example, `{1..12, "Bad month %{value}"}` expects `Bad month 0` and
+`Bad month 13`. Only parameters accept an exception class or a message, and
+the OpenAPI output leaves both out.
 
 Wrong types,
 forbidden nil and missing required arguments are checked by compiling

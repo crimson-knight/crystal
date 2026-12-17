@@ -106,12 +106,47 @@ end
 # end
 # ```
 #
+# A range end or a listed number may also name a constant. The compiler
+# looks the constant up as the method body would (the method's namespace,
+# enclosing namespaces and ancestors, then the top level, private constants
+# included) and computes its value at compile time: number literals, other
+# constants, parentheses, unary `-` and `+`, integer `+ - * // % ** & | ^
+# << >> &+ &- &*`, `+ - * /` on floats (and `/` on integers, which gives a
+# float), and the checked conversions `to_i8` through `to_u128`, `to_i`,
+# `to_u`, `to_f32`, `to_f64` and `to_f`. The result is the number the program
+# computes, with the program's types: `Int32::MAX + 1` is an overflow error
+# and `UInt16::MAX.to_i32 + 1` is 65536.
+#
+# ```
+# class Pool
+#   MIN_BUFFER_BYTESIZE = 4_096_u32
+#   MAX_BUFFER_BYTESIZE = MIN_BUFFER_BYTESIZE * 256
+#
+#   @[Bounds(value: MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE)]
+#   def self.buffer_bytesize(value : UInt32) : UInt32
+#     value
+#   end
+# end
+# ```
+#
 # The compiler checks declarations. Methods enforce their own limits and
-# raise `ArgumentError` for invalid values. Generated tests expect the exact
-# message `Invalid <parameter>` by default. Pair a range or list with a
-# message to override it, as in `@[Bounds(month: {1..12, "Bad month"})]`.
-# `crystal tool bounds-specs` generates executable examples and OpenAPI
-# 3.1 schemas.
+# raise `ArgumentError` for invalid values, with the message
+# `Invalid <parameter>`. A parameter's rule can name another exception class
+# (`Exception` or a non-generic subclass), another message, or both:
+#
+# ```
+# @[Bounds(month: {1..12, "Bad month"})]
+# @[Bounds(port: {1..65_535, ConfigurationError})]
+# @[Bounds(port: {1..65_535, ConfigurationError, "port must be between 1 and 65535, got %{value}"})]
+# ```
+#
+# In a message, `%{value}` stands for the refused value as `#{value}`
+# renders it, and `%%` is a percent sign, so `%%{value}` is the literal text
+# `%{value}`. Any other `%` sequence is an error.
+#
+# `crystal tool bounds-specs` generates executable examples, which expect
+# that class (or a subclass) with that exact message at each refused value,
+# and OpenAPI 3.1 schemas.
 annotation Bounds
 end
 

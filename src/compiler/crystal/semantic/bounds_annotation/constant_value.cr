@@ -1,0 +1,178 @@
+module Crystal
+  struct BoundsAnnotation
+    # Computes the number a constant named in `@[Bounds]` holds, the way the
+    # program computes it.
+    #
+    # A constant's value is read from the constant's own namespace, so
+    # `Sizes::LARGE` with `LARGE = BASE * 2` finds `Sizes::BASE`. The
+    # arithmetic runs on the same primitive numbers the program uses, so it
+    # keeps Crystal's typing and checks: `Int32::MAX + 1` overflows and
+    # `UInt16::MAX.to_i32 + 1` is 65536. A value that is not built from
+    # number literals, other constants, parentheses, the operators below and
+    # checked conversions is refused, as is a constant that depends on itself.
+    struct ConstantValue
+      # The reason a constant has no compile-time number.
+      class Refusal < Exception
+      end
+
+      # The checked conversions a constant's value may call, by the kind of
+      # number they return.
+      CONVERSIONS = {
+        "to_i8" => NumberKind::I8, "to_i16" => NumberKind::I16, "to_i32" => NumberKind::I32,
+        "to_i64" => NumberKind::I64, "to_i128" => NumberKind::I128,
+        "to_u8" => NumberKind::U8, "to_u16" => NumberKind::U16, "to_u32" => NumberKind::U32,
+        "to_u64" => NumberKind::U64, "to_u128" => NumberKind::U128,
+        "to_f32" => NumberKind::F32, "to_f64" => NumberKind::F64,
+        "to_i" => NumberKind::I32, "to_u" => NumberKind::U32, "to_f" => NumberKind::F64,
+      }
+
+      # Takes the parameter name the error messages report.
+      def initialize(@field : String)
+        @list_of_open_constants = [] of Const
+      end
+
+      # Returns the number *path* names, looked up from *scope* the way a
+      # constant in the method body is. Raises `TypeException` at *path* when
+      # the path names no constant or the constant has no compile-time number.
+      def evaluate(path : Path, scope : Type) : Number::Primitive
+        target = scope.lookup_path(path)
+        case target
+        when Const
+          begin
+            value_of(target)
+          rescue refusal : Refusal
+            path.raise "cannot evaluate constant #{path} for '#{@field}': #{refusal.message}"
+          end
+        when Type
+          path.raise "expected a number or a constant for '#{@field}', got type #{target}"
+        when Nil
+          path.raise "undefined constant #{path} for '#{@field}'"
+        else
+          path.raise "expected a number or a constant for '#{@field}', got #{target}"
+        end
+      end
+
+      private def value_of(constant : Const) : Number::Primitive
+        if @list_of_open_constants.includes?(constant)
+          raise Refusal.new(constant == @list_of_open_constants.first ? "it depends on itself" : "#{constant} depends on itself")
+        end
+        if constant.namespace.is_a?(EnumType)
+          raise Refusal.new("#{constant} is an enum member, not a number")
+        end
+
+        @list_of_open_constants.push(constant)
+        begin
+          value = value_of(constant.value, constant.namespace)
+          if declared = constant.declared_type
+            value = declared_value(constant, declared, value)
+          end
+          value
+        ensure
+          @list_of_open_constants.pop
+        end
+      end
+
+      private def value_of(node : ASTNode, scope : Type) : Number::Primitive
+        case node
+        when NumberLiteral
+          node.kind.cast(node.value)
+        when Path
+          target = scope.lookup_path(node)
+          raise Refusal.new("undefined constant #{node}") unless target
+          raise not_a_number unless target.is_a?(Const)
+          value_of(target)
+        when Expressions
+          raise not_a_number unless node.expressions.size == 1
+          value_of(node.expressions.first, scope)
+        when Call
+          call_value(node, scope)
+        else
+          raise not_a_number
+        end
+      end
+
+      private def call_value(call : Call, scope : Type) : Number::Primitive
+        receiver = call.obj
+        unless receiver && !call.named_args && !call.block && !call.block_arg
+          raise not_a_number
+        end
+        operand = value_of(receiver, scope)
+        result = case call.args.size
+                 when 0 then unary(call.name, operand)
+                 when 1 then binary(call.name, operand, value_of(call.args.first, scope))
+                 end
+        result || raise not_a_number
+      rescue error : OverflowError | DivisionByZeroError | ArgumentError
+        raise Refusal.new(error.message)
+      end
+
+      private def unary(name : String, operand : Number::Primitive) : Number::Primitive?
+        if kind = CONVERSIONS[name]?
+          return kind.cast(operand)
+        end
+        case name
+        when "+" then operand
+        when "-"
+          # Unsigned integers have no unary minus.
+          -operand if operand.is_a?(Int::Signed) || operand.is_a?(Float::Primitive)
+        end
+      end
+
+      private def binary(name : String, left : Number::Primitive, right : Number::Primitive) : Number::Primitive?
+        if left.is_a?(Int::Primitive) && right.is_a?(Int::Primitive)
+          case name
+          when "+"  then left + right
+          when "-"  then left - right
+          when "*"  then left * right
+          when "/"  then left / right
+          when "//" then left // right
+          when "%"  then left % right
+          when "**" then left ** right
+          when "&+" then left &+ right
+          when "&-" then left &- right
+          when "&*" then left &* right
+          when "&"  then left & right
+          when "|"  then left | right
+          when "^"  then left ^ right
+          when "<<" then left << right
+          when ">>" then left >> right
+          end
+        else
+          case name
+          when "+" then left + right
+          when "-" then left - right
+          when "*" then left * right
+          when "/" then left / right
+          end
+        end
+      end
+
+      # Applies `NAME : T = value`: a number literal takes the declared type
+      # when it fits, as the program autocasts it; any other value must
+      # already have that type.
+      private def declared_value(constant : Const, declared : ASTNode, value : Number::Primitive) : Number::Primitive
+        program = constant.program
+        type = constant.namespace.lookup_type?(declared)
+        actual = program.type_from_literal_kind(NumberKind.from_number(value))
+        return value if type && actual.implements?(type)
+
+        literal = constant.value
+        if literal.is_a?(NumberLiteral) && (type.is_a?(IntegerType) || type.is_a?(FloatType))
+          # Integer literals autocast to any number type they fit, float
+          # literals only to the other float type.
+          unless type.is_a?(IntegerType) && literal.kind.float?
+            begin
+              return type.kind.cast(literal.value)
+            rescue ArgumentError | OverflowError
+            end
+          end
+        end
+        raise Refusal.new("its value does not match its declared type #{declared}")
+      end
+
+      private def not_a_number : Refusal
+        Refusal.new("its value is not a constant number expression")
+      end
+    end
+  end
+end
