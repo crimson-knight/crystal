@@ -29,9 +29,9 @@ end
 ----
 
 Each key names a typed parameter by its internal name. The reserved key `returns` constrains the
-explicit result type. A literal range constrains numbers, the character count
+explicit result type. A range constrains numbers, the character count
 of a String, or the item count of an Array. For example, `1...4` accepts
-lengths 1, 2 and 3. A nonempty array of scalar literals such as
+lengths 1, 2 and 3. A nonempty array of scalar values such as
 `["copy", "move"]` lists the allowed values. A nilable type also allows nil.
 Use `:nilable` or `:non_nil` to assert nilability alone.
 Integer ranges and lists support every signed and unsigned width through
@@ -56,7 +56,8 @@ documentation also shows each name, as in
 
 Methods enforce the limits at runtime. The generated specs call the method
 with each accepted edge, exercise each representable outside neighbor with
-`expect_raises(::ArgumentError)`, and check constrained results. Each
+`expect_raises(::ArgumentError)` unless the rule names another exception class,
+and check constrained results. Each
 exception's message must equal `Invalid <parameter>` by default, such as
 `Invalid month`. A parameter's rule takes one of four forms:
 

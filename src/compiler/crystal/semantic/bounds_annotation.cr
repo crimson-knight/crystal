@@ -29,7 +29,7 @@ module Crystal
     # The constant each allowed value names, or nil for a literal.
     getter list_of_value_names : Array(String?)?
     # The class the method raises for a refused value; nil means ArgumentError.
-    getter exception_class : Type?
+    getter exception_class : NonGenericClassType?
     # The rejection message as written, `%{value}` included.
     getter rejection_message : String
     # The message split at each `%{value}`, with `%%` read as `%`.
@@ -242,7 +242,7 @@ module Crystal
     end
 
     # Resolves *path* to Exception or a non-generic subclass of it.
-    private def exception_class(path : Path, scope : Type) : Type
+    private def exception_class(path : Path, scope : Type) : NonGenericClassType
       target = scope.lookup_path(path)
       case target
       when Const
