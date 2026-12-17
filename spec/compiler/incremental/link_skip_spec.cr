@@ -127,6 +127,22 @@ private def touch_later(filename : String) : Nil
   File.touch(filename, Time.utc + 5.seconds)
 end
 
+{% if flag?(:unix) %}
+  # The writer takes its own cache stripe before waiting for the physical
+  # directory. Observing the held stripe rules out a slow compiler startup.
+  private def writer_holds_stripe?(stripe : String) : Bool
+    return false unless File.exists?(stripe)
+
+    File.open(stripe) do |file|
+      begin
+        file.flock_shared(blocking: false) { false }
+      rescue IO::Error
+        true
+      end
+    end
+  end
+{% end %}
+
 describe "Compiler with --incremental: skipping the linker" do
   it "keeps the executable when nothing changed, and when a touched file changes no object" do
     with_tempfile("link_skip_unchanged") do |directory|
@@ -327,6 +343,56 @@ describe "Compiler with --incremental: skipping the linker" do
       Process.capture(executable).should eq("222\n")
     end
   end
+
+  {% if flag?(:unix) %}
+    {"--incremental", "--no-cache"}.each do |mode|
+      it "excludes a #{mode} writer through a symlink from another cache" do
+        with_tempfile("link_skip_alias_#{mode}") do |directory|
+          real = File.join(directory, "real")
+          _, first = write_program(real)
+          _, second = write_program(File.join(directory, "second"), HELPER_SOURCE.sub("110", "221"))
+          # A public -o may look exactly like an exclusive reservation.
+          output = File.join(real, "crystal-run-spec-pid#{Process.pid}-abcd1234.tmp")
+          build_incrementally(first, output)
+          Process.capture(output).should eq("111\n")
+          original = digest_of(output)
+          link = File.join(directory, "alias")
+          File.symlink(output, link)
+          cache = File.join(directory, "other-cache")
+          stripe = File.join(cache, File.basename(Crystal::LinkRecord.output_lock_filename(File.realpath(output))))
+          compiler = ENV.fetch("CRYSTAL_SPEC_COMPILER_BIN") { File.expand_path(".build/crystal") }
+          args = ["build", second, "--prelude=empty", "--no-debug", mode, "--threads", "2", "-o", link]
+          args << "--no-object-stage-handoff" if mode == "--incremental"
+          errors = IO::Memory.new
+
+          writer = Crystal::LinkRecord.with_output_lock(output) do
+            File.open(real) do |parent|
+              expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
+            end
+            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache}, error: errors)
+            begin
+              deadline = Time.instant + 60.seconds
+              until writer_holds_stripe?(stripe) || process.terminated? || Time.instant > deadline
+                sleep 10.milliseconds
+              end
+              writer_holds_stripe?(stripe).should be_true, errors.to_s
+              digest_of(output).should eq(original)
+              Process.capture(output).should eq("111\n")
+              process
+            rescue ex
+              process.terminate(graceful: false) unless process.terminated?
+              process.wait
+              raise ex
+            end
+          end
+          writer.wait.exit_code.should eq(0), errors.to_s
+          File.symlink?(link).should be_true
+          Process.capture(output).should eq("222\n")
+          File.open(real) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  {% end %}
 
   it "locks one output path at a time" do
     with_tempfile("link_skip_output_lock") do |directory|
