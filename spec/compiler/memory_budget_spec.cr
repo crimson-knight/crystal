@@ -982,3 +982,224 @@ describe Crystal::Compiler do
     end
   end
 end
+
+# Inspect real partition objects from the spec binary. Each fixture uses a
+# single permit, so its observations are ordered even on the threaded path.
+class Crystal::Compiler::CompilationUnit
+  private class ReleasePartition
+    def spec_resident? : Bool
+      !@context.nil? && !@llvm_mod.nil?
+    end
+
+    def spec_released? : Bool
+      @context.nil? && @llvm_mod.nil?
+    end
+  end
+
+  def check_partition_lifetime(mod : LLVM::Module) : Nil
+    partition = ReleasePartition.new(1, object_names[1], partition_record_name(1))
+    path = "#{partition.object_name}.#{Process.pid}.spill.bc"
+    begin
+      partition.spec_released?.should be_true
+      File.exists?(path).should be_false
+      partition.load(mod.write_bitcode_to_memory_buffer, hashes: false)
+      partition.spec_resident?.should be_true
+      original = partition.llvm_mod.to_s
+      partition.spill_to_file
+      partition.spec_released?.should be_true
+      File.exists?(path).should be_true
+      partition.index.should eq(1)
+      partition.reload_if_spilled
+      partition.spec_resident?.should be_true
+      partition.llvm_mod.to_s.should eq(original)
+      File.exists?(path).should be_false
+      partition.index.should eq(1)
+    ensure
+      partition.dispose
+      partition.cleanup_spill_file
+    end
+    partition.spec_released?.should be_true
+    partition.index.should eq(1)
+  end
+
+  getter spec_events = [] of Symbol
+  getter spec_copies = [] of Int32
+  getter spec_finishes = [] of Int32
+  @spec_directory_failure = false
+
+  def run_one_permit_waves(mod : LLVM::Module, *, deletion_failure : Bool) : Nil
+    @spec_directory_failure = deletion_failure
+    schedule = Crystal::Compiler::ReleasePartitionSchedule.new(1, true)
+    compile_partition_waves(schedule, Time.instant,
+      dispose_inputs: -> {
+        @spec_events << :dispose_inputs
+        nil
+      },
+      load_input: ->(index : Int32) {
+        buffer = mod.write_bitcode_to_memory_buffer
+        @spec_copies << index
+        @spec_events << :copy
+        buffer
+      })
+  end
+
+  private def prepare_partition(partition : ReleasePartition) : Nil
+    @spec_events << :prepare unless @spec_copies.empty?
+    previous_def
+  end
+
+  private def finish_partition(partition : ReleasePartition, list_of_partitions : Array(ReleasePartition)) : Nil
+    return previous_def if @spec_copies.empty?
+
+    @spec_finishes << partition.index
+    @spec_events << :finish
+    partition.spec_released?.should be_true
+    if @spec_directory_failure
+      # A directory in place of the spill makes every unlink fail, including
+      # the final retry. The other emission must still receive the permit.
+      path = "#{partition.object_name}.#{Process.pid}.spill.bc"
+      File.delete?(path).should be_true
+      Dir.mkdir(path)
+      return
+    end
+    previous_def
+    partition.spec_resident?.should be_true
+  end
+end
+
+private def with_partition_waves(&) : Nil
+  with_tempfile("partition-waves") do |directory|
+    Dir.mkdir_p(directory)
+    compiler = Crystal::Compiler.new
+    compiler.release!
+    compiler.straight_through = true
+    compiler.debug = Crystal::Debug::None
+    context = LLVM::Context.new
+    mod = context.new_module("waves")
+    mod.target = compiler.codegen_target.to_s
+    unit = Crystal::Compiler::CompilationUnit.new(compiler, "", nil, directory, true, 2)
+    begin
+      yield unit, mod, directory
+    ensure
+      context.dispose
+      Dir.glob(File.join(directory, "*.spill.bc")).each do |path|
+        Dir.delete(path) if Dir.exists?(path)
+        Crystal::Compiler::ReleasePartitionScratch.delete(path)
+      end
+    end
+  end
+end
+
+describe Crystal::Compiler::CompilationUnit do
+  describe "#compile_partition_waves" do
+    it "disposes the context on spill and reloads exactly the same partition" do
+      with_partition_waves { |unit, mod, _| unit.check_partition_lifetime(mod) }
+    end
+
+    context "at the boundary of the final input copy" do
+      it "disposes the inputs before preparing the last copy and drains both emissions" do
+        with_partition_waves do |unit, mod, directory|
+          unit.spec_events.should be_empty
+          unit.run_one_permit_waves(mod, deletion_failure: false)
+          unit.spec_copies.sort.should eq([0, 1])
+          unit.spec_finishes.sort.should eq([0, 1])
+          {% if flag?(:without_mt) %}
+            unit.spec_events.should eq([:copy, :prepare, :copy, :prepare, :dispose_inputs, :finish, :finish, :dispose_inputs])
+          {% else %}
+            unit.spec_events.should eq([:copy, :prepare, :copy, :dispose_inputs, :prepare, :finish, :finish, :dispose_inputs])
+          {% end %}
+          Dir.glob(File.join(directory, "*.spill.bc")).should be_empty
+        end
+      end
+    end
+
+    {% unless flag?(:without_mt) %}
+      context "just past the boundary of a removable spill file" do
+        it "returns the sole permit and propagates the deletion error after both workers finish" do
+          with_partition_waves do |unit, mod, directory|
+            unit.spec_finishes.should be_empty
+            error = expect_raises(File::Error, ".spill.bc") do
+              unit.run_one_permit_waves(mod, deletion_failure: true)
+            end
+            error.message.to_s.should contain("Error deleting file")
+            unit.spec_finishes.sort.should eq([0, 1])
+            unit.spec_events.last.should eq(:dispose_inputs)
+            Dir.glob(File.join(directory, "*.spill.bc")).size.should eq(2)
+          end
+        end
+      end
+    {% end %}
+  end
+end
+
+{% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+  describe Crystal::Compiler::ObjectStage do
+    describe "#perform" do
+      it "links locally after the split exec fails and restores the inherited build lock" do
+        with_tempfile("split-exec") do |directory|
+          Dir.mkdir_p(directory)
+          compiler = Crystal::Compiler.new
+          compiler.release!
+          compiler.debug = Crystal::Debug::None
+          raw = File.join(directory, "raw.handoff.bc")
+          ir = File.join(directory, "main.ll")
+          File.write(ir, "define i32 @main() { ret i32 42 }\n")
+          context = LLVM::Context.new
+          begin
+            mod = context.parse_ir(LLVM::MemoryBuffer.from_file(ir))
+            mod.target = compiler.codegen_target.to_s
+            mod.write_bitcode_to_file(raw).should eq(0)
+          ensure
+            context.dispose
+          end
+          job = scratch_job(raw, [] of String).copy_with(part_count: 2_u32,
+            memory_budget_bytes: 268_435_456_u64, explicit_units: true)
+          unit = Crystal::Compiler::CompilationUnit.new(compiler, "", nil, directory, true, 2)
+          executable = File.join(directory, "program")
+          lock_path = File.join(directory, "compiler.lock")
+          File.open(lock_path, "w") do |lock|
+            lock.flock_exclusive do
+              lock.close_on_exec = false
+              handoff = Crystal::Compiler::ObjectStage::Handoff.new(
+                worker_executable: File.join(directory, "missing-second-worker"),
+                settings: Crystal::CodegenWorker::Settings.from_compiler(compiler),
+                list_of_jobs: [] of Crystal::CodegenWorker::Job,
+                thread_count: 1, memory_budget_bytes: 268_435_456_i64,
+                linker_name: "cc", linker_command: "cc -o program #{unit.object_filenames.join(" ")}",
+                list_of_linker_arguments: nil, output_directory: directory, output_filename: executable,
+                writes_dwarf_companion: false, cleans_cache_directory: false,
+                lock_file_descriptor: lock.fd, verbose: false, color: false, stats: false,
+                progress: false, stage_number: 16, stage_started_at_unix_ms: Time.utc.to_unix_ms,
+                stage_progress: 0, stage_progress_total: 1,
+                list_of_unit_summaries: [] of Crystal::Compiler::ObjectStage::UnitSummary,
+                stats_report_before_codegen: "", stats_report_after_codegen: "",
+                pending_incremental_cache_filename: nil, list_of_warnings: [] of String,
+                error_on_warnings: true, release_partitions_job: job)
+              stage = Crystal::Compiler::ObjectStage.new(handoff, compiler, Crystal::ProgressTracker.new)
+              lock.close_on_exec?.should be_false
+              stage.perform
+              stage.spec_attempted_split_exec?.should be_true
+              lock.close_on_exec?.should be_true
+              File.open(lock_path, "w") do |contender|
+                expect_raises(IO::Error) { contender.flock_exclusive(blocking: false) }
+              end
+              compiler.release_units_follow_machine?.should be_false
+              compiler.release_units.should eq(2)
+              Process.run(executable).exit_code.should eq(42)
+              %w(*.handoff.bc *.input.bc *.spill.bc object-stage-handoff.json).each do |pattern|
+                Dir.glob(File.join(directory, pattern)).should be_empty
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  class Crystal::Compiler::ObjectStage
+    def spec_attempted_split_exec? : Bool
+      job = @handoff.release_partitions_job
+      !!(job && job.follows_raw_handoff && job.list_of_input_filenames.size == 2)
+    end
+  end
+{% end %}
