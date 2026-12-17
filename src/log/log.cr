@@ -35,11 +35,6 @@ class Log
     value
   end
 
-  # :nodoc:
-  def backend=(value : Backend?) : Backend?
-    @backend = value
-  end
-
   {% for method in %w(trace debug info notice warn error fatal) %}
     {% severity = method.id.camelcase %}
 
@@ -90,3 +85,5 @@ class Log
     end
   {% end %}
 end
+
+require "./backend_assignment"

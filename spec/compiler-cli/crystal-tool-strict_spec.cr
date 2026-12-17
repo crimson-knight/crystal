@@ -146,6 +146,50 @@ describe "`crystal tool strict`" do
     end
   end
 
+  it "preserves the assigned type of HTTP fields and log backends" do
+    with_tempfile("http_and_log_assignments.cr") do |entry|
+      File.write(entry, <<-'CRYSTAL')
+        require "http/request"
+        require "http/server/response"
+        require "log"
+
+        def set_message(response : HTTP::Server::Response) : String
+          response.status_message = "Custom status"
+        end
+
+        def set_query(request : HTTP::Request) : String
+          request.query = "page=1"
+        end
+
+        def set_body(request : HTTP::Request, stream : IO::Memory) : IO::Memory
+          request.body = stream
+        end
+
+        def set_backend(logger : Log, backend : Log::IOBackend) : Log::IOBackend
+          logger.backend = backend
+        end
+
+        response = HTTP::Server::Response.new(IO::Memory.new)
+        raise "status result" unless set_message(response) == "Custom status"
+        raise "status state" unless response.status_message == "Custom status"
+        request = HTTP::Request.new("POST", "/?page=0")
+        raise "query result" unless set_query(request) == "page=1"
+        raise "query state" unless request.query == "page=1"
+        request.query = nil
+        raise "query reset" unless request.query.nil?
+        stream = IO::Memory.new
+        raise "body result" unless stream.same?(set_body(request, stream))
+        raise "body state" unless stream.same?(request.body)
+        logger = Log.new("test", nil, :info)
+        backend = Log::IOBackend.new(IO::Memory.new)
+        raise "backend result" unless backend.same?(set_backend(logger, backend))
+        raise "backend state" unless backend.same?(logger.backend)
+        CRYSTAL
+      source = File.expand_path("../../src", __DIR__)
+      Process.capture_result(crystal, "run", entry, env: {"CRYSTAL_PATH" => source}).should be_success
+    end
+  end
+
   it "preserves custom status messages and restores the default before closing a response" do
     with_tempfile("status_message.cr") do |entry|
       File.write(entry, <<-'CRYSTAL')

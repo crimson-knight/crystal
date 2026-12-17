@@ -151,9 +151,6 @@ class HTTP::Request
     body
   end
 
-  def body=(@body : IO) : IO
-  end
-
   def body=(@body : Nil) : Nil
   end
 
@@ -302,13 +299,6 @@ class HTTP::Request
   def query : String?
     update_uri
     uri.query
-  end
-
-  # Sets request's query component.
-  def query=(value : String?) : String?
-    uri.query = value
-    update_query_params
-    value
   end
 
   # Extracts the hostname from `Host` header.
@@ -476,3 +466,5 @@ class HTTP::Request
     return reader, nil
   end
 end
+
+require "./request/assignments"

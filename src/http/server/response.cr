@@ -149,12 +149,6 @@ class HTTP::Server
       @output.closed?
     end
 
-    # Sets the status message.
-    def status_message=(status_message : String?) : String?
-      check_headers
-      @status_message = status_message
-    end
-
     # Returns the status message.
     #
     # Defaults to description of `#status`.
@@ -359,3 +353,5 @@ class HTTP::Server
   class ClientError < Exception
   end
 end
+
+require "./response/status_message"
