@@ -491,6 +491,8 @@ module Crystal
         raise "BUG: expected debug filename to be a String, not #{filename.class}"
       end
 
+      filename = @program.portable_source_path(filename) if @program.portable_cache_paths?
+
       {
         File.basename(filename), # File
         File.dirname(filename),  # Directory
