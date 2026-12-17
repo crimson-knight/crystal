@@ -733,6 +733,7 @@ module Crystal
       build(source, reservation.path)
     ensure
       @output_reservation = nil
+      reservation.close
     end
 
     # Compiles the given *source* into *output_filename* without returning a
@@ -860,10 +861,14 @@ module Crystal
             # one the previous compilation linked (see `LinkRecord`).
             expanded_output = LinkRecord.destination(output_filename)
             cache_directory = CacheDir.instance.directory_for(source)
-            link_record = @no_cache ? nil : LinkRecord.read?(cache_directory)
-            if link_record && link_record.describes_executable?(cache_directory, expanded_output)
-              compilation_skipped = true
-              @compilation_skipped = true
+            unless @no_cache || @output_reservation
+              LinkRecord.with_output_lock(expanded_output) do
+                link_record = LinkRecord.read?(cache_directory)
+                if link_record && link_record.describes_executable?(cache_directory, expanded_output)
+                  compilation_skipped = true
+                  @compilation_skipped = true
+                end
+              end
             end
           end
         end
@@ -1981,7 +1986,7 @@ module Crystal
         raise CompilerError.new("can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR)
       end
 
-      output_filename = LinkRecord.destination(output_filename)
+      output_filename = LinkRecord.destination(output_filename) unless @output_reservation
 
       # A unit that splits off an island (see `Compiler#release_islands?`) knows
       # whether it has an island object only once it is compiled.

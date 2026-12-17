@@ -107,16 +107,7 @@ module Crystal
     # the link decision through publication of the record.
     def self.with_output_lock(output_filename : String, reservation : TempExecutable::Reservation? = nil, & : -> T) : T forall T
       {% if flag?(:unix) %}
-        if reservation
-          return File.open(File.dirname(output_filename)) do |parent|
-            parent.flock_shared do
-              unless reservation.owns?(output_filename)
-                raise CompilerError.new("lost temporary output reservation: #{output_filename}", :USAGE_ERROR)
-              end
-              yield
-            end
-          end
-        end
+        return reservation.with_output_lock(output_filename) { yield } if reservation
       {% end %}
 
       path = destination(output_filename)

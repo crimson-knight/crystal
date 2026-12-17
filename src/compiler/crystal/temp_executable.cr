@@ -43,30 +43,57 @@ module Crystal
 
     # Carries the identity of the file this compiler created exclusively.
     # A public output can have the same spelling as a temporary one.
-    struct Reservation
+    class Reservation
       getter path : String
-      @placeholder : File::Info
+      getter? lost = false
+      @placeholder : IO::FileDescriptor
 
       def initialize(basename : String, dir : String, random : ::Random? = nil)
         prefix = "#{PREFIX}#{TempExecutable.name_within_limit(basename)}-pid#{Process.pid}-"
         handle, @path, _ = Crystal::System::File.mktemp(prefix, SUFFIX, dir, random)
-        file = IO::FileDescriptor.new(handle: handle)
-        begin
-          @placeholder = file.info
-        ensure
-          file.close
-        end
+        @placeholder = IO::FileDescriptor.new(handle: handle)
+        {% if flag?(:unix) %}
+          # Keep the inode alive even if its last name disappears. Only
+          # this compiler needs the handle, never the linker or program.
+          begin
+            @placeholder.close_on_exec = true
+          rescue ex : IO::Error
+            @placeholder.close
+            raise ex
+          end
+        {% else %}
+          @placeholder.close
+        {% end %}
+      end
+
+      # Releases the placeholder before executing the linked product.
+      def close : Nil
+        @placeholder.close unless @placeholder.closed?
       end
 
       # Checks the placeholder under the same lock that protects the link.
       def owns?(filename : String) : Bool
-        return false unless filename == @path
+        return false if @placeholder.closed? || filename != @path
         current = File.info?(filename, follow_symlinks: false)
-        return false unless current && current.same_file?(@placeholder) && current.size == 0
+        return false unless current && current.same_file?(@placeholder.info) && current.size == 0
         {% if flag?(:unix) %}
           return false unless current.@stat.st_nlink == 1
         {% end %}
         true
+      end
+
+      # Allows other private links while checking this one's ownership.
+      # A replacement belongs to someone else, including during cleanup.
+      def with_output_lock(filename : String, & : -> T) : T forall T
+        File.open(File.dirname(@path)) do |parent|
+          parent.flock_shared do
+            unless owns?(filename)
+              @lost = true
+              raise CompilerError.new("lost temporary output reservation: #{filename}", :USAGE_ERROR)
+            end
+            yield
+          end
+        end
       end
     end
 
@@ -74,7 +101,9 @@ module Crystal
     # executable of the program *basename*, and returns its path. The linker
     # replaces the file. *random* picks the random part of the name.
     def self.reserve(basename : String, dir : String, random : ::Random? = nil) : String
-      Reservation.new(basename, dir, random).path
+      reservation = Reservation.new(basename, dir, random)
+      reservation.close
+      reservation.path
     end
 
     # The executable at *path* and the files named after it: the debug
