@@ -126,8 +126,10 @@ module HTTP::FormData
   end
 
   # Parses a multipart disposition (RFC 7578 section 4.2). The type and
-  # parameter names use ASCII case-insensitive comparison. Field names and
-  # filenames preserve their original case and quoted delimiters.
+  # parameter names use ASCII case-insensitive comparison. Unquoted values
+  # must be HTTP tokens. Quote spaces, brackets and non-ASCII bytes. Quoted
+  # field names and filenames retain their bytes after backslash unescaping.
+  # Raises `Error` for a missing name or invalid parameter syntax.
   def self.parse_content_disposition(content_disposition : String) : {String, FileMetadata}
     filename = nil
     creation_time = nil
@@ -167,35 +169,36 @@ module HTTP::FormData
 
   private MALFORMED_PARAMETER = "Invalid Content-Disposition: malformed parameter"
 
-  # RFC 9110 section 5.6.4 permits semicolons and escaped quotes inside a
-  # quoted string. An escape protects exactly the next character.
+  # Delimiters are ASCII, but quoted data may use another encoding. Consume
+  # each quoted pair here so its second byte is never re-encoded as a Char.
   private def self.each_disposition_parameter(parameters : String, & : String, String ->) : Nil
     return if parameters.empty?
     part = IO::Memory.new
     quoted = false
     escaped = false
     closed = false
-    parameters.each_char do |char|
-      if (char < ' ' && char != '\t') || char == '\u007f'
+    parameters.each_byte do |byte|
+      if (byte < ' '.ord && byte != '\t'.ord) || byte == 0x7f_u8
         raise Error.new(MALFORMED_PARAMETER)
       end
       if escaped
         escaped = false
-      elsif quoted && char == '\\'
+      elsif quoted && byte == '\\'.ord
         escaped = true
-      elsif !quoted && char == ';'
+        next
+      elsif !quoted && byte == ';'.ord
         key, value = disposition_parameter(part.to_s)
         yield key, value
         part.clear
         closed = false
         next
-      elsif closed && char != ' ' && char != '\t'
+      elsif closed && byte != ' '.ord && byte != '\t'.ord
         raise Error.new(MALFORMED_PARAMETER)
-      elsif char == '"'
+      elsif byte == '"'.ord
         closed = quoted
         quoted = !quoted
       end
-      part << char
+      part.write_byte(byte)
     end
     raise Error.new(MALFORMED_PARAMETER) if quoted
     key, value = disposition_parameter(part.to_s)
@@ -213,7 +216,7 @@ module HTTP::FormData
       unless value.bytesize >= 2 && value.ends_with?('"')
         raise Error.new(MALFORMED_PARAMETER)
       end
-      value = HTTP.dequote_string(value.byte_slice(1, value.bytesize - 2))
+      value = value.byte_slice(1, value.bytesize - 2)
     elsif !HTTP.valid_token?(value)
       raise Error.new(MALFORMED_PARAMETER)
     end

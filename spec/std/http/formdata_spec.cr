@@ -67,7 +67,7 @@ describe HTTP::FormData do
   describe ".parse_content_disposition" do
     context "at the boundary: form-data tokens and quoted values (RFC 7578 section 4.2)" do
       it "matches disposition and parameter names in any ASCII case" do
-        ["Form-Data; NAME=a", "form-data ; Name=a", "FORM-DATA; name=a"].each do |header|
+        ["Form-Data; NAME=a", "form-data ; Name=a", "FORM-DATA; name=a", "Form-Data ; NAME=a"].each do |header|
           field, _ = HTTP::FormData.parse_content_disposition(header)
           field.should eq "a"
         end
@@ -88,6 +88,33 @@ describe HTTP::FormData do
         field, _ = HTTP::FormData.parse_content_disposition(%q(form-data; name=""))
         field.should eq ""
       end
+
+      it "preserves quoted field bytes across a semicolon and a quoted pair" do
+        field, file = HTTP::FormData.parse_content_disposition("form-data; name=\"~\x80;\t\\\xFF\"; filename=b")
+        field.to_slice.should eq "~\x80;\t\xFF".to_slice
+        file.filename.should eq "b"
+      end
+
+      it "preserves non-UTF-8 filename bytes after a quoted field" do
+        field, file = HTTP::FormData.parse_content_disposition("form-data; name=\"a\"; filename=\"caf\xE9.txt\"")
+        field.should eq "a"
+        filename = file.filename.should be_a(String)
+        filename.to_slice.should eq "caf\xE9.txt".to_slice
+      end
+
+      it "allows space and tab between a closing quote and the next delimiter" do
+        [" ", "\t"].each do |whitespace|
+          field, file = HTTP::FormData.parse_content_disposition("form-data; name=\"a\"#{whitespace}; filename=\"b\"")
+          field.should eq "a"
+          file.filename.should eq "b"
+        end
+      end
+
+      it "preserves spaces, brackets and non-ASCII bytes in quoted values" do
+        field, file = HTTP::FormData.parse_content_disposition(%q(form-data; name="user[first name]"; filename="résumé.pdf"))
+        field.should eq "user[first name]"
+        file.filename.should eq "résumé.pdf"
+      end
     end
 
     context "just past the boundary: missing or malformed disposition parameters" do
@@ -99,12 +126,28 @@ describe HTTP::FormData do
         failure.message.should eq "Failed to parse form-data: Content-Disposition not found"
       end
 
-      it "rejects another disposition and a missing name" do
-        expect_raises(HTTP::FormData::Error, "Invalid Content-Disposition: not form-data") do
-          HTTP::FormData.parse_content_disposition("attachment; name=a")
+      it "rejects an empty or different disposition" do
+        ["", "attachment; name=a"].each do |header|
+          failure = expect_raises(HTTP::FormData::Error) do
+            HTTP::FormData.parse_content_disposition(header)
+          end
+          failure.message.should eq "Invalid Content-Disposition: not form-data"
         end
-        expect_raises(HTTP::FormData::Error, "Invalid Content-Disposition: no name field") do
+      end
+
+      it "rejects a missing name" do
+        failure = expect_raises(HTTP::FormData::Error) do
           HTTP::FormData.parse_content_disposition("form-data; filename=a")
+        end
+        failure.message.should eq "Invalid Content-Disposition: no name field"
+      end
+
+      it "rejects unquoted non-token values, empty keys and forbidden control bytes" do
+        ["name=user[email]", "name=a; filename=résumé.pdf", "=a", "name=\"a\x1Fb\"", "name=\"a\x7Fb\""].each do |parameter|
+          failure = expect_raises(HTTP::FormData::Error) do
+            HTTP::FormData.parse_content_disposition("form-data; #{parameter}")
+          end
+          failure.message.should eq "Invalid Content-Disposition: malformed parameter"
         end
       end
 
