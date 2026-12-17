@@ -223,7 +223,7 @@ describe LLVM::Module do
       {% unless LibLLVM::IS_LT_170 %}
         it "optimizes every definition across single-function batches" do
           with_batch_module do |mod, target|
-            mod.run_function_passes_in_batches("instcombine", target, batch_size: 1_u32).should eq(2_u64)
+            mod.run_function_passes_in_batches("instcombine", target, batch_size: 1_u32).should eq(LLVM::Module::BatchResult.new(2, 1, 1))
             mod.to_s.should contain("ret i32 %x")
             mod.to_s.should contain("ret i32 %y")
             mod.to_s.should contain("declare void @external()")
@@ -236,7 +236,7 @@ describe LLVM::Module do
       it "leaves an empty selection alone and optimizes only selected definitions by default" do
         with_batch_module do |mod, target|
           original = mod.to_s
-          mod.run_function_passes_in_batches("instcombine", target, list_of_functions: [] of LLVM::Function).should eq(0_u64)
+          mod.run_function_passes_in_batches("instcombine", target, list_of_functions: [] of LLVM::Function).should eq(LLVM::Module::BatchResult.new(0, 0, 0))
           mod.to_s.should eq(original)
           mod.run_function_passes_in_batches("instcombine", target,
             list_of_functions: [mod.functions["external"], mod.functions["first"]])
@@ -264,8 +264,8 @@ describe LLVM::Module do
           first = mod.functions["first"]
           second = mod.functions["second"]
           functions = [first, mod.functions["external"], second, first]
-          mod.run_function_passes_in_batches("require<domtree>", target, 2_u32, list_of_functions: functions).should eq(2_u64)
-          mod.run_function_passes_in_batches("require<domtree>", target, UInt32::MAX).should eq(1_u64)
+          mod.run_function_passes_in_batches("require<domtree>", target, 2_u32, list_of_functions: functions).should eq(LLVM::Module::BatchResult.new(2, 2, 1))
+          mod.run_function_passes_in_batches("require<domtree>", target, UInt32::MAX).should eq(LLVM::Module::BatchResult.new(1, 2, 2))
           mod.functions["first"].to_unsafe.should eq(first.to_unsafe)
           mod.functions["second"].to_unsafe.should eq(second.to_unsafe)
         end
@@ -300,7 +300,7 @@ describe LLVM::Module do
                 ret i32 %next
               }
               LLVM
-            loop_mod.run_function_passes_in_batches("loop(require<iv-users>)", target, 1_u32).should eq(1_u64)
+            loop_mod.run_function_passes_in_batches("loop(require<iv-users>)", target, 1_u32).should eq(LLVM::Module::BatchResult.new(1, 1, 1))
             loop_mod.to_s.should contain("ret i32 %next")
           ensure
             context.dispose

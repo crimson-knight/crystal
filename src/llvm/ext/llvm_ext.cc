@@ -1601,8 +1601,10 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
                                            unsigned batch_size,
                                            LLVMBool release_free_memory,
                                            uint64_t *batches_cleared,
+                                           unsigned *first_batch, unsigned *last_batch,
                                            char **error_message) {
   *batches_cleared = 0;
+  *first_batch = *last_batch = 0;
   *error_message = nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   TargetMachine *target_machine = reinterpret_cast<TargetMachine *>(TM);
@@ -1629,6 +1631,7 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
     return 0;
   }
 
+  unsigned processed_in_batch = 0;
   auto flush_batch = [&]() {
     // Clear the inner manager first. Destroying the function proxies can
     // also release loop results, so check each cache before the next step.
@@ -1642,6 +1645,9 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
       *error_message = strdup("function analysis cache survived batch");
       return false;
     }
+    if (*batches_cleared == 0)
+      *first_batch = processed_in_batch;
+    *last_batch = processed_in_batch;
     ++*batches_cleared;
     if (release_free_memory) {
 #if defined(__APPLE__)
@@ -1653,7 +1659,6 @@ LLVMBool LLVMExtRunFunctionPassesInBatches(LLVMModuleRef M,
     return true;
   };
 
-  unsigned processed_in_batch = 0;
   if (functions != nullptr) {
     for (unsigned idx = 0; idx < function_count; ++idx) {
       auto *fn = dyn_cast_or_null<Function>(unwrap(functions[idx]));

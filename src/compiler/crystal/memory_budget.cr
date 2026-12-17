@@ -56,12 +56,12 @@ module Crystal
     MINIMUM_BYTES = 256_i64 * 1024 * 1024
 
     # The public compiler's whole-process target in decimal bytes.
-    DEFAULT_CEILING_BYTES       = 4_000_000_000_i64
-    PHYSICAL_MEMORY_NUMERATOR   =             3_i64
-    PHYSICAL_MEMORY_DENOMINATOR =             4_i64
+    DEFAULT_CEILING_BYTES       = 4_000_000_000_u32
+    PHYSICAL_MEMORY_NUMERATOR   =              3_u8
+    PHYSICAL_MEMORY_DENOMINATOR =              4_u8
 
     # A disabled compiler ceiling leaves independent system and user limits intact.
-    UNLIMITED_BYTES = Int64::MAX
+    UNLIMITED_BYTES = Int64::MAX.to_u64
 
     getter bytes : Int64
 
@@ -70,7 +70,7 @@ module Crystal
 
     # Parses a compiler ceiling. The special value `none` disables automatic sizing.
     def self.parse_ceiling(text : String) : MemoryBudget
-      return new(UNLIMITED_BYTES) if text.strip.downcase == "none"
+      return new(UNLIMITED_BYTES.to_i64) if text.strip.downcase == "none"
       parse(text)
     rescue Error
       raise Error.new("Invalid --memory-ceiling #{text.inspect}. Use none or a size of at least 256M (for example 8G).")
@@ -220,31 +220,37 @@ module Crystal
       DEFAULT_CEILING_BYTES.to_u64
     end
 
+    # Normalizes a signed reading from the legacy OS probe before it enters
+    # the unsigned ceiling calculation. Nonpositive means unknown.
+    def self.physical_memory_reading(reading : Int64? = CodegenWorkerPool.physical_memory_bytes) : UInt64?
+      reading.to_u64 if reading && reading > 0
+    end
+
     # Bounds the target by three quarters of physical RAM and the system
     # limit, with a floor of MINIMUM_BYTES.
-    def self.default_ceiling(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+    def self.default_ceiling(physical_memory_bytes : UInt64? = physical_memory_reading,
                              system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
       new(default_ceiling_bytes(physical_memory_bytes, system_limit).to_i64)
     end
 
     # Returns the same floored target for callers that work in bytes.
-    def self.default_ceiling_bytes(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+    def self.default_ceiling_bytes(physical_memory_bytes : UInt64? = physical_memory_reading,
                                    system_limit : MemoryBudget? = from_system_limit) : UInt64
       target = default_ceiling_target_bytes
       raise Error.new("Default memory ceiling must be below #{UNLIMITED_BYTES} bytes") if target >= UNLIMITED_BYTES
-      ceiling_bytes = target.to_i64
+      ceiling_bytes = target
       if physical_memory_bytes && physical_memory_bytes > 0
         physical_share = (physical_memory_bytes // PHYSICAL_MEMORY_DENOMINATOR) * PHYSICAL_MEMORY_NUMERATOR
         ceiling_bytes = Math.min(ceiling_bytes, physical_share)
       end
-      ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes) if system_limit
-      Math.max(ceiling_bytes, MINIMUM_BYTES).to_u64
+      ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes.clamp(0_i64..).to_u64) if system_limit
+      Math.max(ceiling_bytes, MINIMUM_BYTES.to_u64)
     end
 
     # Replaces automatic sizing with the explicit ceiling, then honors the
     # smaller of that value, the system limit and any legacy budget.
     def self.for_command(requested : MemoryBudget? = nil,
-                         physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                         physical_memory_bytes : UInt64? = physical_memory_reading,
                          system_limit : MemoryBudget? = from_system_limit,
                          *, ceiling : MemoryBudget? = nil) : MemoryBudget
       limit = ceiling || default_ceiling(physical_memory_bytes, nil)

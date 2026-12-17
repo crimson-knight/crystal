@@ -75,5 +75,7 @@ lib LibLLVMExt
                                                                          batch_size : UInt,
                                                                          release_free_memory : LibLLVM::Bool,
                                                                          batches_cleared : UInt64*,
+                                                                         first_batch : UInt*,
+                                                                         last_batch : UInt*,
                                                                          error_message : Char**) : LibLLVM::Bool
 end

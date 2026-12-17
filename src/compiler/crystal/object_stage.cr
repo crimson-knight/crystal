@@ -93,12 +93,42 @@ module Crystal
         # A successful exec transfers ownership to the next image. On a
         # local return or error this image still owns any remaining files.
         def with_scratch_cleanup(&) : Nil
-          yield
-        ensure
-          if raw_filename = unoptimized_bitcode_filename
-            ReleasePartitionScratch.delete(raw_filename)
+          original = nil
+          begin
+            yield
+          rescue ex
+            original = ex
+            raise ex
+          ensure
+            paths = list_of_input_filenames.dup
+            if raw_filename = unoptimized_bitcode_filename
+              paths << raw_filename
+            end
+            ReleasePartitionScratch.delete_all(paths, preserving: original)
           end
-          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+        end
+
+        # Checks the wire widths before changing the replacement compiler
+        # or allocating a partition array. Returns the validated part count.
+        def apply_to(compiler : Compiler) : UInt32
+          unless 1 <= part_count <= Int32::MAX
+            raise CompilerError.new("Release partition count must be between 1 and #{Int32::MAX}, got #{part_count}")
+          end
+          workers = release_partition_workers
+          if workers && !(1 <= workers <= Int32::MAX)
+            raise CompilerError.new("Invalid release partition worker count: #{workers}")
+          end
+          budget = memory_budget_bytes
+          if budget && budget > Int64::MAX
+            raise CompilerError.new("Invalid handoff memory budget: #{budget}")
+          end
+          compiler.release!
+          compiler.release_units = part_count.to_i32 if explicit_units
+          compiler.release_partition_workers = workers.try(&.to_i32)
+          compiler.no_cache = no_cache
+          compiler.incremental = incremental
+          MemoryBudget.new(budget.to_i64).apply(compiler, explicit: memory_budget_explicit) if budget
+          part_count
         end
       end
 
@@ -259,26 +289,9 @@ module Crystal
       end
 
       private def build_release_partitions(job : ReleasePartitionsJob) : Nil
-        @compiler.release!
+        parts = job.apply_to(@compiler)
         @compiler.n_threads = @handoff.thread_count
-        unless 1 <= job.part_count <= Int32::MAX
-          raise CompilerError.new("Release partition count must be between 1 and #{Int32::MAX}, got #{job.part_count}")
-        end
-        @compiler.release_units = job.part_count.to_i32 if job.explicit_units
-        if workers = job.release_partition_workers
-          unless 1 <= workers <= Int32::MAX
-            raise CompilerError.new("Invalid release partition worker count: #{workers}")
-          end
-          @compiler.release_partition_workers = workers.to_i32
-        end
-        @compiler.no_cache = job.no_cache
-        @compiler.incremental = job.incremental
-        if budget_bytes = job.memory_budget_bytes
-          raise CompilerError.new("Invalid handoff memory budget: #{budget_bytes}") if budget_bytes > Int64::MAX
-          MemoryBudget.new(budget_bytes.to_i64).apply(@compiler, explicit: job.memory_budget_explicit)
-        end
-
-        unit = CompilationUnit.new(@compiler, "", nil, @handoff.output_directory, job.bc_flags_changed, job.part_count.to_i32)
+        unit = CompilationUnit.new(@compiler, "", nil, @handoff.output_directory, job.bc_flags_changed, parts.to_i32)
         unit.compile_release_partitions(job) { |split_job| hand_off_split_partitions(split_job) }
 
         @kept_every_partition = unit.kept_every_partition?

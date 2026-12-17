@@ -1980,7 +1980,7 @@ module Crystal
 
         handled_by_release_partitions = false
         {% unless flag?(:win32) || flag?(:wasm32) %}
-          if (worker_executable = @codegen_worker_executable) && object_stage_handoff? && !straight_through? &&
+          if (worker_executable = @codegen_worker_executable) && object_stage_handoff? && !straight_through? && !@output_reservation &&
              units.size == 1 && !dump_ll? && @emit_targets.none? && units.first.keeps_partition_records_only?
             handled_by_release_partitions = true
             units.first.compile_release_partitions do |release_partitions_job|
@@ -3307,12 +3307,19 @@ module Crystal
         @@lock.synchronize { @@list_of_filenames.delete(filename) }
       end
 
-      # Drains the registered paths on interruption.
-      def self.delete_all : Nil
-        list = @@lock.synchronize do
-          @@list_of_filenames.dup.tap { @@list_of_filenames.clear }
+      # Attempts every removal and leaves failures registered for a retry.
+      # Preserve an exception already unwinding through the cleanup.
+      def self.delete_all(paths : Array(String) = @@lock.synchronize { @@list_of_filenames.to_a },
+                          *, preserving : Exception? = nil) : Nil
+        first_error = nil
+        paths.each do |filename|
+          delete(filename)
+        rescue ex : File::Error
+          first_error ||= ex
         end
-        list.each { |filename| File.delete?(filename) }
+        if failure = first_error
+          raise failure unless preserving
+        end
       end
     end
 
@@ -4591,7 +4598,7 @@ module Crystal
             end
           end
         rescue ex
-          list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+          ReleasePartitionScratch.delete_all(list_of_input_filenames, preserving: ex)
           raise ex
         end
 
@@ -4621,21 +4628,30 @@ module Crystal
         @partition_simplification_seconds = job.simplification_seconds
         @partition_split_seconds = job.split_seconds
         @partition_footprint_bytes = GCTuning.process_memory_bytes
+        original = nil
         begin
           unless job.list_of_input_filenames.size == @part_count
             raise CompilerError.new("Expected #{@part_count} release partition inputs, got #{job.list_of_input_filenames.size}")
           end
           schedule = compiler.release_partition_schedule(@part_count.to_u32, @partition_bitcode_bytesize, @partition_footprint_bytes)
           compile_partition_waves(schedule, Time.instant,
-            dispose_inputs: -> { job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) } },
+            dispose_inputs: -> { ReleasePartitionScratch.delete_all(job.list_of_input_filenames) },
             load_input: ->(index : Int32) {
               filename = job.list_of_input_filenames[index]
               buffer = LLVM::MemoryBuffer.from_file(filename)
-              ReleasePartitionScratch.delete(filename)
+              begin
+                ReleasePartitionScratch.delete(filename)
+              rescue ex : File::Error
+                buffer.dispose
+                raise ex
+              end
               buffer
             })
+        rescue ex
+          original = ex
+          raise ex
         ensure
-          job.list_of_input_filenames.each { |filename| ReleasePartitionScratch.delete(filename) }
+          ReleasePartitionScratch.delete_all(job.list_of_input_filenames, preserving: original)
         end
       end
 
