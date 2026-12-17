@@ -145,6 +145,15 @@ private class SkipProgram
     File.touch(File.join(@directory, name), Time.utc + (@edit_count * 5).seconds)
   end
 
+  # Appends a comment so the file's content hash changes (triggering a real
+  # rebuild rather than a full compilation skip) without moving any line
+  # numbers or changing generated IR.
+  def comment(name : String) : Nil
+    @edit_count += 1
+    path = File.join(@directory, name)
+    File.write(path, File.read(path) + "# rebuild #{@edit_count}\n")
+  end
+
   def build(verify : Bool = false, line_patch : Bool = true) : Crystal::IrSkip::Stats
     compiler = Crystal::Compiler.new
     compiler.incremental = true
@@ -183,7 +192,7 @@ end
 describe "Code gen: skipping IR generation for unchanged modules" do
   it "generates no module again when nothing its code is made from changed" do
     with_skip_program("ir_skip_unchanged") do |skip_program|
-      skip_program.touch("bystander.cr")
+      skip_program.comment("bystander.cr")
       stats = skip_program.build
 
       # Only the modules that are never candidates are generated: those
@@ -269,7 +278,7 @@ describe "Code gen: skipping IR generation for unchanged modules" do
 
   it "keeps the closure of a module that gets no code, and generates the module when the closure changed" do
     with_skip_program("ir_skip_closure") do |skip_program|
-      skip_program.touch("counter.cr")
+      skip_program.comment("counter.cr")
       stats = skip_program.build
       regenerated?(stats, "Counter").should be_false
       skip_program.output.should eq(EXPECTED_OUTPUT)
@@ -336,7 +345,7 @@ describe "Code gen: skipping IR generation for unchanged modules" do
         object_filename = record_filename.rchop(".hash") + ".o"
         Crystal::CachedObjectRecord.write(record_filename, recorded_unit.list_of_part_hashes, [object_filename])
 
-        skip_program.touch("bystander.cr")
+        skip_program.comment("bystander.cr")
         error = expect_raises(Crystal::CompilerError, "IR skip verification failed") do
           skip_program.build(verify: true)
         end

@@ -6,15 +6,6 @@ class Crystal::Program
   # Returns a `MacroExpander` to expand macro code into crystal code.
   getter(macro_expander) { MacroExpander.new self }
 
-  # A cache of compiled "macro run" files.
-  # The keys are filenames that were compiled, the values are executable
-  # filenames ready to be run (so they don't need to be compiled twice),
-  # together with the time it took to compile them and whether a previous
-  # compilation was reused.
-  # The elapsed time is only needed for stats.
-  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool
-  property compiled_macros_cache = {} of String => CompiledMacroRun
-
   property interpreted_node_hook : Proc(ASTNode, Bool, Bool, Location?, Nil)? = nil
   property macro_expanded_hook : Proc(Nil)? = nil
   property macro_expansion_error_hook : Proc(::Exception?, Nil)? = nil
@@ -119,10 +110,20 @@ class Crystal::Program
     end
   {% else %}
     def macro_run(filename, args)
-      compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
+      compiled_macro_run = @compiled_macros_cache[filename]?
+      unless compiled_macro_run && File.file?(compiled_macro_run.execution_filename)
+        @compiled_macros_cache[filename] = compiled_macro_run = macro_compile(filename, for_execution: true)
+      end
       # Compiling the macro program made its own virtual files the current ones.
       VirtualFile.current_program_files = @program.virtual_files
-      compiled_file = compiled_macro_run.filename
+      compiled_file = compiled_macro_run.execution_filename
+
+      # What the program can read is observed before it runs, so an edit
+      # made while it runs cannot be recorded as the input of its output.
+      if inputs = macro_program_inputs
+        manifest = compiled_macro_run.manifest
+        inputs.observe_run(filename, args, Dir.current, manifest.list_of_sources, manifest.inputs)
+      end
 
       out_io = IO::Memory.new
       err_io = IO::Memory.new
@@ -131,25 +132,44 @@ class Crystal::Program
     end
   {% end %}
 
-  record RequireWithTimestamp, filename : String, epoch : Int64 do
+  {% unless flag?(:without_llvm) %}
+  # A generator executable and its required provenance, indexed by source
+  # filename for the lifetime of this compilation. Elapsed time is for stats.
+  record CompiledMacroRun, filename : String, elapsed : Time::Span, reused : Bool,
+    manifest : MacroCompilation, execution_filename : String
+  property compiled_macros_cache = {} of String => CompiledMacroRun
+
+  # A file a macro run program was compiled from: its modification time in
+  # whole seconds, and the content hash and byte size of the text the
+  # compilation read (`nil` in a record from an older compiler, which is
+  # never reused).
+  record RequireWithTimestamp, filename : String, epoch : Int64,
+    content_hash : String? = nil, byte_size : UInt32? = nil do
     include JSON::Serializable
   end
 
-  {% unless flag?(:without_llvm) %}
-  def macro_compile(filename)
+  # The effective sources and compile-time inputs of a generator. Older
+  # caches hold just an array of timestamps, so decoding them fails closed.
+  record MacroCompilation, list_of_sources : Array(RequireWithTimestamp), inputs : MacroProgramInputs,
+    executable_hash : String, working_directory : String, host_build_identity : String,
+    compiler_identity : String, list_of_flags : Array(String) do
+    include JSON::Serializable
+  end
+
+  # Written last under the publication lock. A partial replacement
+  # cannot pair observations with an earlier executable.
+  record MacroPublication, manifest_hash : String, list_of_requires : Array(RecordedRequire) do
+    include JSON::Serializable
+  end
+
+  # Returns the generator executable with the manifest of its compilation.
+  # Reuse requires matching host settings, compiler, sources, macro inputs
+  # and executable bytes. Explicit seed writes always rebuild the generator
+  # and refresh its installation metadata.
+  def macro_compile(filename : String, *, for_execution : Bool = false) : CompiledMacroRun
     time = Time.instant
-
-    source = File.read(filename)
-
-    # We store the executable relative to the cache directory for 'filename',
-    # that way if it's already there from a previous compilation, and no file
-    # that this program uses changes, we can simply avoid recompiling it again
-    #
-    # NOTE: it could happen that a macro run program runs macros that could
-    # change the program behaviour even if files don't change, but this is
-    # discouraged (and we should strongly document it) because it prevents
-    # incremental compiles.
     program_dir = CacheDir.instance.directory_for(filename)
+    lock_path = File.join(program_dir, "macro_run.lock")
     executable_path = File.join(program_dir, "macro_run")
     recorded_requires_path = File.join(program_dir, "recorded_requires")
     requires_path = File.join(program_dir, "requires")
@@ -161,50 +181,138 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true)
+    # Writing a seed also produces the compiler identity and source digest
+    # files. Even a valid local executable can lack both of them.
+    unless writing_macro_run_seed?
+      # Resolution, macro command comparisons and recursive checks may
+      # themselves start a build. Keep them outside the publication lock.
+      if manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path)
+        File.open(lock_path, "w") do |lock|
+          lock.flock_exclusive do
+            reclaim_abandoned_generators(program_dir)
+            # A racing publisher can have replaced the slot. Only the
+            # inode matching this already validated manifest may be pinned.
+            if File.file?(executable_path) && IncrementalCache.hash_file(executable_path) == manifest.executable_hash
+              path = for_execution ? execution_filename(executable_path) : executable_path
+              return CompiledMacroRun.new(executable_path, time.elapsed, true, manifest, path)
+            end
+          end
+        end
+      end
+
+      if seed = seeded_macro_run(filename)
+        seeded_executable_path, manifest = seed
+        unless for_execution
+          return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, seeded_executable_path)
+        end
+        File.open(lock_path, "w") do |lock|
+          lock.flock_exclusive do
+            reclaim_abandoned_generators(program_dir)
+            if path = pin_seed(seeded_executable_path, executable_path, manifest.executable_hash)
+              return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true, manifest, path)
+            end
+          end
+        end
+      end
     end
 
-    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
-    end
+    source = File.read(filename)
+    host = host_compiler
+    # A nested run can share the flattened cache path. Compile outside the
+    # publication lock into a private file so it can publish independently.
+    staged = "#{executable_path}-stage-#{Process.pid}-#{Random::Secure.hex(12)}"
+    result = host.compile Compiler::Source.new(filename, source), staged
 
-    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
-
-    # Write the new files from which 'filename' depends into the cache dir
-    # (here we store how to obtain these files, because a require might use
-    # '/*' or '/**' and we need to recompile if a file is added or removed)
-    File.open(recorded_requires_path, "w") do |file|
-      result.program.recorded_requires.to_json(file)
-    end
-
-    # Together with their timestamp
-    # (this is the list of all effective files that were required)
+    # Together with their timestamp and the content hash of the text the
+    # compilation read (this is the list of all effective files that were
+    # required). A file the compilation recorded no hash for gets none, so
+    # this executable is never reused and its runs certify no build.
+    digest_by_filename = host.parsed_source_digests
     requires_with_timestamps = result.program.requires.map do |required_file|
-      epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
-    end
-
-    File.open(requires_path, "w") do |file|
-      requires_with_timestamps.to_json(file)
-    end
-
-    # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
-    # seed (see `#seeded_macro_run`): record the compiler that built the
-    # program and the content of every file it was built from.
-    if writing_macro_run_seed?
-      if identity = macro_run_compiler_identity
-        File.write(File.join(program_dir, MACRO_RUN_SEED_COMPILER_FILE), identity)
-      end
-      source_digests = result.program.requires.map do |required_file|
-        SourceDigest.new(required_file, Crystal::Digest::MD5.hexdigest(File.read(required_file)))
-      end
-      File.open(File.join(program_dir, MACRO_RUN_SEED_SOURCES_FILE), "w") do |file|
-        source_digests.to_json(file)
+      epoch = File.info?(required_file).try(&.modification_time.to_unix) || 0_i64
+      if digest = digest_by_filename[required_file]?
+        content_hash, byte_size = digest
+        RequireWithTimestamp.new(required_file, epoch, content_hash, byte_size)
+      else
+        RequireWithTimestamp.new(required_file, epoch)
       end
     end
 
-    CompiledMacroRun.new(executable_path, time.elapsed, false)
+    inputs = result.program.macro_program_inputs || raise Error.new("Missing macro compiler observations")
+    inputs.record_compilation(host, result.program)
+    manifest = MacroCompilation.new(requires_with_timestamps, inputs, IncrementalCache.hash_file(staged),
+      Dir.current, host.build_shape_identity, generator_compiler_identity, host.flags.dup)
+    File.open(lock_path, "w") do |lock|
+      lock.flock_exclusive do
+        reclaim_abandoned_generators(program_dir)
+        File.rename(staged, executable_path)
+        serialized = manifest.to_json
+        publication = MacroPublication.new(IncrementalCache.content_hash(serialized), result.program.recorded_requires)
+        IncrementalCache.atomic_write(requires_path, serialized)
+        IncrementalCache.atomic_write(recorded_requires_path, publication.to_json)
+
+        # `scripts/seed_macro_run.cr` turns this cache directory into a macro run
+        # seed (see `#seeded_macro_run`): record the compiler that built the
+        # program and the content of every file it was built from.
+        if writing_macro_run_seed?
+          if identity = macro_run_compiler_identity
+            File.write(File.join(program_dir, MACRO_RUN_SEED_COMPILER_FILE), identity)
+          end
+          source_digests = result.program.requires.map do |required_file|
+            SourceDigest.new(required_file, Crystal::Digest::MD5.hexdigest(File.read(required_file)))
+          end
+          File.open(File.join(program_dir, MACRO_RUN_SEED_SOURCES_FILE), "w") do |file|
+            source_digests.to_json(file)
+          end
+        end
+
+        path = for_execution ? execution_filename(executable_path) : executable_path
+        CompiledMacroRun.new(executable_path, time.elapsed, false, manifest, path)
+      end
+    end
+  ensure
+    File.delete?(staged) if staged
+  end
+
+  # A packaged seed can be on a different volume or be replaced by
+  # installation. Execute only a private copy verified after the copy.
+  private def pin_seed(source : String, slot : String, expected : String) : String?
+    path = "#{slot}-pin-#{Process.pid}-#{Random::Secure.hex(12)}"
+    retained = false
+    begin
+      File.copy(source, path)
+      File.chmod(path, 0o500)
+      return unless IncrementalCache.hash_file(path) == expected
+      tempfiles << path
+      retained = true
+      path
+    rescue IO::Error
+      nil
+    ensure
+      File.delete?(path) unless retained
+    end
+  end
+
+  # Pins the published inode until this program finishes its semantic pass.
+  # Other callers own distinct links, even when their digests match.
+  private def execution_filename(executable : String) : String
+    path = "#{executable}-pin-#{Process.pid}-#{Random::Secure.hex(12)}"
+    File.link(executable, path)
+    tempfiles << path
+    path
+  end
+
+  # Only the owning program releases a live pin. On the next locked
+  # access, reclaim remnants of an interrupted process in this slot.
+  private def reclaim_abandoned_generators(directory : String) : Nil
+    Dir.each_child(directory) do |entry|
+      match = /\Amacro_run-(?:pin|stage)-([0-9]+)-[0-9a-f]{24}\z/.match(entry)
+      next unless match
+      pid = match[1].to_u32?
+      next unless pid && pid > 0 && pid <= Int32::MAX
+      next if pid == Process.pid || Process.exists?(pid.to_i32)
+      File.delete?(File.join(directory, entry))
+    end
   end
 
   # The directory, next to the standard library's `src` directory, that holds
@@ -249,8 +357,9 @@ class Crystal::Program
   #
   # so the program is the one this compilation would build. This saves the
   # cold-cache compile of the ECR helper (0.7 s on an Apple M4) in every
-  # clean build of an app that renders ECR templates.
-  private def seeded_macro_run(filename) : String?
+  # clean build of an app that renders ECR templates. Returns the seeded
+  # executable with the sources it was built from.
+  private def seeded_macro_run(filename : String) : {String, MacroCompilation}?
     return unless default_macro_run_settings?
 
     seed_dir = macro_run_seed_directory(filename)
@@ -263,18 +372,19 @@ class Crystal::Program
     sources_path = File.join(seed_dir, MACRO_RUN_SEED_SOURCES_FILE)
 
     return unless File::Info.executable?(executable_path) && File.exists?(compiler_path) && File.exists?(sources_path)
-    return unless can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+    manifest = reusable_previous_compilation(filename, executable_path, recorded_requires_path, requires_path, seed: true)
+    return unless manifest
+    list_of_sources = manifest.list_of_sources
 
     identity = macro_run_compiler_identity
     return unless identity && File.read(compiler_path) == identity
 
     source_digests = Array(SourceDigest).from_json(File.read(sources_path))
-    requires = Array(RequireWithTimestamp).from_json(File.read(requires_path))
-    return unless source_digests.map(&.filename).sort! == requires.map(&.filename).sort!
+    return unless source_digests.map(&.filename).sort! == list_of_sources.map(&.filename).sort!
     return unless source_digests.all? { |digest| Crystal::Digest::MD5.hexdigest(File.read(digest.filename)) == digest.md5 }
 
-    executable_path
-  rescue IO::Error | JSON::Error
+    {executable_path, manifest}
+  rescue IO::Error | JSON::Error | OverflowError | ArgumentError
     nil
   end
 
@@ -366,55 +476,68 @@ class Crystal::Program
       # directory will be the oldest).
       host_compiler.cleanup = false
 
+      # Reuse compares the host settings, compiler and executable identity,
+      # resolved sources and macro observations. A seed write always rebuilds.
+      host_compiler.records_source_digests = true
+
       # No need to generate debug info for macro run programs
       host_compiler.debug = Crystal::Debug::None
     end
   end
-  {% end %}
 
-  private def can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-    return false unless File.exists?(executable_path)
-    return false unless File.exists?(recorded_requires_path)
-    return false unless File.exists?(requires_path)
-
-    recorded_requires =
-      begin
-        Array(Program::RecordedRequire).from_json(File.read(recorded_requires_path))
-      rescue JSON::Error
-        return false
-      end
-
-    requires_with_timestamps =
-      begin
-        Array(RequireWithTimestamp).from_json(File.read(requires_path))
-      rescue JSON::Error
-        return false
-      end
-
-    # From the recorded requires we reconstruct the effective required files.
-    # We start with the target filename
-    required_files = Set{filename}
-    recorded_requires.map do |recorded_require|
-      files = @program.find_in_path(recorded_require.filename, recorded_require.relative_to)
-      required_files.concat(files) if files
-    rescue Crystal::CrystalPath::NotFoundError
-      # Maybe the file is gone
-      next
-    end
-
-    new_requires_with_timestamps = required_files.map do |required_file|
-      epoch = File.info(required_file).modification_time.to_unix
-      RequireWithTimestamp.new(required_file, epoch)
-    end
-
-    # Quick check: if there are a different number of files, something changed
-    if requires_with_timestamps.size != new_requires_with_timestamps.size
-      return false
-    end
-
-    # Sort both requires and check if they are the same
-    requires_with_timestamps.sort_by! &.filename
-    new_requires_with_timestamps.sort_by! &.filename
-    requires_with_timestamps == new_requires_with_timestamps
+  # Hash once per process with the same streaming algorithm as the caller.
+  private def generator_compiler_identity : String
+    Compiler.executable_stamp
   end
+
+  # Compares the complete source set and its contents. A packaged seed also
+  # has an installation timestamp contract (see `#seeded_macro_run`).
+  private def reusable_previous_compilation(filename : String, executable_path : String, recorded_requires_path : String, requires_path : String,
+                                            *, seed : Bool = false) : MacroCompilation?
+    return unless File.exists?(executable_path) && File.exists?(recorded_requires_path) && File.exists?(requires_path)
+
+    publication = MacroPublication.from_json(File.read(recorded_requires_path))
+    bytes = File.read(requires_path)
+    return unless publication.manifest_hash == IncrementalCache.content_hash(bytes)
+    manifest = MacroCompilation.from_json(bytes)
+    host = host_compiler
+    return unless manifest.list_of_flags == host.flags
+    return unless manifest.compiler_identity == generator_compiler_identity
+    return unless seed || manifest.host_build_identity == host.build_shape_identity
+    if manifest.working_directory != Dir.current
+      return unless seed
+      # Absolute source identities can travel with the installed stdlib.
+      # A relative macro input, nested invocation or shell command cannot.
+      inputs = manifest.inputs
+      return unless inputs.macro_read_files.empty? && inputs.macro_file_checks.empty? &&
+                    inputs.macro_program_runs.empty? && inputs.direct_evidence.commands.all? { |key, _| DirectMacroEvidence::GC_VERSION_PROBES.includes?(key) }
+    end
+
+    required_files = Set{filename}
+    dependencies = publication.list_of_requires
+    return unless dependencies == manifest.inputs.list_of_requires
+    dependencies.each do |dependency|
+      required_files.concat(dependency.list_of_found_filenames)
+    end
+
+    sources = manifest.list_of_sources
+    return unless sources.size == required_files.size
+    buffer = Bytes.new(IncrementalCache::HASH_BUFFER_SIZE)
+    sources.sort_by! &.filename
+    required_files.to_a.sort!.each_with_index do |required_file, index|
+      recorded = sources[index]
+      return unless recorded.filename == required_file
+      source_info = File.info(required_file)
+      return unless source_info.file? && source_info.size == recorded.byte_size
+      return if seed && source_info.modification_time.to_unix != recorded.epoch
+      return unless recorded.content_hash == IncrementalCache.hash_file(required_file, buffer)
+    end
+
+    return unless manifest.executable_hash == IncrementalCache.hash_file(executable_path, buffer)
+    return if manifest.inputs.reason_changed(program: self)
+    manifest
+  rescue IO::Error | JSON::Error | CrystalPath::NotFoundError | OverflowError | ArgumentError
+    nil
+  end
+  {% end %}
 end

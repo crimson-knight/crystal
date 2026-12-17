@@ -26,6 +26,9 @@ module Crystal::InferReuse
     end
 
     @list_of_file_edits = [] of FileEdit
+    # The text each edited file was compared and re-typed from, read once:
+    # the record keeps this text, not what the file holds after the build.
+    @new_text_by_edited_filename = {} of String => String
     @list_of_new_files = [] of NewFile
     @list_of_top_level_edits = [] of TopLevelEdit
     # What the require that found each new file finds now, by the new file.
@@ -40,7 +43,7 @@ module Crystal::InferReuse
     @removed_def_count = 0
     @retyped_instance_count = 0
     @new_typed_def_count = 0
-    @program_run_count = 0
+    @program_run_count = Atomic(UInt32).new(0_u32)
     @program_run_seconds = 0.0
     @program_run_reason : String? = nil
     # When this build began to compare the sources (see `SourceRecord#sources_checked_at`).
@@ -85,7 +88,7 @@ module Crystal::InferReuse
       report.removed_methods = @removed_def_count
       report.retyped_instances = @retyped_instance_count
       report.new_typed_defs = @new_typed_def_count
-      report.program_runs = @program_run_count
+      report.program_runs = @program_run_count.get(:acquire)
       report.program_run_seconds = @program_run_seconds
       report.program_run_reason = @program_run_reason
       report.build_child_footprint_bytes = Footprint.of(::Process.pid)
@@ -98,6 +101,8 @@ module Crystal::InferReuse
         report.write
       end
       decision
+    ensure
+      program.cleanup_files
     end
 
     private def decision_reason : String
@@ -156,6 +161,15 @@ module Crystal::InferReuse
     private def check_sources : Nil
       @check_started_at = Time.utc
       record = @kept.record
+      inputs = program.macro_program_inputs || raise Refusal.new("missing input observations")
+      if reason = inputs.reason_incomplete
+        raise Refusal.new(reason)
+      end
+      expected_runs = record.list_of_program_runs.map { |run| Program::MacroProgramRun.new(run.filename, run.list_of_arguments) }
+      unless inputs.macro_program_runs.tally == expected_runs.tally
+        raise Refusal.new("missing macro invocations")
+      end
+      @kept.compiler.direct_evidence = inputs.direct_evidence
 
       record.list_of_requires.each_with_index do |result, index|
         found = begin
@@ -194,20 +208,26 @@ module Crystal::InferReuse
         current = File.exists?(filename) ? File.read(filename) : nil
         raise Refusal.new("a macro read #{filename}, which changed") unless current == content
       end
-      record.output_by_command.each do |command, output|
-        current = begin
-          text = `#{command}`
-          $?.success? ? text : nil
-        rescue
-          nil
-        end
-        raise Refusal.new("a macro ran `#{command}`, whose output changed") unless current == output
+      unless inputs.direct_evidence.commands.keys.to_set == record.output_by_command.keys.to_set
+        raise Refusal.new("incomplete command observations")
       end
-      if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again(record))
+      if record.output_by_command.any? { |cmd, _| !DirectMacroEvidence::GC_VERSION_PROBES.includes?(cmd) }
+        raise Refusal.new("macro commands require fresh expansion")
+      end
+      if reason = inputs.direct_evidence.reason_changed(false)
+        raise Refusal.new(reason)
+      end
+      if !record.list_of_program_runs.empty? && (reason = reason_to_run_programs_again)
         @program_run_reason = reason
         started = Time.instant
         run_programs_again(record.list_of_program_runs)
-        @program_run_count = record.list_of_program_runs.size
+        refreshed = program.macro_program_inputs || raise Refusal.new("missing replay inputs")
+        unless refreshed.macro_program_runs.tally == expected_runs.tally
+          raise Refusal.new("incomplete macro replay")
+        end
+        if reason = refreshed.reason_changed(@kept.compiler.n_threads.to_u32, program, replay_commands: false, direct_checked: true)
+          raise Refusal.new(reason)
+        end
         @program_run_seconds = (Time.instant - started).total_seconds
       end
       record.existence_by_checked_file.each do |filename, exists|
@@ -227,6 +247,7 @@ module Crystal::InferReuse
         next if new_text == old_text
         begin
           @list_of_file_edits << FileEdit.compare(program, filename, old_text, new_text)
+          @new_text_by_edited_filename[filename] = new_text
         rescue ex : Refusal
           if reason = TopLevelEdit.refusal_reason(program, @kept.node, record, filename)
             raise Refusal.new("#{ex.message}, and its top-level code cannot be typed alone: #{reason}")
@@ -259,43 +280,14 @@ module Crystal::InferReuse
     # Why the programs the kept build's macros ran (`run`) must run again,
     # or `nil` when none of them can print anything new.
     #
-    # Running all of them again on every build (7,206 runs of the ECR
-    # processor, 26 s, in an Amber app of 300 resources) only finds a change
-    # when something such a program reads changed: its own source, which
-    # lies in its folder, or the files its arguments name, and what lies
-    # next to them (a template's layout). So they run again only when a file
-    # under the working directory was modified since the sources were last
-    # compared and that file lies in the folder of a macro program, is named
-    # by a program's argument or lies in a folder an argument names, or lies
-    # next to a file an argument names and is no Crystal source the
-    # comparison covers. A program that reads other files, the clock or the
-    # network is not run again for an edit elsewhere;
-    # `CRYSTAL_INFER_REUSE_RUN_PROGRAMS=1` runs every program again, as
-    # before.
-    private def reason_to_run_programs_again(record : SourceRecord) : String?
+    # A touch alone leaves the output reusable. Missing observations,
+    # changed contents and changes to a directory listing require a run.
+    private def reason_to_run_programs_again : String?
       return "CRYSTAL_INFER_REUSE_RUN_PROGRAMS=1" if ENV["CRYSTAL_INFER_REUSE_RUN_PROGRAMS"]? == "1"
 
-      working_directory = @request.working_directory
-      changed_files = ChangedFiles.under(working_directory, record.sources_checked_at, list_of_output_paths)
-      return "more than #{ChangedFiles::MAXIMUM_ENTRY_COUNT} entries under #{working_directory}" if changed_files.overflowed?
-      return nil if changed_files.list_of_paths.empty?
-
-      list_of_runs = record.list_of_program_runs.map { |run| {run.filename, run.list_of_arguments} }
-      ProgramRunInputs.new(list_of_runs, working_directory).reason_to_run_again(changed_files.list_of_paths) do |path|
-        record.text_by_filename.has_key?(path)
-      end
-    end
-
-    # The files this build writes, which are modified after every build:
-    # the executable and its debug companion.
-    private def list_of_output_paths : Array(String)
-      argv = @request.argv
-      index = argv.index { |argument| argument == "-o" || argument == "--output" }
-      output = index ? argv[index + 1]? : argv.find(&.starts_with?("--output=")).try(&.lchop("--output="))
-      return [] of String unless output
-
-      path = File.expand_path(output, @request.working_directory)
-      [path, "#{path}.dwarf", "#{path}.dwarf.tmp"]
+      inputs = program.macro_program_inputs
+      return "the kept build recorded no inputs of its macro programs" unless inputs
+      inputs.reason_changed(@kept.compiler.n_threads.to_u32, program, direct_checked: true)
     end
 
     # How many programs a macro ran at once while the build is checked, at
@@ -311,6 +303,9 @@ module Crystal::InferReuse
     # after one run of each program has compiled it.
     private def run_programs_again(list_of_runs : Array(SourceRecord::ProgramRun)) : Nil
       program.compiled_macros_cache.clear
+      # The runs observe their inputs again, as they read them now.
+      previous = program.macro_program_inputs || raise Refusal.new("missing macro input tree")
+      previous.clear(preserve_compilation: true)
       compiled_filenames = Set(String).new
       list_of_other_runs = [] of SourceRecord::ProgramRun
       list_of_runs.each do |run|
@@ -354,7 +349,8 @@ module Crystal::InferReuse
       rescue ex
         raise Refusal.new("a macro program #{run.filename} no longer compiles or runs: #{ex.message}")
       end
-      raise Refusal.new("a macro ran #{run.filename}, whose output changed") unless current == run.output
+      @program_run_count.add(1_u32, :relaxed)
+      raise Refusal.new("a macro ran #{run.filename}, whose output changed") unless current && current == run.output
     end
 
     private def retype_changed_defs : Nil
@@ -432,8 +428,7 @@ module Crystal::InferReuse
       end
 
       @list_of_file_edits.each do |edit|
-        text = File.read(edit.filename)
-        @kept.record.add_source(edit.filename, text)
+        @kept.record.add_source(edit.filename, @new_text_by_edited_filename[edit.filename])
       end
       @list_of_top_level_edits.each do |top_level_edit|
         @kept.record.add_source(top_level_edit.filename, top_level_edit.text)
@@ -442,8 +437,30 @@ module Crystal::InferReuse
         @kept.record.add_source(new_file.filename, new_file.text)
         program.requires << new_file.filename
       end
+      return if @list_of_grown_requires.empty?
+      updates = {} of {String, String?} => Array(String)
       @list_of_grown_requires.each do |(index, result)|
         @kept.record.list_of_requires[index] = result
+        updates[{result.filename, result.relative_to}] = result.list_of_found_files
+      end
+      # SourceRecord also contains generator selections. Index updates by
+      # original query and apply each one to all occurrences in one pass.
+      program.recorded_requires.each_with_index do |query, position|
+        next unless files = updates[{query.filename, query.relative_to}]?
+        updated = query.copy_with(list_of_found_filenames: files.dup)
+        program.lookup_evidence.list_of_digests[position] = IncrementalCache.content_hash(updated.to_json)
+        program.recorded_requires[position] = updated
+        if inputs = program.macro_program_inputs
+          inputs.list_of_requires[position] = updated
+        end
+      end
+      program.list_of_glob_requires.each_with_index do |glob, position|
+        next unless files = updates[{glob.filename, glob.relative_to}]?
+        updated_glob = glob.copy_with(list_of_found_filenames: files.dup)
+        program.list_of_glob_requires[position] = updated_glob
+        if inputs = program.macro_program_inputs
+          inputs.list_of_glob_requires[position] = updated_glob
+        end
       end
     end
 
@@ -579,13 +596,24 @@ module Crystal::InferReuse
         place = expansion.site.try(&.expanded_location)
         output = expansion.output || raise Refusal.new("a macro that listed methods (#{place}) left no output")
         record.method_list_replay = MethodListReplay.new(expansion.list_of_reads, affected_added, affected_removed)
+        # A comparison is not another occurrence in the retained build.
+        # Verify its reads against the original observations and discard
+        # them whether the comparison succeeds or raises.
+        retained = @kept.compiler.direct_evidence
+        checked = DirectMacroEvidence.new
+        @kept.compiler.direct_evidence = checked
         new_output = begin
-          expansion.rerun
+          text = expansion.rerun
+          unless checked.list_of_events.all? { |event| retained.list_of_events.includes?(event) }
+            raise Refusal.new("a macro listing acquired new inputs")
+          end
+          text
         rescue ex : Refusal
           raise ex
         rescue ex
           raise Refusal.new("a macro that listed methods (#{place}) raised when run again: #{ex.message}")
         ensure
+          @kept.compiler.direct_evidence = retained
           record.method_list_replay = nil
         end
         shift = MethodListExpansion.compare(program, output, new_output)

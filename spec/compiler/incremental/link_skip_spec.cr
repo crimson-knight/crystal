@@ -141,9 +141,12 @@ describe "Compiler with --incremental: skipping the linker" do
       digest_before = digest_of(executable)
 
       build_incrementally(program, executable).compilation_skipped?.should be_true
-      # A touched file is compiled again; every object file comes out the
-      # same, and the linker is skipped.
+      # Touching a file without changing its content reuses the build.
       touch_later(helper)
+      build_incrementally(program, executable).compilation_skipped?.should be_true
+      # A comment edit changes the file content so compilation runs; every
+      # object file comes out the same, and the linker is skipped.
+      File.write(helper, HELPER_SOURCE + "# comment\n")
       rebuild = build_incrementally(program, executable)
       rebuild.compilation_skipped?.should be_false
       rebuild.link_skipped?.should be_true
@@ -289,7 +292,7 @@ describe "Compiler with --incremental: skipping the linker" do
       first_module_hash = Crystal::LinkRecord.from_json(record_text).list_of_module_hashes.compact.first
       File.write(record_filename, record_text.sub(first_module_hash, "0" * first_module_hash.size))
 
-      touch_later(helper)
+      File.write(helper, HELPER_SOURCE + "# force rebuild\n")
       rebuild = build_incrementally(program, executable)
       rebuild.compilation_skipped?.should be_false
       rebuild.link_skipped?.should be_false
@@ -330,6 +333,7 @@ describe "Compiler with --incremental: skipping the linker" do
 
   it "locks one output path at a time" do
     with_tempfile("link_skip_output_lock") do |directory|
+      Dir.mkdir_p(directory)
       executable = File.expand_path(File.join(directory, "program"))
 
       Crystal::LinkRecord.with_output_lock(executable) do
@@ -344,3 +348,335 @@ describe "Compiler with --incremental: skipping the linker" do
     end
   end
 end
+
+{% if flag?(:unix) %}
+  describe "destination exclusion" do
+    it "locks the parent inode for alias paths and follows an uncached writer's final symlink" do
+      with_tempfile("linked_destinations") do |directory|
+        real = File.join(directory, "real")
+        other = File.join(directory, "other")
+        Dir.mkdir_p(other)
+        _, first = write_program(real)
+        _, second = write_program(other, HELPER_SOURCE.sub("110", "221"))
+        output = File.join(real, "app")
+        build_incrementally(first, output)
+        Process.capture(output).should eq("111\n")
+        link = File.join(other, "app")
+        File.symlink(output, link)
+        alias_dir = File.join(directory, "alias")
+        File.symlink(real, alias_dir)
+        Crystal::LinkRecord.destination(link).should eq(File.realpath(output))
+        completed = Channel(Bool).new
+        Crystal::LinkRecord.with_output_lock(output) do
+          File.open(alias_dir) do |parent|
+            expect_raises(IO::Error) { parent.flock_exclusive(blocking: false) }
+          end
+          spawn do
+            compiler = Crystal::Compiler.new
+            compiler.prelude = "empty"
+            compiler.debug = Crystal::Debug::None
+            compiler.compile(Crystal::Compiler::Source.new(second, File.read(second)), link)
+            completed.send(true)
+          end
+          sleep 2.seconds
+          Process.capture(output).should eq("111\n")
+        end
+        completed.receive.should be_true
+        Process.capture(output).should eq("222\n")
+        File.symlink?(link).should be_true
+        kept_the_executable?(build_incrementally(first, output)).should be_false
+        Process.capture(output).should eq("111\n")
+      end
+    end
+  end
+{% end %}
+
+private def with_built_link_record(case_name : String, &) : Nil
+  with_tempfile(case_name, file: __FILE__) do |directory|
+    _, program = write_program(directory)
+    executable = File.expand_path(File.join(directory, "program"))
+    build_incrementally(program, executable)
+
+    cache_directory = cache_directory_of(program)
+    record = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+    yield cache_directory, record
+  end
+end
+
+describe ".write" do
+  it "replaces the record with the executable and object stamps from the build" do
+    with_built_link_record("link_record_write") do |cache_directory, record|
+      Crystal::LinkRecord.write(cache_directory, record.output_filename, record.link_command,
+        record.list_of_object_names, [] of String)
+
+      written = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+      written.output_filename.should eq(record.output_filename)
+      written.link_command.should eq(record.link_command)
+      written.executable_stamp.should eq(record.executable_stamp)
+      written.executable_hash.should eq(record.executable_hash)
+      written.list_of_object_names.should eq(record.list_of_object_names)
+      written.list_of_object_stamps.should eq(record.list_of_object_stamps)
+      written.inputs_hash.should eq("")
+    end
+  end
+
+  context "at the boundary with zero object names" do
+    it "writes a record with zero object stamps" do
+      with_built_link_record("link_record_write_zero_objects") do |cache_directory, record|
+        Crystal::LinkRecord.write(cache_directory, record.output_filename, record.link_command,
+          [] of String, [] of String)
+
+        written = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+        written.list_of_object_names.should be_empty
+        written.list_of_object_stamps.should be_empty
+      end
+    end
+  end
+
+  context "just past the boundary with one missing object" do
+    it "removes the previous record and leaves the record path absent" do
+      with_built_link_record("link_record_write_missing_object") do |cache_directory, record|
+        object_name = record.list_of_object_names.first
+        File.delete(File.expand_path(object_name, cache_directory))
+
+        Crystal::LinkRecord.write(cache_directory, record.output_filename, record.link_command,
+          [object_name], [] of String)
+
+        Crystal::LinkRecord.read?(cache_directory).should be_nil
+        File.exists?(Crystal::LinkRecord.filename(cache_directory)).should be_false
+      end
+    end
+  end
+end
+
+describe ".read?" do
+  it "reads the persisted linker inputs for the built executable" do
+    with_built_link_record("link_record_read") do |cache_directory, record|
+      read = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+      read.output_filename.should eq(record.output_filename)
+      read.link_command.should eq(record.link_command)
+      read.list_of_object_names.should eq(record.list_of_object_names)
+      read.inputs_hash.should eq(record.inputs_hash)
+    end
+  end
+
+  context "at the boundary with the closing brace as the final byte" do
+    it "reads the complete record" do
+      with_built_link_record("link_record_read_complete") do |cache_directory, record|
+        File.write(Crystal::LinkRecord.filename(cache_directory), record.to_json)
+
+        read = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+        read.to_json.should eq(record.to_json)
+      end
+    end
+  end
+
+  context "just past the boundary with the closing brace removed" do
+    it "returns nil for the truncated record" do
+      with_built_link_record("link_record_read_truncated") do |cache_directory, record|
+        json = record.to_json
+        File.write(Crystal::LinkRecord.filename(cache_directory), json.byte_slice(0, json.bytesize - 1))
+
+        Crystal::LinkRecord.read?(cache_directory).should be_nil
+      end
+    end
+  end
+end
+
+describe ".bind_inputs" do
+  it "binds the emitted input cache to the recorded executable" do
+    with_built_link_record("link_record_bind") do |cache_directory, record|
+      input_cache = File.join(cache_directory, Crystal::IncrementalCache::CACHE_FILENAME)
+      record.inputs_hash = ""
+      File.write(Crystal::LinkRecord.filename(cache_directory), record.to_json)
+
+      Crystal::LinkRecord.bind_inputs(cache_directory)
+
+      bound = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+      bound.inputs_hash.should eq(Crystal::IncrementalCache.hash_file(input_cache))
+      bound.executable_hash.should eq(record.executable_hash)
+    end
+  end
+
+  context "at the boundary with a zero-byte input cache file" do
+    it "binds the digest of the empty file" do
+      with_built_link_record("link_record_bind_empty") do |cache_directory, _record|
+        input_cache = File.join(cache_directory, Crystal::IncrementalCache::CACHE_FILENAME)
+        File.write(input_cache, "")
+
+        Crystal::LinkRecord.bind_inputs(cache_directory)
+
+        bound = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+        bound.inputs_hash.should eq(Crystal::IncrementalCache.hash_file(input_cache))
+      end
+    end
+  end
+
+  context "just past the boundary with the input cache file missing" do
+    it "leaves an unbound record unbound" do
+      with_built_link_record("link_record_bind_missing") do |cache_directory, record|
+        input_cache = File.join(cache_directory, Crystal::IncrementalCache::CACHE_FILENAME)
+        record.inputs_hash = ""
+        File.write(Crystal::LinkRecord.filename(cache_directory), record.to_json)
+        File.delete(input_cache)
+
+        Crystal::LinkRecord.bind_inputs(cache_directory)
+
+        unbound = Crystal::LinkRecord.read?(cache_directory).should_not be_nil
+        unbound.inputs_hash.should eq("")
+      end
+    end
+  end
+end
+
+describe "#matches_inputs?" do
+  it "matches the digest of the emitted input cache" do
+    with_built_link_record("link_record_match_inputs") do |cache_directory, record|
+      input_cache = File.join(cache_directory, Crystal::IncrementalCache::CACHE_FILENAME)
+      record.matches_inputs?(Crystal::IncrementalCache.hash_file(input_cache)).should be_true
+    end
+  end
+
+  context "at the boundary with the digest of an empty file" do
+    it "accepts the tagged empty-file digest" do
+      with_built_link_record("link_record_match_one_byte") do |_cache_directory, record|
+        record.inputs_hash = Crystal::IncrementalCache.content_hash("")
+        record.matches_inputs?(Crystal::IncrementalCache.content_hash("")).should be_true
+      end
+    end
+  end
+
+  context "just past the boundary with equal empty digests" do
+    it "rejects an empty match" do
+      with_built_link_record("link_record_match_empty") do |_cache_directory, record|
+        record.inputs_hash = ""
+        record.matches_inputs?("").should be_false
+      end
+    end
+  end
+end
+
+describe "#describes_executable?" do
+  context "at the boundary of the recorded path" do
+    it "keeps a matching product after reopening the record" do
+      with_built_link_record("exact_product") do |directory, link|
+        current = Crystal::LinkRecord.read?(directory).should_not be_nil
+        current.describes_executable?(directory, link.output_filename).should be_true
+      end
+    end
+  end
+
+  context "just past the boundary of the recorded path" do
+    it "rejects a different output path" do
+      with_built_link_record("other_product") do |directory, link|
+        link.describes_executable?(directory, link.output_filename + "x").should be_false
+      end
+    end
+  end
+
+  it "describes the executable that prints the fixture value" do
+    with_built_link_record("link_record_describe_executable") do |cache_directory, record|
+      executable = record.output_filename
+      record.describes_executable?(cache_directory, executable).should be_true
+      Process.capture(executable).should eq("111\n")
+    end
+  end
+
+  {% if flag?(:unix) %}
+    context "at the boundary with owner read and execute permission" do
+      it "accepts the executable" do
+        with_built_link_record("link_record_describe_owner_execute") do |cache_directory, record|
+          File.chmod(record.output_filename, 0o500)
+          record.describes_executable?(cache_directory, record.output_filename).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary with the last execute bit cleared" do
+      it "rejects the file with its original stamp and contents" do
+        with_built_link_record("link_record_describe_no_execute") do |cache_directory, record|
+          executable = record.output_filename
+          File.chmod(executable, 0o400)
+
+          Crystal::CachedObjectRecord::FileStamp.of?(executable).should eq(record.executable_stamp)
+          record.describes_executable?(cache_directory, executable).should be_false
+        end
+      end
+    end
+  {% end %}
+end
+
+describe ".destination" do
+  context "at the boundary of a missing output file" do
+    it "retains the requested path before the first link" do
+      with_tempdir("destination") do
+        Crystal::LinkRecord.destination("app").should eq(File.join(Dir.current, "app"))
+      end
+    end
+  end
+
+  context "just past the boundary with a malformed path" do
+    it "rejects an embedded NUL" do
+      expect_raises(ArgumentError) { Crystal::LinkRecord.destination("app\0extra") }
+    end
+  end
+
+  it "expands a direct path to the built executable" do
+    with_built_link_record("link_record_destination") do |_cache_directory, record|
+      executable = record.output_filename
+      path = "#{File.dirname(executable)}/./#{File.basename(executable)}"
+      Crystal::LinkRecord.destination(path).should eq(executable)
+    end
+  end
+
+  {% if flag?(:unix) %}
+    context "at the boundary with a final symlink whose target exists" do
+      it "returns the physical path to the executable" do
+        with_built_link_record("link_record_destination_symlink") do |_cache_directory, record|
+          executable = record.output_filename
+          link = File.join(File.dirname(executable), "output-link")
+          File.symlink(executable, link)
+
+          Crystal::LinkRecord.destination(link).should eq(File.realpath(executable))
+        end
+      end
+    end
+
+    context "just past the boundary with the symlink target missing" do
+      it "raises File::NotFoundError" do
+        with_built_link_record("link_record_destination_dangling") do |_cache_directory, record|
+          executable = record.output_filename
+          link = File.join(File.dirname(executable), "output-link")
+          File.symlink(executable, link)
+          File.delete(executable)
+
+          expect_raises(File::NotFoundError) { Crystal::LinkRecord.destination(link) }
+        end
+      end
+    end
+  {% end %}
+end
+
+{% if flag?(:unix) %}
+  describe "output link count" do
+    it "accepts one link, refuses two, and links again after the alias is removed" do
+      with_tempfile("hard_link_transition") do |directory|
+        helper, program = write_program(directory)
+        path = File.expand_path(File.join(directory, "app"))
+        other = File.join(directory, "other")
+        build_incrementally(program, path)
+        Process.capture(path).should eq("111\n")
+        File.link(path, other)
+        File.write(helper, HELPER_SOURCE.sub("110", "221"))
+        expect_raises(Crystal::CompilerError, "ambiguous output destination: #{path}") do
+          build_incrementally(program, path)
+        end
+        Process.capture(path).should eq("111\n")
+        Process.capture(other).should eq("111\n")
+        File.delete(other)
+        build_incrementally(program, path).link_skipped?.should be_false
+        Process.capture(path).should eq("222\n")
+      end
+    end
+  end
+{% end %}

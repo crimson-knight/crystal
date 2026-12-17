@@ -225,6 +225,7 @@ module Crystal
 
         File.rename(pending_incremental_cache_filename,
           File.join(File.dirname(pending_incremental_cache_filename), IncrementalCache::CACHE_FILENAME))
+        LinkRecord.bind_inputs(@handoff.output_directory)
       end
 
       private def write_dwarf_companion : Nil

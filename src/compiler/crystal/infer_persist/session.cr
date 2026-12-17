@@ -62,9 +62,15 @@ module Crystal::InferPersist
         return {"the snapshot is not a snapshot file", nil, 0.0, bytesize} unless String.new(magic) == MAGIC
         header_bytesize = file.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
         return {"the snapshot header is damaged", nil, 0.0, bytesize} if header_bytesize > 1_u32 << 24
+        return {"the snapshot could not be read: invalid header size", nil, 0.0, bytesize} if header_bytesize > file.size - file.pos
         header = Header.from_json(file.read_string(header_bytesize))
         if mismatch = header.mismatch(Header.current(@list_of_arguments))
           return {mismatch, nil, 0.0, bytesize}
+        end
+        # Validate the same descriptor that SnapshotReader will consume.
+        # A concurrent rename can only make the companion disagree.
+        unless File.read("#{@filename}.digest") == IncrementalCache.snapshot_hash(file)
+          return {"the snapshot could not be read: digest mismatch", nil, 0.0, bytesize}
         end
         externals = [@compiler.as(Void*), STDOUT.as(Void*), STDERR.as(Void*)]
         GC.disable
@@ -189,7 +195,9 @@ module Crystal::InferPersist
         written = true
       end
       if success && written && File.exists?(temporary_filename)
+        digest = IncrementalCache.hash_file(temporary_filename)
         File.rename(temporary_filename, @filename)
+        IncrementalCache.atomic_write("#{@filename}.digest", digest)
       else
         File.delete?(temporary_filename)
         File.delete?(@filename)

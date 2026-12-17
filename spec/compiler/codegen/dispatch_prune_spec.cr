@@ -354,8 +354,8 @@ describe "Code gen: dispatch pruning" do
       build.call(source, 1)
       Process.capture(executable).should eq("1\n")
 
-      # The same program again: every module can be skipped.
-      stats = build.call(source, 2)
+      # A comment edit triggers compilation without changing code: every module can be skipped.
+      stats = build.call(source + "# turn 2\n", 2)
       stats.skipped_units.should be > 10
       Process.capture(executable).should eq("1\n")
 

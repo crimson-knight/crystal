@@ -8,7 +8,7 @@ module Crystal::InferReuse
     getter? reused : Bool
     getter reason : String
     # The process that becomes the build server when this build succeeds.
-    getter server_pid : Int64 = ::Process.pid
+    getter server_pid : UInt32 = ::Process.pid.to_u32
     property retype_seconds : Float64? = nil
     property changed_methods : Int32? = nil
     property added_methods : Int32? = nil
@@ -19,7 +19,7 @@ module Crystal::InferReuse
     property retyped_instances : Int32? = nil
     property new_typed_defs : Int32? = nil
     # Programs a macro ran (`run`) that were run again, and how long that took.
-    property program_runs : Int32? = nil
+    property program_runs : UInt32? = nil
     property program_run_seconds : Float64? = nil
     # Why the programs were run again (`nil` when they were not, or when the
     # kept build ran none).

@@ -136,7 +136,7 @@ class Crystal::Command
       options.shift
       init
     when "build".starts_with?(command)
-      if InferReuse.client?(options[1..])
+      if !reads_stdin? && InferReuse.client?(options[1..])
         InferReuse::Client.run(options.dup)
       end
       options.shift
@@ -324,6 +324,16 @@ class Crystal::Command
     Init.run(options)
   end
 
+  # A retained program can re-read disk sources. Only this process has
+  # the current stdin bytes, including when a disk file has the same name.
+  private def reads_stdin? : Bool
+    arguments = @original_options
+    if defaults = Command.crystal_opts
+      arguments = defaults + arguments
+    end
+    arguments.any? { |option| option == "--stdin-filename" || option.starts_with?("--stdin-filename=") }
+  end
+
   private def build
     config = create_compiler "build"
     config.compiler.object_stage_handoff = @object_stage_handoff
@@ -331,7 +341,7 @@ class Crystal::Command
       config.compiler.infer_reuse_handoff = handoff
       config.compiler.infer_reuse_argv = @original_options
     end
-    config.compiler.infer_persist_argv = @original_options
+    config.compiler.infer_persist_argv = @original_options unless reads_stdin?
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
     config.build
   end
@@ -365,7 +375,9 @@ class Crystal::Command
       return
     end
 
-    output_filename = reserve_temp_executable(config.output_filename)
+    # Keep directory components for explicit outputs. A temporary name
+    # goes directly in the cache, even when the default path starts with "./".
+    output_filename = reserve_temp_executable(File.basename(config.output_filename))
 
     config.build output_filename
 
@@ -803,10 +815,10 @@ class Crystal::Command
 
     if output_path.ends_with_separator? || File.directory?(output_path)
       first_filename = sources.first.filename
-      output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").normalize.to_s
+      output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").to_s
 
       # Check if we'll overwrite the main source file
-      if !compiler.no_codegen? && !run && first_filename == File.expand_path(output_filename)
+      if !compiler.no_codegen? && !run && first_filename == LinkRecord.destination(output_filename)
         abort! "compilation will overwrite source file '#{Crystal.relative_filename(first_filename)}', either change its extension to '.cr' or specify an output file with '-o'", :USAGE_ERROR
       end
     else
@@ -1071,7 +1083,7 @@ class Crystal::Command
     Crystal.print_error(msg, @color)
   end
 
-  private def self.crystal_opts
+  protected def self.crystal_opts : Array(String)?
     ENV["CRYSTAL_OPTS"]?.try { |opts| Process.parse_arguments(opts) }
   rescue ex
     raise Error.new("Failed to parse CRYSTAL_OPTS: #{ex.message}")

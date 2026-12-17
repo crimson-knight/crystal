@@ -207,6 +207,10 @@ module Crystal
     # output, to record a target profile (see `FrontendTargetProfile`).
     property recorded_macro_shell_output_by_command : Hash(String, String)? = nil
 
+    # Ordered command expansions already consumed by this invocation.
+    # Semantic fallback consumes the matching prefix exactly once.
+    getter pending_macro_commands = [] of {String, String}
+
     {% unless flag?(:without_llvm) %}
       # Read only by codegen (fun.cr); a frontend-only build has no Compiler.
       property optimization_mode = Compiler::OptimizationMode::O0
@@ -570,11 +574,18 @@ module Crystal
       end
     end
 
-    # Makes the parts of a program loaded from a type-inference snapshot
-    # (`InferPersist`) that a snapshot can not hold: the default blocks of
-    # two hashes, and the keys of `#unions`, which are object ids sorted by
-    # value and so differ in the loading process.
+    # Rebuilds process-local state after loading a type-inference snapshot.
+    # Hash default blocks are absent and union keys depend on object IDs.
     def adopt_after_snapshot : Nil
+      {% unless flag?(:without_llvm) %}
+        # SnapshotWriter encodes every Compiler as external slot 1. The
+        # loaded host would therefore be the application compiler itself.
+        # Recreate it lazily so a generator build has its own flags, input
+        # digests and skip state. Keep the caller's observed inputs intact.
+        @host_compiler = nil
+        @compiled_macros_cache.clear
+      {% end %}
+
       temp_vars = Hash(String, Int32).new { |hash, prefix| hash[prefix] = 1 }
       temp_vars.merge!(@temp_vars)
       @temp_vars = temp_vars
@@ -662,14 +673,26 @@ module Crystal
       static_array.instantiate([type, NumberLiteral.new(size)] of TypeVar)
     end
 
-    record RecordedRequire, filename : String, relative_to : String? do
+    # A lookup as written, its optional origin and the exact ordered result
+    # selected by the resolver during this compilation.
+    record RecordedRequire, filename : String, relative_to : String?, list_of_found_filenames : Array(String) do
       include JSON::Serializable
     end
     property recorded_requires = [] of RecordedRequire
 
-    # Remembers that the program depends on this require.
-    def record_require(filename, relative_to) : Nil
-      recorded_requires << RecordedRequire.new(filename, relative_to)
+    {% unless flag?(:without_llvm) %}
+      getter lookup_evidence = LookupEvidence.new
+      getter selection_evidence = LookupEvidence.new
+    {% end %}
+
+    # Records the original query, its lookup origin and the ordered files
+    # selected during semantic analysis. An absent result records no files.
+    def record_require(filename : String, relative_to : String?, files : Array(String)?) : Nil
+      query = RecordedRequire.new(filename, relative_to, files || [] of String)
+      {% unless flag?(:without_llvm) %}
+        lookup_evidence.observe(query)
+      {% end %}
+      recorded_requires << query
     end
 
     # A glob require (`require "./models/**"`) and the files it found, in
@@ -694,11 +717,36 @@ module Crystal
     record MacroProgramRun, filename : String, list_of_arguments : Array(String) do
       include JSON::Serializable
     end
-    getter set_of_macro_program_runs = Set(MacroProgramRun).new
+    getter list_of_macro_program_runs = [] of MacroProgramRun
+    getter list_of_generator_queries = [] of RecordedRequire
+
+    # Provides the distinct tools for callers that only need membership.
+    def set_of_macro_program_runs : Set(MacroProgramRun)
+      list_of_macro_program_runs.to_set
+    end
+
+    # Returns distinct selection queries. Mutations affect only this copy.
+    def set_of_generator_queries : Set(RecordedRequire)
+      list_of_generator_queries.to_set
+    end
+
+    # Retains repeated selections even when two queries chose the same path.
+    def record_generator_selection(query : RecordedRequire) : Nil
+      {% unless flag?(:without_llvm) %}
+        selection_evidence.observe(query)
+      {% end %}
+      list_of_generator_queries << query
+    end
 
     def record_macro_program_run(filename : String, list_of_arguments : Array(String)) : Nil
-      set_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments)
+      list_of_macro_program_runs << MacroProgramRun.new(filename, list_of_arguments.dup)
     end
+
+    {% unless flag?(:without_llvm) %}
+      # Inputs observed before each macro program runs, when a later
+      # incremental build or the build server can reuse the result.
+      property macro_program_inputs : MacroProgramInputs? = nil
+    {% end %}
 
     def run_requires(node : Require, filenames, &) : Nil
       dependency_printer = compiler.try(&.dependency_printer)

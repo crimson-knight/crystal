@@ -53,6 +53,7 @@ module Crystal
       tempfiles.each do |tempfile|
         File.delete?(tempfile)
       end
+      tempfiles.clear
     end
   end
 

@@ -25,12 +25,8 @@ module Crystal::InferReuse
     record ProgramRun, filename : String, list_of_arguments : Array(String), output : String?
     getter list_of_program_runs = [] of ProgramRun
 
-    # When the build that typed the program read its sources, or a later
-    # build that reused it compared them: a file modified after this moment
-    # may hold something the program has not seen (see `Retyper`). Kept as
-    # Unix milliseconds, a plain number a type-inference snapshot
-    # (`InferPersist`) holds as it is; the truncation only moves the moment
-    # earlier, so no change is missed.
+    # Legacy comparison time retained for snapshot compatibility. Generator
+    # reuse checks the recorded contents and directory listings directly.
     @sources_checked_at_unix_ms : Int64 = Time.utc.to_unix_ms
 
     def sources_checked_at : Time
@@ -59,11 +55,17 @@ module Crystal::InferReuse
     end
 
     def add_file_read(filename : String, content : String?) : Nil
-      @content_by_read_file[filename] = content unless @content_by_read_file.has_key?(filename)
+      if @content_by_read_file.has_key?(filename) && @content_by_read_file[filename] != content
+        block("a macro read different versions of #{filename}")
+      end
+      @content_by_read_file[filename] = content
     end
 
     def add_file_check(filename : String, exists : Bool) : Nil
-      @existence_by_checked_file[filename] = exists unless @existence_by_checked_file.has_key?(filename)
+      if @existence_by_checked_file.has_key?(filename) && @existence_by_checked_file[filename] != exists
+        block("a macro saw #{filename} appear or disappear")
+      end
+      @existence_by_checked_file[filename] = exists
     end
 
     # The output of a command a macro ran (`nil` when it failed); a later
@@ -79,7 +81,7 @@ module Crystal::InferReuse
 
     def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
       run = ProgramRun.new(filename, list_of_arguments, output)
-      @list_of_program_runs << run unless @list_of_program_runs.includes?(run)
+      @list_of_program_runs << run
     end
 
     # Source lines whose line number macro output holds (`line_number`, a

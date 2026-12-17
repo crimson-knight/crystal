@@ -476,7 +476,9 @@ module Crystal
       @const_initializers.clear
       @class_var_initializers.clear
       @predefined_constants.clear
-      @compiled_macros_cache.clear
+      {% unless flag?(:without_llvm) %}
+        @compiled_macros_cache.clear
+      {% end %}
       @temp_vars.clear
       @macro_types.clear
       @finished_hooks.clear
