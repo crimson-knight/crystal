@@ -403,9 +403,8 @@ class Crystal::Command
     cache_directory = CacheDir.instance.dir
     TempExecutable.delete_stale(cache_directory)
     reservation = TempExecutable::Reservation.new(basename, cache_directory)
-    output_filename = reservation.path
-    at_exit { TempExecutable.delete(output_filename) unless reservation.lost? }
-    SignalCleanup.register { TempExecutable.delete(output_filename) unless reservation.lost? }
+    at_exit { reservation.cleanup }
+    SignalCleanup.register { reservation.cleanup }
     reservation
   end
 

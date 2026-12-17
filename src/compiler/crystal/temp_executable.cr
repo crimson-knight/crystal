@@ -46,6 +46,7 @@ module Crystal
     class Reservation
       getter path : String
       getter? lost = false
+      @link_started = false
       @placeholder : IO::FileDescriptor
 
       def initialize(basename : String, dir : String, random : ::Random? = nil)
@@ -68,7 +69,17 @@ module Crystal
 
       # Releases the placeholder before executing the linked product.
       def close : Nil
-        @placeholder.close unless @placeholder.closed?
+        return if @placeholder.closed?
+
+        # Errors and signals can arrive before the linker gets the lock.
+        @lost = true unless @link_started || owns?(@path)
+        @placeholder.close
+      end
+
+      # Cleans up after the compiler exits or a signal interrupts it.
+      def cleanup : Nil
+        close
+        TempExecutable.delete(@path) unless @lost || Dir.exists?(@path)
       end
 
       # Checks the placeholder under the same lock that protects the link.
@@ -91,6 +102,7 @@ module Crystal
               @lost = true
               raise CompilerError.new("lost temporary output reservation: #{filename}", :USAGE_ERROR)
             end
+            @link_started = true
             yield
           end
         end

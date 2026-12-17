@@ -665,6 +665,56 @@ describe "#with_output_lock" do
   end
 end
 
+describe "#cleanup" do
+  it "removes an owned placeholder if the compiler exits before linking" do
+    with_tempfile("early_exit") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        File.exists?(reservation.path).should be_true
+        reservation.cleanup
+        reservation.@placeholder.closed?.should be_true
+        File.exists?(reservation.path).should be_false
+      end
+    end
+  end
+
+  context "at the boundary of linker startup" do
+    it "removes its own partial output after an interrupted link" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("partial_link") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          reservation.@link_started.should be_false
+          reservation.with_output_lock(reservation.path) do
+            reservation.@link_started.should be_true
+            File.write(reservation.path, "partial")
+          end
+          reservation.cleanup
+          reservation.lost?.should be_false
+          File.exists?(reservation.path).should be_false
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with a replacement before linker startup" do
+    it "leaves another writer's file intact on repeated cleanup" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("early_replacement") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          File.delete(reservation.path)
+          File.write(reservation.path, "another writer")
+          reservation.cleanup
+          reservation.lost?.should be_true
+          reservation.cleanup
+          File.read(reservation.path).should eq("another writer")
+        end
+      end
+    end
+  end
+end
+
 describe "#close" do
   it "closes the descriptor even if the caller releases it twice" do
     pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
@@ -721,6 +771,7 @@ describe "#close" do
           end
           reservation.lost?.should be_true
           reservation.@placeholder.closed?.should be_true
+          reservation.cleanup
           replacement.same_file?(File.info(path)).should be_true
           File.size(path).should eq(0)
           File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
@@ -788,6 +839,7 @@ describe "#build" do
           reservation.lost?.should be_true
           reservation.@placeholder.closed?.should be_true
           File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+          reservation.cleanup
           File.read(sentinel).should eq("other writer")
           output = File.join(directory, "public")
           compiler.build(sources, output)
@@ -813,6 +865,7 @@ describe "#build" do
           end
           reservation.@placeholder.closed?.should be_true
           reservation.lost?.should be_true
+          reservation.cleanup
           File.read(reservation.path).should eq("x")
           compiler.build(sources, File.join(directory, "public"))
           Process.capture(File.join(directory, "public")).should eq("111\n")
