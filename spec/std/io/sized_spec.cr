@@ -177,21 +177,25 @@ describe "IO::Sized" do
       sized.read_remaining.should eq(2_u64)
     end
 
-    it "accepts the exact limit and leaves the next byte for the underlying IO" do
-      source = IO::Memory.new("abc!")
-      sized = IO::Sized.new(source, 3)
-      sized.skip(3_u16)
-      sized.read_remaining.should eq(0_u64)
-      source.gets_to_end.should eq("!")
+    context "at the boundary of the remaining bytes" do
+      it "leaves the next byte for the underlying IO" do
+        source = IO::Memory.new("abc!")
+        sized = IO::Sized.new(source, 3)
+        sized.skip(3_u16)
+        sized.read_remaining.should eq(0_u64)
+        source.gets_to_end.should eq("!")
+      end
     end
 
-    it "rejects one byte past the limit before consuming input" do
-      source = IO::Memory.new("abc!")
-      sized = IO::Sized.new(source, 3)
-      error = expect_raises(IO::EOFError) { sized.skip(4_i64) }
-      error.message.should eq("End of file reached")
-      sized.read_remaining.should eq(3_u64)
-      source.pos.should eq(0)
+    context "just past the boundary of the remaining bytes" do
+      it "raises before consuming input" do
+        source = IO::Memory.new("abc!")
+        sized = IO::Sized.new(source, 3)
+        error = expect_raises(IO::EOFError) { sized.skip(4_i64) }
+        error.message.should eq("End of file reached")
+        sized.read_remaining.should eq(3_u64)
+        source.pos.should eq(0)
+      end
     end
 
     it "keeps the remaining count when the underlying byte is missing" do
