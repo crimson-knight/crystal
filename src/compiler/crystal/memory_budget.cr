@@ -1,8 +1,9 @@
 module Crystal
-  # A limit on the memory one compilation should use, from
-  # `--memory-budget SIZE` or the `CRYSTAL_MEMORY_BUDGET` environment
-  # variable, for a build that runs in a container or runner with a fixed
-  # amount of memory.
+  # The whole-process scheduling target for a compilation. The default
+  # is the smallest of 4 GB decimal, three quarters of physical memory
+  # and the system limit. `--memory-ceiling` replaces the default policy.
+  # A system limit and any requested `--memory-budget` (or the environment
+  # value `CRYSTAL_MEMORY_BUDGET`) still bound the result.
   #
   # The compiler's memory peaks during type inference and IR generation
   # (Grant300: 4.65 GB and 5.4 GB with the defaults, notes/peak-4gb.md). A
@@ -27,10 +28,6 @@ module Crystal
   #
   # A budget is a ceiling: it never raises a setting given explicitly on
   # the command line.
-  #
-  # Without `--memory-budget` or `CRYSTAL_MEMORY_BUDGET`, a memory limit
-  # that the system sets on the compiler (a container's, see
-  # `.from_system_limit`) is the budget.
   struct MemoryBudget
     # The heap size, as a share of the budget, from which the collector
     # collects more often.
@@ -58,9 +55,25 @@ module Crystal
     # The smallest budget.
     MINIMUM_BYTES = 256_i64 * 1024 * 1024
 
+    # The public compiler's whole-process target in decimal bytes.
+    DEFAULT_CEILING_BYTES       = 4_000_000_000_i64
+    PHYSICAL_MEMORY_NUMERATOR   =             3_i64
+    PHYSICAL_MEMORY_DENOMINATOR =             4_i64
+
+    # A disabled compiler ceiling leaves independent system and user limits intact.
+    UNLIMITED_BYTES = Int64::MAX
+
     getter bytes : Int64
 
     def initialize(@bytes : Int64)
+    end
+
+    # Parses a compiler ceiling. The special value `none` disables automatic sizing.
+    def self.parse_ceiling(text : String) : MemoryBudget
+      return new(UNLIMITED_BYTES) if text.strip.downcase == "none"
+      parse(text)
+    rescue Error
+      raise Error.new("Invalid --memory-ceiling #{text.inspect}. Use none or a size of at least 256M (for example 8G).")
     end
 
     # Reads a size such as `4G`, `4096M`, `512m` or `4096` (megabytes).
@@ -175,7 +188,7 @@ module Crystal
 
     # The heap size from which the collector collects more often.
     def tight_heap_bytes : Int64
-      @bytes * HEAP_SHARE_PERCENT // 100
+      (@bytes // 100) * HEAP_SHARE_PERCENT + (@bytes % 100) * HEAP_SHARE_PERCENT // 100
     end
 
     def resident_ir_megabytes : Int32
@@ -190,18 +203,66 @@ module Crystal
       {@bytes - OBJECT_STAGE_RESERVE_BYTES, @bytes // 2}.max
     end
 
+    # Returns the uncapped target. A downstream build can override this one
+    # method to size the target for the host. Keep the result below
+    # UNLIMITED_BYTES, which is reserved for an explicit --memory-ceiling none.
+    def self.default_ceiling_target_bytes : UInt64
+      DEFAULT_CEILING_BYTES.to_u64
+    end
+
+    # Bounds the target by three quarters of physical RAM and the system
+    # limit, with a floor of MINIMUM_BYTES.
+    def self.default_ceiling(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                             system_limit : MemoryBudget? = from_system_limit) : MemoryBudget
+      new(default_ceiling_bytes(physical_memory_bytes, system_limit))
+    end
+
+    # Returns the same floored target for callers that work in bytes.
+    def self.default_ceiling_bytes(physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                                   system_limit : MemoryBudget? = from_system_limit) : Int64
+      target = default_ceiling_target_bytes
+      raise Error.new("Default memory ceiling must be below #{UNLIMITED_BYTES} bytes") if target >= UNLIMITED_BYTES
+      ceiling_bytes = target.to_i64
+      if physical_memory_bytes && physical_memory_bytes > 0
+        physical_share = (physical_memory_bytes // PHYSICAL_MEMORY_DENOMINATOR) * PHYSICAL_MEMORY_NUMERATOR
+        ceiling_bytes = Math.min(ceiling_bytes, physical_share)
+      end
+      ceiling_bytes = Math.min(ceiling_bytes, system_limit.bytes) if system_limit
+      Math.max(ceiling_bytes, MINIMUM_BYTES)
+    end
+
+    # Replaces automatic sizing with the explicit ceiling, then honors the
+    # smaller of that value, the system limit and any legacy budget.
+    def self.for_command(requested : MemoryBudget? = nil,
+                         physical_memory_bytes : Int64? = CodegenWorkerPool.physical_memory_bytes,
+                         system_limit : MemoryBudget? = from_system_limit,
+                         *, ceiling : MemoryBudget? = nil) : MemoryBudget
+      limit = ceiling || default_ceiling(physical_memory_bytes, nil)
+      limit = system_limit if system_limit && system_limit.bytes < limit.bytes
+      limit = requested if requested && requested.bytes < limit.bytes
+      new(Math.max(limit.bytes, MINIMUM_BYTES))
+    end
+
     # Lowers the settings of *compiler* that are above what this budget
-    # allows, and tells the collector about the budget.
-    def apply(compiler : Compiler) : Nil
+    # allows, and tells the collector about the budget. When an unflagged
+    # build has the full target, it keeps the default 256 MiB resident-IR spill
+    # threshold and small builds keep the front-end allocation floor while
+    # their heap remains below `#tight_heap_bytes`.
+    def apply(compiler : Compiler, *, explicit : Bool = true) : Nil
       compiler.memory_budget = self
-      if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
-        compiler.resident_ir_megabytes = resident_ir_megabytes
+      compiler.memory_budget_explicit = explicit
+      return if @bytes == UNLIMITED_BYTES
+      keeps_unflagged_defaults = !explicit && @bytes >= MemoryBudget.default_ceiling_target_bytes
+      unless keeps_unflagged_defaults
+        if compiler.resident_ir_megabytes <= 0 || compiler.resident_ir_megabytes > resident_ir_megabytes
+          compiler.resident_ir_megabytes = resident_ir_megabytes
+        end
       end
       worker_bytes = compiler.codegen_worker_memory_budget_bytes
       if worker_bytes.nil? || worker_bytes > object_stage_bytes
         compiler.codegen_worker_memory_budget_bytes = object_stage_bytes
       end
-      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR)
+      GCTuning.tighten_above(tight_heap_bytes, TIGHT_FREE_SPACE_DIVISOR, keeps_front_end_floor: keeps_unflagged_defaults)
     end
   end
 end

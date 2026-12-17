@@ -67,4 +67,12 @@ lib LibLLVMExt
                                                                     data : Void*)
   fun internalize_unreferenced_promotions = LLVMExtInternalizeUnreferencedPromotions(m : LibLLVM::ModuleRef, referenced_names : Char**,
                                                                                      name_count : UInt) : UInt
+  fun run_function_passes_in_batches = LLVMExtRunFunctionPassesInBatches(m : LibLLVM::ModuleRef,
+                                                                         functions : LibLLVM::ValueRef*,
+                                                                         function_count : UInt,
+                                                                         passes : Char*,
+                                                                         tm : LibLLVM::TargetMachineRef,
+                                                                         batch_size : UInt,
+                                                                         release_free_memory : LibLLVM::Bool,
+                                                                         error_message : Char**) : LibLLVM::Bool
 end

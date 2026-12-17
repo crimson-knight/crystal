@@ -4,13 +4,16 @@ module Crystal
   def self.relative_filename(filename)
     return filename unless filename.is_a?(String)
 
-    if base_file = filename.lchop? Dir.current
+    current = Dir.current
+    if base_file = filename.lchop? current
       ::Path::SEPARATORS.each do |sep|
         if file_prefix = base_file.lchop? sep
           return file_prefix
         end
       end
-      return base_file
+      # A sibling such as donor-cache shares the spelling of donor up
+      # to this point. Only a filesystem root already ends in a separator.
+      return base_file if base_file.empty? || ::Path::SEPARATORS.any? { |sep| current.ends_with?(sep) }
     end
     filename
   end

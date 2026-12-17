@@ -508,6 +508,11 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     replaced = target_type.add_def node
+    {% unless flag?(:without_llvm) %}
+      if node.receiver.is_a?(Path)
+        @program.std_dependencies.try &.declaration(target_type, node.location)
+      end
+    {% end %}
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -1271,6 +1276,11 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def attach_doc(type, node, annotations)
+    {% unless flag?(:without_llvm) %}
+      if type.is_a?(ModuleType)
+        @program.std_dependencies.try &.declaration(type, node.location)
+      end
+    {% end %}
     if @program.wants_doc?
       type.doc ||= node.doc
       type.doc ||= annotations_doc(annotations) if annotations

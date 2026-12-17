@@ -154,21 +154,24 @@ have a slow count of their own.
   program as one module and splits it only for emission, which takes about
   1.6 times as long.
 *--release-partition-workers* _NUM_::
-  Optimize at most _NUM_ release partitions at the same time. By default as
-  many run as fit in the memory budget (*--memory-budget*, or the memory
-  limit of a Linux container) or, without one, in three quarters of the
-  machine's memory, and at least one; never more than *--threads*.
+  Optimize at most _NUM_ release partitions concurrently. The active ceiling
+  and *--threads* may reduce this count. An explicit budget too small for a
+  single spilled partition produces an error with the estimated minimum.
+*--memory-ceiling* _SIZE_::
+  Set the whole-build memory target. By default the compiler uses the smallest
+  of 4,000,000,000 bytes, three quarters of physical RAM and any detected Linux
+  container or process limit, with a 256 MiB minimum. The compiler checks live
+  memory, reduces worker counts and spills bitcode. A single stage can exceed
+  the target before work can be split.
+  Use `8G` to raise the target to 8 GiB, `3072M` to lower it to 3 GiB, or
+  `none` to disable automatic sizing. Sizes use binary units and default to
+  MiB. System limits and explicit budgets still apply.
 *--memory-budget* _SIZE_::
-  Fit the compilation in about _SIZE_ of memory, for example `4G` or `4096M`
-  (also *CRYSTAL_MEMORY_BUDGET*). Near the budget the garbage collector
-  collects more often, less LLVM IR stays in memory during code generation,
-  the object file workers share the budget, and a release build optimizes
-  fewer partitions at a time. Without it, on Linux, the memory limit of the
-  process's control group (the smallest *memory.max* or *memory.high* of its
-  group and the groups above it, or the version 1 *memory.limit_in_bytes*)
-  or its *ulimit -v* or *ulimit -d* is the budget, when it is below the
-  machine's memory; so a build in a container with a memory limit adapts
-  all of these without a flag.
+  Lower the effective ceiling to at most _SIZE_ (also *CRYSTAL_MEMORY_BUDGET*).
+  The flag takes precedence over the environment. When both flags are present,
+  the smaller limit wins in either order. On Linux the compiler considers
+  cgroup v2 *memory.max* and *memory.high*, v1 *memory.limit_in_bytes*,
+  *ulimit -v* and *ulimit -d*. The default resident IR threshold is 256 MiB.
 *-s*, *--stats*::
   Print statistics about the different compiler stages for the current build.
   Output time and used memory for each compiler process.
