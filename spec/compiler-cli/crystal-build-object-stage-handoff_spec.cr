@@ -321,6 +321,39 @@ describe "Crystal::Compiler::ObjectStage" do
       {% end %}
     end
 
+    {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+      it "preserves the linked output and its debug companion when a comment edit reuses every partition" do
+        with_tempfile("split-reuse-cache", "split-reuse-source") do |cache_dir, program_dir|
+          with_temp_executable "split-reuse" do |output_path|
+            Dir.mkdir_p(program_dir)
+            program_path = File.join(program_dir, "program.cr")
+            text = File.read(fixture_path("multi-type.cr"))
+            File.write(program_path, text)
+            args = [crystal, "build", "--release", "--incremental", "--release-units", "2", "--memory-budget", "256M",
+                    "--dsymutil", "--stats", "-o", output_path, program_path]
+            first = Process.capture_result(args, env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
+            first.output.should contain("0/2 release partitions")
+            first.output.should_not contain("Linking skipped")
+            original_time = File.info(output_path).modification_time
+            {% if flag?(:darwin) %}
+              dwarf_time = File.info("#{output_path}.dwarf").modification_time
+            {% end %}
+            File.write(program_path, "#{text}\n# comment only\n")
+            File.touch(program_path, Time.utc + 5.seconds)
+            second = Process.capture_result(args, env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
+            second.output.should contain("2/2 release partitions")
+            second.output.should contain("Linking skipped (all .o files reused, binary unchanged)")
+            second.output.should contain("resumed split release partitions after raw handoff")
+            File.info(output_path).modification_time.should eq(original_time)
+            {% if flag?(:darwin) %}
+              File.info("#{output_path}.dwarf").modification_time.should eq(dwarf_time)
+            {% end %}
+            Process.capture_result(output_path).should(be_success).output.should eq(MULTI_TYPE_OUTPUT)
+          end
+        end
+      end
+    {% end %}
+
     context "just past the boundary of a linkable build" do
       it "exits with the status and the message of a build without handoff when the link fails" do
         with_tempfile("handoff-link-failure-cache", "handoff-link-failure-cache-in-process") do |cache_dir, in_process_cache_dir|
