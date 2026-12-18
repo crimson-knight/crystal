@@ -12,11 +12,12 @@ on:
     tags:
       - "v*-incremental-*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - name: Check out tag

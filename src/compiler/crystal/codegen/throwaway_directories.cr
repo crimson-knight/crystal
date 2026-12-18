@@ -1,4 +1,5 @@
 require "file_utils"
+require "../signal_cleanup"
 
 module Crystal
   # The throwaway directories of straight-through builds
@@ -107,35 +108,12 @@ module Crystal
     end
 
     # Deletes the open directories when the process exits, and when a
-    # signal stops it; the signal then takes its default action, so the
-    # process ends as it would have. A signal the process was started with
-    # ignored (`nohup`, a background job of a script) stays ignored, and the
-    # build goes on as it would have.
+    # signal stops it (see `SignalCleanup`; a signal the process was started
+    # with ignored stays ignored).
     private def self.install_handlers : Nil
       @@handlers_installed = true
       at_exit { delete_all }
-
-      {% if flag?(:unix) %}
-        {Signal::INT, Signal::TERM, Signal::HUP}.each do |signal|
-          next if ignored?(signal)
-
-          signal.trap do |received|
-            delete_all
-            received.reset
-            Process.signal(received, Process.pid)
-            Process.exit(128 + received.value)
-          end
-        end
-      {% end %}
+      SignalCleanup.register { delete_all }
     end
-
-    {% if flag?(:unix) %}
-      # Whether the process ignores *signal* (`SIG_IGN`).
-      private def self.ignored?(signal : Signal) : Bool
-        action = LibC::Sigaction.new
-        LibC.sigaction(signal.value, nil, pointerof(action)) == 0 &&
-          action.sa_sigaction.pointer == LibC::SIG_IGN.pointer
-      end
-    {% end %}
   end
 end

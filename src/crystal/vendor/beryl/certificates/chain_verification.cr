@@ -42,8 +42,10 @@ module Crystal::Beryl::Certificates
   # Every certificate on the path must satisfy (the profile that rustls-
   # webpki, Go and x509-limbo apply):
   # - version 3; no unknown critical extension; the authority and subject
-  #   key identifiers, authority information access and policy constraints
-  #   marked as RFC 5280 requires; a non-empty issuer; below the anchor, a
+  #   key identifiers and authority information access non-critical; no
+  #   policy constraints extension (RFC 5280 §4.2.1.11 requires it
+  #   critical, and Beryl does not process a critical one, so it counts as
+  #   unknown); a non-empty issuer; below the anchor, a
   #   serial number that is positive and at most 20 bytes (some Mozilla
   #   roots have a serial number of 0);
   # - inside its validity period at the validation time (anchors included);
@@ -104,8 +106,13 @@ module Crystal::Beryl::Certificates
 
     getter trust_store : TrustStore
     getter limits : Limits
+    # :nodoc:
+    getter instant_source : Proc(Time::Instant)
 
-    def initialize(@trust_store : TrustStore, *, @limits : Limits = Limits.new)
+    # Creates a verifier against *trust_store* with optional *limits* and
+    # monotonic clock *instant_source* (for tests).
+    def initialize(@trust_store : TrustStore, *, @limits : Limits = Limits.new,
+                   @instant_source : Proc(Time::Instant) = -> : Time::Instant { Time.instant })
     end
 
     # Verifies *leaf* through *list_of_intermediates* to an anchor of the
@@ -408,7 +415,7 @@ module Crystal::Beryl::Certificates
 
       def initialize(@verification : ChainVerification, list_of_intermediates : Array(Certificate), @purpose : Purpose,
                      @time : Time, @list_of_revocation_lists : Array(CertificateRevocationList), @largest_intermediate_count : Int32?)
-        @started_at = Time.instant
+        @started_at = @verification.instant_source.call
         @name_constraint_check = NameConstraintCheck.new(@verification.limits.largest_name_constraint_comparison_count)
         @intermediates_by_subject = Hash(Bytes, Array(Certificate)).new
         list_of_intermediates.uniq.each do |intermediate|
@@ -465,7 +472,7 @@ module Crystal::Beryl::Certificates
       end
 
       private def check_time : Nil
-        elapsed = Time.instant - @started_at
+        elapsed = @verification.instant_source.call - @started_at
         raise BudgetSpent.new("#{elapsed.total_milliseconds.round(1)} ms elapsed") if elapsed > @verification.limits.largest_elapsed_time
       end
 

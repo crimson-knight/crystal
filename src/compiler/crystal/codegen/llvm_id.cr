@@ -47,6 +47,8 @@ module Crystal
     @type_ids_by_stable_key : Hash(String, Int32)?
     @set_of_ids_in_use = Set(Int32).new
     @stable_key_turns = Hash(String, Int32).new(0)
+    @largest_id_in_use = 0
+    @largest_metaclass_key_id = 0
 
     def initialize(program, type_ids_by_stable_key : Hash(String, Int32)? = nil)
       @ids = {} of Type => {Int32, Int32}
@@ -73,7 +75,16 @@ module Crystal
 
     # One more than the largest id given out so far.
     def id_limit : Int32
-      @next_id + 1
+      @largest_id_in_use + 1
+    end
+
+    # One more than the largest type id mapped by `#id_to_metaclass`.
+    # Every entry of `#id_to_metaclass` is assigned in `#initialize`, so
+    # this limit stays identical between a clean build and incremental
+    # rebuilds regardless of kept ids or types numbered lazily during code
+    # generation.
+    def metaclass_id_limit : Int32
+      @largest_metaclass_key_id + 1
     end
 
     # Yields every type that has an id, with its id.
@@ -282,11 +293,14 @@ module Crystal
     end
 
     private def assign_id_to_metaclass(type, metaclass)
-      @id_to_metaclass[type_id(type)] = type_id(metaclass)
+      id = type_id(type)
+      @id_to_metaclass[id] = type_id(metaclass)
+      @largest_metaclass_key_id = id if id > @largest_metaclass_key_id
     end
 
     private def put_id(type, min, max)
       @ids[type] = {min, max}
+      @largest_id_in_use = max if max > @largest_id_in_use
     end
 
     private def next_id

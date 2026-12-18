@@ -1054,7 +1054,7 @@ class Crystal::CodeGenVisitor
   # program of ten thousand types (`SimplifyCFGPass`), and its object was
   # compiled again whenever a type was added.
   def create_metaclass_fun(name)
-    id_limit = @program.llvm_id.id_limit
+    id_limit = @program.llvm_id.metaclass_id_limit
 
     in_module(type_tables_home || raise "BUG: #{name} is defined before the type tables are generated") do
       # An id that is no type's (possible with ids kept from an earlier

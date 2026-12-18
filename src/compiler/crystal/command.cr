@@ -90,12 +90,28 @@ class Crystal::Command
   # object-file workers (see `Compiler#codegen_worker_executable`). Only the
   # compiler's own main program passes it: a program that embeds the command
   # is not a compiler executable and compiles objects in-process.
+  # Zeroes dead stack slots below `Command.run` before entering `#run` so
+  # uninitialized slots in `#run`'s large dispatch frame do not trap stale
+  # startup addresses that can later alias a Boehm GC heap chunk.
+  @[NoInline]
+  private def self.scrub_command_stack(depth : Int32 = 4) : Nil
+    {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      buffer = uninitialized StaticArray(UInt64, 256)
+      ptr = buffer.to_unsafe.as(Void*)
+      Intrinsics.memset(ptr, 0_u8, sizeof(typeof(buffer)), true)
+      scrub_command_stack(depth - 1) if depth > 1
+      LibGC.is_heap_ptr(ptr)
+    {% end %}
+  end
+
   def self.run(options = ARGV, *, codegen_worker_executable : String? = nil)
     GCTuning.configure_from_env
     # Takes the build server handoff out of the environment before anything
     # starts another process.
     InferReuse.handoff
-    new(options, codegen_worker_executable).run
+    command = new(options, codegen_worker_executable)
+    scrub_command_stack
+    command.run
   end
 
   private getter options
@@ -317,7 +333,7 @@ class Crystal::Command
     end
     config.compiler.infer_persist_argv = @original_options
     config.compiler.infer_reuse_digest_filename = ENV.delete(InferReuse::DIGEST_VARIABLE)
-    config.compile
+    config.build
   end
 
   # Ends the build another compiler process handed over (see
@@ -343,21 +359,21 @@ class Crystal::Command
     config.compiler.dsymutil = true if config.compiler.dsymutil.nil?
     if config.specified_output
       config.compiler.object_stage_handoff = @object_stage_handoff
-      config.compile
+      config.build
       report_warnings
       exit 1 if warnings_fail_on_exit?
       return
     end
 
-    output_filename = reserve_temp_executable(config.output_filename)
-
-    config.compile output_filename
+    reservation = reserve_temp_executable(config.output_filename)
+    config.compiler.emit_base_filename = config.emit_base_filename
+    config.compiler.build config.sources, reservation
 
     unless config.compiler.no_codegen?
       report_warnings
       exit 1 if warnings_fail_on_exit?
 
-      execute output_filename, config.arguments
+      execute reservation.path, config.arguments
     end
   end
 
@@ -380,29 +396,16 @@ class Crystal::Command
   # Reserves the path of the executable that `run`, `spec` and `eval` link
   # and run (see `TempExecutable`), after deleting the ones stopped
   # compilers left behind. The executable and its debug files are deleted
-  # when the compiler exits, also when it exits early with an error or is
-  # stopped by SIGINT or SIGTERM while it compiles, links or runs
-  # `dsymutil`; `#execute` deletes them as soon as the program ends.
-  private def reserve_temp_executable(basename : String) : String
+  # when the compiler exits, also when it exits early with an error or a
+  # signal stops it while it compiles, links or runs `dsymutil` (see
+  # `SignalCleanup`); `#execute` deletes them as soon as the program ends.
+  private def reserve_temp_executable(basename : String) : TempExecutable::Reservation
     cache_directory = CacheDir.instance.dir
     TempExecutable.delete_stale(cache_directory)
-    output_filename = TempExecutable.reserve(basename, cache_directory)
-    at_exit { TempExecutable.delete(output_filename) }
-    {% unless flag?(:win32) || flag?(:wasm32) %}
-      {Signal::INT, Signal::TERM}.each do |signal|
-        signal.trap { delete_temp_executable_and_stop(output_filename, signal) }
-      end
-    {% end %}
-    output_filename
-  end
-
-  # Deletes the executable at *output_filename* with its debug files, then
-  # ends the compiler with *signal*, as the signal alone would have.
-  private def delete_temp_executable_and_stop(output_filename : String, signal : Signal) : NoReturn
-    TempExecutable.delete(output_filename)
-    signal.reset
-    Process.signal(signal, Process.pid)
-    exit 128 + signal.value
+    reservation = TempExecutable::Reservation.new(basename, cache_directory)
+    at_exit { reservation.cleanup }
+    SignalCleanup.register { reservation.cleanup }
+    reservation
   end
 
   private def execute(output_filename, run_args, *, error_on_exit = false)
@@ -416,12 +419,18 @@ class Crystal::Command
             Process.ignore_interrupts!
           {% end %}
           {% unless flag?(:win32) || flag?(:wasm32) %}
-            # SIGTERM stops the program first; the executable and its debug
-            # files are deleted once it has ended.
-            Signal::TERM.trap do
-              process.signal(Signal::TERM)
-            rescue RuntimeError
-              # The program has already ended.
+            # SIGTERM and SIGHUP go on to the program; the executable and
+            # its debug files are deleted once it has ended, so a program
+            # that survives the signal keeps them. A signal the compiler
+            # was started with ignored stays ignored.
+            {Signal::TERM, Signal::HUP}.each do |signal|
+              next if SignalCleanup.ignored?(signal)
+
+              signal.trap do |received|
+                process.signal(received)
+              rescue RuntimeError
+                # The program has already ended.
+              end
             end
           {% end %}
         end
@@ -465,6 +474,11 @@ class Crystal::Command
     def compile(output_filename = self.output_filename)
       compiler.emit_base_filename = emit_base_filename || output_filename.rchop(File.extname(output_filename))
       compiler.compile sources, output_filename
+    end
+
+    def build(output_filename = self.output_filename) : Nil
+      compiler.emit_base_filename = emit_base_filename || output_filename.rchop(File.extname(output_filename))
+      compiler.build sources, output_filename
     end
 
     def compile_configure_program(output_filename = self.output_filename, &)
