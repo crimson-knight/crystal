@@ -374,11 +374,12 @@ describe Crystal::BoundsSpecs::Generator do
   end
 
   it "rejects a bounded multi-type fixture even if nil or false would match" do
-    {"String | Bool" => ":non_nil", "String | Bool | Nil" => ":nilable"}.each do |type, marker|
-      generator = bounds_generator("@[Bounds(value: #{marker})]\ndef read(value : #{type})\nend")
-      expect_raises(Crystal::BoundsSpecs::Error, "single fixture type") { generator.specs("./sample") }
-      expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
-    end
+    generator = bounds_generator("@[Bounds(value: :non_nil)]\ndef read(value : String | Bool)\nend")
+    expect_raises(Crystal::BoundsSpecs::Error, "single fixture type") { generator.specs("./sample") }
+    expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
+    generator = bounds_generator("@[Bounds(value: :nilable)]\ndef read(value : String | Bool | Nil)\nend")
+    generator.specs("./sample").should contain(%|expect_bounds_diagnostic("read(value: 'w')"|)
+    expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
     generator = bounds_generator("@[Bounds(returns: 0..1)]\ndef read(value : Int32 | String) : Int32\nend")
     expect_raises(Crystal::BoundsSpecs::Error, "scalar fixture") { generator.specs("./sample") }
   end
@@ -572,5 +573,136 @@ describe "named limits, exception classes and refused values" do
     specs = bounds_generator(%(@[Bounds(x: {1..2, "literal %%{value}, 100%% \\" \\\\ \\\#{x}"})]\ndef a(x : Int32)\nend)).specs("./a")
     specs.should contain(%(expect_raises(::ArgumentError) { a(x: 0) }.message.should eq("literal %{value}, 100% \\" \\\\ \\\#{x}")))
     specs.should_not contain("refused =")
+  end
+end
+
+private def bounds_generator_in(code : String, filename : String) : Crystal::BoundsSpecs::Generator
+  program = top_level_semantic(parse(code, filename: filename)).program
+  Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
+end
+
+private def doc_bounds(code : String, name : String) : Hash(String, String)?
+  program = top_level_semantic(code, wants_doc: true).program
+  generator = Doc::Generator.new(program, ["."])
+  method = program.list_of_bounded_methods.find! { |candidate| candidate.name == name }
+  Doc::Method.new(generator, generator.program_type, method, false).bounds
+end
+
+describe "receivers, nil fixtures and docs" do
+  it "generates nil-only cases for :nilable on a class or multi-type union" do
+    generator = bounds_generator("class Foo\nend\n@[Bounds(x: :nilable, tag: :nilable)]\ndef read(x : Foo?, tag : Int32 | String | Nil)\nend")
+    specs = generator.specs("./sample")
+    specs.should contain("read(x: nil, tag: nil)")
+    specs.should contain("accepts x = nil")
+    specs.should contain("accepts tag = nil")
+    specs.should_not contain("Foo.new")
+    specs.should contain(%|expect_bounds_diagnostic("read(x: false, tag: nil)"|)
+    specs.should contain(%|expect_bounds_diagnostic("read(x: nil, tag: false)"|)
+    specs.should contain(%|expect_bounds_diagnostic("read(tag: nil)"|)
+  end
+
+  it "holds a bounded nullable parameter at nil while another varies" do
+    specs = bounds_generator("@[Bounds(a: 1..2, b: 3..4)]\ndef pair(a : Int32?, b : Int32)\nend").specs("./sample")
+    specs.should contain("pair(a: nil, b: 3)")
+    specs.should contain("pair(a: nil, b: 4)")
+    specs.should contain("pair(a: 1, b: 3)")
+    specs.should contain("pair(a: 2, b: 3)")
+    specs.should_not contain("pair(a: 1, b: 4)")
+  end
+
+  {
+    "class Account\ndef initialize(@id : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"           => "cannot construct a receiver for Account#check: Account.new needs arguments",
+    "struct Point\ndef initialize(@x : Int32, @y : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend" => "cannot construct a receiver for Point#check: Point.new needs arguments",
+    "class Hidden\nprivate def self.new\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"                   => "cannot construct a receiver for Hidden#check: Hidden.new is private",
+    "class SecretInit\nprivate def initialize\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"             => "cannot construct a receiver for SecretInit#check: SecretInit.new is private",
+    "enum Mode\nA\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"                                              => "cannot construct a receiver for Mode#check: Mode is an enum",
+    "private class Secret\n@[Bounds(x: 1..2)]\ndef self.check(x : Int32)\nend\nend"                                 => "receiver Secret of Secret.check is private to its file",
+    "private module Hidden\nclass Inner\n@[Bounds(x: 1..2)]\ndef self.check(x : Int32)\nend\nend\nend"              => "receiver Hidden::Inner of Hidden::Inner.check is private to its file",
+    "class Outer\nprivate class Inner\n@[Bounds(x: 1..2)]\ndef self.check(x : Int32)\nend\nend\nend"                => "receiver Outer::Inner of Outer::Inner.check is private to Outer",
+    "private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef make : Secret\nend"                               => "return type Secret of ::make is private to its file",
+  }.each do |code, message|
+    it "refuses a receiver the spec cannot construct or see: #{message}" do
+      generator = bounds_generator_in(code, "receiver.cr")
+      expect_raises(Crystal::BoundsSpecs::Error, message) { generator.specs("./receiver") }
+    end
+  end
+
+  it "constructs a receiver whose constructor arguments all have defaults" do
+    specs = bounds_generator("class Counter\ndef initialize(@start : Int32 = 0)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend").specs("./counter")
+    specs.should contain("Counter.new.check(x: 1)")
+    specs = bounds_generator("struct Plain\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend").specs("./plain")
+    specs.should contain("Plain.new.check(x: 1)")
+  end
+
+  it "calls a class method on an abstract class" do
+    specs = bounds_generator("abstract class Base\n@[Bounds(x: 1..2)]\ndef self.check(x : Int32)\nend\nend").specs("./base")
+    specs.should contain("Base.check(x: 1)")
+    specs.should contain("Base.check(x: 2)")
+  end
+
+  it "explains why a constructor is refused" do
+    generator = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend")
+    expect_raises(Crystal::BoundsSpecs::Error, "constructors do not get generated specs yet: Crate#initialize") { generator.specs("./crate") }
+  end
+
+  it "names nil once for a Nil-only field and a nilable union" do
+    doc_bounds("@[Bounds(n: :nilable, u: :nilable, a: 1..2)]\ndef read(n : Nil, u : Int32 | String | Nil, a : Int32?)\nend", "read").should eq({
+      "n" => "Nil",
+      "u" => "Int32 | String | Nil",
+      "a" => "1..2 or nil",
+    })
+  end
+
+  it "falls back to crystal-alpha when CRYSTAL_SPEC_COMPILER_BIN is unset" do
+    specs = bounds_generator("@[Bounds(x: 1..2)]\ndef a(x : Int32)\nend").specs("./a")
+    specs.should contain(%(compiler = ENV.fetch("CRYSTAL_SPEC_COMPILER_BIN", "crystal-alpha")))
+  end
+
+  it "drops the bound when a redefinition omits the annotation" do
+    code = <<-CRYSTAL
+      @[Bounds(x: 1..2)]
+      def read(x : Int32)
+      end
+
+      def read(x : Int32)
+      end
+
+      class Parent
+        @[Bounds(x: 1..2)]
+        def check(x : Int32)
+        end
+      end
+
+      class Child < Parent
+        def check(x : Int32)
+        end
+      end
+      CRYSTAL
+    program = top_level_semantic(code, wants_doc: true).program
+    generator = Doc::Generator.new(program, ["."])
+    current = program.lookup_defs("read").first
+    current.annotation(program.bounds_annotation).should be_nil
+    Doc::Method.new(generator, generator.program_type, current, false).bounds.should be_nil
+    child = program.types["Child"].lookup_defs_without_parents("check").first
+    child.annotation(program.bounds_annotation).should be_nil
+    program.list_of_bounded_methods.count(&.next.nil?).should eq(1)
+  end
+
+  it "keeps the default ArgumentError top-level when a namespace shadows it" do
+    specs = bounds_generator(<<-CRYSTAL).specs("./domain")
+      class ArgumentError < Exception
+      end
+
+      module MyDomain
+        class ArgumentError < Exception
+        end
+
+        @[Bounds(a: {1..2, "bad a"}, b: {1..2, ArgumentError, "bad b"})]
+        def self.check(a : Int32, b : Int32)
+        end
+      end
+      CRYSTAL
+    specs.should contain(%(expect_raises(::ArgumentError) { MyDomain.check(a: 0, b: 1) }.message.should eq("bad a")))
+    specs.should contain(%(expect_raises(::MyDomain::ArgumentError) { MyDomain.check(a: 1, b: 0) }.message.should eq("bad b")))
   end
 end

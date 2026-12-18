@@ -382,16 +382,16 @@ describe Crystal::BoundsAnnotation do
     {"Float32" => Float32::MAX.to_s, "Float64" => Float64::MAX.to_s}.each do |type, maximum|
       bound = checked_bound(type, "-#{maximum}..#{maximum}")
       Crystal::BoundsSpecs::Samples.new(bound).refused.should be_empty
-      expect_raises(Crystal::TypeException, "expected a numeric range") { checked_bound(type, "0.0..") }
+      expect_raises(Crystal::TypeException, "'value' needs both range ends") { checked_bound(type, "0.0..") }
     end
   end
 
   it "rejects wrong scalar kinds and nonliteral expressions" do
-    expect_raises(Crystal::TypeException, "Char literal") { checked_bound("Char", "['a']") }
-    expect_raises(Crystal::TypeException, "Symbol literal") { checked_bound("Symbol", "[:a]") }
-    expect_raises(Crystal::TypeException, "expected an integer") { checked_bound("Int32", "0..(1 + 1)") }
+    expect_raises(Crystal::TypeException, "allowed-value lists take String, Bool, integer or float values; 'value' is Char") { checked_bound("Char", "['a']") }
+    expect_raises(Crystal::TypeException, "allowed-value lists take String, Bool, integer or float values; 'value' is Symbol") { checked_bound("Symbol", "[:a]") }
+    expect_raises(Crystal::TypeException, "a range end for 'value' must be a number literal or a constant path, not (1 + 1)") { checked_bound("Int32", "0..(1 + 1)") }
     expect_raises(Crystal::TypeException, "single type") { checked_bound("String | Int32", "[1]") }
-    expect_raises(Crystal::TypeException, "expected a finite limit") { checked_bound("Float32", "0.0..1.0e40") }
+    expect_raises(Crystal::TypeException, "limit 1.0e40 for 'value' is not finite at Float32 precision") { checked_bound("Float32", "0.0..1.0e40") }
   end
 
   {
@@ -400,7 +400,7 @@ describe Crystal::BoundsAnnotation do
     "x: 0...0"        => "empty range",
     "x: 2..1"         => "empty range",
     "x: 1.1..2.1"     => "expected an integer",
-    "x: 1.."          => "expected an integer",
+    "x: 1.."          => "'x' needs both range ends",
     "x: [1, \"two\"]" => "expected an integer",
     "x: [1, 1]"       => "duplicate allowed value",
     "x: [] of Int32"  => "nonempty list",
@@ -417,6 +417,7 @@ describe Crystal::BoundsAnnotation do
 
   it "requires an explicit parameter type and a named limit" do
     assert_error "@[Bounds(x: 1..2)]\ndef test(x)\nend", "explicit type for 'x'"
+    assert_error "class Box\ngetter value : Int32\n@[Bounds(value: 1..100)]\ndef initialize(@value)\nend\nend", "explicit type for 'value'"
     assert_error "@[Bounds]\ndef test\nend", "expects named limits"
     assert_error "@[Bounds(x: 1..2)]\nclass Example\nend", "applies to methods"
     assert_error "@[Bounds(x: 1..2)]\n@[Bounds(x: 2..3)]\ndef test(x : Int32)\nend", "duplicate bound"
@@ -662,7 +663,7 @@ describe "named limits" do
     expect_raises(Crystal::TypeException, "undefined constant MISSING for 'x'") { bound_in("@[Bounds(x: 0..MISSING)]\ndef read(x : Int32)\nend") }
     expect_raises(Crystal::TypeException, "expected a number or a constant for 'x', got type Int32") { bound_in("@[Bounds(x: 0..Int32)]\ndef read(x : Int32)\nend") }
     expect_raises(Crystal::TypeException, "expected a String literal for 'x'") { bound_in("NAME = \"a\"\n@[Bounds(x: [NAME])]\ndef read(x : String)\nend") }
-    expect_raises(Crystal::TypeException, "expected an integer for 'x'") { bound_in("LIMIT = 1\n@[Bounds(x: 0..-LIMIT)]\ndef read(x : Int32)\nend") }
+    expect_raises(Crystal::TypeException, "a range end for 'x' must be a number literal or a constant path, not -LIMIT") { bound_in("LIMIT = 1\n@[Bounds(x: 0..-LIMIT)]\ndef read(x : Int32)\nend") }
   end
 end
 
@@ -828,5 +829,174 @@ describe Crystal::BoundsAnnotation::ConstantValue do
         end
       end
     end
+  end
+end
+
+private STUB_WIDE = <<-CRYSTAL
+  struct UInt128
+    MAX = 340282366920938463463374607431768211455_u128
+  end
+  struct Slice(T)
+  end
+  alias Bytes = Slice(UInt8)
+  CRYSTAL
+
+describe "placement" do
+  {
+    "a lib type"                   => "lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend",
+    "a lib union"                  => "lib LibSample\n@[Bounds(x: 1..2)]\nunion Value\nx : Int32\nend\nend",
+    "a top-level local variable"   => "@[Bounds(x: 1..2)]\nlimit = 1",
+    "a local variable in a method" => "def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend",
+    "an include"                   => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\ninclude Mixin\nend",
+    "an extend"                    => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\nextend Mixin\nend",
+    "an enum member"               => "enum Color\n@[Bounds(x: 1..2)]\nRed\nend",
+    "a bare expression"            => "@[Bounds(x: 1..2)]\n1",
+    "a call"                       => "def read\nend\n@[Bounds(x: 1..2)]\nread",
+    "a proc literal"               => "@[Bounds(x: 1..2)]\n->{ 1 }",
+    "a macro"                      => "@[Bounds(x: 1..2)]\nmacro read\nend",
+    "a parameter"                  => "def read(@[Bounds(x: 1..2)] x : Int32)\nend",
+    "a class variable"             => "class Sample\n@[Bounds(x: 1..2)]\n@@count = 0\nend",
+    "a class variable declaration" => "class Sample\n@[Bounds(x: 1..2)]\n@@count : Int32 = 0\nend",
+    "the end of a class body"      => "class Sample\ndef read\nend\n@[Bounds(x: 1..2)]\nend",
+    "the end of a method body"     => "def read\n1\n@[Bounds(x: 1..2)]\nend",
+    "the end of the file"          => "def read\nend\n@[Bounds(x: 1..2)]",
+  }.each do |place, code|
+    it "rejects Bounds on #{place} in the top-level pass" do
+      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic(code) }
+    end
+  end
+
+  it "accepts Bounds on an initializer with an instance-variable parameter and on a method that assigns an instance variable first" do
+    {
+      "class Server\n@[Bounds(port: 1..65_535)]\ndef initialize(@port : Int32)\nend\nend",
+      "class Server\n@[Bounds(port: 1..65_535)]\ndef configure(port : Int32)\n@port = port\nend\nend",
+      "class Server\n@[Bounds(port: 1..65_535)]\nprivate def configure(port : Int32)\n@port = port\nend\nend",
+      "class Server\n@[Bounds(port: 1..65_535)]\ndef configure(port : Int32)\n@port = port\nend\ndef configure(port : Int32)\n@port = port\nend\nend",
+    }.each do |code|
+      top_level_semantic(code).program.list_of_bounded_methods.first.name.should_not be_empty
+      assert_no_errors code
+    end
+  end
+
+  it "refuses a key that names a splat parameter" do
+    assert_error "@[Bounds(nums: 1..5)]\ndef sum_all(*nums : Int32)\nend", "'nums' is a splat parameter; @[Bounds] keys name ordinary parameters"
+    assert_error "@[Bounds(opts: 1..5)]\ndef sum_all(**opts : Int32)\nend", "'opts' is a double splat parameter; @[Bounds] keys name ordinary parameters"
+    assert_error "@[Bounds(block: 1..5)]\ndef sum_all(&block : Int32 -> Int32)\nend", "'block' is a block parameter; @[Bounds] keys name ordinary parameters"
+    bound_in("@[Bounds(port: 1..2)]\ndef connect(*, port : Int32)\nend", "port").maximum.should eq(2)
+  end
+end
+
+describe "Float32 limits" do
+  it "rounds a wide integer constant once at Float32 precision" do
+    rounded = 18014399583223809_i64.to_f32.to_f64
+    rounded.should eq(18014400656965632.0)
+    bound_in("LIMIT = 18014399583223809_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(rounded)
+    bound_in("@[Bounds(x: 0.0..18014399583223809)]\ndef read(x : Float32)\nend").maximum.should eq(rounded)
+    bound_in("LIMIT = 18014399583223809_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(18014399583223809_i64.to_f64)
+  end
+
+  it "refuses a limit that underflows to zero at Float32 precision" do
+    expect_raises(Crystal::TypeException, "limit TINY = 1.0e-50 for 'x' rounds to 0.0 at Float32 precision") do
+      bound_in("TINY = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "limit 1e-50 for 'x' rounds to 0.0 at Float32 precision") do
+      bound_in("@[Bounds(x: 0.0..1e-50)]\ndef read(x : Float32)\nend")
+    end
+    bound_in("TINY = 1e-40\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float32)\nend").maximum.should eq(1e-40.to_f32.to_f64)
+    bound_in("TINY = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float64)\nend").maximum.should eq(1e-50)
+  end
+
+  it "accepts the largest integer that rounds to Float32::MAX" do
+    largest = 340282356779733661637539395458142568447_u128
+    largest.to_f32.should eq(Float32::MAX)
+    bound_in("LIMIT = #{largest}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
+    bound_in("@[Bounds(x: 0.0..#{largest})]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
+    expect_raises(Crystal::TypeException, "limit LIMIT = #{largest + 1} for 'x' is not finite at Float32 precision") do
+      bound_in("LIMIT = #{largest + 1}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend")
+    end
+  end
+end
+
+describe "declared constant types" do
+  it "autocasts a literal into a nilable or union declared type" do
+    bound_in("LIMIT : UInt8? = 255\n@[Bounds(x: 0..LIMIT)]\ndef read(x : UInt8)\nend").maximum.should eq(255)
+    bound_in("alias MaybeByte = UInt8?\nLIMIT : MaybeByte = 255\n@[Bounds(x: 0..LIMIT)]\ndef read(x : UInt8)\nend").maximum.should eq(255)
+    bound_in("LIMIT : Float32? = 1.5\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(1.5)
+    # The program gives these constants Int64 and Float64.
+    wide = constant_value("LIMIT : UInt8 | Int64 = 255")
+    wide.should eq(255)
+    wide.should be_a(Int64)
+    mixed = constant_value("LIMIT : Int64 | Float64 = 3")
+    mixed.should eq(3.0)
+    mixed.should be_a(Float64)
+    expect_raises(Crystal::TypeException, "cannot evaluate constant LIMIT for 'x': its value does not match its declared type UInt8?") do
+      bound_in("LIMIT : UInt8? = 256\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend")
+    end
+  end
+
+  it "refuses an overflowing declared Float32 constant as not finite" do
+    expect_raises(Crystal::TypeException, "limit LIMIT = Infinity for 'x' is not finite at Float32 precision") do
+      bound_in("LIMIT : Float32 = 1.0e100\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "limit LIMIT = Infinity for 'x' is not finite at Float64 precision") do
+      bound_in("LIMIT : Float32 = 1.0e100\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend")
+    end
+  end
+end
+
+describe "refusal messages" do
+  {
+    {"enum Color\nRed\nend", "c: ['a', 'b']", "c : Char", "allowed-value lists take String, Bool, integer or float values; 'c' is Char"},
+    {"enum Color\nRed\nend", "c: [:a, :b]", "c : Symbol", "allowed-value lists take String, Bool, integer or float values; 'c' is Symbol"},
+    {"enum Color\nRed\nend", "c: [Color::Red]", "c : Color", "allowed-value lists take String, Bool, integer or float values; 'c' is Color"},
+    {"LIMIT = 1", "x: (1..2)", "x : Int32", "remove the parentheses around the rule for 'x'"},
+    {"LIMIT = 1", "x: -LIMIT..LIMIT", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not -LIMIT; put the expression in its own constant"},
+    {"LIMIT = 1", "x: 0..LIMIT - 1", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not LIMIT - 1; put the expression in its own constant"},
+    {"LIMIT = 1", "x: (-10)..(-1)", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not (-10); put the expression in its own constant"},
+    {"LIMIT = 1", "x: [1, LIMIT + 1]", "x : Int32", "a listed value for 'x' must be a literal or a constant path, not LIMIT + 1; put the expression in its own constant"},
+    {"LIMIT = 1", "x: 1..", "x : Int32", "'x' needs both range ends"},
+    {"LIMIT = 1", "x: 0.0..", "x : Float64", "'x' needs both range ends"},
+    {"LIMIT = 1", "x: 1..2", "x : T) forall T", "@[Bounds] needs a concrete type for 'x', not T"},
+    {"LIMIT = 1", "x: 0..2", "x : Array(T)) forall T", "@[Bounds] needs a concrete type for 'x', not Array(T)"},
+    {"LIMIT = 1", "x: 1..2", "x : typeof(1)", "@[Bounds] needs a concrete type for 'x', not typeof(1)"},
+    {"LIMIT = 1", "from: 1..2", "from x : Int32", "use the internal name 'x', not 'from'"},
+    {"LIMIT = 1", "x: 0.0..1.0", "x : Float", "@[Bounds] needs Float32 or Float64 for 'x', not the abstract Float"},
+    {"LIMIT = 1", "b: 1..16", "b : Bytes", "a range applies to numbers, String characters or Array items; 'b' is Slice(UInt8)"},
+    {"LIMIT = 1 / 0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = Infinity for 'x' is not finite at Float64 precision"},
+    {"LIMIT = 0.0 / 0.0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = NaN for 'x' is not finite at Float64 precision"},
+    {"LIMIT = UInt128::MAX", "x: 0.0..LIMIT", "x : Float32", "limit LIMIT = #{UInt128::MAX} for 'x' is not finite at Float32 precision"},
+  }.each do |declarations, rule, parameter, message|
+    it "names the real reason for #{rule} on #{parameter}" do
+      signature = parameter.includes?(')') ? parameter : "#{parameter})"
+      code = "#{STUB_WIDE}\n#{declarations}\n@[Bounds(#{rule})]\ndef read(#{signature}\nend"
+      expect_raises(Crystal::TypeException, message) { bound_in(code, rule.split(':').first) }
+    end
+  end
+
+  it "names a type parameter of the enclosing class" do
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T") do
+      bound_in("class Box(T)\n@[Bounds(x: 1..2)]\ndef put(x : T)\nend\nend")
+    end
+  end
+end
+
+describe "exclusive ends" do
+  it "accepts an exclusive end one past the type's maximum and refuses two past" do
+    bound_in("@[Bounds(x: 0...256)]\ndef read(x : UInt8)\nend").maximum.should eq(255)
+    named = bound_in("SIZE = 256\n@[Bounds(x: 0...SIZE)]\ndef read(x : UInt8)\nend")
+    named.maximum.should eq(255)
+    named.excluded_maximum.should eq(256)
+    bound_in("@[Bounds(x: 0...2147483648)]\ndef read(x : String)\nend").maximum.should eq(Int32::MAX)
+    bound_in("@[Bounds(x: 0...2147483648)]\ndef read(x : Array(UInt8))\nend").maximum.should eq(Int32::MAX)
+    expect_raises(Crystal::TypeException, "the last value before 257 for 'x' is 256, outside 0..255") do
+      bound_in("@[Bounds(x: 0...257)]\ndef read(x : UInt8)\nend")
+    end
+    expect_raises(Crystal::TypeException, "the last value before SIZE = 257 for 'x' is 256, outside 0..255") do
+      bound_in("SIZE = 257\n@[Bounds(x: 0...SIZE)]\ndef read(x : UInt8)\nend")
+    end
+    expect_raises(Crystal::TypeException, "the last value before 2147483649 for 'x' is 2147483648, outside 0..2147483647") do
+      bound_in("@[Bounds(x: 0...2147483649)]\ndef read(x : String)\nend")
+    end
+    expect_raises(Crystal::TypeException, "empty range for 'x'") { bound_in("@[Bounds(x: 0...0)]\ndef read(x : UInt8)\nend") }
   end
 end

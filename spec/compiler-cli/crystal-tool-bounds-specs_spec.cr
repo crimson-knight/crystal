@@ -511,4 +511,199 @@ describe "crystal tool bounds-specs" do
       end
     end
   end
+
+  it "holds a bounded nullable parameter at nil while another varies" do
+    with_tempfile("nilable.cr", "nilable_spec.cr") do |source, output|
+      fixture = <<-'CRYSTAL'
+        @[Bounds(a: 1..2, b: 3..4)]
+        def pair(a : Int32?, b : Int32)
+          raise ArgumentError.new("Invalid b") unless 3 <= b <= 4
+          raise ArgumentError.new("Invalid a") unless a.nil? || 1 <= a <= 2
+          a.not_nil! if b == 4
+        end
+        CRYSTAL
+      File.write(source, fixture)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_failure(1)).output.should contain("14 examples, 0 failures, 1 errors, 0 pending")
+      run.output.should contain("accepts b = 4")
+      File.write(source, fixture.sub("a.not_nil! if b == 4", "a"))
+      capture_result_within([crystal, "spec", output, "--no-color"]).should(be_success).output.should contain("14 examples, 0 failures, 0 errors, 0 pending")
+    end
+  end
+
+  it "leaves both outputs absent when the second write or link fails" do
+    with_tempfile("second.cr", "first_spec.cr", "locked", "folded") do |source, output, locked, folded|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef second(x : Int32)\nend")
+      Dir.mkdir(locked)
+      File.chmod(locked, 0o555)
+      begin
+        # A process that ignores directory permissions (root) cannot see this failure.
+        unless File::Info.writable?(locked)
+          result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", File.join(locked, "second.json")])
+          result.should be_failure(1)
+          File.exists?(output).should be_false
+          Dir.children(locked).should be_empty
+        end
+      ensure
+        File.chmod(locked, 0o755)
+      end
+
+      Dir.mkdir(folded)
+      File.write(File.join(folded, "probe"), "")
+      # Only a case-insensitive volume, such as the default on macOS, folds OUT.cr into out.cr.
+      if File.exists?(File.join(folded, "PROBE"))
+        File.delete(File.join(folded, "probe"))
+        result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(folded, "out.cr"), "--openapi", File.join(folded, "OUT.cr")])
+        result.should be_failure(1)
+        Dir.children(folded).should be_empty
+      end
+    end
+  end
+
+  it "agrees with a method comparing against the named Float32 limit" do
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      LIMIT = 18014399583223809_i64
+
+      @[Bounds(x: 0.0..LIMIT)]
+      def scale(x : Float32)
+        raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= LIMIT.to_f32
+      end
+      CRYSTAL
+    run.should contain("accepts x = Float32.new(1.8014400656965632e+16)")
+  end
+
+  it "selects bounded methods produced by a macro and by {% if %} in the source" do
+    with_tempfile("expanded.cr", "expanded_helper.cr", "expanded_spec.cr") do |source, helper, output|
+      File.write(helper, <<-'CRYSTAL')
+        @[Bounds(level: 1..2)]
+        def helper_level(level : Int32)
+        end
+        CRYSTAL
+      File.write(source, <<-'CRYSTAL')
+        require "./expanded_helper"
+
+        macro bounded_reader(name)
+          @[Bounds(value: 1..2)]
+          def {{name.id}}(value : Int32)
+            raise ArgumentError.new("Invalid value") unless 1 <= value <= 2
+          end
+        end
+
+        bounded_reader read_one
+
+        {% if true %}
+          @[Bounds(count: 1..1)]
+          def read_two(count : Int32)
+            raise ArgumentError.new("Invalid count") unless count == 1
+          end
+        {% end %}
+        CRYSTAL
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      generated = File.read(output)
+      generated.should contain(%(describe "::read_one"))
+      generated.should contain(%(describe "::read_two"))
+      generated.should_not contain("helper_level")
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_success).output.should contain("13 examples, 0 failures, 0 errors, 0 pending")
+    end
+  end
+
+  it "creates outputs with the process umask" do
+    {"022" => 0o644, "027" => 0o640}.each do |mask, mode|
+      with_tempfile("umask.cr", "umask_spec.cr", "umask.json") do |source, output, schema|
+        File.write(source, "@[Bounds(x: 1..2)]\ndef masked(x : Int32)\nend")
+        command = %(umask #{mask} && exec "$0" tool bounds-specs "$1" -o "$2" --openapi "$3")
+        capture_result_within(["/bin/sh", "-c", command, crystal, source, output, schema]).should be_success
+        File.info(output).permissions.value.should eq(mode)
+        File.info(schema).permissions.value.should eq(mode)
+      end
+    end
+  end
+
+  it "generates specs for a same-signature override and an abstract implementation" do
+    run = run_boundary_specs(<<-'CRYSTAL', 14_u8)
+      class Parent
+        def f(x : Int32)
+        end
+      end
+
+      class Child < Parent
+        @[Bounds(x: 1..2)]
+        def f(x : Int32)
+          raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+        end
+      end
+
+      abstract class Shape
+        abstract def area(x : Int32)
+      end
+
+      class Square < Shape
+        @[Bounds(x: 1..2)]
+        def area(x : Int32)
+          raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+        end
+      end
+      CRYSTAL
+    run.should contain("refuses x = 3")
+  end
+
+  it "accepts the Float32 nearest an inexact limit" do
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      @[Bounds(x: 0.0..0.1)]
+      def ratio(x : Float32)
+        raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= 0.1_f32
+      end
+      CRYSTAL
+    run.should contain("accepts x = Float32.new(#{0.1_f32.to_f64})")
+  end
+
+  it "fails the generated default call when the default is outside the bound" do
+    with_tempfile("default.cr", "default_spec.cr") do |source, output|
+      File.write(source, <<-'CRYSTAL')
+        @[Bounds(x: 1..10)]
+        def scaled(x : Int32 = 0)
+          raise ArgumentError.new("Invalid x") unless 1 <= x <= 10
+        end
+        CRYSTAL
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_failure(1)).output.should contain("7 examples, 0 failures, 1 errors, 0 pending")
+      run.output.should contain("uses the default for x")
+    end
+  end
+
+  it "runs the source's top-level code before the examples" do
+    with_tempfile("toplevel.cr", "toplevel_spec.cr") do |source, output|
+      fixture = <<-'CRYSTAL'
+        puts "top-level code ran"
+
+        @[Bounds(x: 1..2)]
+        def unguarded(x : Int32)
+        end
+        CRYSTAL
+      File.write(source, fixture)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_failure(1)).output.should start_with("top-level code ran\n")
+      File.write(source, fixture + "\nexit 0\n")
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_success).output.should contain("0 examples, 0 failures, 0 errors, 0 pending")
+    end
+  end
+
+  it "refuses a 0..65_536 length bound by name and writes nothing" do
+    with_tempfile("long.cr", "long_spec.cr", "long.json") do |source, output, schema|
+      File.write(source, "@[Bounds(s: 0..65_536)]\ndef long(s : String)\nend")
+      result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema])
+      result.should(be_failure(1)).error.should contain("generated length 65537 exceeds 65536 for 's'")
+      File.exists?(output).should be_false
+      File.exists?(schema).should be_false
+      File.write(source, "@[Bounds(s: 0..65_535)]\ndef long(s : String)\nend")
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema]).should be_success
+      File.exists?(output).should be_true
+      File.read(schema).should contain(%("maxLength": 65535))
+    end
+  end
 end
