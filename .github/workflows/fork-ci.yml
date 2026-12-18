@@ -64,7 +64,7 @@ name: Fork CI
 # (SEPARATION.md): it fails a pull request that carries a commit of an
 # upstream Crystal branch or tag.
 #
-# Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
+# Upstream's platform matrices (Windows, wasm32, FreeBSD, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
 # suite run by schedule or by hand instead; each of those workflow files says
 # why at its `on:` block.
