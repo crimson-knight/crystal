@@ -1438,3 +1438,23 @@ describe Crystal::Parser do
     end
   end
 end
+
+describe Crystal::TopLevelVisitor do
+  describe "#type_assign" do
+    it "declares a constant whose value holds no annotation" do
+      top_level_semantic("LIMIT = begin\ny = 1\ny\nend").program.types["LIMIT"].should be_a(Crystal::Const)
+    end
+
+    context "at the boundary" do
+      it "keeps another annotation inside a constant's value legal" do
+        top_level_semantic("LIMIT = begin\n@[Deprecated]\ny = 1\ny\nend").program.types["LIMIT"].should be_a(Crystal::Const)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds inside a constant's value" do
+        expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic("LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend") }
+      end
+    end
+  end
+end

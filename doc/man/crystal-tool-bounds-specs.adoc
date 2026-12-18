@@ -43,13 +43,17 @@ end
 ----
 
 Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a
-constant, a variable, an `include`, an enum member, a parameter, or the end
-of a body or file) it is an error in `crystal build`, `crystal docs` and this
-tool alike. Inside a method or fun the parser refuses it in every form: in
-the body, in a body a later redefinition replaces, in a block, and in the
-text of a `{% begin %}`, `{% if %}` or `{% for %}` block there, whether or
-not the macro ever expands. That macro text is matched as written, so a
-string literal inside such a block that contains `@[Bounds(` is refused too. The annotation belongs to the def it is written on: a
+constant or its value, a variable, an `include`, an enum member, a parameter,
+or the end of a body or file) it is an error in `crystal build`, `crystal docs`
+and this tool alike. Inside a method or fun the parser refuses it wherever the
+body's own text writes it: in the body, in a body a later redefinition
+replaces, in a block, and in the text of a `{% begin %}`, `{% if %}` or
+`{% for %}` block there, whether or not the macro ever expands. That macro
+text is matched as written, in every spelling the parser accepts (`@[:: Bounds(`,
+a comment or a line break after `::`), so a string literal inside such a block
+that contains `@[Bounds(` is refused too. An annotation that a macro call or a
+`{{ }}` expression produces in a body is refused only when `crystal build`
+types that body. The annotation belongs to the def it is written on: a
 redefinition or a subclass override without its own `@[Bounds]` has no bound,
 and documentation inherited with `:inherit:` does not carry the Bounds
 section.
@@ -142,7 +146,10 @@ the OpenAPI output leaves both out.
 
 Wrong types,
 forbidden nil and missing required arguments are checked by compiling
-temporary files alongside the generated spec. A defaulted argument can be
+temporary files alongside the generated spec. The wrong-type value is the
+first of `false`, a String, a Char, a Symbol and each integer and float type
+that the parameter refuses; a parameter that accepts them all gets a comment
+in the spec saying so. A defaulted argument can be
 omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
 which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
 `PATH`, so set the variable before running a built spec binary directly.
@@ -152,7 +159,8 @@ which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
 Earlier versions allowed applications to define a top-level `Bounds` type.
 The compiler now reserves that name for the built-in annotation. Rename a
 conflicting declaration or move it into a namespace such as `MyApp::Bounds`
-and update its references.
+and update its references. Inside a method body, write that annotation with its
+namespace (`@[MyApp::Bounds]`): the parser refuses the bare name `Bounds` there.
 
 == Options
 
@@ -167,15 +175,17 @@ and update its references.
   Before writing anything it confirms that a spec file can reach the
   owning type and every type named anywhere inside the parameter and
   return types (union members, generic arguments, tuple and named tuple
-  entries, proc parameter and return types, metaclasses), and that an
+  entries, proc parameter and return types, metaclasses), each as written,
+  so a private union member that a public parent absorbs and a private
+  alias are refused too, and that an
   instance method's owner has a public `new` callable with zero arguments:
   every parameter defaulted, or an untyped splat or double splat (a typed
   one needs arguments). A class method needs a public receiver, abstract
   classes and modules included. Any other method, and a constructor
   (`initialize`), is refused with a message naming the type and the reason,
   and nothing is written. While one
-  parameter varies, a required nullable parameter is held at nil, with or
-  without a bound, and a parameter whose only rule is `:nilable` needs no
+  parameter varies, a required parameter whose type accepts nil (a nullable
+  union, `Object`, `Value`) is held at nil, with or without a bound, and a parameter whose only rule is `:nilable` needs no
   other fixture. Constrained fields use a single scalar type or an Array,
   optionally with Nil. A parameter's default must satisfy its bound: the
   compiler does not check this yet, and the generated call that omits the

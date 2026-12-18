@@ -94,12 +94,14 @@ end
 # Describes a method's accepted inputs and promised result.
 #
 # Write `@[Bounds]` directly above a `def`; anywhere else (a type, a
-# constant, a variable, an `include`, an enum member, a parameter, or the
-# end of a body or file) it is an error. Inside a method or fun it is an
-# error in every form, including the text of a macro block there, expanded
-# or not. It belongs to the def it is written
-# on: a redefinition or an override without its own `@[Bounds]` has no
-# bound, and documentation inherited with `:inherit:` does not carry it.
+# constant or its value, a variable, an `include`, an enum member, a
+# parameter, or the end of a body or file) it is an error. Inside a method
+# or fun it is an error wherever the body's own text writes it, including
+# the text of a macro block there, expanded or not; one that a macro call
+# produces there is refused when the body is typed. It belongs to the def
+# it is written on: a redefinition or an override without its own
+# `@[Bounds]` has no bound, and documentation inherited with `:inherit:`
+# does not carry it.
 #
 # Each named argument refers to an ordinary parameter, by its internal name,
 # or to the result (`returns`). Splat (`*args`), double splat and block
