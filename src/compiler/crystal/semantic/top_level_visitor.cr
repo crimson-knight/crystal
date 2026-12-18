@@ -943,6 +943,12 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     annotations = read_annotations
 
+    # This pass does not visit a constant's value (it is typed where the
+    # constant is used), so refuse `@[Bounds]` anywhere inside it here.
+    finder = AnnotationFinder.new
+    value.accept(finder)
+    check_bounds_placement(finder.list_of_annotations)
+
     name = target.names.last
     scope = lookup_type_def_scope(target, target)
     type = scope.types[name]?
@@ -978,6 +984,21 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     false
+  end
+
+  # Collects every annotation written inside a node, such as a constant's
+  # value.
+  private class AnnotationFinder < Visitor
+    getter list_of_annotations = [] of Annotation
+
+    def visit(node : Annotation) : Bool
+      @list_of_annotations << node
+      false
+    end
+
+    def visit(node : ASTNode) : Bool
+      true
+    end
   end
 
   # The top-level pass sees every declaration, so an annotation it drops

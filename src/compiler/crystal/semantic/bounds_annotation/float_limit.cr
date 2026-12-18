@@ -103,6 +103,8 @@ module Crystal
         getter digits : String
         getter exponent : Int64
 
+        # Takes the sign, the significant digits and the power of ten they
+        # are scaled by, as `parse` and `of` produce them.
         def initialize(@negative : Bool, @digits : String, @exponent : Int64)
         end
 
@@ -113,8 +115,10 @@ module Crystal
           body = text.lchop('-').lchop('+').delete('_')
           mantissa, _, power = body.downcase.partition('e')
           whole, _, fraction = mantissa.partition('.')
-          # An exponent too long for Int64 is far beyond either width.
-          exponent = power.empty? ? 0_i64 : (power.to_i64? || (power.starts_with?('-') ? Int64::MIN // 2 : Int64::MAX // 2))
+          # An exponent beyond a quarter of Int64 is far beyond either width;
+          # holding it there leaves room for the digit counts below.
+          exponent = power.empty? ? 0_i64 : (power.to_i64? || (power.starts_with?('-') ? Int64::MIN : Int64::MAX))
+          exponent = exponent.clamp(Int64::MIN // 4, Int64::MAX // 4)
           exponent -= fraction.size
           all = (whole + fraction).lstrip('0')
           stripped = all.rstrip('0')
@@ -132,7 +136,7 @@ module Crystal
 
         # Whether the value's magnitude is at least 1.
         def at_least_one? : Bool
-          !@digits.empty? && @digits.size + @exponent >= 1
+          !@digits.empty? && @digits.size.to_i64 + @exponent >= 1
         end
 
         def to_s(io : IO) : Nil
@@ -147,7 +151,7 @@ module Crystal
           return "0.0" if @digits.empty?
           String.build do |io|
             io << '-' if @negative
-            point = @digits.size + @exponent
+            point = @digits.size.to_i64 + @exponent
             if @exponent >= 0 && point <= 21
               io << @digits << "0" * @exponent << ".0"
             elsif @exponent < 0 && point > 0

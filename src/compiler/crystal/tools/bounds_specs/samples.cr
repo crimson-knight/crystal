@@ -59,17 +59,17 @@ module Crystal::BoundsSpecs
       "(#{check}).should be_true"
     end
 
-    # Chooses a scalar fixture or nil for a required nullable union.
-    # Raises Error when the caller must supply a domain-specific value.
+    # Chooses a scalar fixture, or nil for a type that accepts it (a
+    # nullable union, Nil, Object, Value). Raises Error when the caller must
+    # supply a domain-specific value.
     def self.default(type : Type) : String
-      return "nil" if type.is_a?(UnionType) && type.nilable?
+      return "nil" if type.nilable?
       case type
-      when type.program.nil_type then "nil"
-      when type.program.string   then %("x")
-      when type.program.bool     then "false"
-      when type.program.char     then "'x'"
-      when type.program.symbol   then ":x"
-      when type.program.int      then "0"
+      when type.program.string then %("x")
+      when type.program.bool   then "false"
+      when type.program.char   then "'x'"
+      when type.program.symbol then ":x"
+      when type.program.int    then "0"
       when IntegerType, FloatType
         "#{type}.new(0)"
       else

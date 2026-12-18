@@ -1994,8 +1994,10 @@ module Crystal
 
     BOUNDS_PLACEMENT_ERROR = "@[Bounds] applies to methods. Name the parameters on the method annotation"
 
-    # Finds `@[Bounds` written as an annotation in macro text.
-    BOUNDS_IN_MACRO_TEXT = /@\[\s*(?:::)?Bounds\s*[(\]]/
+    # Finds `@[Bounds` written as an annotation in macro text, in every
+    # spelling the parser accepts: spaces, continued lines, newlines and
+    # comments around `::`, before `Bounds` and after it.
+    BOUNDS_IN_MACRO_TEXT = /@\[(?:\s|\\\r?\n|#[^\n]*)*(?:::(?:\s|\\\r?\n|#[^\n]*)*)?Bounds(?:\s|\\\r?\n|#[^\n]*)*[(\]]/
 
     # `@[Bounds]` applies to a method, so inside a method or fun (its
     # parameters, its body, and the macro text in its body) it is an error.
@@ -2009,9 +2011,28 @@ module Crystal
     end
 
     # Checks the text of a macro block (`{% begin %}`, `{% if %}`) inside a
-    # method or fun body, which becomes code only if the block expands.
-    private def check_bounds_outside_body(text : String, location : Location) : Nil
+    # method or fun body, which becomes code only if the block expands. The
+    # lexer ends a literal at a comment, so each run of consecutive literals
+    # is checked as one stretch of source text.
+    private def check_bounds_outside_body(pieces : Array(ASTNode)) : Nil
       return unless inside_def? || inside_fun?
+      list_of_literals = [] of MacroLiteral
+      pieces.each do |piece|
+        if piece.is_a?(MacroLiteral)
+          list_of_literals << piece
+        else
+          check_bounds_in_macro_text(list_of_literals)
+          list_of_literals.clear
+        end
+      end
+      check_bounds_in_macro_text(list_of_literals)
+    end
+
+    # Refuses `@[Bounds` in the text of *list_of_literals*, naming its line
+    # and column.
+    private def check_bounds_in_macro_text(list_of_literals : Array(MacroLiteral)) : Nil
+      return unless location = list_of_literals.first?.try(&.location)
+      text = list_of_literals.join(&.value)
       return unless found = BOUNDS_IN_MACRO_TEXT.match(text)
       before = text.byte_slice(0, found.byte_begin)
       line_count = before.count('\n')
@@ -3545,7 +3566,6 @@ module Crystal
 
         case @token.type
         when .macro_literal?
-          check_bounds_outside_body(@token.value.to_s, @token.location)
           pieces << MacroLiteral.new(@token.value.to_s).at(@token.location).at_end(token_end_location)
         when .macro_expression_start?
           location = @token.location
@@ -3561,6 +3581,7 @@ module Crystal
             pieces << macro_control
             skip_whitespace = check_macro_skip_whitespace
           else
+            check_bounds_outside_body(pieces)
             return new_macro_expressions(pieces), nil
           end
         when .macro_var?
@@ -3588,6 +3609,7 @@ module Crystal
         end
       end
 
+      check_bounds_outside_body(pieces)
       end_location = token_end_location
 
       next_token

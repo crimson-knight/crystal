@@ -97,6 +97,8 @@ module Crystal::BoundsSpecs
         end
         if wrong = wrong_value(bound.value_type)
           write_probe(io, "the wrong type for #{arg.name}", invocation(method, baseline, arg, wrong))
+        else
+          io.puts "  # No wrong-type probe for #{arg.name}: #{bound.value_type} accepts Bool, String, Char, Symbol and every integer and float type"
         end
         unless bound.nullable?
           write_probe(io, "nil for #{arg.name}", invocation(method, baseline, arg, "nil"))
@@ -189,6 +191,39 @@ module Crystal::BoundsSpecs
       end
       raise Error.new("#{role} #{restriction} #{place} is not a concrete type the spec can name") unless type
       check_reachable(type, role, place)
+      # The resolved type can hide a written one: `Shown | Secret` is
+      # `Shown` when Secret inherits from it, and an alias is its target.
+      finder = WrittenTypeNames.new
+      restriction.accept(finder)
+      scope = method.owner.instance_type
+      finder.list_of_paths.each do |path|
+        written = scope.lookup_path(path)
+        next unless written.is_a?(Type)
+        next unless found = first_hidden(written, Set(Type).new)
+        hidden, where = found
+        if restriction.same?(path) && hidden == written
+          raise Error.new("#{role} #{restriction} #{place} is #{where}")
+        end
+        raise Error.new("#{role} #{restriction} #{place} names #{hidden}, which is #{where}")
+      end
+    end
+
+    # Collects the type names written in a restriction, outside `typeof`.
+    private class WrittenTypeNames < Visitor
+      getter list_of_paths = [] of Path
+
+      def visit(node : Path) : Bool
+        @list_of_paths << node
+        false
+      end
+
+      def visit(node : TypeOf) : Bool
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        true
+      end
     end
 
     # Raises Error unless the spec file can name *type* and every type
@@ -287,15 +322,30 @@ module Crystal::BoundsSpecs
       !mine_type.nil? && mine_type == theirs_type
     end
 
-    # A literal whose type the parameter does not accept, or nil when it
-    # accepts every candidate (Object).
+    # A value whose type the parameter does not accept, or nil when it
+    # accepts every candidate (Object). Past Bool, String and Char the
+    # values are calls, which the compiler never autocasts to a parameter's
+    # type the way it does a number or symbol literal.
     private def wrong_value(type : Type) : String?
       {
         {@program.bool, "false"},
         {@program.string, %("wrong")},
         {@program.char, "'w'"},
-      }.each do |candidate, literal|
-        return literal unless candidate.implements?(type)
+        {@program.symbol, ":wrong.itself"},
+        {@program.int8, "Int8.new(1)"},
+        {@program.int16, "Int16.new(1)"},
+        {@program.int32, "Int32.new(1)"},
+        {@program.int64, "Int64.new(1)"},
+        {@program.int128, "Int128.new(1)"},
+        {@program.uint8, "UInt8.new(1)"},
+        {@program.uint16, "UInt16.new(1)"},
+        {@program.uint32, "UInt32.new(1)"},
+        {@program.uint64, "UInt64.new(1)"},
+        {@program.uint128, "UInt128.new(1)"},
+        {@program.float32, "Float32.new(1)"},
+        {@program.float64, "Float64.new(1)"},
+      }.each do |candidate, value|
+        return value unless candidate.implements?(type)
       end
       nil
     end

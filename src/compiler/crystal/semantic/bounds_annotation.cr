@@ -52,7 +52,7 @@ module Crystal
           pair.raise "duplicate bound for '#{key}'" if by_field.has_key?(key)
           restriction = key == "returns" ? method.return_type : parameter(method, pair).restriction
           pair.raise "@[Bounds] requires an explicit type for '#{key}'" unless restriction
-          if mentions_typeof?(restriction) || names_free_variable?(restriction, method.free_vars)
+          if names_no_concrete_type?(restriction, method.free_vars)
             pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
           end
           scope = method.owner.instance_type
@@ -86,37 +86,36 @@ module Crystal
       pair.raise "unknown @[Bounds] parameter '#{key}' on '#{method.name}'"
     end
 
-    # Whether *restriction* contains `typeof(...)` at any depth
-    # (`typeof(1) | Nil`, `Array(typeof(1))`).
-    private def self.mentions_typeof?(restriction : ASTNode) : Bool
-      case restriction
-      when TypeOf
-        true
-      when Generic
-        list_of_named = restriction.named_args
-        restriction.type_vars.any? { |type_var| mentions_typeof?(type_var) } ||
-          (!list_of_named.nil? && list_of_named.any? { |named| mentions_typeof?(named.value) })
-      when Union
-        restriction.types.any? { |member| mentions_typeof?(member) }
-      else
-        false
-      end
+    # Whether *restriction* mentions `typeof(...)` or one of the method's
+    # free variables (`forall T`) anywhere: in a union, a generic's type or
+    # named arguments, a proc type, a metaclass or a splat.
+    private def self.names_no_concrete_type?(restriction : ASTNode, list_of_free_vars : Array(String)?) : Bool
+      finder = NonConcreteTypeFinder.new(list_of_free_vars || [] of String)
+      restriction.accept(finder)
+      finder.found?
     end
 
-    # Whether *restriction* mentions one of the method's free variables
-    # (`forall T`).
-    private def self.names_free_variable?(restriction : ASTNode, list_of_free_vars : Array(String)?) : Bool
-      return false unless list_of_free_vars
-      case restriction
-      when Path
-        name = restriction.single_name?
-        !name.nil? && list_of_free_vars.includes?(name)
-      when Generic
-        restriction.type_vars.any? { |type_var| names_free_variable?(type_var, list_of_free_vars) }
-      when Union
-        restriction.types.any? { |member| names_free_variable?(member, list_of_free_vars) }
-      else
+    # Walks a type restriction and records whether it names `typeof` or a
+    # free variable.
+    private class NonConcreteTypeFinder < Visitor
+      getter? found : Bool = false
+
+      def initialize(@list_of_free_vars : Array(String))
+      end
+
+      def visit(node : TypeOf) : Bool
+        @found = true
         false
+      end
+
+      def visit(node : Path) : Bool
+        name = node.single_name?
+        @found = true if name && @list_of_free_vars.includes?(name)
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        !@found
       end
     end
 
