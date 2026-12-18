@@ -75,20 +75,34 @@ module Crystal::Beryl::Crypto::V1
       BASE_POINT_MULTIPLES
     end
 
+    # The number of 4-bit windows in a 256-bit scalar.
+    BASE_POINT_WINDOW_COUNT = 64_u8
+
     # For each 4-bit window of a scalar, the 16 multiples of B that window
     # can add: entry j of table i is [j * 16^i]B (little-endian windows).
     # Built once, on first use.
     BASE_POINT_WINDOW_TABLES = begin
-      Array(StaticArray(Point, 16)).build(64) do |pointer|
-        base = base_point
-        64.times do |window_index|
-          entry = (pointer + window_index).as(Point*)
-          entry[0] = Point.neutral
-          1.upto(15) { |index| entry[index] = entry[index - 1].add(base) }
-          4.times { base = base.double }
-        end
-        64
+      Array(StaticArray(Point, 16)).build(BASE_POINT_WINDOW_COUNT) do |list_of_windows|
+        write_base_point_window_tables(list_of_windows)
       end
+    end
+
+    # :nodoc:
+    #
+    # Writes the 64 window tables of `BASE_POINT_WINDOW_TABLES` straight
+    # into *list_of_windows*, which must have room for 64 windows, and
+    # returns 64, the number written. Each entry is built in place from the
+    # one before it, so no 2,560-byte window is built and then copied.
+    # Writes nothing outside those 64 windows.
+    def self.write_base_point_window_tables(list_of_windows : Pointer(StaticArray(Point, 16))) : UInt8
+      base = base_point
+      BASE_POINT_WINDOW_COUNT.times do |window_index|
+        entry = (list_of_windows + window_index).as(Point*)
+        entry[0] = Point.neutral
+        1_u8.upto(15_u8) { |index| entry[index] = entry[index - 1_u8].add(base) }
+        4_u8.times { base = base.double }
+      end
+      BASE_POINT_WINDOW_COUNT
     end
 
     def self.base_point_window_tables : Array(StaticArray(Point, 16))
