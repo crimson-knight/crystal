@@ -49,20 +49,57 @@ module Crystal
         fields.each do |pair|
           key = pair.name
           pair.raise "duplicate bound for '#{key}'" if by_field.has_key?(key)
-          restriction = if key == "returns"
-                          method.return_type
-                        else
-                          argument = method.args.find { |arg| arg.name == key }
-                          pair.raise "unknown @[Bounds] parameter '#{key}' on '#{method.name}'" unless argument
-                          argument.restriction
-                        end
+          restriction = key == "returns" ? method.return_type : parameter(method, pair).restriction
           pair.raise "@[Bounds] requires an explicit type for '#{key}'" unless restriction
+          if restriction.is_a?(TypeOf) || names_free_variable?(restriction, method.free_vars)
+            pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
+          end
           scope = method.owner.instance_type
           type = scope.lookup_type(restriction, allow_typeof: false)
+          pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}" if type.unbound?
           by_field[key] = new(key, type.remove_alias, pair.value, scope)
         end
       end
       by_field
+    end
+
+    # Returns the ordinary parameter *pair* names. Raises TypeException for a
+    # splat, double splat or block parameter, an external name, or no
+    # parameter at all.
+    private def self.parameter(method : Def, pair : NamedArgument) : Arg
+      key = pair.name
+      method.args.each_with_index do |arg, index|
+        next unless arg.name == key
+        pair.raise "'#{key}' is a splat parameter; @[Bounds] keys name ordinary parameters" if index == method.splat_index
+        return arg
+      end
+      if method.double_splat.try(&.name) == key
+        pair.raise "'#{key}' is a double splat parameter; @[Bounds] keys name ordinary parameters"
+      end
+      if method.block_arg.try(&.name) == key
+        pair.raise "'#{key}' is a block parameter; @[Bounds] keys name ordinary parameters"
+      end
+      if labeled = method.args.find { |arg| arg.external_name == key }
+        pair.raise "use the internal name '#{labeled.name}', not '#{key}'"
+      end
+      pair.raise "unknown @[Bounds] parameter '#{key}' on '#{method.name}'"
+    end
+
+    # Whether *restriction* mentions one of the method's free variables
+    # (`forall T`).
+    private def self.names_free_variable?(restriction : ASTNode, list_of_free_vars : Array(String)?) : Bool
+      return false unless list_of_free_vars
+      case restriction
+      when Path
+        name = restriction.single_name?
+        !name.nil? && list_of_free_vars.includes?(name)
+      when Generic
+        restriction.type_vars.any? { |type_var| names_free_variable?(type_var, list_of_free_vars) }
+      when Union
+        restriction.types.any? { |member| names_free_variable?(member, list_of_free_vars) }
+      else
+        false
+      end
     end
 
     # Validates a rule and normalizes exclusive ends to inclusive ones.
@@ -92,11 +129,13 @@ module Crystal
 
       case rule
       when RangeLiteral
-        first = endpoint(rule.from, scope)
-        last = endpoint(rule.to, scope)
         @minimum_name = name_of(rule.from)
         @maximum_name = name_of(rule.to)
+        first = endpoint(rule.from, scope, "a range end")
+        last = endpoint(rule.to, scope, "a range end")
+        excluded = nil
         if rule.exclusive?
+          excluded = last
           @excluded_maximum = last if @maximum_name
           if last.is_a?(IntegerEdge)
             rule.raise "empty range for '#{@field}'" if last <= first
@@ -106,11 +145,17 @@ module Crystal
           end
         end
         rule.raise "empty range for '#{@field}'" if first > last
+        # An exclusive end is checked as its inclusive predecessor.
+        check_integer_domain(rule.from, first)
+        check_integer_domain(rule.to, last, excluded)
         @minimum = first
         @maximum = last
       when ArrayLiteral
         if rule.elements.empty? || rule.of || rule.name || @element_type
           rule.raise "@[Bounds] expects a nonempty list of scalar literals for '#{@field}'"
+        end
+        unless @value_type == @value_type.program.string || @value_type.bool_type? || integer? || @value_type.is_a?(FloatType)
+          rule.raise "allowed-value lists take String, Bool, integer or float values; '#{@field}' is #{@value_type}"
         end
         values = rule.elements.map { |element| scalar(element, scope) }
         rule.raise "duplicate allowed value for '#{@field}'" unless values.uniq.size == values.size
@@ -119,9 +164,17 @@ module Crystal
       when SymbolLiteral
         expected = @nullable ? "nilable" : "non_nil"
         rule.raise "'#{@field}' is :#{expected} according to its type" unless rule.value == expected
+      when Expressions
+        rule.raise "remove the parentheses around the rule for '#{@field}'" if rule.keyword.paren?
+        rule.raise "@[Bounds] expects a range, allowed values, :nilable or :non_nil for '#{@field}'"
       else
         rule.raise "@[Bounds] expects a range, allowed values, :nilable or :non_nil for '#{@field}'"
       end
+    end
+
+    # Whether the field has only a nilability marker: no range and no list.
+    def marker? : Bool
+      @minimum.nil? && @list_of_values.nil?
     end
 
     # Whether a range measures characters or array items.
@@ -169,29 +222,38 @@ module Crystal
       @value_type == @value_type.program.float32 ? value.to_f32.next_float.to_f64 : value.next_float
     end
 
-    private def endpoint(node : ASTNode, scope : Type) : Edge
+    # Reads one range end or listed number in the field's terms. Integer
+    # domains are checked by the caller, after an exclusive end is
+    # normalized; float limits are converted and checked here. *role* names
+    # the place in refusals ("a range end", "a listed value").
+    private def endpoint(node : ASTNode, scope : Type, role : String) : Edge
+      node.raise "'#{@field}' needs both range ends" if node.is_a?(Nop)
       return named_endpoint(node, scope) if node.is_a?(Path)
+      unless node.is_a?(NumberLiteral) || node.is_a?(StringLiteral) || node.is_a?(BoolLiteral) ||
+             node.is_a?(CharLiteral) || node.is_a?(SymbolLiteral) || node.is_a?(NilLiteral)
+        requirement = role == "a range end" ? "a number literal" : "a literal"
+        node.raise "#{role} for '#{@field}' must be #{requirement} or a constant path, not #{node}; put the expression in its own constant"
+      end
       if length? || integer?
         unless node.is_a?(NumberLiteral) && (node.kind.signed_int? || node.kind.unsigned_int?)
           node.raise "expected an integer for '#{@field}'"
         end
         number = node.value.to_i128? || node.value.to_u128?
-        low, high = integer_limits
-        unless number && low <= number <= high
+        unless number
+          low, high = integer_limits
           node.raise "limit for '#{@field}' is outside #{low}..#{high}"
         end
         number
-      elsif @value_type.is_a?(FloatType) && node.is_a?(NumberLiteral)
-        value = @value_type == @value_type.program.float32 ? node.value.to_f32?.try(&.to_f64) : node.value.to_f64?
-        node.raise "expected a finite limit for '#{@field}'" unless value && value.finite?
-        value
+      elsif @value_type.is_a?(FloatType)
+        node.raise "expected a number for '#{@field}'" unless node.is_a?(NumberLiteral)
+        float_literal(node)
       else
-        node.raise "expected a numeric range or length for '#{@field}' (#{@value_type})"
+        unsupported_range(node)
       end
     end
 
-    # Converts the number a constant holds to the field's terms, checking it
-    # against the field's domain like a literal.
+    # Converts the number a constant holds to the field's terms. Integer
+    # domains are checked by the caller, like a literal's.
     private def named_endpoint(path : Path, scope : Type) : Edge
       if length? || integer?
         value = ConstantValue.new(@field).evaluate(path, scope)
@@ -199,20 +261,85 @@ module Crystal
           path.raise "constant #{path} is a #{value.class}; expected an integer for '#{@field}'"
         end
         # Only UInt128 holds values above Int128::MAX.
-        number = value.is_a?(UInt128) && value > Int128::MAX ? value : value.to_i128
-        low, high = integer_limits
-        unless low <= number <= high
-          path.raise "limit #{path} = #{number} for '#{@field}' is outside #{low}..#{high}"
-        end
-        number
+        value.is_a?(UInt128) && value > Int128::MAX ? value : value.to_i128
       elsif @value_type.is_a?(FloatType)
-        value = ConstantValue.new(@field).evaluate(path, scope).to_f64
-        value = value.to_f32!.to_f64 if @value_type == @value_type.program.float32
-        path.raise "expected a finite limit for '#{@field}'" unless value.finite?
-        value
+        value = ConstantValue.new(@field).evaluate(path, scope)
+        float_limit(value, "#{path} = #{value}", path)
       else
-        path.raise "expected a numeric range or length for '#{@field}' (#{@value_type})"
+        unsupported_range(path)
       end
+    end
+
+    # Refuses an integer edge outside the field's domain. *excluded* is the
+    # end as written when *value* is the last value before it.
+    private def check_integer_domain(node : ASTNode, value : Edge, excluded : Edge? = nil) : Nil
+      return unless value.is_a?(IntegerEdge) && (length? || integer?)
+      low, high = integer_limits
+      return if low <= value <= high
+      if excluded
+        label = case node
+                when Path          then "#{node} = #{excluded}"
+                when NumberLiteral then node.value
+                else                    node.to_s
+                end
+        node.raise "the last value before #{label} for '#{@field}' is #{value}, outside #{low}..#{high}"
+      elsif node.is_a?(Path)
+        node.raise "limit #{node} = #{value} for '#{@field}' is outside #{low}..#{high}"
+      else
+        node.raise "limit for '#{@field}' is outside #{low}..#{high}"
+      end
+    end
+
+    # Reads a number literal at the field's precision with one rounding, as
+    # the program reads a literal of that type.
+    private def float_literal(node : NumberLiteral) : Float64
+      text = node.value
+      label = node.to_s
+      if node.kind.signed_int? || node.kind.unsigned_int?
+        number = text.to_i128? || text.to_u128?
+        return float_limit(number, label, node) if number
+      elsif float32? && (single = text.to_f32?)
+        return float_limit(single, label, node)
+      elsif !float32? && (double = text.to_f64?)
+        return float_limit(double, label, node)
+      end
+      # The text is beyond the precision: too large, or too small to be
+      # anything but zero.
+      if text.downcase.includes?("e-")
+        node.raise "limit #{label} for '#{@field}' rounds to 0.0 at #{precision} precision"
+      end
+      node.raise "limit #{label} for '#{@field}' is not finite at #{precision} precision"
+    end
+
+    # Converts *value* to the field's precision once, as `to_f32` or `to_f64`
+    # does in the program, and refuses a result that is not finite or that
+    # rounds a nonzero value to zero.
+    private def float_limit(value : Number::Primitive, label : String, node : ASTNode) : Float64
+      limit = float32? ? value.to_f32!.to_f64 : value.to_f64!
+      unless limit.finite?
+        node.raise "limit #{label} for '#{@field}' is not finite at #{precision} precision"
+      end
+      if limit == 0 && value != 0
+        node.raise "limit #{label} for '#{@field}' rounds to 0.0 at #{precision} precision"
+      end
+      limit
+    end
+
+    private def float32? : Bool
+      @value_type == @value_type.program.float32
+    end
+
+    private def precision : String
+      float32? ? "Float32" : "Float64"
+    end
+
+    # Refuses a range or a listed number on a field that has no numeric
+    # value, length or single float precision.
+    private def unsupported_range(node : ASTNode) : NoReturn
+      if @value_type == @value_type.program.float
+        node.raise "@[Bounds] needs Float32 or Float64 for '#{@field}', not the abstract Float"
+      end
+      node.raise "a range applies to numbers, String characters or Array items; '#{@field}' is #{@value_type}"
     end
 
     private def name_of(node : ASTNode) : String?
@@ -299,7 +426,9 @@ module Crystal
       elsif node.is_a?(BoolLiteral) && @value_type.bool_type?
         node.value
       elsif integer? || @value_type.is_a?(FloatType)
-        endpoint(node, scope)
+        value = endpoint(node, scope, "a listed value")
+        check_integer_domain(node, value)
+        value
       else
         node.raise "expected a #{@value_type} literal for '#{@field}'"
       end

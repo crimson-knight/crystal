@@ -633,7 +633,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     annotations = read_annotations
 
     packed = false
-    unless node.union?
+    if node.union?
+      check_bounds_placement(annotations)
+    else
       process_annotations(annotations) do |ann|
         packed = true if ann == @program.packed_annotation
       end
@@ -670,6 +672,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
   def visit(node : TypeDef)
     annotations = read_annotations
+    check_bounds_placement(annotations)
     type = current_type.types[node.name]?
 
     if type
@@ -791,6 +794,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     when Expressions
       visit_enum_members(node, member.expressions, existed, enum_type, previous_counter)
     when Arg
+      # An annotation above a member stays queued for the next declaration.
+      check_bounds_placement(@annotations)
       if existed
         node.raise "can't reopen enum and add more constants to it"
       end
@@ -973,6 +978,13 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     false
+  end
+
+  # The top-level pass sees every declaration, so an annotation it drops
+  # was written above something else: refuse `@[Bounds]` there.
+  def drop_annotations : Nil
+    check_bounds_placement(@annotations)
+    super
   end
 
   def visit(node : VisibilityModifier)

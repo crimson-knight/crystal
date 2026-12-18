@@ -16,9 +16,19 @@ crystal-tool-bounds-specs - Generate boundary specs and OpenAPI 3.1 schema fragm
 == Description
 
 Reads the methods declared in one source file using the compiler's top-level
-semantic pass. Specify one or both outputs, each at most once. Choose distinct
-new files in existing directories. The compiler also checks the declarations during an ordinary build and
-shows the bounds in HTML and JSON API documentation.
+semantic pass. A method written in _SOURCE_ is selected whether it is written
+directly or produced there by a macro or `{% if %}`; a method from a file
+_SOURCE_ requires is not. Specify one or both outputs, each at most once.
+Choose distinct new files in existing directories. When the command fails,
+neither output exists afterward, even when the second file cannot be created
+or its name collides with the first on a case-insensitive volume. Outputs get
+the permissions of any new file: 0666 less the umask. The compiler also checks
+the declarations during an ordinary build and shows the bounds in HTML and
+JSON API documentation.
+
+The generated spec requires _SOURCE_, so _SOURCE_ should hold declarations
+only: any top-level code in it runs before the examples, and an `exit` there
+ends the run before any example.
 
 [source,crystal]
 ----
@@ -28,15 +38,41 @@ def days(year : Int, month : Int) : Int32
 end
 ----
 
-Each key names a typed parameter by its internal name. The reserved key `returns` constrains the
-explicit result type. A range constrains numbers, the character count
-of a String, or the item count of an Array. For example, `1...4` accepts
-lengths 1, 2 and 3. A nonempty array of scalar values such as
-`["copy", "move"]` lists the allowed values. A nilable type also allows nil.
-Use `:nilable` or `:non_nil` to assert nilability alone.
+Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a
+constant, a variable, an `include`, an enum member, a parameter, or the end
+of a body or file) it is an error in `crystal build`, `crystal docs` and this
+tool alike. The annotation belongs to the def it is written on: a
+redefinition or a subclass override without its own `@[Bounds]` has no bound,
+and documentation inherited with `:inherit:` does not carry the Bounds
+section.
+
+Each key names an ordinary typed parameter by its internal name, so
+`def pick(from x : Int32)` takes the key `x`. Splat (`*args`), double splat
+and block parameters cannot be bounded. Each bounded parameter carries its own
+type restriction, as in `def initialize(@value : Int32)`, even when an
+instance variable declaration already names the type. The reserved key
+`returns` constrains the explicit result type. A range constrains numbers,
+the character count of a String, or the item count of an Array. For example,
+`1...4` accepts lengths 1, 2 and 3. An exclusive end is checked as its
+inclusive predecessor, so `0...256` on a UInt8 is `0..255` and `0...257` is
+an error. A nonempty array of scalar values such as `["copy", "move"]` lists
+the allowed values. A nilable type also allows nil. Use `:nilable` or
+`:non_nil` to assert nilability alone.
 Integer ranges and lists support every signed and unsigned width through
-128 bits. Abstract `Int` spans `Int128::MIN` through `UInt128::MAX`.
+128 bits. Abstract `Int` spans `Int128::MIN` through `UInt128::MAX` and means
+the primitive integers `Int8` through `UInt128`. A BigInt argument also
+matches `Int`, so the method itself must refuse BigInt values outside the
+bound; generated specs do not pass BigInt.
 String and Array counts span zero through 2,147,483,647.
+
+A limit on a Float32 parameter is the Float32 nearest the number written, as
+`to_f32` gives it, with one rounding: `0.1` is `0.1_f32`
+(0.10000000149011612), and a named limit and the same number written out
+give the same edge. The documentation, the OpenAPI output and the generated
+specs all show that exact value. Write the method's own check against Float32
+values (`x <= 0.1_f32` or a Float32 constant) so the method and the specs
+agree. A limit that is not finite, or a nonzero limit that rounds to 0.0, at
+the parameter's precision is an error that names the limit.
 
 A range end or a listed number may name a constant instead of a literal,
 such as `1..MAX_PORT` or `0..UInt16::MAX`. The compiler looks the constant up
@@ -48,9 +84,11 @@ other constants, parentheses, unary `-` and `+`, integer `+`, `-`, `*`, `//`,
 `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, `&+`, `&-` and `&*`, `/` (which gives a
 float), float `+`, `-`, `*` and `/`, and the checked conversions `to_i8`
 through `to_u128`, `to_i`, `to_u`, `to_f32`, `to_f64` and `to_f`. A constant
-with a declared type, such as `LIMIT : UInt8 = 255`, has that type: a number
-literal that fits takes it, as the program autocasts it, and any other value
-must already have that type, or the constant is an error. An overflow,
+with a declared type, such as `LIMIT : UInt8 = 255`, has the value the program
+gives it: a number literal is autocast to the declared type, or to the member
+of a nilable or union type the program picks (`LIMIT : UInt8? = 255` is the
+UInt8 255), and any other value must already have that type, or the constant
+is an error. An overflow,
 a division by zero, any other expression, a constant that depends on itself
 and a float constant for an integer field are errors that name the constant.
 The generated specs, schemas and documentation use the computed numbers; the
@@ -72,8 +110,10 @@ exception's message must equal `Invalid <parameter>` by default, such as
 @[Bounds(port: {1..65_535, ConfigurationError, "port must be between 1 and 65535, got %{value}"})]
 ----
 
-The exception class is looked up like a constant and must be `Exception` or a
-non-generic subclass. The generated specs expect it by its full path, as in
+With no class named, the method must raise the top-level `::ArgumentError`.
+A class you name is looked up like a constant, from the method's namespace,
+so `ArgumentError` written inside a module that defines its own means that
+module's class. It must be `Exception` or a non-generic subclass. The generated specs expect it by its full path, as in
 `expect_raises(::Amber::Exceptions::ConfigurationError)`, so a subclass also
 passes. A class private to its file or to another type cannot be named from
 the generated spec, so generation refuses it. The message must be a nonblank
@@ -88,7 +128,8 @@ Wrong types,
 forbidden nil and missing required arguments are checked by compiling
 temporary files alongside the generated spec. A defaulted argument can be
 omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
-which `crystal spec` sets.
+which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
+`PATH`, so set the variable before running a built spec binary directly.
 
 == Upgrade note
 
@@ -102,13 +143,27 @@ and update its references.
 *-o* _FILE_, *--output*=_FILE_::
   Write executable Crystal specs with a relative require of _SOURCE_.
   Select public, unambiguous methods with ordinary named parameters and
-  independent scalar fixtures. Competing overloads, including inherited
-  ones, prevent generation because an invalid call may select another
-  method. Instance methods use a zero-argument constructor. Required
-  unbounded nullable unions use nil. Constrained fields use a single
-  scalar type or an Array, optionally with Nil. Generated
-  lengths, including outside examples, are limited to 65,536. Adjust
-  fixtures for domain-specific inputs and dependent parameters.
+  independent scalar fixtures. Competing overloads (another signature under
+  the same name, local or inherited) prevent generation because an invalid
+  call may select another method; an override or an implementation of an
+  `abstract def` with the same parameter types is the same method.
+  Generation writes a call only when the generated spec can make it: an
+  instance method needs a public receiver type with a public `new` that
+  takes no arguments or only defaulted ones; a class method needs a public
+  receiver, abstract classes and modules included; a `returns:` type check
+  needs a public type. Any other method, and a constructor (`initialize`),
+  is refused by name with the reason before anything is written. While one
+  parameter varies, a required nullable parameter is held at nil, with or
+  without a bound, and a parameter whose only rule is `:nilable` needs no
+  other fixture. Constrained fields use a single scalar type or an Array,
+  optionally with Nil. A parameter's default must satisfy its bound: the
+  compiler does not check this yet, and the generated call that omits the
+  parameter fails when the method refuses its own default. Generated specs
+  allocate at most 65,536 characters or items, counting the refused
+  neighbor, so `-o` handles length bounds up to 65,535 and refuses a larger
+  one by name; `--openapi` given alone exports any count up to
+  2,147,483,647. Adjust fixtures for domain-specific inputs and dependent
+  parameters.
 *--openapi*=_FILE_::
   Write JSON keyed by qualified method and field. Numeric bounds map to
   `minimum` and `maximum`, String sizes to `minLength` and `maxLength`, Array

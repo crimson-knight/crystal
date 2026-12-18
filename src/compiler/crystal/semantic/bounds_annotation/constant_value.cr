@@ -147,27 +147,56 @@ module Crystal
         end
       end
 
-      # Applies `NAME : T = value`: a number literal takes the declared type
-      # when it fits, as the program autocasts it; any other value must
-      # already have that type.
+      # Applies `NAME : T = value` the way the program does: a value that
+      # already has a type of T stays as it is, and a number literal is
+      # autocast to the member of T the program picks (`LIMIT : UInt8? = 255`
+      # is the UInt8 255; `LIMIT : UInt8 | Int64 = 255` is the Int64 255).
       private def declared_value(constant : Const, declared : ASTNode, value : Number::Primitive) : Number::Primitive
         program = constant.program
-        type = constant.namespace.lookup_type?(declared)
+        type = constant.namespace.lookup_type?(declared).try(&.remove_alias)
         actual = program.type_from_literal_kind(NumberKind.from_number(value))
         return value if type && actual.implements?(type)
 
         literal = constant.value
-        if literal.is_a?(NumberLiteral) && (type.is_a?(IntegerType) || type.is_a?(FloatType))
-          # Integer literals autocast to any number type they fit, float
-          # literals only to the other float type.
-          unless type.is_a?(IntegerType) && literal.kind.float?
-            begin
-              return type.kind.cast(literal.value)
-            rescue ArgumentError | OverflowError
-            end
+        if type && literal.is_a?(NumberLiteral)
+          probe = NumberLiteral.new(literal.value, literal.kind)
+          probe.type = program.type_from_literal_kind(literal.kind)
+          # The program's own autocast picks the member (or refuses).
+          cast = MainVisitor.check_automatic_cast(program, probe, type)
+          if cast.is_a?(NumberLiteral) && (number = cast_literal(cast))
+            return number
           end
         end
-        raise Refusal.new("its value does not match its declared type #{declared}")
+        raise Refusal.new("its value does not match its declared type #{written_type(declared)}")
+      end
+
+      # Reads an autocast literal in its new kind. A float literal beyond
+      # Float32 becomes an infinity, as the program's Float32 constant does.
+      private def cast_literal(literal : NumberLiteral) : Number::Primitive?
+        text = literal.value
+        if literal.kind.f32?
+          single = text.to_f32?
+          return single if single
+          double = text.to_f64?
+          return double.to_f32! if double
+          return text.downcase.includes?("e-") ? 0.0_f32 : Float32::INFINITY
+        end
+        literal.kind.cast(text)
+      rescue ArgumentError | OverflowError
+        nil
+      end
+
+      # Prints a declared type as written: `UInt8?` rather than the union
+      # the parser makes of it.
+      private def written_type(declared : ASTNode) : String
+        if declared.is_a?(Union) && declared.types.size == 2
+          nil_member = declared.types.find { |member| member.is_a?(Path) && member.names == ["Nil"] }
+          if nil_member
+            other = declared.types.find { |member| !member.same?(nil_member) }
+            return "#{other}?"
+          end
+        end
+        declared.to_s
       end
 
       private def not_a_number : Refusal

@@ -570,7 +570,7 @@ describe "crystal tool bounds-specs" do
         raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= LIMIT.to_f32
       end
       CRYSTAL
-    run.should contain("accepts x = Float32.new(1.8014400656965632e+16)")
+    run.should contain("accepts x = Float32.new(#{18014399583223809_i64.to_f32.to_f64})")
   end
 
   it "selects bounded methods produced by a macro and by {% if %} in the source" do

@@ -48,27 +48,20 @@ module Crystal::BoundsSpecs
     end
 
     private def write_method(io : IO, method : Def) : Nil
-      # A missing, nil or wrong-type argument can select a different
-      # overload. Include inherited and unannotated definitions in this check.
-      if method.owner.lookup_defs(method.name).size > 1
-        raise Error.new("ambiguous overloaded specs for #{method.short_reference}")
-      end
-      if method.splat_index || method.double_splat || method.block_arg || method.block_arity || method.abstract? || !method.visibility.public?
-        raise Error.new("expected a public concrete method with ordinary parameters: #{method.short_reference}")
-      end
-      owner = method.owner
-      if !owner.is_a?(Program) && (owner.module? || owner.abstract? || owner.instance_type.is_a?(GenericType))
-        raise Error.new("expected a concrete receiver for #{method.short_reference}")
-      end
-      unless method.name.matches?(/\A[\p{L}_][\p{L}\p{N}_]*[?!]?\z/)
-        raise Error.new("expected an ordinary method name for #{method.short_reference}")
-      end
+      check_callable(method)
       bounds = BoundsAnnotation.from(method, @program)
       # A parameter named returns still needs its own unconstrained fixture.
       result = bounds.delete("returns")
+      check_result_visible(method, result) if result
       baseline = {} of String => String
       method.args.each do |arg|
         if bound = bounds[arg.name]?
+          # A required nullable parameter is held at nil while another one
+          # varies, and so is one whose only rule is :nilable.
+          if bound.nullable? && (!arg.default_value || bound.marker?)
+            baseline[arg.name] = "nil"
+            next
+          end
           if bound.value_type.is_a?(UnionType)
             raise Error.new("expected a single fixture type with optional Nil for '#{arg.name}'")
           end
@@ -88,19 +81,24 @@ module Crystal::BoundsSpecs
       method.args.each do |arg|
         bound = bounds[arg.name]?
         next unless bound
+        # A nilability marker on a nullable parameter needs no other value.
+        nil_only = bound.nullable? && bound.marker?
         samples = Samples.new(bound)
-        examples = samples.accepted
-        examples << "nil" if bound.nullable? && !bound.value_type.nil_type?
+        examples = nil_only ? [] of String : samples.accepted
+        examples << "nil" if bound.nullable? && (nil_only || !bound.value_type.nil_type?)
         examples.each do |value|
           call = invocation(method, baseline, arg, value)
           write_accepted(io, "accepts #{arg.name} = #{value}", call, result)
         end
-        exception = exception_path(bound)
-        samples.refused.each do |value|
-          write_refusal(io, method, baseline, arg, value, bound, exception)
+        unless nil_only
+          exception = exception_path(bound)
+          samples.refused.each do |value|
+            write_refusal(io, method, baseline, arg, value, bound, exception)
+          end
         end
-        wrong = bound.value_type.bool_type? ? %("wrong") : "false"
-        write_probe(io, "the wrong type for #{arg.name}", invocation(method, baseline, arg, wrong))
+        if wrong = wrong_value(bound.value_type)
+          write_probe(io, "the wrong type for #{arg.name}", invocation(method, baseline, arg, wrong))
+        end
         unless bound.nullable?
           write_probe(io, "nil for #{arg.name}", invocation(method, baseline, arg, "nil"))
         end
@@ -112,6 +110,120 @@ module Crystal::BoundsSpecs
         end
       end
       io.puts "end"
+    end
+
+    # Raises Error for a method the generated spec cannot call by name with
+    # named arguments: a constructor, competing overloads, an unsupported
+    # signature, or a receiver the spec cannot build or see.
+    private def check_callable(method : Def) : Nil
+      reference = method.short_reference
+      if method.name == "initialize"
+        raise Error.new("constructors do not get generated specs yet: #{reference}")
+      end
+      # A missing, nil or wrong-type argument can select a different
+      # overload. Include inherited and unannotated definitions in this
+      # check; an override or implementation with the same signature is the
+      # same method.
+      if method.owner.lookup_defs(method.name).any? { |other| !other.same?(method) && !same_signature?(method, other) }
+        raise Error.new("ambiguous overloaded specs for #{reference}")
+      end
+      if method.splat_index || method.double_splat || method.block_arg || method.block_arity || method.abstract? || !method.visibility.public?
+        raise Error.new("expected a public concrete method with ordinary parameters: #{reference}")
+      end
+      unless method.name.matches?(/\A[\p{L}_][\p{L}\p{N}_]*[?!]?\z/)
+        raise Error.new("expected an ordinary method name for #{reference}")
+      end
+      owner = method.owner
+      return if owner.is_a?(Program)
+
+      receiver = owner.instance_type
+      if receiver.is_a?(GenericType) || (!owner.metaclass? && (receiver.module? || receiver.abstract?))
+        raise Error.new("expected a concrete receiver for #{reference}")
+      end
+      if place = private_place(receiver)
+        raise Error.new("receiver #{receiver} of #{reference} is #{place}")
+      end
+      check_constructible(receiver, reference) unless owner.metaclass?
+    end
+
+    # Raises Error unless `receiver.new` can be called with no arguments
+    # from the generated spec.
+    private def check_constructible(receiver : Type, reference : String) : Nil
+      if receiver.is_a?(EnumType)
+        raise Error.new("cannot construct a receiver for #{reference}: #{receiver} is an enum")
+      end
+      list_of_constructors = receiver.metaclass.lookup_defs("new")
+      list_of_callable = list_of_constructors.select do |constructor|
+        constructor.block_arg.nil? && constructor.block_arity.nil? && constructor.double_splat.nil? &&
+          constructor.args.each_with_index.all? { |arg, index| arg.default_value || index == constructor.splat_index }
+      end
+      return if list_of_callable.any?(&.visibility.public?)
+
+      reason = list_of_callable.empty? ? "needs arguments" : "is private"
+      raise Error.new("cannot construct a receiver for #{reference}: #{receiver}.new #{reason}")
+    end
+
+    # Raises Error when the result check names a type the spec cannot see.
+    private def check_result_visible(method : Def, result : BoundsAnnotation) : Nil
+      return unless result.marker?
+      if place = private_place(result.value_type)
+        raise Error.new("return type #{result.value_type} of #{method.short_reference} is #{place}")
+      end
+    end
+
+    # Describes where *type*, or a namespace around it, is private
+    # ("private to its file", "private to Outer"), or returns nil for a type
+    # the generated spec can name.
+    private def private_place(type : Type) : String?
+      if type.is_a?(UnionType)
+        type.union_types.each do |member|
+          place = private_place(member)
+          return place if place
+        end
+        return
+      end
+      owner = type
+      until owner.is_a?(Program)
+        namespace = owner.namespace
+        if owner.private?
+          return namespace.is_a?(FileModule) ? "private to its file" : "private to #{namespace}"
+        end
+        owner = namespace
+      end
+      nil
+    end
+
+    # Whether *other* has the parameters of *method*: the same names in the
+    # same order with the same restrictions, defaults, splats and block, so
+    # that every call to one would select the other.
+    private def same_signature?(method : Def, other : Def) : Bool
+      return false unless method.args.size == other.args.size && method.splat_index == other.splat_index &&
+                          method.double_splat.nil? == other.double_splat.nil? &&
+                          method.block_arity == other.block_arity && method.block_arg.nil? == other.block_arg.nil?
+      method.args.zip(other.args).all? do |mine, theirs|
+        mine.external_name == theirs.external_name && mine.default_value.nil? == theirs.default_value.nil? &&
+          same_restriction?(method, mine.restriction, other, theirs.restriction)
+      end
+    end
+
+    private def same_restriction?(method : Def, mine : ASTNode?, other : Def, theirs : ASTNode?) : Bool
+      return mine.nil? && theirs.nil? unless mine && theirs
+      mine_type = method.owner.instance_type.lookup_type?(mine)
+      theirs_type = other.owner.instance_type.lookup_type?(theirs)
+      !mine_type.nil? && mine_type == theirs_type
+    end
+
+    # A literal whose type the parameter does not accept, or nil when it
+    # accepts every candidate (Object).
+    private def wrong_value(type : Type) : String?
+      {
+        {@program.bool, "false"},
+        {@program.string, %("wrong")},
+        {@program.char, "'w'"},
+      }.each do |candidate, literal|
+        return literal unless candidate.implements?(type)
+      end
+      nil
     end
 
     # Expects *exception* with the field's message. A message that shows the
@@ -138,14 +250,8 @@ module Crystal::BoundsSpecs
     private def exception_path(bound : BoundsAnnotation) : String
       type = bound.exception_class
       return "::ArgumentError" unless type
-      owner = type
-      until owner.is_a?(Program)
-        namespace = owner.namespace
-        if owner.private?
-          place = namespace.is_a?(FileModule) ? "its file" : namespace.to_s
-          raise Error.new("exception class #{type} for '#{bound.field}' is private to #{place}")
-        end
-        owner = namespace
+      if place = private_place(type)
+        raise Error.new("exception class #{type} for '#{bound.field}' is #{place}")
       end
       "::#{type}"
     end

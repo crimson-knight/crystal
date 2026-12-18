@@ -351,7 +351,7 @@ describe Crystal::BoundsAnnotation do
       bound.integer_limits.should eq({bound.minimum, bound.maximum})
       expect_raises(Crystal::TypeException, "outside") { checked_bound(type, "#{below}..#{high}") }
       expect_raises(Crystal::TypeException, "outside") { checked_bound(type, "#{low}..#{above}") }
-      expect_raises(Crystal::TypeException, "expected an integer") { checked_bound(type, "#{low}..") }
+      expect_raises(Crystal::TypeException, "'value' needs both range ends") { checked_bound(type, "#{low}..") }
     end
   end
 
@@ -361,7 +361,7 @@ describe Crystal::BoundsAnnotation do
     checked_bound("Int", "#{Int128::MIN}_i128..#{UInt128::MAX}_u128").integer_limits.should eq({Int128::MIN, UInt128::MAX})
     expect_raises(Crystal::TypeException, "outside") { checked_bound("Int128", "0..170141183460469231731687303715884105728_u128") }
     expect_raises(Crystal::TypeException, "outside") { checked_bound("UInt128", "-1..0") }
-    expect_raises(Crystal::TypeException, "expected an integer") { checked_bound("Int", "0..") }
+    expect_raises(Crystal::TypeException, "'value' needs both range ends") { checked_bound("Int", "0..") }
     expect_raises(Crystal::SyntaxException, "doesn't fit in an Int128") { checked_bound("Int", "-170141183460469231731687303715884105729_i128..0") }
     expect_raises(Crystal::SyntaxException, "doesn't fit in an UInt128") { checked_bound("Int", "0..340282366920938463463374607431768211456_u128") }
   end
@@ -373,7 +373,8 @@ describe Crystal::BoundsAnnotation do
   ].each do |type|
     it "accepts only a matching nilability marker for a nonnumeric #{type} range" do
       checked_bound(type, ":non_nil").nullable?.should be_false
-      expect_raises(Crystal::TypeException, "expected a numeric range") { checked_bound(type, "0..1") }
+      reason = type == "Float" ? "not the abstract Float" : "a range applies to numbers, String characters or Array items; 'value' is "
+      expect_raises(Crystal::TypeException, reason) { checked_bound(type, "0..1") }
       expect_raises(Crystal::TypeException, "is :non_nil") { checked_bound(type, ":nilable") }
     end
   end
@@ -426,7 +427,7 @@ describe Crystal::BoundsAnnotation do
   it "rejects negative lengths, incompatible return values and conflicting nilability" do
     assert_error "@[Bounds(x: -1..1)]\ndef test(x : Array(String))\nend", "outside 0.."
     assert_error "@[Bounds(returns: [1])]\ndef test : String\nend", "expected a String literal"
-    assert_error "@[Bounds(returns: 0..1)]\ndef test : Bool\nend", "expected a numeric range"
+    assert_error "@[Bounds(returns: 0..1)]\ndef test : Bool\nend", "a range applies to numbers, String characters or Array items; 'returns' is Bool"
     assert_error "@[Bounds(returns: :non_nil)]\ndef test : String?\nend", "is :nilable"
   end
 end
@@ -568,7 +569,7 @@ describe "named limits" do
     expect_raises(Crystal::TypeException, "constant HALF is a Float64; expected an integer for 'x'") do
       bound_in("HALF = 1 / 2\n@[Bounds(x: 0..HALF)]\ndef read(x : Int32)\nend")
     end
-    expect_raises(Crystal::TypeException, "expected a finite limit for 'x'") do
+    expect_raises(Crystal::TypeException, "limit HUGE = 1.0e+300 for 'x' is not finite at Float32 precision") do
       bound_in("HUGE = 1.0e300\n@[Bounds(x: 0.0..HUGE)]\ndef scale(x : Float32)\nend")
     end
   end
@@ -647,7 +648,7 @@ describe "named limits" do
     {"LIMIT = 0.5", "Int32", "constant LIMIT is a Float64; expected an integer for 'x'"},
     {"LIMIT = Int32::MAX", "String", nil},
     {"LIMIT = Int32::MAX.to_i64 + 1", "String", "limit LIMIT = 2147483648 for 'x' is outside 0..2147483647"},
-    {"LIMIT = 1", "Char", "expected a numeric range or length for 'x' (Char)"},
+    {"LIMIT = 1", "Char", "a range applies to numbers, String characters or Array items; 'x' is Char"},
   }.each do |declarations, type, message|
     it "#{message ? "refuses" : "accepts"} #{declarations.inspect} as the limit of a #{type}" do
       code = "#{STUB_LIMITS}\n#{declarations}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : #{type})\nend"
@@ -908,9 +909,9 @@ describe "Float32 limits" do
 
   it "accepts the largest integer that rounds to Float32::MAX" do
     largest = 340282356779733661637539395458142568447_u128
-    largest.to_f32.should eq(Float32::MAX)
+    largest.to_f32!.should eq(Float32::MAX)
     bound_in("LIMIT = #{largest}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
-    bound_in("@[Bounds(x: 0.0..#{largest})]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
+    bound_in("@[Bounds(x: 0.0..#{largest}_u128)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
     expect_raises(Crystal::TypeException, "limit LIMIT = #{largest + 1} for 'x' is not finite at Float32 precision") do
       bound_in("LIMIT = #{largest + 1}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend")
     end
@@ -967,7 +968,7 @@ describe "refusal messages" do
     {"LIMIT = UInt128::MAX", "x: 0.0..LIMIT", "x : Float32", "limit LIMIT = #{UInt128::MAX} for 'x' is not finite at Float32 precision"},
   }.each do |declarations, rule, parameter, message|
     it "names the real reason for #{rule} on #{parameter}" do
-      signature = parameter.includes?(')') ? parameter : "#{parameter})"
+      signature = parameter.includes?("forall") ? parameter : "#{parameter})"
       code = "#{STUB_WIDE}\n#{declarations}\n@[Bounds(#{rule})]\ndef read(#{signature}\nend"
       expect_raises(Crystal::TypeException, message) { bound_in(code, rule.split(':').first) }
     end
@@ -976,6 +977,10 @@ describe "refusal messages" do
   it "names a type parameter of the enclosing class" do
     expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T") do
       bound_in("class Box(T)\n@[Bounds(x: 1..2)]\ndef put(x : T)\nend\nend")
+    end
+    # A marker on a type parameter would promise more than every instance keeps.
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'item', not T") do
+      bound_in("class Holder(T)\n@[Bounds(item: :non_nil)]\ndef put(item : T)\nend\nend", "item")
     end
   end
 end
@@ -998,5 +1003,122 @@ describe "exclusive ends" do
       bound_in("@[Bounds(x: 0...2147483649)]\ndef read(x : String)\nend")
     end
     expect_raises(Crystal::TypeException, "empty range for 'x'") { bound_in("@[Bounds(x: 0...0)]\ndef read(x : UInt8)\nend") }
+  end
+end
+
+describe Crystal::SemanticVisitor do
+  describe "#end_visit_any" do
+    it "refuses Bounds that no declaration takes" do
+      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("@[Bounds(x: 1..2)]\nlimit = 1") }
+    end
+
+    context "at the boundary" do
+      it "keeps Bounds queued above a macro call that writes the method" do
+        code = "macro reader(name)\ndef {{name.id}}(x : Int32)\nend\nend\n@[Bounds(x: 1..2)]\nreader read"
+        top_level_semantic(code).program.list_of_bounded_methods.map(&.name).should eq(["read"])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds above a call that is not a macro" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("def read\nend\n@[Bounds(x: 1..2)]\nread") }
+      end
+    end
+  end
+
+  describe "#check_bounds_placement" do
+    it "leaves other annotations to their own handling" do
+      top_level_semantic("@[NoSuchAnnotation]\nlimit = 1").program.list_of_bounded_methods.should be_empty
+    end
+
+    context "at the boundary" do
+      it "allows Bounds directly above a def" do
+        top_level_semantic("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend").program.list_of_bounded_methods.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds above a lib type" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
+          top_level_semantic("lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend")
+        end
+      end
+    end
+  end
+
+  describe "#drop_annotations" do
+    it "drops an unknown annotation without an error" do
+      top_level_semantic("@[NoSuchAnnotation]\n1").program.list_of_bounded_methods.should be_empty
+    end
+
+    context "at the boundary" do
+      it "drops nothing above a def in a method body pass" do
+        top_level_semantic("class Server\n@[Bounds(port: 1..2)]\ndef initialize(@port : Int32)\nend\nend").program.list_of_bounded_methods.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds dropped inside a method body" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend") }
+      end
+    end
+  end
+
+  describe "#check_unclaimed_annotations" do
+    it "accepts a file whose annotations were all taken" do
+      top_level_semantic("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\n").program.list_of_bounded_methods.size.should eq(1)
+    end
+
+    context "at the boundary" do
+      it "accepts an unknown annotation left at the end of the file" do
+        top_level_semantic("def read\nend\n@[NoSuchAnnotation]").program.list_of_bounded_methods.should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds left at the end of the file" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("def read\nend\n@[Bounds(x: 1..2)]") }
+      end
+    end
+  end
+end
+
+describe Crystal::TopLevelVisitor do
+  describe "#visit_enum_member" do
+    it "keeps members without annotations" do
+      top_level_semantic("enum Color\nRed\nGreen\nend").program.types["Color"].types.keys.should contain("Green")
+    end
+
+    context "at the boundary" do
+      it "allows Bounds on a method inside an enum" do
+        top_level_semantic("enum Color\nRed\n@[Bounds(x: 1..2)]\ndef self.pick(x : Int32)\nend\nend").program.list_of_bounded_methods.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds above a member" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("enum Color\n@[Bounds(x: 1..2)]\nRed\nend") }
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsAnnotation do
+  describe "#marker?" do
+    it "is true for a nilability marker alone" do
+      bound_in("@[Bounds(x: :nilable)]\ndef read(x : Int32?)\nend").marker?.should be_true
+    end
+
+    context "at the boundary" do
+      it "is false for a single-value range" do
+        bound_in("@[Bounds(x: 0..0)]\ndef read(x : Int32?)\nend").marker?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "is false for a one-value list" do
+        bound_in("@[Bounds(x: [0])]\ndef read(x : Int32?)\nend").marker?.should be_false
+      end
+    end
   end
 end

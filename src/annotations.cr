@@ -93,11 +93,28 @@ end
 
 # Describes a method's accepted inputs and promised result.
 #
-# Each named argument refers to a parameter or to the result (`returns`).
+# Write `@[Bounds]` directly above a `def`; anywhere else (a type, a
+# constant, a variable, an `include`, an enum member, a parameter, or the
+# end of a body or file) it is an error. It belongs to the def it is written
+# on: a redefinition or an override without its own `@[Bounds]` has no
+# bound, and documentation inherited with `:inherit:` does not carry it.
+#
+# Each named argument refers to an ordinary parameter, by its internal name,
+# or to the result (`returns`). Splat (`*args`), double splat and block
+# parameters cannot be bounded. Each bounded parameter carries its own type
+# restriction, such as `def initialize(@value : Int32)`, even when an
+# instance variable declaration already names the type.
 # A range measures numeric values, characters in a String, or items in an
 # Array. An array literal lists allowed scalar values. Nil is allowed exactly
 # when the corresponding type allows it. Use `:nilable` or `:non_nil` to
 # check only nilability.
+#
+# A limit on a Float32 parameter is the Float32 nearest the number written,
+# as `to_f32` gives it: `0.1` is `0.1_f32` (0.10000000149011612), and the
+# documentation, OpenAPI output and generated specs all show that value.
+# Write the method's own check against Float32 values (`x <= 0.1_f32`) so
+# the method and the specs agree. A limit that is not finite, or a nonzero
+# limit that rounds to 0.0, at the parameter's precision is an error.
 #
 # ```
 # @[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]
@@ -133,9 +150,11 @@ end
 # ```
 #
 # The compiler checks declarations. Methods enforce their own limits and
-# raise `ArgumentError` for invalid values, with the message
+# raise the top-level `::ArgumentError` for invalid values, with the message
 # `Invalid <parameter>`. A parameter's rule can name another exception class
-# (`Exception` or a non-generic subclass), another message, or both:
+# (`Exception` or a non-generic subclass), another message, or both. A named
+# class is looked up from the method's namespace, so `ArgumentError` written
+# inside a module that defines its own means that module's class:
 #
 # ```
 # @[Bounds(month: {1..12, "Bad month"})]
@@ -146,6 +165,10 @@ end
 # In a message, `%{value}` stands for the refused value as `#{value}`
 # renders it, and `%%` is a percent sign, so `%%{value}` is the literal text
 # `%{value}`. Any other `%` sequence is an error.
+#
+# A parameter's default must satisfy its bound. The compiler does not check
+# this yet; the generated spec's call that omits the parameter fails when the
+# method refuses its own default.
 #
 # `crystal tool bounds-specs` generates executable examples, which expect
 # that class (or a subclass) with that exact message at each refused value,

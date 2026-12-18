@@ -31,7 +31,10 @@ class Crystal::Command
     # Requiring the input once also works for files already in the prelude.
     source = Compiler::Source.new("#{input}.bounds", %(require #{"./#{File.basename(input)}".inspect}))
     program = new_compiler.top_level_semantic(source).program
-    methods = program.list_of_bounded_methods.select { |method| method.location.try(&.filename) == input && !method.next }
+    # A method made by a macro or `{% if %}` counts where it was expanded.
+    methods = program.list_of_bounded_methods.select do |method|
+      method.location.try(&.expanded_location).try(&.filename) == input && !method.next
+    end
     abort! "no @[Bounds] methods in #{input}", :USAGE_ERROR if methods.empty?
 
     generator = BoundsSpecs::Generator.new(program, methods)
@@ -43,18 +46,44 @@ class Crystal::Command
     if path = schema_path
       contents[path] = generator.schemas.to_pretty_json + "\n"
     end
-    contents.each do |path, text|
-      # Linking a finished file fails if another writer won the race.
-      File.tempfile(".bounds", dir: File.dirname(path)) do |file|
-        file << text
-        file.flush
-        File.link(file.path, path)
-      ensure
-        file.delete
-      end
-    end
+    publish_bounds_outputs(contents)
   rescue ex : IO::Error | BoundsSpecs::Error
     abort! ex.message, :CODE_ERROR
+  end
+
+  # Writes every output to a new file beside its destination, then links
+  # each into place; linking fails if another writer won the race. When any
+  # step fails, removes the destinations this run linked, so a failed run
+  # leaves no output behind. Outputs get the permissions of any new file
+  # (0666 less the umask).
+  private def publish_bounds_outputs(contents : Hash(String, String)) : Nil
+    staged_path_by_destination = {} of String => String
+    list_of_linked = [] of String
+    begin
+      contents.each do |path, text|
+        staged = File.join(File.dirname(path), ".#{File.basename(path)}.#{Random::Secure.hex(8)}.bounds")
+        staged_path_by_destination[path] = staged
+        File.open(staged, "w", perm: File::Permissions.new(0o666)) do |file|
+          file << text
+          file.flush
+        end
+      end
+      staged_path_by_destination.each do |path, staged|
+        File.link(staged, path)
+        list_of_linked << path
+      end
+    rescue ex : IO::Error
+      # A name that differs only in case or normalization can name an output
+      # linked earlier in this run; it is still this run's file.
+      list_of_linked.each do |path|
+        File.delete(path) if File.same?(path, staged_path_by_destination[path])
+      rescue File::Error
+        # Already gone, or replaced by another writer: not this run's file.
+      end
+      raise ex
+    ensure
+      staged_path_by_destination.each_value { |staged| File.delete?(staged) }
+    end
   end
 
   # Resolve directory aliases before comparing destinations or linking

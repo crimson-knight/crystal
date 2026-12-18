@@ -372,9 +372,14 @@ class Crystal::Doc::Method
             append_limit(io, names[index]?, value)
           end
         else
-          io << bound.value_type
+          bound.value_type.to_s_with_options(io, skip_union_parens: true)
         end
-        io << (bound.nullable? ? " or nil" : " (non-nil)")
+        if !bound.nullable?
+          io << " (non-nil)"
+        elsif !bound.value_type.nilable?
+          # Nil and nilable unions already name nil.
+          io << " or nil"
+        end
         if bound.declares_rejection?
           io << "; raises " << (bound.exception_class || "ArgumentError") << ": " << bound.rejection_message.inspect
         end
