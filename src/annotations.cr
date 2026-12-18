@@ -95,7 +95,9 @@ end
 #
 # Write `@[Bounds]` directly above a `def`; anywhere else (a type, a
 # constant, a variable, an `include`, an enum member, a parameter, or the
-# end of a body or file) it is an error. It belongs to the def it is written
+# end of a body or file) it is an error. Inside a method or fun it is an
+# error in every form, including the text of a macro block there, expanded
+# or not. It belongs to the def it is written
 # on: a redefinition or an override without its own `@[Bounds]` has no
 # bound, and documentation inherited with `:inherit:` does not carry it.
 #
@@ -109,12 +111,19 @@ end
 # when the corresponding type allows it. Use `:nilable` or `:non_nil` to
 # check only nilability.
 #
-# A limit on a Float32 parameter is the Float32 nearest the number written,
-# as `to_f32` gives it: `0.1` is `0.1_f32` (0.10000000149011612), and the
-# documentation, OpenAPI output and generated specs all show that value.
-# Write the method's own check against Float32 values (`x <= 0.1_f32`) so
-# the method and the specs agree. A limit that is not finite, or a nonzero
-# limit that rounds to 0.0, at the parameter's precision is an error.
+# A float limit, written as a literal or as a named constant of any declared
+# type, is accepted when its value (the number a literal's text writes, or
+# the number the program stores in a constant) is finite and exactly
+# representable at the width of the field it bounds; any other value (it
+# rounds at that width, underflows to zero, overflows, or is not finite),
+# and any constant whose own literal overflows or underflows its type, is a
+# compile error that names the limit, the field's type and the nearest
+# representable value to write.
+# So `0.1` is an error on a Float32 parameter, which names
+# `0.100000001490116119384765625` to write instead, and the documentation,
+# OpenAPI output and generated specs carry each limit unchanged. Write the
+# method's own check against the same value so the method and the specs
+# agree.
 #
 # ```
 # @[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]

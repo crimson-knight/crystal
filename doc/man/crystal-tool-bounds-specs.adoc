@@ -19,10 +19,14 @@ Reads the methods declared in one source file using the compiler's top-level
 semantic pass. A method written in _SOURCE_ is selected whether it is written
 directly or produced there by a macro or `{% if %}`; a method from a file
 _SOURCE_ requires is not. Specify one or both outputs, each at most once.
-Choose distinct new files in existing directories. When the command fails,
-neither output exists afterward, even when the second file cannot be created
-or its name collides with the first on a case-insensitive volume. Outputs get
-the permissions of any new file: 0666 less the umask. The compiler also checks
+Choose distinct new files in existing directories; any name the directory
+accepts works, up to 255 bytes. Each output is first written beside its
+destination under a short temporary name (`.bounds-XXXXXXXX.tmp`) created
+exclusively, then linked into place. When the command fails, every directory
+is left exactly as it was: no output, no temporary file, and no existing file
+touched, even when the second file cannot be created or its name collides
+with the first on a case-insensitive volume. Outputs get the permissions of
+any new file: 0666 less the umask. The compiler also checks
 the declarations during an ordinary build and shows the bounds in HTML and
 JSON API documentation.
 
@@ -41,7 +45,11 @@ end
 Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a
 constant, a variable, an `include`, an enum member, a parameter, or the end
 of a body or file) it is an error in `crystal build`, `crystal docs` and this
-tool alike. The annotation belongs to the def it is written on: a
+tool alike. Inside a method or fun the parser refuses it in every form: in
+the body, in a body a later redefinition replaces, in a block, and in the
+text of a `{% begin %}`, `{% if %}` or `{% for %}` block there, whether or
+not the macro ever expands. That macro text is matched as written, so a
+string literal inside such a block that contains `@[Bounds(` is refused too. The annotation belongs to the def it is written on: a
 redefinition or a subclass override without its own `@[Bounds]` has no bound,
 and documentation inherited with `:inherit:` does not carry the Bounds
 section.
@@ -65,14 +73,22 @@ matches `Int`, so the method itself must refuse BigInt values outside the
 bound; generated specs do not pass BigInt.
 String and Array counts span zero through 2,147,483,647.
 
-A limit on a Float32 parameter is the Float32 nearest the number written, as
-`to_f32` gives it, with one rounding: `0.1` is `0.1_f32`
-(0.10000000149011612), and a named limit and the same number written out
-give the same edge. The documentation, the OpenAPI output and the generated
-specs all show that exact value. Write the method's own check against Float32
-values (`x <= 0.1_f32` or a Float32 constant) so the method and the specs
-agree. A limit that is not finite, or a nonzero limit that rounds to 0.0, at
-the parameter's precision is an error that names the limit.
+A float limit, written as a literal or as a named constant of any declared
+type, is accepted when its value (the number a literal's text writes, or the
+number the program stores in a constant) is finite and exactly representable
+at the width of the field it bounds; any other value (it rounds at that
+width, underflows to zero, overflows, or is not finite), and any constant
+whose own literal overflows or underflows its type, is a compile error that
+names the limit, the field's type and the nearest representable value to
+write.
+So `0.1` is an error on a Float32 parameter, naming
+`0.100000001490116119384765625` to write instead, and on a Float64 parameter,
+naming `0.1000000000000000055511151231257827021181583404541015625`. A constant
+`TENTH = 0.1` holds that Float64, so it bounds a Float64 parameter as it is
+and is an error on a Float32 one. The documentation, the OpenAPI output and
+the generated specs carry each limit unchanged; write the method's own check
+against the same value (`x <= 0.100000001490116119384765625_f32`, or the same
+constant) so the method and the specs agree.
 
 A range end or a listed number may name a constant instead of a literal,
 such as `1..MAX_PORT` or `0..UInt16::MAX`. The compiler looks the constant up
@@ -147,12 +163,17 @@ and update its references.
   the same name, local or inherited) prevent generation because an invalid
   call may select another method; an override or an implementation of an
   `abstract def` with the same parameter types is the same method.
-  Generation writes a call only when the generated spec can make it: an
-  instance method needs a public receiver type with a public `new` that
-  takes no arguments or only defaulted ones; a class method needs a public
-  receiver, abstract classes and modules included; a `returns:` type check
-  needs a public type. Any other method, and a constructor (`initialize`),
-  is refused by name with the reason before anything is written. While one
+  Generation writes a call only when the generated spec can make it.
+  Before writing anything it confirms that a spec file can reach the
+  owning type and every type named anywhere inside the parameter and
+  return types (union members, generic arguments, tuple and named tuple
+  entries, proc parameter and return types, metaclasses), and that an
+  instance method's owner has a public `new` callable with zero arguments:
+  every parameter defaulted, or an untyped splat or double splat (a typed
+  one needs arguments). A class method needs a public receiver, abstract
+  classes and modules included. Any other method, and a constructor
+  (`initialize`), is refused with a message naming the type and the reason,
+  and nothing is written. While one
   parameter varies, a required nullable parameter is held at nil, with or
   without a bound, and a parameter whose only rule is `:nilable` needs no
   other fixture. Constrained fields use a single scalar type or an Array,
