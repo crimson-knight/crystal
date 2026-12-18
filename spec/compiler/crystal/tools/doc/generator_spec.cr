@@ -347,7 +347,7 @@ describe Crystal::Doc::Generator do
     end
 
     context "just past the boundary" do
-      it "adds no space outside the flag heading form" do
+      it "adds no space outside the Deprecated and Experimental heading form" do
         generator = Doc::Generator.new(Program.new, ["."])
         {
           "<p>See DEPRECATED(parameter<code>bar</code>): mid-paragraph.</p>",
@@ -359,6 +359,8 @@ describe Crystal::Doc::Generator do
           .should_not contain("parameter <code>")
         generator.generate_flags("<p>DEPRECATED(parameterized<code>x</code>):</p>")
           .should_not contain("parameterized <code>")
+        generator.generate_flags("<p>NOTE(parameter<code>bar</code>): lorem</p>")
+          .should eq(%(<p><span class="flag purple">NOTE parameter<code>bar</code></span>  lorem</p>))
       end
     end
   end

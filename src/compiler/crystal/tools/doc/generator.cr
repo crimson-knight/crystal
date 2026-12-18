@@ -20,6 +20,9 @@ class Crystal::Doc::Generator
   }
   FLAGS = FLAG_COLORS.keys
 
+  # The flags that `build_flag_lines_from_annotations` writes.
+  ANNOTATION_FLAGS = {"DEPRECATED", "EXPERIMENTAL"}
+
   def self.new(program : Program, included_dirs : Array(String))
     new(program, included_dirs, ".", "html", nil, "1.0", "never", ProjectInfo.new("test", "0.0.0-test"))
   end
@@ -348,9 +351,12 @@ class Crystal::Doc::Generator
       # "DEPRECATED(parameter foo):"
       str.gsub(/<p>\s*#{flag}\((.*)\):/) do |_, match|
         # The libxml2 that ships with macOS trims the space before the
-        # parameter name's inline code; the flag always has one.
+        # parameter name's inline code in the headings written for
+        # parameter annotations; put it back.
         heading = match[1]
-        heading = heading.sub("parameter", "parameter ") if heading.starts_with?("parameter<")
+        if ANNOTATION_FLAGS.includes?(flag) && heading.starts_with?("parameter<")
+          heading = heading.sub("parameter", "parameter ")
+        end
         %(<p><span class="flag #{FLAG_COLORS[flag]}">#{flag} #{heading}</span> )
       end
         # "DEPRECATED:"
