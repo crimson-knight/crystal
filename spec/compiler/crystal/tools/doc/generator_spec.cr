@@ -325,35 +325,40 @@ describe Doc::Generator do
 end
 
 describe Crystal::Doc::Generator do
-  describe "#restore_parameter_heading_space" do
-    it "puts the space back in a Deprecated parameter heading" do
+  describe "#generate_flags" do
+    it "turns a parameter heading whose space was trimmed into a spaced flag" do
       generator = Doc::Generator.new(Program.new, ["."])
-      generator.restore_parameter_heading_space("<p>DEPRECATED(parameter<code>bar</code>): lorem</p>")
-        .should eq("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+      generator.generate_flags("<p>DEPRECATED(parameter<code>bar</code>): lorem</p>")
+        .should eq(%(<p><span class="flag red">DEPRECATED parameter <code>bar</code></span>  lorem</p>))
     end
 
     context "at the boundary" do
-      it "puts the space back in an Experimental heading and leaves a spaced heading as it is" do
+      it "keeps one space for a linked name, a spaced heading and an Experimental heading, and leaves empty input empty" do
         generator = Doc::Generator.new(Program.new, ["."])
-        generator.restore_parameter_heading_space("<p>EXPERIMENTAL(parameter<code>x</code>):</p>")
-          .should eq("<p>EXPERIMENTAL(parameter <code>x</code>):</p>")
-        generator.restore_parameter_heading_space("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
-          .should eq("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+        linked = %(<code><a href="Base.html#bar-instance-method">#bar</a></code>)
+        generator.generate_flags("<p>DEPRECATED(parameter#{linked}):</p>")
+          .should eq(%(<p><span class="flag red">DEPRECATED parameter #{linked}</span> </p>))
+        generator.generate_flags("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+          .should eq(%(<p><span class="flag red">DEPRECATED parameter <code>bar</code></span>  lorem</p>))
+        generator.generate_flags("<p>EXPERIMENTAL(parameter<code>x</code>):</p>")
+          .should eq(%(<p><span class="flag lime">EXPERIMENTAL parameter <code>x</code></span> </p>))
+        generator.generate_flags("").should eq("")
       end
     end
 
     context "just past the boundary" do
-      it "leaves text that is not a whole heading as written" do
+      it "adds no space outside the flag heading form" do
         generator = Doc::Generator.new(Program.new, ["."])
         {
-          "<p>DEPRECATED(parameter<code>token</code>) remains the legacy spelling.</p>",
           "<p>See DEPRECATED(parameter<code>bar</code>): mid-paragraph.</p>",
           "<p>OBSOLETE(parameter<code>bar</code>): lorem</p>",
         }.each do |text|
-          repaired = generator.restore_parameter_heading_space(text)
-          repaired.should eq(text)
-          repaired.should_not contain("parameter <code>")
+          generator.generate_flags(text).should eq(text)
         end
+        generator.generate_flags("<p>DEPRECATED(parameter<code>token</code>) remains the legacy spelling.</p>")
+          .should_not contain("parameter <code>")
+        generator.generate_flags("<p>DEPRECATED(parameterized<code>x</code>):</p>")
+          .should_not contain("parameterized <code>")
       end
     end
   end
@@ -367,20 +372,31 @@ describe Crystal::Doc::Generator do
     end
 
     context "at the boundary" do
+      it "keeps the space before a parameter name linked to a sibling method" do
+        program = semantic(<<-CRYSTAL, wants_doc: true).program
+          class Mailer
+            def recipient
+            end
+
+            def send_message(@[Deprecated("Use `to`.")] recipient : String = "")
+            end
+          end
+          CRYSTAL
+        generator = Doc::Generator.new(program, [""])
+        mailer = program.types["Mailer"]
+        method = Doc::Method.new(generator, generator.type(mailer), mailer.lookup_defs("send_message").first, false)
+        html = generator.doc(method).to_s
+        html.should contain(%(DEPRECATED parameter <code><a href="Mailer.html#recipient-instance-method">#recipient</a></code></span>))
+      end
+    end
+
+    context "just past the boundary" do
       it "renders a method without annotations as written" do
         program = semantic("# Sends a message to the recipient.\ndef send_message(recipient : String = \"\")\nend", wants_doc: true).program
         generator = Doc::Generator.new(program, ["."])
         method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
         generator.doc(method).should eq("<p>Sends a message to the recipient.</p>")
-      end
-    end
-
-    context "just past the boundary" do
-      it "leaves handwritten text that only looks like a heading as written" do
-        program = semantic("# DEPRECATED(parameter`token`) remains the legacy spelling.\ndef send_message\nend", wants_doc: true).program
-        generator = Doc::Generator.new(program, ["."])
-        method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
-        generator.doc(method).to_s.should_not contain("parameter <code>")
+        generator.doc(method).to_s.should_not contain("flag")
       end
     end
   end

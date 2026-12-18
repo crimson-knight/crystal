@@ -326,19 +326,7 @@ class Crystal::Doc::Generator
       string += "\n\n" + annotations
     end
     markdown = render_markdown(context, string)
-    markdown = restore_parameter_heading_space(markdown) if context.is_a?(Method)
     generate_flags markdown
-  end
-
-  # Puts back the space between "parameter" and the parameter name in a
-  # rendered Deprecated or Experimental parameter heading
-  # (`<p>DEPRECATED(parameter <code>name</code>):`). With the libxml2 that ships with macOS, the sanitizer trims
-  # the text before the inline code, giving `parameter<code>name</code>`.
-  # Only the whole heading form that `generate_flags` turns into a flag
-  # is touched; other text stays as written.
-  def restore_parameter_heading_space(markdown : String) : String
-    return markdown unless markdown.includes?("(parameter<code>")
-    markdown.gsub(%r{<p>(DEPRECATED|EXPERIMENTAL)\(parameter<code>([^<]*)</code>\):}, "<p>\\1(parameter <code>\\2</code>):")
   end
 
   private def render_markdown(context, source)
@@ -358,7 +346,13 @@ class Crystal::Doc::Generator
   def generate_flags(string)
     FLAGS.reduce(string) do |str, flag|
       # "DEPRECATED(parameter foo):"
-      str.gsub(/<p>\s*#{flag}\((.*)\):/, %(<p><span class="flag #{FLAG_COLORS[flag]}">#{flag} \\1</span> ))
+      str.gsub(/<p>\s*#{flag}\((.*)\):/) do |_, match|
+        # The libxml2 that ships with macOS trims the space before the
+        # parameter name's inline code; the flag always has one.
+        heading = match[1]
+        heading = heading.sub("parameter", "parameter ") if heading.starts_with?("parameter<")
+        %(<p><span class="flag #{FLAG_COLORS[flag]}">#{flag} #{heading}</span> )
+      end
         # "DEPRECATED:"
         .gsub(/<p>\s*#{flag}:?/, %(<p><span class="flag #{FLAG_COLORS[flag]}">#{flag}</span> ))
     end
