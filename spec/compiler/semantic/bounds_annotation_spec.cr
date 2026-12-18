@@ -380,7 +380,8 @@ describe Crystal::BoundsAnnotation do
   end
 
   it "checks the last finite values and omits nonfinite neighbors at both precisions" do
-    {"Float32" => Float32::MAX.to_s, "Float64" => Float64::MAX.to_s}.each do |type, maximum|
+    # The exact digits, since the float rule refuses a shorter spelling that rounds.
+    {"Float32" => "#{"%.0f" % Float32::MAX.to_f64}.0", "Float64" => "#{"%.0f" % Float64::MAX}.0"}.each do |type, maximum|
       bound = checked_bound(type, "-#{maximum}..#{maximum}")
       Crystal::BoundsSpecs::Samples.new(bound).refused.should be_empty
       expect_raises(Crystal::TypeException, "'value' needs both range ends") { checked_bound(type, "0.0..") }
@@ -392,7 +393,7 @@ describe Crystal::BoundsAnnotation do
     expect_raises(Crystal::TypeException, "allowed-value lists take String, Bool, integer or float values; 'value' is Symbol") { checked_bound("Symbol", "[:a]") }
     expect_raises(Crystal::TypeException, "a range end for 'value' must be a number literal or a constant path, not (1 + 1)") { checked_bound("Int32", "0..(1 + 1)") }
     expect_raises(Crystal::TypeException, "single type") { checked_bound("String | Int32", "[1]") }
-    expect_raises(Crystal::TypeException, "limit 1.0e40 for 'value' is not finite at Float32 precision") { checked_bound("Float32", "0.0..1.0e40") }
+    expect_raises(Crystal::TypeException, "limit 1.0e40 for 'value : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38") { checked_bound("Float32", "0.0..1.0e40") }
   end
 
   {
@@ -562,14 +563,14 @@ describe "named limits" do
   it "matches constant kinds to the field type" do
     bound = bound_in("HALF = 0.5\nTOP = 2\n@[Bounds(x: HALF..TOP)]\ndef scale(x : Float64)\nend")
     {bound.minimum, bound.maximum}.should eq({0.5, 2.0})
-    bound_in("TENTH = 0.1\n@[Bounds(x: 0.0..TENTH)]\ndef scale(x : Float32)\nend").maximum.should eq(0.1_f32.to_f64)
+    bound_in("TENTH = 0.1\n@[Bounds(x: 0.0..TENTH)]\ndef scale(x : Float64)\nend").maximum.should eq(0.1)
     expect_raises(Crystal::TypeException, "constant RATIO is a Float64; expected an integer for 'x'") do
       bound_in("RATIO = 0.5\n@[Bounds(x: 0..RATIO)]\ndef read(x : Int32)\nend")
     end
     expect_raises(Crystal::TypeException, "constant HALF is a Float64; expected an integer for 'x'") do
       bound_in("HALF = 1 / 2\n@[Bounds(x: 0..HALF)]\ndef read(x : Int32)\nend")
     end
-    expect_raises(Crystal::TypeException, "limit HUGE = 1.0e+300 for 'x' is not finite at Float32 precision") do
+    expect_raises(Crystal::TypeException, "limit HUGE = 1.0e+300 for 'x : Float32' overflows at Float32 precision") do
       bound_in("HUGE = 1.0e300\n@[Bounds(x: 0.0..HUGE)]\ndef scale(x : Float32)\nend")
     end
   end
@@ -863,8 +864,35 @@ describe "placement" do
     "the end of the file"          => "def read\nend\n@[Bounds(x: 1..2)]",
   }.each do |place, code|
     it "rejects Bounds on #{place} in the top-level pass" do
-      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic(code) }
+      expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic(code) }
     end
+  end
+
+  # The parser refuses the annotation anywhere inside a method or fun, so
+  # the same error comes whether or not any pass reads the body.
+  {
+    "a method body a redefinition replaces" => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend",
+    "a {% begin %} block in a method body"  => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "a {% if %} block in a method body"     => "def read\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend",
+    "a {% for %} block in a method body"    => "def read\n{% for i in [1] %}\n@[ Bounds ]\n1\n{% end %}\nend",
+    "a method body written by a macro"      => "macro make\ndef read\n@[Bounds(x: 1..2)]\n1\nend\nend\nmake",
+    "a global path in a method body"        => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
+    "a block in a method body"              => "def read\n[1].each do |i|\n@[Bounds(x: 1..2)]\ni\nend\nend",
+    "a fun body"                            => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
+  }.each do |place, code|
+    it "rejects Bounds in #{place}, called or not" do
+      expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { top_level_semantic(code) }
+      expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { semantic("#{code}\nread") }
+    end
+  end
+
+  it "names the line of the annotation inside macro text" do
+    error = expect_raises(Crystal::SyntaxException) { parse("def read\n{% begin %}\n1\n  @[Bounds(x: 1..2)]\n{% end %}\nend") }
+    {error.line_number, error.column_number}.should eq({4, 3})
+  end
+
+  it "keeps the annotation's text in a string inside a method body" do
+    top_level_semantic(%(def read\n"@[Bounds(x: 1..2)]"\nend)).program.list_of_bounded_methods.should be_empty
   end
 
   it "accepts Bounds on an initializer with an instance-variable parameter and on a method that assigns an instance variable first" do
@@ -887,33 +915,84 @@ describe "placement" do
   end
 end
 
-describe "Float32 limits" do
-  it "rounds a wide integer constant once at Float32 precision" do
-    rounded = 18014399583223809_i64.to_f32.to_f64
-    rounded.should eq(18014400656965632.0)
-    bound_in("LIMIT = 18014399583223809_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(rounded)
-    bound_in("@[Bounds(x: 0.0..18014399583223809)]\ndef read(x : Float32)\nend").maximum.should eq(rounded)
-    bound_in("LIMIT = 18014399583223809_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(18014399583223809_i64.to_f64)
+private STUB_FLOAT_MAX = <<-CRYSTAL
+  struct Float32
+    MAX = 3.40282347e+38_f32
+  end
+  CRYSTAL
+
+describe "the float rule" do
+  it "accepts a literal whose written value the field's width holds exactly" do
+    bound_in("@[Bounds(x: -0.5..16777216)]\ndef read(x : Float32)\nend").maximum.should eq(16777216.0)
+    bound_in("@[Bounds(x: 0.0..NEAR)]\ndef read(x : Float32)\nend".sub("NEAR", "0.100000001490116119384765625")).maximum.should eq(0.1_f32.to_f64)
+    bound_in("@[Bounds(x: 0.0..NEAR)]\ndef read(x : Float64)\nend".sub("NEAR", "0.1000000000000000055511151231257827021181583404541015625")).maximum.should eq(0.1)
+    bound_in("@[Bounds(x: [0.5, NEAR])]\ndef read(x : Float32)\nend".sub("NEAR", "0.100000001490116119384765625")).list_of_values.should eq([0.5, 0.1_f32.to_f64])
   end
 
-  it "refuses a limit that underflows to zero at Float32 precision" do
-    expect_raises(Crystal::TypeException, "limit TINY = 1.0e-50 for 'x' rounds to 0.0 at Float32 precision") do
-      bound_in("TINY = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float32)\nend")
+  context "at the boundary" do
+    it "accepts the largest and the smallest nonzero Float32 written exactly" do
+      bound_in("@[Bounds(x: 0.0..3.4028234663852885981170418348451692544e38)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
+      bound_in("@[Bounds(x: 0.0..1.40129846432481707092372958328991613128026194187651577175706828388979108268586060148663818836212158203125e-45)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MIN_SUBNORMAL.to_f64)
     end
-    expect_raises(Crystal::TypeException, "limit 1e-50 for 'x' rounds to 0.0 at Float32 precision") do
-      bound_in("@[Bounds(x: 0.0..1e-50)]\ndef read(x : Float32)\nend")
-    end
-    bound_in("TINY = 1e-40\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float32)\nend").maximum.should eq(1e-40.to_f32.to_f64)
-    bound_in("TINY = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef read(x : Float64)\nend").maximum.should eq(1e-50)
   end
 
-  it "accepts the largest integer that rounds to Float32::MAX" do
-    largest = 340282356779733661637539395458142568447_u128
-    largest.to_f32!.should eq(Float32::MAX)
-    bound_in("LIMIT = #{largest}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
-    bound_in("@[Bounds(x: 0.0..#{largest}_u128)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
-    expect_raises(Crystal::TypeException, "limit LIMIT = #{largest + 1} for 'x' is not finite at Float32 precision") do
-      bound_in("LIMIT = #{largest + 1}_u128\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend")
+  context "just past the boundary" do
+    {
+      {"0.1", "Float64", "limit 0.1 for 'x : Float64' rounds at Float64 precision; the nearest Float64 value to write is 0.1000000000000000055511151231257827021181583404541015625"},
+      {"0.1", "Float32", "limit 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625"},
+      {"16777217", "Float32", "limit 16777217 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 16777216.0"},
+      {"1.0000000596046448", "Float32", "limit 1.0000000596046448 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 1.00000011920928955078125"},
+      {"340282346638528859811704183484516925441", "Float32", "limit 340282346638528859811704183484516925441 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
+      {"7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46", "Float32", "limit 7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+      {"1e-50", "Float32", "limit 1e-50 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+      {"0.#{"0" * 49}1", "Float32", "limit 0.#{"0" * 49}1 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+      {"1.0e-400", "Float64", "limit 1.0e-400 for 'x : Float64' underflows to 0.0 at Float64 precision; the nearest Float64 value to write is 0.0"},
+      {"1.0e40", "Float32", "limit 1.0e40 for 'x : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
+      {"1.0e400", "Float64", "limit 1.0e400 for 'x : Float64' overflows at Float64 precision; the nearest Float64 value to write is 1.797693134862315708"},
+    }.each do |literal, type, message|
+      it "refuses the literal #{literal[0, 24]} on #{type}, naming the value to write" do
+        expect_raises(Crystal::TypeException, message) { bound_in("@[Bounds(x: 0.0..#{literal})]\ndef read(x : #{type})\nend") }
+      end
+    end
+
+    it "refuses a listed or exclusive end that rounds" do
+      expect_raises(Crystal::TypeException, "limit 0.1 for 'x : Float32' rounds at Float32 precision") do
+        bound_in("@[Bounds(x: [0.5, 0.1])]\ndef read(x : Float32)\nend")
+      end
+      expect_raises(Crystal::TypeException, "limit 0.1 for 'x : Float64' rounds at Float64 precision") do
+        bound_in("@[Bounds(x: 0.0...0.1)]\ndef read(x : Float64)\nend")
+      end
+    end
+  end
+
+  it "takes a constant's value as the number the program stores in it" do
+    bound_in("TENTH = 0.1\n@[Bounds(x: 0.0..TENTH)]\ndef read(x : Float64)\nend").maximum.should eq(0.1)
+    bound_in("#{STUB_FLOAT_MAX}\n@[Bounds(x: 0.0..Float32::MAX)]\ndef read(x : Float32)\nend").maximum.should eq(Float32::MAX.to_f64)
+    bound_in("LIMIT : Float32 = 0.1\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(0.1_f32.to_f64)
+    bound_in("LIMIT : Float32 = 0.1\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(0.1_f32.to_f64)
+    bound_in("LIMIT = 18014400656965632_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend").maximum.should eq(18014400656965632.0)
+  end
+
+  {
+    {"TENTH = 0.1", "Float32", "limit TENTH = 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625"},
+    {"LIMIT = 1.0000000596046448", "Float32", "limit LIMIT = 1.0000000596046448 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 1.0"},
+    {"LIMIT = 18014399583223809_i64", "Float32", "limit LIMIT = 18014399583223809 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 18014400656965632.0"},
+    {"LIMIT = 18014399583223809_i64", "Float64", "limit LIMIT = 18014399583223809 for 'x : Float64' rounds at Float64 precision; the nearest Float64 value to write is 18014399583223808.0"},
+    {"TINY : Float32 = 1e-50", "Float32", "limit TINY for 'x : Float32' holds 1e-50, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+    {"TINY : Float32 = 1e-50", "Float64", "limit TINY for 'x : Float64' holds 1e-50, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+    {"TINY : Float32? = 1.0e-50", "Float64", "limit TINY for 'x : Float64' holds 1.0e-50, which underflows to 0.0 at Float32 precision"},
+    {"TINY = 1.0e-50_f32", "Float64", "limit TINY for 'x : Float64' holds 1.0e-50_f32, which underflows to 0.0 at Float32 precision"},
+    {"HUGE = 1.0e100_f32", "Float64", "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
+    {"TINY = 1.0e-400", "Float64", "limit TINY for 'x : Float64' holds 1.0e-400, which underflows to 0.0 at Float64 precision; the nearest Float64 value to write is 0.0"},
+    {"HUGE = 1.0e400", "Float64", "limit HUGE for 'x : Float64' holds 1.0e400, which overflows at Float64 precision"},
+    {"NEG_HUGE : Float32 = -1.0e400", "Float32", "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float64 precision; the nearest Float64 value to write is -1.797693134862315708"},
+    {"HUGE = 1.0e400", "Int32", "limit HUGE for 'x : Int32' holds 1.0e400, which overflows at Float64 precision"},
+  }.each do |declarations, type, message|
+    it "refuses #{declarations.inspect} on a #{type} field, naming the value to write" do
+      name = declarations.split(/[ :=]/).first
+      expect_raises(Crystal::TypeException, message) do
+        bound_in("#{declarations}\n@[Bounds(x: 0..#{name})]\ndef read(x : #{type})\nend".sub("0..", type == "Int32" ? "0.." : "0.0.."))
+      end
     end
   end
 end
@@ -935,11 +1014,11 @@ describe "declared constant types" do
     end
   end
 
-  it "refuses an overflowing declared Float32 constant as not finite" do
-    expect_raises(Crystal::TypeException, "limit LIMIT = Infinity for 'x' is not finite at Float32 precision") do
+  it "refuses a declared Float32 constant whose literal overflows Float32" do
+    expect_raises(Crystal::TypeException, "limit LIMIT for 'x : Float32' holds 1.0e100, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38") do
       bound_in("LIMIT : Float32 = 1.0e100\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float32)\nend")
     end
-    expect_raises(Crystal::TypeException, "limit LIMIT = Infinity for 'x' is not finite at Float64 precision") do
+    expect_raises(Crystal::TypeException, "limit LIMIT for 'x : Float64' holds 1.0e100, which overflows at Float32 precision") do
       bound_in("LIMIT : Float32 = 1.0e100\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend")
     end
   end
@@ -963,9 +1042,9 @@ describe "refusal messages" do
     {"LIMIT = 1", "from: 1..2", "from x : Int32", "use the internal name 'x', not 'from'"},
     {"LIMIT = 1", "x: 0.0..1.0", "x : Float", "@[Bounds] needs Float32 or Float64 for 'x', not the abstract Float"},
     {"LIMIT = 1", "b: 1..16", "b : Bytes", "a range applies to numbers, String characters or Array items; 'b' is Slice(UInt8)"},
-    {"LIMIT = 1 / 0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = Infinity for 'x' is not finite at Float64 precision"},
-    {"LIMIT = 0.0 / 0.0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = NaN for 'x' is not finite at Float64 precision"},
-    {"LIMIT = UInt128::MAX", "x: 0.0..LIMIT", "x : Float32", "limit LIMIT = #{UInt128::MAX} for 'x' is not finite at Float32 precision"},
+    {"LIMIT = 1 / 0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = Infinity for 'x : Float64' is not finite; the nearest Float64 value to write is 1.797693134862315708"},
+    {"LIMIT = 0.0 / 0.0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = NaN for 'x : Float64' is not finite and has no nearest Float64 value; write a finite number"},
+    {"LIMIT = UInt128::MAX", "x: 0.0..LIMIT", "x : Float32", "limit LIMIT = #{UInt128::MAX} for 'x : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
   }.each do |declarations, rule, parameter, message|
     it "names the real reason for #{rule} on #{parameter}" do
       signature = parameter.includes?("forall") ? parameter : "#{parameter})"

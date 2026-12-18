@@ -78,7 +78,7 @@ end
 describe Crystal::BoundsSpecs::Schema do
   describe ".new" do
     it "maps a nullable number" do
-      bounds_generator("@[Bounds(r: 0.1..1.0)]\ndef scale(r : Float64?)\nend").schemas.to_json.should contain(%("type":["number","null"]))
+      bounds_generator("@[Bounds(r: 0.5..1.0)]\ndef scale(r : Float64?)\nend").schemas.to_json.should contain(%("type":["number","null"]))
     end
 
     context "at the boundary" do
@@ -624,6 +624,57 @@ describe "receivers, nil fixtures and docs" do
     it "refuses a receiver the spec cannot construct or see: #{message}" do
       generator = bounds_generator_in(code, "receiver.cr")
       expect_raises(Crystal::BoundsSpecs::Error, message) { generator.specs("./receiver") }
+    end
+  end
+
+  # The spec file must be able to name every type the method's signature
+  # names, at any depth; the tool refuses before writing anything.
+  {
+    "def secrets : Array(Secret)"                => "return type Array(Secret) of ::secrets names Secret, which is private to its file",
+    "def secrets : {Secret, Int32}"              => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Hash(String, Secret)"         => "of ::secrets names Secret, which is private to its file",
+    "def secrets : NamedTuple(a: Secret)"        => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Proc(Secret, Int32)"          => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Proc(Int32, Secret)"          => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Secret.class"                 => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Pointer(Secret)"              => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Secret | Int32"               => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Array(Array(Secret | Int32))" => "of ::secrets names Secret, which is private to its file",
+    "def secrets : Box(Int32)"                   => "return type Box(Int32) of ::secrets names Box(T), which is private to its file",
+  }.each do |signature, message|
+    it "refuses a return type that names a private type: #{signature}" do
+      code = "private class Secret\nend\nprivate class Box(T)\nend\n@[Bounds(returns: :non_nil)]\n#{signature}\nend"
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator_in(code, "hidden.cr").specs("./hidden") }
+    end
+  end
+
+  it "refuses a parameter type that names a private type, even an unbounded one with a default" do
+    code = "private class Secret\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : Array(Secret) = [] of Secret)\nend"
+    expect_raises(Crystal::BoundsSpecs::Error, "type Array(Secret) of 'list' in ::pick names Secret, which is private to its file") do
+      bounds_generator_in(code, "hidden.cr").specs("./hidden")
+    end
+  end
+
+  it "names public types at every depth" do
+    code = "class Shown\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : Array({Shown, Shown.class}) = [] of {Shown, Shown.class}) : Hash(String, Shown)?\nend"
+    bounds_generator_in(code, "shown.cr").specs("./shown").should contain("pick(x: 1)")
+  end
+
+  {
+    "def initialize(*args : Int32)"  => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "def initialize(**opts : Int32)" => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "protected def initialize"       => "cannot construct a receiver for Maker#check: Maker.new is protected",
+  }.each do |constructor, message|
+    it "refuses a receiver whose only constructor needs arguments or is not public: #{constructor}" do
+      code = "class Maker\n#{constructor}\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator(code).specs("./maker") }
+    end
+  end
+
+  {"def initialize(*args)", "def initialize(**opts)"}.each do |constructor|
+    it "constructs a receiver whose untyped splat takes no arguments: #{constructor}" do
+      code = "class Maker\n#{constructor}\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"
+      bounds_generator(code).specs("./maker").should contain("Maker.new.check(x: 1)")
     end
   end
 

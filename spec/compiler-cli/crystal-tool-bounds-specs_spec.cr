@@ -451,9 +451,9 @@ describe "crystal tool bounds-specs" do
         raise ArgumentError.new("single #{single}") unless 0.5 <= single <= 1.5
       end
 
-      @[Bounds(double: {0.1..0.2, "double %{value}"})]
+      @[Bounds(double: {0.25..0.5, "double %{value}"})]
       def double(double : Float64)
-        raise ArgumentError.new("double #{double}") unless 0.1 <= double <= 0.2
+        raise ArgumentError.new("double #{double}") unless 0.25 <= double <= 0.5
       end
 
       @[Bounds(name: {["a", ""], "name %{value}"})]
@@ -476,7 +476,7 @@ describe "crystal tool bounds-specs" do
     run.should contain("refuses wide = -1")
     run.should contain("refuses wide = 170141183460469231731687303715884105728_u128")
     run.should contain("refuses single = Float32.new(#{0.5_f32.prev_float.to_f64})")
-    run.should contain("refuses double = #{0.2.next_float}")
+    run.should contain("refuses double = #{0.5.next_float}")
     run.should contain(%(refuses name = "x"))
     run.should contain(%(refuses text = "é" * 4))
     run.should contain("refuses items = Array(Int32).new(0, Int32.new(0))")
@@ -561,16 +561,24 @@ describe "crystal tool bounds-specs" do
     end
   end
 
-  it "agrees with a method comparing against the named Float32 limit" do
+  it "refuses a named limit that rounds at Float32, writes nothing, and accepts the value it names" do
+    with_tempfile("wide.cr", "wide_spec.cr", "wide.json") do |source, output, schema|
+      File.write(source, "LIMIT = 18014399583223809_i64\n@[Bounds(x: 0.0..LIMIT)]\ndef scale(x : Float32)\nend")
+      args = [crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema]
+      result = capture_result_within(args)
+      result.should(be_failure(1)).error.should contain("limit LIMIT = 18014399583223809 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 18014400656965632.0")
+      File.exists?(output).should be_false
+      File.exists?(schema).should be_false
+    end
     run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
-      LIMIT = 18014399583223809_i64
+      LIMIT = 18014400656965632_i64
 
       @[Bounds(x: 0.0..LIMIT)]
       def scale(x : Float32)
         raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= LIMIT.to_f32
       end
       CRYSTAL
-    run.should contain("accepts x = Float32.new(#{18014399583223809_i64.to_f32.to_f64})")
+    run.should contain("accepts x = Float32.new(#{18014400656965632.0})")
   end
 
   it "selects bounded methods produced by a macro and by {% if %} in the source" do
@@ -649,9 +657,24 @@ describe "crystal tool bounds-specs" do
     run.should contain("refuses x = 3")
   end
 
-  it "accepts the Float32 nearest an inexact limit" do
+  it "refuses an inexact Float32 literal and a constant whose own literal overflows, naming the value to write" do
+    with_tempfile("ratio.cr", "ratio_spec.cr") do |source, output|
+      {
+        "@[Bounds(x: 0.0..0.1)]\ndef ratio(x : Float32)\nend"                          => "limit 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625",
+        "HUGE = 1.0e100_f32\n@[Bounds(x: 0.0..HUGE)]\ndef ratio(x : Float64)\nend"     => "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38",
+        "TINY : Float32 = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float32)\nend" => "limit TINY for 'x : Float32' holds 1e-50, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0",
+      }.each do |code, message|
+        File.write(source, code)
+        {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+          result = capture_result_within(args)
+          result.should(be_failure(1)).error.should contain(message)
+          result.error.should_not contain("bug in the Crystal compiler")
+          File.exists?(output).should be_false
+        end
+      end
+    end
     run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
-      @[Bounds(x: 0.0..0.1)]
+      @[Bounds(x: 0.0..0.100000001490116119384765625)]
       def ratio(x : Float32)
         raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= 0.1_f32
       end
@@ -704,6 +727,60 @@ describe "crystal tool bounds-specs" do
       capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema]).should be_success
       File.exists?(output).should be_true
       File.read(schema).should contain(%("maxLength": 65535))
+    end
+  end
+
+  it "refuses Bounds inside a method body in every form, in build and in the tool" do
+    with_tempfile("body.cr", "body_spec.cr") do |source, output|
+      valid = "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n"
+      {
+        "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\np read",
+        "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+        "def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\np read",
+      }.each do |code|
+        File.write(source, valid + code)
+        {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+          capture_result_within(args).should(be_failure(1)).error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+          File.exists?(output).should be_false
+        end
+      end
+    end
+  end
+
+  it "refuses a method whose return or parameter type names a private type, and writes nothing" do
+    with_tempfile("hidden.cr", "hidden_spec.cr", "hidden.json") do |source, output, schema|
+      {
+        "private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef secrets : Array(Secret)\n[] of Secret\nend" => "return type Array(Secret) of ::secrets names Secret, which is private to its file",
+        "private class Secret\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : {Secret} = {Secret.new})\nend" => "type Tuple(Secret) of 'list' in ::pick names Secret, which is private to its file",
+        "class Maker\ndef initialize(*args : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"     => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+      }.each do |code, message|
+        File.write(source, code)
+        result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema])
+        result.should(be_failure(1)).error.should contain(message)
+        File.exists?(output).should be_false
+        File.exists?(schema).should be_false
+      end
+    end
+  end
+
+  it "writes an output whose name is the longest the directory accepts and leaves the folder as it was for one byte more" do
+    with_tempfile("long_name.cr", "long_names") do |source, folder|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef long_name(x : Int32)\nend")
+      Dir.mkdir(folder)
+      File.write(File.join(folder, "keep.txt"), "keep")
+      longest = "#{"n" * 247}_spec.cr"
+      longest.bytesize.should eq(255)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(folder, longest)]).should be_success
+      Dir.children(folder).sort.should eq(["keep.txt", longest])
+      File.read(File.join(folder, longest)).should contain(%(describe "::long_name"))
+      File.delete(File.join(folder, longest))
+
+      # 256 bytes is past the name limit: the run fails after staging the
+      # first output, and the folder keeps only what it had.
+      result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(folder, "first_spec.cr"), "--openapi", File.join(folder, "n#{longest}")])
+      result.should be_failure(1)
+      Dir.children(folder).should eq(["keep.txt"])
+      File.read(File.join(folder, "keep.txt")).should eq("keep")
     end
   end
 end
