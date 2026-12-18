@@ -1203,3 +1203,210 @@ describe Crystal::BoundsAnnotation do
     end
   end
 end
+
+private alias FloatLimit = Crystal::BoundsAnnotation::FloatLimit
+private alias Digits = Crystal::BoundsAnnotation::FloatLimit::Digits
+
+describe Crystal::BoundsAnnotation::FloatLimit do
+  describe ".read" do
+    it "keeps a written value the width holds" do
+      FloatLimit.read("0.5", true).value.should eq(0.5)
+    end
+
+    context "at the boundary" do
+      it "accepts Float32::MAX written exactly" do
+        FloatLimit.read("340282346638528859811704183484516925440", true).accepted?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses the next integer, which rounds back to Float32::MAX" do
+        limit = FloatLimit.read("340282346638528859811704183484516925441", true)
+        limit.accepted?.should be_false
+        limit.problem.should eq(FloatLimit::Problem::Rounds)
+        limit.value.should eq(Float32::MAX.to_f64)
+      end
+    end
+  end
+
+  describe ".of" do
+    it "accepts the value a Float32 constant holds" do
+      FloatLimit.of(0.1_f32, true).value.should eq(0.1_f32.to_f64)
+    end
+
+    context "at the boundary" do
+      it "accepts Float32::MAX held as a Float64" do
+        FloatLimit.of(Float32::MAX.to_f64, true).accepted?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses the next Float64, which Float32 cannot hold" do
+        limit = FloatLimit.of(Float32::MAX.to_f64.next_float, true)
+        limit.accepted?.should be_false
+        limit.problem.should eq(FloatLimit::Problem::Rounds)
+      end
+    end
+  end
+
+  describe "#explanation" do
+    it "names the nearest value to write" do
+      FloatLimit.read("0.1", true).explanation.should eq("rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625")
+    end
+
+    context "at the boundary" do
+      it "names the smallest nonzero Float32 as exactly representable" do
+        smallest = "1.40129846432481707092372958328991613128026194187651577175706828388979108268586060148663818836212158203125e-45"
+        FloatLimit.read(smallest, true).explanation.should eq("is exactly representable at Float32 precision; the nearest Float32 value to write is #{smallest}")
+      end
+    end
+
+    context "just past the boundary" do
+      it "calls half the smallest nonzero Float32 an underflow, and NaN a value with no nearest" do
+        half = "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46"
+        limit = FloatLimit.read(half, true)
+        limit.accepted?.should be_false
+        limit.explanation.should eq("underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0")
+        FloatLimit.of(Float64::NAN, false).explanation.should eq("is not finite and has no nearest Float64 value; write a finite number")
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsAnnotation::FloatLimit::Digits do
+  describe ".parse" do
+    it "reads sign, digits and exponent" do
+      Digits.parse("-12.50e1").should eq(Digits.new(true, "125", 0_i64))
+    end
+
+    context "at the boundary" do
+      it "reads every zero as the same value" do
+        [Digits.parse("0.0"), Digits.parse("-0"), Digits.parse("0e99")].uniq.size.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "tells one tenth from the nearest Float64" do
+        (Digits.parse("0.1") == Digits.parse("0.10")).should be_true
+        (Digits.parse("0.1") == Digits.parse("0.1000000000000000055511151231257827021181583404541015625")).should be_false
+      end
+    end
+  end
+
+  describe ".of" do
+    it "gives every digit of a float" do
+      Digits.of(0.1).should eq(Digits.parse("0.1000000000000000055511151231257827021181583404541015625"))
+    end
+
+    context "at the boundary" do
+      it "reads Float64::MAX and the smallest subnormal" do
+        Digits.of(Float64::MAX).at_least_one?.should be_true
+        Digits.of(Float64::MIN_SUBNORMAL).digits.size.should eq(751)
+      end
+    end
+
+    context "just past the boundary" do
+      it "differs from the shortest spelling of the same float" do
+        (Digits.of(0.1) == Digits.parse(0.1.to_s)).should be_false
+      end
+    end
+  end
+
+  describe "#at_least_one?" do
+    it "is true for 12" do
+      Digits.parse("12").at_least_one?.should be_true
+    end
+
+    context "at the boundary" do
+      it "is true for 1" do
+        Digits.parse("1.000").at_least_one?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "is false below 1 and for zero" do
+        Digits.parse("0.999").at_least_one?.should be_false
+        Digits.parse("0").at_least_one?.should be_false
+      end
+    end
+  end
+
+  describe "#to_s" do
+    it "writes digits and a power of ten that a float parser reads" do
+      Digits.parse("12.5").to_s.should eq("125e-1")
+    end
+
+    context "at the boundary" do
+      it "writes zero" do
+        Digits.parse("-0.0").to_s.should eq("0e0")
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the sign of a negative value" do
+        Digits.parse("-0.5").to_s.should eq("-5e-1")
+        Digits.parse("-0.5").to_s.starts_with?('5').should be_false
+      end
+    end
+  end
+
+  describe "#to_literal" do
+    it "writes a Crystal float literal" do
+      Digits.of(0.1_f32.to_f64).to_literal.should eq("0.100000001490116119384765625")
+    end
+
+    context "at the boundary" do
+      it "writes 21 integer digits and 5 leading zeros in plain form" do
+        Digits.parse("1e20").to_literal.should eq("100000000000000000000.0")
+        Digits.parse("1e-6").to_literal.should eq("0.000001")
+      end
+    end
+
+    context "just past the boundary" do
+      it "switches to an exponent one digit further" do
+        Digits.parse("1e21").to_literal.should eq("1.0e21")
+        Digits.parse("1e-7").to_literal.should eq("1.0e-7")
+        Digits.parse("1e21").to_literal.includes?("000").should be_false
+      end
+    end
+  end
+end
+
+describe Crystal::Parser do
+  describe "#parse_annotation" do
+    it "parses Bounds above a def" do
+      parse("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend").should be_a(Crystal::Expressions)
+    end
+
+    context "at the boundary" do
+      it "parses another annotation inside a method body" do
+        parse("def read\n@[Other]\n1\nend").should be_a(Crystal::Def)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds inside a method body" do
+        expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { parse("def read\n@[Bounds]\n1\nend") }
+      end
+    end
+  end
+
+  describe "#parse_macro_body" do
+    it "parses a macro block in a method body" do
+      parse("def read\n{% begin %}\n1\n{% end %}\nend").should be_a(Crystal::Def)
+    end
+
+    context "at the boundary" do
+      it "parses Bounds text that is no annotation, and Bounds above a def in a macro" do
+        parse("def read\n{% begin %}\nBounds\n{% end %}\nend").should be_a(Crystal::Def)
+        parse("macro make\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend").should be_a(Crystal::Macro)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a Bounds annotation in macro text inside a method body" do
+        expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { parse("def read\n{% begin %}\n@[Bounds]\n{% end %}\nend") }
+      end
+    end
+  end
+end

@@ -71,7 +71,7 @@ module Crystal
       end
 
       # Names the width: Float32 or Float64.
-      def width : String
+      private def width : String
         @float32 ? "Float32" : "Float64"
       end
 

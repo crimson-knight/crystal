@@ -240,10 +240,8 @@ module Crystal::BoundsSpecs
           end
         end
         list_of_parts
-      when MetaclassType, GenericClassInstanceMetaclassType, GenericModuleInstanceMetaclassType
-        [type.instance_type]
-      when VirtualMetaclassType
-        [type.instance_type.as(Type)]
+      when MetaclassType, GenericClassInstanceMetaclassType, GenericModuleInstanceMetaclassType, VirtualMetaclassType
+        [type.instance_type] of Type
       when VirtualType
         [type.base_type]
       when AliasType
