@@ -177,6 +177,19 @@ describe Doc::Generator do
   end
 
   describe "#formatted_doc" do
+    it "keeps the space before the parameter name in a sanitized annotation heading" do
+      program = semantic(<<-CRYSTAL, wants_doc: true).program
+        # Sends a message.
+        def send_message(@[Deprecated("pass the recipient to the constructor")] recipient : String = "")
+        end
+        CRYSTAL
+      generator = Doc::Generator.new(program, ["."])
+      a_def = program.lookup_defs("send_message").first
+      html = Doc::Method.new(generator, generator.program_type, a_def, false).formatted_doc || fail "expected docs"
+      html.should contain(%(DEPRECATED parameter <code>recipient</code></span>))
+      html.should_not contain("parameter<code>")
+    end
+
     ANNOTATION_COLORS.each do |ann, color|
       describe "with a #{ann} annotation, and no docs" do
         it "should generate just the #{ann} tag" do
