@@ -660,9 +660,11 @@ describe "crystal tool bounds-specs" do
   it "refuses an inexact Float32 literal and a constant whose own literal overflows, naming the value to write" do
     with_tempfile("ratio.cr", "ratio_spec.cr") do |source, output|
       {
-        "@[Bounds(x: 0.0..0.1)]\ndef ratio(x : Float32)\nend"                          => "limit 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625",
-        "HUGE = 1.0e100_f32\n@[Bounds(x: 0.0..HUGE)]\ndef ratio(x : Float64)\nend"     => "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38",
-        "TINY : Float32 = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float32)\nend" => "limit TINY for 'x : Float32' holds 1e-50, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0",
+        "@[Bounds(x: 0.0..0.1)]\ndef ratio(x : Float32)\nend"                                   => "limit 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625",
+        "HUGE = 1.0e100_f32\n@[Bounds(x: 0.0..HUGE)]\ndef ratio(x : Float64)\nend"              => "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38",
+        "TINY : Float32 = 1e-50\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float32)\nend"          => "limit TINY for 'x : Float32' holds 1e-50, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0",
+        "@[Bounds(x: 0.0..1e9223372036854775807)]\ndef ratio(x : Float64)\nend"                 => "limit 1e9223372036854775807 for 'x : Float64' overflows at Float64 precision",
+        "TINY = 1.0e-9223372036854775808\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float64)\nend" => "limit TINY for 'x : Float64' holds 1.0e-9223372036854775808, which underflows to 0.0 at Float64 precision",
       }.each do |code, message|
         File.write(source, code)
         {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
@@ -737,6 +739,7 @@ describe "crystal tool bounds-specs" do
         "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\np read",
         "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
         "def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\np read",
+        "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
       }.each do |code|
         File.write(source, valid + code)
         {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
@@ -747,12 +750,47 @@ describe "crystal tool bounds-specs" do
     end
   end
 
+  it "refuses Bounds inside a constant's value, in build and in the tool" do
+    with_tempfile("constant.cr", "constant_spec.cr") do |source, output|
+      valid = "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n"
+      {
+        "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\np LIMIT",
+        "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\nend\np Holder::SIZE",
+        "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend\np F.call(1)",
+      }.each do |code|
+        File.write(source, valid + code)
+        {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+          capture_result_within(args).should(be_failure(1)).error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+          File.exists?(output).should be_false
+        end
+      end
+    end
+  end
+
+  it "probes a wrong type for a union of Bool, String and Char and holds unbounded Object and Value parameters at nil" do
+    run = run_boundary_specs(<<-'CRYSTAL', 10_u8)
+      @[Bounds(x: :nilable)]
+      def select_value(x : Bool | String | Char | Nil)
+        x
+      end
+
+      @[Bounds(x: 1..2)]
+      def pick(x : Int32, y : Object, z : Value)
+        raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+        raise "fixture" unless y.nil? && z.nil?
+      end
+      CRYSTAL
+    run.should contain("refuses the wrong type for x")
+    run.should contain("accepts x = 2")
+  end
+
   it "refuses a method whose return or parameter type names a private type, and writes nothing" do
     with_tempfile("hidden.cr", "hidden_spec.cr", "hidden.json") do |source, output, schema|
       {
-        "private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef secrets : Array(Secret)\n[] of Secret\nend" => "return type Array(Secret) of ::secrets names Secret, which is private to its file",
-        "private class Secret\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : {Secret} = {Secret.new})\nend" => "type Tuple(Secret) of 'list' in ::pick names Secret, which is private to its file",
-        "class Maker\ndef initialize(*args : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"     => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+        "private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef secrets : Array(Secret)\n[] of Secret\nend"                           => "return type Array(Secret) of ::secrets names Secret, which is private to its file",
+        "private class Secret\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : {Secret} = {Secret.new})\nend"                           => "type Tuple(Secret) of 'list' in ::pick names Secret, which is private to its file",
+        "class Maker\ndef initialize(*args : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"                               => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+        "class Shown\nend\nprivate class Secret < Shown\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Shown | Secret = Shown.new)\nend" => "type Shown | Secret of 'y' in ::pick names Secret, which is private to its file",
       }.each do |code, message|
         File.write(source, code)
         result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema])

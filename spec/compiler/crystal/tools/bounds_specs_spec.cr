@@ -192,9 +192,17 @@ describe Crystal::BoundsSpecs::Samples do
       end
     end
 
+    context "at the boundary" do
+      it "holds Object and Value at nil, which they accept" do
+        program = Program.new
+        Crystal::BoundsSpecs::Samples.default(program.object).should eq("nil")
+        Crystal::BoundsSpecs::Samples.default(program.value).should eq("nil")
+      end
+    end
+
     context "just past the boundary" do
-      it "refuses an arbitrary object" do
-        expect_raises(Crystal::BoundsSpecs::Error, "fixture") { Crystal::BoundsSpecs::Samples.default(Program.new.object) }
+      it "refuses a reference type that does not accept nil" do
+        expect_raises(Crystal::BoundsSpecs::Error, "fixture") { Crystal::BoundsSpecs::Samples.default(Program.new.reference) }
       end
     end
   end
@@ -382,6 +390,26 @@ describe Crystal::BoundsSpecs::Generator do
     expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
     generator = bounds_generator("@[Bounds(returns: 0..1)]\ndef read(value : Int32 | String) : Int32\nend")
     expect_raises(Crystal::BoundsSpecs::Error, "scalar fixture") { generator.specs("./sample") }
+  end
+
+  it "holds a required unbounded Object or Value parameter at nil" do
+    specs = bounds_generator("@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Object, z : Value)\nend").specs("./sample")
+    specs.should contain("pick(x: 1, y: nil, z: nil)")
+    specs.should contain("pick(x: 2, y: nil, z: nil)")
+  end
+
+  it "finds a wrong-type probe for a type that accepts Bool, String and Char" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Nil)\nend").specs("./sample")
+    specs.should contain(%|it "refuses the wrong type for x"|)
+    specs.should contain(%|expect_bounds_diagnostic("select_value(x: :wrong.itself)"|)
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Int32 | Nil)\nend").specs("./sample")
+    specs.should contain(%|expect_bounds_diagnostic("select_value(x: Int8.new(1))"|)
+  end
+
+  it "says in the spec why a parameter has no wrong-type probe" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Object)\nend").specs("./sample")
+    specs.should_not contain("refuses the wrong type for x")
+    specs.should contain("  # No wrong-type probe for x: Object accepts Bool, String, Char, Symbol and every integer and float type")
   end
 
   it "distinguishes marker fixtures from unsupported wire types" do
@@ -652,6 +680,20 @@ describe "receivers, nil fixtures and docs" do
     code = "private class Secret\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, list : Array(Secret) = [] of Secret)\nend"
     expect_raises(Crystal::BoundsSpecs::Error, "type Array(Secret) of 'list' in ::pick names Secret, which is private to its file") do
       bounds_generator_in(code, "hidden.cr").specs("./hidden")
+    end
+  end
+
+  # A union collapses to a public parent and an alias resolves to its
+  # target, so each type is checked as written.
+  {
+    "def pick(x : Int32, y : Shown | Secret = Shown.new)"          => "type Shown | Secret of 'y' in ::pick names Secret, which is private to its file",
+    "def pick(x : Int32) : Shown | Secret"                         => "return type Shown | Secret of ::pick names Secret, which is private to its file",
+    "def pick(x : Int32, y : Array(Shown | Secret) = [] of Shown)" => "type Array(Shown | Secret) of 'y' in ::pick names Secret, which is private to its file",
+    "def pick(x : Int32, y : Port = 1)"                            => "type Port of 'y' in ::pick is private to its file",
+  }.each do |signature, message|
+    it "checks each written type before a union collapses or an alias resolves: #{signature}" do
+      code = "class Shown\nend\nprivate class Secret < Shown\nend\nprivate alias Port = Int32\n@[Bounds(x: 1..2)]\n#{signature}\nend"
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator_in(code, "hidden.cr").specs("./hidden") }
     end
   end
 

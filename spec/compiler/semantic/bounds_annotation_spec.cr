@@ -862,6 +862,11 @@ describe "placement" do
     "the end of a class body"      => "class Sample\ndef read\nend\n@[Bounds(x: 1..2)]\nend",
     "the end of a method body"     => "def read\n1\n@[Bounds(x: 1..2)]\nend",
     "the end of the file"          => "def read\nend\n@[Bounds(x: 1..2)]",
+    "a top-level constant's value" => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
+    "a constant's value it reads"  => "LIMIT = begin\n@[Bounds(x: 1..2)]\n1\nend\np LIMIT",
+    "a class constant's value"     => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend",
+    "a declared constant's value"  => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend",
+    "a proc held in a constant"    => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend",
   }.each do |place, code|
     it "rejects Bounds on #{place} in the top-level pass" do
       expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic(code) }
@@ -879,6 +884,10 @@ describe "placement" do
     "a global path in a method body"        => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
     "a block in a method body"              => "def read\n[1].each do |i|\n@[Bounds(x: 1..2)]\ni\nend\nend",
     "a fun body"                            => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
+    "a global path with a space in a macro" => "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "a global path across lines in a macro" => "def read\n{% if true %}\n@[::\n  Bounds]\n1\n{% end %}\nend",
+    "a comment after the colons in a macro" => "def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "a continued line in a macro"           => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
   }.each do |place, code|
     it "rejects Bounds in #{place}, called or not" do
       expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { top_level_semantic(code) }
@@ -949,6 +958,15 @@ describe "the float rule" do
       {"1.0e-400", "Float64", "limit 1.0e-400 for 'x : Float64' underflows to 0.0 at Float64 precision; the nearest Float64 value to write is 0.0"},
       {"1.0e40", "Float32", "limit 1.0e40 for 'x : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
       {"1.0e400", "Float64", "limit 1.0e400 for 'x : Float64' overflows at Float64 precision; the nearest Float64 value to write is 1.797693134862315708"},
+      # Exponents at and beyond the integer widths overflow or underflow the
+      # same way.
+      {"1e2147483647", "Float32", "limit 1e2147483647 for 'x : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
+      {"1e-2147483650", "Float32", "limit 1e-2147483650 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
+      {"1e9223372036854775807", "Float64", "limit 1e9223372036854775807 for 'x : Float64' overflows at Float64 precision; the nearest Float64 value to write is 1.797693134862315708"},
+      {"10e9223372036854775807", "Float64", "limit 10e9223372036854775807 for 'x : Float64' overflows at Float64 precision"},
+      {"1e9223372036854775808", "Float64", "limit 1e9223372036854775808 for 'x : Float64' overflows at Float64 precision"},
+      {"1.0e-9223372036854775808", "Float64", "limit 1.0e-9223372036854775808 for 'x : Float64' underflows to 0.0 at Float64 precision; the nearest Float64 value to write is 0.0"},
+      {"0.1e-9223372036854775808", "Float32", "limit 0.1e-9223372036854775808 for 'x : Float32' underflows to 0.0 at Float32 precision"},
     }.each do |literal, type, message|
       it "refuses the literal #{literal[0, 24]} on #{type}, naming the value to write" do
         expect_raises(Crystal::TypeException, message) { bound_in("@[Bounds(x: 0.0..#{literal})]\ndef read(x : #{type})\nend") }
@@ -987,6 +1005,8 @@ describe "the float rule" do
     {"HUGE = 1.0e400", "Float64", "limit HUGE for 'x : Float64' holds 1.0e400, which overflows at Float64 precision"},
     {"NEG_HUGE : Float32 = -1.0e400", "Float32", "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float64 precision; the nearest Float64 value to write is -1.797693134862315708"},
     {"HUGE = 1.0e400", "Int32", "limit HUGE for 'x : Int32' holds 1.0e400, which overflows at Float64 precision"},
+    {"BIG = 1e9223372036854775807", "Float64", "limit BIG for 'x : Float64' holds 1e9223372036854775807, which overflows at Float64 precision; the nearest Float64 value to write is 1.797693134862315708"},
+    {"TINY = 1.0e-9223372036854775808", "Float32", "limit TINY for 'x : Float32' holds 1.0e-9223372036854775808, which underflows to 0.0 at Float64 precision"},
   }.each do |declarations, type, message|
     it "refuses #{declarations.inspect} on a #{type} field, naming the value to write" do
       name = declarations.split(/[ :=]/).first
@@ -1041,6 +1061,14 @@ describe "refusal messages" do
     {"LIMIT = 1", "x: 1..2", "x : typeof(1)", "@[Bounds] needs a concrete type for 'x', not typeof(1)"},
     {"LIMIT = 1", "x: 1..2", "x : typeof(1) | Nil", "@[Bounds] needs a concrete type for 'x', not typeof(1) | Nil"},
     {"LIMIT = 1", "x: 0..2", "x : Array(typeof(1))", "@[Bounds] needs a concrete type for 'x', not Array(typeof(1))"},
+    {"LIMIT = 1", "x: :non_nil", "x : typeof(1).class", "@[Bounds] needs a concrete type for 'x', not typeof(1).class"},
+    {"LIMIT = 1", "x: :non_nil", "x : typeof(1) -> Int32", "@[Bounds] needs a concrete type for 'x', not "},
+    {"LIMIT = 1", "x: :non_nil", "x : Int32 -> typeof(1)", "@[Bounds] needs a concrete type for 'x', not "},
+    {"LIMIT = 1", "x: :non_nil", "x : NamedTuple(a: Int32, b: typeof(1))", "@[Bounds] needs a concrete type for 'x', not "},
+    {"LIMIT = 1", "x: :non_nil", "x : T.class) forall T", "@[Bounds] needs a concrete type for 'x', not T.class"},
+    {"LIMIT = 1", "x: :non_nil", "x : T -> Int32) forall T", "@[Bounds] needs a concrete type for 'x', not "},
+    {"LIMIT = 1", "x: :non_nil", "x : {a: T}) forall T", "@[Bounds] needs a concrete type for 'x', not "},
+    {"LIMIT = 1", "x: :non_nil", "x : Array(T.class)?) forall T", "@[Bounds] needs a concrete type for 'x', not "},
     {"LIMIT = 1", "from: 1..2", "from x : Int32", "use the internal name 'x', not 'from'"},
     {"LIMIT = 1", "x: 0.0..1.0", "x : Float", "@[Bounds] needs Float32 or Float64 for 'x', not the abstract Float"},
     {"LIMIT = 1", "b: 1..16", "b : Bytes", "a range applies to numbers, String characters or Array items; 'b' is Slice(UInt8)"},
