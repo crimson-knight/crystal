@@ -426,6 +426,16 @@ jobs:
           SPEC_EXAMPLES_ALLOWED_PENDING: ${{ startsWith(matrix.part, 'release-') && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
         run: scripts/run_fork_spec_group.sh
 
+      - name: Native serial release partition specs
+        if: matrix.arch == 'x86_64' && matrix.part == 'release-0of2'
+        timeout-minutes: 14
+        run: |
+          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -Dwithout_mt -O1 --no-debug -o .build/serial_partitions spec/compiler/codegen/release_partition_records_spec.cr"
+          "$RUNNER_TEMP/in-image" '.build/serial_partitions --verbose --no-color' | tee .ci/serial-partitions.log
+          grep -F 'releases the plan after its last reader' .ci/serial-partitions.log
+          grep -F 'ignores a warmed partition cache' .ci/serial-partitions.log
+          grep -E '[1-9][0-9]* examples, 0 failures, 0 errors, 0 pending' .ci/serial-partitions.log
+
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
         timeout-minutes: 80
