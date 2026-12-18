@@ -18,8 +18,9 @@ module Crystal::Mica::Deflate
   end
 
   # Raised when a decode would pass one of its `DecodeLimits`. `limit` names
-  # it: "max_output_bytes", "max_ratio", "max_window_bytes", "max_members"
-  # or "max_metadata_bytes". The work budget and the timeout raise
+  # it: "max_output_bytes", "max_ratio", "max_window_bytes", "max_members",
+  # "max_metadata_bytes", or "one_shot_output_bytes" (a one-shot decode
+  # whose output would pass `ONE_SHOT_MAX_OUTPUT_BYTES`). The work budget and the timeout raise
   # `Mica::WorkBudgetExceededError` and `Mica::DeadlineExceededError`.
   class DecodeLimitError < Mica::LimitExceededError
     # The name of the limit, for example "max_output_bytes".
