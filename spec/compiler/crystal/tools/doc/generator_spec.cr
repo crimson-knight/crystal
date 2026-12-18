@@ -188,6 +188,8 @@ describe Doc::Generator do
       html = Doc::Method.new(generator, generator.program_type, a_def, false).formatted_doc || fail "expected docs"
       html.should contain(%(DEPRECATED parameter <code>recipient</code></span>))
       html.should_not contain("parameter<code>")
+      summary = Doc::Method.new(generator, generator.program_type, a_def, false).formatted_summary || fail "expected a summary"
+      summary.should contain(%(DEPRECATED parameter <code>recipient</code></span>))
     end
 
     ANNOTATION_COLORS.each do |ann, color|
@@ -319,5 +321,67 @@ describe Doc::Generator do
       </urlset>
 
       XML
+  end
+end
+
+describe Crystal::Doc::Generator do
+  describe "#restore_parameter_heading_space" do
+    it "puts the space back in a Deprecated parameter heading" do
+      generator = Doc::Generator.new(Program.new, ["."])
+      generator.restore_parameter_heading_space("<p>DEPRECATED(parameter<code>bar</code>): lorem</p>")
+        .should eq("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+    end
+
+    context "at the boundary" do
+      it "puts the space back in an Experimental heading and leaves a spaced heading as it is" do
+        generator = Doc::Generator.new(Program.new, ["."])
+        generator.restore_parameter_heading_space("<p>EXPERIMENTAL(parameter<code>x</code>):</p>")
+          .should eq("<p>EXPERIMENTAL(parameter <code>x</code>):</p>")
+        generator.restore_parameter_heading_space("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+          .should eq("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves text that is not a whole heading as written" do
+        generator = Doc::Generator.new(Program.new, ["."])
+        {
+          "<p>DEPRECATED(parameter<code>token</code>) remains the legacy spelling.</p>",
+          "<p>See DEPRECATED(parameter<code>bar</code>): mid-paragraph.</p>",
+          "<p>OBSOLETE(parameter<code>bar</code>): lorem</p>",
+        }.each do |text|
+          repaired = generator.restore_parameter_heading_space(text)
+          repaired.should eq(text)
+          repaired.should_not contain("parameter <code>")
+        end
+      end
+    end
+  end
+
+  describe "#doc" do
+    it "renders a parameter annotation heading with its space" do
+      program = semantic("def send_message(@[Experimental(\"soon\")] recipient : String = \"\")\nend", wants_doc: true).program
+      generator = Doc::Generator.new(program, ["."])
+      method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
+      generator.doc(method).to_s.should contain(%(EXPERIMENTAL parameter <code>recipient</code></span>))
+    end
+
+    context "at the boundary" do
+      it "renders a method without annotations as written" do
+        program = semantic("# Sends a message to the recipient.\ndef send_message(recipient : String = \"\")\nend", wants_doc: true).program
+        generator = Doc::Generator.new(program, ["."])
+        method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
+        generator.doc(method).should eq("<p>Sends a message to the recipient.</p>")
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves handwritten text that only looks like a heading as written" do
+        program = semantic("# DEPRECATED(parameter`token`) remains the legacy spelling.\ndef send_message\nend", wants_doc: true).program
+        generator = Doc::Generator.new(program, ["."])
+        method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
+        generator.doc(method).to_s.should_not contain("parameter <code>")
+      end
+    end
   end
 end

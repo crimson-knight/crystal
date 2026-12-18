@@ -326,12 +326,19 @@ class Crystal::Doc::Generator
       string += "\n\n" + annotations
     end
     markdown = render_markdown(context, string)
-    # The sanitizer trims the text node just before the inline parameter name.
-    # Restore the separator only in the annotation headings we emit.
-    if context.is_a?(Method) && markdown.includes?("(parameter<code>")
-      markdown = markdown.gsub(/<p>(DEPRECATED|EXPERIMENTAL)\(parameter<code>/, "<p>\\1(parameter <code>")
-    end
+    markdown = restore_parameter_heading_space(markdown) if context.is_a?(Method)
     generate_flags markdown
+  end
+
+  # Puts back the space between "parameter" and the parameter name in a
+  # rendered Deprecated or Experimental parameter heading
+  # (`<p>DEPRECATED(parameter <code>name</code>):`). With the libxml2 that ships with macOS, the sanitizer trims
+  # the text before the inline code, giving `parameter<code>name</code>`.
+  # Only the whole heading form that `generate_flags` turns into a flag
+  # is touched; other text stays as written.
+  def restore_parameter_heading_space(markdown : String) : String
+    return markdown unless markdown.includes?("(parameter<code>")
+    markdown.gsub(%r{<p>(DEPRECATED|EXPERIMENTAL)\(parameter<code>([^<]*)</code>\):}, "<p>\\1(parameter <code>\\2</code>):")
   end
 
   private def render_markdown(context, source)
