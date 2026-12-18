@@ -37,7 +37,12 @@ struct Crystal::Location
   getter bits : UInt64
 
   def initialize(filename : String | VirtualFile | Nil, line_number : Int32, column_number : Int32)
-    file_index = Location.file_index(filename)
+    file_index = {% if Crystal.has_constant?("FrontendLocationTable") %}
+                   table = Fiber.current.frontend_location_table
+                   table && filename.is_a?(String) ? table.file_index(filename) : Location.file_index(filename)
+                 {% else %}
+                   Location.file_index(filename)
+                 {% end %}
     if file_index < (1_u32 << FILE_BITS) && 0 <= line_number < (1 << LINE_BITS) && 0 <= column_number < (1 << COLUMN_BITS)
       @bits = (file_index.to_u64 << (LINE_BITS + COLUMN_BITS)) | (line_number.to_u64 << COLUMN_BITS) | column_number.to_u64
     else
@@ -59,7 +64,13 @@ struct Crystal::Location
   end
 
   def filename : String | VirtualFile | Nil
-    Location.filename_at(unpack[0])
+    index = unpack[0]
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.filename_at(index)
+      end
+    {% end %}
+    Location.filename_at(index)
   end
 
   def line_number : Int32
@@ -83,6 +94,9 @@ struct Crystal::Location
         }
       end
     return unpacked unless @@has_line_shifts
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      return unpacked if Fiber.current.frontend_location_table
+    {% end %}
     Location.shifted(unpacked)
   end
 
@@ -250,6 +264,11 @@ struct Crystal::Location
   # as long as its locations are in use (the program does, for the files of
   # its macro expansions).
   def self.register(file : VirtualFile) : UInt32
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.append_file(file)
+      end
+    {% end %}
     synchronize do
       @@files << WeakRef.new(file)
       (@@files.size - 1).to_u32
@@ -305,6 +324,11 @@ struct Crystal::Location
   end
 
   protected def self.add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt64
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.add_overflow(file_index, line_number, column_number).to_u64
+      end
+    {% end %}
     synchronize do
       @@overflow << {file_index, line_number, column_number}
       (@@overflow.size - 1).to_u64
@@ -312,6 +336,11 @@ struct Crystal::Location
   end
 
   protected def self.overflow_at(index : Int32) : {UInt32, Int32, Int32}
+    {% if Crystal.has_constant?("FrontendLocationTable") %}
+      if table = Fiber.current.frontend_location_table
+        return table.overflow_at(index.to_u32)
+      end
+    {% end %}
     synchronize { @@overflow[index] }
   end
 

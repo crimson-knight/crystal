@@ -48,6 +48,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     # Remember that the program depends on this require
     @program.record_require(filename, relative_to)
 
+    @program.begin_frontend_observation
     filenames = begin
       @program.find_in_path(filename, relative_to)
     rescue ex : CrystalPath::NotFoundError
@@ -95,6 +96,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     if pre_parsed = @program.pre_parsed_files.try(&.[filename]?)
       begin
         parsed_nodes = pre_parsed.clone # MUST clone - semantic mutates AST
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         parsed_nodes.accept self
         return FileNode.new(parsed_nodes, filename)
@@ -108,11 +110,15 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     if (compiler = @program.compiler) && compiler.incremental?
       parse_cache = compiler.parse_cache
       content = @program.read_source(filename)
+      if @program.frontend_check? && !content.valid_encoding?
+        node.raise "while requiring \"#{node.string}\"", SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       @program.infer_reuse_record.try &.add_source(filename, content)
       content_hash = Crystal::Digest::MD5.hexdigest(content)
 
       if cached_ast = parse_cache.get(filename, content_hash)
         begin
+          FrontendAstDepth.check(cached_ast, filename) if @program.enforce_frontend_ast_depth?
           parsed_nodes = @program.normalize(cached_ast, inside_exp: inside_exp?)
           # We must type the node immediately, in case a file requires another
           # *before* one of the files in `filenames`
@@ -131,6 +137,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       parser.wants_doc = @program.wants_doc?
       begin
         parsed_nodes = parser.parse
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parse_cache.store(filename, content_hash, parsed_nodes.clone)
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         # We must type the node immediately, in case a file requires another
@@ -144,6 +151,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     else
       # Original code path (no incremental compilation)
       content = @program.read_source(filename)
+      if @program.frontend_check? && !content.valid_encoding?
+        node.raise "while requiring \"#{node.string}\"", SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       @program.infer_reuse_record.try &.add_source(filename, content)
       parser = @program.new_parser(content)
       parser.filename = filename
@@ -155,6 +165,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       parser.def_body_recorder = lazy_recorder
       begin
         parsed_nodes = parser.parse
+        FrontendAstDepth.check(parsed_nodes, filename) if @program.enforce_frontend_ast_depth?
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         lazy_recorder.try &.attach_sources
         # We must type the node immediately, in case a file requires another

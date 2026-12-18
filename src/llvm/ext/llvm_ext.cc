@@ -391,12 +391,17 @@ void LLVMExtSortModuleByName(LLVMModuleRef M) {
 #endif
 }
 
-// Whether `LLVMExtSplitModuleToBitcode` can split this module: it needs
-// LLVM 17 or later, and a module without module-level assembly, which
-// SplitModule cannot keep consistent across parts.
+// Release partitions can own the compiler's single WASI exception tag
+// in partition zero. Arbitrary inline assembly cannot be distributed.
 LLVMBool LLVMExtModuleCanBeSplit(LLVMModuleRef M) {
 #if LLVM_VERSION_MAJOR >= 17
-  return unwrap(M)->getModuleInlineAsm().empty();
+  const Module &module = *unwrap(M);
+  if (module.getModuleInlineAsm().empty())
+    return true;
+  const Triple target(module.getTargetTriple());
+  return target.getArch() == Triple::wasm32 && target.getOS() == Triple::WASI &&
+         module.getModuleInlineAsm() ==
+             ".tagtype __cpp_exception i32\n.globl __cpp_exception\n__cpp_exception:\n";
 #else
   return false;
 #endif
@@ -447,7 +452,7 @@ unsigned LLVMExtSplitModuleToBitcode(LLVMModuleRef M, unsigned parts,
                                      void (*callback)(void *data, unsigned index,
                                                       LLVMMemoryBufferRef buffer),
                                      void *data) {
-  if (!LLVMExtModuleCanBeSplit(M))
+  if (!LLVMExtModuleCanBeSplit(M) || !unwrap(M)->getModuleInlineAsm().empty())
     return 0;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
@@ -577,7 +582,7 @@ LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
                                                    unsigned prefix_count,
                                                    unsigned import_instruction_limit,
                                                    unsigned import_depth) {
-  if (!LLVMExtModuleCanBeSplit(M))
+  if (!LLVMExtModuleCanBeSplit(M) || !unwrap(M)->getModuleInlineAsm().empty())
     return nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
@@ -1358,6 +1363,11 @@ LLVMMemoryBufferRef LLVMExtPartitionPlanPartBitcode(LLVMExtPartitionPlanRef P, u
   if (!module_or_error)
     return fail(module_or_error.takeError());
   Module &module = **module_or_error;
+
+  // Only part zero defines the tag. The other object files reference it
+  // through normal WebAssembly relocations.
+  if (index != 0 && !module.getModuleInlineAsm().empty())
+    module.setModuleInlineAsm("");
 
   const auto &function_roles = plan.list_of_function_roles[index];
   const auto &variable_roles = plan.list_of_variable_roles[index];

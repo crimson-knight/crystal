@@ -192,3 +192,71 @@ describe LLVM::Module do
     end
   end
 end
+
+private WASI_EXCEPTION_TAG = ".tagtype __cpp_exception i32\n.globl __cpp_exception\n__cpp_exception:\n"
+
+describe LLVM::Module do
+  describe "#plan_partitions" do
+    it "keeps a WASI exception tag in the first partition only" do
+      mod = parse_ir_module(LLVM::Context.new, PARTITIONED_IR)
+      mod.target = "wasm32-unknown-wasi"
+      mod.append_inline_asm(WASI_EXCEPTION_TAG)
+      mod.can_be_split?.should eq({{ !LibLLVM::IS_LT_170 }})
+      plan = mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+        local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+      {% if LibLLVM::IS_LT_170 %}
+        plan.should be_nil
+        mod.to_s.should contain("__cpp_exception:")
+        next
+      {% end %}
+      fail "WASI exception tag prevented partitioning" unless plan
+      begin
+        first = LLVM::Module.parse(plan.part_bitcode(0), LLVM::Context.new)
+        second = LLVM::Module.parse(plan.part_bitcode(1), LLVM::Context.new)
+        first.to_s.should contain(".tagtype __cpp_exception i32")
+        second.to_s.should_not contain("__cpp_exception")
+        first.to_s.should contain("__cpp_exception:")
+      ensure
+        plan.dispose
+      end
+    end
+
+    it "leaves tagged modules unchanged for ordinary splitting and island extraction" do
+      mod = parse_ir_module(LLVM::Context.new, PARTITIONED_IR)
+      mod.target = "wasm32-unknown-wasi"
+      mod.append_inline_asm(WASI_EXCEPTION_TAG)
+      original = mod.to_s
+      mod.split_to_bitcode(2) { |_, _| fail "unexpected bitcode" }.should be_false
+      mod.to_s.should eq(original)
+      mod.split_off_island_to_bitcode(["aaa_root"], 64, 4).should be_nil
+      mod.to_s.should eq(original)
+    end
+
+    context "at the boundary of the compiler's exception tag" do
+      it "allows the exact tag on wasm32-wasi" do
+        mod = parse_ir_module(LLVM::Context.new, PARTITIONED_IR)
+        mod.target = "wasm32-unknown-wasi"
+        mod.append_inline_asm(WASI_EXCEPTION_TAG)
+        mod.can_be_split?.should eq({{ !LibLLVM::IS_LT_170 }})
+      end
+    end
+
+    context "just past the boundary of the compiler's exception tag" do
+      it "refuses one extra directive and a mismatched or missing target" do
+        mod = parse_ir_module(LLVM::Context.new, PARTITIONED_IR)
+        mod.append_inline_asm(WASI_EXCEPTION_TAG)
+        mod.can_be_split?.should be_false
+        mod.target = "wasm32-unknown-unknown"
+        mod.can_be_split?.should be_false
+        mod.target = "wasm64-unknown-wasi"
+        mod.can_be_split?.should be_false
+        mod.target = "wasm32-unknown-wasi"
+        mod.can_be_split?.should eq({{ !LibLLVM::IS_LT_170 }})
+        mod.append_inline_asm(".globl another\n")
+        mod.can_be_split?.should be_false
+        mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+          local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7).should be_nil
+      end
+    end
+  end
+end

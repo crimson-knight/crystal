@@ -100,6 +100,27 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Directories that must still exist before a manifest search can start.
+    getter list_of_manifest_directories = Set(String).new
+
+    # Charges each observed input independently of evidence registration.
+    # :nodoc:
+    getter frontend_observations = 0_u64
+
+    # Counts an attempt before dispatch to the dependency recorder.
+    def begin_frontend_observation : Nil
+      @frontend_observations += 1_u64 if frontend_check? && @infer_reuse_record
+    end
+
+    # Selects in-process manifest resolution and fresh native macro runs
+    # for a frontend check independently of syntax depth enforcement.
+    property? frontend_check : Bool = {{ flag?(:without_llvm) || flag?(:wasm32) }}
+
+    # Enforces `FrontendAstDepth.check` on every parsed source and macro
+    # expansion before normalization. Enabled automatically in LLVM-free
+    # builds and in `FrontendIncrementalSession`.
+    property? enforce_frontend_ast_depth : Bool = {{ flag?(:without_llvm) }}
+
     # All created unions in a program, indexed by an array of opaque
     # ids of each type in the union. The array (the key) is sorted
     # by this opaque id.

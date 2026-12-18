@@ -88,12 +88,18 @@ module Crystal::InferReuse
       @list_of_new_lines = new_text.split('\n')
     end
 
-    def run : FileEdit
+    # Compares both sources and normally starts a new Location version so
+    # earlier locations can be shifted independently. Only callers owning a
+    # private location table may disable *track_versions*. They must rebase
+    # or rebuild the program themselves when the edit moves lines.
+    def run(*, track_versions : Bool = true) : FileEdit
       # The old text's locations get the file's current index; locations of
       # the new text a new one, so that shifting the old ones leaves the new
       # ones alone.
       list_of_old_spans = spans_of(@old_text)
-      list_of_earlier_indexes = Location.start_new_version(@filename)
+      # The frontend rebuilds on line moves. It must never publish a new
+      # version into another program's process-wide location history.
+      list_of_earlier_indexes = track_versions ? Location.start_new_version(@filename) : [] of UInt32
       list_of_new_spans = spans_of(@new_text)
 
       list_of_pairs = aligned(list_of_old_spans, list_of_new_spans)

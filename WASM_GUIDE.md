@@ -521,21 +521,135 @@ changes what that bug looks like; `-Dno_prune_dispatch` turns pruning off.
 
 ### Pinning the tools
 
-The compiler runs `wasm-ld`, `wasm-opt` and, with fibers, `wasm-merge` from
-the `PATH`. Set the SHA-256 each must have, and the build stops before it
-links when one differs:
+The compiler checks the resolved executables against
+`CRYSTAL_WASM_LD_SHA256`, `CRYSTAL_WASM_OPT_SHA256` and, for builds
+with fibers, `CRYSTAL_WASM_MERGE_SHA256`. Obtain executable hashes from
+an independently verified release archive, keep the release version and
+hash together in source control, and supply those fixed values at build time.
 
-```bash
-export CRYSTAL_WASM_LD_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-ld)")" | cut -d' ' -f1)
-export CRYSTAL_WASM_OPT_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-opt)")" | cut -d' ' -f1)
-export CRYSTAL_WASM_MERGE_SHA256=$(shasum -a 256 "$(realpath "$(which wasm-merge)")" | cut -d' ' -f1)
+For the browser frontend, `scripts/wasm_frontend.lock` pins the Studio
+bootstrap, LLVM configuration executable and WASI tools. Fork CI uses the
+Linux x86-64 linker and optimizer entries with its pinned build image.
+`scripts/build_wasm_frontend.sh` verifies the archive bytes on every
+extraction and checks the final executable paths against the lock. Missing
+pins, unsupported bootstrap builds and checksum mismatches stop the build.
+
+The release host is the arm64 Studio with macOS build 26B131 and
+Command Line Tools package 27.2.0.0.1792721180. The signed system shell
+and Perl check the committed roster in `scripts/wasm_frontend_host.lock`,
+including the developer tool launchers and their underlying programs.
+A host update needs a reviewed roster from a signed reference installation.
+The build takes an exclusive claim on `.build/frontend.active`. A failed
+claim stops the second build. After an interrupted build, verify the
+original writer has exited before removing its empty claim directory.
+
+The frontend build requests 16 release partitions with two workers. On
+LLVM 17 or later the first partition owns the WASI exception tag. The
+compiler still rejects additional module assembly for partitioning. The
+ordinary single-object path remains the default for wasm32. Before LLVM
+17, `can_be_split?` returns false. On newer LLVM, a true result permits
+partition planning. The ordinary split and island operations still require
+empty module assembly. They leave a tagged module unchanged.
+
+Use `scripts/build_wasm_frontend.sh` for the release pair. Its internal
+`-Dfrontend_external_wasm_opt` flag works with `-Dfrontend_no_fibers`,
+`-Dwithout_llvm` and `-O3`. Crystal still performs GC pointer spilling and
+exception conversion. Once Crystal exits, the builder runs the verified
+`wasm-opt -O3 --all-features` on the intermediate module. Separating those
+processes reduces peak resident memory. A failed release smoke test stops
+the build and prints the Wasmtime diagnostic. The test suite receives
+absolute paths to the staged command and reactor. After both encodings
+pass a round trip, the builder installs all outputs with the manifest last.
+A failed test leaves the previous release in place.
+
+### Upgrading the browser frontend
+
+`Crystal::FrontendMemoryLimit.apply` now takes an `Int64`. Callers with a
+`UInt64` should check the value against `4_294_967_295` before converting
+with `to_i64`. Values from 1 through that maximum set the GC heap cap in
+bytes. Zero clears the previous cap. The same bounds apply to
+`memory_limit_bytes` in reactor requests and `--memory-limit` on the CLI.
+The maximum follows the wasm32 GC word size. A heap cap covers only the
+collector's heap, so allow room for stacks and other allocations.
+
+The reactor keeps a program only after a warning-free check with complete
+input evidence. A simple Int32 edit can reuse the current program in place.
+More complex eligible edits run a fresh semantic pass to confirm the result.
+The mode describes the request path. `incremental_retype` covers a body
+edit, including fresh confirmation and a cold retry after a read failure.
+It can report zero retyped definitions. `cold_full` covers initial checks,
+explicit resets and direct rebuilds such as line moves. Every 64th warm
+request replaces the generation, including a run of identical requests.
+A refused request drops the program. Retry it cold. A malformed request
+also drops the retained program. Each check clears its heap cap on return. A request with `"force_full": true` discards the retained
+program before validation. Its successful check becomes the new baseline.
+
+The bundled host owns the bytes of every source written through
+`MemoryFileSystem.writeFile`. Use that method to replace a source. Each
+write advances its generation. Creating, deleting, and renaming entries
+also advances the root directory generation so the reactor rechecks
+require paths and macro helper selection. Hosts that omit the tree
+generation capability repeat those lookups on every check.
+
+Earlier LLVM-free frontends relied on external helpers or recorded shell
+answers. The frontend now processes the standard ECR helper in process and
+checks the live template and helper selection. Other external macro programs
+need a native compiler. For a supported `shards version [DIR]` command, the
+starting directory must exist. The frontend reads the closest `shard.yml`
+as a YAML mapping and checks duplicate keys. A manifest answer takes
+precedence over old profile data. New profiles record platform answers
+and leave manifest selection to the project.
+
+For a long-lived browser session call `reactor.check()` on the object
+returned by `WasiHost.instantiateReactor` after writing
+`/cache/request.json`. Read `/cache/response.json` after it returns 0, 1 or 2.
+The host compiles the module once. When the guest needs a fresh program,
+it first returns to the host. The host creates a fresh instance of the same
+compiled module and runs the full check against the same live files.
+This releases the preceding heap and allocator. Read `reactor.instance`
+again after checking. Retaining an old instance or an explicit checkpoint
+keeps that instance's memory alive. Keep inputs stable for
+the duration of the call.
+
+Hosts implementing this protocol directly use the unsigned 64-bit answer
+from `crystal_frontend_try_warm`. Codes 0 through 2 complete the request.
+Code 3 requires a fresh initialized instance and a call to
+`crystal_frontend_check`. Values 4 through 4,294,967,299 request a fresh
+initialized instance and `crystal_frontend_confirm(value - 4)`. The count records work already
+performed. Both full passes read the current request again. Standalone
+`crystal_frontend_check` remains available for one-shot callers. Repeated
+direct calls skip the host's heap restoration and can grow linear memory.
+
+A checkpoint belongs to one initialized, fiber-free reactor instance.
+Take it between normal calls, with just standard streams and the original
+root open. Keep the returned byte array intact. Restore it only through the same reactor
+with those same descriptors. This selects the snapshot's owning instance. Restoration clears any grown tail.
+Source files remain live and the next request checks them again. Discard
+the instance after a trap or an out-of-memory exit. The release builder
+audits the final reactor for mutable state outside linear memory.
+
+The Crystal response and file adapter return `UInt8` exit codes. The
+exported WebAssembly function continues to return an `i32`. Its values
+remain 0 for success, 1 for errors, and 2 for a refused edit.
+
+A directory passed to `samples/wasm/frontend/build_bundle.rb` publishes
+Crystal source, ECR templates and shard manifests. Earlier directory mounts
+could also include files from development directories. A directory mount
+now prunes nested `spec`, `samples`, `examples`, `benchmarks`, `docs`,
+`.git`, `.build`, `node_modules`, `.amber`, `.minecart` and `tmp` directories.
+It skips `compiler` except for the stdlib syntax helpers. To include a
+specific public source tree, mount it as its own root, for example
+`/work/examples=app/examples`. Mount each public non-source input separately. For example, an app requiring Beryl's bundled
+root certificates and public suffix data can include those two files by
+their exact paths.
+
+```sh
+data=crystal/vendor/beryl/certificates/data
+ruby samples/wasm/frontend/build_bundle.rb app.json --crystal-path=/stdlib:/work/lib \
+  /stdlib=src /work=app \
+  "/stdlib/$data/mozilla_root_certificates.pem=src/$data/mozilla_root_certificates.pem" \
+  "/stdlib/$data/public_suffix_list.dat=src/$data/public_suffix_list.dat"
 ```
-
-Record the values once, from the exact releases you install (for example
-Binaryen 126 and LLD 23.1.2 from Homebrew), and set them in CI from that
-record rather than computing them on each run. The hash covers the
-executable itself (after resolving symlinks), not the shared libraries it
-loads.
 
 ### Source paths in the module
 
