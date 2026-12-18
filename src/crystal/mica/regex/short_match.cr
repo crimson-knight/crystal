@@ -14,19 +14,21 @@ module Crystal::Mica::Regex
   # ```
   class ShortMatch
     # The longest match that qualifies, in bytes.
-    BOUND = 512
+    BOUND = 512_u16
     # The most distinct final bytes kept; with more, `list_of_final_bytes`
     # is empty and no start is skipped.
     MAX_FINAL_BYTES = 3
 
     # The most bytes a match can span.
-    getter longest : Int32
+    getter longest : UInt16
     # The bytes every match ends with, or empty when they are more than
     # `MAX_FINAL_BYTES` (or the program can match the empty string).
     getter list_of_final_bytes : Array(UInt8)
 
-    # The fewest bytes a match spans (`StartFilter.shortest_match`).
-    getter shortest : Int32
+    # The fewest bytes a match spans (`StartFilter.shortest_match`). Only
+    # `analyze` guarantees it is no more than `longest`; the constructors
+    # take it as given.
+    getter shortest : UInt16
     # True for each byte no state of the program reads, so no match holds
     # it (`u` in `[a-q][^u-z]{80}x`); see `outside?`.
     @outside_bytes : StaticArray(Bool, 256)
@@ -40,17 +42,50 @@ module Crystal::Mica::Regex
     # match of a byte or two the look-ahead costs more than it skips.
     SKIP_SHORTEST = 4
 
-    def initialize(@longest : Int32, @list_of_final_bytes : Array(UInt8), @shortest : Int32 = 0,
-                   @outside_bytes : StaticArray(Bool, 256) = StaticArray(Bool, 256).new(false))
+    # Builds the analysis of *program*, filling the outside-byte table in
+    # place. Raises `ArgumentError` when *longest* or *shortest* passes
+    # `BOUND`.
+    def initialize(@longest : UInt16, @list_of_final_bytes : Array(UInt8), @shortest : UInt16, program : Program)
+      ShortMatch.check_bound(@longest, "longest")
+      ShortMatch.check_bound(@shortest, "shortest")
+      @outside_bytes = uninitialized StaticArray(Bool, 256)
+      ShortMatch.fill_outside_bytes(program, @outside_bytes.to_unsafe)
       @skips_short_stretches = @shortest >= SKIP_SHORTEST && @outside_bytes.any?
+    end
+
+    # Builds an analysis from lengths and an outside-byte table already
+    # worked out. Raises `ArgumentError` when *longest* or *shortest* is
+    # negative or passes `BOUND`.
+    def initialize(longest : Int32, @list_of_final_bytes : Array(UInt8), shortest : Int32 = 0,
+                   @outside_bytes : StaticArray(Bool, 256) = StaticArray(Bool, 256).new(false))
+      @longest = ShortMatch.bounded_length(longest, "longest")
+      @shortest = ShortMatch.bounded_length(shortest, "shortest")
+      @skips_short_stretches = @shortest >= SKIP_SHORTEST && @outside_bytes.any?
+    end
+
+    # Returns *length* as a stored length; raises `ArgumentError` when it
+    # is negative or passes `BOUND`.
+    def self.bounded_length(length : Int32, what : String) : UInt16
+      unless 0 <= length <= BOUND
+        raise ArgumentError.new("ShortMatch #{what} #{length} is outside 0..#{BOUND}")
+      end
+      length.to_u16
+    end
+
+    # Raises `ArgumentError` when *length* passes `BOUND`.
+    def self.check_bound(length : UInt16, what : String) : Nil
+      raise ArgumentError.new("ShortMatch #{what} #{length} is outside 0..#{BOUND}") if length > BOUND
     end
 
     # Returns the analysis of *program*, or nil when a match can span more
     # than `BOUND` bytes (or any number, through a loop that reads input).
+    # A program whose match state cannot be reached (`StartFilter.shortest_match`
+    # is `Int32::MAX`) keeps `longest` as its shortest length.
     def self.analyze(program : Program) : ShortMatch?
       longest = longest_match(program)
       return nil unless longest
-      new(longest, final_bytes(program), StartFilter.shortest_match(program), outside_bytes(program))
+      shortest = Math.min(StartFilter.shortest_match(program), longest)
+      new(bounded_length(longest, "longest"), final_bytes(program), bounded_length(shortest, "shortest"), program)
     end
 
     # True when no match holds *byte*.
@@ -59,20 +94,25 @@ module Crystal::Mica::Regex
       @outside_bytes.unsafe_fetch(byte)
     end
 
-    # The bytes no state of *program* reads: every byte, less those of each
-    # byte-range state and of each transition of a sparse state. A match is
-    # made of the bytes its states read, so it holds none of these. Each
-    # range is cleared with one `memset`, so a program of many states costs
-    # one call per state.
-    def self.outside_bytes(program : Program) : StaticArray(Bool, 256)
-      outside = StaticArray(Bool, 256).new(true)
-      table = outside.to_unsafe
+    # Writes into *table* (256 entries) the bytes no state of *program*
+    # reads: every byte, less those of each byte-range state and of each
+    # transition of a sparse state. A match is made of the bytes its states
+    # read, so it holds none of these. Each range is cleared with one
+    # `memset`, so a program of many states costs one call per state.
+    def self.fill_outside_bytes(program : Program, table : Pointer(Bool)) : Nil
+      table.as(UInt8*).fill(256, 1_u8)
       program.each_distinct_state do |state, _|
         (table + state.low).clear(state.high.to_i32 - state.low.to_i32 + 1) if state.kind.byte_range?
       end
       program.each_transition_range do |low, high|
         (table + low).clear(high.to_i32 - low.to_i32 + 1)
       end
+    end
+
+    # The bytes no state of *program* reads (see `fill_outside_bytes`).
+    def self.outside_bytes(program : Program) : StaticArray(Bool, 256)
+      outside = uninitialized StaticArray(Bool, 256)
+      fill_outside_bytes(program, outside.to_unsafe)
       outside
     end
 
@@ -81,7 +121,8 @@ module Crystal::Mica::Regex
     # a state's longest path to the match state is known once its
     # successors' are, and a successor still on the stack is a loop.
     def self.longest_match(program : Program) : Int32?
-      # UNSEEN, ON_STACK, or the longest path in bytes.
+      # UNSEEN, ON_STACK, or the longest path in bytes: signed, for the two
+      # negative sentinels (`analyze` stores the result as a `UInt16`).
       # Both lists are scratch outside the collector's heap, freed on the
       # way out; the stack grows in the helpers through its pointer.
       longest = OffHeapList(Int32).new(program.state_count, UNSEEN)
