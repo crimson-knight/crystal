@@ -942,7 +942,7 @@ describe "the float rule" do
       {"0.1", "Float32", "limit 0.1 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 0.100000001490116119384765625"},
       {"16777217", "Float32", "limit 16777217 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 16777216.0"},
       {"1.0000000596046448", "Float32", "limit 1.0000000596046448 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 1.00000011920928955078125"},
-      {"340282346638528859811704183484516925441", "Float32", "limit 340282346638528859811704183484516925441 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
+      {"340282346638528859811704183484516925441_u128", "Float32", "limit 340282346638528859811704183484516925441_u128 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
       {"7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46", "Float32", "limit 7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
       {"1e-50", "Float32", "limit 1e-50 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
       {"0.#{"0" * 49}1", "Float32", "limit 0.#{"0" * 49}1 for 'x : Float32' underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0"},
@@ -1039,6 +1039,8 @@ describe "refusal messages" do
     {"LIMIT = 1", "x: 1..2", "x : T) forall T", "@[Bounds] needs a concrete type for 'x', not T"},
     {"LIMIT = 1", "x: 0..2", "x : Array(T)) forall T", "@[Bounds] needs a concrete type for 'x', not Array(T)"},
     {"LIMIT = 1", "x: 1..2", "x : typeof(1)", "@[Bounds] needs a concrete type for 'x', not typeof(1)"},
+    {"LIMIT = 1", "x: 1..2", "x : typeof(1) | Nil", "@[Bounds] needs a concrete type for 'x', not typeof(1) | Nil"},
+    {"LIMIT = 1", "x: 0..2", "x : Array(typeof(1))", "@[Bounds] needs a concrete type for 'x', not Array(typeof(1))"},
     {"LIMIT = 1", "from: 1..2", "from x : Int32", "use the internal name 'x', not 'from'"},
     {"LIMIT = 1", "x: 0.0..1.0", "x : Float", "@[Bounds] needs Float32 or Float64 for 'x', not the abstract Float"},
     {"LIMIT = 1", "b: 1..16", "b : Bytes", "a range applies to numbers, String characters or Array items; 'b' is Slice(UInt8)"},
@@ -1137,8 +1139,8 @@ describe Crystal::SemanticVisitor do
     end
 
     context "just past the boundary" do
-      it "refuses Bounds dropped inside a method body" do
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend") }
+      it "refuses Bounds dropped at the top level" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("@[Bounds(x: 1..2)]\nlimit = 1") }
       end
     end
   end

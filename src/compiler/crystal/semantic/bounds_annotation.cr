@@ -52,7 +52,7 @@ module Crystal
           pair.raise "duplicate bound for '#{key}'" if by_field.has_key?(key)
           restriction = key == "returns" ? method.return_type : parameter(method, pair).restriction
           pair.raise "@[Bounds] requires an explicit type for '#{key}'" unless restriction
-          if restriction.is_a?(TypeOf) || names_free_variable?(restriction, method.free_vars)
+          if mentions_typeof?(restriction) || names_free_variable?(restriction, method.free_vars)
             pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
           end
           scope = method.owner.instance_type
@@ -84,6 +84,23 @@ module Crystal
         pair.raise "use the internal name '#{labeled.name}', not '#{key}'"
       end
       pair.raise "unknown @[Bounds] parameter '#{key}' on '#{method.name}'"
+    end
+
+    # Whether *restriction* contains `typeof(...)` at any depth
+    # (`typeof(1) | Nil`, `Array(typeof(1))`).
+    private def self.mentions_typeof?(restriction : ASTNode) : Bool
+      case restriction
+      when TypeOf
+        true
+      when Generic
+        list_of_named = restriction.named_args
+        restriction.type_vars.any? { |type_var| mentions_typeof?(type_var) } ||
+          (!list_of_named.nil? && list_of_named.any? { |named| mentions_typeof?(named.value) })
+      when Union
+        restriction.types.any? { |member| mentions_typeof?(member) }
+      else
+        false
+      end
     end
 
     # Whether *restriction* mentions one of the method's free variables
