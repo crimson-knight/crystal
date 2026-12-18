@@ -5,9 +5,9 @@
 # `Digest`, `HTTP` over TLS and the rest; see `doc/http_tls_opt_in.md`) into
 # `src/crystal/vendor/`, taken from a tagged Beryl release.
 #
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.12
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.12 --check
-#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.12 --source path/to/beryl/clone
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.13
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.13 --check
+#   /usr/bin/ruby scripts/vendor_beryl.rb --tag v0.2.13 --source path/to/beryl/clone
 #
 # The script fetches *tag* from https://github.com/amberframework/beryl (or
 # reads it from the clone given with `--source`) and stops unless the tag
