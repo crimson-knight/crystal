@@ -52,7 +52,6 @@ module Crystal::BoundsSpecs
       bounds = BoundsAnnotation.from(method, @program)
       # A parameter named returns still needs its own unconstrained fixture.
       result = bounds.delete("returns")
-      check_result_visible(method, result) if result
       baseline = {} of String => String
       method.args.each do |arg|
         if bound = bounds[arg.name]?
@@ -114,7 +113,8 @@ module Crystal::BoundsSpecs
 
     # Raises Error for a method the generated spec cannot call by name with
     # named arguments: a constructor, competing overloads, an unsupported
-    # signature, or a receiver the spec cannot build or see.
+    # signature, a receiver the spec cannot build, or a type the spec cannot
+    # name. Every check runs before anything is written.
     private def check_callable(method : Def) : Nil
       reference = method.short_reference
       if method.name == "initialize"
@@ -134,40 +134,123 @@ module Crystal::BoundsSpecs
         raise Error.new("expected an ordinary method name for #{reference}")
       end
       owner = method.owner
-      return if owner.is_a?(Program)
-
-      receiver = owner.instance_type
-      if receiver.is_a?(GenericType) || (!owner.metaclass? && (receiver.module? || receiver.abstract?))
-        raise Error.new("expected a concrete receiver for #{reference}")
+      unless owner.is_a?(Program)
+        receiver = owner.instance_type
+        if receiver.is_a?(GenericType) || (!owner.metaclass? && (receiver.module? || receiver.abstract?))
+          raise Error.new("expected a concrete receiver for #{reference}")
+        end
+        check_reachable(receiver, "receiver", "of #{reference}")
+        check_constructible(receiver, reference) unless owner.metaclass?
       end
-      if place = private_place(receiver)
-        raise Error.new("receiver #{receiver} of #{reference} is #{place}")
+      method.args.each do |arg|
+        if restriction = arg.restriction
+          check_reachable(method, restriction, "type", "of '#{arg.name}' in #{reference}")
+        end
       end
-      check_constructible(receiver, reference) unless owner.metaclass?
+      if returned = method.return_type
+        check_reachable(method, returned, "return type", "of #{reference}")
+      end
     end
 
     # Raises Error unless `receiver.new` can be called with no arguments
-    # from the generated spec.
+    # from the generated spec. A splat or double splat with a type needs at
+    # least one argument; one without a type takes none.
     private def check_constructible(receiver : Type, reference : String) : Nil
       if receiver.is_a?(EnumType)
         raise Error.new("cannot construct a receiver for #{reference}: #{receiver} is an enum")
       end
       list_of_constructors = receiver.metaclass.lookup_defs("new")
       list_of_callable = list_of_constructors.select do |constructor|
-        constructor.block_arg.nil? && constructor.block_arity.nil? && constructor.double_splat.nil? &&
-          constructor.args.each_with_index.all? { |arg, index| arg.default_value || index == constructor.splat_index }
+        constructor.block_arg.nil? && constructor.block_arity.nil? && constructor.double_splat.try(&.restriction).nil? &&
+          constructor.args.each_with_index.all? do |arg, index|
+            !arg.default_value.nil? || (index == constructor.splat_index && arg.restriction.nil?)
+          end
       end
       return if list_of_callable.any?(&.visibility.public?)
 
-      reason = list_of_callable.empty? ? "needs arguments" : "is private"
+      reason = if list_of_callable.empty?
+                 "needs arguments"
+               elsif list_of_callable.any?(&.visibility.protected?)
+                 "is protected"
+               else
+                 "is private"
+               end
       raise Error.new("cannot construct a receiver for #{reference}: #{receiver}.new #{reason}")
     end
 
-    # Raises Error when the result check names a type the spec cannot see.
-    private def check_result_visible(method : Def, result : BoundsAnnotation) : Nil
-      return unless result.marker?
-      if place = private_place(result.value_type)
-        raise Error.new("return type #{result.value_type} of #{method.short_reference} is #{place}")
+    # Resolves *restriction*, written on *method*, and raises Error unless
+    # the spec file can name every type inside it. The refusal reads
+    # "*role* <type> *place*", as in "type Array(Secret) of 'x' in ::f".
+    private def check_reachable(method : Def, restriction : ASTNode, role : String, place : String) : Nil
+      type = begin
+        method.owner.instance_type.lookup_type?(restriction)
+      rescue CodeError
+        nil
+      end
+      raise Error.new("#{role} #{restriction} #{place} is not a concrete type the spec can name") unless type
+      check_reachable(type, role, place)
+    end
+
+    # Raises Error unless the spec file can name *type* and every type
+    # inside it.
+    private def check_reachable(type : Type, role : String, place : String) : Nil
+      return unless found = first_hidden(type, Set(Type).new)
+      hidden, where = found
+      if hidden == type
+        raise Error.new("#{role} #{type} #{place} is #{where}")
+      end
+      raise Error.new("#{role} #{type} #{place} names #{hidden}, which is #{where}")
+    end
+
+    # Returns the first type inside *type*, itself included, that a spec
+    # file cannot name, with where it is private. Looks through union
+    # members, generic arguments, tuple and named tuple entries, a proc's
+    # parameter and return types, a metaclass's instance type, a virtual
+    # type's base and an alias's target. *list_of_seen* stops recursive
+    # aliases.
+    private def first_hidden(type : Type, list_of_seen : Set(Type)) : {Type, String}?
+      return unless list_of_seen.add?(type)
+      if place = private_place(type)
+        return {type, place}
+      end
+      parts_of(type).each do |part|
+        found = first_hidden(part, list_of_seen)
+        return found if found
+      end
+      nil
+    end
+
+    # The types *type* is built from, in the order they are written.
+    private def parts_of(type : Type) : Array(Type)
+      case type
+      when UnionType
+        type.union_types
+      when NamedTupleInstanceType
+        type.entries.map(&.type)
+      when TupleInstanceType
+        type.tuple_types
+      when ProcInstanceType
+        type.arg_types + [type.return_type]
+      when GenericInstanceType
+        list_of_parts = [] of Type
+        list_of_parts << type.generic_type
+        type.type_vars.each_value do |type_var|
+          if type_var.is_a?(Var) && (var_type = type_var.type?)
+            list_of_parts << var_type
+          end
+        end
+        list_of_parts
+      when MetaclassType, GenericClassInstanceMetaclassType, GenericModuleInstanceMetaclassType
+        [type.instance_type]
+      when VirtualMetaclassType
+        [type.instance_type.as(Type)]
+      when VirtualType
+        [type.base_type]
+      when AliasType
+        aliased = type.aliased_type?
+        aliased ? [aliased] : [] of Type
+      else
+        [] of Type
       end
     end
 
@@ -175,13 +258,6 @@ module Crystal::BoundsSpecs
     # ("private to its file", "private to Outer"), or returns nil for a type
     # the generated spec can name.
     private def private_place(type : Type) : String?
-      if type.is_a?(UnionType)
-        type.union_types.each do |member|
-          place = private_place(member)
-          return place if place
-        end
-        return
-      end
       owner = type
       until owner.is_a?(Program)
         namespace = owner.namespace

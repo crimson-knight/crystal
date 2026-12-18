@@ -1523,6 +1523,7 @@ module Crystal
 
       next_token_skip_space
       name = parse_path
+      check_bounds_outside_body(name, location)
       skip_space
 
       args = [] of ASTNode
@@ -1989,6 +1990,33 @@ module Crystal
       module_def.end_location = end_location
       set_visibility module_def
       module_def
+    end
+
+    BOUNDS_PLACEMENT_ERROR = "@[Bounds] applies to methods. Name the parameters on the method annotation"
+
+    # Finds `@[Bounds` written as an annotation in macro text.
+    BOUNDS_IN_MACRO_TEXT = /@\[\s*(?:::)?Bounds\s*[(\]]/
+
+    # `@[Bounds]` applies to a method, so inside a method or fun (its
+    # parameters, its body, and the macro text in its body) it is an error.
+    # Every body statement passes through the parser, and so does every
+    # macro expansion inside a body (`Program#parse_macro_source` parses it
+    # inside the def), so this one check covers a body in any form: called
+    # or not, redefined or not, written directly or in a macro block.
+    private def check_bounds_outside_body(name : Path, location : Location) : Nil
+      return unless inside_def? || inside_fun?
+      raise BOUNDS_PLACEMENT_ERROR, location if name.names == ["Bounds"]
+    end
+
+    # Checks the text of a macro block (`{% begin %}`, `{% if %}`) inside a
+    # method or fun body, which becomes code only if the block expands.
+    private def check_bounds_outside_body(text : String, location : Location) : Nil
+      return unless inside_def? || inside_fun?
+      return unless found = BOUNDS_IN_MACRO_TEXT.match(text)
+      before = text.byte_slice(0, found.byte_begin)
+      line_count = before.count('\n')
+      column = line_count == 0 ? location.column_number + before.size : before.size - (before.rindex('\n') || 0)
+      raise BOUNDS_PLACEMENT_ERROR, location.line_number + line_count, column, location.filename
     end
 
     def parse_annotation_def
@@ -3517,6 +3545,7 @@ module Crystal
 
         case @token.type
         when .macro_literal?
+          check_bounds_outside_body(@token.value.to_s, @token.location)
           pieces << MacroLiteral.new(@token.value.to_s).at(@token.location).at_end(token_end_location)
         when .macro_expression_start?
           location = @token.location

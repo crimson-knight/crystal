@@ -318,9 +318,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     end
   end
 
-  # Clears the annotations no declaration took. Visitors that read every
-  # declaration (the top-level and type-guess passes) refuse `@[Bounds]`
-  # among them first.
+  # Clears the annotations no declaration took. The top-level pass, which
+  # reads every declaration outside a method body, refuses `@[Bounds]`
+  # among them first; inside a body the parser refuses it.
   def drop_annotations : Nil
     @annotations = nil
   end
@@ -573,6 +573,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
+  # Looks up and validates each of *annotations*, then yields its type and
+  # node. *on_method* is true only when the annotations sit above a method,
+  # the one place `@[Bounds]` is accepted.
   def process_annotations(annotations : Array(Annotation)?, *, on_method : Bool = false, &) : Nil
     annotations.try &.each do |ann|
       annotation_type = lookup_annotation(ann)

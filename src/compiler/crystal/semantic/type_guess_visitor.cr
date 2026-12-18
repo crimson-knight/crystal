@@ -1269,13 +1269,6 @@ module Crystal
       false
     end
 
-    # This pass walks every method body, so an annotation it drops there
-    # was written above something other than a method: refuse `@[Bounds]`.
-    def drop_annotations : Nil
-      check_bounds_placement(@annotations)
-      super
-    end
-
     def visit(node : FunDef)
       read_annotations
       if body = node.body

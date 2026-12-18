@@ -15,6 +15,21 @@ module Crystal
       class Refusal < Exception
       end
 
+      # A float literal inside a constant that overflows or underflows the
+      # width the program stores it at: the program would hold infinity or
+      # zero, not the number written. The caller names the limit and the
+      # field.
+      class LiteralRefusal < Exception
+        # The literal as written (`1.0e100_f32`).
+        getter literal : String
+        # The float rule's reading of it at that width.
+        getter limit : FloatLimit
+
+        def initialize(@literal : String, @limit : FloatLimit)
+          super("#{@literal} #{@limit.explanation}")
+        end
+      end
+
       # The checked conversions a constant's value may call, by the kind of
       # number they return.
       CONVERSIONS = {
@@ -33,7 +48,8 @@ module Crystal
 
       # Returns the number *path* names, looked up from *scope* the way a
       # constant in the method body is. Raises `TypeException` at *path* when
-      # the path names no constant or the constant has no compile-time number.
+      # the path names no constant or the constant has no compile-time number,
+      # and `LiteralRefusal` for a float literal its width cannot hold.
       def evaluate(path : Path, scope : Type) : Number::Primitive
         target = scope.lookup_path(path)
         case target
@@ -75,7 +91,7 @@ module Crystal
       private def value_of(node : ASTNode, scope : Type) : Number::Primitive
         case node
         when NumberLiteral
-          node.kind.cast(node.value)
+          literal_value(node, node.kind)
         when Path
           target = scope.lookup_path(node)
           raise Refusal.new("undefined constant #{node}") unless target
@@ -103,6 +119,24 @@ module Crystal
                  end
         result || raise not_a_number
       rescue error : OverflowError | DivisionByZeroError | ArgumentError
+        raise Refusal.new(error.message)
+      end
+
+      # Reads *literal* as the program stores it at *kind*. A float literal
+      # is read by the float rule: one that rounds is stored rounded, as the
+      # program stores it, and one that overflows or underflows is refused.
+      # *written* is the literal as the source has it, for the refusal.
+      private def literal_value(literal : NumberLiteral, kind : NumberKind, written : NumberLiteral = literal) : Number::Primitive
+        unless kind.f32? || kind.f64?
+          return kind.cast(literal.value)
+        end
+        limit = FloatLimit.read(literal.value, kind.f32?)
+        problem = limit.problem
+        if problem && (problem.overflows? || problem.underflows?)
+          raise LiteralRefusal.new(written.to_s, limit)
+        end
+        kind.f32? ? limit.value.to_f32 : limit.value
+      rescue error : OverflowError | ArgumentError
         raise Refusal.new(error.message)
       end
 
@@ -163,26 +197,20 @@ module Crystal
           probe.type = program.type_from_literal_kind(literal.kind)
           # The program's own autocast picks the member (or refuses).
           cast = MainVisitor.check_automatic_cast(program, probe, type)
-          if cast.is_a?(NumberLiteral) && (number = cast_literal(cast))
+          if cast.is_a?(NumberLiteral) && (number = cast_literal(cast, literal))
             return number
           end
         end
         raise Refusal.new("its value does not match its declared type #{written_type(declared)}")
       end
 
-      # Reads an autocast literal in its new kind. A float literal beyond
-      # Float32 becomes an infinity, as the program's Float32 constant does.
-      private def cast_literal(literal : NumberLiteral) : Number::Primitive?
-        text = literal.value
-        if literal.kind.f32?
-          single = text.to_f32?
-          return single if single
-          double = text.to_f64?
-          return double.to_f32! if double
-          return text.downcase.includes?("e-") ? 0.0_f32 : Float32::INFINITY
-        end
-        literal.kind.cast(text)
-      rescue ArgumentError | OverflowError
+      # Reads an autocast literal in its new kind, or nil when the kind
+      # cannot hold it. A float kind reads it by the float rule, so a
+      # literal that overflows or underflows the declared type is refused
+      # as *written*.
+      private def cast_literal(literal : NumberLiteral, written : NumberLiteral) : Number::Primitive?
+        literal_value(literal, literal.kind, written)
+      rescue Refusal
         nil
       end
 

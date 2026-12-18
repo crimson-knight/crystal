@@ -33,7 +33,8 @@ class Crystal::Command
     program = new_compiler.top_level_semantic(source).program
     # A method made by a macro or `{% if %}` counts where it was expanded.
     methods = program.list_of_bounded_methods.select do |method|
-      method.location.try(&.expanded_location).try(&.filename) == input && !method.next
+      expanded = method.location.try(&.expanded_location)
+      !expanded.nil? && expanded.filename == input && !method.next
     end
     abort! "no @[Bounds] methods in #{input}", :USAGE_ERROR if methods.empty?
 
@@ -53,20 +54,23 @@ class Crystal::Command
 
   # Writes every output to a new file beside its destination, then links
   # each into place; linking fails if another writer won the race. When any
-  # step fails, removes the destinations this run linked, so a failed run
-  # leaves no output behind. Outputs get the permissions of any new file
-  # (0666 less the umask).
+  # step fails, removes the destinations this run linked and every staged
+  # file, so a failed run leaves each directory as it was. A staged file
+  # has a fixed-length name (`.bounds-XXXXXXXX.tmp`), so every destination
+  # name the directory accepts can be staged beside it, and it is created
+  # exclusively, so no file already there is touched. Outputs get the
+  # permissions of any new file (0666 less the umask).
   private def publish_bounds_outputs(contents : Hash(String, String)) : Nil
     staged_path_by_destination = {} of String => String
     list_of_linked = [] of String
+    permissions = new_file_permissions
     begin
       contents.each do |path, text|
-        staged = File.join(File.dirname(path), ".#{File.basename(path)}.#{Random::Secure.hex(8)}.bounds")
-        staged_path_by_destination[path] = staged
-        File.open(staged, "w", perm: File::Permissions.new(0o666)) do |file|
+        File.tempfile(".bounds-", ".tmp", dir: File.dirname(path)) do |file|
+          staged_path_by_destination[path] = file.path
           file << text
-          file.flush
         end
+        File.chmod(staged_path_by_destination[path], permissions)
       end
       staged_path_by_destination.each do |path, staged|
         File.link(staged, path)
@@ -84,6 +88,17 @@ class Crystal::Command
     ensure
       staged_path_by_destination.each_value { |staged| File.delete?(staged) }
     end
+  end
+
+  # The permissions `File.open` gives a new file: 0666 less the umask.
+  private def new_file_permissions : File::Permissions
+    {% if flag?(:unix) %}
+      mask = LibC.umask(0o022)
+      LibC.umask(mask)
+      File::Permissions.new(0o666 & ~mask.to_i32)
+    {% else %}
+      File::Permissions.new(0o666)
+    {% end %}
   end
 
   # Resolve directory aliases before comparing destinations or linking

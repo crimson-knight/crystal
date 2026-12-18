@@ -1,4 +1,5 @@
 require "./bounds_annotation/constant_value"
+require "./bounds_annotation/float_limit"
 
 module Crystal
   class Program
@@ -253,21 +254,32 @@ module Crystal
     end
 
     # Converts the number a constant holds to the field's terms. Integer
-    # domains are checked by the caller, like a literal's.
+    # domains are checked by the caller, like a literal's; a float field
+    # takes the value only under the float rule (`FloatLimit`).
     private def named_endpoint(path : Path, scope : Type) : Edge
       if length? || integer?
-        value = ConstantValue.new(@field).evaluate(path, scope)
+        value = constant_number(path, scope)
         unless value.is_a?(Int::Primitive)
           path.raise "constant #{path} is a #{value.class}; expected an integer for '#{@field}'"
         end
         # Only UInt128 holds values above Int128::MAX.
         value.is_a?(UInt128) && value > Int128::MAX ? value : value.to_i128
       elsif @value_type.is_a?(FloatType)
-        value = ConstantValue.new(@field).evaluate(path, scope)
-        float_limit(value, "#{path} = #{value}", path)
+        value = constant_number(path, scope)
+        limit = FloatLimit.of(value, float32?)
+        return limit.value if limit.accepted?
+        path.raise "limit #{path} = #{value} for '#{@field} : #{@value_type}' #{limit.explanation}"
       else
         unsupported_range(path)
       end
+    end
+
+    # Evaluates the constant *path* names. A float literal inside it that
+    # its own width cannot hold is refused here, where the field is known.
+    private def constant_number(path : Path, scope : Type) : Number::Primitive
+      ConstantValue.new(@field).evaluate(path, scope)
+    rescue refusal : ConstantValue::LiteralRefusal
+      path.raise "limit #{path} for '#{@field} : #{@value_type}' holds #{refusal.literal}, which #{refusal.limit.explanation}"
     end
 
     # Refuses an integer edge outside the field's domain. *excluded* is the
@@ -290,47 +302,17 @@ module Crystal
       end
     end
 
-    # Reads a number literal at the field's precision with one rounding, as
-    # the program reads a literal of that type.
+    # Reads a number literal on a float field under the float rule
+    # (`FloatLimit`): the number its text writes must be a value of the
+    # field's width.
     private def float_literal(node : NumberLiteral) : Float64
-      text = node.value
-      label = node.to_s
-      if node.kind.signed_int? || node.kind.unsigned_int?
-        number = text.to_i128? || text.to_u128?
-        return float_limit(number, label, node) if number
-      elsif float32? && (single = text.to_f32?)
-        return float_limit(single, label, node)
-      elsif !float32? && (double = text.to_f64?)
-        return float_limit(double, label, node)
-      end
-      # The text is beyond the precision: too large, or too small to be
-      # anything but zero.
-      if text.downcase.includes?("e-")
-        node.raise "limit #{label} for '#{@field}' rounds to 0.0 at #{precision} precision"
-      end
-      node.raise "limit #{label} for '#{@field}' is not finite at #{precision} precision"
-    end
-
-    # Converts *value* to the field's precision once, as `to_f32` or `to_f64`
-    # does in the program, and refuses a result that is not finite or that
-    # rounds a nonzero value to zero.
-    private def float_limit(value : Number::Primitive, label : String, node : ASTNode) : Float64
-      limit = float32? ? value.to_f32!.to_f64 : value.to_f64!
-      unless limit.finite?
-        node.raise "limit #{label} for '#{@field}' is not finite at #{precision} precision"
-      end
-      if limit == 0 && value != 0
-        node.raise "limit #{label} for '#{@field}' rounds to 0.0 at #{precision} precision"
-      end
-      limit
+      limit = FloatLimit.read(node.value, float32?)
+      return limit.value if limit.accepted?
+      node.raise "limit #{node} for '#{@field} : #{@value_type}' #{limit.explanation}"
     end
 
     private def float32? : Bool
       @value_type == @value_type.program.float32
-    end
-
-    private def precision : String
-      float32? ? "Float32" : "Float64"
     end
 
     # Refuses a range or a listed number on a field that has no numeric
