@@ -2,6 +2,14 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Base 62** strings round-trip through `BigInt.new` and `BigInt#to_s`
+  (#100). The parser now reads `a` as 10 and `A` as 36, as
+  `String#to_i(62)` does. This differs from Crystal 1.22 and upstream
+  master, where `BigInt.new(text, 62)` reads `A` as 10 and `a` as 36: the
+  same text now gives another number, with no error. Swap ASCII letter
+  case once before importing stored GMP-order strings. Strings produced by
+  Crystal's `to_s(62)` already use the correct order.
+
 - **UUID URNs** must use hyphens at all four separators (#455). Replace
   other separators before parsing. `UUID.parse?` returns `nil` for a bad
   separator and `UUID.new` reports its position in the full URN.

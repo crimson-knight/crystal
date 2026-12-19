@@ -54,4 +54,9 @@ Both engines keep these GMP readings, for parity:
 - `BigFloat` and `BigRational` comparisons return GMP's raw signed values.
 - `BigInt#%(Int)` with a negative primitive returns `-(a mod |p|)`
   (`BigInt.new(-5) % -3 == -1`).
-- Base-62 `BigInt#to_s` swaps letter case, and `BigInt.new(s, 62)` does not.
+
+In base 62, `BigInt.new` and `BigInt#to_s` use Crystal's digit order
+(`0-9a-zA-Z`), so a printed number reads back as itself. Upstream Crystal's
+`BigInt.new(s, 62)` reads GMP's order (`0-9A-Za-z`) instead; swap the case of
+the ASCII letters to move such a string between the two. The internal
+engine's parser and its differential oracle use GMP's order.

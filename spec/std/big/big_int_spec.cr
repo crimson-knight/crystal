@@ -14,6 +14,58 @@ describe "BigInt" do
     it { 12345.to_big_i.integer?.should be_true }
   end
 
+  describe ".new" do
+    it "reads the base 62 order printed by BigInt and primitive integers" do
+      BigInt.new("1tckI1NfUnH", 62).should eq(1234567890123456789_u64.to_big_i)
+      BigInt.new("eHZl6hWz5OW", 62).should eq(12345678901234567890_u64.to_big_i)
+      BigInt.new("z", 62).should eq(35)
+      BigInt.new("Z", 62).should eq(61)
+      BigInt.new("+a_Z", 62).should eq(681)
+      BigInt.new("-a Z", 62).should eq(-681)
+      62_u8.times do |value|
+        digit = value.to_s(62)
+        BigInt.new(digit, 62).should eq(value)
+        digit.to_i(62).should eq(value)
+        digit.to_big_i(62).should eq(value)
+      end
+    end
+
+    context "at the boundary" do
+      it "round-trips zero and signed values through 8192 bits, including IO output" do
+        BigInt.new(BigInt.zero.to_s(62), 62).should eq(BigInt.zero)
+        random = Random.new(100_u64)
+        {1_u16, 8_u16, 16_u16, 128_u16, 1024_u16}.each do |byte_count|
+          top_bit = 1.to_big_i << (byte_count * 8_u16 - 1_u16)
+          4_u8.times do
+            magnitude = BigInt.new(random.hex(byte_count), 16) | top_bit
+            {magnitude, -magnitude}.each do |value|
+              text = value.to_s(62)
+              String.build { |io| value.to_s(io, 62) }.should eq(text)
+              BigInt.new(text, 62).should eq(value)
+            end
+          end
+        end
+      end
+
+      it "keeps other bases and the default decimal order" do
+        BigInt.new("A", 61).should eq(10)
+        BigInt.new("y", 61).should eq(60)
+        BigInt.new("10").should eq(10)
+      end
+    end
+
+    context "just past the boundary" do
+      it "reports invalid and missing digits with the caller's letter case" do
+        {"", "Z!", "a@", "é"}.each do |text|
+          error = expect_raises(ArgumentError) { BigInt.new(text, 62) }
+          error.message.should eq("Invalid BigInt: #{text}")
+        end
+        expect_raises(ArgumentError, "Invalid BigInt: z") { BigInt.new("z", 61) }
+        expect_raises(ArgumentError, "Invalid BigInt: 1") { BigInt.new("1", 63) }
+      end
+    end
+  end
+
   it "creates with a value of zero" do
     BigInt.new.to_s.should eq("0")
   end
@@ -529,18 +581,6 @@ describe "BigInt" do
       it_converts_to_s (-a), "-1tckI1NfUnH", base: 62
 
       it_converts_to_s 16.to_big_i ** 1000, "1#{"0" * 1000}", base: 16
-
-      # `to_s(62)` prints 0-9, a-z, A-Z (the case of `Int#to_s(62)`), while
-      # `BigInt.new(str, 62)` reads 0-9, A-Z, a-z (GMP's own order), so base 62
-      # does not round-trip, as with the GMP-backed `BigInt`.
-      it "keeps base 62 as GMP-backed BigInt has it: to_s and new disagree on case" do
-        a.to_s(62).should eq("1tckI1NfUnH")
-        BigInt.new("1tckI1NfUnH", 62).should_not eq(a)
-        BigInt.new("1TCKi1nFuNh", 62).should eq(a)
-        BigInt.new("z", 62).should eq(61)
-        BigInt.new("Z", 62).should eq(35)
-        61.to_big_i.to_s(62).should eq("Z")
-      end
 
       it "raises on base 1" do
         expect_raises(ArgumentError, "Invalid base 1") { a.to_s(1) }
