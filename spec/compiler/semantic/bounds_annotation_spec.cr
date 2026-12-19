@@ -1102,6 +1102,23 @@ describe "refusal messages" do
       bound_in("class Holder(T)\n@[Bounds(item: :non_nil)]\ndef put(item : T)\nend\nend", "item")
     end
   end
+
+  it "leaves a type parameter reached any other way to the type lookup, which does not know it" do
+    expect_raises(Crystal::TypeException, "undefined constant T") do
+      bound_in("class Outer(T)\nclass Inner\n@[Bounds(x: :non_nil)]\ndef read(x : T) : Nil\nend\nend\nend")
+    end
+    expect_raises(Crystal::TypeException, "undefined constant T") do
+      bound_in("class Box(T)\nalias Item = T\n@[Bounds(x: :non_nil)]\ndef take(x : Item) : Nil\nend\nend")
+    end
+  end
+
+  it "reads a generic type written without its arguments as the abstract type it is: a marker applies, a range is refused by name" do
+    bound_in("class Crate(T)\nend\n@[Bounds(x: :non_nil)]\ndef take(x : Crate) : Nil\nend").marker?.should be_true
+    bound_in("class Crate(T)\n@[Bounds(x: :non_nil)]\ndef take(x : Crate) : Nil\nend\nend").marker?.should be_true
+    expect_raises(Crystal::TypeException, "a range applies to numbers, String characters, Array items or Bytes; 'x' is Crate(T)") do
+      bound_in("class Crate(T)\nend\n@[Bounds(x: 0..2)]\ndef take(x : Crate) : Nil\nend")
+    end
+  end
 end
 
 describe "exclusive ends" do

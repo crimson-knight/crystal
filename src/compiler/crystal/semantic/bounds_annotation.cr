@@ -60,7 +60,6 @@ module Crystal
             pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
           end
           type = scope.lookup_type(restriction, allow_typeof: false)
-          pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}" if type.unbound?
           bound = new(key, type.remove_alias, pair.value, scope)
           if default_value = parameter.try(&.default_value)
             bound.check_default(default_value, scope)
