@@ -1,7 +1,8 @@
 # Runs the block with no memory budget applied to the compiler's collector,
 # then gives back the state it found: the heap size from which a budget
-# tightens collection, the divisor it asks of IR generation and the
-# collector's free space divisor and allocation floor.
+# tightens collection, the divisor it asks of IR generation, the
+# collector's free space divisor and allocation floor, and a collector a spec
+# turned off with `GCTuning.turn_off_collector_until`, which it turns back on.
 #
 # A memory budget (`MemoryBudget#apply`, which `Crystal::Command.run` calls
 # when a budget is given or a Linux control group sets a limit) changes this
@@ -19,6 +20,7 @@ def with_gc_tuning_state_restored(&) : Nil
   begin
     yield
   ensure
+    Crystal::GCTuning.turn_collector_back_on
     Crystal::GCTuning.tight_heap_bytes = previous_tight_heap_bytes
     Crystal::GCTuning.ir_generation_divisor = previous_ir_generation_divisor
     {% unless flag?(:gc_none) || flag?(:wasm32) %}
