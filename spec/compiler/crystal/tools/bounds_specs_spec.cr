@@ -1188,6 +1188,22 @@ describe Crystal::BoundsSpecs::Generator do
           generator.check_written_calls
         end
       end
+
+      it "refuses to write a probe the compiler accepts: a macro of the method's name takes the call without the argument" do
+        generator = bounds_generator_with_prelude("macro take\nend\n@[Bounds(x: 1..2)]\ndef take(x : Int32) : Int32\nx\nend")
+        generator.specs("./sample").should contain(%[expect_bounds_diagnostic("take()"])
+        expect_raises(Crystal::BoundsSpecs::Error, "cannot write a spec that passes: the compiler accepts take(), which a generated example expects it to refuse") do
+          generator.check_written_calls
+        end
+      end
+
+      it "refuses to write a probe the compiler refuses for another reason than the one the example expects" do
+        generator = bounds_generator_with_prelude(%(macro take\n{{ raise "no such form" }}\nend\n@[Bounds(x: 1..2)]\ndef take(x : Int32) : Int32\nx\nend))
+        generator.specs("./sample").should contain(%[expect_bounds_diagnostic("take()"])
+        error = expect_raises(Crystal::BoundsSpecs::Error, "not with the error a generated example expects") { generator.check_written_calls }
+        error.message.to_s.should start_with("cannot write a spec that passes: the compiler refuses take() with ")
+        error.message.to_s.should contain("no such form")
+      end
     end
   end
 end
