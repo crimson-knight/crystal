@@ -43,6 +43,7 @@ module Crystal::WasmGC
       start = @builder.add_function("_start", signature, @frame.list_of_locals, entry)
       @builder.add_export("_start", start)
       begin_catch
+      prepare_captures(@program.vars)
       visit(node)
       code.op(0x1a).op(0x0f)
       end_catch
@@ -86,7 +87,11 @@ module Crystal::WasmGC
       when StringLiteral
         string(node.value)
       when Var
-        code.load(@frame.slot(node.name))
+        slot = @frame.slot(node.name)
+        code.load(slot)
+        if cell = @frame.captured_slots[slot]?
+          code.cast(cell).gc(2).u(cell).u(1)
+        end
       when InstanceVar
         code.load(@frame.slot("self"))
         field(@frame.owner, node.name)
@@ -185,7 +190,13 @@ module Crystal::WasmGC
       end
       case target
       when Var
-        code.op(0x22).u(@frame.slot(target.name))
+        slot = @frame.slot(target.name)
+        if cell = @frame.captured_slots[slot]?
+          value = @frame.reserve
+          code.store(value).load(slot).cast(cell).load(value).gc(5).u(cell).u(1).load(value)
+        else
+          code.op(0x22).u(slot)
+        end
       when InstanceVar
         value = @frame.reserve
         index = @plan.index(@frame.owner)
@@ -321,6 +332,7 @@ module Crystal::WasmGC
       @functions[target.object_id] = index
       caller = @frame
       @frame = frame
+      prepare_captures(target.vars)
       visit(target.body)
       code.op(0x1a).null if target.type.nil_type?
       code.emit_into(body)

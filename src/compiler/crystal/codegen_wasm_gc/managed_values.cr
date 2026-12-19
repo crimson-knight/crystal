@@ -96,8 +96,23 @@ class Crystal::WasmGC::Lowering
     @proc_signatures[arity] ||= @builder.add_signature(Array(UInt8).new(arity + 1_u32, EQ), [EQ])
   end
 
-  # Each environment is a distinct mutable struct, retained by the returned
-  # Proc. Its fields outlive the local slots of the function that created it.
+  @cell_type : UInt32?
+
+  # One cell per captured binding, allocated before branching. Sibling Procs
+  # and the creating frame must observe the same writes, even on exceptions.
+  private def prepare_captures(variables : MetaVars?) : Nil
+    return unless variables
+    variables.each_value do |variable|
+      next unless variable.closured? && variable.type?
+      slot = @frame.slot(variable.name)
+      next if @frame.captured_slots[slot]?
+      cell = @cell_type ||= @builder.add_struct(@plan.root_index, [I32, EQ])
+      @frame.captured_slots[slot] = cell
+      code.i(cell.to_i32).load(slot).gc(0).u(cell).store(slot)
+    end
+  end
+
+  # Each environment holds references to the creator's captured cells.
   private def closure(node : ProcLiteral) : Nil
     definition = node.def
     outer = @frame
@@ -114,12 +129,13 @@ class Crystal::WasmGC::Lowering
     names.each_with_index do |identifier, position|
       next if callee.bindings[identifier]?
       slot = callee.slot(identifier)
+      if cell = outer.captured_slots[outer.slot(identifier)]?
+        callee.captured_slots[slot] = cell
+      end
       code.load(0).cast(environment).gc(2).u(environment).u(position.to_u32 + 1_u32).store(slot)
     end
+    prepare_captures(definition.vars)
     visit(definition.body)
-    names.each_with_index do |identifier, position|
-      code.load(0).cast(environment).load(callee.slot(identifier)).gc(5).u(environment).u(position.to_u32 + 1_u32)
-    end
     code.emit_into(body)
     @frame = outer
     box_header(node.type)

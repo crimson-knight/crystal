@@ -5,6 +5,7 @@ module Crystal::WasmGC
   class Frame
     getter list_of_locals = [] of UInt8
     property bindings = {} of String => UInt32
+    getter captured_slots = {} of UInt32 => UInt32
     property owner : Type
     property code = Instructions.new
 
