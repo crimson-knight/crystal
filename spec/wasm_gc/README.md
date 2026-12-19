@@ -6,20 +6,21 @@ Run from the checkout root on an arm64 Mac with Ruby, Node and Chrome. The compi
 
 ```sh
 export WASM32_TOOLS_DIR="$PWD/.wasm32-tools"
-scripts/wasm32-tools.sh
+scripts/wasm32-tools.sh --gc
+scripts/wasm32-tools.sh --gc-host
 scripts/wasm32-tools.sh --proof
 eval "$(scripts/wasm32-tools.sh --env)"
-scripts/wasm32-tools.sh --check-host
 export CRYSTAL=crystal-alpha
 export CRYSTAL_CACHE_DIR="$PWD/.build/ladder-cache"
 test -x ../backend/.build/crystal
 ../backend/bin/crystal --version
+ruby spec/wasm_gc/native_spec.rb
 ruby spec/wasm_gc/runner_spec.rb
 ruby spec/wasm_gc/run_ladder.rb --compiler ../backend/bin/crystal --rung 01 --save .build/hello
 ruby spec/wasm_gc/run_ladder.rb --compiler ../backend/bin/crystal
 ```
 
-The host check verifies the exact Node 23.6.0 and Chrome 137.0.7151.120 binaries on the proof mini. Set `CHROME` to the browser executable when running a separate comparison with another verified installation. The proof tools use wasm-tools 1.264.0 for validation and disassembly. The backend also uses Binaryen 126.
+The host installer verifies Node 25.2.1 and Chrome Headless Shell 137.0.7151.119. Both support exception references. The earlier `--check-host` mode verifies the preinstalled Node 23.6.0 and Chrome 137.0.7151.120 binaries used for the first literal-only comparison. Set `CHROME` to the browser executable for a separate comparison with another verified installation. The proof tools use wasm-tools 1.264.0 for validation and disassembly. The backend also uses Binaryen 126.
 
 Each repeated `--rung N` selects one number in 1 through 16. The default requests all 16. The runner creates a fresh target for each build and validates before execution. Each engine receives the same bytes and its own fresh instance. The host copies the requested byte range immediately through `bytes_get`. It compares stdout and stderr separately and preserves the full guest exit status. The table reports bytes on disk and gzip level 9. A dash marks a stage that could not run. Status 0 requires all requested rows to pass, 1 means a failed row, and 2 means invalid arguments.
 
