@@ -1704,7 +1704,7 @@ end
 # documented limit, and its example pins the limit (DECISIONS.md in the same
 # folder gives the reasoning).
 private CASE_PLACEMENT = "@[Bounds] applies to methods. Name the parameters on the method annotation"
-private CASE_COMPUTED  = "an annotation in macro text inside a method, fun or constant must have its name written out"
+private CASE_COMPUTED  = "an annotation in macro text inside a method, fun, constant or typeof must have its name written out"
 
 # What one pass makes of a case: "compiles", or the message of the error
 # it stops at (the innermost one, when the error comes from a method the
@@ -1803,7 +1803,7 @@ describe "case book: placement" do
   it "PL16, PL32: the refusal names the macro, where its text writes @[Bounds], and the call" do
     error = expect_raises(Crystal::TypeException) { top_level_semantic("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend") }
     error.message.to_s.should contain("#{CASE_PLACEMENT}. Macro 'limits' writes @[Bounds] at ")
-    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun or constant")
+    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun, constant or typeof")
     error.line_number.should eq(6)
   end
 
@@ -1835,7 +1835,6 @@ describe "case book: placement" do
     "a proc literal's parameter typeof"          => "f = ->(x : TYPEOF) { x }",
     "a proc literal's return typeof"             => "f = ->(x : Int32) : TYPEOF { x }",
     "a proc pointer's argument typeof"           => "def take(x : Int32)\nx\nend\nf = ->take(TYPEOF)",
-    "a rescued type's typeof"                    => "begin\n1\nrescue ex : TYPEOF\n2\nend",
     "a typeof in a block at the top level"       => "def run(&)\nyield\nend\nrun do\nx = TYPEOF\nend",
     "a typeof a top-level macro call expands to" => "macro make\nx = TYPEOF\nend\nmake",
   }.each do |place, code|
@@ -1850,6 +1849,16 @@ describe "case book: placement" do
     case_outcomes("x = typeof(1)\nclass Crate(T)\nend\ny = Crate(typeof(1)).new").should eq(["compiles"] * 3)
     case_outcomes("x = typeof(begin\n@[NoSuchAnnotation]\ny = 1\n1\nend)", "undefined constant NoSuchAnnotation").should eq(["undefined constant NoSuchAnnotation"] * 3)
     case_outcomes("x = typeof(begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend)").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "leaves a macro's arguments and parameter defaults alone until the macro pastes them: they are data, not code" do
+    case_outcomes("macro ignore(x)\nend\nignore(begin\n@[Bounds(x: 1..2)]\n1\nend)").should eq(["compiles"] * 3)
+    case_outcomes("macro make(x = begin\n@[Bounds(x: 1..2)]\n1\nend)\nend\nmake").should eq(["compiles"] * 3)
+    case_outcomes("macro paste(x)\n{{ x }}\nend\npaste(begin\n@[Bounds(x: 1..2)]\ny = 1\nend)").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "has no typeof to read where the grammar takes only a type's name: a rescued type" do
+    expect_raises(Crystal::SyntaxException, "expecting any of these tokens: CONST, ::") { parse("begin\n1\nrescue ex : typeof(1)\n2\nend") }
   end
 
   it "PL17: a {{ }} expression inside a top-level typeof writes @[Bounds] only where the main pass types it: the same limit" do
@@ -1900,7 +1909,7 @@ describe "case book: placement" do
 
   it "PL18: the whole message says why and what to write" do
     error = expect_raises(Crystal::TypeException) { top_level_semantic(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend)) }
-    error.message.should eq("an annotation in macro text inside a method, fun or constant must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression")
+    error.message.should eq("an annotation in macro text inside a method, fun, constant or typeof must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression")
     {error.line_number, error.column_number}.should eq({3, 1})
   end
 
@@ -1911,7 +1920,7 @@ describe "case book: placement" do
     case_outcomes(%(class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend\nLIMIT = begin\nHolder.tag Deprecated\n1\nend), CASE_COMPUTED).should eq([CASE_COMPUTED] * 3)
     error = expect_raises(Crystal::TypeException) { top_level_semantic(code) }
     error.message.to_s.should contain("Write the annotation's name in place of the macro expression. Macro 'tag' builds an annotation's name at ")
-    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun or constant")
+    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun, constant or typeof")
     error.line_number.should eq(6)
   end
 

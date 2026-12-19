@@ -1,7 +1,7 @@
 module Crystal
   # Code the top-level pass passes by without reading inside: a method or
-  # fun with its parameters and body, or a constant's value. *scope* is the
-  # type the names written inside are looked up from.
+  # fun with its parameters and body, a constant's value, or a `typeof`.
+  # *scope* is the type the names written inside are looked up from.
   record UnreadBody, node : ASTNode, scope : Type
 
   class Program
@@ -60,9 +60,9 @@ module Crystal
   end
 
   # Checks the annotations written where the top-level pass does not read:
-  # inside the methods, funs and constant values it passed by. It runs once
-  # every declaration is known, so each name is looked up as the compiler
-  # looks up any type name.
+  # inside the methods, funs, constant values and `typeof`s it passed by. It
+  # runs once every declaration is known, so each name is looked up as the
+  # compiler looks up any type name.
   #
   # Inside those places an annotation has no declaration to apply to, so its
   # name must exist and `@[Bounds]` is refused. Macro text there is not code
@@ -72,8 +72,8 @@ module Crystal
   # because it cannot be read. The text of a macro the body calls by name
   # counts as the body's text, under both rules.
   class CheckAnnotationsInsideBodies < Visitor
-    COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun or constant must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
-    PUT_BY_A_CALL       = "and this call puts it inside a method, fun or constant"
+    COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun, constant or typeof must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
+    PUT_BY_A_CALL       = "and this call puts it inside a method, fun, constant or typeof"
 
     @scope : Type
     @list_of_macros : Array(Macro)

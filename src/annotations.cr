@@ -98,18 +98,18 @@ end
 # parameter, or the end of a body or file) it is an error. The name is
 # looked up as any type name is, so an alias of `Bounds` is refused in the
 # same places and your own annotation named `Bounds` inside a namespace is
-# yours. Inside a method, a fun or a constant's value it is an error
-# wherever the text writes it, called or not: in the body, in the text of a
-# macro block there, expanded or not, and in the text of a macro the body
-# calls by name. A string or a comment that mentions `@[Bounds(` is text. An
-# annotation in that macro text whose name a macro expression builds is an
-# error; write the name out. What only expansion produces (the output of a
-# `{{ }}` expression, of a macro call written inside macro text, or of a
-# macro another macro calls) is refused where the compiler expands it: in a
-# method that is called or a constant that is read. `@[Bounds]` belongs to
-# the def it is written on: a redefinition or an override without its own
-# `@[Bounds]` has no bound, and documentation inherited with `:inherit:`
-# does not carry it.
+# yours. Inside a method, a fun, a constant's value or a `typeof` it is an
+# error wherever the text writes it, called or not: in the body, in the text
+# of a macro block there, expanded or not, and in the text of a macro the
+# body calls by name. A string or a comment that mentions `@[Bounds(` is
+# text. An annotation in that macro text whose name a macro expression
+# builds is an error; write the name out. What only expansion produces (the
+# output of a `{{ }}` expression, of a macro call written inside macro text,
+# or of a macro another macro calls) is refused where the compiler expands
+# it: in a method that is called, a constant that is read, or a `typeof` in
+# top-level code. `@[Bounds]` belongs to the def it is written on: a
+# redefinition or an override without its own `@[Bounds]` has no bound, and
+# documentation inherited with `:inherit:` does not carry it.
 #
 # Each named argument refers to an ordinary parameter, by its internal name,
 # or to the result (`returns`). Splat (`*args`), double splat and block

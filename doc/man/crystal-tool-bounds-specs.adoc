@@ -57,8 +57,9 @@ as any type name is, once every declaration is known, so an alias of
 `Bounds` is refused in the same places and your own annotation named
 `Bounds` inside a namespace is yours wherever you write it.
 
-Inside a method, a fun or a constant's value the rule covers everything the
-text writes, whether or not anything calls the method or reads the constant:
+Inside a method, a fun, a constant's value or a `typeof(...)` the rule covers
+everything the text writes, whether or not anything calls the method, reads
+the constant or uses the type:
 the body itself, a body a later redefinition replaces, a block, the text of
 a `{% begin %}`, `{% if %}` or `{% for %}` block, and the text of a macro the
 body calls by name. Macro text is read as the compiler reads code: the
@@ -74,10 +75,10 @@ comments around `::`, and a string or a comment that only mentions
   macro: what a `{{ }}` expression computes
   (`{{ "@[Bounds(x: 1..2)]".id }}`), what a macro call written inside macro
   text writes, and what a macro writes that another macro calls. `crystal
-  build`, `crystal spec` and this tool refuse it in a method that is called
-  or a constant that is read; `crystal docs`, which types no method body and
-  no constant's value, a method nothing calls and a constant nothing reads
-  do not see it.
+  build`, `crystal spec` and this tool refuse it where that code is typed: in
+  a method that is called, a constant that is read, or a `typeof` in
+  top-level code; `crystal docs`, which types none of these, a method nothing
+  calls and a constant nothing reads do not see it.
 
 A regular expression written with slashes in macro text inside a body is
 read as code, so `/@[Bounds]/` there is refused; write `%r(@[Bounds])`.

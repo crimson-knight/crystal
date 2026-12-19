@@ -1162,7 +1162,6 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       @vars[name] = MetaVar.new(name)
     end
 
-    node.types.try &.each &.accept self
     node.body.accept self
 
     false
