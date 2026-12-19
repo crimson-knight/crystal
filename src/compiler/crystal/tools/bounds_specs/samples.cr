@@ -59,22 +59,30 @@ module Crystal::BoundsSpecs
       "(#{check}).should be_true"
     end
 
-    # Chooses a scalar fixture, or nil for a type that accepts it (a
-    # nullable union, Nil, Object, Value). Raises Error when the caller must
-    # supply a domain-specific value.
+    # Chooses a scalar fixture or nil for a required nullable union.
+    # Raises Error when the caller must supply a domain-specific value.
     def self.default(type : Type) : String
-      return "nil" if type.nilable?
+      return "nil" if type.is_a?(UnionType) && type.nilable?
       case type
-      when type.program.string then %("x")
-      when type.program.bool   then "false"
-      when type.program.char   then "'x'"
-      when type.program.symbol then ":x"
-      when type.program.int    then "0"
+      when type.program.nil_type then "nil"
+      when type.program.string   then %("x")
+      when type.program.bool     then "false"
+      when type.program.char     then "'x'"
+      when type.program.symbol   then ":x"
+      when type.program.int      then "0"
       when IntegerType, FloatType
         "#{type}.new(0)"
       else
         raise Error.new("provide a scalar fixture for #{type}")
       end
+    end
+
+    # Chooses the fixture for a required parameter that has no bound: nil
+    # when its type accepts nil (Object, Value, a nullable union), otherwise
+    # the scalar `default`. Element and bounded fixtures use `default`.
+    def self.unbounded_default(type : Type) : String
+      return "nil" if type.nilable?
+      default(type)
     end
 
     private def example(value : BoundsAnnotation::Edge) : String

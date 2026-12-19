@@ -192,17 +192,31 @@ describe Crystal::BoundsSpecs::Samples do
       end
     end
 
+    context "just past the boundary" do
+      it "refuses Object and Value as an element or bounded fixture" do
+        program = Program.new
+        expect_raises(Crystal::BoundsSpecs::Error, "provide a scalar fixture for Object") { Crystal::BoundsSpecs::Samples.default(program.object) }
+        expect_raises(Crystal::BoundsSpecs::Error, "provide a scalar fixture for Value") { Crystal::BoundsSpecs::Samples.default(program.value) }
+      end
+    end
+  end
+
+  describe ".unbounded_default" do
+    it "uses the scalar fixture for a type that does not accept nil" do
+      Crystal::BoundsSpecs::Samples.unbounded_default(Program.new.int8).should eq("Int8.new(0)")
+    end
+
     context "at the boundary" do
       it "holds Object and Value at nil, which they accept" do
         program = Program.new
-        Crystal::BoundsSpecs::Samples.default(program.object).should eq("nil")
-        Crystal::BoundsSpecs::Samples.default(program.value).should eq("nil")
+        Crystal::BoundsSpecs::Samples.unbounded_default(program.object).should eq("nil")
+        Crystal::BoundsSpecs::Samples.unbounded_default(program.value).should eq("nil")
       end
     end
 
     context "just past the boundary" do
       it "refuses a reference type that does not accept nil" do
-        expect_raises(Crystal::BoundsSpecs::Error, "fixture") { Crystal::BoundsSpecs::Samples.default(Program.new.reference) }
+        expect_raises(Crystal::BoundsSpecs::Error, "fixture") { Crystal::BoundsSpecs::Samples.unbounded_default(Program.new.reference) }
       end
     end
   end

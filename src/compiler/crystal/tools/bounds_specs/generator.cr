@@ -68,7 +68,7 @@ module Crystal::BoundsSpecs
         elsif !arg.default_value
           restriction = arg.restriction || raise Error.new("missing fixture for '#{arg.name}'")
           type = method.owner.instance_type.lookup_type(restriction)
-          baseline[arg.name] = Samples.default(type.remove_alias.devirtualize)
+          baseline[arg.name] = Samples.unbounded_default(type.remove_alias.devirtualize)
         end
       end
 
