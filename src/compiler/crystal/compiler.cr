@@ -9,6 +9,7 @@ require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
 require "./codegen/link"
 require "./codegen/link_record"
+require "./codegen_wasm_gc/backend"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
 {% if flag?(:msvc) %}
@@ -879,17 +880,15 @@ module Crystal
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fp|
-            begin
-              info = File.info(fp.filename)
-              if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
-                any_changed = true
-                break
-              end
-            rescue IO::Error
-              # File no longer exists — treat as changed
+            file_info = File.info(fp.filename)
+            if file_info.modification_time.to_unix_ms != fp.mtime_epoch || file_info.size != fp.byte_size
               any_changed = true
               break
             end
+          rescue IO::Error
+            # File no longer exists — treat as changed
+            any_changed = true
+            break
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
@@ -951,9 +950,13 @@ module Crystal
           end
 
           unless @no_codegen
-            release_semantic_only_data(program, node)
-            units, output_dir = generate_compilation_units(program, node, source)
-            link_context = LinkContext.from(program)
+            if @codegen_target.wasm_gc?
+              WasmGC::Backend.build(program, node, output_filename)
+            else
+              release_semantic_only_data(program, node)
+              units, output_dir = generate_compilation_units(program, node, source)
+              link_context = LinkContext.from(program)
+            end
           end
         rescue ex
           persist.try &.finish(false)
@@ -1070,7 +1073,7 @@ module Crystal
       program.compiler = self
       program.filename = sources.first.filename
       program.codegen_target = codegen_target
-      program.target_machine = create_target_machine
+      program.target_machine = create_target_machine unless @codegen_target.wasm_gc?
       program.flags << "release" if release?
       program.flags << "debug" unless debug.none?
       program.flags << "static" if static?
@@ -1745,7 +1748,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -2981,42 +2983,40 @@ module Crystal
       all_contents = {} of String => String
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
+        content = File.read(filename)
+        all_contents[filename] = content
+        content_hash = Crystal::Digest::MD5.hexdigest(content)
 
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
 
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_sigs = extractor.build_signatures
 
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if sig = file_sigs[filename]?
+          all_signatures[filename] = sig
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue IO::Error | CodeError | InvalidByteSequenceError
+        # If a file can't be read/parsed, skip it.
+        # This is best-effort; the main compilation already succeeded.
       end
 
       {all_signatures, all_contents}
@@ -3027,25 +3027,23 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        begin
-          if !cold_build && pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info(filename)
-            content_hash = Crystal::Digest::MD5.hexdigest(content)
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: info.modification_time.to_unix_ms,
-              content_hash: content_hash,
-              byte_size: info.size,
-            )
-          elsif cold_build
-            fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename)
-          end
-        rescue IO::Error
-          # File may have been deleted between compilation and cache save
+        if !cold_build && pre_read && (content = pre_read[filename]?)
+          # Reuse content already read during signature extraction
+          file_info = File.info(filename)
+          content_hash = Crystal::Digest::MD5.hexdigest(content)
+          fingerprints[filename] = FileFingerprint.new(
+            filename: filename,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
+            content_hash: content_hash,
+            byte_size: file_info.size,
+          )
+        elsif cold_build
+          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
+        else
+          fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
+      rescue IO::Error
+        # File may have been deleted between compilation and cache save
       end
 
       # Capture allocation sizing hints from the current compilation

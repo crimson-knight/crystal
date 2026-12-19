@@ -13,6 +13,7 @@
 # checkouts), else to .wasm32-tools/ in this checkout.
 #
 # Usage: scripts/wasm32-tools.sh                   fetch what is missing
+#        scripts/wasm32-tools.sh --gc              fetch only the WasmGC validator
 #        eval "$(scripts/wasm32-tools.sh --env)"   export PATH and the library path
 set -euo pipefail
 
@@ -98,6 +99,9 @@ fetch() {
 mkdir -p "$tools"
 fetch binaryen-release "https://github.com/WebAssembly/binaryen/releases/download/version_126/$binaryen_asset" "$binaryen_sha256" -xzf
 ln -sfn "binaryen-release/binaryen-version_126" "$tools/binaryen"
+if [ "${1:-}" = "--gc" ]; then
+  exit 0
+fi
 fetch wasmtime-release "https://github.com/bytecodealliance/wasmtime/releases/download/v41.0.3/$wasmtime_asset" "$wasmtime_sha256" -xJf
 ln -sfn "wasmtime-release/${wasmtime_asset%.tar.xz}" "$tools/wasmtime"
 fetch wasm-libs "https://github.com/lbguilherme/wasm-libs/releases/download/0.0.3/wasm32-wasi-libs.tar.gz" "$wasm_libs_sha256" -xzf

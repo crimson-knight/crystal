@@ -736,8 +736,10 @@ class Crystal::Command
           compiler.module_segment_instructions = module_segment_instructions.to_i? || raise Error.new("Invalid number of instructions per module segment: #{module_segment_instructions}")
         end
         unless run
-          opts.on("--target TRIPLE", "Target triple") do |triple|
-            compiler.codegen_target = Codegen::Target.new(triple)
+          opts.on("--target TRIPLE", "Target triple or wasm32-gc") do |triple|
+            # The two-part GC spelling is a compiler target, outside LLVM's
+            # list of recognized operating systems.
+            compiler.codegen_target = Codegen::Target.new(triple == "wasm32-gc" ? "wasm32-unknown-gc" : triple)
           end
         end
         opts.on("--verbose", "Display executed commands") do
