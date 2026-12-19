@@ -130,7 +130,7 @@ module Crystal
     # the collector's divisor of 3, for 914 MiB of wasm memory instead of 857.
     def self.turn_off_collector_until(ceiling_bytes : UInt64) : Nil
       {% unless flag?(:gc_none) %}
-        return if collector_off? || GC.stats.heap_size >= ceiling_bytes
+        return if collector_off? || full_heap_bytes >= ceiling_bytes
 
         @@collector_off_ceiling_bytes = ceiling_bytes
         LibGC.set_on_heap_resize ->(heap_size : LibGC::Word) { GCTuning.heap_resized(heap_size.to_u64) }
@@ -189,6 +189,19 @@ module Crystal
     # `MemoryBudget`), if any.
     class_property ir_generation_divisor : UInt64?
 
+    # The heap size the collector passes to the heap resize callback, which
+    # `heap_resized` compares with the ceiling: every byte the heap holds,
+    # unmapped bytes included (`GC.stats.heap_size` leaves those out).
+    # :nodoc:
+    def self.full_heap_bytes : UInt64
+      {% if flag?(:gc_none) %}
+        0_u64
+      {% else %}
+        stats = GC.stats
+        stats.heap_size + stats.unmapped_bytes
+      {% end %}
+    end
+
     # The heap size from which the collector runs with `@@tight_divisor`
     # (0: never; see `#tighten_above`). A memory budget sets it; specs set it
     # directly.
@@ -210,9 +223,11 @@ module Crystal
       {% end %}
     end
 
-    # Called by the collector (with its lock held) when its heap grew: turns
-    # a collector that `turn_off_collector_until` turned off back on once the
-    # heap reaches the ceiling, and applies `tighten_above`.
+    # Called by the collector (with its lock held) when its heap grew, with
+    # the full heap size (`full_heap_bytes`): turns a collector that
+    # `turn_off_collector_until` turned off back on once the heap reaches
+    # the ceiling, and applies `tighten_above`. `tighten_above` also calls it
+    # directly, without the lock.
     # :nodoc:
     def self.heap_resized(heap_size : UInt64) : Nil
       {% unless flag?(:gc_none) %}
