@@ -416,14 +416,12 @@ describe Crystal::BoundsSpecs::Generator do
     specs = bounds_generator("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Nil)\nend").specs("./sample")
     specs.should contain(%|it "refuses the wrong type for x"|)
     specs.should contain(%|expect_bounds_diagnostic("select_value(x: :wrong.itself)"|)
-    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Int32 | Nil)\nend").specs("./sample")
-    specs.should contain(%|expect_bounds_diagnostic("select_value(x: Int8.new(1))"|)
   end
 
   it "says in the spec why a parameter has no wrong-type probe" do
     specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Object)\nend").specs("./sample")
     specs.should_not contain("refuses the wrong type for x")
-    specs.should contain("  # No wrong-type probe for x: Object accepts Bool, String, Char, Symbol and every integer and float type")
+    specs.should contain("  # No wrong-type probe for x: Object accepts Bool, String, Char and Symbol")
   end
 
   it "distinguishes marker fixtures from unsupported wire types" do

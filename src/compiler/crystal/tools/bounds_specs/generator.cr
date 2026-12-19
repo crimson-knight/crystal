@@ -98,7 +98,7 @@ module Crystal::BoundsSpecs
         if wrong = wrong_value(bound.value_type)
           write_probe(io, "the wrong type for #{arg.name}", invocation(method, baseline, arg, wrong))
         else
-          io.puts "  # No wrong-type probe for #{arg.name}: #{bound.value_type} accepts Bool, String, Char, Symbol and every integer and float type"
+          io.puts "  # No wrong-type probe for #{arg.name}: #{bound.value_type} accepts Bool, String, Char and Symbol"
         end
         unless bound.nullable?
           write_probe(io, "nil for #{arg.name}", invocation(method, baseline, arg, "nil"))
@@ -323,27 +323,14 @@ module Crystal::BoundsSpecs
     end
 
     # A value whose type the parameter does not accept, or nil when it
-    # accepts every candidate (Object). Past Bool, String and Char the
-    # values are calls, which the compiler never autocasts to a parameter's
-    # type the way it does a number or symbol literal.
+    # accepts every candidate (Object). The Symbol value is a call, which the
+    # compiler never autocasts to an enum the way it does a symbol literal.
     private def wrong_value(type : Type) : String?
       {
         {@program.bool, "false"},
         {@program.string, %("wrong")},
         {@program.char, "'w'"},
         {@program.symbol, ":wrong.itself"},
-        {@program.int8, "Int8.new(1)"},
-        {@program.int16, "Int16.new(1)"},
-        {@program.int32, "Int32.new(1)"},
-        {@program.int64, "Int64.new(1)"},
-        {@program.int128, "Int128.new(1)"},
-        {@program.uint8, "UInt8.new(1)"},
-        {@program.uint16, "UInt16.new(1)"},
-        {@program.uint32, "UInt32.new(1)"},
-        {@program.uint64, "UInt64.new(1)"},
-        {@program.uint128, "UInt128.new(1)"},
-        {@program.float32, "Float32.new(1)"},
-        {@program.float64, "Float64.new(1)"},
       }.each do |candidate, value|
         return value unless candidate.implements?(type)
       end
