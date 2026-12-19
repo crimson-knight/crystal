@@ -482,6 +482,14 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       printed.should be_nil
       result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
 
+      # Macro text that never expands is read as written, which only the
+      # check of the edited body can do: no pass ever sees that text as code.
+      project.write("main.cr", with_spare.sub("    2\n", "    {% if false %}\n    @[Bounds(x: 1..2)]\n    y = 2\n    {% end %}\n    2\n"))
+      result, printed, _ = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+
       project.write("main.cr", with_spare.sub("    2\n", "    3\n"))
       expect_build(project, "Hello world\n11\n0\n", reused: true)
     end

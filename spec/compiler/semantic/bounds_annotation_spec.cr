@@ -2510,6 +2510,8 @@ describe Crystal::CheckAnnotationsInsideBodies do
 
       it "reads macro text only: the condition of {% if %}, the list of {% for %} and a {{ }} expression are macro code" do
         check_body("", %(def read\n@[Deprecated]\ny = 1\n{% if "@[Bounds]" == "" %}\n1\n{% end %}\n{% for name in ["@[Bounds]"] %}\n2\n{% end %}\n{{ "@[Bounds]" }}\nend)).should be_nil
+        # A name inside a macro expression is macro code, not a call the body makes.
+        check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\n{{ limits }}\nend").should be_nil
       end
 
       it "reads only the methods the parser marked when no macro's text writes Bounds" do

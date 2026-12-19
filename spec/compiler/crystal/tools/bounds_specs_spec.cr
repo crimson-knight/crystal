@@ -237,6 +237,11 @@ describe Crystal::BoundsSpecs::Samples do
         bound_samples("[0.0]", "Float64").refused.should eq([0.0.prev_float.to_s, 0.0.next_float.to_s, "Float64::NAN"])
       end
 
+      it "leaves out a listed float that is another listed float's neighbor" do
+        next_after_one = "1.0000000000000002220446049250313080847263336181640625"
+        bound_samples("[1.0, #{next_after_one}]", "Float64").refused.should eq([1.0.prev_float.to_s, 1.0.next_float.next_float.to_s, "Float64::NAN"])
+      end
+
       it "adds NaN to a float range, and the infinity past a limit that is the type's last value" do
         bound_samples("0.0..1.0", "Float64").refused.should eq([0.0.prev_float.to_s, 1.0.next_float.to_s, "Float64::NAN"])
         bound_samples("0.0..1.0", "Float32").refused.last.should eq("Float32::NAN")
