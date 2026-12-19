@@ -46,7 +46,7 @@ module Crystal
     # The macros whose text starts an annotation, and the last name of
     # every alias, as the top-level pass declares them: what
     # `CheckAnnotationsInsideBodies` needs to know which macro calls can put
-    # `@[Bounds]` inside a body.
+    # `@[Bounds]`, or an annotation whose name cannot be read, inside a body.
     getter list_of_macros_holding_annotations = [] of Macro
     getter names_of_aliases = Set(String).new
 
@@ -70,9 +70,10 @@ module Crystal
   # the text is read as written: an annotation start that names `@[Bounds]`
   # is refused, and one whose name a macro expression builds is refused
   # because it cannot be read. The text of a macro the body calls by name
-  # counts as the body's text.
+  # counts as the body's text, under both rules.
   class CheckAnnotationsInsideBodies < Visitor
     COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun or constant must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
+    PUT_BY_A_CALL       = "and this call puts it inside a method, fun or constant"
 
     @scope : Type
     @list_of_macros : Array(Macro)
@@ -80,13 +81,17 @@ module Crystal
 
     # *list_of_macros* holds every macro whose text starts an annotation,
     # and *names_of_aliases* the last name of every alias: an annotation
-    # start can name `@[Bounds]` only as `Bounds` or through an alias.
+    # start can name `@[Bounds]` only as `Bounds`, through an alias, or by
+    # a name a macro expression builds.
     def initialize(@program : Program, @list_of_bodies : Array(UnreadBody), list_of_macros : Array(Macro), names_of_aliases : Set(String))
       @scope = @program
       @list_of_macros = list_of_macros.select do |a_macro|
         HeadFinder.new.heads_of(a_macro).any? do |head|
-          name = head.path.try &.names.last
-          name == "Bounds" || (name && names_of_aliases.includes?(name))
+          path = head.path
+          next true if path.nil?
+
+          name = path.names.last
+          name == "Bounds" || names_of_aliases.includes?(name)
         end
       end
       @names_of_macros = @list_of_macros.map(&.name).to_set
@@ -155,17 +160,20 @@ module Crystal
       true
     end
 
-    # Refuses a call to a macro whose text writes `@[Bounds]`: the call
-    # puts that text inside this body.
+    # Refuses a call to a macro whose text writes `@[Bounds]`, or an
+    # annotation whose name a macro expression builds: the call puts that
+    # text inside this body.
     private def check_macro_call(node : Call) : Nil
       a_macro = macro_called_by(node)
       return unless a_macro && @list_of_macros.any?(&.same?(a_macro))
 
       HeadFinder.new.heads_of(a_macro).each do |head|
         path = head.path
-        next unless path && @program.names_bounds_annotation?(path, @scope)
-
-        node.raise "#{Program::BOUNDS_PLACEMENT_ERROR}. Macro '#{a_macro.name}' writes @[Bounds] at #{head.location}, and this call puts it inside a method, fun or constant"
+        if path.nil?
+          node.raise "#{COMPUTED_NAME_ERROR}. Macro '#{a_macro.name}' builds an annotation's name at #{head.location}, #{PUT_BY_A_CALL}"
+        elsif @program.names_bounds_annotation?(path, @scope)
+          node.raise "#{Program::BOUNDS_PLACEMENT_ERROR}. Macro '#{a_macro.name}' writes @[Bounds] at #{head.location}, #{PUT_BY_A_CALL}"
+        end
       end
     end
 

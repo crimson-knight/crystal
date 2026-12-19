@@ -1835,6 +1835,23 @@ describe "case book: placement" do
     {error.line_number, error.column_number}.should eq({3, 1})
   end
 
+  it "PL18: a macro the body calls by name whose text builds an annotation's name is refused at the call, called or not" do
+    code = %(macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\ndef read\ntag Bounds\n1\nend)
+    case_outcomes(code, CASE_COMPUTED).should eq([CASE_COMPUTED] * 3)
+    case_outcomes("#{code}\nread", CASE_COMPUTED).should eq([CASE_COMPUTED] * 3)
+    case_outcomes(%(class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend\nLIMIT = begin\nHolder.tag Deprecated\n1\nend), CASE_COMPUTED).should eq([CASE_COMPUTED] * 3)
+    error = expect_raises(Crystal::TypeException) { top_level_semantic(code) }
+    error.message.to_s.should contain("Write the annotation's name in place of the macro expression. Macro 'tag' builds an annotation's name at ")
+    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun or constant")
+    error.line_number.should eq(6)
+  end
+
+  it "PL18: the same macro called outside a body, a same-named method call and a called macro with its name written out all compile" do
+    case_outcomes(%(macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\ntag Deprecated\ndef read\n1\nend\nread)).should eq(["compiles"] * 3)
+    case_outcomes(%(macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nclass Holder\ndef self.tag(name)\n1\nend\nend\ndef read\nHolder.tag(1)\nend\nread)).should eq(["compiles"] * 3)
+    case_outcomes(%(macro tag\n@[Deprecated]\ny = 1\nend\ndef read\ntag\n1\nend\nread)).should eq(["compiles"] * 3)
+  end
+
   it "PL18: a computed annotation name stays legal in macro text outside a body, and in a comment inside one" do
     case_outcomes(%(macro make(name)\n@[{{ name.id }}]\ndef read\nend\nend\nmake Deprecated)).should eq(["compiles"] * 3)
     case_outcomes(%(def read\n{% begin %}\n# @[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend\nread)).should eq(["compiles"] * 3)
@@ -2408,6 +2425,8 @@ describe Crystal::CheckAnnotationsInsideBodies do
     context "at the boundary" do
       it "accepts a call to a macro whose text writes another annotation, and a method call of a Bounds-writing macro's name" do
         check_body("annotation Mark\nend\nmacro limits\n@[Mark]\ny = 1\nend", "def read\nlimits\nend").should be_nil
+        check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nmacro limits\n@[Deprecated]\ny = 1\nend", "def read\nlimits\nend").should be_nil
+        check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nclass Holder\ndef self.tag(name)\n1\nend\nend", "def read\nHolder.tag(1)\nend").should be_nil
         check_body("macro limits\n@[Bounds(x: 1..2)]\ndef made(x : Int32)\nend\nend\nclass Holder\ndef self.limits\n1\nend\nend", "def read\nHolder.limits\nend").should be_nil
       end
 
@@ -2442,6 +2461,12 @@ describe Crystal::CheckAnnotationsInsideBodies do
 
       it "refuses an annotation name a macro expression builds" do
         expect_raises(Crystal::TypeException, "must have its name written out") { check_body("", %(def read\n{% begin %}\n@[{{ "Bounds".id }}]\ny = 1\n{% end %}\nend)) }
+      end
+
+      it "refuses a call to a macro whose text builds an annotation's name, found from the body's own type" do
+        expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend", "def read\ntag Deprecated\nend") }
+        expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend", "def read\ntag Deprecated\nend", scope_name: "Holder") }
+        expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend", "def read\n[1].each do |i|\nHolder.tag Deprecated\nend\nend") }
       end
     end
   end
