@@ -111,3 +111,5 @@ Apache License 2.0 ([LICENSE](LICENSE), [NOTICE.md](NOTICE.md)). crystal-alpha i
   <source media="(prefers-color-scheme: dark)" srcset="doc/brand/wordmark-dark.png">
   <img src="doc/brand/wordmark-light.png" alt="AgentC Consulting" width="220">
 </picture></a></p>
+
+<!-- Demonstration for #501: a change with no macOS-specific path. -->
