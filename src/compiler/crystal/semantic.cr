@@ -46,7 +46,9 @@ class Crystal::Program
       drop_lazy_def_bodies
       visit_main(node, process_finished_hooks: true, cleanup: cleanup, visitor: main_visitor)
     end
-    MemoryCensus.report(self, result, "Semantic (main)") if MemoryCensus.enabled?
+    {% unless flag?(:gc_none) %} # study W2 prototype: the census reads the collector
+      MemoryCensus.report(self, result, "Semantic (main)") if MemoryCensus.enabled?
+    {% end %}
     report_lazy_def_bodies
     GenericTypeOnce.check_assumptions(self)
     GenericTypeOnce::Probe.report(self)
@@ -55,7 +57,9 @@ class Crystal::Program
       cleanup_types
       cleanup_files
     end
-    MemoryCensus.report_owner_shapes(self, result) if MemoryCensus.enabled?
+    {% unless flag?(:gc_none) %} # study W2 prototype: the census reads the collector
+      MemoryCensus.report_owner_shapes(self, result) if MemoryCensus.enabled?
+    {% end %}
 
     @progress_tracker.stage("Semantic (recursive struct check)") do
       RecursiveStructChecker.new(self).run

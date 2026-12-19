@@ -7,6 +7,11 @@ module Crystal
   module FrontendMemoryLimit
     EXIT_STATUS = 3
 
+    {% if flag?(:gc_none) %}
+      # Study W2 prototype: a build with no collector has no heap to cap.
+      def self.apply(bytes : UInt64) : Nil
+      end
+    {% else %}
     lib LibGCLimit
       fun set_oom_fn = GC_set_oom_fn(handler : LibC::SizeT -> Void*)
     end
@@ -21,5 +26,6 @@ module Crystal
         Pointer(Void).null
       end)
     end
+    {% end %}
   end
 end

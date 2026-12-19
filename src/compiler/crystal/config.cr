@@ -133,22 +133,26 @@ module Crystal
     end
 
     def self.linux_runtime_libc
-      ldd_version = String.build do |io|
-        Process.run("ldd", {"--version"}, output: io, error: io)
-      rescue
-        # In case of an error (eg. `ldd` not available), we assume it's gnu.
-        return "gnu"
-      end
+      {% if flag?(:wasm32) %}
+        "gnu" # WASI has no subprocesses to ask (the guard of fork PR 428)
+      {% else %}
+        ldd_version = String.build do |io|
+          Process.run("ldd", {"--version"}, output: io, error: io)
+        rescue
+          # In case of an error (eg. `ldd` not available), we assume it's gnu.
+          return "gnu"
+        end
 
-      # Generally, `ldd --version` should print `musl`.
-      # But there is a bug in alpine 3.10 which breaks `ldd --version`.
-      # But detection still works with `-musl`, and it doesn't do harm in other
-      # cases.
-      if ldd_version.starts_with?("musl") || ldd_version.includes?("-musl")
-        "musl"
-      else
-        "gnu"
-      end
+        # Generally, `ldd --version` should print `musl`.
+        # But there is a bug in alpine 3.10 which breaks `ldd --version`.
+        # But detection still works with `-musl`, and it doesn't do harm in other
+        # cases.
+        if ldd_version.starts_with?("musl") || ldd_version.includes?("-musl")
+          "musl"
+        else
+          "gnu"
+        end
+      {% end %}
     end
 
     def self.library_path

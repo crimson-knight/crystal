@@ -59,6 +59,7 @@ require "./crystal/frontend/type_layout"
 require "./crystal/frontend/patches"
 require "./crystal/frontend/target_profile"
 require "./crystal/frontend/memory_limit"
+require "./crystal/frontend/gc_probe" # study W2 prototype; empty unless built with -Dfrontend_gc_probe
 
 Log.setup_from_env(default_level: :warn, default_sources: "crystal.*")
 
@@ -118,6 +119,9 @@ module Crystal
     end
 
     def self.run(args = ARGV) : Nil
+      {% if flag?(:frontend_gc_probe) %}
+        FrontendGCProbe.setup
+      {% end %}
       target = nil
       prelude = "prelude"
       error_format = "text"
