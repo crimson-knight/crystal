@@ -475,20 +475,24 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n", reused: false)
 
       # A fresh build checks the annotations inside every body, called or
-      # not; the kept program gives an edited body the same check.
+      # not; the kept program gives an edited body the same check, and that
+      # check's refusal is what sends this build to a fresh type check.
       project.write("main.cr", with_spare.sub("    2\n", "    @[Bounds(x: 1..2)]\n    y = 2\n    y\n"))
-      result, printed, _ = project.build
+      result, printed, report = project.build
       result.status.success?.should be_false
       printed.should be_nil
       result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+      report["reused"].as_bool.should be_false
+      report["reason"].as_s.should contain("@[Bounds] applies to methods")
 
-      # Macro text that never expands is read as written, which only the
-      # check of the edited body can do: no pass ever sees that text as code.
+      # A body with macro code is never re-typed alone, so the fresh type
+      # check reads its macro text as written.
       project.write("main.cr", with_spare.sub("    2\n", "    {% if false %}\n    @[Bounds(x: 1..2)]\n    y = 2\n    {% end %}\n    2\n"))
-      result, printed, _ = project.build
+      result, printed, report = project.build
       result.status.success?.should be_false
       printed.should be_nil
       result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+      report["reason"].as_s.should contain("has macro code in its body")
 
       project.write("main.cr", with_spare.sub("    2\n", "    3\n"))
       expect_build(project, "Hello world\n11\n0\n", reused: true)
