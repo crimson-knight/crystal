@@ -49,9 +49,10 @@ and this tool alike. Inside a method or fun the parser refuses it wherever the
 body's own text writes it: in the body, in a body a later redefinition
 replaces, in a block, and in the text of a `{% begin %}`, `{% if %}` or
 `{% for %}` block there, whether or not the macro ever expands. That macro
-text is matched as written, in every spelling the parser accepts (`@[:: Bounds(`,
-a comment or a line break after `::`), so a string literal inside such a block
-that contains `@[Bounds(` is refused too. An annotation that a macro call or a
+text is matched as written, with spaces, line breaks and continued lines
+around `::` (`@[:: Bounds(`), so a string literal inside such a block that
+contains `@[Bounds(` is refused too. A comment inside the annotation's
+spelling there is not matched yet. An annotation that a macro call or a
 `{{ }}` expression produces in a body is refused only when `crystal build`
 types that body. The annotation belongs to the def it is written on: a
 redefinition or a subclass override without its own `@[Bounds]` has no bound,
@@ -147,9 +148,8 @@ the OpenAPI output leaves both out.
 Wrong types,
 forbidden nil and missing required arguments are checked by compiling
 temporary files alongside the generated spec. The wrong-type value is the
-first of `false`, a String, a Char, a Symbol and each integer and float type
-that the parameter refuses; a parameter that accepts them all gets a comment
-in the spec saying so. A defaulted argument can be
+first of `false`, a String, a Char and a Symbol that the parameter refuses;
+a parameter that accepts all four gets a comment in the spec saying so. A defaulted argument can be
 omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
 which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
 `PATH`, so set the variable before running a built spec binary directly.
