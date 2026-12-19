@@ -1088,9 +1088,16 @@ describe "case book: visibility" do
     end
   end
 
-  it "H03: the same shapes with public types are written" do
+  it "H03: with public types the walk finds nothing private, and the tool refuses for the compiler's reason: no call can pass a typeof restriction" do
     code = "class Alpha\nend\nclass Zed\nend\ndef made\nflag = uninitialized Bool\nflag ? Alpha.new : Zed.new\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : typeof(made) = made)\nend"
     bounds_generator_in(code, "case.cr").specs("./case").should contain("pick(x: 1)")
+    # The compiler takes a typeof restriction in a declaration and refuses
+    # it in every call, so the check of the written calls stops the write.
+    generator = bounds_generator_with_prelude(code)
+    generator.specs("./sample").should contain("pick(x: 1)")
+    expect_raises(Crystal::BoundsSpecs::Error, "cannot write a spec that passes: the generated call pick(x: 1) does not compile: can't use typeof in type restrictions") do
+      generator.check_written_calls
+    end
   end
 end
 

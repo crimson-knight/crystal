@@ -243,7 +243,10 @@ there is an "undefined constant" error.
   reason, and nothing is written. Every call the spec makes is then typed
   by the compiler in the same program: a spec that could not compile or
   pass is never written, and the refusal quotes the call and the compiler's
-  message. While one
+  message. A method no call can reach is refused this way, for example one
+  with a length bound on `Array(Int)`, or one with a parameter restricted by
+  `typeof(...)`, which the compiler takes in a declaration and refuses in
+  every call. While one
   parameter varies, a required parameter whose type accepts nil (a nullable
   union, `Object`, `Value`) is held at nil, with or without a bound, and a parameter whose only rule is `:nilable` needs no
   other fixture. Constrained fields use a single scalar type or an Array,
