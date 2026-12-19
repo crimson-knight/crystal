@@ -25,6 +25,20 @@ and speaks TLS on Beryl, in `HTTP::Client`, `HTTP::WebSocket` and
 `HTTP::Server#bind_tls` alike. TLS is 1.3 only; a peer that speaks only
 TLS 1.2 needs to upgrade.
 
+## Beryl 0.2.13 in the fork
+
+The fork vendors Beryl 0.2.13. A wiped key raises
+`Crystal::Beryl::Crypto::KeyWiped` when used. AES-GCM with a 4-byte tag
+takes at most 1,024 bytes of message and associated data and allows 2,048
+decryptions per cipher; with an 8-byte tag the limits are 32,768 bytes and
+2^32 decryptions (NIST SP 800-38D Appendix C). Past a limit it raises
+`MessageTooLong` or `InvocationLimitReached`. A TLS server refuses a
+ClientHello carrying `oid_filters` with `illegal_parameter`.
+`TLS::Limits.new` refuses a handshake timeout that is not positive, and the
+Compatibility AES-CBC/CTR size helpers return `UInt32`. The
+[Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18)
+list every change.
+
 ## Beryl 0.2.12 in the fork
 
 The default TLS group list ends with `secp384r1`. The client sends its

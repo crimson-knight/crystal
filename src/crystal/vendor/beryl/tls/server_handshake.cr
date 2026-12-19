@@ -361,6 +361,9 @@ module Crystal::Beryl::TLS
       end
       list_of_extensions = client_hello.list_of_extensions
       list_of_extensions.each_with_index do |extension, index|
+        if extension.type_value == ExtensionType::OidFilters.value
+          raise Error.new("oid_filters is not allowed in a ClientHello", AlertDescription::IllegalParameter)
+        end
         if extension.type_value == ExtensionType::PreSharedKey.value && index != list_of_extensions.size - 1
           raise Error.new("pre_shared_key is not the last extension", AlertDescription::IllegalParameter)
         end

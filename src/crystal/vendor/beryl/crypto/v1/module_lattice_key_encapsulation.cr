@@ -262,8 +262,14 @@ module Crystal::Beryl::Crypto::V1
         # d ‖ z, kept when the key came from its seeds.
         @seed = StaticArray(UInt8, 64).new(0_u8)
         @has_seed = false
+        @is_wiped = false
 
         getter encapsulation_key : EncapsulationKey
+
+        # True once this decapsulation key has been wiped with `wipe`.
+        def wiped? : Bool
+          @is_wiped
+        end
 
         # Returns a new key from 32-byte seeds d and z drawn from
         # `Random::Secure` (ML-KEM.KeyGen, FIPS 203 Algorithm 19).
@@ -406,11 +412,28 @@ module Crystal::Beryl::Crypto::V1
 
         # Returns a copy of the 64-byte seed d ‖ z, the form FIPS 203 §7.1
         # recommends storing (`from_seed` reads it back), or `nil` for a key read
-        # from its expanded form, which does not hold d.
+        # from its expanded form (which does not hold d) or after `wipe`.
+        # Callers owning the returned buffer should wipe it with
+        # `Crystal::Beryl::Crypto::SecretWiping.wipe`, or use the block form `#seed(&)`
+        # which wipes the copy automatically in `ensure`.
         def seed : Bytes?
           return nil unless @has_seed
 
           @seed.to_slice.dup
+        end
+
+        # Yields a copy of the 64-byte seed d ‖ z and wipes that copy in
+        # `ensure` before returning. Returns `nil` without yielding when the
+        # key has no seed (read from its expanded form or wiped).
+        def seed(& : Bytes -> T) : T? forall T
+          copy = seed
+          return nil unless copy
+
+          begin
+            yield copy
+          ensure
+            SecretWiping.wipe(copy)
+          end
         end
 
         protected def remember_seed(d : Bytes, z : Bytes) : Nil
@@ -425,6 +448,7 @@ module Crystal::Beryl::Crypto::V1
         # chosen in constant time. Raises `CiphertextSizeMismatch` only when
         # *ciphertext* is not `CIPHERTEXT_SIZE` bytes.
         def decapsulate(ciphertext : Bytes) : Bytes
+          refuse_if_wiped
           unless ciphertext.size == CIPHERTEXT_SIZE
             raise CiphertextSizeMismatch.new("an #{PARAMETER_SET_NAME} ciphertext is #{CIPHERTEXT_SIZE} bytes, not #{ciphertext.size}")
           end
@@ -483,15 +507,21 @@ module Crystal::Beryl::Crypto::V1
           ::Crystal::Beryl::Crypto::V1::ModuleLatticeKeyEncapsulation.wipe_coefficients(polynomial_w.to_unsafe, coefficient_count)
         end
 
-        # Overwrites ŝ, z and the seed with zeros, through calls the optimizer keeps,
-        # so the key holds no secret afterward and `#seed` returns nil. A wiped key
-        # still runs, on zero values anyone can compute, so callers drop it after
-        # wiping it. The encapsulation key, which is public, is kept.
+        # Overwrites ŝ, z and the seed with zeros, through calls the optimizer
+        # keeps, so the key holds no secret afterward and `#seed` returns nil.
+        # A wiped key cannot decapsulate (`decapsulate` raises `KeyWiped`), and
+        # `to_slice` returns zeros for the secret parts. The encapsulation key,
+        # which is public, is kept.
         def wipe : Nil
+          @is_wiped = true
           ::Crystal::Beryl::Crypto::V1::ModuleLatticeKeyEncapsulation.wipe_coefficients(@secret_vector.to_unsafe, VECTOR_COEFFICIENT_COUNT)
           SecretWiping.wipe(@implicit_rejection_seed.to_slice)
           SecretWiping.wipe(@seed.to_slice)
           @has_seed = false
+        end
+
+        private def refuse_if_wiped : Nil
+          raise KeyWiped.new("this #{PARAMETER_SET_NAME} decapsulation key was wiped") if @is_wiped
         end
 
         def finalize
