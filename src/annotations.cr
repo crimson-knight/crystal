@@ -95,23 +95,33 @@ end
 #
 # Write `@[Bounds]` directly above a `def`; anywhere else (a type, a
 # constant or its value, a variable, an `include`, an enum member, a
-# parameter, or the end of a body or file) it is an error. Inside a method
-# or fun it is an error wherever the body's own text writes it, including
-# the text of a macro block there, expanded or not; one that a macro call
-# produces there is refused when the body is typed. It belongs to the def
-# it is written on: a redefinition or an override without its own
-# `@[Bounds]` has no bound, and documentation inherited with `:inherit:`
-# does not carry it.
+# parameter, or the end of a body or file) it is an error. The name is
+# looked up as any type name is, so an alias of `Bounds` is refused in the
+# same places and your own annotation named `Bounds` inside a namespace is
+# yours. Inside a method, a fun or a constant's value it is an error
+# wherever the text writes it, called or not: in the body, in the text of a
+# macro block there, expanded or not, and in the text of a macro the body
+# calls by name. A string or a comment that mentions `@[Bounds(` is text. An
+# annotation in that macro text whose name a macro expression builds is an
+# error; write the name out. What only expansion produces (the output of a
+# `{{ }}` expression, of a macro call written inside macro text, or of a
+# macro another macro calls) is refused where the compiler expands it: in a
+# method that is called. `@[Bounds]` belongs to the def it is written on: a
+# redefinition or an override without its own `@[Bounds]` has no bound, and
+# documentation inherited with `:inherit:` does not carry it.
 #
 # Each named argument refers to an ordinary parameter, by its internal name,
 # or to the result (`returns`). Splat (`*args`), double splat and block
 # parameters cannot be bounded. Each bounded parameter carries its own type
 # restriction, such as `def initialize(@value : Int32)`, even when an
-# instance variable declaration already names the type.
-# A range measures numeric values, characters in a String, or items in an
-# Array. An array literal lists allowed scalar values. Nil is allowed exactly
-# when the corresponding type allows it. Use `:nilable` or `:non_nil` to
-# check only nilability.
+# instance variable declaration already names the type. The type must be
+# concrete where it is written: a `forall` variable, a type parameter of the
+# enclosing generic type, `self` in a generic type and `typeof`, anywhere in
+# the restriction, are an error.
+# A range measures numeric values, characters in a String, items in an
+# Array, or bytes in `Bytes`. An array literal lists allowed scalar values.
+# Nil is allowed exactly when the corresponding type allows it. Use
+# `:nilable` or `:non_nil` to check only nilability.
 #
 # A float limit, written as a literal or as a named constant of any declared
 # type, is accepted when its value (the number a literal's text writes, or
@@ -134,7 +144,8 @@ end
 # end
 # ```
 #
-# A range end or a listed number may also name a constant. The compiler
+# A range end or a listed number may also name a constant, or the negation
+# of one (`-LIMIT..LIMIT`). The compiler
 # looks the constant up as the method body would (the method's namespace,
 # enclosing namespaces and ancestors, then the top level, private constants
 # included) and computes its value at compile time: number literals, other
@@ -177,13 +188,16 @@ end
 # renders it, and `%%` is a percent sign, so `%%{value}` is the literal text
 # `%{value}`. Any other `%` sequence is an error.
 #
-# A parameter's default must satisfy its bound. The compiler does not check
-# this yet; the generated spec's call that omits the parameter fails when the
-# method refuses its own default.
+# A parameter's default must satisfy its bound. A default written as a
+# literal, a constant or arithmetic on them is checked when the program
+# compiles (`def scaled(x : Int32 = 0)` under `x: 1..10` is an error); a
+# default computed only when the program runs is checked by the generated
+# spec's call that omits the parameter.
 #
 # `crystal tool bounds-specs` generates executable examples, which expect
-# that class (or a subclass) with that exact message at each refused value,
-# and OpenAPI 3.1 schemas.
+# that class (or a subclass) with that exact message at each refused value
+# (the neighbors of each range end and of each listed value, and NaN for a
+# float range), and OpenAPI 3.1 schemas.
 annotation Bounds
 end
 

@@ -14,17 +14,21 @@ module Crystal::BoundsSpecs
         values.map { |value| literal(value) }
       elsif (low = @bound.minimum) && (high = @bound.maximum)
         [example(low), example(high)].uniq
-      elsif @bound.element_type
+      elsif @bound.element_type || @bound.bytes?
         [example(0_i128)]
       else
         [Samples.default(@bound.value_type)]
       end
     end
 
-    # Samples only representable neighbors, or a nonmember of an enum.
+    # Samples the values a guard must refuse: the representable neighbors
+    # of a range, or of each listed value, that the rule leaves out. A float
+    # field adds the values a comparison alone lets through: the infinity
+    # past each end of its type, and NaN, which is neither below nor above
+    # any limit.
     def refused : Array(String)
       if values = @bound.list_of_values
-        return [nonmember(values)].compact
+        return nonmembers(values)
       end
       low = @bound.minimum
       high = @bound.maximum
@@ -34,10 +38,9 @@ module Crystal::BoundsSpecs
         outside << example(BoundsAnnotation.previous_integer(low)) if low > first
         outside << example(BoundsAnnotation.next_integer(high)) if high < last
       elsif low.is_a?(Float64) && high.is_a?(Float64)
-        before = @bound.previous_float(low)
-        after = @bound.next_float(high)
-        outside << literal(before) if before.finite?
-        outside << literal(after) if after.finite?
+        outside << literal(@bound.previous_float(low))
+        outside << literal(@bound.next_float(high))
+        outside << literal(Float64::NAN)
       end
       outside
     end
@@ -73,8 +76,16 @@ module Crystal::BoundsSpecs
       when IntegerType, FloatType
         "#{type}.new(0)"
       else
+        return "Bytes.new(0)" if Samples.bytes?(type)
         raise Error.new("provide a scalar fixture for #{type}")
       end
+    end
+
+    # Whether *type* is `Bytes` (`Slice(UInt8)`).
+    def self.bytes?(type : Type) : Bool
+      program = type.program
+      type.is_a?(GenericClassInstanceType) && type.generic_type == program.slice &&
+        type.type_vars.values.first.type == program.uint8
     end
 
     # Chooses the fixture for a required parameter that has no bound: nil
@@ -90,7 +101,9 @@ module Crystal::BoundsSpecs
       if value > MAX_LENGTH
         raise Error.new("generated length #{value} exceeds #{MAX_LENGTH} for '#{@bound.field}'")
       end
-      if element = @bound.element_type
+      if @bound.bytes?
+        "Bytes.new(#{value})"
+      elsif element = @bound.element_type
         "#{@bound.value_type}.new(#{value}, #{Samples.default(element)})"
       else
         %("é" * #{value})
@@ -100,6 +113,11 @@ module Crystal::BoundsSpecs
     private def literal(value : BoundsAnnotation::Scalar) : String
       return value.inspect if value.is_a?(String) || value.is_a?(Bool)
       type = @bound.value_type
+      # Infinity and NaN have no literal; the float types name them.
+      if value.is_a?(Float64) && !value.finite?
+        return "#{type}::NAN" if value.nan?
+        return value > 0 ? "#{type}::INFINITY" : "-#{type}::INFINITY"
+      end
       # The lexer checks the literal's width before a constructor can convert it.
       return "#{value}_i128" if type == type.program.int128
       return "#{value}_u128" if type == type.program.uint128
@@ -115,8 +133,11 @@ module Crystal::BoundsSpecs
       "#{type}.new(#{value})"
     end
 
-    # At most the size of the allowed set plus one distinct candidates.
-    private def nonmember(values : Array(BoundsAnnotation::Scalar)) : String?
+    # The values next to each listed one that the list leaves out, in
+    # order: a guard that checks one side only, or a range around the list,
+    # lets one of them through. A String list gets the shortest run of "x"
+    # it leaves out, and a Bool list the other value.
+    private def nonmembers(values : Array(BoundsAnnotation::Scalar)) : Array(String)
       allowed = values.to_set
       type = @bound.value_type
       if type == type.program.string
@@ -124,25 +145,29 @@ module Crystal::BoundsSpecs
         while allowed.includes?(candidate)
           candidate += "x"
         end
-        return candidate.inspect
+        [candidate.inspect]
       elsif type.bool_type?
-        return "true" unless allowed.includes?(true)
-        return "false" unless allowed.includes?(false)
+        [true, false].reject { |value| allowed.includes?(value) }.map(&.to_s)
       elsif @bound.integer?
-        number, last = @bound.integer_limits
-        while allowed.includes?(number)
-          return if number == last
-          number += 1
+        first, last = @bound.integer_limits
+        list_of_neighbors = [] of BoundsAnnotation::IntegerEdge
+        values.each do |value|
+          next unless value.is_a?(BoundsAnnotation::IntegerEdge)
+          list_of_neighbors << BoundsAnnotation.previous_integer(value) if value > first
+          list_of_neighbors << BoundsAnnotation.next_integer(value) if value < last
         end
-        return literal(number)
+        list_of_neighbors.reject { |neighbor| allowed.includes?(neighbor) }.uniq!.sort!.map { |neighbor| literal(neighbor) }
       else
-        value = 0.0
-        while allowed.includes?(value)
-          value = @bound.next_float(value)
+        list_of_neighbors = [] of Float64
+        values.each do |value|
+          next unless value.is_a?(Float64)
+          list_of_neighbors << @bound.previous_float(value) << @bound.next_float(value)
         end
-        return literal(value)
+        list_of_neighbors.reject! { |neighbor| allowed.includes?(neighbor) }
+        list_of_neighbors.uniq!.sort!
+        list_of_neighbors << Float64::NAN
+        list_of_neighbors.map { |neighbor| literal(neighbor) }
       end
-      nil
     end
   end
 end

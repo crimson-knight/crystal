@@ -33,6 +33,20 @@ module Crystal
     # Where in the source the current token starts.
     getter token_start_pos = 0
 
+    # Where `@[` opens an annotation in the code of the current macro literal
+    # token: *offset* counts bytes from the token's start, and the line and
+    # column are the ones a `Location` takes.
+    record MacroAnnotationStart, offset : Int32, line_number : Int32, column_number : Int32
+
+    # Every `@[` the current macro literal token holds as code. This lexer
+    # alone knows which characters of macro text are code: a `@[` inside a
+    # string, a character, a percent literal or a heredoc is not listed, and
+    # a comment lists none.
+    getter list_of_macro_annotation_starts = [] of MacroAnnotationStart
+
+    # Whether the current macro literal token is the text of a comment.
+    getter? macro_literal_is_a_comment = false
+
     # The location the lexer would give the next token, with the location a
     # `#<loc:push>` pragma saved: everything a lexer needs to continue from
     # a token start as if it had read the source up to there.
@@ -1683,6 +1697,8 @@ module Crystal
 
     def next_macro_token(macro_state, skip_whitespace)
       reset_token
+      @list_of_macro_annotation_starts.clear unless @list_of_macro_annotation_starts.empty?
+      @macro_literal_is_a_comment = false
 
       nest = macro_state.nest
       control_nest = macro_state.control_nest
@@ -1779,6 +1795,7 @@ module Crystal
 
       if comment || (!delimiter_state && current_char == '#')
         comment = true
+        @macro_literal_is_a_comment = true
         char = current_char
         char = next_char if current_char == '#'
         while true
@@ -1950,6 +1967,10 @@ module Crystal
             next
           end
         else
+          if char == '@' && !delimiter_state && peek_next_char == '['
+            @list_of_macro_annotation_starts << MacroAnnotationStart.new(current_pos - start, @line_number, @column_number)
+          end
+
           if delimiter_state
             case char
             when delimiter_state.end

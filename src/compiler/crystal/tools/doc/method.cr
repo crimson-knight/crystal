@@ -363,7 +363,7 @@ class Crystal::Doc::Method
             io << ".."
             append_limit(io, bound.maximum_name, maximum)
           end
-          io << (bound.element_type ? " items" : " characters") if bound.length?
+          io << ' ' << bound.length_unit if bound.length?
         elsif values = bound.list_of_values
           names = bound.list_of_value_names || [] of String?
           io << "one of "
@@ -381,11 +381,18 @@ class Crystal::Doc::Method
           io << " or nil"
         end
         if bound.declares_rejection?
-          io << "; raises " << (bound.exception_class || "ArgumentError") << ": " << bound.rejection_message.inspect
+          io << "; raises " << exception_path(bound) << ": " << bound.rejection_message.inspect
         end
       end
     end
     descriptions
+  end
+
+  # The exception class a bound's rule raises, by its full path, as the
+  # generated spec names it: the default is the top-level class whatever
+  # the method's namespace defines.
+  private def exception_path(bound : BoundsAnnotation) : String
+    "::#{bound.exception_class || "ArgumentError"}"
   end
 
   # Shows a named limit as `NAME (value)`, and a literal as itself.

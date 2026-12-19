@@ -319,26 +319,22 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   # Clears the annotations no declaration took. The top-level pass, which
-  # reads every declaration outside a method body, refuses `@[Bounds]`
-  # among them first; inside a body the parser refuses it.
+  # reads every declaration, looks them up first.
   def drop_annotations : Nil
     @annotations = nil
   end
 
-  # Refuses `@[Bounds]` among the annotations still waiting for a
-  # declaration once a file or a body ends.
+  # Looks up the annotations still waiting for a declaration once a file
+  # ends.
   def check_unclaimed_annotations : Nil
-    check_bounds_placement(@annotations)
+    check_annotations_without_declaration(@annotations)
   end
 
-  # Refuses `@[Bounds]` among *annotations*, which are about to be dropped
-  # or applied to something other than a method. Other annotations keep
-  # their existing handling, so an unknown one is not looked up here.
-  def check_bounds_placement(annotations : Array(Annotation)?) : Nil
+  # Looks up *annotations*, which no declaration takes: an unknown name is
+  # an error, and so is `@[Bounds]`, which applies to a method.
+  def check_annotations_without_declaration(annotations : Array(Annotation)?) : Nil
     annotations.try &.each do |ann|
-      if current_type.lookup_path(ann.path) == @program.bounds_annotation
-        ann.raise "@[Bounds] applies to methods. Name the parameters on the method annotation"
-      end
+      @program.check_annotation_without_declaration(ann, current_type)
     end
   end
 
@@ -580,7 +576,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     annotations.try &.each do |ann|
       annotation_type = lookup_annotation(ann)
       if !on_method && annotation_type == @program.bounds_annotation
-        ann.raise "@[Bounds] applies to methods. Name the parameters on the method annotation"
+        ann.raise Program::BOUNDS_PLACEMENT_ERROR
       end
       validate_annotation(annotation_type, ann)
       yield annotation_type, ann
@@ -588,26 +584,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   def lookup_annotation(ann)
-    # TODO: Since there's `Int::Primitive`, and now we'll have
-    # `::Primitive`, but there's no way to specify ::Primitive
-    # just yet in annotations, we temporarily hardcode
-    # that `Primitive` inside annotations means the top
-    # level primitive.
-    # We also have the same problem with File::Flags, which
-    # is an enum marked with Flags annotation.
-    if ann.path.single?("Primitive")
-      type = @program.primitive_annotation
-    elsif ann.path.single?("Flags")
-      type = @program.flags_annotation
-    else
-      type = lookup_type(ann.path)
-    end
-
-    unless type.is_a?(AnnotationType)
-      ann.raise "#{ann.path} is not an annotation, it's a #{type.type_desc}"
-    end
-
-    type
+    @program.lookup_annotation(ann, current_type)
   end
 
   def validate_annotation(annotation_type, ann)

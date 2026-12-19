@@ -1517,14 +1517,17 @@ module Crystal
       @fun_nest > 0
     end
 
+    # How many annotations, and starts of annotations in macro text, this
+    # parser has read; a method or macro compares it before and after its
+    # own text to know whether it holds one.
+    @annotation_count : UInt32 = 0_u32
+
     def parse_annotation
       doc = @token.doc
       location = @token.location
+      @annotation_count += 1
 
-      next_token_skip_space
-      name = parse_path
-      check_bounds_outside_body(name, location)
-      skip_space
+      name = parse_annotation_path
 
       args = [] of ASTNode
       named_args = nil
@@ -1557,6 +1560,33 @@ module Crystal
       ann = Annotation.new(name, args, named_args).at(location).at_end(end_location)
       ann.doc = doc
       ann
+    end
+
+    # Reads the path every annotation starts with, from `@[` up to the `(`
+    # or `]` that follows the path.
+    private def parse_annotation_path : Path
+      next_token_skip_space
+      name = parse_path
+      skip_space
+      name
+    end
+
+    # Reads the start of an annotation from the beginning of this parser's
+    # text: `@[`, the annotation's path, then `(` or `]`. Returns the path,
+    # or nil when the text does not begin with a whole annotation start;
+    # `#text_ended?` then tells an unfinished start from one that is wrong.
+    def read_annotation_head : Path?
+      next_token
+      return nil unless @token.type.op_at_lsquare?
+      path = parse_annotation_path
+      path if @token.type.op_lparen? || @token.type.op_rsquare?
+    rescue SyntaxException
+      nil
+    end
+
+    # Whether this parser has read its whole text.
+    def text_ended? : Bool
+      @token.type.eof?
     end
 
     def parse_begin
@@ -1990,36 +2020,6 @@ module Crystal
       module_def.end_location = end_location
       set_visibility module_def
       module_def
-    end
-
-    BOUNDS_PLACEMENT_ERROR = "@[Bounds] applies to methods. Name the parameters on the method annotation"
-
-    # Finds `@[Bounds` written as an annotation in one macro literal, with
-    # spaces, newlines and continued lines around `::`, before `Bounds` and
-    # after it. The lexer makes each comment a literal of its own, so a
-    # spelling a comment splits is not found here.
-    BOUNDS_IN_MACRO_TEXT = /@\[(?:\s|\\\r?\n|#[^\n]*)*(?:::(?:\s|\\\r?\n|#[^\n]*)*)?Bounds(?:\s|\\\r?\n|#[^\n]*)*[(\]]/
-
-    # `@[Bounds]` applies to a method, so inside a method or fun (its
-    # parameters, its body, and the macro text in its body) it is an error.
-    # Every body statement passes through the parser, and so does every
-    # macro expansion inside a body (`Program#parse_macro_source` parses it
-    # inside the def), so this one check covers a body in any form: called
-    # or not, redefined or not, written directly or in a macro block.
-    private def check_bounds_outside_body(name : Path, location : Location) : Nil
-      return unless inside_def? || inside_fun?
-      raise BOUNDS_PLACEMENT_ERROR, location if name.names == ["Bounds"]
-    end
-
-    # Checks the text of one macro literal (`{% begin %}`, `{% if %}`) inside
-    # a method or fun body, which becomes code only if the block expands.
-    private def check_bounds_outside_body(text : String, location : Location) : Nil
-      return unless inside_def? || inside_fun?
-      return unless found = BOUNDS_IN_MACRO_TEXT.match(text)
-      before = text.byte_slice(0, found.byte_begin)
-      line_count = before.count('\n')
-      column = line_count == 0 ? location.column_number + before.size : before.size - (before.rindex('\n') || 0)
-      raise BOUNDS_PLACEMENT_ERROR, location.line_number + line_count, column, location.filename
     end
 
     def parse_annotation_def
@@ -3390,11 +3390,13 @@ module Crystal
     def parse_def(is_abstract = false, is_macro_def = false, doc = nil)
       doc ||= @token.doc
       def_start = @def_body_recorder && !is_abstract ? token_start_location_state : nil
+      annotation_count = @annotation_count
 
       prepare_parse_def
       a_def = with_isolated_var_scope do
         parse_def_helper is_abstract: is_abstract
       end
+      a_def.holds_an_annotation = true if @annotation_count != annotation_count
 
       a_def.calls_super = @calls_super
       a_def.calls_initialize = @calls_initialize
@@ -3519,10 +3521,13 @@ module Crystal
           body = Expressions.new
           next_token_skip_space
         else
+          annotation_count = @annotation_count
           body, end_location = parse_macro_body(name_location)
+          holds_an_annotation = @annotation_count != annotation_count
         end
 
         node = Macro.new name, params, body, block_param, splat_index, double_splat: double_splat
+        node.holds_an_annotation = true if holds_an_annotation
         node.name_location = name_location
         node.doc = doc
         node.end_location = end_location
@@ -3531,7 +3536,69 @@ module Crystal
       end
     end
 
+    # An annotation start the macro text read so far has opened and not yet
+    # finished: the literal it began in, where, and its text so far.
+    private record OpenAnnotationHead, literal : MacroLiteral, location : Location, text : String
+
+    @open_annotation_head : OpenAnnotationHead?
+    @macro_body_nest : UInt16 = 0_u16
+
     def parse_macro_body(start_location, macro_state = Token::MacroState.default)
+      @macro_body_nest += 1
+      parse_macro_body_pieces(start_location, macro_state)
+    ensure
+      @macro_body_nest -= 1
+      @open_annotation_head = nil if @macro_body_nest == 0
+    end
+
+    # Reads the annotation starts in one literal of macro text. The lexer
+    # says where `@[` is code; this parser's own annotation grammar reads
+    # the path, across the comment literals and line breaks it allows.
+    private def read_annotation_heads(literal : MacroLiteral) : Nil
+      text = literal.value
+      if open_head = @open_annotation_head
+        continue_annotation_head(open_head.literal, open_head.location, open_head.text + text)
+      end
+      return if macro_literal_is_a_comment?
+
+      filename = @token.filename
+      list_of_macro_annotation_starts.each do |start|
+        location = Location.new(filename, start.line_number, start.column_number)
+        continue_annotation_head(literal, location, text.byte_slice(start.offset))
+      end
+    end
+
+    # Records the annotation start *text* holds on *literal*, keeps it open
+    # when the text ends before its `(` or `]`, and forgets it when the text
+    # is not an annotation start.
+    private def continue_annotation_head(literal : MacroLiteral, location : Location, text : String) : Nil
+      reader = Parser.new(text, @string_pool)
+      path = reader.read_annotation_head
+      @open_annotation_head = nil
+      if path
+        add_annotation_head(literal, MacroAnnotationHead.new(path.at(location), location))
+      elsif reader.text_ended?
+        @open_annotation_head = OpenAnnotationHead.new(literal, location, text)
+      end
+    end
+
+    # A macro expression or a macro block outside a comment ends the text an
+    # open annotation start can be read from: its name is built only when
+    # the macro expands, so it is recorded without a path.
+    private def interrupt_annotation_head(macro_state : Token::MacroState) : Nil
+      return if macro_state.comment
+      return unless open_head = @open_annotation_head
+      add_annotation_head(open_head.literal, MacroAnnotationHead.new(nil, open_head.location))
+      @open_annotation_head = nil
+    end
+
+    private def add_annotation_head(literal : MacroLiteral, head : MacroAnnotationHead) : Nil
+      @annotation_count += 1
+      list_of_heads = literal.list_of_annotation_heads ||= [] of MacroAnnotationHead
+      list_of_heads << head
+    end
+
+    private def parse_macro_body_pieces(start_location, macro_state)
       skip_whitespace = check_macro_skip_whitespace
       slash_is_regex!
 
@@ -3548,15 +3615,18 @@ module Crystal
 
         case @token.type
         when .macro_literal?
-          check_bounds_outside_body(@token.value.to_s, @token.location)
-          pieces << MacroLiteral.new(@token.value.to_s).at(@token.location).at_end(token_end_location)
+          literal = MacroLiteral.new(@token.value.to_s).at(@token.location).at_end(token_end_location)
+          read_annotation_heads(literal)
+          pieces << literal
         when .macro_expression_start?
+          interrupt_annotation_head(macro_state)
           location = @token.location
           exp = MacroExpression.new(parse_macro_expression).at(location)
           check_macro_expression_end
           skip_whitespace = check_macro_skip_whitespace
           pieces << exp.at_end(token_end_location)
         when .macro_control_start?
+          interrupt_annotation_head(macro_state)
           macro_control = parse_macro_control(start_location, macro_state)
           if macro_control
             skip_space_or_newline
@@ -3567,6 +3637,7 @@ module Crystal
             return new_macro_expressions(pieces), nil
           end
         when .macro_var?
+          interrupt_annotation_head(macro_state)
           macro_var_name = @token.value.to_s
           location = @token.location
           if macro_var_name[0].uppercase? || macro_var_name[0].titlecase?

@@ -1,8 +1,61 @@
 require "../../../spec_helper"
 
+# What the calls the generator writes use from the standard library,
+# declared the way the prelude declares it. The generator asks the compiler
+# about those calls (which value a parameter refuses, whether a receiver can
+# be made), and these examples run without the prelude.
+private STUB_CALLS = <<-CRYSTAL
+  class Object
+    def itself
+      self
+    end
+  end
+
+  {% for name in %w(Int8 Int16 Int32 Int64 Int128 UInt8 UInt16 UInt32 UInt64 UInt128 Float32 Float64) %}
+    struct {{name.id}}
+      def self.new(value) : {{name.id}}
+        made = uninitialized {{name.id}}
+        made
+      end
+    end
+  {% end %}
+
+  class String
+    def *(times : Int32) : String
+      self
+    end
+  end
+
+  class Array(T)
+    def self.new(size : Int32, value : T) : Array(T)
+      made = uninitialized Array(T)
+      made
+    end
+  end
+
+  struct Slice(T)
+    def self.new(size : Int32) : Slice(T)
+      made = uninitialized Slice(T)
+      made
+    end
+  end
+
+  alias Bytes = Slice(UInt8)
+  CRYSTAL
+
+# The generator for the bounded methods of *code*, typed by the whole
+# semantic pass as the tool types a source.
 private def bounds_generator(code : String) : Crystal::BoundsSpecs::Generator
-  program = top_level_semantic(code).program
+  program = semantic("#{STUB_CALLS}\n#{code}").program
   Crystal::BoundsSpecs::Generator.new(program, program.list_of_bounded_methods)
+end
+
+# The generator for *code* compiled with the standard library, for the
+# examples that ask the compiler about whole generated calls.
+private def bounds_generator_with_prelude(code : String) : Crystal::BoundsSpecs::Generator
+  program = semantic(%(require "prelude"\n#{code}), filename: "sample.cr").program
+  list_of_methods = program.list_of_bounded_methods.select { |method| method.location.try(&.filename) == "sample.cr" }
+  Crystal::BoundsSpecs::Generator.new(program, list_of_methods)
 end
 
 private def bound_samples(rule : String, type : String = "Int32") : Crystal::BoundsSpecs::Samples
@@ -93,9 +146,37 @@ describe Crystal::BoundsSpecs::Schema do
     end
 
     context "just past the boundary" do
-      it "refuses to invent an item schema" do
-        generator = bounds_generator("@[Bounds(r: 0..1)]\ndef scale(r : Array(Object))\nend")
-        expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { generator.schemas }
+      it "refuses to invent a schema for a field without a wire type" do
+        generator = bounds_generator("@[Bounds(r: :non_nil)]\ndef scale(r : Char)\nend")
+        expect_raises(Crystal::BoundsSpecs::Error, "scalar schema for Char") { generator.schemas }
+      end
+    end
+  end
+
+  describe ".items?" do
+    it "describes a scalar element" do
+      Crystal::BoundsSpecs::Schema.items?(Program.new.int32).try(&.to_json).should eq(%({"type":"integer"}))
+    end
+
+    context "at the boundary" do
+      it "describes a nilable scalar element with null" do
+        program = Program.new
+        Crystal::BoundsSpecs::Schema.items?(program.nilable(program.string)).try(&.to_json).should eq(%({"type":["string","null"]}))
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil for an element without a wire type, where a field of that type is refused" do
+        program = Program.new
+        Crystal::BoundsSpecs::Schema.items?(program.object).should be_nil
+        Crystal::BoundsSpecs::Schema.items?(program.char).should be_nil
+        expect_raises(Crystal::BoundsSpecs::Error, "scalar schema") { Crystal::BoundsSpecs::Schema.scalar_type(program.object) }
+      end
+
+      it "leaves the items of such an array open and still states its length" do
+        schema = bounds_generator("@[Bounds(r: 0..1)]\ndef scale(r : Array(Object))\nend").schemas.to_json
+        schema.should contain(%("r":{"type":"array","minItems":0,"maxItems":1}))
+        schema.should_not contain("items\"")
       end
     end
   end
@@ -145,10 +226,22 @@ describe Crystal::BoundsSpecs::Samples do
 
     context "at the boundary" do
       it "finds the first gap after a consecutive prefix of allowed values" do
-        bound_samples("[0, 1, 2, 4]", "UInt8").refused.should eq(["UInt8.new(3)"])
         bound_samples(%(["", "x", "xx"]), "String").refused.should eq([%("xxx")])
-        bound_samples("[0.0]", "Float64").refused.should eq([0.0.next_float.to_s])
         bound_samples("[true, false]", "Bool").refused.should be_empty
+      end
+
+      it "finds the neighbors of each listed value that the list leaves out" do
+        bound_samples("[0, 1, 2, 4]", "UInt8").refused.should eq(["UInt8.new(3)", "UInt8.new(5)"])
+        bound_samples("[1, 3]").refused.should eq(["0", "2", "4"])
+        bound_samples("[0, 255]", "UInt8").refused.should eq(["UInt8.new(1)", "UInt8.new(254)"])
+        bound_samples("[0.0]", "Float64").refused.should eq([0.0.prev_float.to_s, 0.0.next_float.to_s, "Float64::NAN"])
+      end
+
+      it "adds NaN to a float range, and the infinity past a limit that is the type's last value" do
+        bound_samples("0.0..1.0", "Float64").refused.should eq([0.0.prev_float.to_s, 1.0.next_float.to_s, "Float64::NAN"])
+        bound_samples("0.0..1.0", "Float32").refused.last.should eq("Float32::NAN")
+        maximum = "#{"%.0f" % Float64::MAX}.0"
+        bound_samples("-#{maximum}..#{maximum}", "Float64").refused.should eq(["-Float64::INFINITY", "Float64::INFINITY", "Float64::NAN"])
       end
 
       it "stops at a type limit" do
@@ -382,8 +475,8 @@ describe Crystal::BoundsSpecs::Generator do
     html.should contain("<code>tags</code> 0..2 items or nil")
     html.should contain("<code>flag</code> Bool (non-nil)")
     html.should contain("<code>returns</code> String or nil")
-    html.should contain("<code>tags</code> 0..2 items or nil; raises ArgumentError: &quot;Bad list&quot;")
-    method.to_json.should contain(%("bounds":{"tags":"0..2 items or nil; raises ArgumentError: \\"Bad list\\"","flag":"Bool (non-nil)","returns":"String or nil"}))
+    html.should contain("<code>tags</code> 0..2 items or nil; raises ::ArgumentError: &quot;Bad list&quot;")
+    method.to_json.should contain(%("bounds":{"tags":"0..2 items or nil; raises ::ArgumentError: \\"Bad list\\"","flag":"Bool (non-nil)","returns":"String or nil"}))
   end
 
   it "emits at the allocation edge and rejects the first excessive item or character" do
@@ -421,7 +514,7 @@ describe Crystal::BoundsSpecs::Generator do
   it "says in the spec why a parameter has no wrong-type probe" do
     specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Object)\nend").specs("./sample")
     specs.should_not contain("refuses the wrong type for x")
-    specs.should contain("  # No wrong-type probe for x: Object accepts Bool, String, Char and Symbol")
+    specs.should contain("  # No wrong-type probe for x: the compiler accepts every value tried for Object")
   end
 
   it "distinguishes marker fixtures from unsupported wire types" do
@@ -524,7 +617,8 @@ describe "named limits, exception classes and refused values" do
     specs = Crystal::BoundsSpecs::Generator.new(program, [method]).specs("./pool")
     specs.should contain("accepts mode = 1")
     specs.should contain("accepts mode = 2")
-    specs.should contain("refuses mode = -2147483648")
+    specs.should contain("refuses mode = 0")
+    specs.should contain("refuses mode = 3")
     specs.should contain("accepts count = 9")
     specs.should contain("refuses count = 10")
     specs.should_not contain("MODE_READ")
@@ -583,14 +677,14 @@ describe "named limits, exception classes and refused values" do
     program, method = pool_method("port")
     generator = Doc::Generator.new(program, ["."])
     doc = Doc::Method.new(generator, generator.program_type, method, false)
-    description = %(1..65535 (non-nil); raises Amber::Exceptions::ConfigurationError: "server.port must be between 1 and 65535, got %{value}")
+    description = %(1..65535 (non-nil); raises ::Amber::Exceptions::ConfigurationError: "server.port must be between 1 and 65535, got %{value}")
     doc.bounds.should eq({"port" => description})
     doc.formatted_doc.to_s.should contain(HTML.escape(description))
     program = top_level_semantic(%(class ArgumentError < Exception\nend\n@[Bounds(x: {1..2, "Bad x"}, y: {1..2, ArgumentError}, z: 1..2)]\ndef read(x : Int32, y : Int32, z : Int32)\nend), wants_doc: true).program
     generator = Doc::Generator.new(program, ["."])
     Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false).bounds.should eq({
-      "x" => %(1..2 (non-nil); raises ArgumentError: "Bad x"),
-      "y" => %(1..2 (non-nil); raises ArgumentError: "Invalid y"),
+      "x" => %(1..2 (non-nil); raises ::ArgumentError: "Bad x"),
+      "y" => %(1..2 (non-nil); raises ::ArgumentError: "Invalid y"),
       "z" => "1..2 (non-nil)",
     })
   end
@@ -714,10 +808,14 @@ describe "receivers, nil fixtures and docs" do
     bounds_generator_in(code, "shown.cr").specs("./shown").should contain("pick(x: 1)")
   end
 
+  # The compiler types `Maker.new` and decides: a splat with a restriction
+  # needs an argument, one without takes none.
   {
-    "def initialize(*args : Int32)"  => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
-    "def initialize(**opts : Int32)" => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
-    "protected def initialize"       => "cannot construct a receiver for Maker#check: Maker.new is protected",
+    "def initialize(*args : Int32)"                => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "def initialize(**opts : Int32)"               => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "def initialize(first : Int32, *rest : Int32)" => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "def initialize(*, size : Int32)"              => "cannot construct a receiver for Maker#check: Maker.new needs arguments",
+    "protected def initialize"                     => "cannot construct a receiver for Maker#check: Maker.new is protected",
   }.each do |constructor, message|
     it "refuses a receiver whose only constructor needs arguments or is not public: #{constructor}" do
       code = "class Maker\n#{constructor}\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"
@@ -745,9 +843,27 @@ describe "receivers, nil fixtures and docs" do
     specs.should contain("Base.check(x: 2)")
   end
 
-  it "explains why a constructor is refused" do
-    generator = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend")
-    expect_raises(Crystal::BoundsSpecs::Error, "constructors do not get generated specs yet: Crate#initialize") { generator.specs("./crate") }
+  it "calls Type.new for a bounded initialize, and refuses one a hand-written self.new stands beside" do
+    specs = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend").specs("./crate")
+    specs.should contain(%(describe "Crate.new" do))
+    specs.should contain("Crate.new(size: 1)")
+    specs.should contain("Crate.new(size: 2)")
+    specs.should contain(%(expect_raises(::ArgumentError) { Crate.new(size: 0) }.message.should eq("Invalid size")))
+    specs.should contain(%|expect_bounds_diagnostic("Crate.new(size: false)"|)
+    specs.should contain(%|expect_bounds_diagnostic("Crate.new()"|)
+    generator = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\ndef self.new(text : String)\nnew(size: 1)\nend\nend")
+    expect_raises(Crystal::BoundsSpecs::Error, "ambiguous overloaded specs for Crate.new") { generator.specs("./crate") }
+  end
+
+  it "refuses a bounded initialize the spec cannot reach: private, protected, or on a generic or abstract type" do
+    {
+      "abstract class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend"  => "expected a concrete receiver for Crate.new",
+      "class Crate\n@[Bounds(size: 1..2)]\nprivate def initialize(size : Int32)\nend\nend"   => "expected a public concrete method with ordinary parameters: Crate.new",
+      "class Crate\n@[Bounds(size: 1..2)]\nprotected def initialize(size : Int32)\nend\nend" => "expected a public concrete method with ordinary parameters: Crate.new",
+      "class Crate(T)\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend"        => "expected a concrete receiver for Crate(T).new",
+    }.each do |code, message|
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator(code).specs("./crate") }
+    end
   end
 
   it "names nil once for a Nil-only field and a nilable union" do
@@ -812,9 +928,9 @@ describe "receivers, nil fixtures and docs" do
   end
 end
 
-# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
-# one example per case the generator decides. A `pending` example is a case
-# that does not work yet; its name carries the case id and its issue.
+# The #442 case book (CASES.md in the PR's evidence folder): one example per
+# case the generator decides, named with the case id. Every case is an
+# ordinary example.
 describe "case book: fixture choice" do
   it "FX01: holds required unbounded Object and Value parameters at nil" do
     specs = bounds_generator("@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Object, z : Value)\nend").specs("./sample")
@@ -833,21 +949,25 @@ describe "case book: fixture choice" do
     end
   end
 
-  pending "FX06 (#471): -o and --openapi agree on a length bound on Array(Item?)" do
+  it "FX06 (#471): -o and --openapi both write for a length bound on Array(Item?)" do
     generator = bounds_generator("class Item\nend\n@[Bounds(x: 0..2)]\ndef take(x : Array(Item?)) : Int32\nend")
-    writes_specs = begin
-      generator.specs("./sample")
-      true
-    rescue Crystal::BoundsSpecs::Error
-      false
-    end
-    writes_schemas = begin
-      generator.schemas
-      true
-    rescue Crystal::BoundsSpecs::Error
-      false
-    end
-    writes_specs.should eq(writes_schemas)
+    generator.specs("./sample").should contain("take(x: Array(Item | Nil).new(2, nil))")
+    generator.schemas.to_json.should contain(%("x":{"type":"array","minItems":0,"maxItems":2}))
+  end
+
+  it "OTH06 (#471): a length bound on Bytes gives byte counts at each edge, one past them, and an array of integers" do
+    generator = bounds_generator("@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend")
+    specs = generator.specs("./sample")
+    specs.should contain("take(b: Bytes.new(1))")
+    specs.should contain("take(b: Bytes.new(16))")
+    specs.should contain("refuses b = Bytes.new(0)")
+    specs.should contain("refuses b = Bytes.new(17)")
+    generator.schemas.to_json.should contain(%("b":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"integer"}}))
+    doc_bounds("struct Slice(T)\nend\nalias Bytes = Slice(UInt8)\n@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend", "take").should eq({"b" => "1..16 bytes (non-nil)"})
+  end
+
+  it "OTH06: an unbounded Bytes parameter is held at an empty Bytes" do
+    bounds_generator("@[Bounds(x: 1..2)]\ndef take(x : Int32, b : Bytes)\nend").specs("./sample").should contain("take(x: 1, b: Bytes.new(0))")
   end
 end
 
@@ -857,15 +977,34 @@ describe "case book: wrong-type probe" do
     specs.should contain(%|expect_bounds_diagnostic("select_value(x: :wrong.itself)"|)
   end
 
+  # The compiler types each candidate call and says which value the
+  # parameter refuses (#498).
+  it "WT02 (#498): probes a :nilable union that also accepts Symbol and Int32 with the first value the compiler refuses" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Symbol | Int32 | Nil)\nend").specs("./sample")
+    specs.should contain(%|it "refuses the wrong type for x"|)
+    specs.should match(/expect_bounds_diagnostic\("take\(x: (UInt|Int|Float)\d+\.new\(1\)\)"/)
+    specs.should_not contain("take(x: Int32.new(1))")
+  end
+
+  it "WT03 (#498): probes a :nilable union of Bool, String, Char, Symbol and Nil with a number" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Symbol | Nil)\nend").specs("./sample")
+    specs.should contain(%|expect_bounds_diagnostic("take(x: Int8.new(1))"|)
+  end
+
   it "WT04: says why a :nilable Object parameter has no wrong-type probe" do
     specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Object)\nend").specs("./sample")
     specs.should_not contain("refuses the wrong type for x")
-    specs.should contain("# No wrong-type probe for x: Object")
+    specs.should contain("# No wrong-type probe for x: the compiler accepts every value tried for Object")
   end
 
   it "WT05: probes a union with an enum through a Symbol call, which never autocasts to the enum" do
     specs = bounds_generator("enum Color\nWrong\nend\n@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Color | Nil)\nend").specs("./sample")
     specs.should contain(%|expect_bounds_diagnostic("take(x: :wrong.itself)"|)
+  end
+
+  it "WT02: a number parameter that takes every integer width by a union is probed with what is left" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Symbol | Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | Nil)\nend").specs("./sample")
+    specs.should contain(%|expect_bounds_diagnostic("take(x: Float32.new(1))"|)
   end
 end
 
@@ -879,10 +1018,18 @@ describe "case book: visibility" do
     "VIS07" => {"private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef table : Hash(String, Secret)\nend", "return type Hash(String, Secret) of ::table names Secret, which is private to its file"},
     "VIS08" => {"class Maker\ndef initialize(*args : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend", "cannot construct a receiver for Maker#check: Maker.new needs arguments"},
     "VIS10" => {"class ProtInit\nprotected def initialize\nend\n@[Bounds(x: 1..2)]\ndef f(x : Int32)\nend\nend", "cannot construct a receiver for ProtInit#f: ProtInit.new is protected"},
+    # The written names are followed through an alias into its value (#489).
+    "VIS05 (#489)"                => {"class Public\nend\nprivate class Hidden < Public\nend\nalias Result = Public | Hidden\n@[Bounds(x: 1..2)]\ndef pick(x : Int32) : Result\nend", "return type Result of ::pick names Hidden, which is private to its file"},
+    "VIS05: an alias of an alias" => {"class Public\nend\nprivate class Hidden < Public\nend\nalias Inner = Public | Hidden\nalias Result = Array(Inner)\n@[Bounds(x: 1..2)]\ndef pick(x : Int32) : Result\nend", "return type Result of ::pick names Hidden, which is private to its file"},
   }.each do |id, (code, message)|
     it "#{id}: refuses before writing: #{message}" do
       expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator_in(code, "case.cr").specs("./case") }
     end
+  end
+
+  it "VIS05: a public alias whose value names only public types is written" do
+    code = "class Public\nend\nclass Other < Public\nend\nalias Result = Public | Other\n@[Bounds(x: 1..2)]\ndef pick(x : Int32) : Result\nend"
+    bounds_generator_in(code, "case.cr").specs("./case").should contain("pick(x: 1)")
   end
 
   it "VIS09: constructs a receiver whose constructor takes only **opts" do
@@ -890,40 +1037,230 @@ describe "case book: visibility" do
     specs.should contain("Maker.new.check(x: 1)")
   end
 
-  pending "VIS05 (#489): a public alias to a union with a private member is refused by name" do
-    code = "class Public\nend\nprivate class Hidden < Public\nend\nalias Result = Public | Hidden\n@[Bounds(x: 1..2)]\ndef pick(x : Int32) : Result\nend"
-    expect_raises(Crystal::BoundsSpecs::Error, "names Hidden, which is private to its file") { bounds_generator_in(code, "case.cr").specs("./case") }
+  it "VIS11 (#468): --openapi leaves a private method out, as the docs do" do
+    code = "class Crate\n@[Bounds(x: 1..2)]\ndef shown(x : Int32)\nend\n@[Bounds(x: 1..2)]\nprivate def hidden(x : Int32)\nend\n@[Bounds(x: 1..2)]\nprotected def guarded(x : Int32)\nend\nend"
+    schemas = bounds_generator_in(code, "case.cr").schemas
+    schemas.keys.should eq(["Crate#shown"])
   end
 
-  pending "VIS11 (#468): --openapi leaves a private method out, as the docs do" do
-    code = "class Crate\n@[Bounds(x: 1..2)]\ndef shown(x : Int32)\nend\n@[Bounds(x: 1..2)]\nprivate def hidden(x : Int32)\nend\nend"
-    schemas = bounds_generator_in(code, "case.cr").schemas.to_json
-    schemas.should contain("Crate#shown")
-    schemas.should_not contain("hidden")
+  it "VIS11: --openapi leaves out a private initialize and keys a public one Type.new" do
+    code = "class Open\n@[Bounds(x: 1..2)]\ndef initialize(x : Int32)\nend\nend\nclass Closed\n@[Bounds(x: 1..2)]\nprivate def initialize(x : Int32)\nend\nend"
+    bounds_generator_in(code, "case.cr").schemas.keys.should eq(["Open.new"])
+  end
+
+  # H03: the structural walk past the written names. A private type that no
+  # written name spells out is reached only through the resolved type:
+  # `typeof` is typed, never read as written.
+  {
+    "H03: a private type as a union's later member, reached through typeof"   => "class Alpha\nend\nprivate class Zed\nend\ndef made\nflag = uninitialized Bool\nflag ? Alpha.new : Zed.new\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : typeof(made) = made)\nend",
+    "H03: a private type as a generic argument, reached through typeof"       => "private class Zed\nend\ndef made : Array(Zed)\nlist = uninitialized Array(Zed)\nlist\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : typeof(made) = made)\nend",
+    "H03: a private type as a later generic argument, reached through typeof" => "class Pair(A, B)\nend\nprivate class Zed\nend\ndef made : Pair(Int32, Zed)\npair = uninitialized Pair(Int32, Zed)\npair\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : typeof(made) = made)\nend",
+  }.each do |id, code|
+    it "#{id}: refuses before writing" do
+      expect_raises(Crystal::BoundsSpecs::Error, "of 'y' in ::pick names Zed, which is private to its file") { bounds_generator_in(code, "case.cr").specs("./case") }
+    end
+  end
+
+  it "H03: the same shapes with public types are written" do
+    code = "class Alpha\nend\nclass Zed\nend\ndef made\nflag = uninitialized Bool\nflag ? Alpha.new : Zed.new\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : typeof(made) = made)\nend"
+    bounds_generator_in(code, "case.cr").specs("./case").should contain("pick(x: 1)")
   end
 end
 
 describe "case book: other generator cases" do
-  pending "CT17 (#472): generates specs for a class method on a generic class" do
-    specs = bounds_generator("class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32)\nend\nend").specs("./sample")
+  it "CT17 (#472): generates specs for a class method on a generic class, called on the type's bare name" do
+    generator = bounds_generator("class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32)\nend\nend")
+    specs = generator.specs("./sample")
+    specs.should contain(%(describe "Box(T).read" do))
     specs.should contain("Box.read(x: 1)")
+    specs.should contain("Box.read(x: 2)")
+    specs.should contain(%|expect_bounds_diagnostic("Box.read(x: false)"|)
+    generator.schemas.keys.should eq(["Box(T).read"])
   end
 
-  pending "OTH01 (#467): calls Type.new at each edge of a bounded initialize and keys its schema Type.new" do
+  it "CT17: refuses a class method on a generic class whose signature names a type parameter, and an instance method" do
+    {
+      "class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32, item : T)\nend\nend"    => "expected a signature without type parameters for Box(T).read: 'item : T' names one",
+      "class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32) : Array(T)\nend\nend"   => "expected a signature without type parameters for Box(T).read: its return type Array(T) names one",
+      "class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32, item : self)\nend\nend" => "expected a signature without type parameters for Box(T).read: 'item : self' names one",
+      "class Box(T)\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend"                   => "expected a concrete receiver for Box(T)#read",
+    }.each do |code, message|
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator(code).specs("./sample") }
+    end
+  end
+
+  it "OTH01 (#467): calls Type.new at each edge of a bounded initialize and keys its schema Type.new" do
     generator = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend")
     generator.specs("./sample").should contain("Crate.new(size: 1)")
     generator.schemas.to_json.should contain(%("Crate.new"))
   end
 
-  pending "OTH02 (#468): generates specs for a keyword-only method" do
-    bounds_generator("@[Bounds(port: 1..2)]\ndef connect(*, port : Int32)\nend").specs("./sample").should contain("connect(port: 1)")
+  it "OTH02 (#468): generates specs for a keyword-only method" do
+    specs = bounds_generator("@[Bounds(port: 1..2)]\ndef connect(*, port : Int32)\nend").specs("./sample")
+    specs.should contain("connect(port: 1)")
+    specs.should contain("connect(port: 2)")
+    specs.should contain(%|expect_bounds_diagnostic("connect()"|)
   end
 
-  pending "OTH09 (#477): docs print the exception class by its full path" do
+  it "OTH02: holds the parameters before and after the bare splat by name, and still refuses a named splat" do
+    bounds_generator("@[Bounds(port: 1..2)]\ndef connect(host : String, *, port : Int32, mode : Bool)\nend").specs("./sample").should contain(%(connect(host: "x", port: 1, mode: false)))
+    expect_raises(Crystal::BoundsSpecs::Error, "expected a public concrete method with ordinary parameters: ::connect") do
+      bounds_generator("@[Bounds(port: 1..2)]\ndef connect(*hosts : String, port : Int32)\nend").specs("./sample")
+    end
+  end
+
+  it "OTH04 (#470): a float range refuses NaN beside both neighbors" do
+    specs = bounds_generator("@[Bounds(x: 0.0..1.0)]\ndef ratio(x : Float64)\nend").specs("./sample")
+    specs.should contain("refuses x = #{0.0.prev_float}")
+    specs.should contain("refuses x = #{1.0.next_float}")
+    specs.should contain(%(expect_raises(::ArgumentError) { ratio(x: Float64::NAN) }.message.should eq("Invalid x")))
+  end
+
+  it "OTH05 (#470): an allowed-value list refuses the neighbors of each listed value" do
+    specs = bounds_generator("@[Bounds(x: [1, 3])]\ndef level(x : Int32)\nend").specs("./sample")
+    specs.should contain("refuses x = 0")
+    specs.should contain("refuses x = 2")
+    specs.should contain("refuses x = 4")
+  end
+
+  it "OTH09 (#477): renders the exception class by its full path" do
     code = %(module MyDomain\nclass ArgumentError < Exception\nend\n@[Bounds(a: {1..2, "bad a"}, b: {1..2, ArgumentError, "bad b"})]\ndef self.pick(a : Int32, b : Int32)\nend\nend)
     doc_bounds(code, "pick").should eq({
       "a" => %(1..2 (non-nil); raises ::ArgumentError: "bad a"),
       "b" => %(1..2 (non-nil); raises ::MyDomain::ArgumentError: "bad b"),
     })
+  end
+end
+
+# These examples compile with the standard library, as the tool does: the
+# generator asks the compiler about every call a generated spec makes.
+describe Crystal::BoundsSpecs::Generator do
+  describe "#check_written_calls" do
+    it "accepts the calls of a spec that will pass" do
+      generator = bounds_generator_with_prelude("@[Bounds(x: 1..2)]\ndef scaled(x : Int32, items : Array(String) = [] of String) : Int32\nx\nend")
+      generator.specs("./sample").should contain("scaled(x: 1)")
+      generator.check_written_calls.should be_nil
+    end
+
+    context "at the boundary" do
+      it "accepts a bounded initialize, a keyword-only method, a Bytes length and a float range with NaN" do
+        generator = bounds_generator_with_prelude(<<-CRYSTAL)
+          class Crate
+            @[Bounds(size: 1..2)]
+            def initialize(size : Int32)
+            end
+
+            @[Bounds(port: 1..2, payload: 0..4, ratio: 0.0..1.0)]
+            def self.connect(*, port : Int32, payload : Bytes, ratio : Float64) : Nil
+            end
+          end
+          CRYSTAL
+        specs = generator.specs("./sample")
+        specs.should contain("Crate.new(size: 1)")
+        specs.should contain("Crate.connect(port: 1, payload: Bytes.new(0), ratio: 0.0)")
+        specs.should contain("ratio: Float64::NAN")
+        generator.check_written_calls.should be_nil
+      end
+
+      it "accepts nothing to check before any spec was written" do
+        bounds_generator("@[Bounds(x: 1..2)]\ndef scaled(x : Int32)\nend").check_written_calls.should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses to write a spec whose calls would not compile" do
+        generator = bounds_generator_with_prelude("@[Bounds(x: 1..2)]\ndef broken(x : Int32) : Int32\nx.no_such_method\nend")
+        generator.specs("./sample").should contain("broken(x: 1)")
+        expect_raises(Crystal::BoundsSpecs::Error, "cannot write a spec that passes: the generated call broken(x: 1) does not compile: undefined method 'no_such_method' for Int32") do
+          generator.check_written_calls
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsSpecs::Samples do
+  describe ".bytes?" do
+    it "is true for Slice(UInt8)" do
+      program = Program.new
+      Crystal::BoundsSpecs::Samples.bytes?(program.slice.instantiate([program.uint8] of Crystal::TypeVar)).should be_true
+    end
+
+    context "at the boundary" do
+      it "is false for a slice of another element and for an array of UInt8" do
+        program = Program.new
+        Crystal::BoundsSpecs::Samples.bytes?(program.slice.instantiate([program.int8] of Crystal::TypeVar)).should be_false
+        Crystal::BoundsSpecs::Samples.bytes?(program.array_of(program.uint8)).should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "is false for a scalar, and a slice of another element gets no fixture" do
+        program = Program.new
+        Crystal::BoundsSpecs::Samples.bytes?(program.uint8).should be_false
+        Crystal::BoundsSpecs::Samples.default(program.slice.instantiate([program.uint8] of Crystal::TypeVar)).should eq("Bytes.new(0)")
+        expect_raises(Crystal::BoundsSpecs::Error, "provide a scalar fixture for Slice(Int8)") do
+          Crystal::BoundsSpecs::Samples.default(program.slice.instantiate([program.int8] of Crystal::TypeVar))
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsSpecs::OutputFolder do
+  describe "#check_hard_links" do
+    it "accepts a folder whose filesystem has hard links, and leaves nothing behind" do
+      with_tempfile("bounds-output-folder") do |directory|
+        Dir.mkdir_p(directory)
+        Crystal::BoundsSpecs::OutputFolder.new(directory).check_hard_links.should be_nil
+        Dir.children(directory).should be_empty
+      end
+    end
+
+    context "at the boundary" do
+      it "leaves the files already in the folder as they are" do
+        with_tempfile("bounds-output-folder-kept") do |directory|
+          Dir.mkdir_p(directory)
+          File.write(File.join(directory, "kept.cr"), "kept")
+          Crystal::BoundsSpecs::OutputFolder.new(directory).check_hard_links.should be_nil
+          Dir.children(directory).should eq(["kept.cr"])
+          File.read(File.join(directory, "kept.cr")).should eq("kept")
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "raises the file error itself for a folder that does not exist" do
+        with_tempfile("bounds-output-folder-missing") do |directory|
+          expect_raises(File::NotFoundError) { Crystal::BoundsSpecs::OutputFolder.new(File.join(directory, "missing")).check_hard_links }
+        end
+      end
+    end
+  end
+
+  describe "#refusal" do
+    it "names the folder and its missing hard links for a link the filesystem does not support" do
+      error = File::Error.from_os_error("Error creating link", Errno::EOPNOTSUPP, file: "/Volumes/FAT/.bounds-a.tmp", other: "/Volumes/FAT/.bounds-b.tmp")
+      refusal = Crystal::BoundsSpecs::OutputFolder.new("/Volumes/FAT").refusal(error)
+      refusal.try(&.message).should eq("/Volumes/FAT does not support hard links, which keep an output from replacing a file; write the outputs to a folder on a filesystem that has them")
+    end
+
+    context "at the boundary" do
+      it "reads operation not permitted, which Linux reports for FAT, the same way" do
+        error = File::Error.from_os_error("Error creating link", Errno::EPERM, file: "/mnt/fat/.bounds-a.tmp", other: "/mnt/fat/.bounds-b.tmp")
+        Crystal::BoundsSpecs::OutputFolder.new("/mnt/fat").refusal(error).should be_a(Crystal::BoundsSpecs::Error)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil for any other error, which check_hard_links then raises as it is" do
+        error = File::Error.from_os_error("Error creating link", Errno::EACCES, file: "/locked/.bounds-a.tmp", other: "/locked/.bounds-b.tmp")
+        Crystal::BoundsSpecs::OutputFolder.new("/locked").refusal(error).should be_nil
+        with_tempfile("bounds-output-folder-file") do |path|
+          File.write(path, "a file, not a folder")
+          expect_raises(File::Error) { Crystal::BoundsSpecs::OutputFolder.new(path).check_hard_links }
+        end
+      end
+    end
   end
 end

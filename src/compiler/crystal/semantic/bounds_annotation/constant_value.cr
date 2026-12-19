@@ -24,8 +24,13 @@ module Crystal
         getter literal : String
         # The float rule's reading of it at that width.
         getter limit : FloatLimit
+        # The constant whose value writes the literal.
+        getter written_in : Const
+        # The constant the limit names, which is computed from *written_in*
+        # when the two differ.
+        getter limit_constant : Const
 
-        def initialize(@literal : String, @limit : FloatLimit)
+        def initialize(@literal : String, @limit : FloatLimit, @written_in : Const, @limit_constant : Const)
           super("#{@literal} #{@limit.explanation}")
         end
       end
@@ -46,18 +51,24 @@ module Crystal
         @list_of_open_constants = [] of Const
       end
 
-      # Returns the number *path* names, looked up from *scope* the way a
-      # constant in the method body is. Raises `TypeException` at *path* when
-      # the path names no constant or the constant has no compile-time number,
-      # and `LiteralRefusal` for a float literal its width cannot hold.
-      def evaluate(path : Path, scope : Type) : Number::Primitive
+      # Returns the number *limit* names: a constant path, or one a minus
+      # sign negates (`-LIMIT`), looked up from *scope* the way a constant in
+      # the method body is. Raises `TypeException` at *limit* when the path
+      # names no constant or the constant has no compile-time number, and
+      # `LiteralRefusal` for a float literal its width cannot hold.
+      def evaluate(limit : ASTNode, scope : Type) : Number::Primitive
+        path = BoundsAnnotation.constant_path(limit) || limit.raise "expected a constant path for '#{@field}', got #{limit}"
         target = scope.lookup_path(path)
         case target
         when Const
           begin
-            value_of(target)
+            value = value_of(target)
+            return value if limit.is_a?(Path)
+            unary("-", value) || raise Refusal.new("#{path} is unsigned, and an unsigned number has no negative")
           rescue refusal : Refusal
-            path.raise "cannot evaluate constant #{path} for '#{@field}': #{refusal.message}"
+            limit.raise "cannot evaluate constant #{limit} for '#{@field}': #{refusal.message}"
+          rescue error : OverflowError
+            limit.raise "cannot evaluate constant #{limit} for '#{@field}': #{error.message}"
           end
         when Type
           path.raise "expected a number or a constant for '#{@field}', got type #{target}"
@@ -66,6 +77,16 @@ module Crystal
         else
           path.raise "expected a number or a constant for '#{@field}', got #{target}"
         end
+      end
+
+      # Returns the number *node* computes when it is built from number
+      # literals, constants and the arithmetic a constant's value may use,
+      # looked up from *scope*. Nil for anything else: its value is known
+      # only when the program runs.
+      def number_of?(node : ASTNode, scope : Type) : Number::Primitive?
+        value_of(node, scope)
+      rescue Refusal | LiteralRefusal
+        nil
       end
 
       private def value_of(constant : Const) : Number::Primitive
@@ -78,10 +99,17 @@ module Crystal
 
         @list_of_open_constants.push(constant)
         begin
-          value = value_of(constant.value, constant.namespace)
-          if declared = constant.declared_type
-            value = declared_value(constant, declared, value)
+          declared = constant.declared_type
+          literal = constant.value
+          # A literal with a declared type is stored at the width the
+          # declaration gives it, so it is read at that width from the
+          # start: `HUGE : Float32 = 1.0e400` overflows Float32.
+          if declared && literal.is_a?(NumberLiteral)
+            return declared_literal_value(constant, declared, literal)
           end
+
+          value = value_of(literal, constant.namespace)
+          value = declared_value(constant, declared, value) if declared
           value
         ensure
           @list_of_open_constants.pop
@@ -133,7 +161,8 @@ module Crystal
         limit = FloatLimit.read(literal.value, kind.f32?)
         problem = limit.problem
         if problem && (problem.overflows? || problem.underflows?)
-          raise LiteralRefusal.new(written.to_s, limit)
+          written_in = @list_of_open_constants.last? || raise Refusal.new("#{written} #{limit.explanation}")
+          raise LiteralRefusal.new(written.to_s, limit, written_in, @list_of_open_constants.first)
         end
         kind.f32? ? limit.value.to_f32 : limit.value
       rescue error : OverflowError | ArgumentError
@@ -181,20 +210,31 @@ module Crystal
         end
       end
 
-      # Applies `NAME : T = value` the way the program does: a value that
-      # already has a type of T stays as it is, and a number literal is
-      # autocast to the member of T the program picks (`LIMIT : UInt8? = 255`
-      # is the UInt8 255; `LIMIT : UInt8 | Int64 = 255` is the Int64 255).
+      # Applies `NAME : T = value` to a computed value the way the program
+      # does: a value that already has a type of T stays as it is.
       private def declared_value(constant : Const, declared : ASTNode, value : Number::Primitive) : Number::Primitive
         program = constant.program
         type = constant.namespace.lookup_type?(declared).try(&.remove_alias)
         actual = program.type_from_literal_kind(NumberKind.from_number(value))
         return value if type && actual.implements?(type)
 
-        literal = constant.value
-        if type && literal.is_a?(NumberLiteral)
+        raise Refusal.new("its value does not match its declared type #{written_type(declared)}")
+      end
+
+      # Reads the literal of `NAME : T = literal` the way the program stores
+      # it: a literal whose own type is a type of T keeps it, and any other
+      # is autocast to the member of T the program picks (`LIMIT : UInt8? =
+      # 255` is the UInt8 255; `LIMIT : UInt8 | Int64 = 255` is the Int64
+      # 255).
+      private def declared_literal_value(constant : Const, declared : ASTNode, literal : NumberLiteral) : Number::Primitive
+        program = constant.program
+        type = constant.namespace.lookup_type?(declared).try(&.remove_alias)
+        own_type = program.type_from_literal_kind(literal.kind)
+        return literal_value(literal, literal.kind) if type && own_type.implements?(type)
+
+        if type
           probe = NumberLiteral.new(literal.value, literal.kind)
-          probe.type = program.type_from_literal_kind(literal.kind)
+          probe.type = own_type
           # The program's own autocast picks the member (or refuses).
           cast = MainVisitor.check_automatic_cast(program, probe, type)
           if cast.is_a?(NumberLiteral) && (number = cast_literal(cast, literal))

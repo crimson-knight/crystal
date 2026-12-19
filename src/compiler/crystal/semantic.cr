@@ -83,6 +83,7 @@ class Crystal::Program
       visitor.check_unclaimed_annotations
       infer_reuse_record.try &.declarations_complete = true
       visitor.process_finished_hooks
+      visitor.check_annotations_inside_bodies
       StrictDefChecker.new(self).run
       # Resolve aliases and types after declarations, even for unused methods.
       list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }

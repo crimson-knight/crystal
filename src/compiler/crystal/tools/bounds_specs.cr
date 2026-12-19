@@ -28,9 +28,15 @@ class Crystal::Command
     input = File.expand_path(options.first)
     abort! "expected a Crystal source file: #{input}", :USAGE_ERROR unless File.file?(input)
     input = File.realpath(input)
+    [output, schema_path].compact.map { |path| File.dirname(path) }.uniq!.each do |directory|
+      BoundsSpecs::OutputFolder.new(directory).check_hard_links
+    end
     # Requiring the input once also works for files already in the prelude.
     source = Compiler::Source.new("#{input}.bounds", %(require #{"./#{File.basename(input)}".inspect}))
-    program = new_compiler.top_level_semantic(source).program
+    # The whole semantic pass, as `build --no-codegen` runs it: the tool
+    # refuses what a build refuses, and the program can then type the calls
+    # the generated spec makes.
+    program = new_compiler.semantic(source).program
     # A method made by a macro or `{% if %}` counts where it was expanded.
     methods = program.list_of_bounded_methods.select do |method|
       expanded = method.location.try(&.expanded_location)
@@ -43,6 +49,7 @@ class Crystal::Command
     if path = output
       relative = ::Path.new(input).relative_to(File.dirname(path)).to_posix
       contents[path] = generator.specs("./#{relative}")
+      generator.check_written_calls
     end
     if path = schema_path
       contents[path] = generator.schemas.to_pretty_json + "\n"

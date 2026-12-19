@@ -111,9 +111,9 @@ describe "crystal tool bounds-specs" do
         number
       end
 
-      @[Bounds(choice: [1])]
+      @[Bounds(choice: [#{Int128::MAX}_i128])]
       def select_one(choice : Int128)
-        raise ArgumentError.new("Invalid choice") unless choice == 1
+        raise ArgumentError.new("Invalid choice") unless choice == Int128::MAX
       end
 
       @[Bounds(limit: #{UInt64::MAX}_u64..#{UInt64::MAX}_u64)]
@@ -123,7 +123,9 @@ describe "crystal tool bounds-specs" do
       CRYSTAL
     run.should contain("accepts number = #{Int128::MIN}_i128")
     run.should contain("accepts number = #{Int128::MAX}_i128")
-    run.should contain("refuses choice = #{Int128::MIN}_i128")
+    # The one neighbor of the listed value that an Int128 holds.
+    run.should contain("accepts choice = #{Int128::MAX}_i128")
+    run.should contain("refuses choice = #{Int128::MAX - 1}_i128")
     run.should contain("accepts limit = #{UInt64::MAX}_u64")
     run.should contain("refuses limit = #{UInt64::MAX - 1}_u64")
   end
@@ -304,7 +306,7 @@ describe "crystal tool bounds-specs" do
   end
 
   it "executes floating-point neighbors and an exhaustive Boolean enumeration" do
-    run = run_boundary_specs(<<-CRYSTAL, 17_u8)
+    run = run_boundary_specs(<<-CRYSTAL, 19_u8)
       @[Bounds(single: 0.5..0.5, double: 1.0..1.0, flag: [true, false])]
       def numeric_edges(single : Float32, double : Float64, flag : Bool)
         raise ArgumentError.new("Invalid single") unless single == 0.5_f32
@@ -433,7 +435,7 @@ describe "crystal tool bounds-specs" do
   end
 
   it "fills the refused value for each kind" do
-    run = run_boundary_specs(<<-'CRYSTAL', 47_u8)
+    run = run_boundary_specs(<<-'CRYSTAL', 49_u8)
       @[Bounds(big: {1_u64..18446744073709551614_u64, "big %{value}"})]
       def big(big : UInt64)
         raise ArgumentError.new("big #{big}") unless 1 <= big <= 18446744073709551614_u64
@@ -570,7 +572,7 @@ describe "crystal tool bounds-specs" do
       File.exists?(output).should be_false
       File.exists?(schema).should be_false
     end
-    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+    run = run_boundary_specs(<<-'CRYSTAL', 8_u8)
       LIMIT = 18014400656965632_i64
 
       @[Bounds(x: 0.0..LIMIT)]
@@ -675,7 +677,7 @@ describe "crystal tool bounds-specs" do
         end
       end
     end
-    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+    run = run_boundary_specs(<<-'CRYSTAL', 8_u8)
       @[Bounds(x: 0.0..0.100000001490116119384765625)]
       def ratio(x : Float32)
         raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= 0.1_f32
@@ -684,14 +686,23 @@ describe "crystal tool bounds-specs" do
     run.should contain("accepts x = Float32.new(#{0.1_f32.to_f64})")
   end
 
-  it "fails the generated default call when the default is outside the bound" do
+  it "refuses a default outside its bound in build and in the tool, and fails the generated default call for one known only at run time" do
     with_tempfile("default.cr", "default_spec.cr") do |source, output|
-      File.write(source, <<-'CRYSTAL')
+      fixture = <<-'CRYSTAL'
         @[Bounds(x: 1..10)]
         def scaled(x : Int32 = 0)
           raise ArgumentError.new("Invalid x") unless 1 <= x <= 10
         end
         CRYSTAL
+      File.write(source, fixture)
+      {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+        capture_result_within(args).should(be_failure(1)).error.should contain("default 0 for 'x' is outside 1..10")
+        File.exists?(output).should be_false
+      end
+      # A default the compiler cannot compute is checked when the generated
+      # spec calls the method with it.
+      File.write(source, fixture.sub("x : Int32 = 0", %(x : Int32 = "".size)))
+      capture_result_within([crystal, "build", "--no-codegen", "--no-color", source]).should be_success
       capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
       run = capture_result_within([crystal, "spec", output, "--no-color"])
       run.should(be_failure(1)).output.should contain("7 examples, 0 failures, 1 errors, 0 pending")
@@ -699,7 +710,7 @@ describe "crystal tool bounds-specs" do
     end
   end
 
-  it "runs the source's top-level code before the examples" do
+  it "runs the source's top-level code before the examples, and still runs them when that code exits" do
     with_tempfile("toplevel.cr", "toplevel_spec.cr") do |source, output|
       fixture = <<-'CRYSTAL'
         puts "top-level code ran"
@@ -712,9 +723,13 @@ describe "crystal tool bounds-specs" do
       capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
       run = capture_result_within([crystal, "spec", output, "--no-color"])
       run.should(be_failure(1)).output.should start_with("top-level code ran\n")
+      run.output.should contain("7 examples, 2 failures, 0 errors, 0 pending")
+      # The source is required after the examples, so they are listed
+      # before its top-level code runs: an exit there still runs them.
       File.write(source, fixture + "\nexit 0\n")
       run = capture_result_within([crystal, "spec", output, "--no-color"])
-      run.should(be_success).output.should contain("0 examples, 0 failures, 0 errors, 0 pending")
+      run.should(be_failure(1)).output.should start_with("top-level code ran\n")
+      run.output.should contain("7 examples, 2 failures, 0 errors, 0 pending")
     end
   end
 
@@ -750,6 +765,61 @@ describe "crystal tool bounds-specs" do
     end
   end
 
+  it "refuses what a macro writes into a called body, in build and in the tool, which types the same program" do
+    with_tempfile("written.cr", "written_spec.cr") do |source, output|
+      valid = "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n"
+      {
+        "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\np read",
+        "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend",
+        %(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\np read),
+        "alias MyBounds = Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend",
+      }.each do |code|
+        File.write(source, valid + code)
+        {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+          capture_result_within(args).should(be_failure(1)).error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+          File.exists?(output).should be_false
+        end
+      end
+    end
+  end
+
+  it "reads Bounds text in a string, a comment or a namespace's own annotation as what it is, in build and in the tool" do
+    with_tempfile("text.cr", "text_spec.cr") do |source, output|
+      valid = "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n"
+      {
+        %(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend\np read),
+        "def read\n{% begin %}\n# @[\t::Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend\np read",
+        "module Mine\nannotation Bounds\nend\ndef self.read\n@[Bounds]\nx = 1\nx\nend\nend\np Mine.read",
+      }.each do |code|
+        File.write(source, valid + code)
+        capture_result_within([crystal, "build", "--no-codegen", "--no-color", source]).should be_success
+        capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+        File.delete(output)
+      end
+    end
+  end
+
+  it "refuses an unknown annotation on a local variable, in build and in the tool" do
+    with_tempfile("unknown.cr", "unknown_spec.cr") do |source, output|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n@[NoSuchAnnotation]\ny = 1\np y")
+      {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+        capture_result_within(args).should(be_failure(1)).error.should contain("undefined constant NoSuchAnnotation")
+        File.exists?(output).should be_false
+      end
+    end
+  end
+
+  it "refuses to write a spec whose calls would not compile, and writes nothing" do
+    with_tempfile("broken.cr", "broken_spec.cr", "broken.json") do |source, output, schema|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef broken(x : Int32) : Int32\n  x.no_such_method\nend\n")
+      capture_result_within([crystal, "build", "--no-codegen", "--no-color", source]).should be_success
+      result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema])
+      result.should(be_failure(1)).error.should contain("cannot write a spec that passes: the generated call broken(x: 1) does not compile: undefined method 'no_such_method' for Int32")
+      File.exists?(output).should be_false
+      File.exists?(schema).should be_false
+    end
+  end
+
   it "refuses Bounds inside a constant's value, in build and in the tool" do
     with_tempfile("constant.cr", "constant_spec.cr") do |source, output|
       valid = "@[Bounds(x: 1..2)]\ndef ok(x : Int32)\nend\n"
@@ -757,6 +827,9 @@ describe "crystal tool bounds-specs" do
         "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\np LIMIT",
         "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\nend\np Holder::SIZE",
         "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend\np F.call(1)",
+        # In the text of a macro block there, read or not (#490).
+        "LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend",
+        "LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\np LIMIT",
       }.each do |code|
         File.write(source, valid + code)
         {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
@@ -832,10 +905,9 @@ private def run_case_specs(fixture : String) : Process::Result
   end
 end
 
-# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
-# one example per case that needs the generated spec run or the output
-# folder inspected. A `pending` example is a case that does not work yet;
-# its name carries the case id and its issue.
+# The #442 case book (CASES.md in the PR's evidence folder): one example per
+# case that needs the generated spec run or the output folder inspected,
+# named with the case id. Every case is an ordinary example.
 describe "crystal tool bounds-specs case book" do
   it "WT01: runs a wrong-type probe for a :nilable union of Bool, String, Char and Nil" do
     run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Nil)\n  x\nend\n", 3_u8)
@@ -894,46 +966,152 @@ describe "crystal tool bounds-specs case book" do
     end
   end
 
-  pending "WT02 (#498): runs a wrong-type probe the compiler refuses for a union that also accepts Symbol and Int32" do
+  it "WT02 (#498): runs a wrong-type probe the compiler refuses for a union that also accepts Symbol and Int32" do
     run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Int32 | Nil)\n  x\nend\n", 3_u8)
     run.should contain("refuses the wrong type for x")
   end
 
-  pending "WT03 (#498): runs a wrong-type probe for a union of Bool, String, Char, Symbol and Nil" do
+  it "WT03 (#498): runs a wrong-type probe for a union of Bool, String, Char, Symbol and Nil" do
     run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Nil)\n  x\nend\n", 3_u8)
     run.should contain("refuses the wrong type for x")
   end
 
-  pending "OTH03 (#469): a source that exits at the top level never gives a green run of 0 examples" do
-    run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  raise ArgumentError.new(\"Invalid v\") unless 1 <= v <= 2\n  v\nend\nexit\n")
-    (run.status.success? && run.output.includes?("0 examples")).should be_false
-  end
-
-  pending "OTH04 (#470): the generated spec fails a float guard that lets NaN through" do
-    run_case_specs("@[Bounds(x: 0.0..1.0)]\ndef ratio(x : Float64)\n  raise ArgumentError.new(\"Invalid x\") if x < 0.0 || x > 1.0\n  x\nend\n").should be_failure
-  end
-
-  pending "OTH05 (#470): the generated spec fails a one-sided guard on an allowed-value list" do
-    run_case_specs("@[Bounds(mode: [1, 2])]\ndef pick(mode : Int32)\n  raise ArgumentError.new(\"Invalid mode\") unless mode >= 1\n  mode\nend\n").should be_failure
-  end
-
-  pending "OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses up front, naming the folder and the missing hard links" do
-    with_tempfile("out03.cr", "out03.dmg") do |source, image|
-      File.write(source, "@[Bounds(x: 1..2)]\ndef out03(x : Int32)\nend")
-      Process.run("hdiutil", ["create", "-size", "16m", "-fs", "MS-DOS", "-volname", "B442FAT", image]).success?.should be_true
-      attach = Process.capture_result("hdiutil", "attach", "-nobrowse", image)
-      volume = attach.output.lines.compact_map { |line| line.split('\t').last.strip.presence }.find!(&.starts_with?("/Volumes/"))
-      begin
-        result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(volume, "out03_spec.cr")])
-        if result.status.success?
-          File.read(File.join(volume, "out03_spec.cr")).should contain(%(describe "::out03"))
-        else
-          result.error.should contain("#{volume} does not support hard links")
-          Dir.children(volume).reject(&.starts_with?('.')).should be_empty
+  it "OTH01 (#467): a bounded initialize gets specs through Type.new, the OpenAPI key Type.new and docs under .new" do
+    with_tempfile("crate.cr", "crate_spec.cr", "crate.json", "crate_docs") do |source, output, schema, docs|
+      File.write(source, <<-'CRYSTAL')
+        class Crate
+          @[Bounds(size: 1..2)]
+          def initialize(size : Int32)
+            raise ArgumentError.new("Invalid size") unless 1 <= size <= 2
+          end
         end
-      ensure
-        Process.run("hdiutil", ["detach", volume])
-      end
+        CRYSTAL
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema]).should be_success
+      File.read(output).should contain("Crate.new(size: 2)")
+      File.read(schema).should contain(%("Crate.new"))
+      run = capture_result_within([crystal, "spec", output, "--no-color", "--verbose"])
+      run.should(be_success).output.should contain("7 examples, 0 failures, 0 errors, 0 pending")
+      run.output.should contain("Crate.new")
+      run.output.should contain("accepts size = 2")
+      run.output.should contain("refuses missing size")
+
+      capture_result_within([crystal, "docs", "--project-name=Crate", "--project-version=1", "-o", docs, source]).should be_success
+      page = File.read(File.join(docs, "Crate.html"))
+      start = page.index(%(id="new(size:Int32)-class-method")) || fail "expected the constructor on the page"
+      section = page[start..]
+      section.should contain("<strong>Bounds</strong>")
+      section.should contain("<code>size</code> 1..2 (non-nil)")
     end
   end
+
+  it "OTH02 (#468): runs the specs of a keyword-only method" do
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      @[Bounds(port: 1..2)]
+      def connect(*, port : Int32)
+        raise ArgumentError.new("Invalid port") unless 1 <= port <= 2
+        port
+      end
+      CRYSTAL
+    run.should contain("accepts port = 2")
+  end
+
+  it "CT17 (#472): runs the specs of a class method on a generic class" do
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      class Box(T)
+        @[Bounds(x: 1..2)]
+        def self.read(x : Int32)
+          raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+          x
+        end
+      end
+      CRYSTAL
+    run.should contain("Box(T).read")
+    run.should contain("accepts x = 2")
+  end
+
+  it "OTH06 (#471): runs the specs of a byte-count bound on Bytes, and catches a guard one byte too wide" do
+    fixture = <<-'CRYSTAL'
+      @[Bounds(b: 1..16)]
+      def take(b : Bytes)
+        raise ArgumentError.new("Invalid b") unless 1 <= b.size <= 16
+        b.size
+      end
+      CRYSTAL
+    run = run_boundary_specs(fixture, 7_u8)
+    run.should contain("accepts b = Bytes.new(16)")
+    run.should contain("refuses b = Bytes.new(17)")
+    run_case_specs(fixture.sub("b.size <= 16", "b.size <= 17")).should be_failure(1)
+  end
+
+  it "FX06 (#471): -o and --openapi both write for a length bound on Array(Item?), and the spec passes" do
+    with_tempfile("items.cr", "items_spec.cr", "items.json") do |source, output, schema|
+      File.write(source, <<-'CRYSTAL')
+        class Item
+        end
+
+        @[Bounds(x: 0..2)]
+        def take(x : Array(Item?)) : Int32
+          raise ArgumentError.new("Invalid x") unless x.size <= 2
+          x.size
+        end
+        CRYSTAL
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output, "--openapi", schema]).should be_success
+      File.read(schema).should contain(%("maxItems": 2))
+      File.read(schema).should_not contain(%("items"))
+      run = capture_result_within([crystal, "spec", output, "--no-color"])
+      run.should(be_success).output.should contain("6 examples, 0 failures, 0 errors, 0 pending")
+    end
+  end
+
+  it "OTH03 (#469): a source that exits at the top level still has its examples run and reported" do
+    run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  raise ArgumentError.new(\"Invalid v\") unless 1 <= v <= 2\n  v\nend\nexit\n")
+    run.should(be_success).output.should contain("7 examples, 0 failures, 0 errors, 0 pending")
+    run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  raise ArgumentError.new(\"Invalid v\") unless 1 <= v <= 2\n  v\nend\nexit 3\n")
+    run.status.success?.should be_false
+  end
+
+  # The documented limit of OTH03: `LibC._exit` ends the process without
+  # running anything registered to run at exit, the examples included, and
+  # no code of the spec can run after it.
+  it "OTH03 limit: a source that calls LibC._exit at the top level ends the run before any example is reported" do
+    run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  v\nend\nLibC._exit(0)\n")
+    run.output.should_not contain("examples,")
+  end
+
+  it "OTH04 (#470): the generated spec fails a float guard that lets NaN through" do
+    run = run_case_specs("@[Bounds(x: 0.0..1.0)]\ndef ratio(x : Float64)\n  raise ArgumentError.new(\"Invalid x\") if x < 0.0 || x > 1.0\n  x\nend\n")
+    run.should(be_failure(1)).output.should contain("refuses x = Float64::NAN")
+    run_boundary_specs("@[Bounds(x: 0.0..1.0)]\ndef ratio(x : Float64)\n  raise ArgumentError.new(\"Invalid x\") unless 0.0 <= x <= 1.0\n  x\nend\n", 8_u8).should contain("refuses x = Float64::NAN")
+  end
+
+  it "OTH05 (#470): the generated spec fails a one-sided guard on an allowed-value list" do
+    run = run_case_specs("@[Bounds(mode: [1, 2])]\ndef pick(mode : Int32)\n  raise ArgumentError.new(\"Invalid mode\") unless mode >= 1\n  mode\nend\n")
+    run.should(be_failure(1)).output.should contain("refuses mode = 3")
+    run_boundary_specs("@[Bounds(mode: [1, 2])]\ndef pick(mode : Int32)\n  raise ArgumentError.new(\"Invalid mode\") unless mode == 1 || mode == 2\n  mode\nend\n", 7_u8).should contain("refuses mode = 0")
+  end
+
+  {% if flag?(:darwin) %}
+    # A FAT volume has no hard links. The tool tries the folder before it
+    # compiles anything, so nothing is written there or beside it.
+    it "OUT03 (#483): refuses an output folder on a filesystem without hard links up front, naming the folder and the missing hard links" do
+      with_tempfile("out03.cr", "out03.dmg", "out03.json") do |source, image, schema|
+        File.write(source, "@[Bounds(x: 1..2)]\ndef out03(x : Int32)\nend")
+        Process.run("hdiutil", ["create", "-size", "16m", "-fs", "MS-DOS", "-volname", "B442FAT", image]).success?.should be_true
+        attach = Process.capture_result("hdiutil", "attach", "-nobrowse", image)
+        volume = attach.output.lines.compact_map { |line| line.split('\t').last.strip.presence }.find!(&.starts_with?("/Volumes/"))
+        begin
+          message = "#{volume} does not support hard links, which keep an output from replacing a file; write the outputs to a folder on a filesystem that has them"
+          result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(volume, "out03_spec.cr")])
+          result.should(be_failure(1)).error.should contain(message)
+          # One output on the volume refuses the other too, before either is written.
+          result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(volume, "out03_spec.cr"), "--openapi", schema])
+          result.should(be_failure(1)).error.should contain(message)
+          File.exists?(schema).should be_false
+          Dir.children(volume).reject(&.starts_with?('.')).should be_empty
+        ensure
+          Process.run("hdiutil", ["detach", volume])
+        end
+      end
+    end
+  {% end %}
 end

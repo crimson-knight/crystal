@@ -104,8 +104,11 @@ module Crystal
         getter exponent : Int64
 
         # Takes the sign, the significant digits and the power of ten they
-        # are scaled by, as `parse` and `of` produce them.
-        def initialize(@negative : Bool, @digits : String, @exponent : Int64)
+        # are scaled by, as `parse` and `of` produce them. The exponent is
+        # held within half of Int64 either way, far past anything a float
+        # can hold, so a digit count added to it always fits an Int64.
+        def initialize(@negative : Bool, @digits : String, exponent : Int64)
+          @exponent = exponent.clamp(Int64::MIN // 2, Int64::MAX // 2)
         end
 
         # Reads decimal text: an optional sign, digits with an optional

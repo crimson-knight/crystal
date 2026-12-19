@@ -37,6 +37,8 @@ module Crystal
     getter list_of_message_parts : Array(String)
     # Whether the declaration names an exception class or a message.
     getter? declares_rejection : Bool = false
+    # The range or list as the declaration writes it.
+    getter rule_text : String = ""
 
     # Resolves all constraints on a method. Raises TypeException for
     # duplicate, untyped, unknown or incompatible fields.
@@ -50,15 +52,20 @@ module Crystal
         fields.each do |pair|
           key = pair.name
           pair.raise "duplicate bound for '#{key}'" if by_field.has_key?(key)
-          restriction = key == "returns" ? method.return_type : parameter(method, pair).restriction
+          parameter = key == "returns" ? nil : parameter(method, pair)
+          restriction = parameter ? parameter.restriction : method.return_type
           pair.raise "@[Bounds] requires an explicit type for '#{key}'" unless restriction
-          if names_no_concrete_type?(restriction, method.free_vars)
+          scope = method.owner.instance_type
+          if waits_for_a_call?(restriction, method, scope)
             pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
           end
-          scope = method.owner.instance_type
           type = scope.lookup_type(restriction, allow_typeof: false)
           pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}" if type.unbound?
-          by_field[key] = new(key, type.remove_alias, pair.value, scope)
+          bound = new(key, type.remove_alias, pair.value, scope)
+          if default_value = parameter.try(&.default_value)
+            bound.check_default(default_value, scope)
+          end
+          by_field[key] = bound
         end
       end
       by_field
@@ -86,21 +93,39 @@ module Crystal
       pair.raise "unknown @[Bounds] parameter '#{key}' on '#{method.name}'"
     end
 
-    # Whether *restriction* mentions `typeof(...)` or one of the method's
-    # free variables (`forall T`) anywhere: in a union, a generic's type or
-    # named arguments, a proc type, a metaclass or a splat.
-    private def self.names_no_concrete_type?(restriction : ASTNode, list_of_free_vars : Array(String)?) : Bool
-      finder = NonConcreteTypeFinder.new(list_of_free_vars || [] of String)
-      restriction.accept(finder)
-      finder.found?
+    # Whether *restriction* has no type of its own until a call gives it
+    # one. No stage gives a method's `forall` variables or its owner's type
+    # parameters a type before a call binds them, so this reads the
+    # restriction as written, by the rules of the stages that bind them
+    # later (see `TypeVariableReader`).
+    def self.waits_for_a_call?(restriction : ASTNode, method : Def, scope : Type) : Bool
+      list_of_names = method.free_vars.try(&.dup) || [] of String
+      if scope.is_a?(GenericType)
+        list_of_names.concat(scope.type_vars)
+      end
+      reader = TypeVariableReader.new(list_of_names, scope.is_a?(GenericType))
+      restriction.accept(reader)
+      reader.found?
     end
 
-    # Walks a type restriction and records whether it names `typeof` or a
-    # free variable.
-    private class NonConcreteTypeFinder < Visitor
+    # Reads a type restriction for what only a call can settle:
+    #
+    # - `typeof(...)`, which is typed where it is used;
+    # - `self` in a generic type, which is the type before its parameters
+    #   are known;
+    # - a path that starts with a `forall` variable or a type parameter of
+    #   the owner. The type lookup reads such a path through the variable
+    #   (`T::Nested` under `forall T` is looked up inside whatever `T`
+    #   becomes), so the first name decides, at any depth: in a union, a
+    #   generic's type or named arguments, a proc type, a metaclass or a
+    #   splat. `::T` names the top-level type.
+    #
+    # A generic's own name is a type, as the call matcher looks it up:
+    # `T(Int32)` names a class `T` even under `forall T`.
+    private class TypeVariableReader < Visitor
       getter? found : Bool = false
 
-      def initialize(@list_of_free_vars : Array(String))
+      def initialize(@list_of_variable_names : Array(String), @owner_is_generic : Bool)
       end
 
       def visit(node : TypeOf) : Bool
@@ -108,14 +133,16 @@ module Crystal
         false
       end
 
-      def visit(node : Path) : Bool
-        name = node.single_name?
-        @found = true if name && @list_of_free_vars.includes?(name)
+      def visit(node : Self) : Bool
+        @found = true if @owner_is_generic
         false
       end
 
-      # A generic's name is the type it instantiates (`T(Int32)` names a
-      # class `T` even under `forall T`), so only its arguments are checked.
+      def visit(node : Path) : Bool
+        @found = true if !node.global? && @list_of_variable_names.includes?(node.names.first)
+        false
+      end
+
       def visit(node : Generic) : Bool
         node.type_vars.each &.accept(self)
         if list_of_named = node.named_args
@@ -153,6 +180,7 @@ module Crystal
         @element_type = array.type_vars.values.first.type.remove_alias.devirtualize
       end
       rule = read_rejection(contract, scope) if contract
+      @rule_text = rule.to_s
 
       case rule
       when RangeLiteral
@@ -204,9 +232,83 @@ module Crystal
       @minimum.nil? && @list_of_values.nil?
     end
 
-    # Whether a range measures characters or array items.
+    # Whether a range measures characters, array items or bytes.
     def length? : Bool
-      @value_type == @value_type.program.string || !@element_type.nil?
+      @value_type == @value_type.program.string || !@element_type.nil? || bytes?
+    end
+
+    # Whether the field is `Bytes` (`Slice(UInt8)`), whose range counts
+    # bytes.
+    def bytes? : Bool
+      program = @value_type.program
+      slice = @value_type.as?(GenericClassInstanceType)
+      !slice.nil? && slice.generic_type == program.slice && slice.type_vars.values.first.type == program.uint8
+    end
+
+    # What a length range counts, for messages and docs.
+    def length_unit : String
+      if bytes?
+        "bytes"
+      elsif @element_type
+        "items"
+      else
+        "characters"
+      end
+    end
+
+    # Refuses a default value the rule does not accept. A default written
+    # as a literal, a constant or arithmetic on them is computed the way
+    # the program computes it; any other default is known only when the
+    # method runs, and the generated spec calls the method with it.
+    def check_default(node : ASTNode, scope : Type) : Nil
+      return if marker? || node.is_a?(NilLiteral)
+
+      if list_of_values = @list_of_values
+        value = default_scalar(node, scope)
+        return if value.nil? || list_of_values.includes?(value)
+        node.raise "default #{node} for '#{@field}' is not one of #{@rule_text}"
+      elsif length?
+        size = default_length(node) || return
+        return if within_range?(size.to_i128)
+        node.raise "default #{node} for '#{@field}' has #{size} #{length_unit}, outside #{@rule_text}"
+      else
+        value = default_scalar(node, scope)
+        return unless value.is_a?(Edge)
+        return if within_range?(value)
+        node.raise "default #{node} for '#{@field}' is outside #{@rule_text}"
+      end
+    end
+
+    private def within_range?(value : Edge) : Bool
+      minimum = @minimum
+      maximum = @maximum
+      return true unless minimum && maximum
+      minimum <= value <= maximum
+    end
+
+    # The length of a default written as a string or array literal.
+    private def default_length(node : ASTNode) : UInt32?
+      if node.is_a?(StringLiteral) && @value_type == @value_type.program.string
+        node.value.size.to_u32
+      elsif node.is_a?(ArrayLiteral) && @element_type
+        node.elements.size.to_u32
+      end
+    end
+
+    # The value of a default in the rule's terms, or nil when it is known
+    # only at run time.
+    private def default_scalar(node : ASTNode, scope : Type) : Scalar?
+      if node.is_a?(StringLiteral)
+        node.value
+      elsif node.is_a?(BoolLiteral)
+        node.value
+      elsif number = ConstantValue.new(@field).number_of?(node, scope)
+        if integer? && number.is_a?(Int::Primitive)
+          number.is_a?(UInt128) && number > Int128::MAX ? number : number.to_i128
+        elsif @value_type.is_a?(FloatType)
+          float32? ? number.to_f32!.to_f64 : number.to_f64!
+        end
+      end
     end
 
     # Whether the field is a concrete integer or abstract Int.
@@ -255,11 +357,11 @@ module Crystal
     # the place in refusals ("a range end", "a listed value").
     private def endpoint(node : ASTNode, scope : Type, role : String) : Edge
       node.raise "'#{@field}' needs both range ends" if node.is_a?(Nop)
-      return named_endpoint(node, scope) if node.is_a?(Path)
+      return named_endpoint(node, scope) if BoundsAnnotation.constant_path(node)
       unless node.is_a?(NumberLiteral) || node.is_a?(StringLiteral) || node.is_a?(BoolLiteral) ||
              node.is_a?(CharLiteral) || node.is_a?(SymbolLiteral) || node.is_a?(NilLiteral)
         requirement = role == "a range end" ? "a number literal" : "a literal"
-        node.raise "#{role} for '#{@field}' must be #{requirement} or a constant path, not #{node}; put the expression in its own constant"
+        node.raise "#{role} for '#{@field}' must be #{requirement}, a constant path or a negated constant path, not #{node}; put the expression in its own constant"
       end
       if length? || integer?
         unless node.is_a?(NumberLiteral) && (node.kind.signed_int? || node.kind.unsigned_int?)
@@ -282,7 +384,7 @@ module Crystal
     # Converts the number a constant holds to the field's terms. Integer
     # domains are checked by the caller, like a literal's; a float field
     # takes the value only under the float rule (`FloatLimit`).
-    private def named_endpoint(path : Path, scope : Type) : Edge
+    private def named_endpoint(path : ASTNode, scope : Type) : Edge
       if length? || integer?
         value = constant_number(path, scope)
         unless value.is_a?(Int::Primitive)
@@ -302,10 +404,13 @@ module Crystal
 
     # Evaluates the constant *path* names. A float literal inside it that
     # its own width cannot hold is refused here, where the field is known.
-    private def constant_number(path : Path, scope : Type) : Number::Primitive
+    private def constant_number(path : ASTNode, scope : Type) : Number::Primitive
       ConstantValue.new(@field).evaluate(path, scope)
     rescue refusal : ConstantValue::LiteralRefusal
-      path.raise "limit #{path} for '#{@field} : #{@value_type}' holds #{refusal.literal}, which #{refusal.limit.explanation}"
+      # The literal sits in the limit's own value, or in a constant the
+      # limit is computed from: name the one to change.
+      holder = refusal.written_in.same?(refusal.limit_constant) ? "holds" : "is #{refusal.limit_constant.value}, and #{refusal.written_in} holds"
+      path.raise "limit #{path} for '#{@field} : #{@value_type}' #{holder} #{refusal.literal}, which #{refusal.limit.explanation}"
     end
 
     # Refuses an integer edge outside the field's domain. *excluded* is the
@@ -315,13 +420,15 @@ module Crystal
       low, high = integer_limits
       return if low <= value <= high
       if excluded
-        label = case node
-                when Path          then "#{node} = #{excluded}"
-                when NumberLiteral then node.value
-                else                    node.to_s
+        label = if BoundsAnnotation.constant_path(node)
+                  "#{node} = #{excluded}"
+                elsif node.is_a?(NumberLiteral)
+                  node.value
+                else
+                  node.to_s
                 end
         node.raise "the last value before #{label} for '#{@field}' is #{value}, outside #{low}..#{high}"
-      elsif node.is_a?(Path)
+      elsif BoundsAnnotation.constant_path(node)
         node.raise "limit #{node} = #{value} for '#{@field}' is outside #{low}..#{high}"
       else
         node.raise "limit for '#{@field}' is outside #{low}..#{high}"
@@ -347,11 +454,22 @@ module Crystal
       if @value_type == @value_type.program.float
         node.raise "@[Bounds] needs Float32 or Float64 for '#{@field}', not the abstract Float"
       end
-      node.raise "a range applies to numbers, String characters or Array items; '#{@field}' is #{@value_type}"
+      node.raise "a range applies to numbers, String characters, Array items or Bytes; '#{@field}' is #{@value_type}"
     end
 
+    # A limit that names a constant is printed as written: `LIMIT`,
+    # `-LIMIT`.
     private def name_of(node : ASTNode) : String?
-      node.to_s if node.is_a?(Path)
+      node.to_s if BoundsAnnotation.constant_path(node)
+    end
+
+    # The constant path a limit names: the path itself, or the path a
+    # single minus sign negates (`-LIMIT`). Nil for anything else.
+    def self.constant_path(node : ASTNode) : Path?
+      return node if node.is_a?(Path)
+      return nil unless node.is_a?(Call) && node.name == "-" && node.args.empty?
+      return nil if node.named_args || node.block || node.block_arg
+      node.obj.as?(Path)
     end
 
     # Reads `{limit, "message"}`, `{limit, ExceptionClass}` or

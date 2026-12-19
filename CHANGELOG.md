@@ -16,6 +16,30 @@
   `src/crystal/vendor/` is regenerated from the tag by
   `scripts/vendor_beryl.rb --tag v0.2.13`.
 
+- **`@[Bounds]` states a method's accepted inputs once.** The new built-in
+  annotation goes directly above a `def` and names ordinary typed parameters
+  (and `returns`): a range for a number, a String's characters, an Array's
+  items or the bytes of a `Bytes`; a list of allowed values; `:non_nil` or
+  `:nilable`. A limit may name a constant (`1..MAX_PORT`, `-LIMIT..LIMIT`),
+  and a rule may name the exception class and message the method raises. The
+  compiler checks every declaration, used or not, including a default that
+  lies outside its bound. `crystal docs` shows a Bounds section per field,
+  and the new `crystal tool bounds-specs FILE -o FILE_spec.cr --openapi
+  FILE.json` writes boundary specs (each accepted edge, each neighbor one
+  step outside with the exact error, wrong types, nil and missing
+  arguments) and OpenAPI 3.1 schema fragments. The annotation declares; the
+  method keeps its own guard, and the generated spec fails when the guard
+  disagrees. See `crystal tool bounds-specs --help` and
+  `doc/man/crystal-tool-bounds-specs.adoc`.
+
+  Upgrade notes: the top-level name `Bounds` is reserved for the annotation,
+  so an application's own top-level `Bounds` type moves into a namespace
+  (inside it, the bare name `Bounds` still means your type). An annotation
+  written where no declaration takes it (above a statement, inside a method
+  body, at the end of a file) used to be dropped unread; its name is now
+  looked up, so a misspelled or missing annotation there is an "undefined
+  constant" error.
+
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its
   own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,

@@ -15,24 +15,31 @@ crystal-tool-bounds-specs - Generate boundary specs and OpenAPI 3.1 schema fragm
 
 == Description
 
-Reads the methods declared in one source file using the compiler's top-level
-semantic pass. A method written in _SOURCE_ is selected whether it is written
-directly or produced there by a macro or `{% if %}`; a method from a file
-_SOURCE_ requires is not. Specify one or both outputs, each at most once.
+Types one source file the way `crystal build --no-codegen` does, with the
+whole semantic pass, so it refuses whatever a build of _SOURCE_ refuses, and
+then reads the methods that carry `@[Bounds]`. A method written in _SOURCE_
+is selected whether it is written directly or produced there by a macro or
+`{% if %}`; a method from a file _SOURCE_ requires is not. Specify one or
+both outputs, each at most once.
 Choose distinct new files in existing directories; any name the directory
 accepts works, up to 255 bytes. Each output is first written beside its
 destination under a short temporary name (`.bounds-XXXXXXXX.tmp`) created
 exclusively, then linked into place. When the command fails, every directory
 is left exactly as it was: no output, no temporary file, and no existing file
 touched, even when the second file cannot be created or its name collides
-with the first on a case-insensitive volume. Outputs get the permissions of
-any new file: 0666 less the umask. The compiler also checks
+with the first on a case-insensitive volume. A folder on a filesystem
+without hard links (FAT, exFAT, some network mounts) cannot take an output
+that way; it is refused by name before anything is compiled. Outputs get the
+permissions of any new file: 0666 less the umask. The compiler also checks
 the declarations during an ordinary build and shows the bounds in HTML and
 JSON API documentation.
 
-The generated spec requires _SOURCE_, so _SOURCE_ should hold declarations
-only: any top-level code in it runs before the examples, and an `exit` there
-ends the run before any example.
+The generated spec lists its examples and then requires _SOURCE_, so
+top-level code in _SOURCE_ runs before the examples. An `exit` there still
+runs and reports every example; an `exit` with a non-zero status ends the
+run with that status, so the run does not pass. Code that ends the process
+without running exit handlers (`LibC._exit`) ends the run before any
+example and reports none; keep that out of _SOURCE_.
 
 [source,crystal]
 ----
@@ -45,16 +52,39 @@ end
 Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a
 constant or its value, a variable, an `include`, an enum member, a parameter,
 or the end of a body or file) it is an error in `crystal build`, `crystal docs`
-and this tool alike. Inside a method or fun the parser refuses it wherever the
-body's own text writes it: in the body, in a body a later redefinition
-replaces, in a block, and in the text of a `{% begin %}`, `{% if %}` or
-`{% for %}` block there, whether or not the macro ever expands. That macro
-text is matched as written, with spaces, line breaks and continued lines
-around `::` (`@[:: Bounds(`), so a string literal inside such a block that
-contains `@[Bounds(` is refused too. A comment inside the annotation's
-spelling there is not matched yet. An annotation that a macro call or a
-`{{ }}` expression produces in a body is refused only when `crystal build`
-types that body. The annotation belongs to the def it is written on: a
+and this tool alike: "@[Bounds] applies to methods". The name is looked up
+as any type name is, once every declaration is known, so an alias of
+`Bounds` is refused in the same places and your own annotation named
+`Bounds` inside a namespace is yours wherever you write it.
+
+Inside a method, a fun or a constant's value the rule covers everything the
+text writes, whether or not anything calls the method or reads the constant:
+the body itself, a body a later redefinition replaces, a block, the text of
+a `{% begin %}`, `{% if %}` or `{% for %}` block, and the text of a macro the
+body calls by name. Macro text is read as the compiler reads code: the
+annotation may be spelled with spaces, line breaks, continued lines and
+comments around `::`, and a string or a comment that only mentions
+`@[Bounds(` is text and compiles. Two limits apply there:
+
+* An annotation in that macro text whose name a macro expression builds
+  (`@[{{ name }}(x: 1..2)]`) is an error, because the text is checked without
+  expanding it. Write the annotation's name out.
+* What only expansion produces exists only where the compiler runs the
+  macro: what a `{{ }}` expression computes
+  (`{{ "@[Bounds(x: 1..2)]".id }}`), what a macro call written inside macro
+  text writes, and what a macro writes that another macro calls. `crystal
+  build`, `crystal spec` and this tool refuse it in a method that is called;
+  `crystal docs`, which types no method body, and a method nothing calls do
+  not see it.
+
+A regular expression written with slashes in macro text inside a body is
+read as code, so `/@[Bounds]/` there is refused; write `%r(@[Bounds])`.
+
+Any other annotation written where no declaration takes it (above a
+statement, inside a body, at the end of a file) must name an annotation that
+exists; an unknown name is "undefined constant".
+
+The annotation belongs to the def it is written on: a
 redefinition or a subclass override without its own `@[Bounds]` has no bound,
 and documentation inherited with `:inherit:` does not carry the Bounds
 section.
@@ -64,8 +94,13 @@ Each key names an ordinary typed parameter by its internal name, so
 and block parameters cannot be bounded. Each bounded parameter carries its own
 type restriction, as in `def initialize(@value : Int32)`, even when an
 instance variable declaration already names the type. The reserved key
-`returns` constrains the explicit result type. A range constrains numbers,
-the character count of a String, or the item count of an Array. For example,
+`returns` constrains the explicit result type. A bounded type must be
+concrete where it is written: a `forall` variable, a type parameter of the
+enclosing generic type, `self` in a generic type and `typeof`, anywhere in
+the restriction (`T`, `T::Nested`, `Array(T)`, `T.class`), have no type until
+a call gives them one and are an error that names the restriction. A range
+constrains numbers, the character count of a String, the item count of an
+Array, or the byte count of `Bytes`. For example,
 `1...4` accepts lengths 1, 2 and 3. An exclusive end is checked as its
 inclusive predecessor, so `0...256` on a UInt8 is `0..255` and `0...257` is
 an error. A nonempty array of scalar values such as `["copy", "move"]` lists
@@ -76,7 +111,13 @@ Integer ranges and lists support every signed and unsigned width through
 the primitive integers `Int8` through `UInt128`. A BigInt argument also
 matches `Int`, so the method itself must refuse BigInt values outside the
 bound; generated specs do not pass BigInt.
-String and Array counts span zero through 2,147,483,647.
+String, Array and Bytes counts span zero through 2,147,483,647.
+
+A parameter's default must satisfy its bound. A default written as a
+literal, a constant or arithmetic on them is checked when the program
+compiles: `@[Bounds(x: 1..10)]` on `def scaled(x : Int32 = 0)` is the error
+"default 0 for 'x' is outside 1..10". A default the program computes only
+when it runs is checked by the generated example that omits the parameter.
 
 A float limit, written as a literal or as a named constant of any declared
 type, is accepted when its value (the number a literal's text writes, or the
@@ -96,7 +137,8 @@ against the same value (`x <= 0.100000001490116119384765625_f32`, or the same
 constant) so the method and the specs agree.
 
 A range end or a listed number may name a constant instead of a literal,
-such as `1..MAX_PORT` or `0..UInt16::MAX`. The compiler looks the constant up
+such as `1..MAX_PORT` or `0..UInt16::MAX`, or the negation of one, such as
+`-LIMIT..LIMIT`. A negated unsigned constant is an error that names it. The compiler looks the constant up
 the way the method body would: the method's namespace, enclosing namespaces
 and ancestors, then the top level, including private constants and constants
 declared later in the file. It computes the value at compile time with the
@@ -119,7 +161,10 @@ documentation also shows each name, as in
 Methods enforce the limits at runtime. The generated specs call the method
 with each accepted edge, exercise each representable outside neighbor with
 `expect_raises(::ArgumentError)` unless the rule names another exception class,
-and check constrained results. Each
+and check constrained results. A float range also refuses NaN, which a
+comparison alone lets through (write `unless low <= x <= high`), and an
+allowed-value list refuses the neighbors of each listed value, which a
+one-sided check lets through. Each
 exception's message must equal `Invalid <parameter>` by default, such as
 `Invalid month`. A parameter's rule takes one of four forms:
 
@@ -148,8 +193,10 @@ the OpenAPI output leaves both out.
 Wrong types,
 forbidden nil and missing required arguments are checked by compiling
 temporary files alongside the generated spec. The wrong-type value is the
-first of `false`, a String, a Char and a Symbol that the parameter refuses;
-a parameter that accepts all four gets a comment in the spec saying so. A defaulted argument can be
+first of `false`, a String, a Char, a Symbol and a number of each integer
+and float type that the compiler refuses for that parameter; a parameter
+that accepts every one of them (`Object`) gets a comment in the spec saying
+so. A defaulted argument can be
 omitted. The compiler for those checks comes from `CRYSTAL_SPEC_COMPILER_BIN`,
 which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
 `PATH`, so set the variable before running a built spec binary directly.
@@ -159,8 +206,12 @@ which `crystal spec` sets. When it is unset they use `crystal-alpha` from the
 Earlier versions allowed applications to define a top-level `Bounds` type.
 The compiler now reserves that name for the built-in annotation. Rename a
 conflicting declaration or move it into a namespace such as `MyApp::Bounds`
-and update its references. Inside a method body, write that annotation with its
-namespace (`@[MyApp::Bounds]`): the parser refuses the bare name `Bounds` there.
+and update its references. Inside that namespace the bare name `Bounds` means
+your annotation, as any name does.
+
+An annotation written where no declaration takes it used to be dropped
+unread. Its name is now looked up, so a misspelled or missing annotation
+there is an "undefined constant" error.
 
 == Options
 
@@ -176,33 +227,42 @@ namespace (`@[MyApp::Bounds]`): the parser refuses the bare name `Bounds` there.
   owning type and every type named anywhere inside the parameter and
   return types (union members, generic arguments, tuple and named tuple
   entries, proc parameter and return types, metaclasses), each as written,
-  so a private union member that a public parent absorbs and a private
-  alias are refused too, and that an
-  instance method's owner has a public `new` callable with zero arguments:
-  every parameter defaulted, or an untyped splat or double splat (a typed
-  one needs arguments). A class method needs a public receiver, abstract
-  classes and modules included. Any other method, and a constructor
-  (`initialize`), is refused with a message naming the type and the reason,
-  and nothing is written. While one
+  so a private union member that a public parent absorbs, a private
+  alias and a public alias whose value names a private type are refused
+  too, and that an
+  instance method's owner has a public `new` the compiler accepts with no
+  arguments (a splat with a type restriction needs one). A class method
+  needs a public receiver, abstract classes and modules included; a class
+  method of a generic class is called on the type's bare name and may not
+  name a type parameter in its signature. A bounded `initialize` is called
+  as `Type.new`. Parameters after a bare `*` are passed by name like every
+  other. Any other method is refused with a message naming the type and the
+  reason, and nothing is written. Every call the spec makes is then typed
+  by the compiler in the same program: a spec that could not compile or
+  pass is never written, and the refusal quotes the call and the compiler's
+  message. While one
   parameter varies, a required parameter whose type accepts nil (a nullable
   union, `Object`, `Value`) is held at nil, with or without a bound, and a parameter whose only rule is `:nilable` needs no
   other fixture. Constrained fields use a single scalar type or an Array,
-  optionally with Nil. A parameter's default must satisfy its bound: the
-  compiler does not check this yet, and the generated call that omits the
-  parameter fails when the method refuses its own default. Generated specs
-  allocate at most 65,536 characters or items, counting the refused
+  optionally with Nil. Generated specs
+  allocate at most 65,536 characters, items or bytes, counting the refused
   neighbor, so `-o` handles length bounds up to 65,535 and refuses a larger
   one by name; `--openapi` given alone exports any count up to
   2,147,483,647. Adjust fixtures for domain-specific inputs and dependent
   parameters.
 *--openapi*=_FILE_::
-  Write JSON keyed by qualified method and field. Numeric bounds map to
+  Write JSON keyed by qualified method and field, for the public methods:
+  the ones the API documentation lists. A bounded `initialize` is keyed
+  `Type.new`. Numeric bounds map to
   `minimum` and `maximum`, String sizes to `minLength` and `maxLength`, Array
-  sizes to `minItems` and `maxItems`, and allowed values to `enum`. A nullable
+  and Bytes sizes to `minItems` and `maxItems`, and allowed values to `enum`.
+  A nullable
   field includes `"null"` in its type and null in any enum. The consumer
   chooses routes and required fields. Supported scalar mappings are integers,
-  Float32, Float64, String, Bool and Nil. Array elements can also be nullable.
-  Duplicate method keys are an error.
+  Float32, Float64, String, Bool and Nil. Array elements can also be nullable;
+  an array whose elements have no scalar mapping (a class of the program)
+  keeps its size limits and leaves `items` out. Bytes is an array of
+  integers. Duplicate method keys are an error.
 *-h*, *--help*::
   Show help.
 

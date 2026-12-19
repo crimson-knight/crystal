@@ -368,12 +368,12 @@ describe Crystal::BoundsAnnotation do
 
   [
     "Char", "Symbol", "Bool", "Pointer(UInt8)", "Tuple(Int32)", "NamedTuple(key: Int32)",
-    "Float32x4", "Int32x4", "StaticArray(UInt8, 2)", "Slice(UInt8)", "Hash(String, Int32)",
+    "Float32x4", "Int32x4", "StaticArray(UInt8, 2)", "Slice(Int8)", "Hash(String, Int32)",
     "Proc(Int32)", "Number", "Float", "Reference", "Struct", "Void", "NoReturn",
   ].each do |type|
     it "accepts only a matching nilability marker for a nonnumeric #{type} range" do
       checked_bound(type, ":non_nil").nullable?.should be_false
-      reason = type == "Float" ? "not the abstract Float" : "a range applies to numbers, String characters or Array items; 'value' is "
+      reason = type == "Float" ? "not the abstract Float" : "a range applies to numbers, String characters, Array items or Bytes; 'value' is "
       expect_raises(Crystal::TypeException, reason) { checked_bound(type, "0..1") }
       expect_raises(Crystal::TypeException, "is :non_nil") { checked_bound(type, ":nilable") }
     end
@@ -383,7 +383,9 @@ describe Crystal::BoundsAnnotation do
     # The exact digits, since the float rule refuses a shorter spelling that rounds.
     {"Float32" => "#{"%.0f" % Float32::MAX.to_f64}.0", "Float64" => "#{"%.0f" % Float64::MAX}.0"}.each do |type, maximum|
       bound = checked_bound(type, "-#{maximum}..#{maximum}")
-      Crystal::BoundsSpecs::Samples.new(bound).refused.should be_empty
+      # Past the last finite value the neighbors are the infinities, and NaN
+      # is refused on every float range.
+      Crystal::BoundsSpecs::Samples.new(bound).refused.should eq(["-#{type}::INFINITY", "#{type}::INFINITY", "#{type}::NAN"])
       expect_raises(Crystal::TypeException, "'value' needs both range ends") { checked_bound(type, "0.0..") }
     end
   end
@@ -391,7 +393,7 @@ describe Crystal::BoundsAnnotation do
   it "rejects wrong scalar kinds and nonliteral expressions" do
     expect_raises(Crystal::TypeException, "allowed-value lists take String, Bool, integer or float values; 'value' is Char") { checked_bound("Char", "['a']") }
     expect_raises(Crystal::TypeException, "allowed-value lists take String, Bool, integer or float values; 'value' is Symbol") { checked_bound("Symbol", "[:a]") }
-    expect_raises(Crystal::TypeException, "a range end for 'value' must be a number literal or a constant path, not (1 + 1)") { checked_bound("Int32", "0..(1 + 1)") }
+    expect_raises(Crystal::TypeException, "a range end for 'value' must be a number literal, a constant path or a negated constant path, not (1 + 1)") { checked_bound("Int32", "0..(1 + 1)") }
     expect_raises(Crystal::TypeException, "single type") { checked_bound("String | Int32", "[1]") }
     expect_raises(Crystal::TypeException, "limit 1.0e40 for 'value : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38") { checked_bound("Float32", "0.0..1.0e40") }
   end
@@ -428,7 +430,7 @@ describe Crystal::BoundsAnnotation do
   it "rejects negative lengths, incompatible return values and conflicting nilability" do
     assert_error "@[Bounds(x: -1..1)]\ndef test(x : Array(String))\nend", "outside 0.."
     assert_error "@[Bounds(returns: [1])]\ndef test : String\nend", "expected a String literal"
-    assert_error "@[Bounds(returns: 0..1)]\ndef test : Bool\nend", "a range applies to numbers, String characters or Array items; 'returns' is Bool"
+    assert_error "@[Bounds(returns: 0..1)]\ndef test : Bool\nend", "a range applies to numbers, String characters, Array items or Bytes; 'returns' is Bool"
     assert_error "@[Bounds(returns: :non_nil)]\ndef test : String?\nend", "is :nilable"
   end
 end
@@ -649,7 +651,7 @@ describe "named limits" do
     {"LIMIT = 0.5", "Int32", "constant LIMIT is a Float64; expected an integer for 'x'"},
     {"LIMIT = Int32::MAX", "String", nil},
     {"LIMIT = Int32::MAX.to_i64 + 1", "String", "limit LIMIT = 2147483648 for 'x' is outside 0..2147483647"},
-    {"LIMIT = 1", "Char", "a range applies to numbers, String characters or Array items; 'x' is Char"},
+    {"LIMIT = 1", "Char", "a range applies to numbers, String characters, Array items or Bytes; 'x' is Char"},
   }.each do |declarations, type, message|
     it "#{message ? "refuses" : "accepts"} #{declarations.inspect} as the limit of a #{type}" do
       code = "#{STUB_LIMITS}\n#{declarations}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : #{type})\nend"
@@ -665,7 +667,8 @@ describe "named limits" do
     expect_raises(Crystal::TypeException, "undefined constant MISSING for 'x'") { bound_in("@[Bounds(x: 0..MISSING)]\ndef read(x : Int32)\nend") }
     expect_raises(Crystal::TypeException, "expected a number or a constant for 'x', got type Int32") { bound_in("@[Bounds(x: 0..Int32)]\ndef read(x : Int32)\nend") }
     expect_raises(Crystal::TypeException, "expected a String literal for 'x'") { bound_in("NAME = \"a\"\n@[Bounds(x: [NAME])]\ndef read(x : String)\nend") }
-    expect_raises(Crystal::TypeException, "a range end for 'x' must be a number literal or a constant path, not -LIMIT") { bound_in("LIMIT = 1\n@[Bounds(x: 0..-LIMIT)]\ndef read(x : Int32)\nend") }
+    expect_raises(Crystal::TypeException, "a range end for 'x' must be a number literal, a constant path or a negated constant path, not LIMIT + 1") { bound_in("LIMIT = 1\n@[Bounds(x: 0..LIMIT + 1)]\ndef read(x : Int32)\nend") }
+    bound_in("LIMIT = 1\n@[Bounds(x: -LIMIT..0)]\ndef read(x : Int32)\nend").minimum.should eq(-1)
   end
 end
 
@@ -873,8 +876,8 @@ describe "placement" do
     end
   end
 
-  # The parser refuses the annotation anywhere inside a method or fun, so
-  # the same error comes whether or not any pass reads the body.
+  # The top-level pass checks every body once all declarations are known,
+  # so the same error comes whether or not anything calls the body.
   {
     "a method body a redefinition replaces" => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend",
     "a {% begin %} block in a method body"  => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
@@ -889,13 +892,18 @@ describe "placement" do
     "a continued line in a macro"           => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
   }.each do |place, code|
     it "rejects Bounds in #{place}, called or not" do
-      expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { top_level_semantic(code) }
-      expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { semantic("#{code}\nread") }
+      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic(code) }
+      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { semantic("#{code}\nread") }
     end
   end
 
   it "names the line of the annotation inside macro text" do
-    error = expect_raises(Crystal::SyntaxException) { parse("def read\n{% begin %}\n1\n  @[Bounds(x: 1..2)]\n{% end %}\nend") }
+    error = expect_raises(Crystal::TypeException) { top_level_semantic("def read\n{% begin %}\n1\n  @[Bounds(x: 1..2)]\n{% end %}\nend") }
+    {error.line_number, error.column_number}.should eq({4, 3})
+  end
+
+  it "names the line of an annotation a comment and a line break split in macro text" do
+    error = expect_raises(Crystal::TypeException) { top_level_semantic("def read\n{% begin %}\n1\n  @[:: # limits\nBounds(x: 1..2)]\n{% end %}\nend") }
     {error.line_number, error.column_number}.should eq({4, 3})
   end
 
@@ -1002,7 +1010,7 @@ describe "the float rule" do
     {"HUGE = 1.0e100_f32", "Float64", "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
     {"TINY = 1.0e-400", "Float64", "limit TINY for 'x : Float64' holds 1.0e-400, which underflows to 0.0 at Float64 precision; the nearest Float64 value to write is 0.0"},
     {"HUGE = 1.0e400", "Float64", "limit HUGE for 'x : Float64' holds 1.0e400, which overflows at Float64 precision"},
-    {"NEG_HUGE : Float32 = -1.0e400", "Float32", "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float64 precision; the nearest Float64 value to write is -1.797693134862315708"},
+    {"NEG_HUGE : Float32 = -1.0e400", "Float32", "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float32 precision; the nearest Float32 value to write is -3.4028234663852885981170418348451692544e38"},
     {"HUGE = 1.0e400", "Int32", "limit HUGE for 'x : Int32' holds 1.0e400, which overflows at Float64 precision"},
     {"BIG = 1e9223372036854775807", "Float64", "limit BIG for 'x : Float64' holds 1e9223372036854775807, which overflows at Float64 precision; the nearest Float64 value to write is 1.797693134862315708"},
     {"TINY = 1.0e-9223372036854775808", "Float32", "limit TINY for 'x : Float32' holds 1.0e-9223372036854775808, which underflows to 0.0 at Float64 precision"},
@@ -1049,10 +1057,10 @@ describe "refusal messages" do
     {"enum Color\nRed\nend", "c: [:a, :b]", "c : Symbol", "allowed-value lists take String, Bool, integer or float values; 'c' is Symbol"},
     {"enum Color\nRed\nend", "c: [Color::Red]", "c : Color", "allowed-value lists take String, Bool, integer or float values; 'c' is Color"},
     {"LIMIT = 1", "x: (1..2)", "x : Int32", "remove the parentheses around the rule for 'x'"},
-    {"LIMIT = 1", "x: -LIMIT..LIMIT", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not -LIMIT; put the expression in its own constant"},
-    {"LIMIT = 1", "x: 0..LIMIT - 1", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not LIMIT - 1; put the expression in its own constant"},
-    {"LIMIT = 1", "x: (-10)..(-1)", "x : Int32", "a range end for 'x' must be a number literal or a constant path, not (-10); put the expression in its own constant"},
-    {"LIMIT = 1", "x: [1, LIMIT + 1]", "x : Int32", "a listed value for 'x' must be a literal or a constant path, not LIMIT + 1; put the expression in its own constant"},
+    {"LIMIT = 1", "x: +LIMIT..LIMIT", "x : Int32", "a range end for 'x' must be a number literal, a constant path or a negated constant path, not +LIMIT; put the expression in its own constant"},
+    {"LIMIT = 1", "x: 0..LIMIT - 1", "x : Int32", "a range end for 'x' must be a number literal, a constant path or a negated constant path, not LIMIT - 1; put the expression in its own constant"},
+    {"LIMIT = 1", "x: (-10)..(-1)", "x : Int32", "a range end for 'x' must be a number literal, a constant path or a negated constant path, not (-10); put the expression in its own constant"},
+    {"LIMIT = 1", "x: [1, LIMIT + 1]", "x : Int32", "a listed value for 'x' must be a literal, a constant path or a negated constant path, not LIMIT + 1; put the expression in its own constant"},
     {"LIMIT = 1", "x: 1..", "x : Int32", "'x' needs both range ends"},
     {"LIMIT = 1", "x: 0.0..", "x : Float64", "'x' needs both range ends"},
     {"LIMIT = 1", "x: 1..2", "x : T) forall T", "@[Bounds] needs a concrete type for 'x', not T"},
@@ -1070,7 +1078,7 @@ describe "refusal messages" do
     {"LIMIT = 1", "x: :non_nil", "x : Array(T.class)?) forall T", "@[Bounds] needs a concrete type for 'x', not "},
     {"LIMIT = 1", "from: 1..2", "from x : Int32", "use the internal name 'x', not 'from'"},
     {"LIMIT = 1", "x: 0.0..1.0", "x : Float", "@[Bounds] needs Float32 or Float64 for 'x', not the abstract Float"},
-    {"LIMIT = 1", "b: 1..16", "b : Bytes", "a range applies to numbers, String characters or Array items; 'b' is Slice(UInt8)"},
+    {"LIMIT = 1", "b: 1..16", "b : Slice(Int8)", "a range applies to numbers, String characters, Array items or Bytes; 'b' is Slice(Int8)"},
     {"LIMIT = 1 / 0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = Infinity for 'x : Float64' is not finite; the nearest Float64 value to write is 1.797693134862315708"},
     {"LIMIT = 0.0 / 0.0", "x: 0.0..LIMIT", "x : Float64", "limit LIMIT = NaN for 'x : Float64' is not finite and has no nearest Float64 value; write a finite number"},
     {"LIMIT = UInt128::MAX", "x: 0.0..LIMIT", "x : Float32", "limit LIMIT = #{UInt128::MAX} for 'x : Float32' overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38"},
@@ -1134,9 +1142,9 @@ describe Crystal::SemanticVisitor do
     end
   end
 
-  describe "#check_bounds_placement" do
-    it "leaves other annotations to their own handling" do
-      top_level_semantic("@[NoSuchAnnotation]\nlimit = 1").program.list_of_bounded_methods.should be_empty
+  describe "#check_annotations_without_declaration" do
+    it "leaves other declared annotations to their own handling" do
+      top_level_semantic("@[Deprecated]\nlimit = 1").program.list_of_bounded_methods.should be_empty
     end
 
     context "at the boundary" do
@@ -1151,12 +1159,20 @@ describe Crystal::SemanticVisitor do
           top_level_semantic("lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend")
         end
       end
+
+      it "refuses a name that is no annotation, above a lib type and above a local" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          top_level_semantic("lib LibSample\n@[NoSuchAnnotation]\ntype Handle = Int32\nend")
+        end
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { top_level_semantic("@[NoSuchAnnotation]\nlimit = 1") }
+        expect_raises(Crystal::TypeException, "Sample is not an annotation, it's a class") { top_level_semantic("class Sample\nend\n@[Sample]\nlimit = 1") }
+      end
     end
   end
 
   describe "#drop_annotations" do
-    it "drops an unknown annotation without an error" do
-      top_level_semantic("@[NoSuchAnnotation]\n1").program.list_of_bounded_methods.should be_empty
+    it "drops a declared annotation without an error" do
+      top_level_semantic("@[Deprecated]\n1").program.list_of_bounded_methods.should be_empty
     end
 
     context "at the boundary" do
@@ -1169,6 +1185,10 @@ describe Crystal::SemanticVisitor do
       it "refuses Bounds dropped at the top level" do
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("@[Bounds(x: 1..2)]\nlimit = 1") }
       end
+
+      it "refuses an unknown annotation dropped at the top level" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { top_level_semantic("@[NoSuchAnnotation]\n1") }
+      end
     end
   end
 
@@ -1178,14 +1198,18 @@ describe Crystal::SemanticVisitor do
     end
 
     context "at the boundary" do
-      it "accepts an unknown annotation left at the end of the file" do
-        top_level_semantic("def read\nend\n@[NoSuchAnnotation]").program.list_of_bounded_methods.should be_empty
+      it "accepts a declared annotation left at the end of the file" do
+        top_level_semantic("def read\nend\n@[Deprecated]").program.list_of_bounded_methods.should be_empty
       end
     end
 
     context "just past the boundary" do
       it "refuses Bounds left at the end of the file" do
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("def read\nend\n@[Bounds(x: 1..2)]") }
+      end
+
+      it "refuses an unknown annotation left at the end of the file" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { top_level_semantic("def read\nend\n@[NoSuchAnnotation]") }
       end
     end
   end
@@ -1301,6 +1325,35 @@ describe Crystal::BoundsAnnotation::FloatLimit do
 end
 
 describe Crystal::BoundsAnnotation::FloatLimit::Digits do
+  describe ".new" do
+    it "keeps the sign, the digits and the exponent it is given" do
+      digits = Digits.new(true, "125", -2_i64)
+      digits.negative?.should be_true
+      digits.digits.should eq("125")
+      digits.exponent.should eq(-2_i64)
+    end
+
+    context "at the boundary" do
+      it "keeps an exponent at half of Int64 either way" do
+        Digits.new(false, "1", Int64::MAX // 2).exponent.should eq(Int64::MAX // 2)
+        Digits.new(false, "1", Int64::MIN // 2).exponent.should eq(Int64::MIN // 2)
+      end
+    end
+
+    context "just past the boundary" do
+      it "holds an exponent beyond half of Int64 at that half, so the digit count added to it fits" do
+        huge = Digits.new(false, "1", Int64::MAX)
+        huge.exponent.should eq(Int64::MAX // 2)
+        huge.at_least_one?.should be_true
+        huge.to_literal.should eq("1.0e#{Int64::MAX // 2}")
+        tiny = Digits.new(false, "1", Int64::MIN)
+        tiny.exponent.should eq(Int64::MIN // 2)
+        tiny.at_least_one?.should be_false
+        tiny.to_literal.should eq("1.0e#{Int64::MIN // 2}")
+      end
+    end
+  end
+
   describe ".parse" do
     it "reads sign, digits and exponent" do
       Digits.parse("-12.50e1").should eq(Digits.new(true, "125", 0_i64))
@@ -1399,6 +1452,74 @@ describe Crystal::BoundsAnnotation::FloatLimit::Digits do
   end
 end
 
+# The annotation starts the parser read in the macro text of *code*: the
+# path of each as written, or nil for a name a macro piece interrupts.
+private class CollectAnnotationHeads < Crystal::Visitor
+  getter list_of_heads = [] of Crystal::MacroAnnotationHead
+
+  def visit(node : Crystal::MacroLiteral) : Bool
+    node.list_of_annotation_heads.try { |list_of_heads| @list_of_heads.concat(list_of_heads) }
+    false
+  end
+
+  def visit(node : Crystal::ASTNode) : Bool
+    true
+  end
+end
+
+private def annotation_heads(code : String) : Array(String?)
+  collector = CollectAnnotationHeads.new
+  parse(code).accept(collector)
+  collector.list_of_heads.map { |head| head.path.try(&.to_s) }
+end
+
+# The `@[` starts the lexer lists for each macro literal token of *text*, as
+# {offset in the token, line, column}, and whether each token is a comment.
+private def macro_literal_tokens(text : String) : Array({Array({Int32, Int32, Int32}), Bool})
+  lexer = Crystal::Lexer.new(text)
+  state = Crystal::Token::MacroState.default
+  list_of_tokens = [] of {Array({Int32, Int32, Int32}), Bool}
+  loop do
+    token = lexer.next_macro_token(state, false)
+    break if token.type.eof? || token.type.macro_end?
+    state = token.macro_state
+    next unless token.type.macro_literal?
+    list_of_starts = lexer.list_of_macro_annotation_starts.map { |start| {start.offset, start.line_number, start.column_number} }
+    list_of_tokens << {list_of_starts, lexer.macro_literal_is_a_comment?}
+  end
+  list_of_tokens
+end
+
+describe Crystal::Lexer do
+  describe "#next_macro_token" do
+    it "lists where @[ is code in macro text" do
+      macro_literal_tokens("y = 1\n  @[Bounds(x: 1..2)]\n").should eq([{[{8, 2, 3}], false}])
+    end
+
+    context "at the boundary" do
+      it "lists every @[ of one token, and one that ends the text" do
+        macro_literal_tokens("@[A] @[B]").should eq([{[{0, 1, 1}, {5, 1, 6}], false}])
+        macro_literal_tokens("x @[").should eq([{[{2, 1, 3}], false}])
+      end
+
+      it "lists none inside a string, a percent literal or a heredoc, and marks a comment" do
+        macro_literal_tokens(%("@[Bounds]"\n)).flat_map(&.[0]).should be_empty
+        macro_literal_tokens("%(@[Bounds])\n").flat_map(&.[0]).should be_empty
+        macro_literal_tokens("<<-TEXT\n@[Bounds]\nTEXT\n").flat_map(&.[0]).should be_empty
+        macro_literal_tokens("# @[Bounds]\n").first.should eq({[] of {Int32, Int32, Int32}, true})
+        macro_literal_tokens("# @[Bounds]\n").flat_map(&.[0]).should be_empty
+      end
+    end
+
+    context "just past the boundary" do
+      it "lists none for @ without [ and refuses text whose string never ends" do
+        macro_literal_tokens("@count = 1\n").flat_map(&.[0]).should be_empty
+        expect_raises(Crystal::SyntaxException) { parse(%(macro make\n"@[Bounds]\nend)) }
+      end
+    end
+  end
+end
+
 describe Crystal::Parser do
   describe "#parse_annotation" do
     it "parses Bounds above a def" do
@@ -1406,33 +1527,127 @@ describe Crystal::Parser do
     end
 
     context "at the boundary" do
-      it "parses another annotation inside a method body" do
+      it "parses an annotation inside a method body, whatever it names" do
         parse("def read\n@[Other]\n1\nend").should be_a(Crystal::Def)
+        parse("def read\n@[Bounds]\n1\nend").should be_a(Crystal::Def)
       end
     end
 
     context "just past the boundary" do
-      it "refuses Bounds inside a method body" do
-        expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { parse("def read\n@[Bounds]\n1\nend") }
+      it "refuses an annotation without a name" do
+        expect_raises(Crystal::SyntaxException) { parse("@[]\ndef read\nend") }
+      end
+    end
+  end
+
+  describe "#read_annotation_head" do
+    it "reads the path an annotation starts with" do
+      Crystal::Parser.new("@[Bounds(x: 1..2)]").read_annotation_head.to_s.should eq("Bounds")
+    end
+
+    context "at the boundary" do
+      it "reads a path across the spaces, comments and line breaks an annotation allows, up to ( or ]" do
+        Crystal::Parser.new("@[ :: # limits\n Mine::Bounds ]").read_annotation_head.to_s.should eq("::Mine::Bounds")
+        Crystal::Parser.new("@[ \\\n Bounds (x: 1)]").read_annotation_head.to_s.should eq("Bounds")
+      end
+
+      it "reads nothing from a start the text ends inside, and says the text ended" do
+        reader = Crystal::Parser.new("@[:: ")
+        reader.read_annotation_head.should be_nil
+        reader.text_ended?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "reads nothing from text that is no annotation start, which a whole parse refuses" do
+        reader = Crystal::Parser.new("@[1]")
+        reader.read_annotation_head.should be_nil
+        reader.text_ended?.should be_false
+        Crystal::Parser.new("@count").read_annotation_head.should be_nil
+        expect_raises(Crystal::SyntaxException) { parse("@[1]\ndef read\nend") }
+      end
+    end
+  end
+
+  describe "#parse_def" do
+    it "marks a method whose body holds an annotation" do
+      parse("def read\n@[Other]\n1\nend").as(Crystal::Def).holds_an_annotation?.should be_true
+    end
+
+    context "at the boundary" do
+      it "marks a method for an annotation on a parameter or in its macro text" do
+        parse("def read(@[Other] x)\nend").as(Crystal::Def).holds_an_annotation?.should be_true
+        parse("def read\n{% begin %}\n@[Other]\n{% end %}\nend").as(Crystal::Def).holds_an_annotation?.should be_true
+      end
+
+      it "leaves a method unmarked for an annotation above it, or one written in a string" do
+        parse("@[Other]\ndef read\n1\nend").as(Crystal::Expressions).expressions.last.as(Crystal::Def).holds_an_annotation?.should be_false
+        parse(%(def read\n"@[Other]"\nend)).as(Crystal::Def).holds_an_annotation?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a method whose body never ends" do
+        expect_raises(Crystal::SyntaxException) { parse("def read\n@[Other]\n1") }
+      end
+    end
+  end
+
+  describe "#parse_macro" do
+    it "marks a macro whose text starts an annotation" do
+      parse("macro make\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend").as(Crystal::Macro).holds_an_annotation?.should be_true
+    end
+
+    context "at the boundary" do
+      it "leaves a macro unmarked when its text starts none, or holds one in a comment only" do
+        parse("macro make\ndef read\nend\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
+        parse("macro make\n# @[Bounds(x: 1..2)]\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
+        parse("macro make\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a macro whose text never ends" do
+        expect_raises(Crystal::SyntaxException) { parse("macro make\n@[Bounds(x: 1..2)]") }
       end
     end
   end
 
   describe "#parse_macro_body" do
-    it "parses a macro block in a method body" do
-      parse("def read\n{% begin %}\n1\n{% end %}\nend").should be_a(Crystal::Def)
+    it "records the annotation a macro block in a method body starts" do
+      annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
     end
 
     context "at the boundary" do
-      it "parses Bounds text that is no annotation, and Bounds above a def in a macro" do
-        parse("def read\n{% begin %}\nBounds\n{% end %}\nend").should be_a(Crystal::Def)
-        parse("macro make\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend").should be_a(Crystal::Macro)
+      it "records nothing for Bounds text that is no annotation: a bare name, a string, a comment" do
+        annotation_heads("def read\n{% begin %}\nBounds\n{% end %}\nend").should be_empty
+        annotation_heads(%(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend)).should be_empty
+        annotation_heads("def read\n{% begin %}\n# @[Bounds(x: 1..2)]\n{% end %}\nend").should be_empty
+        annotation_heads("def read\n{% if false %}\n# see @[\nBounds(1)\n{% end %}\n1\nend").should be_empty
+      end
+
+      it "reads one annotation across a comment, a line break, and a macro block inside a comment" do
+        annotation_heads("def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\n{% end %}\nend").should eq(["::Bounds"])
+        annotation_heads("def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\n{% end %}\nend").should eq(["::Bounds"])
+        annotation_heads("def read\n{% begin %}\n@[:: # use Bounds(x: 1..2) on the method\nDeprecated]\n{% end %}\nend").should eq(["::Deprecated"])
+      end
+
+      it "records a start whose name a macro expression or a macro block interrupts, without a path" do
+        annotation_heads(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\n{% end %}\nend)).should eq([nil])
+        annotation_heads("def read\n{% begin %}\n@[{% if true %}Bounds{% end %}]\n{% end %}\nend").should eq([nil])
+        annotation_heads(%(def read\n{% begin %}\n@[Mine::{{ "Bounds".id }}]\n{% end %}\nend)).should eq([nil])
+      end
+
+      it "keeps the annotation read before a macro expression or a nested block that follows it" do
+        annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend").should eq(["Bounds"])
+        annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend").should eq(["Bounds"])
+        annotation_heads("def read\n{% begin %}\n@[Bounds({{ 1 }}: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
       end
     end
 
     context "just past the boundary" do
-      it "refuses a Bounds annotation in macro text inside a method body" do
-        expect_raises(Crystal::SyntaxException, "@[Bounds] applies to methods") { parse("def read\n{% begin %}\n@[Bounds]\n{% end %}\nend") }
+      it "refuses a macro block that never ends" do
+        expect_raises(Crystal::SyntaxException) { parse("def read\n{% begin %}\n@[Bounds]\nend") }
       end
     end
   end
@@ -1458,23 +1673,32 @@ describe Crystal::TopLevelVisitor do
   end
 end
 
-# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
-# one example per case the compiler decides at build or in the top-level
-# pass that `crystal tool bounds-specs` and `crystal docs` run. A `pending`
-# example is a case that does not work yet; its name carries the case id and
-# the issue that tracks it.
+# The #442 case book (CASES.md in the PR's evidence folder): one example per
+# case the compiler decides, named with the case id. Every case is an
+# ordinary example. A case the language's own rules put out of reach is a
+# documented limit, and its example pins the limit (DECISIONS.md in the same
+# folder gives the reasoning).
 private CASE_PLACEMENT = "@[Bounds] applies to methods. Name the parameters on the method annotation"
+private CASE_COMPUTED  = "an annotation in macro text inside a method, fun or constant must have its name written out"
 
-# What one pass makes of a case: "compiles", or the error message.
+# What one pass makes of a case: "compiles", or the message of the error
+# it stops at (the innermost one, when the error comes from a method the
+# program calls).
 private def case_outcome(& : ->) : String
   yield
   "compiles"
 rescue error : Crystal::CodeError
-  error.message.to_s
+  message = error.message
+  while error.is_a?(Crystal::TypeException) && (inner = error.inner)
+    error = inner
+    message = inner.message || message
+  end
+  message.to_s
 end
 
-# The outcome of the top-level pass (the tool), of the same pass with docs
-# on, and of the full semantic pass (build), each cut to *message* when it
+# The outcome of the top-level pass (`crystal docs` stops there), of the
+# same pass with docs on, and of the whole semantic pass (`crystal build`
+# and `crystal tool bounds-specs` run it), each cut to *message* when it
 # contains it.
 private def case_outcomes(code : String, message : String = CASE_PLACEMENT) : Array(String)
   [
@@ -1482,16 +1706,6 @@ private def case_outcomes(code : String, message : String = CASE_PLACEMENT) : Ar
     case_outcome { top_level_semantic(code, wants_doc: true) },
     case_outcome { semantic(code) },
   ].map { |text| text.includes?(message) ? message : text }
-end
-
-# Refused with *message* in every pass.
-private def case_refused_everywhere(code : String, message : String = CASE_PLACEMENT) : Nil
-  case_outcomes(code, message).should eq([message] * 3)
-end
-
-# Compiles in every pass.
-private def case_compiles(code : String) : Nil
-  case_outcomes(code).should eq(["compiles"] * 3)
 end
 
 describe "case book: placement" do
@@ -1505,11 +1719,28 @@ describe "case book: placement" do
     "PL07: @[:: and a line break in {% if false %} text" => "def read\n{% if false %}\n@[::\n  Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
     "PL09: a continued line in macro text"               => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
     "PL10: a tab and CRLF after :: in {% for %} text"    => "def read\n{% for i in [1] %}\n@[::\t\r\n Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL19: a user's own Bounds used bare in a body"      => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Bounds]\nx = 1\nx\nend\nend\nMine.read",
     "PL26: a body a later definition replaces"           => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\nread",
     "PL27: {% if true %} text in a called body"          => "def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\nread",
     "PL28: @[::Bounds] written in a body"                => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
     "PL29: a fun body"                                   => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
+    # The lexer reads the comment as a comment and the parser reads the
+    # annotation across it (#495).
+    "PL08: @[:: then a comment, then Bounds on the next line, in macro text" => "def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL14: a macro block inside a comment that splits @[:: from Bounds("     => "def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    # The text of a macro the body calls by name is the body's text (#496).
+    "PL16: a macro call in a called body that writes @[Bounds]"    => "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nread",
+    "PL32: a macro call in an uncalled body that writes @[Bounds]" => "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend",
+    # The name is looked up as any type name is, so an alias names Bounds
+    # too (#491).
+    "PL21: an alias of Bounds above a top-level local" => "alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]\ny = 1\ny",
+    "PL22: an alias of Bounds at the end of the file"  => "alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]",
+    "PL23: an alias of Bounds inside a method body"    => "alias MyBounds = Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend\nread",
+    # A constant's value is read like a body, macro text included (#490,
+    # #488).
+    "PL24: Bounds in {% begin %} inside an unread constant's value"           => "LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend",
+    "PL25: Bounds in {% if true %} inside a constant's value that is read"    => "LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\nLIMIT",
+    "H02: Bounds in macro text before a {{ }} expression in an uncalled body" => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend",
+    "H02: Bounds in macro text before a nested {% if %} in an uncalled body"  => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend",
   }.each do |place, code|
     it "#{place}: refused in build, docs and the tool" do
       case_outcomes(code).should eq([CASE_PLACEMENT] * 3)
@@ -1523,58 +1754,112 @@ describe "case book: placement" do
     "PL20: a user's own @[Mine::Bounds] in a body"               => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Mine::Bounds]\nx = 1\nx\nend\nend\nMine.read",
     "PL30: Deprecated in a constant's value"                     => "LIMIT = begin\n@[Deprecated]\ny = 1\ny\nend\nLIMIT",
     "PL31: a bounded initialize with an ivar parameter"          => "class Crate\n@[Bounds(port: 1..2)]\ndef initialize(@port : Int32)\nend\nend\nCrate.new(1)",
+    # Text inside a string literal or a comment is text (#482).
+    "PL15: a string literal containing @[Bounds( in macro text"     => %(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend\nread),
+    "PL15: a percent literal and a heredoc containing @[Bounds("    => "def read\n{% begin %}\na = %(@[Bounds(x: 1..2)])\nb = <<-TEXT\n  @[Bounds(x: 1..2)]\n  TEXT\n{% end %}\nend\nread",
+    "H01: a comment holding a whole @[::Bounds(...)] in macro text" => "def read\n{% begin %}\n# @[\t::Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend\nread",
+    # A bare name is looked up from where it is written, so inside Mine it
+    # is Mine's own annotation.
+    "PL19: a user's own Bounds used bare in a body of its namespace" => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Bounds]\nx = 1\nx\nend\nend\nMine.read",
+    "PL19: a user's own Bounds used bare in macro text"              => "module Mine\nannotation Bounds\nend\ndef self.read\n{% begin %}\n@[Bounds]\nx = 1\nx\n{% end %}\nend\nend\nMine.read",
   }.each do |place, code|
     it "#{place}: compiles" do
       case_outcomes(code).should eq(["compiles"] * 3)
     end
   end
 
-  pending "PL08 (#495): @[:: then a comment, then Bounds on the next line, in macro text: refused in build, docs and the tool" do
-    case_refused_everywhere("def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend")
+  it "PL19: a namespace's own Bounds does not hide ::Bounds written with its global path" do
+    case_outcomes("module Mine\nannotation Bounds\nend\ndef self.read\n@[::Bounds(x: 1..2)]\nx = 1\nx\nend\nend").should eq([CASE_PLACEMENT] * 3)
   end
 
-  pending "PL14 (#495): a macro block inside a comment that splits @[:: from Bounds(: refused in build, docs and the tool" do
-    case_refused_everywhere("def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend")
+  it "PL16, PL32: the refusal names the macro, where its text writes @[Bounds], and the call" do
+    error = expect_raises(Crystal::TypeException) { top_level_semantic("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend") }
+    error.message.to_s.should contain("#{CASE_PLACEMENT}. Macro 'limits' writes @[Bounds] at ")
+    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun or constant")
+    error.line_number.should eq(6)
   end
 
-  pending "PL15 (#482): a string literal containing @[Bounds( in macro text: compiles" do
-    case_compiles(%(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend\nread))
+  it "PL16: a macro of a type, called by its path or from inside the type, is found as the compiler finds it" do
+    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\ndef read\nHolder.limits\nend").should eq([CASE_PLACEMENT] * 3)
   end
 
-  pending "PL16 (#496): a macro call in a called body that writes @[Bounds]: refused in build, docs and the tool" do
-    case_refused_everywhere("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nread")
+  it "PL16: a macro that writes a bounded method is legal where it is called outside a body, and a same-named method call is left alone" do
+    case_outcomes("macro reader(name)\n@[Bounds(x: 1..2)]\ndef {{name.id}}(x : Int32)\nend\nend\nreader read").should eq(["compiles"] * 3)
+    case_outcomes("macro limits\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend\nclass Holder\ndef self.limits\n1\nend\nend\ndef use\nHolder.limits\nend\nuse").should eq(["compiles"] * 3)
   end
 
-  pending "PL17 (#496): a {{ }} expression in a called body that writes @[Bounds]: refused in build, docs and the tool" do
-    case_refused_everywhere(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread))
+  # PL17 (#496) is the documented limit of the placement check: Crystal runs
+  # a macro expression only where it types the body that holds it. What the
+  # expression computes is checked there (build, and the tool for a body
+  # the program calls); `crystal docs` types no body, and no pass types a
+  # body nothing calls.
+  it "PL17: a {{ }} expression in a called body that writes @[Bounds]: refused by build and the tool, a documented limit for docs" do
+    case_outcomes(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).should eq(["compiles", "compiles", CASE_PLACEMENT])
   end
 
-  pending "PL18 (#496): an annotation name built by {{ }} in {% begin %} text of an uncalled body: refused in build, docs and the tool" do
-    case_refused_everywhere(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend))
+  it "PL17: the same expression in a body nothing calls is never run, a documented limit" do
+    case_outcomes(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend)).should eq(["compiles"] * 3)
   end
 
-  pending "PL32 (#496): a macro call in an uncalled body that writes @[Bounds]: refused in build, docs and the tool" do
-    case_refused_everywhere("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend")
+  it "PL17: an unknown annotation or an alias of Bounds a {{ }} expression writes is refused where the body is typed" do
+    case_outcomes(%(def read\n{{ "@[NoSuchAnnotation]\\ny = 1".id }}\nend\nread), "undefined constant NoSuchAnnotation").last.should eq("undefined constant NoSuchAnnotation")
+    case_outcomes(%(alias MyBounds = Bounds\ndef read\n{{ "@[MyBounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).last.should eq(CASE_PLACEMENT)
   end
 
-  pending "PL21 (#491): an alias of Bounds above a top-level local: refused in build, docs and the tool" do
-    case_refused_everywhere("alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]\ny = 1\ny")
+  it "PL17: a macro call written inside macro text, and a macro another macro calls, write @[Bounds] only once expanded: the same limit" do
+    call_in_text = "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n{% begin %}\nlimits\n{% end %}\n1\nend"
+    case_outcomes(call_in_text).should eq(["compiles"] * 3)
+    case_outcomes(call_in_text + "\nread").should eq(["compiles", "compiles", CASE_PLACEMENT])
+    call_in_a_macro = "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nmacro outer\nlimits\nend\ndef read\nouter\n1\nend"
+    case_outcomes(call_in_a_macro).should eq(["compiles"] * 3)
+    case_outcomes(call_in_a_macro + "\nread").should eq(["compiles", "compiles", CASE_PLACEMENT])
   end
 
-  pending "PL22 (#491): an alias of Bounds at the end of the file: refused in build, docs and the tool" do
-    case_refused_everywhere("alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]")
+  # PL18 (#496) is a strict rule: an annotation in body macro text must have
+  # its name written out, because the text is checked without running it.
+  {
+    "PL18: an annotation name built by {{ }} in {% begin %} text of an uncalled body" => %(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend),
+    "PL18: the last part of an annotation path built by {{ }}"                        => %(def read\n{% begin %}\n@[Mine::{{ "Bounds".id }}]\ny = 1\n{% end %}\n1\nend),
+    "PL18: an annotation name a nested {% if %} writes"                               => "def read\n{% begin %}\n@[{% if true %}Bounds{% end %}(x: 1..2)]\ny = 1\n{% end %}\n1\nend",
+    "PL18: an annotation name built by {{ }} in a constant's value"                   => %(LIMIT = begin\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\ny\n{% end %}\nend),
+  }.each do |place, code|
+    it "#{place}: refused in build, docs and the tool, with the fix in the message" do
+      case_outcomes(code, CASE_COMPUTED).should eq([CASE_COMPUTED] * 3)
+    end
   end
 
-  pending "PL23 (#491): an alias of Bounds inside a method body: refused in build, docs and the tool" do
-    case_refused_everywhere("alias MyBounds = Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend\nread")
+  it "PL18: the whole message says why and what to write" do
+    error = expect_raises(Crystal::TypeException) { top_level_semantic(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend)) }
+    error.message.should eq("an annotation in macro text inside a method, fun or constant must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression")
+    {error.line_number, error.column_number}.should eq({3, 1})
   end
 
-  pending "PL24 (#490): Bounds in {% begin %} inside an unread constant's value: refused in build, docs and the tool" do
-    case_refused_everywhere("LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend")
+  it "PL18: a computed annotation name stays legal in macro text outside a body, and in a comment inside one" do
+    case_outcomes(%(macro make(name)\n@[{{ name.id }}]\ndef read\nend\nend\nmake Deprecated)).should eq(["compiles"] * 3)
+    case_outcomes(%(def read\n{% begin %}\n# @[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend\nread)).should eq(["compiles"] * 3)
   end
 
-  pending "PL25 (#488): Bounds in {% if true %} inside a constant's value that is read: refused in build, docs and the tool" do
-    case_refused_everywhere("LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\nLIMIT")
+  # A documented limit of reading macro text as written: `/.../` there is
+  # code to the macro lexer, which cannot tell a regex from a division.
+  it "limit: @[Bounds] inside a /regex/ in body macro text is read as an annotation; %r(...) is read as a literal" do
+    case_outcomes("def read\n{% begin %}\n/@[Bounds]/\n{% end %}\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("def read\n{% begin %}\n%r(@[Bounds])\n{% end %}\nend").should eq(["compiles"] * 3)
+  end
+
+  it "OTH08 (#475): an unknown annotation is an error wherever no declaration takes it, as on a class" do
+    {
+      "@[NoSuchAnnotation]\ny = 1\ny",
+      "def read\n@[NoSuchAnnotation]\ny = 1\ny\nend",
+      "def read\n{% begin %}\n@[NoSuchAnnotation]\ny = 1\n{% end %}\n1\nend\nread",
+      "LIMIT = begin\n@[NoSuchAnnotation]\n1\nend",
+      "enum Color\n@[NoSuchAnnotation]\nRed\nend",
+      "def read\nend\n@[NoSuchAnnotation]",
+    }.each do |code|
+      case_outcomes(code, "undefined constant NoSuchAnnotation").last.should eq("undefined constant NoSuchAnnotation")
+    end
+    case_outcomes("@[NoSuchAnnotation]\ny = 1\ny", "undefined constant NoSuchAnnotation").should eq(["undefined constant NoSuchAnnotation"] * 3)
+    case_outcomes("def read\n@[NoSuchAnnotation]\ny = 1\ny\nend", "undefined constant NoSuchAnnotation").should eq(["undefined constant NoSuchAnnotation"] * 3)
   end
 end
 
@@ -1617,15 +1902,92 @@ describe "case book: concrete-type check" do
     end
   end
 
-  pending "CT13 (#497): a path under a forall variable (T::Nested): refused with the concrete-type message" do
+  it "CT13 (#497): a path under a forall variable (T::Nested): refused with the concrete-type message" do
     code = "@[Bounds(x: :non_nil)]\ndef take(x : T::Nested) forall T\nend"
     expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T::Nested") { bound_in(code) }
     expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T::Nested") { semantic(code) }
   end
 
-  pending "CT14 (#493): an enclosing generic type parameter under .class: refused in build, docs and the tool" do
-    case_refused_everywhere("class Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : T.class) : Nil\nend\nend", "@[Bounds] needs a concrete type for 'x', not T.class")
+  it "CT13: a path under a type parameter of the enclosing generic class is refused the same way" do
+    case_outcomes("class Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : T::Nested) : Nil\nend\nend", "@[Bounds] needs a concrete type for 'x', not T::Nested").should eq(["@[Bounds] needs a concrete type for 'x', not T::Nested"] * 3)
   end
+
+  it "CT14 (#493): an enclosing generic type parameter under .class: refused in build, docs and the tool" do
+    case_outcomes("class Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : T.class) : Nil\nend\nend", "@[Bounds] needs a concrete type for 'x', not T.class").should eq(["@[Bounds] needs a concrete type for 'x', not T.class"] * 3)
+  end
+
+  {
+    "a union member"               => "T | Nil",
+    "a generic argument"           => "Array(T)",
+    "a generic's metaclass (#493)" => "Array(T).class",
+    "a union's metaclass (#493)"   => "(T | Nil).class",
+    "a proc parameter"             => "T -> Int32",
+    "a named tuple entry"          => "{a: T}",
+    "self in the generic"          => "self",
+    "a returns: type"              => nil,
+  }.each do |place, restriction|
+    it "CT14: an enclosing generic type parameter as #{place} is refused in build, docs and the tool" do
+      code = if restriction
+               "class Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : #{restriction}) : Nil\nend\nend"
+             else
+               "class Box(T)\n@[Bounds(returns: :non_nil)]\ndef take : T\nend\nend"
+             end
+      message = "@[Bounds] needs a concrete type for '#{restriction ? "x" : "returns"}', not "
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+  end
+
+  it "CT12, CT14: a name that only looks like a type variable is a concrete type" do
+    case_outcomes("class T\nend\n@[Bounds(x: :non_nil)]\ndef take(a : T, x : ::T) forall T\nend").should eq(["compiles"] * 3)
+    case_outcomes("class Other\nend\nclass Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : Other) : Nil\nend\nend").should eq(["compiles"] * 3)
+    case_outcomes("class Plain\n@[Bounds(x: :non_nil)]\ndef take(x : self) : Nil\nend\nend").should eq(["compiles"] * 3)
+  end
+end
+
+describe Crystal::BoundsAnnotation do
+  describe ".waits_for_a_call?" do
+    it "is true for a restriction that names a forall variable" do
+      restriction_waits_for_a_call?("x : T) forall T").should be_true
+    end
+
+    context "at the boundary" do
+      it "reads the first name of a path, at any depth of the restriction" do
+        restriction_waits_for_a_call?("x : T::Nested) forall T").should be_true
+        restriction_waits_for_a_call?("x : Array(T)) forall T").should be_true
+        restriction_waits_for_a_call?("x : T.class)", "Box(T)").should be_true
+        restriction_waits_for_a_call?("x : self)", "Box(T)").should be_true
+        restriction_waits_for_a_call?("x : typeof(1))").should be_true
+      end
+
+      it "is false for a concrete name beside a variable: a generic's own name, a global path, self outside a generic" do
+        restriction_waits_for_a_call?("x : T(Int32)) forall T").should be_false
+        restriction_waits_for_a_call?("x : ::T) forall T").should be_false
+        restriction_waits_for_a_call?("x : Other::T) forall T").should be_false
+        restriction_waits_for_a_call?("x : self)", "Plain").should be_false
+        restriction_waits_for_a_call?("x : Int32)", "Box(T)").should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "makes a bound on such a restriction an error that names it" do
+        expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T::Nested") do
+          bound_in("@[Bounds(x: :non_nil)]\ndef take(x : T::Nested) forall T\nend")
+        end
+      end
+    end
+  end
+end
+
+# Whether the restriction of the first parameter of `def take(` + *signature*
+# waits for a call, read in *owner* (a class to declare) or at the top level.
+private def restriction_waits_for_a_call?(signature : String, owner : String? = nil) : Bool
+  code = "def take(#{signature}\nend"
+  code = "class #{owner}\n#{code}\nend" if owner
+  program = top_level_semantic(code).program
+  scope = owner ? program.types[owner.split('(').first] : program
+  method = scope.lookup_defs("take").first
+  restriction = method.args.first.restriction || raise "the first parameter of take needs a restriction"
+  Crystal::BoundsAnnotation.waits_for_a_call?(restriction, method, scope)
 end
 
 describe "case book: float limit" do
@@ -1670,47 +2032,495 @@ describe "case book: float limit" do
     bound_in("@[Bounds(x: 0e9223372036854775807..1.0)]\ndef ratio(x : Float64)\nend").minimum.should eq(0.0)
   end
 
-  pending "FL17 (#492): a declared Float32 constant beyond Float64 is refused at Float32 precision" do
+  it "FL17 (#492): a declared Float32 constant beyond Float64 is refused at Float32 precision" do
     expect_raises(Crystal::TypeException, "limit HUGE for 'x : Float32' holds 1.0e400, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38") do
       bound_in("HUGE : Float32 = 1.0e400\n@[Bounds(x: 0.0..HUGE)]\ndef ratio(x : Float32)\nend")
     end
   end
 
-  pending "FL18 (#492): a negative declared Float32 constant beyond Float64 is refused at Float32 precision" do
+  it "FL18 (#492): a negative declared Float32 constant beyond Float64 is refused at Float32 precision" do
     expect_raises(Crystal::TypeException, "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float32 precision; the nearest Float32 value to write is -3.4028234663852885981170418348451692544e38") do
       bound_in("NEG_HUGE : Float32 = -1.0e400\n@[Bounds(x: NEG_HUGE..0.0)]\ndef ratio(x : Float32)\nend")
     end
   end
 
-  pending "FL19 (#492): a declared Float32 constant below Float64 is refused at Float32 precision" do
+  it "FL19 (#492): a declared Float32 constant below Float64 is refused at Float32 precision" do
     expect_raises(Crystal::TypeException, "limit TINY for 'x : Float32' holds 1.0e-400, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0") do
       bound_in("TINY : Float32 = 1.0e-400\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float32)\nend")
     end
   end
 
-  pending "FL20 (#494): a derived limit names what it is written as and the operand at fault" do
+  it "FL20 (#494): a derived limit names what it is written as and the operand at fault" do
     expect_raises(Crystal::TypeException, "limit HALF for 'x : Float64' is BIG / 2, and BIG holds 1e400, which overflows at Float64 precision") do
       bound_in("BIG = 1e400\nHALF = BIG / 2\n@[Bounds(x: 0.0..HALF)]\ndef ratio(x : Float64)\nend")
+    end
+  end
+
+  it "FL20: a limit two constants away names the constant that writes the literal" do
+    expect_raises(Crystal::TypeException, "limit QUARTER for 'x : Float64' is HALF / 2, and BIG holds 1e400, which overflows at Float64 precision") do
+      bound_in("BIG = 1e400\nHALF = BIG / 2\nQUARTER = HALF / 2\n@[Bounds(x: 0.0..QUARTER)]\ndef ratio(x : Float64)\nend")
     end
   end
 end
 
 describe "case book: other compile-time cases" do
-  pending "FX07 (#474): a default outside its bound is a compile error that names the default" do
+  it "FX07 (#474): a default outside its bound is a compile error that names the default" do
     expect_raises(Crystal::TypeException, "default 0 for 'x' is outside 1..10") do
       semantic("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 0)\nend")
     end
   end
 
-  pending "OTH06 (#471): a length bound on Bytes counts bytes" do
-    bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend", "b").maximum.should eq(16)
+  it "FX07: the default is refused in build, docs and the tool, called or not" do
+    case_outcomes("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 11)\nend", "default 11 for 'x' is outside 1..10").should eq(["default 11 for 'x' is outside 1..10"] * 3)
   end
 
-  pending "OTH07 (#473): a negated constant at a range end" do
+  it "OTH06 (#471): a length bound on Bytes counts bytes" do
+    bound = bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend", "b")
+    bound.maximum.should eq(16)
+    bound.minimum.should eq(1)
+    bound.length?.should be_true
+    bound.length_unit.should eq("bytes")
+  end
+
+  it "OTH06: a Bytes bound takes the limits of a length: 0 up to Int32::MAX" do
+    bound_in("#{STUB_WIDE}\n@[Bounds(b: 0..2147483647)]\ndef take(b : Bytes)\nend", "b").maximum.should eq(Int32::MAX)
+    expect_raises(Crystal::TypeException, "outside 0..2147483647") do
+      bound_in("#{STUB_WIDE}\n@[Bounds(b: 0..2147483648)]\ndef take(b : Bytes)\nend", "b")
+    end
+    expect_raises(Crystal::TypeException, "outside 0..2147483647") do
+      bound_in("#{STUB_WIDE}\n@[Bounds(b: -1..4)]\ndef take(b : Bytes)\nend", "b")
+    end
+  end
+
+  it "OTH07 (#473): a negated constant at a range end" do
     bound_in("LIMIT = 5\n@[Bounds(x: -LIMIT..LIMIT)]\ndef take(x : Int32)\nend").minimum.should eq(-5)
   end
 
-  pending "OTH08 (#475): an unknown annotation on a local variable is an error, as on a class" do
-    expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { semantic("@[NoSuchAnnotation]\ny = 1\ny") }
+  it "OTH07: a negated constant in a list, on a float, and under an exclusive end" do
+    bound_in("LIMIT = 5\n@[Bounds(x: [-LIMIT, LIMIT])]\ndef take(x : Int32)\nend").list_of_values.should eq([-5_i128, 5_i128])
+    bound_in("HALF = 0.5\n@[Bounds(x: -HALF..HALF)]\ndef take(x : Float64)\nend").minimum.should eq(-0.5)
+    bound_in("LIMIT = 5\n@[Bounds(x: -LIMIT...0)]\ndef take(x : Int32)\nend").maximum.should eq(-1)
+  end
+
+  it "OTH07: refuses the negation of an unsigned constant, a doubled minus and a negated type, each by name" do
+    expect_raises(Crystal::TypeException, "cannot evaluate constant -LIMIT for 'x': LIMIT is unsigned, and an unsigned number has no negative") do
+      bound_in("LIMIT = 5_u8\n@[Bounds(x: -LIMIT..5)]\ndef take(x : Int32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "a range end for 'x' must be a number literal, a constant path or a negated constant path, not -") do
+      bound_in("LIMIT = 5\n@[Bounds(x: - -LIMIT..5)]\ndef take(x : Int32)\nend")
+    end
+    expect_raises(Crystal::TypeException, "expected a number or a constant for 'x', got type Int32") do
+      bound_in("@[Bounds(x: -Int32..5)]\ndef take(x : Int32)\nend")
+    end
+  end
+
+  it "OTH07: the negation of the lowest value of a signed type overflows by name" do
+    expect_raises(Crystal::TypeException, "cannot evaluate constant -LOWEST for 'x': Arithmetic overflow") do
+      bound_in("LOWEST = -128_i8\n@[Bounds(x: -LOWEST..5)]\ndef take(x : Int32)\nend")
+    end
+  end
+end
+
+describe Crystal::BoundsAnnotation do
+  describe "#bytes?" do
+    it "is true for a Bytes field" do
+      bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend", "b").bytes?.should be_true
+    end
+
+    context "at the boundary" do
+      it "is true for Slice(UInt8) written out and false for a String or an Array(UInt8)" do
+        bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Slice(UInt8))\nend", "b").bytes?.should be_true
+        bound_in("@[Bounds(b: 1..16)]\ndef take(b : String)\nend", "b").bytes?.should be_false
+        bound_in("@[Bounds(b: 1..16)]\ndef take(b : Array(UInt8))\nend", "b").bytes?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a range on a slice of any other element" do
+        expect_raises(Crystal::TypeException, "a range applies to numbers, String characters, Array items or Bytes; 'b' is Slice(Int8)") do
+          bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Slice(Int8))\nend", "b")
+        end
+      end
+    end
+  end
+
+  describe "#length_unit" do
+    it "counts characters for a String" do
+      bound_in("@[Bounds(x: 1..2)]\ndef take(x : String)\nend").length_unit.should eq("characters")
+    end
+
+    context "at the boundary" do
+      it "counts items for an Array and bytes for Bytes" do
+        bound_in("@[Bounds(x: 1..2)]\ndef take(x : Array(Int32))\nend").length_unit.should eq("items")
+        bound_in("#{STUB_WIDE}\n@[Bounds(x: 1..2)]\ndef take(x : Bytes)\nend").length_unit.should eq("bytes")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a range on a type that has no length and is no number" do
+        expect_raises(Crystal::TypeException, "a range applies to numbers, String characters, Array items or Bytes; 'x' is Symbol") do
+          bound_in("@[Bounds(x: 1..2)]\ndef take(x : Symbol)\nend")
+        end
+      end
+    end
+  end
+
+  describe "#check_default" do
+    it "accepts a default inside the range" do
+      bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 5)\nend").maximum.should eq(10)
+    end
+
+    context "at the boundary" do
+      it "accepts a default at each end of the range" do
+        bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 1)\nend").minimum.should eq(1)
+        bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 10)\nend").maximum.should eq(10)
+        bound_in("@[Bounds(x: 0.0..1.0)]\ndef scaled(x : Float64 = 1.0)\nend").maximum.should eq(1.0)
+        bound_in("@[Bounds(x: -5..5)]\ndef scaled(x : Int32 = -5)\nend").minimum.should eq(-5)
+      end
+
+      it "accepts a default that is a constant or constant arithmetic inside the range" do
+        bound_in("LIMIT = 10\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = LIMIT)\nend").maximum.should eq(10)
+        bound_in("LIMIT = 5\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = LIMIT * 2)\nend").maximum.should eq(10)
+        bound_in("LIMIT = 5\n@[Bounds(x: -5..5)]\ndef scaled(x : Int32 = -LIMIT)\nend").minimum.should eq(-5)
+      end
+
+      it "accepts a string or array literal default whose length is at an end of the range" do
+        bound_in(%(@[Bounds(x: 1..2)]\ndef named(x : String = "é")\nend)).minimum.should eq(1)
+        bound_in(%(@[Bounds(x: 1..2)]\ndef named(x : String = "éé")\nend)).maximum.should eq(2)
+        bound_in("@[Bounds(x: 0..2)]\ndef listed(x : Array(Int32) = [1, 2])\nend").maximum.should eq(2)
+        bound_in("@[Bounds(x: 0..2)]\ndef listed(x : Array(Int32) = [] of Int32)\nend").minimum.should eq(0)
+      end
+
+      it "accepts a listed default, a nil default and a marker's default" do
+        bound_in(%(@[Bounds(x: ["a", "b"])]\ndef mode(x : String = "b")\nend)).list_of_values.should eq(["a", "b"])
+        bound_in("@[Bounds(x: [true])]\ndef mode(x : Bool = true)\nend").list_of_values.should eq([true])
+        bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32? = nil)\nend").nullable?.should be_true
+        bound_in("@[Bounds(x: :non_nil)]\ndef scaled(x : Int32 = 0)\nend").marker?.should be_true
+      end
+
+      it "leaves a default known only when the method runs to the generated spec" do
+        bound_in("def now : Int32\n0\nend\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = now)\nend").maximum.should eq(10)
+        bound_in(%(@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = "".size)\nend)).maximum.should eq(10)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a default one step outside each end of the range" do
+        expect_raises(Crystal::TypeException, "default 0 for 'x' is outside 1..10") { bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 0)\nend") }
+        expect_raises(Crystal::TypeException, "default 11 for 'x' is outside 1..10") { bound_in("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 11)\nend") }
+        expect_raises(Crystal::TypeException, "default 10 for 'x' is outside 1...10") { bound_in("@[Bounds(x: 1...10)]\ndef scaled(x : Int32 = 10)\nend") }
+        expect_raises(Crystal::TypeException, "default -6 for 'x' is outside -5..5") { bound_in("@[Bounds(x: -5..5)]\ndef scaled(x : Int32 = -6)\nend") }
+        expect_raises(Crystal::TypeException, "default 1.5 for 'x' is outside 0.0..1.0") { bound_in("@[Bounds(x: 0.0..1.0)]\ndef scaled(x : Float64 = 1.5)\nend") }
+      end
+
+      it "refuses a constant or constant arithmetic default outside the range, as written" do
+        expect_raises(Crystal::TypeException, "default LIMIT for 'x' is outside 1..10") { bound_in("LIMIT = 11\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = LIMIT)\nend") }
+        expect_raises(Crystal::TypeException, "default LIMIT * 3 for 'x' is outside 1..10") { bound_in("LIMIT = 5\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = LIMIT * 3)\nend") }
+      end
+
+      it "refuses a string or array literal default one past the range, counting what the range counts" do
+        expect_raises(Crystal::TypeException, %(default "ééé" for 'x' has 3 characters, outside 1..2)) { bound_in(%(@[Bounds(x: 1..2)]\ndef named(x : String = "ééé")\nend)) }
+        expect_raises(Crystal::TypeException, %(default "" for 'x' has 0 characters, outside 1..2)) { bound_in(%(@[Bounds(x: 1..2)]\ndef named(x : String = "")\nend)) }
+        expect_raises(Crystal::TypeException, "default [1, 2, 3] for 'x' has 3 items, outside 0..2") { bound_in("@[Bounds(x: 0..2)]\ndef listed(x : Array(Int32) = [1, 2, 3])\nend") }
+      end
+
+      it "refuses a default the list leaves out" do
+        expect_raises(Crystal::TypeException, %(default "c" for 'x' is not one of ["a", "b"])) { bound_in(%(@[Bounds(x: ["a", "b"])]\ndef mode(x : String = "c")\nend)) }
+        expect_raises(Crystal::TypeException, "default 2 for 'x' is not one of [1, 3]") { bound_in("@[Bounds(x: [1, 3])]\ndef mode(x : Int32 = 2)\nend") }
+        expect_raises(Crystal::TypeException, "default false for 'x' is not one of [true]") { bound_in("@[Bounds(x: [true])]\ndef mode(x : Bool = false)\nend") }
+      end
+    end
+  end
+
+  describe ".constant_path" do
+    it "returns the path a limit names" do
+      Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("LIMIT")).to_s.should eq("LIMIT")
+    end
+
+    context "at the boundary" do
+      it "returns the path one minus sign negates, namespaced or global" do
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("-LIMIT")).to_s.should eq("LIMIT")
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("-::Sizes::LIMIT")).to_s.should eq("::Sizes::LIMIT")
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil for any other expression, which a range end then refuses" do
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("- -LIMIT")).should be_nil
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("+LIMIT")).should be_nil
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("LIMIT - 1")).should be_nil
+        Crystal::BoundsAnnotation.constant_path(Crystal::Parser.parse("-1")).should be_nil
+        expect_raises(Crystal::TypeException, "must be a number literal, a constant path or a negated constant path, not +LIMIT") do
+          bound_in("LIMIT = 5\n@[Bounds(x: +LIMIT..9)]\ndef take(x : Int32)\nend")
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::BoundsAnnotation::ConstantValue do
+  describe "#number_of?" do
+    it "computes constant arithmetic as the program does" do
+      program = top_level_semantic("LIMIT = 4").program
+      Crystal::BoundsAnnotation::ConstantValue.new("x").number_of?(Crystal::Parser.parse("LIMIT * 2 + 1"), program).should eq(9)
+    end
+
+    context "at the boundary" do
+      it "computes the last value of the type and a negated constant" do
+        program = top_level_semantic("#{STUB_LIMITS}\nLIMIT = 4").program
+        Crystal::BoundsAnnotation::ConstantValue.new("x").number_of?(Crystal::Parser.parse("Int32::MAX - 1 + 1"), program).should eq(Int32::MAX)
+        Crystal::BoundsAnnotation::ConstantValue.new("x").number_of?(Crystal::Parser.parse("-LIMIT"), program).should eq(-4)
+      end
+    end
+
+    context "just past the boundary" do
+      it "returns nil for a value known only when the program runs, where evaluate raises" do
+        program = top_level_semantic("#{STUB_LIMITS}\ndef now : Int32\n0\nend\nLATER = now").program
+        value = Crystal::BoundsAnnotation::ConstantValue.new("x")
+        value.number_of?(Crystal::Parser.parse("now"), program).should be_nil
+        value.number_of?(Crystal::Parser.parse("Int32::MAX - 1 + 2"), program).should be_nil
+        value.number_of?(Crystal::Parser.parse("MISSING"), program).should be_nil
+        expect_raises(Crystal::TypeException, "cannot evaluate constant LATER for 'x': its value is not a constant number expression") do
+          value.evaluate(Crystal::Path.new("LATER"), program)
+        end
+      end
+    end
+  end
+end
+
+private def annotation_named(name : String, global : Bool = false) : Crystal::Annotation
+  Crystal::Annotation.new(Crystal::Path.new(name.split("::"), global))
+end
+
+# Runs the body check on *body_code*, parsed on its own, in the program
+# *program_code* declares.
+private def check_body(program_code : String, body_code : String, scope_name : String? = nil) : Nil
+  program = top_level_semantic(program_code).program
+  scope = scope_name ? program.types[scope_name] : program
+  body = Crystal::UnreadBody.new(parse(body_code), scope)
+  Crystal::CheckAnnotationsInsideBodies.new(program, [body], program.list_of_macros_holding_annotations, program.names_of_aliases).perform
+end
+
+describe Crystal::Program do
+  describe "#lookup_annotation" do
+    it "finds the annotation a path names from a scope" do
+      program = top_level_semantic("module Mine\nannotation Mark\nend\nend").program
+      program.lookup_annotation(annotation_named("Mark"), program.types["Mine"]).to_s.should eq("Mine::Mark")
+    end
+
+    context "at the boundary" do
+      it "reads Primitive and Flags as the built-in annotations, and an alias as its target" do
+        program = top_level_semantic("alias MyBounds = Bounds").program
+        program.lookup_annotation(annotation_named("Primitive"), program).should eq(program.primitive_annotation)
+        program.lookup_annotation(annotation_named("Flags"), program).should eq(program.flags_annotation)
+        program.lookup_annotation(annotation_named("MyBounds"), program).should eq(program.bounds_annotation)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a name that does not exist and a name that is no annotation" do
+        program = top_level_semantic("class Sample\nend").program
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { program.lookup_annotation(annotation_named("NoSuchAnnotation"), program) }
+        expect_raises(Crystal::TypeException, "Sample is not an annotation, it's a class") { program.lookup_annotation(annotation_named("Sample"), program) }
+      end
+    end
+  end
+
+  describe "#check_annotation_without_declaration" do
+    it "accepts a declared annotation" do
+      program = top_level_semantic("annotation Mark\nend").program
+      program.check_annotation_without_declaration(annotation_named("Mark"), program).should be_nil
+    end
+
+    context "at the boundary" do
+      it "accepts a namespace's own Bounds read from inside the namespace" do
+        program = top_level_semantic("module Mine\nannotation Bounds\nend\nend").program
+        program.check_annotation_without_declaration(annotation_named("Bounds"), program.types["Mine"]).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds by any name that reaches it, and a name that does not exist" do
+        program = top_level_semantic("alias MyBounds = Bounds\nmodule Mine\nannotation Bounds\nend\nend").program
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.check_annotation_without_declaration(annotation_named("Bounds"), program) }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.check_annotation_without_declaration(annotation_named("MyBounds"), program) }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.check_annotation_without_declaration(annotation_named("Bounds", global: true), program.types["Mine"]) }
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { program.check_annotation_without_declaration(annotation_named("NoSuchAnnotation"), program) }
+      end
+    end
+  end
+
+  describe "#names_bounds_annotation?" do
+    it "is true for Bounds read from the top level" do
+      program = top_level_semantic("module Mine\nend").program
+      program.names_bounds_annotation?(Crystal::Path.new("Bounds"), program).should be_true
+    end
+
+    context "at the boundary" do
+      it "is true for the global path and for an alias, and false for a namespace's own Bounds" do
+        program = top_level_semantic("alias MyBounds = Bounds\nmodule Mine\nannotation Bounds\nend\nend").program
+        program.names_bounds_annotation?(Crystal::Path.global("Bounds"), program.types["Mine"]).should be_true
+        program.names_bounds_annotation?(Crystal::Path.new("MyBounds"), program.types["Mine"]).should be_true
+        program.names_bounds_annotation?(Crystal::Path.new("Bounds"), program.types["Mine"]).should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "is false for a name that does not exist, which the strict lookup refuses" do
+        program = top_level_semantic("module Mine\nend").program
+        program.names_bounds_annotation?(Crystal::Path.new("NoSuchAnnotation"), program).should be_false
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { program.lookup_annotation(annotation_named("NoSuchAnnotation"), program) }
+      end
+    end
+  end
+
+  describe "#check_annotations_inside" do
+    it "accepts a body whose annotations are declared" do
+      program = top_level_semantic("annotation Mark\nend").program
+      program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Mark]\ny = 1\ny\nend"), program)]).should be_nil
+    end
+
+    context "at the boundary" do
+      it "accepts no bodies, and a body that holds no annotation" do
+        program = top_level_semantic("annotation Mark\nend").program
+        program.check_annotations_inside([] of Crystal::UnreadBody).should be_nil
+        program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n1\nend"), program)]).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds inside a body" do
+        program = top_level_semantic("annotation Mark\nend").program
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
+          program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend"), program)])
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::CheckAnnotationsInsideBodies do
+  describe "#perform" do
+    it "accepts a declared annotation in a body, on a parameter and in macro text" do
+      check_body("annotation Mark\nend", "def read(@[Mark] x)\n@[Mark]\ny = 1\n{% begin %}\n@[Mark]\nz = 1\n{% end %}\nend").should be_nil
+    end
+
+    context "at the boundary" do
+      it "accepts a call to a macro whose text writes another annotation, and a method call of a Bounds-writing macro's name" do
+        check_body("annotation Mark\nend\nmacro limits\n@[Mark]\ny = 1\nend", "def read\nlimits\nend").should be_nil
+        check_body("macro limits\n@[Bounds(x: 1..2)]\ndef made(x : Int32)\nend\nend\nclass Holder\ndef self.limits\n1\nend\nend", "def read\nHolder.limits\nend").should be_nil
+      end
+
+      it "reads macro text only: the condition of {% if %}, the list of {% for %} and a {{ }} expression are macro code" do
+        check_body("", %(def read\n@[Deprecated]\ny = 1\n{% if "@[Bounds]" == "" %}\n1\n{% end %}\n{% for name in ["@[Bounds]"] %}\n2\n{% end %}\n{{ "@[Bounds]" }}\nend)).should be_nil
+      end
+
+      it "reads only the methods the parser marked when no macro's text writes Bounds" do
+        unmarked = parse("def read\n@[Bounds(x: 1..2)]\n1\nend").as(Crystal::Def)
+        unmarked.holds_an_annotation = false
+        program = top_level_semantic("").program
+        Crystal::CheckAnnotationsInsideBodies.new(program, [Crystal::UnreadBody.new(unmarked, program)], Array(Crystal::Macro).new, Set(String).new).perform.should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses Bounds in a body, on a parameter, in macro text and through an alias" do
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n@[Bounds(x: 1..2)]\ny = 1\nend") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read(@[Bounds(x: 1..2)] x)\nend") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n{% for i in [1] %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n{% if false %}\n1\n{% else %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("alias MyBounds = Bounds", "def read\n{% begin %}\n@[MyBounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
+      end
+
+      it "refuses a call to a macro whose text writes Bounds, found from the body's own type" do
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\nlimits\nend") }
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nclass Holder\nend", "def read\nlimits\nend", scope_name: "Holder") }
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\nlimits\nend", scope_name: "Holder") }
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\n::Holder.limits\nend") }
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("alias MyBounds = Bounds\nmacro limits\n@[MyBounds(x: 1..2)]\ny = 1\nend", "def read\n[1].each do |i|\nlimits\nend\nend") }
+      end
+
+      it "refuses an annotation name a macro expression builds" do
+        expect_raises(Crystal::TypeException, "must have its name written out") { check_body("", %(def read\n{% begin %}\n@[{{ "Bounds".id }}]\ny = 1\n{% end %}\nend)) }
+      end
+    end
+  end
+end
+
+describe Crystal::Call do
+  describe "#lookup_macro" do
+    it "finds a macro of the type whose body holds the call" do
+      program = top_level_semantic("class Holder\nmacro limits\nend\nend").program
+      Crystal::Call.new(nil, "limits").lookup_macro(program.types["Holder"].metaclass).should be_a(Crystal::Macro)
+    end
+
+    context "at the boundary" do
+      it "finds a top-level macro from inside a type, and nothing for a name no macro has" do
+        program = top_level_semantic("macro limits\nend\nclass Holder\nend").program
+        Crystal::Call.new(nil, "limits").lookup_macro(program.types["Holder"].metaclass).should be_a(Crystal::Macro)
+        Crystal::Call.new(nil, "other").lookup_macro(program.types["Holder"].metaclass).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "needs a scope: a call the main pass has not reached has none of its own" do
+        expect_raises(NilAssertionError) { Crystal::Call.new(nil, "limits").lookup_macro }
+      end
+    end
+  end
+
+  describe "#in_macro_target" do
+    it "yields the scope given first" do
+      program = top_level_semantic("class Holder\nend").program
+      list_of_targets = [] of Crystal::Type
+      Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| list_of_targets << target; nil }
+      list_of_targets.first.should eq(program.types["Holder"].metaclass)
+    end
+
+    context "at the boundary" do
+      it "ends with the program, and stops at the first target that answers" do
+        program = top_level_semantic("class Holder\nend").program
+        list_of_targets = [] of Crystal::Type
+        Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| list_of_targets << target; nil }
+        list_of_targets.last.should eq(program)
+        Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| target.to_s }.should eq("Holder.class")
+      end
+    end
+
+    context "just past the boundary" do
+      it "needs a scope: a call the main pass has not reached has none of its own" do
+        expect_raises(NilAssertionError) { Crystal::Call.new(nil, "limits").in_macro_target { |target| target.to_s } }
+      end
+    end
+  end
+end
+
+private def compiler_without_prelude : Crystal::Compiler
+  compiler = Crystal::Compiler.new
+  compiler.prelude = "empty"
+  compiler
+end
+
+describe Crystal::Compiler do
+  describe "#semantic" do
+    it "types the program without generating code" do
+      result = compiler_without_prelude.semantic(Crystal::Compiler::Source.new("sample.cr", "def read : Int32\n1\nend\nx = read"))
+      result.program.vars["x"].type.to_s.should eq("Int32")
+    end
+
+    context "at the boundary" do
+      it "accepts a source that calls nothing" do
+        result = compiler_without_prelude.semantic(Crystal::Compiler::Source.new("sample.cr", "def read : Int32\n1\nend"))
+        result.program.vars.has_key?("x").should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses what a build refuses and the top-level pass alone does not see: an error in a called body" do
+        source = Crystal::Compiler::Source.new("sample.cr", %(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread))
+        compiler_without_prelude.top_level_semantic(source).program.should be_a(Crystal::Program)
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { compiler_without_prelude.semantic(source) }
+      end
+    end
   end
 end

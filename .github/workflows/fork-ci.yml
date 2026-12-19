@@ -138,16 +138,6 @@ env:
   # must still run.
   RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
     spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
-  # Examples of the incremental group that are pending on every platform:
-  # the #442 case book's cases that do not work yet, each named with its
-  # case id and the issue that tracks it (CASES.md in the PR's evidence).
-  INCREMENTAL_SPEC_EXAMPLES_ALLOWED_PENDING: |-
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book WT02 (#498): runs a wrong-type probe the compiler refuses for a union that also accepts Symbol and Int32
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book WT03 (#498): runs a wrong-type probe for a union of Bool, String, Char, Symbol and Nil
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH03 (#469): a source that exits at the top level never gives a green run of 0 examples
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH04 (#470): the generated spec fails a float guard that lets NaN through
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH05 (#470): the generated spec fails a one-sided guard on an allowed-value list
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses up front, naming the folder and the missing hard links
   # The native bindings: code that differs by platform or talks to C or the
   # operating system, where macOS can break while Linux passes. A pull
   # request runs the macOS compiler slices only when it changes one of these
@@ -436,7 +426,7 @@ jobs:
         timeout-minutes: 45
         env:
           PART: ${{ matrix.part }}
-          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ startsWith(matrix.part, 'release-') && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || matrix.part == 'incremental' && env.INCREMENTAL_SPEC_EXAMPLES_ALLOWED_PENDING || '' }}
+          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ startsWith(matrix.part, 'release-') && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
         run: scripts/run_fork_spec_group.sh
 
       - name: Whole compiler spec suite, one slice
@@ -953,7 +943,6 @@ jobs:
         env:
           PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
-          SPEC_EXAMPLES_ALLOWED_PENDING: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_EXAMPLES_ALLOWED_PENDING || '' }}
         run: scripts/run_fork_spec_group.sh
 
       - name: Whole compiler spec suite, one slice

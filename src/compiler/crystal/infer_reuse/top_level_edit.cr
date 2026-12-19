@@ -57,7 +57,11 @@ module Crystal::InferReuse
       if reason = DeclarationFinder.reason(node)
         refuse(reason)
       end
-      node.accept TopLevelVisitor.new(program)
+      visitor = TopLevelVisitor.new(program)
+      node.accept visitor
+      # An annotation left at the end of the text has nothing to apply to,
+      # which a fresh build checks when its top-level pass ends.
+      visitor.check_unclaimed_annotations
       # Macros at the top level expanded now; their code may define things.
       if reason = DeclarationFinder.reason(node)
         refuse(reason)

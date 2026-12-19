@@ -23,7 +23,8 @@ module Crystal::BoundsSpecs
     @[JSON::Field(key: "enum")]
     @list_of_values : Array(BoundsAnnotation::Scalar | Nil)?
 
-    # Describes an array item, preserving nullable scalar elements.
+    # Describes an array item, preserving nullable scalar elements. Raises
+    # Error for an element without a scalar wire representation.
     def initialize(element : Type)
       if element.is_a?(UnionType) && element.union_types.size == 2 && element.union_types.any?(&.nil_type?)
         members = element.union_types
@@ -34,12 +35,23 @@ module Crystal::BoundsSpecs
       end
     end
 
+    # The schema of an array's items, or nil for an element without a
+    # scalar wire representation (a class of the program): the array's
+    # length is still described, and its items are left open.
+    def self.items?(element : Type) : Schema?
+      new(element)
+    rescue Error
+      nil
+    end
+
     # Maps a checked field to a JSON Schema fragment. Lengths have already
-    # passed the compiler's 0..Int32::MAX check before conversion.
+    # passed the compiler's 0..Int32::MAX check before conversion. Bytes are
+    # an array of the integers they hold.
     def initialize(bound : BoundsAnnotation)
-      if element = bound.element_type
+      element = bound.bytes? ? bound.value_type.program.uint8 : bound.element_type
+      if element
         kind = "array"
-        @item_schema = Schema.new(element)
+        @item_schema = Schema.items?(element)
         @minimum_items = bound.minimum.as?(Int128).try(&.to_u32)
         @maximum_items = bound.maximum.as?(Int128).try(&.to_u32)
       else

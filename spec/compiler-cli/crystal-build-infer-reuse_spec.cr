@@ -468,6 +468,25 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "types the whole program again, and refuses, when an edited body nobody calls holds @[Bounds]" do
+    with_project("infer-reuse-bounds-in-body") do |project|
+      with_spare = MAIN.sub("  def total : Int32\n", "  def spare : Int32\n    2\n  end\n\n  def total : Int32\n")
+      project.write("main.cr", with_spare)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+
+      # A fresh build checks the annotations inside every body, called or
+      # not; the kept program gives an edited body the same check.
+      project.write("main.cr", with_spare.sub("    2\n", "    @[Bounds(x: 1..2)]\n    y = 2\n    y\n"))
+      result, printed, _ = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+
+      project.write("main.cr", with_spare.sub("    2\n", "    3\n"))
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
   it "prunes dispatch again when a re-typed body creates a type that was left out" do
     with_project("infer-reuse-prune-dispatch") do |project|
       main = <<-CRYSTAL
