@@ -52,8 +52,11 @@ Both engines keep these GMP readings, for parity:
 - `BigFloat` precision is a minimum in bits, held in whole 64-bit limbs
   plus one (`ceil(max(n, 53) / 64) + 1`), and results are truncated.
 - `BigFloat` and `BigRational` comparisons return GMP's raw signed values.
-- Base-62 `BigInt#to_s` swaps letter case, and `BigInt.new(s, 62)` does not.
 
 Both builds use floored division for `BigInt#%` and `#unsafe_floored_mod`.
 For example, `BigInt.new(-5) % -3` is `-2`, the same remainder as
 `BigInt.new(-5).divmod(-3)` returns.
+
+In base 62, `BigInt.new` and `BigInt#to_s` use Crystal's digit order
+(`0-9a-zA-Z`). The internal engine's parser and its differential oracle
+use GMP's order (`0-9A-Za-z`).

@@ -24,6 +24,14 @@ module G2Harness
       String.new(LibGMPHarness.gmp_version)
     end
 
+    # The engine accepts GMP's raw digit order even in base 62.
+    def self.parse(text : String, base : Int32) : BigInt
+      if LibGMP.init_set_str(out number, text, base) == -1
+        raise ArgumentError.new("Invalid BigInt: #{text}")
+      end
+      BigInt.new(number)
+    end
+
     # Builds a `BigInt` whose magnitude is *limbs* (least significant first)
     # and whose sign is *negative*. High zero limbs are allowed.
     def self.from_limbs(limbs : Slice(UInt64), negative : Bool) : BigInt

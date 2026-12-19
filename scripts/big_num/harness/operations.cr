@@ -249,7 +249,8 @@ module G2Harness
         base = source.chance(0.02) ? source.sample([1, 63, -1]) : source.sample([0, 2, 8, 10, 10, 10, 16, 16, 36, 62, source.rand(2..62)])
         s = digit_string(source, base)
         b = base
-        check({s, b}, BigInt.new(s, b), T.parse(s.lchop('+').delete('_'), b))
+        digits = s.lchop('+').delete('_')
+        check({s, b}, GMPOracle.parse(digits, b), T.parse(digits, b))
       when "parse_round_trip"
         a = source.operand
         b = source.sample([2, 8, 10, 10, 16, 16, 36, 62, source.rand(2..36)])
@@ -257,7 +258,8 @@ module G2Harness
         s = oracle_value(a).to_s(b, upcase: u)
         s = " #{s[0, s.size // 2]} #{s[s.size // 2..]}\n" if source.chance(0.1)
         b = 0 if b == 10 && source.chance(0.2)
-        check({s, b}, BigInt.new(s, b), T.parse(s.lchop('+').delete('_'), b))
+        digits = s.lchop('+').delete('_')
+        check({s, b}, GMPOracle.parse(digits, b), T.parse(digits, b))
       when "to_s"
         a = source.operand
         b = source.sample([2, 8, 10, 10, 16, 36, 62, source.rand(2..36)])

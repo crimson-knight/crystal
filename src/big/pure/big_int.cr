@@ -30,6 +30,7 @@ struct BigInt < Int
 
   # Creates a `BigInt` with the value denoted by *str* in the given *base*.
   #
+  # Base 62 uses the digit order `0-9`, `a-z`, `A-Z`, matching `#to_s`.
   # Raises `ArgumentError` if the string doesn't denote a valid integer.
   #
   # ```
@@ -44,7 +45,8 @@ struct BigInt < Int
     str = str.lchop('+')
     # Strip '_' to make it compatible with int literals like "1_000_000"
     str = str.delete('_')
-    @value = Crystal::BigNum::Integer.parse(str, base)
+    digits = base == 62 ? base62_input(str) : str
+    @value = Crystal::BigNum::Integer.parse?(digits, base) || raise ArgumentError.new("Invalid BigInt: #{str}")
   end
 
   # Creates a `BigInt` from the given *num*.
