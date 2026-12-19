@@ -147,7 +147,7 @@ module Crystal
     # directly.
     # :nodoc:
     class_property tight_heap_bytes : UInt64 = 0_u64
-    @@tight_divisor = FREE_SPACE_DIVISOR
+    @@tight_divisor : UInt64 = FREE_SPACE_DIVISOR
 
     # Makes the collector collect with *divisor* (more often) once its heap
     # has grown to *heap_bytes*, and during IR generation. While the heap is
