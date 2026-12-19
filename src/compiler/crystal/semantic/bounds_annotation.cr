@@ -114,6 +114,16 @@ module Crystal
         false
       end
 
+      # A generic's name is the type it instantiates (`T(Int32)` names a
+      # class `T` even under `forall T`), so only its arguments are checked.
+      def visit(node : Generic) : Bool
+        node.type_vars.each &.accept(self)
+        if list_of_named = node.named_args
+          list_of_named.each &.value.accept(self)
+        end
+        false
+      end
+
       def visit(node : ASTNode) : Bool
         !@found
       end
