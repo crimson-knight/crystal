@@ -1,9 +1,6 @@
 require "spec"
 require "../../support/tempfile"
 
-module Crystal::WasmGC
-end
-
 require "../../../src/compiler/crystal/codegen_wasm_gc/binary"
 
 # Compiles invalid calls in their original widths against the real writer.
@@ -41,6 +38,8 @@ describe Crystal::WasmGC::Binary do
     context "just past the boundary" do
       it "rejects input outside the parameter type" do
         expect_raises(ArgumentError, /UInt32/) { check_binary_call("unsigned(4294967296_u64)") }
+        expect_raises(ArgumentError, /UInt32/) { check_binary_call("unsigned(-1)") }
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("unsigned") }
       end
 
       it "writes the first continuation and the u32 limit" do
@@ -187,5 +186,213 @@ describe Crystal::WasmGC::Binary do
         binary.bytes.should eq(Bytes[0, 255, 1])
       end
     end
+  end
+
+  describe "#byte" do
+    it "encodes 0xab exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.byte(0xab)
+      binary.bytes.should eq(Bytes[0xab])
+    end
+
+    context "at the boundary" do
+      it "keeps 0 and 255 distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.byte(0)
+        binary.byte(255)
+        binary.bytes.should eq(Bytes[0, 255])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid UInt8 input" do
+        expect_raises(ArgumentError, /UInt8/) { check_binary_call("byte(256_u16)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("byte") }
+      end
+    end
+  end
+
+  describe "#op" do
+    it "encodes 0x41 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.op(0x41)
+      binary.bytes.should eq(Bytes[0x41])
+    end
+
+    context "at the boundary" do
+      it "keeps 0 and 255 distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.op(0)
+        binary.op(255)
+        binary.bytes.should eq(Bytes[0, 255])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid UInt8 input" do
+        expect_raises(ArgumentError, /UInt8/) { check_binary_call("op(256_u16)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("op") }
+      end
+    end
+  end
+
+  describe "#gc" do
+    it "encodes 13 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.gc(13)
+      binary.bytes.should eq(Bytes[0xfb, 13])
+    end
+
+    context "at the boundary" do
+      it "keeps 127 and 128 distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.gc(127)
+        binary.gc(128)
+        binary.bytes.should eq(Bytes[0xfb, 127, 0xfb, 128, 1])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid UInt32 input" do
+        expect_raises(ArgumentError, /UInt32/) { check_binary_call("gc(4294967296_u64)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("gc") }
+      end
+    end
+  end
+
+  describe "#signed" do
+    it "encodes -1 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.signed(-1)
+      binary.bytes.should eq(Bytes[0x7f])
+    end
+
+    context "at the boundary" do
+      it "keeps Int32::MIN and Int32::MAX distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.signed(Int32::MIN)
+        binary.signed(Int32::MAX)
+        binary.bytes.should eq(Bytes[128, 128, 128, 128, 120, 255, 255, 255, 255, 7])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid Int32 input" do
+        expect_raises(ArgumentError, /Int32/) { check_binary_call("signed(2147483648_i64)") }
+        expect_raises(ArgumentError, /Int32/) { check_binary_call("signed(-2147483649_i64)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("signed") }
+      end
+    end
+  end
+
+  describe "#signed64" do
+    it "encodes -65 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.signed64(-65)
+      binary.bytes.should eq(Bytes[0xbf, 0x7f])
+    end
+
+    context "at the boundary" do
+      it "keeps Int64::MIN and Int64::MAX distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.signed64(Int64::MIN)
+        binary.signed64(Int64::MAX)
+        binary.bytes.should eq(Bytes[128, 128, 128, 128, 128, 128, 128, 128, 128, 127, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid Int64 input" do
+        expect_raises(ArgumentError, /Int64/) { check_binary_call("signed64(9223372036854775808_i128)") }
+        expect_raises(ArgumentError, /Int64/) { check_binary_call("signed64(-9223372036854775809_i128)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("signed64") }
+      end
+    end
+  end
+
+  describe "#unsigned64" do
+    it "encodes 624485 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.unsigned64(624485)
+      binary.bytes.should eq(Bytes[0xe5, 0x8e, 0x26])
+    end
+
+    context "at the boundary" do
+      it "keeps UInt64::MIN and UInt64::MAX distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.unsigned64(UInt64::MIN)
+        binary.unsigned64(UInt64::MAX)
+        binary.bytes.should eq(Bytes[0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid UInt64 input" do
+        expect_raises(ArgumentError, /UInt64/) { check_binary_call("unsigned64(18446744073709551616_u128)") }
+        expect_raises(ArgumentError, /UInt64/) { check_binary_call("unsigned64(-1)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("unsigned64") }
+      end
+    end
+  end
+
+  describe "#float64" do
+    it "encodes 1.0 exactly" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.float64(1.0)
+      binary.bytes.should eq(Bytes[0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+    end
+
+    context "at the boundary" do
+      it "keeps -0.0 and Float64::MAX distinct" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.float64(-0.0)
+        binary.float64(Float64::MAX)
+        binary.bytes.should eq(Bytes[0, 0, 0, 0, 0, 0, 0, 0x80, 255, 255, 255, 255, 255, 255, 0xef, 0x7f])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects invalid Float64 input" do
+        expect_raises(ArgumentError, /Float64/) { check_binary_call("float64(nil)") }
+      end
+
+      it "rejects a missing value" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("float64") }
+      end
+    end
+  end
+
+  it "changes signed LEB width on the sign-bit transition in either direction" do
+    binary = Crystal::WasmGC::Binary.new
+    binary.signed(-65)
+    binary.signed(-64)
+    binary.signed(63)
+    binary.signed(64)
+    binary.bytes.should eq(Bytes[0xbf, 0x7f, 0x40, 0x3f, 0xc0, 0])
+  end
+
+  it "leaves previously emitted bytes intact when a length exceeds the slice limit" do
+    binary = Crystal::WasmGC::Binary.new
+    binary.length_constant(0x7fff_ffff_u32)
+    expect_raises(ArgumentError, "WasmGC length exceeds Int32::MAX") { binary.length_constant(0x8000_0000_u32) }
+    binary.bytes.should eq(Bytes[0x41, 255, 255, 255, 255, 7])
   end
 end
