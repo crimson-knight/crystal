@@ -16,6 +16,13 @@ end
 
 private ONE_MEBIBYTE = 1_048_576
 
+{% unless flag?(:gc_none) %}
+  lib LibGCSpecHeap
+    # Grows the collector's heap by *bytes*, as an allocation that needs room does.
+    fun expand_hp = GC_expand_hp(bytes : LibC::SizeT) : LibC::Int
+  end
+{% end %}
+
 # Allocates *bytes* in one-mebibyte blocks that nothing keeps, so only a
 # collection can give their memory back.
 @[NoInline]
@@ -134,13 +141,18 @@ describe Crystal::GCTuning do
         Crystal::GCTuning.collector_off?.should be_true
       end
 
-      it "collects again once allocation grows the heap to the ceiling, and the allocations succeed" do
-        stats = GC.stats
-        Crystal::GCTuning.turn_off_collector_until(stats.heap_size + 1)
-        collections_before = Crystal::GCTuning.collection_number
-        allocate_garbage(stats.free_bytes + 96_u64 * ONE_MEBIBYTE)
+      it "collects again once the heap grows to the ceiling, whatever free space the heap had" do
+        Crystal::GCTuning.turn_off_collector_until(GC.stats.heap_size + ONE_MEBIBYTE)
+        Crystal::GCTuning.collector_off?.should be_true
+
+        # The same callback as a growth for an allocation; this growth does not depend on the heap's free space.
+        LibGCSpecHeap.expand_hp(LibC::SizeT.new(8 * ONE_MEBIBYTE)).should_not eq(0)
         Crystal::GCTuning.collector_off?.should be_false
         LibGC.is_disabled.should eq(0)
+
+        LibGC.set_free_space_divisor(LibGC::Word.new(1000))
+        collections_before = Crystal::GCTuning.collection_number
+        allocate_garbage(48_u64 * ONE_MEBIBYTE)
         Crystal::GCTuning.collection_number.should be > collections_before
       end
     end
