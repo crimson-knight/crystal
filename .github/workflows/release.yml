@@ -15,11 +15,18 @@ name: Release
 #   release     after the gate: the source tarball of that commit and the
 #               GitHub release, once per tag
 #
-# A refused gate publishes nothing and turns this run red. To release after
-# a red or cancelled macOS job, rerun Fork CI's failed jobs on the tag
-# (`gh run rerun RUN --failed -R crimson-knight/crystal`): its completion
-# starts this workflow again. A tag whose Fork CI run never starts publishes
-# nothing.
+# Recovery, by what went wrong:
+#   - the gate refused (a red, cancelled, skipped, unfinished or missing
+#     macOS job, or a red run): this run publishes nothing and turns red. Fix
+#     the cause and rerun Fork CI's failed jobs on the tag
+#     (`gh run rerun RUN --failed -R crimson-knight/crystal`); its completion
+#     starts this workflow again.
+#   - the gate passed and the release job failed: rerun this workflow's run
+#     (`gh run rerun RELEASE_RUN --failed -R crimson-knight/crystal`); the
+#     gate checks the same Fork CI run again.
+#   - the tag's Fork CI run never started: nothing is published, and a
+#     manually started Fork CI run does not count (the gate accepts only the
+#     tag push's run). Delete the tag and push it again.
 #
 # The homebrew-agent-crystal tap's autobump workflow picks the release up
 # (daily cron, or immediately via:
@@ -38,9 +45,12 @@ on:
 permissions: {}
 
 concurrency:
-  # One release run per tag at a time; a second completion of the same tag's
-  # Fork CI run waits for the first, and never cancels it.
-  group: release-${{ github.event.workflow_run.head_branch }}
+  # One release run per tag push at a time: a second completion of the same
+  # tag's Fork CI run waits for the running one and never cancels it (GitHub
+  # keeps one waiting run per group, the newest). The event and the head
+  # repository are part of the key, so a pull request whose branch is named
+  # like the tag queues in its own group and cannot displace the tag's run.
+  group: release-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:

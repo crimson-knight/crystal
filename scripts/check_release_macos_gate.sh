@@ -34,8 +34,8 @@
 #
 # To publish after a refusal, fix the cause and rerun Fork CI's failed jobs
 # on the tag (`gh run rerun RUN --failed -R crimson-knight/crystal`): its
-# completion starts release.yml again. A Fork CI run that never starts for a
-# tag publishes nothing.
+# completion starts release.yml again. release.yml's header lists the other
+# recovery cases (a failed release job, a Fork CI run that never started).
 #
 # Inputs:
 #   REPOSITORY  github.repository, owner/name
