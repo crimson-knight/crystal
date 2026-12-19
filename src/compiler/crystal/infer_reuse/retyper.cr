@@ -400,6 +400,15 @@ module Crystal::InferReuse
       check_calls_keep_their_targets(list_of_candidate_calls, list_of_added)
       check_method_listings(list_of_added, list_of_removals.map { |(program_def, _)| program_def })
 
+      # A fresh build checks the annotations inside every body once its
+      # top-level pass ends, called or not; the added and edited bodies get
+      # the same check here.
+      list_of_new_bodies = list_of_added.map { |a_def| UnreadBody.new(a_def, a_def.owner.instance_type) }
+      list_of_retypes.each do |(program_def, changed)|
+        list_of_new_bodies << UnreadBody.new(changed.new_def, program_def.owner.instance_type)
+      end
+      program.check_annotations_inside(list_of_new_bodies)
+
       list_of_retypes.each do |(program_def, changed)|
         new_body = program.normalize(changed.new_def.clone).as(Def).body
         program_def.body = new_body

@@ -386,6 +386,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     alias_type = AliasType.new(@program, scope, name, node.value)
+    @program.names_of_aliases << name
     process_annotations(annotations) do |annotation_type, ann|
       alias_type.add_annotation(annotation_type, ann)
     end
@@ -429,6 +430,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     rescue ex : Crystal::CodeError
       node.raise ex.message
     end
+    @program.list_of_macros_holding_annotations << node if node.holds_an_annotation?
 
     false
   end
@@ -508,6 +510,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     replaced = target_type.add_def node
+    @program.list_of_bounded_methods << node if node.annotation(@program.bounds_annotation)
+    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type)
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -632,7 +636,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     annotations = read_annotations
 
     packed = false
-    unless node.union?
+    if node.union?
+      check_annotations_without_declaration(annotations)
+    else
       process_annotations(annotations) do |ann|
         packed = true if ann == @program.packed_annotation
       end
@@ -669,6 +675,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
   def visit(node : TypeDef)
     annotations = read_annotations
+    check_annotations_without_declaration(annotations)
     type = current_type.types[node.name]?
 
     if type
@@ -790,6 +797,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     when Expressions
       visit_enum_members(node, member.expressions, existed, enum_type, previous_counter)
     when Arg
+      # An annotation above a member stays queued for the next declaration.
+      check_annotations_without_declaration(@annotations)
       if existed
         node.raise "can't reopen enum and add more constants to it"
       end
@@ -937,6 +946,11 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     annotations = read_annotations
 
+    # This pass does not visit a constant's value (it is typed where the
+    # constant is used); its annotations are checked once every declaration
+    # is known.
+    @list_of_unread_bodies << UnreadBody.new(value, current_type)
+
     name = target.names.last
     scope = lookup_type_def_scope(target, target)
     type = scope.types[name]?
@@ -972,6 +986,24 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     false
+  end
+
+  # The top-level pass sees every declaration, so an annotation it drops
+  # was written above something else: its name must exist, and `@[Bounds]`
+  # is refused there.
+  def drop_annotations : Nil
+    check_annotations_without_declaration(@annotations)
+    super
+  end
+
+  # The methods, funs and constant values this pass did not read inside.
+  @list_of_unread_bodies = [] of UnreadBody
+
+  # Checks the annotations inside the bodies this pass did not read, once
+  # every declaration is known.
+  def check_annotations_inside_bodies : Nil
+    @program.check_annotations_inside(@list_of_unread_bodies)
+    @list_of_unread_bodies.clear
   end
 
   def visit(node : VisibilityModifier)
@@ -1040,6 +1072,10 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     # We'll resolve the external args types later, in TypeDeclarationVisitor
     external_args = node.args.map do |arg|
       Arg.new(arg.name).at(arg.location)
+    end
+
+    if body = node.body
+      @list_of_unread_bodies << UnreadBody.new(body, current_type)
     end
 
     external = External.new(node.name, external_args, node.body, node.real_name).at(node)
@@ -1302,7 +1338,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def process_def_annotations(node, annotations, &)
-    process_annotations(annotations) do |annotation_type, ann|
+    process_annotations(annotations, on_method: !node.is_a?(External)) do |annotation_type, ann|
       case annotation_type
       when @program.no_inline_annotation
         node.no_inline = true

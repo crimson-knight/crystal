@@ -1053,6 +1053,28 @@ module Crystal
       Result.new program, node
     end
 
+    # Runs the whole semantic pass on the given source without generating
+    # an executable: every type and method is declared, and every method
+    # the program calls is typed, as `build --no-codegen` types it. The
+    # returned `Program` takes more code to type afterwards.
+    #
+    # Raises `Crystal::CodeError` if there's an error in the
+    # source code.
+    #
+    # Raises `InvalidByteSequenceError` if the source code is not
+    # valid UTF-8.
+    def semantic(source : Source | Array(Source)) : Result
+      source = [source] unless source.is_a?(Array)
+      program = new_program(source)
+      node = parse program, source
+      node = program.semantic(node)
+
+      @progress_tracker.clear
+      print_macro_run_stats(snapshot_macro_run_stats(program))
+
+      Result.new program, node
+    end
+
     # Set maximum level of optimization.
     def release!
       @optimization_mode = OptimizationMode::O3

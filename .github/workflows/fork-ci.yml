@@ -21,9 +21,10 @@ name: Fork CI
 #              before the run, with the command that reproduces the slice
 #   release-Nof2  the release pipeline specs (partitions, islands, release
 #              units, main-function parts, machine cores), split by example
-#   incremental  the incremental compilation specs (the `crystal build` CLI
-#              specs, the build server, persisted inference, module segments,
-#              line patches, stable numbering, the macro run seed)
+#   incremental  the bounds-specs CLI and generated specs, and the incremental
+#              compilation specs (the `crystal build` CLI specs, the build
+#              server, persisted inference, module segments, line patches,
+#              stable numbering, the macro run seed)
 #
 # A separate wasm32-simd job builds the SIMD vector type specs for wasm32-wasi
 # with and without simd128 and runs them under wasmtime (tools pinned by
@@ -99,6 +100,7 @@ env:
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr
     spec/compiler-cli/crystal-tool-strict_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr

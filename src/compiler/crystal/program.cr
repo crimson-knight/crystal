@@ -328,6 +328,7 @@ module Crystal
 
       # Built-in annotations
       types["AlwaysInline"] = @always_inline_annotation = AnnotationType.new self, self, "AlwaysInline"
+      types["Bounds"] = @bounds_annotation = AnnotationType.new self, self, "Bounds"
       types["CallConvention"] = @call_convention_annotation = AnnotationType.new self, self, "CallConvention"
       types["Extern"] = @extern_annotation = AnnotationType.new self, self, "Extern"
       types["Flags"] = @flags_annotation = AnnotationType.new self, self, "Flags"
@@ -729,7 +730,7 @@ module Crystal
                      always_inline_annotation naked_annotation returns_twice_annotation
                      raises_annotation primitive_annotation call_convention_annotation
                      flags_annotation link_annotation extern_annotation deprecated_annotation experimental_annotation
-                     type_once_annotation override_annotation type_bound_annotation) %}
+                     type_once_annotation override_annotation type_bound_annotation bounds_annotation) %}
       def {{name.id}}
         @{{name.id}}.not_nil!
       end

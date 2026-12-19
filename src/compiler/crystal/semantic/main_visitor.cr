@@ -246,6 +246,17 @@ module Crystal
       false
     end
 
+    # No declaration takes an annotation inside a body or an expression, so
+    # its name must exist and `@[Bounds]` is refused. The top-level pass
+    # checks what is written; this is where an annotation a macro produces
+    # while a body is typed is seen.
+    def visit(node : Annotation) : Bool
+      if @typed_def || @exp_nest > 1
+        @program.check_annotation_without_declaration(node, (@path_lookup || @scope || @current_type).instance_type)
+      end
+      super
+    end
+
     def visit(node : Path)
       lookup_scope = @path_lookup || @scope || @current_type
 
