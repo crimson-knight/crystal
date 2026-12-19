@@ -1770,6 +1770,9 @@ describe "case book: placement" do
     # is Mine's own annotation.
     "PL19: a user's own Bounds used bare in a body of its namespace" => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Bounds]\nx = 1\nx\nend\nend\nMine.read",
     "PL19: a user's own Bounds used bare in macro text"              => "module Mine\nannotation Bounds\nend\ndef self.read\n{% begin %}\n@[Bounds]\nx = 1\nx\n{% end %}\nend\nend\nMine.read",
+    # The text of a macro the body calls is read from the body's scope too.
+    "PL19: a called macro that writes a user's own Bounds by its path" => "module Mine\nannotation Bounds\nend\nend\nmacro mark\n@[Mine::Bounds]\nx = 1\nend\ndef read\nmark\n1\nend\nread",
+    "PL19: a called macro that writes a user's own Bounds bare"        => "module Mine\nannotation Bounds\nend\nmacro mark\n@[Bounds]\nx = 1\nend\ndef self.read\nmark\n1\nend\nend\nMine.read",
   }.each do |place, code|
     it "#{place}: compiles" do
       case_outcomes(code).should eq(["compiles"] * 3)

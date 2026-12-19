@@ -49,7 +49,7 @@ def days(year : Int, month : Int) : Int32
 end
 ----
 
-Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a
+Write `@[Bounds]` directly above a `def`. Anywhere else (a type, a `fun`, a
 constant or its value, a variable, an `include`, an enum member, a parameter,
 or the end of a body or file) it is an error in `crystal build`, `crystal docs`
 and this tool alike: "@[Bounds] applies to methods". The name is looked up

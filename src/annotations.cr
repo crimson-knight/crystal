@@ -93,8 +93,8 @@ end
 
 # Describes a method's accepted inputs and promised result.
 #
-# Write `@[Bounds]` directly above a `def`; anywhere else (a type, a
-# constant or its value, a variable, an `include`, an enum member, a
+# Write `@[Bounds]` directly above a `def`; anywhere else (a type, a `fun`,
+# a constant or its value, a variable, an `include`, an enum member, a
 # parameter, or the end of a body or file) it is an error. The name is
 # looked up as any type name is, so an alias of `Bounds` is refused in the
 # same places and your own annotation named `Bounds` inside a namespace is
