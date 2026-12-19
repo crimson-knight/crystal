@@ -3,6 +3,13 @@ require "../../spec_helper"
 # `Crystal::InferReuse.fork_process` is defined for Unix hosts.
 {% skip_file unless flag?(:unix) %}
 
+class Thread
+  # Seed only the isolated child. Keep the production counter read-only.
+  def self.prepare_fork_generation_wrap_for_spec : Nil
+    @@fork_generation = typeof(@@fork_generation).new!(UInt32::MAX)
+  end
+end
+
 # Forks, runs *block* in the child with its standard error sent to a pipe, and
 # returns the child's exit code (0 when the block returned) and what it wrote
 # to standard error. The child never comes back into the spec runner. The
@@ -108,8 +115,35 @@ describe "Crystal::InferReuse.fork_process" do
     end
   end
 
+  it "wraps the child generation at UInt32::MAX and keeps the parent generation" do
+    original = Thread.fork_generation
+    exit_code, errors = exit_code_and_errors_of_forked_child("wrapping the fork generation") do
+      Thread.prepare_fork_generation_wrap_for_spec
+      LibC._exit(2) unless Thread.fork_generation == UInt32::MAX
+      mutex = Thread::Mutex.new
+      condition = Thread::ConditionVariable.new
+
+      if pid = Crystal::InferReuse.fork_process
+        LibC._exit(3) unless Crystal::InferReuse.wait_for(pid) == 0
+        LibC._exit(4) unless Thread.fork_generation == UInt32::MAX
+      else
+        LibC._exit(5) unless Thread.fork_generation == 0_u32
+        LibC._exit(6) unless mutex.@fork_generation == UInt32::MAX
+        LibC._exit(7) unless condition.@fork_generation == UInt32::MAX
+        Thread.keep_only_current_after_fork
+        LibC._exit(8) unless Thread.fork_generation == 1_u32
+        LibC._exit(0)
+      end
+    end
+
+    errors.should eq("")
+    exit_code.should eq(0)
+    Thread.fork_generation.should eq(original)
+  end
+
   it "counts the forks a process went through" do
     generation_before = Thread.fork_generation
+    generation_before.should be_a(UInt32)
     exit_code, _ = exit_code_and_errors_of_forked_child("comparing fork counts") do
       LibC._exit(1) unless Thread.fork_generation == generation_before + 1
     end
