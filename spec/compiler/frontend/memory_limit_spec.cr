@@ -15,7 +15,7 @@ describe Crystal::FrontendMemoryLimit do
       end
     end
 
-    it "takes the largest size the collector holds and refuses one more (4 GiB on wasm32)" do
+    it "takes the largest size the collector holds (LibC::SizeT::MAX) and refuses one more" do
       largest = LibC::SizeT::MAX.to_s
       one_more = (LibC::SizeT::MAX.to_u128 + 1).to_s
       Crystal::FrontendMemoryLimit.bytes(largest).should eq(LibC::SizeT::MAX)

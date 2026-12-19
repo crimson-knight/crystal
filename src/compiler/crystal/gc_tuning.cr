@@ -16,6 +16,10 @@
     # Above 0 while collection is off (`GC_disable` adds 1, `GC_enable`
     # takes 1). Written directly only with the collector's lock held.
     $dont_gc = GC_dont_gc : Int
+    # Called, without the collector's lock, when an allocation fails; returns
+    # the memory to use instead, or null.
+    fun set_oom_fn = GC_set_oom_fn(handler : SizeT -> Void*)
+    fun get_oom_fn = GC_get_oom_fn : SizeT -> Void*
   end
 {% end %}
 
@@ -46,28 +50,32 @@ module Crystal
   #
   # On wasm32 (the browser frontend) the divisor is 1: the heap may double
   # before the next collection. Measured on the frontend in Chrome for
-  # Testing 158, Playwright WebKit 27.2 and Firefox 162 (study W2,
-  # 2026-12-19), a type check of 20 Grant models made 6 collections instead
-  # of 10 and took 22 to 25% less time than with the collector's 3, for 10 to
-  # 13% more memory; 10 was slower than 3 there. A check that may keep the
+  # Testing 158, Playwright WebKit 27.2 and Firefox 162 (2026-12-19, fork
+  # commit 0ae975203), a type check of 20 Grant models made 7 collections
+  # instead of 10 and took 8 to 9% less time than with the collector's 3
+  # (2,871 / 2,810 / 3,548 ms against 3,154 / 3,061 / 3,877 ms), in about the
+  # same memory; on hello world, 236 / 234 / 304 ms against 295 / 284 / 377.
+  # Study W2 found 10 slower than 3 there. A check that may keep the
   # collector off altogether uses `turn_off_collector_until`.
   module GCTuning
     FREE_SPACE_DIVISOR = {% if flag?(:wasm32) %} 1_u64 {% else %} 10_u64 {% end %}
 
     # The free space divisor `configure_from_env` sets: *env_value* (the
-    # value of `CRYSTAL_GC_FREE_SPACE_DIVISOR`) when it is a whole number from
-    # 1, else `FREE_SPACE_DIVISOR`.
+    # value of `CRYSTAL_GC_FREE_SPACE_DIVISOR`) when it is a whole number
+    # from 1 to `LibC::SizeT::MAX` (the collector's word: 4,294,967,295 on
+    # wasm32), else `FREE_SPACE_DIVISOR`.
     def self.free_space_divisor(env_value : String?) : UInt64
       divisor = env_value.try(&.to_u64?) || 0_u64
-      divisor == 0 ? FREE_SPACE_DIVISOR : divisor
+      0 < divisor <= LibC::SizeT::MAX ? divisor : FREE_SPACE_DIVISOR
     end
 
     # The heap size at which a frontend check turns its collector back on
     # (see `turn_off_collector_until`), when the caller names none: 1 GiB.
     #
     # A check of 20 Grant models (2,201 lines plus Grant and the std library,
-    # the largest program of study W2) peaked at 912 MiB of wasm memory with
-    # the collector off, so it stays under this ceiling with no collection.
+    # the largest program of study W2) peaked at 914 MiB of wasm memory with
+    # the collector off (912 MiB in the study), so it stays under this
+    # ceiling with no collection.
     # The ceiling plus the stack and the C allocator stays below the ~1.4 GB
     # at which iOS ends a Safari tab (WebKit bug 256703); iOS 18 and later
     # usually grant a page 1 to 2 GB. A device that cannot (before iOS 18,
@@ -90,8 +98,10 @@ module Crystal
     # Raises `Crystal::Error` naming the flag and the value when *text* is not
     # a whole number of bytes from 1 to `LibC::SizeT::MAX` (4 GiB - 1 on
     # wasm32), or when it is not below the memory limit: with the collector
-    # off, the heap would reach the limit before the ceiling and the check
-    # would run out of memory instead of collecting.
+    # off, the heap would reach the limit before the ceiling. (When the limit
+    # refuses the growth that would reach a ceiling just below it, the
+    # out-of-memory fallback of `turn_off_collector_until` turns collecting
+    # back on.)
     def self.collector_off_ceiling_bytes(text : String, memory_limit_bytes : UInt64?) : UInt64
       ceiling_bytes = text.to_u64?
       unless ceiling_bytes && 0 < ceiling_bytes <= LibC::SizeT::MAX
@@ -108,21 +118,58 @@ module Crystal
     # Below the ceiling the check makes no collection, so it never pauses; the
     # heap growth that reaches the ceiling turns the collector back on, with
     # the divisor in effect, and the check goes on collecting instead of
-    # running out of memory. Leaves the collector on when the heap is already
-    # at the ceiling.
+    # running out of memory. When the heap cannot grow at all (a memory limit
+    # or the host refuses it) an allocation fails before the ceiling is
+    # reached; the out-of-memory fallback (`out_of_memory`) then turns
+    # collecting back on and allocates again. Leaves the collector on when the
+    # heap is already at the ceiling, and does nothing while it is off.
     #
-    # Measured in study W2 on the largest program (20 Grant models), the
-    # collector off made the check 35 to 42% faster than with the collector's
-    # divisor of 3 (1,885 / 2,029 / 2,428 ms in Chrome, WebKit and Firefox),
-    # for 912 MiB of wasm memory instead of 569.
+    # Measured on 20 Grant models (2026-12-19, fork commit 0ae975203), the
+    # collector off made the check 1,870 / 2,013 / 2,420 ms in Chrome,
+    # WebKit and Firefox, against 3,154 / 3,061 / 3,877 ms collecting with
+    # the collector's divisor of 3, for 914 MiB of wasm memory instead of 857.
     def self.turn_off_collector_until(ceiling_bytes : UInt64) : Nil
       {% unless flag?(:gc_none) %}
         return if collector_off? || GC.stats.heap_size >= ceiling_bytes
 
         @@collector_off_ceiling_bytes = ceiling_bytes
         LibGC.set_on_heap_resize ->(heap_size : LibGC::Word) { GCTuning.heap_resized(heap_size.to_u64) }
+        unless @@has_out_of_memory_fallback
+          @@has_out_of_memory_fallback = true
+          @@previous_out_of_memory_handler = LibGC.get_oom_fn
+          LibGC.set_oom_fn ->(size : LibC::SizeT) { GCTuning.out_of_memory(size) }
+        end
         GC.disable
       {% end %}
+    end
+
+    # Whether `turn_off_collector_until` installed `out_of_memory` as the
+    # collector's out-of-memory handler (once per process).
+    @@has_out_of_memory_fallback = false
+
+    # The out-of-memory handler `out_of_memory` hands a failure on to.
+    @@previous_out_of_memory_handler : (LibC::SizeT -> Void*)? = nil
+
+    # Called by the collector, without its lock, when an allocation of *size*
+    # bytes fails. While `turn_off_collector_until` keeps the collector off,
+    # turns collecting back on and allocates again (an atomic request gets
+    # scanned memory, which is safe). Otherwise, or when that allocation
+    # fails too, hands the failure to the handler that was installed before
+    # (the frontend's memory limit exits with status 3; the collector's own
+    # returns null).
+    # :nodoc:
+    def self.out_of_memory(size : LibC::SizeT) : Void*
+      {% unless flag?(:gc_none) %}
+        if collector_off?
+          turn_collector_back_on
+          return LibGC.malloc(size)
+        end
+      {% end %}
+      if previous_handler = @@previous_out_of_memory_handler
+        previous_handler.call(size)
+      else
+        Pointer(Void).null
+      end
     end
 
     # Turns a collector that `turn_off_collector_until` turned off back on

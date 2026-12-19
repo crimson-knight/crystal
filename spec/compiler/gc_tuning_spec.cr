@@ -43,6 +43,13 @@ describe Crystal::GCTuning do
       Crystal::GCTuning.free_space_divisor("3").should eq(3_u64)
     end
 
+    it "takes the collector's largest word (LibC::SizeT::MAX) and uses the default one past it" do
+      largest = LibC::SizeT::MAX.to_s
+      one_more = (LibC::SizeT::MAX.to_u128 + 1).to_s
+      Crystal::GCTuning.free_space_divisor(largest).should eq(LibC::SizeT::MAX.to_u64)
+      Crystal::GCTuning.free_space_divisor(one_more).should eq(Crystal::GCTuning::FREE_SPACE_DIVISOR)
+    end
+
     it "uses the target's default for a value that is not a whole number" do
       Crystal::GCTuning.free_space_divisor("-1").should eq(Crystal::GCTuning::FREE_SPACE_DIVISOR)
       Crystal::GCTuning.free_space_divisor("1.5").should eq(Crystal::GCTuning::FREE_SPACE_DIVISOR)
@@ -65,7 +72,7 @@ describe Crystal::GCTuning do
       end
     end
 
-    it "takes the largest size the collector holds and refuses one more" do
+    it "takes the largest size the collector holds (LibC::SizeT::MAX) and refuses one more" do
       largest = LibC::SizeT::MAX.to_s
       one_more = (LibC::SizeT::MAX.to_u128 + 1).to_s
       Crystal::GCTuning.collector_off_ceiling_bytes(largest, nil).should eq(LibC::SizeT::MAX)
@@ -118,6 +125,23 @@ describe Crystal::GCTuning do
         LibGC.is_disabled.should eq(0)
       end
 
+      it "keeps the first ceiling when asked again while the collector is off" do
+        first_ceiling = GC.stats.heap_size + 64_u64 * ONE_MEBIBYTE
+        Crystal::GCTuning.turn_off_collector_until(first_ceiling)
+        Crystal::GCTuning.turn_off_collector_until(first_ceiling + 64_u64 * ONE_MEBIBYTE)
+        Crystal::GCTuning.heap_resized(first_ceiling)
+        Crystal::GCTuning.collector_off?.should be_false
+        LibGC.is_disabled.should eq(0)
+      end
+
+      it "does nothing when asked to turn a collector back on that is already on" do
+        Crystal::GCTuning.turn_off_collector_until(GC.stats.heap_size + ONE_MEBIBYTE)
+        Crystal::GCTuning.heap_resized(GC.stats.heap_size + ONE_MEBIBYTE)
+        Crystal::GCTuning.turn_collector_back_on
+        Crystal::GCTuning.collector_off?.should be_false
+        LibGC.is_disabled.should eq(0)
+      end
+
       it "leaves the collector on when the heap has already reached the ceiling" do
         Crystal::GCTuning.turn_off_collector_until(GC.stats.heap_size)
         Crystal::GCTuning.collector_off?.should be_false
@@ -139,6 +163,23 @@ describe Crystal::GCTuning do
         allocate_garbage(48_u64 * ONE_MEBIBYTE)
         Crystal::GCTuning.collection_number.should eq(collections_before)
         Crystal::GCTuning.collector_off?.should be_true
+      end
+
+      it "turns collecting back on and allocates when an allocation fails while the collector is off" do
+        Crystal::GCTuning.turn_off_collector_until(GC.stats.heap_size + 64_u64 * ONE_MEBIBYTE)
+        memory = Crystal::GCTuning.out_of_memory(LibC::SizeT.new(1024))
+        memory.null?.should be_false
+        LibGC.base(memory).should eq(memory)
+        Crystal::GCTuning.collector_off?.should be_false
+        LibGC.is_disabled.should eq(0)
+      end
+
+      it "hands an allocation failure on to the previous handler while the collector is on" do
+        Crystal::GCTuning.turn_off_collector_until(GC.stats.heap_size + 64_u64 * ONE_MEBIBYTE)
+        Crystal::GCTuning.turn_collector_back_on
+        # The collector's own handler, which the spec process keeps, returns null.
+        Crystal::GCTuning.out_of_memory(LibC::SizeT.new(1024)).null?.should be_true
+        Crystal::GCTuning.collector_off?.should be_false
       end
 
       it "collects again once the heap grows to the ceiling, whatever free space the heap had" do
