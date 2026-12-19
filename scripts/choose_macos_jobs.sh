@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 #
-# Decides whether fork-ci.yml's macOS compiler slices (compiler-0of4 to
-# compiler-3of4) run for this event, and prints the decision:
+# Decides whether fork-ci.yml's macOS jobs (macos-build, the macos parts std,
+# release-0of2, release-1of2 and incremental, and the macos-compiler slices
+# compiler-0of4 to compiler-3of4) run for this event, and prints the decision:
 #
-#   run    a push, a workflow_dispatch, any event other than a pull request,
-#          and a pull request that changes native bindings
-#   skip   a pull request that changes no native binding (an empty change
+#   run    a push (to incremental-compilation or a release tag), a
+#          workflow_dispatch, any event other than a pull request, and a pull
+#          request that changes a macOS-specific path
+#   skip   a pull request that changes no macOS-specific path (an empty change
 #          included)
 #
-# Native bindings are the code that differs by platform or talks to C or the
-# operating system, where macOS can break while Linux passes. A changed file
+# macOS-specific paths are the native bindings: the code that differs by
+# platform or talks to C or the operating system, where macOS can break while
+# Linux passes, and the build, CI and samples that exercise it. A changed file
 # counts when either:
 #
 #   - it matches a pattern of NATIVE_BINDING_PATHS, the workflow's documented
@@ -43,9 +46,10 @@
 #     other condition counts as compiled on macOS. Those revisions do not
 #     count.
 #
-# Only the macOS compiler slices follow this decision. Every Linux job, the
-# Linux compiler slices included, runs on every event, and every merged change
-# runs the macOS slices on its push.
+# Only the macOS jobs follow this decision. Every Linux job runs on every
+# event, every merged change runs the whole macOS suite on its push to
+# incremental-compilation, and every release tag runs it again before the
+# release ships.
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames
@@ -107,18 +111,18 @@ readonly flags_macos_arm64_has='darwin|macos|apple|unix|aarch64'
 
 decide() {
   local decision="$1" reason="$2"
-  echo "macOS compiler slices: ${decision} (${reason})" >&2
+  echo "macOS jobs: ${decision} (${reason})" >&2
   echo "${decision}"
   exit 0
 }
 
 refuse() {
-  echo "::error::choose_macos_compiler_slices: $1" >&2
+  echo "::error::choose_macos_jobs: $1" >&2
   exit 2
 }
 
 if [[ "${event_name}" != "pull_request" ]]; then
-  decide run "a ${event_name:-event with no name} runs every slice"
+  decide run "a ${event_name:-event with no name} runs every macOS job"
 fi
 
 [[ -n "${base_sha}" ]] || refuse "BASE_SHA is empty for a pull request"
@@ -306,9 +310,9 @@ while IFS= read -r changed_file; do
   esac
 done <<<"${list_of_changed_files}"
 
-echo "merge base ${merge_base}, head ${head_sha}: ${changed_count} changed files, ${#list_of_matches[@]} native bindings" >&2
+echo "merge base ${merge_base}, head ${head_sha}: ${changed_count} changed files, ${#list_of_matches[@]} macOS-specific" >&2
 if [[ "${#list_of_matches[@]}" != 0 ]]; then
-  printf '  native binding: %s\n' "${list_of_matches[@]}" >&2
-  decide run "the pull request changes native bindings"
+  printf '  macOS-specific: %s\n' "${list_of_matches[@]}" >&2
+  decide run "the pull request changes a macOS-specific path"
 fi
-decide skip "the pull request changes no native binding"
+decide skip "the pull request changes no macOS-specific path"

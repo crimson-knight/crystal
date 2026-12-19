@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Test for scripts/choose_macos_compiler_slices.sh. It builds a fixture git
+# Test for scripts/choose_macos_jobs.sh. It builds a fixture git
 # history, makes one pull request branch per case, and checks the decision the
 # script prints for it, with the native binding list read from fork-ci.yml:
 #
@@ -30,10 +30,15 @@
 #          `unless !(... && ...)`, `== false`, a ternary, `if ! flag?(:darwin)`,
 #          `if !(flag?(:darwin))`); native code after a string that holds
 #          ` # `; a byte that is not UTF-8; `#0` and `#{...}` beside code;
-#          the Makefile, bin/, the workflow, its scripts;
+#          the Makefile, bin/, the workflow, its scripts; the nightly macOS
+#          workflow (macos.yml); the Objective-C bridge and macOS app samples;
+#          the Mach-O object patcher and its spec; dsymutil cleanup and its
+#          spec; the aarch64 big number assembly; the call stack spec; the
+#          aarch64 C ABI spec; LibC for iOS;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
-#   skip   a pure std change (src/string.cr and its spec); src/pointer.cr
+#   skip   a pure std change (src/string.cr and its spec); a sample outside
+#          samples/cross_platform; src/pointer.cr
 #          (#153); a compiler semantic change; compiler codegen outside the
 #          native files (codegen.cr); spec/compiler outside the native specs;
 #          a docs-only change; an empty change; the Windows and WASI system
@@ -54,14 +59,14 @@
 #          history lacks, an empty path list, a pattern the script cannot
 #          read, a changed file whose contents git cannot read
 #
-# Run it from anywhere: scripts/test/choose_macos_compiler_slices_test.sh
+# Run it from anywhere: scripts/test/choose_macos_jobs_test.sh
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly SCRIPT_DIR REPO_ROOT
-readonly CHOOSE="${REPO_ROOT}/scripts/choose_macos_compiler_slices.sh"
+readonly CHOOSE="${REPO_ROOT}/scripts/choose_macos_jobs.sh"
 readonly WORKFLOW="${REPO_ROOT}/.github/workflows/fork-ci.yml"
 
 # The NATIVE_BINDING_PATHS block of the workflow's env: the lines after its
@@ -79,7 +84,7 @@ if [[ "${pattern_count}" -lt 30 ]]; then
 fi
 echo "NATIVE_BINDING_PATHS from fork-ci.yml: ${pattern_count} patterns"
 
-fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/choose-macos-compiler-slices-test.XXXXXX")"
+fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/choose-macos-jobs-test.XXXXXX")"
 readonly fixture_directory
 trap 'rm -rf "${fixture_directory}"' EXIT
 readonly repository="${fixture_directory}/repository"
@@ -256,6 +261,18 @@ expect_pull_request run "the macOS compiler link check" change scripts/check_mac
 expect_pull_request run "the spec group runner" change scripts/run_fork_spec_group.sh
 expect_pull_request run "the per-file guard" change scripts/check_spec_group_files_ran.sh
 expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
+expect_pull_request run "the nightly macOS workflow" change .github/workflows/macos.yml
+expect_pull_request run "the macOS decision script" change scripts/choose_macos_jobs.sh
+expect_pull_request run "the Objective-C bridge sample" change samples/cross_platform/objc_bridge.c
+expect_pull_request run "the macOS app sample" change samples/cross_platform/macos_app.cr
+expect_pull_request run "the Mach-O and ELF object patcher" change src/compiler/crystal/codegen/line_patch_object.cr
+expect_pull_request run "the object patcher's spec" change spec/compiler/codegen/line_patch_spec.cr
+expect_pull_request run "dsymutil cleanup (temp_executable.cr)" change src/compiler/crystal/temp_executable.cr
+expect_pull_request run "the dsymutil spec" change spec/compiler-cli/crystal-build-dsymutil_spec.cr
+expect_pull_request run "the aarch64 big number assembly" change src/crystal/big_num/limbs_aarch64.cr
+expect_pull_request run "the call stack spec (Mach-O and DWARF)" change spec/std/exception/call_stack_spec.cr
+expect_pull_request run "the aarch64 C ABI spec" change spec/compiler/codegen/abi/aarch64_spec.cr
+expect_pull_request run "LibC for iOS" change src/lib_c/aarch64-ios/c/stdlib.cr
 
 # Pull requests that change none.
 expect_pull_request skip "a pure std change (src/string.cr and its spec)" change src/string.cr spec/std/string_spec.cr
@@ -266,6 +283,7 @@ expect_pull_request skip "compiler codegen outside the native files (codegen.cr)
 expect_pull_request skip "codegen/targets/ (a directory, not codegen/target*.cr)" change src/compiler/crystal/codegen/targets/x.cr
 expect_pull_request skip "spec/compiler outside the native specs" change spec/compiler/semantic/def_spec.cr
 expect_pull_request skip "a docs-only change" change doc/guide.md README.md
+expect_pull_request skip "a sample outside cross_platform" change samples/fibonacci.cr
 expect_pull_request skip "an empty change" true
 expect_pull_request skip "the Windows system code" change src/crystal/system/win32/file.cr
 expect_pull_request skip "Windows code that declares a C library" put_file src/crystal/system/win32/wmain.cr 'lib LibCrystalMain\nend\n'
@@ -298,7 +316,7 @@ moved_base_sha="$(fixture_git rev-parse HEAD)"
 expect_decision skip "a docs-only pull request after the base changed LibC" \
   pull_request "${moved_base_sha}" "${docs_head_sha}"
 
-# Events other than a pull request run every slice, without comparing commits.
+# Events other than a pull request run every macOS job, without comparing commits.
 expect_decision run "a push" push "" ""
 expect_decision run "a workflow_dispatch" workflow_dispatch "" ""
 expect_decision run "a pull_request_target" pull_request_target "" ""
