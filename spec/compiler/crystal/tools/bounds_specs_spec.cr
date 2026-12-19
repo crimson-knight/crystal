@@ -749,6 +749,20 @@ describe "receivers, nil fixtures and docs" do
     specs.should_not contain("pair(a: 1, b: 4)")
   end
 
+  it "holds a defaulted nullable parameter at nil only when :nilable is its one rule, whatever its type" do
+    specs = bounds_generator("class Foo\nend\n@[Bounds(n: 1..2, x: :nilable, tag: :nilable)]\ndef read(n : Int32, x : Foo? = nil, tag : Int32 | String | Nil = nil)\nend").specs("./sample")
+    specs.should contain("read(n: 1, x: nil, tag: nil)")
+    specs.should contain("read(n: 2, x: nil, tag: nil)")
+    specs.should_not contain("Foo.new")
+
+    # With a range, the defaulted parameter is held at its first accepted
+    # value, so the other parameter's examples run with a real value there.
+    specs = bounds_generator("@[Bounds(a: 1..2, b: 3..4)]\ndef pair(b : Int32, a : Int32? = nil)\nend").specs("./sample")
+    specs.should contain("pair(b: 3, a: 1)")
+    specs.should contain("pair(b: 4, a: 1)")
+    specs.should_not contain("pair(b: 4, a: nil)")
+  end
+
   {
     "class Account\ndef initialize(@id : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend"           => "cannot construct a receiver for Account#check: Account.new needs arguments",
     "struct Point\ndef initialize(@x : Int32, @y : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend" => "cannot construct a receiver for Point#check: Point.new needs arguments",
