@@ -1,3 +1,4 @@
+# Demonstration for #501: a Darwin LibC change runs the macOS jobs.
 require "./stddef"
 require "./sys/wait"
 
