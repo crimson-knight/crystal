@@ -3552,14 +3552,14 @@ module Crystal
     end
 
     # Reads the annotation starts in one literal of macro text. The lexer
-    # says where `@[` is code; this parser's own annotation grammar reads
-    # the path, across the comment literals and line breaks it allows.
+    # says where `@[` is code (it lists none for a comment); this parser's
+    # own annotation grammar reads the path, across the comment literals
+    # and line breaks it allows.
     private def read_annotation_heads(literal : MacroLiteral) : Nil
       text = literal.value
       if open_head = @open_annotation_head
         continue_annotation_head(open_head.literal, open_head.location, open_head.text + text)
       end
-      return if macro_literal_is_a_comment?
 
       filename = @token.filename
       list_of_macro_annotation_starts.each do |start|

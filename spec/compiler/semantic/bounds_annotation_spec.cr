@@ -848,28 +848,31 @@ private STUB_WIDE = <<-CRYSTAL
 
 describe "placement" do
   {
-    "a lib type"                   => "lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend",
-    "a lib union"                  => "lib LibSample\n@[Bounds(x: 1..2)]\nunion Value\nx : Int32\nend\nend",
-    "a top-level local variable"   => "@[Bounds(x: 1..2)]\nlimit = 1",
-    "a local variable in a method" => "def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend",
-    "an include"                   => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\ninclude Mixin\nend",
-    "an extend"                    => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\nextend Mixin\nend",
-    "an enum member"               => "enum Color\n@[Bounds(x: 1..2)]\nRed\nend",
-    "a bare expression"            => "@[Bounds(x: 1..2)]\n1",
-    "a call"                       => "def read\nend\n@[Bounds(x: 1..2)]\nread",
-    "a proc literal"               => "@[Bounds(x: 1..2)]\n->{ 1 }",
-    "a macro"                      => "@[Bounds(x: 1..2)]\nmacro read\nend",
-    "a parameter"                  => "def read(@[Bounds(x: 1..2)] x : Int32)\nend",
-    "a class variable"             => "class Sample\n@[Bounds(x: 1..2)]\n@@count = 0\nend",
-    "a class variable declaration" => "class Sample\n@[Bounds(x: 1..2)]\n@@count : Int32 = 0\nend",
-    "the end of a class body"      => "class Sample\ndef read\nend\n@[Bounds(x: 1..2)]\nend",
-    "the end of a method body"     => "def read\n1\n@[Bounds(x: 1..2)]\nend",
-    "the end of the file"          => "def read\nend\n@[Bounds(x: 1..2)]",
-    "a top-level constant's value" => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
-    "a constant's value it reads"  => "LIMIT = begin\n@[Bounds(x: 1..2)]\n1\nend\np LIMIT",
-    "a class constant's value"     => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend",
-    "a declared constant's value"  => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend",
-    "a proc held in a constant"    => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend",
+    "a lib type"                     => "lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend",
+    "a lib fun"                      => "lib LibSample\n@[Bounds(x: 1..2)]\nfun read(x : Int32) : Int32\nend",
+    "a top-level fun"                => "@[Bounds(x: 1..2)]\nfun read(x : Int32) : Int32\nx\nend",
+    "an enum member before a method" => "enum Color\n@[Bounds(x: 1..2)]\nRed\ndef read(x : Int32)\nend\nend",
+    "a lib union"                    => "lib LibSample\n@[Bounds(x: 1..2)]\nunion Value\nx : Int32\nend\nend",
+    "a top-level local variable"     => "@[Bounds(x: 1..2)]\nlimit = 1",
+    "a local variable in a method"   => "def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend",
+    "an include"                     => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\ninclude Mixin\nend",
+    "an extend"                      => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\nextend Mixin\nend",
+    "an enum member"                 => "enum Color\n@[Bounds(x: 1..2)]\nRed\nend",
+    "a bare expression"              => "@[Bounds(x: 1..2)]\n1",
+    "a call"                         => "def read\nend\n@[Bounds(x: 1..2)]\nread",
+    "a proc literal"                 => "@[Bounds(x: 1..2)]\n->{ 1 }",
+    "a macro"                        => "@[Bounds(x: 1..2)]\nmacro read\nend",
+    "a parameter"                    => "def read(@[Bounds(x: 1..2)] x : Int32)\nend",
+    "a class variable"               => "class Sample\n@[Bounds(x: 1..2)]\n@@count = 0\nend",
+    "a class variable declaration"   => "class Sample\n@[Bounds(x: 1..2)]\n@@count : Int32 = 0\nend",
+    "the end of a class body"        => "class Sample\ndef read\nend\n@[Bounds(x: 1..2)]\nend",
+    "the end of a method body"       => "def read\n1\n@[Bounds(x: 1..2)]\nend",
+    "the end of the file"            => "def read\nend\n@[Bounds(x: 1..2)]",
+    "a top-level constant's value"   => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
+    "a constant's value it reads"    => "LIMIT = begin\n@[Bounds(x: 1..2)]\n1\nend\np LIMIT",
+    "a class constant's value"       => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend",
+    "a declared constant's value"    => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend",
+    "a proc held in a constant"      => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend",
   }.each do |place, code|
     it "rejects Bounds on #{place} in the top-level pass" do
       expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic(code) }
@@ -1474,18 +1477,17 @@ private def annotation_heads(code : String) : Array(String?)
 end
 
 # The `@[` starts the lexer lists for each macro literal token of *text*, as
-# {offset in the token, line, column}, and whether each token is a comment.
-private def macro_literal_tokens(text : String) : Array({Array({Int32, Int32, Int32}), Bool})
+# {offset in the token, line, column}.
+private def macro_literal_tokens(text : String) : Array(Array({Int32, Int32, Int32}))
   lexer = Crystal::Lexer.new(text)
   state = Crystal::Token::MacroState.default
-  list_of_tokens = [] of {Array({Int32, Int32, Int32}), Bool}
+  list_of_tokens = [] of Array({Int32, Int32, Int32})
   loop do
     token = lexer.next_macro_token(state, false)
     break if token.type.eof? || token.type.macro_end?
     state = token.macro_state
     next unless token.type.macro_literal?
-    list_of_starts = lexer.list_of_macro_annotation_starts.map { |start| {start.offset, start.line_number, start.column_number} }
-    list_of_tokens << {list_of_starts, lexer.macro_literal_is_a_comment?}
+    list_of_tokens << lexer.list_of_macro_annotation_starts.map { |start| {start.offset, start.line_number, start.column_number} }
   end
   list_of_tokens
 end
@@ -1493,27 +1495,28 @@ end
 describe Crystal::Lexer do
   describe "#next_macro_token" do
     it "lists where @[ is code in macro text" do
-      macro_literal_tokens("y = 1\n  @[Bounds(x: 1..2)]\n").should eq([{[{8, 2, 3}], false}])
+      macro_literal_tokens("y = 1\n  @[Bounds(x: 1..2)]\n").should eq([[{8, 2, 3}]])
     end
 
     context "at the boundary" do
       it "lists every @[ of one token, and one that ends the text" do
-        macro_literal_tokens("@[A] @[B]").should eq([{[{0, 1, 1}, {5, 1, 6}], false}])
-        macro_literal_tokens("x @[").should eq([{[{2, 1, 3}], false}])
+        macro_literal_tokens("@[A] @[B]").should eq([[{0, 1, 1}, {5, 1, 6}]])
+        macro_literal_tokens("x @[").should eq([[{2, 1, 3}]])
       end
 
-      it "lists none inside a string, a percent literal or a heredoc, and marks a comment" do
-        macro_literal_tokens(%("@[Bounds]"\n)).flat_map(&.[0]).should be_empty
-        macro_literal_tokens("%(@[Bounds])\n").flat_map(&.[0]).should be_empty
-        macro_literal_tokens("<<-TEXT\n@[Bounds]\nTEXT\n").flat_map(&.[0]).should be_empty
-        macro_literal_tokens("# @[Bounds]\n").first.should eq({[] of {Int32, Int32, Int32}, true})
-        macro_literal_tokens("# @[Bounds]\n").flat_map(&.[0]).should be_empty
+      it "lists none inside a string, a percent literal, a heredoc or a comment, and lists the code after a comment's line" do
+        macro_literal_tokens(%("@[Bounds]"\n)).flatten.should be_empty
+        macro_literal_tokens("%(@[Bounds])\n").flatten.should be_empty
+        macro_literal_tokens("<<-TEXT\n@[Bounds]\nTEXT\n").flatten.should be_empty
+        macro_literal_tokens("# @[Bounds]\n").flatten.should be_empty
+        macro_literal_tokens("y = 1 # @[Bounds]\n").flatten.should be_empty
+        macro_literal_tokens("# @[Bounds]\n@[Mark]\n").flatten.should eq([{0, 2, 1}])
       end
     end
 
     context "just past the boundary" do
       it "lists none for @ without [ and refuses text whose string never ends" do
-        macro_literal_tokens("@count = 1\n").flat_map(&.[0]).should be_empty
+        macro_literal_tokens("@count = 1\n").flatten.should be_empty
         expect_raises(Crystal::SyntaxException) { parse(%(macro make\n"@[Bounds]\nend)) }
       end
     end
@@ -1642,6 +1645,11 @@ describe Crystal::Parser do
         annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend").should eq(["Bounds"])
         annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend").should eq(["Bounds"])
         annotation_heads("def read\n{% begin %}\n@[Bounds({{ 1 }}: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
+      end
+
+      it "forgets an annotation start left open where a macro's text ends: the next macro's text does not finish it" do
+        annotation_heads("macro first\n@[\nend\nmacro second\nBounds(x: 1..2)]\nend").should be_empty
+        annotation_heads("macro first\n@[\nend\nmacro second\n@[Bounds(x: 1..2)]\nend").should eq(["Bounds"])
       end
     end
 

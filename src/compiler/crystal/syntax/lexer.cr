@@ -44,9 +44,6 @@ module Crystal
     # a comment lists none.
     getter list_of_macro_annotation_starts = [] of MacroAnnotationStart
 
-    # Whether the current macro literal token is the text of a comment.
-    getter? macro_literal_is_a_comment = false
-
     # The location the lexer would give the next token, with the location a
     # `#<loc:push>` pragma saved: everything a lexer needs to continue from
     # a token start as if it had read the source up to there.
@@ -1698,7 +1695,6 @@ module Crystal
     def next_macro_token(macro_state, skip_whitespace)
       reset_token
       @list_of_macro_annotation_starts.clear unless @list_of_macro_annotation_starts.empty?
-      @macro_literal_is_a_comment = false
 
       nest = macro_state.nest
       control_nest = macro_state.control_nest
@@ -1795,7 +1791,6 @@ module Crystal
 
       if comment || (!delimiter_state && current_char == '#')
         comment = true
-        @macro_literal_is_a_comment = true
         char = current_char
         char = next_char if current_char == '#'
         while true
