@@ -906,7 +906,7 @@ describe "crystal tool bounds-specs case book" do
 
   pending "OTH03 (#469): a source that exits at the top level never gives a green run of 0 examples" do
     run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  raise ArgumentError.new(\"Invalid v\") unless 1 <= v <= 2\n  v\nend\nexit\n")
-    (run.success? && run.output.includes?("0 examples")).should be_false
+    (run.status.success? && run.output.includes?("0 examples")).should be_false
   end
 
   pending "OTH04 (#470): the generated spec fails a float guard that lets NaN through" do
@@ -922,10 +922,10 @@ describe "crystal tool bounds-specs case book" do
       File.write(source, "@[Bounds(x: 1..2)]\ndef out03(x : Int32)\nend")
       Process.run("hdiutil", ["create", "-size", "16m", "-fs", "MS-DOS", "-volname", "B442FAT", image]).success?.should be_true
       attach = Process.capture_result("hdiutil", "attach", "-nobrowse", image)
-      volume = attach.output.lines.compact_map(&.split('\t').last?.try(&.strip).presence).find!(&.starts_with?("/Volumes/"))
+      volume = attach.output.lines.compact_map { |line| line.split('\t').last.strip.presence }.find!(&.starts_with?("/Volumes/"))
       begin
         result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(volume, "out03_spec.cr")])
-        if result.success?
+        if result.status.success?
           File.read(File.join(volume, "out03_spec.cr")).should contain(%(describe "::out03"))
         else
           result.error.should contain("#{volume} does not support hard links")
