@@ -2,7 +2,10 @@ require "log"
 require "../error"
 
 module Crystal::Beryl::TLS
-  # The log source for TLS (`beryl.tls`).
+  # The log source for TLS. `::Log.for(self)` names it after this module's
+  # full path: `beryl.tls` in Beryl itself; in a copy placed under another
+  # namespace by `scripts/vendor_into.rb`, that namespace comes first
+  # (`crystal.beryl.tls` under `--namespace Crystal`).
   Log = ::Log.for(self)
 
   # The base of every TLS error. `alert_description` is the alert the
