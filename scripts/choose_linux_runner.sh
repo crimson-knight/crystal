@@ -17,16 +17,26 @@
 #
 # The Studio's Linux runner gives each job a new Lima VM (Ubuntu 24.04 arm64
 # with Docker, the build image already pulled by digest), deleted after the
-# job; its job-started hook refuses code from outside crimson-knight/crystal
-# the way the macOS runner's does (see choose_macos_runner.sh).
+# job. Its job-started hook (root-owned inside the VM image; kept in the
+# private remote_sync_vault folder at
+# scripts/ci_runner/studio_crystal_runner/linux-v2/guest/job-started.sh,
+# installed with sha256
+# 41c72640474903ef0ea51c46e1451aef06d472318b4b264f55a5ed5fe752a8f6 as of
+# 2026-12-19) lets a job go on only for a push or workflow_dispatch on
+# crimson-knight/crystal or a pull request whose head repository is
+# crimson-knight/crystal. On a refusal it kills the job's Runner.Worker
+# (SIGKILL), so no later step starts; without a Worker it kills the
+# Runner.Listener, and without either it removes the runner's credentials and
+# work folder. A pull request that edits this script or the workflow still
+# cannot run code there.
 #
-# When the Studio is down: the laptop's studio-linux-runners check sets
-# FORK_CI_LINUX_RUNNER to `hosted` once no Studio Linux runner has been
-# online for 10 minutes, and back to `studio` when all three are online, so
-# runs started after that go to GitHub's runners. Jobs that already chose the
-# Studio stay queued until a slot takes them (GitHub drops a job queued for
-# 24 hours); to move them, rerun the run's failed and cancelled jobs,
-# linux-runner included, so the choice is made again.
+# When the Studio is down: the laptop's fleet-hygiene check
+# studio-linux-runners sets FORK_CI_LINUX_RUNNER to `hosted` once no Studio
+# Linux runner has been online for 10 minutes, and back to `studio` when all
+# three are online, so runs started after that go to GitHub's runners. When
+# it sets `hosted`, it also cancels each Fork CI run that has a job waiting
+# for the label crimson-studio-linux and reruns it whole, so linux-runner
+# chooses again. By hand: set the variable, then cancel and rerun the run.
 #
 # Inputs, from the workflow's matrix, github and vars contexts:
 #   ARCH             x86_64 or aarch64

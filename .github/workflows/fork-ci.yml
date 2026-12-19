@@ -39,8 +39,9 @@ name: Fork CI
 # Linux jobs always run on GitHub's ubuntu-24.04. The linux-runner job makes
 # that choice with scripts/choose_linux_runner.sh after testing it, and the
 # repository variable FORK_CI_LINUX_RUNNER=hosted sends the aarch64 jobs back
-# to GitHub's runners (the Studio's health check sets it on its own when no
-# Studio Linux runner has been online for 10 minutes). The steps are the same
+# to GitHub's runners (the laptop's fleet-hygiene check studio-linux-runners
+# sets it on its own when no Studio Linux runner has been online for 10
+# minutes, and reruns the runs whose aarch64 jobs were waiting for the Studio). The steps are the same
 # on both runners: the Studio's VM has Docker and runs the same build image.
 #
 # The macOS jobs run on our own runner on the Mac Studio (labels self-hosted,
