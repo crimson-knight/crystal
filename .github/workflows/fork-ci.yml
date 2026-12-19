@@ -32,6 +32,17 @@ name: Fork CI
 # standard library specs, so the lowering used before LLVM 19 runs on every
 # pull request.
 #
+# The aarch64 Linux jobs run on our own runner on the Mac Studio (labels
+# self-hosted, Linux, ARM64, crimson-studio-linux; three slots, each job in a
+# new Lima VM that is deleted afterward) for code from crimson-knight/crystal
+# itself, and on GitHub's ubuntu-24.04-arm for everything else; the x86_64
+# Linux jobs always run on GitHub's ubuntu-24.04. The linux-runner job makes
+# that choice with scripts/choose_linux_runner.sh after testing it, and the
+# repository variable FORK_CI_LINUX_RUNNER=hosted sends the aarch64 jobs back
+# to GitHub's runners (the Studio's health check sets it on its own when no
+# Studio Linux runner has been online for 10 minutes). The steps are the same
+# on both runners: the Studio's VM has Docker and runs the same build image.
+#
 # The macOS jobs run on our own runner on the Mac Studio (labels self-hosted,
 # macOS, ARM64, crimson-studio-macos) for code from crimson-knight/crystal
 # itself, and on GitHub's macos-26 for everything else, pull requests from
@@ -198,6 +209,7 @@ env:
 
     Makefile bin/** .github/workflows/fork-ci.yml
     scripts/choose_macos_compiler_slices.sh scripts/choose_macos_runner.sh
+    scripts/choose_linux_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh
@@ -243,9 +255,45 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
+  linux-runner:
+    name: Choose the Linux runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      x86_64: ${{ steps.choose.outputs.x86_64 }}
+      aarch64: ${{ steps.choose.outputs.aarch64 }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_linux_runner_test.sh
+
+      - name: Choose the runner for each architecture
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_LINUX_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          for arch in x86_64 aarch64; do
+            echo "${arch}=$(ARCH="${arch}" scripts/choose_linux_runner.sh)" >> "$GITHUB_OUTPUT"
+          done
+
   linux-build:
     name: "Linux ${{ matrix.arch }} (build)"
-    runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    needs: [linux-runner]
+    # GitHub's ubuntu-24.04 for x86_64; the Studio or GitHub's
+    # ubuntu-24.04-arm for aarch64 (see linux-runner).
+    runs-on: &linux-runner ${{ fromJSON(needs.linux-runner.outputs[matrix.arch]) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -333,7 +381,7 @@ jobs:
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    needs: [linux-build]
+    needs: [linux-runner, linux-build]
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
