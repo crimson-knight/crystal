@@ -2,6 +2,13 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Application link flags** now apply only to the application (#148).
+  Macro programs such as the ECR helper link with host defaults, where
+  Crystal 1.22 passes them the application's flags too. Declare any native
+  dependencies of a macro program in its source with `@[Link]`. To give
+  macro programs a library directory or another linker, set
+  `CRYSTAL_LIBRARY_PATH` or `CC`; both also apply to the application.
+
 - **Base 62** strings round-trip through `BigInt.new` and `BigInt#to_s`
   (#100). The parser now reads `a` as 10 and `A` as 36, as
   `String#to_i(62)` does. This differs from Crystal 1.22 and upstream
