@@ -955,6 +955,14 @@ describe "case book: fixture choice" do
     generator.schemas.to_json.should contain(%("x":{"type":"array","minItems":0,"maxItems":2}))
   end
 
+  it "FX08: a length bound on Array(Int), an array no call can build, is refused before writing with the compiler's reason" do
+    generator = bounds_generator_with_prelude("@[Bounds(x: 0..2)]\ndef take(x : Array(Int)) : Int32\nx.size\nend")
+    generator.specs("./sample").should contain("take(x: Array(Int).new(0, 0))")
+    expect_raises(Crystal::BoundsSpecs::Error, "cannot write a spec that passes: the generated call take(x: Array(Int).new(0, 0)) does not compile: can't use Int as generic type argument yet, use a more specific type") do
+      generator.check_written_calls
+    end
+  end
+
   it "OTH06 (#471): a length bound on Bytes gives byte counts at each edge, one past them, and an array of integers" do
     generator = bounds_generator("@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend")
     specs = generator.specs("./sample")

@@ -1043,6 +1043,16 @@ describe "crystal tool bounds-specs case book" do
     run_case_specs(fixture.sub("b.size <= 16", "b.size <= 17")).should be_failure(1)
   end
 
+  it "FX08: writes nothing for a length bound on Array(Int), which builds but which no call can pass" do
+    with_tempfile("abstract.cr", "abstract_spec.cr") do |source, output|
+      File.write(source, "@[Bounds(x: 0..2)]\ndef take(x : Array(Int)) : Int32\n  x.size\nend\n")
+      capture_result_within([crystal, "build", "--no-codegen", "--no-color", source]).should be_success
+      result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output])
+      result.should(be_failure(1)).error.should contain("cannot write a spec that passes: the generated call take(x: Array(Int).new(0, 0)) does not compile: can't use Int as generic type argument yet, use a more specific type")
+      File.exists?(output).should be_false
+    end
+  end
+
   it "FX06 (#471): -o and --openapi both write for a length bound on Array(Item?), and the spec passes" do
     with_tempfile("items.cr", "items_spec.cr", "items.json") do |source, output, schema|
       File.write(source, <<-'CRYSTAL')
