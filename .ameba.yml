@@ -88,6 +88,7 @@ Lint/SpecFilename:
   - spec/wasm32/standalone_fiber_test.cr
   # Standalone compiler inputs with adjacent native output fixtures.
   - spec/wasm_gc/ladder/*.cr
+  - spec/wasm_gc/bench/render.cr
 
 # BUG: https://github.com/crystal-ameba/ameba/issues/612
 Lint/TopLevelOperatorDefinition:

@@ -10,7 +10,6 @@
 #   wasi-sdk 34.0 (bin/lld as wasm-ld, and lib/)   the linker (LLD 23.1)
 #   --proof: wasm-tools 1.264.0           independent WasmGC validator and WAT reader
 #   --check-host: verify the preinstalled Node and Chrome on the proof mini
-#   --bench-node: install Node 23.6.0 on an arm64 Mac without a browser
 #
 # The tools go to $WASM32_TOOLS_DIR when it is set (a cache shared by several
 # checkouts), else to .wasm32-tools/ in this checkout.
@@ -125,16 +124,6 @@ fetch() {
   rm -rf "$destination.download"
   echo "$name: fetched and checked ($sha256)"
 }
-
-if [ "${1:-}" = "--bench-node" ]; then
-  [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "Expected arm64 macOS" >&2; exit 1; }
-  # Digest from nodejs.org/dist/v23.6.0/SHASUMS256.txt.
-  mkdir -p "$tools"
-  fetch bench-node https://nodejs.org/dist/v23.6.0/node-v23.6.0-darwin-arm64.tar.gz \
-    93e84485e41e7f35246e11329ea920ee5a8e7e12e90bfcea2f8205953c869bc2 -xzf \
-    node-v23.6.0-darwin-arm64/bin/node
-  exit 0
-fi
 
 if [ "${1:-}" = "--proof" ]; then
   mkdir -p "$tools/proof"
