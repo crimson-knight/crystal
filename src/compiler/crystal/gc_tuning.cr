@@ -7,12 +7,15 @@
   end
 {% end %}
 
-{% unless flag?(:gc_none) || flag?(:wasm32) %}
+{% unless flag?(:gc_none) %}
   lib LibGC
     fun set_free_space_divisor = GC_set_free_space_divisor(value : Word)
     fun get_free_space_divisor = GC_get_free_space_divisor : Word
     fun set_min_bytes_allocd = GC_set_min_bytes_allocd(value : SizeT)
     fun get_min_bytes_allocd = GC_get_min_bytes_allocd : SizeT
+    # Above 0 while collection is off (`GC_disable` adds 1, `GC_enable`
+    # takes 1). Written directly only with the collector's lock held.
+    $dont_gc = GC_dont_gc : Int
   end
 {% end %}
 
@@ -40,8 +43,100 @@ module Crystal
   # * `CRYSTAL_GC_FRONT_END_MIN_BYTES_ALLOCATED=N` sets how much type
   #   inference allocates between two collections, at least (0: no floor; see
   #   `with_front_end_floor`).
+  #
+  # On wasm32 (the browser frontend) the divisor is 1: the heap may double
+  # before the next collection. Measured on the frontend in Chrome for
+  # Testing 158, Playwright WebKit 27.2 and Firefox 162 (study W2,
+  # 2026-12-19), a type check of 20 Grant models made 6 collections instead
+  # of 10 and took 22 to 25% less time than with the collector's 3, for 10 to
+  # 13% more memory; 10 was slower than 3 there. A check that may keep the
+  # collector off altogether uses `turn_off_collector_until`.
   module GCTuning
-    FREE_SPACE_DIVISOR = 10_u64
+    FREE_SPACE_DIVISOR = {% if flag?(:wasm32) %} 1_u64 {% else %} 10_u64 {% end %}
+
+    # The free space divisor `configure_from_env` sets: *env_value* (the
+    # value of `CRYSTAL_GC_FREE_SPACE_DIVISOR`) when it is a whole number from
+    # 1, else `FREE_SPACE_DIVISOR`.
+    def self.free_space_divisor(env_value : String?) : UInt64
+      divisor = env_value.try(&.to_u64?) || 0_u64
+      divisor == 0 ? FREE_SPACE_DIVISOR : divisor
+    end
+
+    # The heap size at which a frontend check turns its collector back on
+    # (see `turn_off_collector_until`), when the caller names none: 1 GiB.
+    #
+    # A check of 20 Grant models (2,201 lines plus Grant and the std library,
+    # the largest program of study W2) peaked at 912 MiB of wasm memory with
+    # the collector off, so it stays under this ceiling with no collection.
+    # The ceiling plus the stack and the C allocator stays below the ~1.4 GB
+    # at which iOS ends a Safari tab (WebKit bug 256703); iOS 18 and later
+    # usually grant a page 1 to 2 GB. A device that cannot (before iOS 18,
+    # about 300 MB was reliable, WebKit bug 269777) passes a lower ceiling.
+    COLLECTOR_OFF_CEILING_BYTES = 1_073_741_824_u64
+
+    # The ceiling `turn_off_collector_until` was given, while the collector is
+    # off; 0 otherwise.
+    @@collector_off_ceiling_bytes = 0_u64
+
+    # Whether `turn_off_collector_until` keeps the collector off now.
+    def self.collector_off? : Bool
+      @@collector_off_ceiling_bytes > 0
+    end
+
+    # The ceiling *text* names (the value of the frontend's
+    # `--collector-off-below`), checked against the frontend's memory limit
+    # *memory_limit_bytes*, if any.
+    #
+    # Raises `Crystal::Error` naming the flag and the value when *text* is not
+    # a whole number of bytes from 1 to `LibC::SizeT::MAX` (4 GiB - 1 on
+    # wasm32), or when it is not below the memory limit: with the collector
+    # off, the heap would reach the limit before the ceiling and the check
+    # would run out of memory instead of collecting.
+    def self.collector_off_ceiling_bytes(text : String, memory_limit_bytes : UInt64?) : UInt64
+      ceiling_bytes = text.to_u64?
+      unless ceiling_bytes && 0 < ceiling_bytes <= LibC::SizeT::MAX
+        raise Error.new("Invalid --collector-off-below: #{text.inspect} (a whole number of bytes from 1 to #{LibC::SizeT::MAX})")
+      end
+      if memory_limit_bytes && ceiling_bytes >= memory_limit_bytes
+        raise Error.new("Invalid --collector-off-below: #{ceiling_bytes} must be below --memory-limit #{memory_limit_bytes}, or the check runs out of memory before it collects")
+      end
+      ceiling_bytes
+    end
+
+    # Turns the collector off until its heap reaches *ceiling_bytes*, for a
+    # process that runs one frontend check and ends (the browser frontend).
+    # Below the ceiling the check makes no collection, so it never pauses; the
+    # heap growth that reaches the ceiling turns the collector back on, with
+    # the divisor in effect, and the check goes on collecting instead of
+    # running out of memory. Leaves the collector on when the heap is already
+    # at the ceiling.
+    #
+    # Measured in study W2 on the largest program (20 Grant models), the
+    # collector off made the check 35 to 42% faster than with the collector's
+    # divisor of 3 (1,885 / 2,029 / 2,428 ms in Chrome, WebKit and Firefox),
+    # for 912 MiB of wasm memory instead of 569.
+    def self.turn_off_collector_until(ceiling_bytes : UInt64) : Nil
+      {% unless flag?(:gc_none) %}
+        return if collector_off? || GC.stats.heap_size >= ceiling_bytes
+
+        @@collector_off_ceiling_bytes = ceiling_bytes
+        LibGC.set_on_heap_resize ->(heap_size : LibGC::Word) { GCTuning.heap_resized(heap_size.to_u64) }
+        GC.disable
+      {% end %}
+    end
+
+    # Turns a collector that `turn_off_collector_until` turned off back on
+    # before its heap reached the ceiling; does nothing otherwise. Called
+    # without the collector's lock.
+    # :nodoc:
+    def self.turn_collector_back_on : Nil
+      {% unless flag?(:gc_none) %}
+        return unless collector_off?
+
+        @@collector_off_ceiling_bytes = 0_u64
+        GC.enable
+      {% end %}
+    end
 
     # The divisor for IR generation that a memory budget asks for (see
     # `MemoryBudget`), if any.
@@ -62,16 +157,24 @@ module Crystal
       @@tight_heap_bytes = heap_bytes.to_u64
       @@tight_divisor = divisor
       self.ir_generation_divisor = divisor
-      {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      {% unless flag?(:gc_none) %}
         LibGC.set_on_heap_resize ->(heap_size : LibGC::Word) { GCTuning.heap_resized(heap_size.to_u64) }
         heap_resized(GC.stats.heap_size)
       {% end %}
     end
 
-    # Called by the collector (with its lock held) when its heap grew.
+    # Called by the collector (with its lock held) when its heap grew: turns
+    # a collector that `turn_off_collector_until` turned off back on once the
+    # heap reaches the ceiling, and applies `tighten_above`.
     # :nodoc:
     def self.heap_resized(heap_size : UInt64) : Nil
-      {% unless flag?(:gc_none) || flag?(:wasm32) %}
+      {% unless flag?(:gc_none) %}
+        if collector_off? && heap_size >= @@collector_off_ceiling_bytes
+          @@collector_off_ceiling_bytes = 0_u64
+          # `GC_enable` would take the lock the collector holds here.
+          LibGC.dont_gc -= 1
+        end
+
         return if @@tight_heap_bytes == 0 || heap_size < @@tight_heap_bytes
         return if LibGC.get_free_space_divisor >= @@tight_divisor
         LibGC.set_free_space_divisor(LibGC::Word.new(@@tight_divisor))
@@ -244,7 +347,7 @@ module Crystal
 
     # The number of collections so far (0 without the collector).
     def self.collection_number : UInt64
-      {% if flag?(:gc_none) || flag?(:wasm32) %}
+      {% if flag?(:gc_none) %}
         0_u64
       {% else %}
         LibGC.gc_no.to_u64!
@@ -271,10 +374,10 @@ module Crystal
 
     def self.configure_from_env : Nil
       started_at
+      {% unless flag?(:gc_none) %}
+        LibGC.set_free_space_divisor(LibGC::Word.new(free_space_divisor(ENV["CRYSTAL_GC_FREE_SPACE_DIVISOR"]?)))
+      {% end %}
       {% unless flag?(:gc_none) || flag?(:wasm32) %}
-        divisor = ENV["CRYSTAL_GC_FREE_SPACE_DIVISOR"]?.try(&.to_u64?) || FREE_SPACE_DIVISOR
-        divisor = FREE_SPACE_DIVISOR if divisor == 0
-        LibGC.set_free_space_divisor(LibGC::Word.new(divisor))
         self.collects_at_stages = ENV["CRYSTAL_GC_COLLECT_AT_STAGES"]? == "1"
         self.traces_stages = ENV["CRYSTAL_GC_TRACE"]? == "1"
       {% end %}
