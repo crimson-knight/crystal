@@ -74,9 +74,10 @@ comments around `::`, and a string or a comment that only mentions
   macro: what a `{{ }}` expression computes
   (`{{ "@[Bounds(x: 1..2)]".id }}`), what a macro call written inside macro
   text writes, and what a macro writes that another macro calls. `crystal
-  build`, `crystal spec` and this tool refuse it in a method that is called;
-  `crystal docs`, which types no method body, and a method nothing calls do
-  not see it.
+  build`, `crystal spec` and this tool refuse it in a method that is called
+  or a constant that is read; `crystal docs`, which types no method body and
+  no constant's value, a method nothing calls and a constant nothing reads
+  do not see it.
 
 A regular expression written with slashes in macro text inside a body is
 read as code, so `/@[Bounds]/` there is refused; write `%r(@[Bounds])`.

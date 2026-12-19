@@ -1813,6 +1813,13 @@ describe "case book: placement" do
     case_outcomes(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend)).should eq(["compiles"] * 3)
   end
 
+  it "PL17: a {{ }} expression in a constant's value that writes @[Bounds] is refused by build and the tool once the constant is read: the same limit" do
+    code = %(LIMIT = begin\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\n1\nend)
+    case_outcomes(code).should eq(["compiles"] * 3)
+    case_outcomes("#{code}\nLIMIT").should eq(["compiles", "compiles", CASE_PLACEMENT])
+    case_outcomes(%(class Holder\nSIZE = begin\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\n1\nend\ndef size\nSIZE\nend\nend\nHolder.new.size)).should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+
   it "PL17: an unknown annotation or an alias of Bounds a {{ }} expression writes is refused where the body is typed" do
     case_outcomes(%(def read\n{{ "@[NoSuchAnnotation]\\ny = 1".id }}\nend\nread), "undefined constant NoSuchAnnotation").last.should eq("undefined constant NoSuchAnnotation")
     case_outcomes(%(alias MyBounds = Bounds\ndef read\n{{ "@[MyBounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).last.should eq(CASE_PLACEMENT)

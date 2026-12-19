@@ -106,9 +106,10 @@ end
 # error; write the name out. What only expansion produces (the output of a
 # `{{ }}` expression, of a macro call written inside macro text, or of a
 # macro another macro calls) is refused where the compiler expands it: in a
-# method that is called. `@[Bounds]` belongs to the def it is written on: a
-# redefinition or an override without its own `@[Bounds]` has no bound, and
-# documentation inherited with `:inherit:` does not carry it.
+# method that is called or a constant that is read. `@[Bounds]` belongs to
+# the def it is written on: a redefinition or an override without its own
+# `@[Bounds]` has no bound, and documentation inherited with `:inherit:`
+# does not carry it.
 #
 # Each named argument refers to an ordinary parameter, by its internal name,
 # or to the result (`returns`). Splat (`*args`), double splat and block
