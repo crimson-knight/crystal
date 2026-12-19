@@ -147,7 +147,7 @@ env:
     spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH03 (#469): a source that exits at the top level never gives a green run of 0 examples
     spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH04 (#470): the generated spec fails a float guard that lets NaN through
     spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OTH05 (#470): the generated spec fails a one-sided guard on an allowed-value list
-    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses before writing and names it
+    spec/compiler-cli/crystal-tool-bounds-specs_spec.cr: crystal tool bounds-specs case book OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses up front, naming the folder and the missing hard links
   # The native bindings: code that differs by platform or talks to C or the
   # operating system, where macOS can break while Linux passes. A pull
   # request runs the macOS compiler slices only when it changes one of these

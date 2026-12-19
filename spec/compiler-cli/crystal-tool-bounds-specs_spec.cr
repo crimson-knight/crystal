@@ -917,7 +917,7 @@ describe "crystal tool bounds-specs case book" do
     run_case_specs("@[Bounds(mode: [1, 2])]\ndef pick(mode : Int32)\n  raise ArgumentError.new(\"Invalid mode\") unless mode >= 1\n  mode\nend\n").should be_failure
   end
 
-  pending "OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses before writing and names it" do
+  pending "OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses up front, naming the folder and the missing hard links" do
     with_tempfile("out03.cr", "out03.dmg") do |source, image|
       File.write(source, "@[Bounds(x: 1..2)]\ndef out03(x : Int32)\nend")
       Process.run("hdiutil", ["create", "-size", "16m", "-fs", "MS-DOS", "-volname", "B442FAT", image]).success?.should be_true
@@ -928,8 +928,8 @@ describe "crystal tool bounds-specs case book" do
         if result.success?
           File.read(File.join(volume, "out03_spec.cr")).should contain(%(describe "::out03"))
         else
-          result.error.should contain(volume)
-          File.exists?(File.join(volume, "out03_spec.cr")).should be_false
+          result.error.should contain("#{volume} does not support hard links")
+          Dir.children(volume).reject(&.starts_with?('.')).should be_empty
         end
       ensure
         Process.run("hdiutil", ["detach", volume])
