@@ -2,6 +2,10 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Application link flags** now apply only to the application (#148).
+  Macro programs such as the ECR helper link with host defaults. Declare
+  any native dependencies of a macro program in its source with `@[Link]`.
+
 - **LLVM bitcode emission** works with `--no-cache` and
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
   unoptimized module as a cached native build.
