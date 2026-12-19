@@ -848,7 +848,7 @@ describe "crystal tool bounds-specs case book" do
   end
 
   it "FX01: runs the calls that hold required unbounded Object and Value parameters at nil" do
-    run_boundary_specs(<<-'CRYSTAL', 7_u8)
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
       @[Bounds(x: 1..2)]
       def pick(x : Int32, y : Object, z : Value)
         raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
@@ -856,10 +856,11 @@ describe "crystal tool bounds-specs case book" do
         x
       end
       CRYSTAL
+    run.should contain("accepts x = 2")
   end
 
   it "VIS09: runs the specs of a method whose receiver takes only **opts" do
-    run_boundary_specs(<<-'CRYSTAL', 7_u8)
+    run = run_boundary_specs(<<-'CRYSTAL', 7_u8)
       class Maker
         def initialize(**opts)
         end
@@ -871,6 +872,7 @@ describe "crystal tool bounds-specs case book" do
         end
       end
       CRYSTAL
+    run.should contain("accepts x = 2")
   end
 
   it "OUT01: writes an output whose name is 255 bytes" do

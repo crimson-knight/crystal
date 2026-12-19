@@ -1465,19 +1465,33 @@ end
 # the issue that tracks it.
 private CASE_PLACEMENT = "@[Bounds] applies to methods. Name the parameters on the method annotation"
 
-# Refused in the top-level pass (the tool), with docs on, and in the full
-# semantic pass (build).
+# What one pass makes of a case: "compiles", or the error message.
+private def case_outcome(& : ->) : String
+  yield
+  "compiles"
+rescue error : Crystal::CodeError
+  error.message.to_s
+end
+
+# The outcome of the top-level pass (the tool), of the same pass with docs
+# on, and of the full semantic pass (build), each cut to *message* when it
+# contains it.
+private def case_outcomes(code : String, message : String = CASE_PLACEMENT) : Array(String)
+  [
+    case_outcome { top_level_semantic(code) },
+    case_outcome { top_level_semantic(code, wants_doc: true) },
+    case_outcome { semantic(code) },
+  ].map { |text| text.includes?(message) ? message : text }
+end
+
+# Refused with *message* in every pass.
 private def case_refused_everywhere(code : String, message : String = CASE_PLACEMENT) : Nil
-  expect_raises(Crystal::CodeError, message) { top_level_semantic(code) }
-  expect_raises(Crystal::CodeError, message) { top_level_semantic(code, wants_doc: true) }
-  expect_raises(Crystal::CodeError, message) { semantic(code) }
+  case_outcomes(code, message).should eq([message] * 3)
 end
 
 # Compiles in every pass.
 private def case_compiles(code : String) : Nil
-  top_level_semantic(code)
-  top_level_semantic(code, wants_doc: true)
-  assert_no_errors code
+  case_outcomes(code).should eq(["compiles"] * 3)
 end
 
 describe "case book: placement" do
@@ -1498,7 +1512,7 @@ describe "case book: placement" do
     "PL29: a fun body"                                   => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
   }.each do |place, code|
     it "#{place}: refused in build, docs and the tool" do
-      case_refused_everywhere(code)
+      case_outcomes(code).should eq([CASE_PLACEMENT] * 3)
     end
   end
 
@@ -1511,7 +1525,7 @@ describe "case book: placement" do
     "PL31: a bounded initialize with an ivar parameter"          => "class Crate\n@[Bounds(port: 1..2)]\ndef initialize(@port : Int32)\nend\nend\nCrate.new(1)",
   }.each do |place, code|
     it "#{place}: compiles" do
-      case_compiles(code)
+      case_outcomes(code).should eq(["compiles"] * 3)
     end
   end
 
