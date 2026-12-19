@@ -1139,6 +1139,10 @@ describe "exclusive ends" do
       bound_in("@[Bounds(x: 0...2147483649)]\ndef read(x : String)\nend")
     end
     expect_raises(Crystal::TypeException, "empty range for 'x'") { bound_in("@[Bounds(x: 0...0)]\ndef read(x : UInt8)\nend") }
+    # The last value below which no integer exists: nothing to step down to.
+    expect_raises(Crystal::TypeException, "empty range for 'x'") do
+      bound_in("@[Bounds(x: -170141183460469231731687303715884105728_i128...-170141183460469231731687303715884105728_i128)]\ndef read(x : Int128)\nend")
+    end
   end
 end
 
@@ -2296,6 +2300,14 @@ describe Crystal::BoundsAnnotation do
       it "leaves a default known only when the method runs to the generated spec" do
         bound_in("def now : Int32\n0\nend\n@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = now)\nend").maximum.should eq(10)
         bound_in(%(@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = "".size)\nend)).maximum.should eq(10)
+      end
+
+      it "compares a Float32 parameter's default as the Float32 the program stores" do
+        # 16777217.0 is 16777216.0 as a Float32: inside the range, though outside it as a Float64.
+        bound_in("@[Bounds(x: 0.0..16777216.0)]\ndef scaled(x : Float32 = 16777217.0)\nend").maximum.should eq(16777216.0)
+        expect_raises(Crystal::TypeException, "default 16777217.0 for 'x' is outside 0.0..16777216.0") do
+          bound_in("@[Bounds(x: 0.0..16777216.0)]\ndef scaled(x : Float64 = 16777217.0)\nend")
+        end
       end
     end
 
