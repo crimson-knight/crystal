@@ -1,36 +1,4 @@
-require "spec"
-require "../../support/tempfile"
-
-# Uses the driver and the host ABI so an invalid module or wrong bytes fail here.
-private def run_managed_source(source_text : String, target : String = "wasm32-gc") : String
-  with_tempfile("wasm-gc-hello.cr", "wasm-gc-hello.wasm") do |input, path|
-    File.write(input, source_text)
-    diagnostics = IO::Memory.new
-    flags = ["build", "--target", target, "--prelude", "wasm_gc/prelude", input, "-o", path]
-    compilation = Process.run("bin/crystal", flags, error: diagnostics)
-    unless compilation.success?
-      File.exists?(path).should be_false
-      raise "Compilation failed: #{diagnostics}"
-    end
-    output = IO::Memory.new
-    errors = IO::Memory.new
-    status = Process.run("node", ["-e", <<-'JS', path], output: output, error: errors)
-      const bytes = require('node:fs').readFileSync(process.argv[1])
-      const moduleBytes = new WebAssembly.Module(bytes)
-      const instance = new WebAssembly.Instance(moduleBytes, { crystal_host: {
-        write(fd, value, offset, length) {
-          const out = Buffer.alloc(length)
-          for (let i = 0; i < length; i++) out[i] = instance.exports.bytes_get(value, offset + i)
-          require('node:fs').writeSync(fd, out)
-        },
-        exit(code) { process.exit(code) }
-      }})
-      instance.exports._start()
-      JS
-    raise "Node failed: #{errors}" unless status.success?
-    output.to_s
-  end
-end
+require "./spec_helper"
 
 describe "wasm32-gc driver" do
   describe ".build" do

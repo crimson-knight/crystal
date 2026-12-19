@@ -1,0 +1,204 @@
+require "./spec_helper"
+require "../../../src/compiler/crystal/codegen_wasm_gc/wat_printer"
+
+# Check the recursion group and field indices from the actual typed program.
+private def managed_layout(source : String) : String
+  with_tempfile("layout.cr", "layout.wasm") do |input, output|
+    File.write(input, source)
+    diagnostics = IO::Memory.new
+    flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
+    status = Process.run("bin/crystal", flags, error: diagnostics)
+    unless status.success?
+      File.exists?(output).should be_false
+      raise ArgumentError.new(diagnostics.to_s)
+    end
+    Crystal::WasmGC::WatPrinter.print(File.read(output).to_slice)
+  end
+end
+
+private def recursive_layout_source : String
+  <<-CRYSTAL
+    class ChainLink
+      def initialize(@label : String, @previous : ChainLink?)
+      end
+
+      def label : String
+        @label
+      end
+
+      def previous : ChainLink?
+        @previous
+      end
+    end
+
+    head = ChainLink.new("last", ChainLink.new("first", nil))
+    puts head.label
+    if tail = head.previous
+      puts tail.label
+    end
+    CRYSTAL
+end
+
+private def assigned_layout_source(kind : String) : String
+  <<-CRYSTAL
+    #{kind} Position
+      def initialize(@label : String)
+      end
+
+      def label : String
+        @label
+      end
+
+      def move : Nil
+        @label = "after"
+      end
+    end
+
+    original = Position.new("before")
+    copy = original
+    copy.move
+    puts original.label
+    puts copy.label
+    CRYSTAL
+end
+
+describe "Crystal::WasmGC::TypePlanner" do
+  describe "#index" do
+    it "emits one managed string header and packed storage for repeated literals" do
+      wat = managed_layout(%(puts "hello"\nputs "again"))
+      wat.should contain("(array (mut i8))")
+      wat.should contain("(struct.new ")
+      wat.should contain("(sub ")
+      wat.should contain("(mut i32)")
+      wat.scan(/\(array \(mut i8\)\)/).size.should eq(1)
+    end
+
+    it "keeps the payload types of two concrete generic instances distinct" do
+      output = run_managed_source(<<-CRYSTAL)
+        class Boxed(T)
+          def initialize(@content : T)
+          end
+
+          def content : T
+            @content
+          end
+        end
+
+        puts Boxed(String).new("one").content
+        puts Boxed(UInt8).new(255_u8).content
+        CRYSTAL
+      output.should eq("one\n255\n")
+    end
+
+    context "at the boundary" do
+      it "plans a nil-terminated recursive object graph in one recursion group" do
+        wat = managed_layout(recursive_layout_source)
+        wat.should contain("(rec")
+        run_managed_source(recursive_layout_source).should eq("last\nfirst\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a missing type before publishing a module" do
+        expect_raises(ArgumentError, /undefined constant MissingType/) do
+          managed_layout("MissingType.new")
+        end
+      end
+    end
+  end
+
+  describe "#field_index" do
+    it "keeps inherited fields ahead of newly declared fields" do
+      output = run_managed_source(<<-CRYSTAL)
+        class Entry
+          def initialize(@prefix : String)
+          end
+
+          def prefix : String
+            @prefix
+          end
+        end
+
+        class ChildEntry < Entry
+          def initialize(prefix : String, @suffix : String)
+            super(prefix)
+          end
+
+          def suffix : String
+            @suffix
+          end
+        end
+
+        entry = ChildEntry.new("parent", "child")
+        puts entry.prefix
+        puts entry.suffix
+        CRYSTAL
+      output.should eq("parent\nchild\n")
+    end
+
+    context "at the boundary" do
+      it "reads both payload slots after the type id" do
+        wat = managed_layout(recursive_layout_source)
+        wat.should match(/\(struct\.get \S+ 1\s/)
+        wat.should match(/\(struct\.get \S+ 2\s/)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a read beyond the last declared property" do
+        expect_raises(ArgumentError, /undefined method 'extra'/) do
+          managed_layout("#{recursive_layout_source}\nputs head.extra")
+        end
+      end
+    end
+  end
+
+  describe "#field_count" do
+    it "allocates all declared fields on a recursive class" do
+      wat = managed_layout(recursive_layout_source)
+      wat.should match(/\(struct\.set \S+ 2\s/)
+    end
+
+    context "at the boundary" do
+      it "allocates a header-only class" do
+        output = run_managed_source(<<-CRYSTAL)
+          class Empty
+            def label : String
+              "empty"
+            end
+          end
+          puts Empty.new.label
+          CRYSTAL
+        output.should eq("empty\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an extra initializer argument" do
+        expect_raises(ArgumentError, /wrong number of arguments/) do
+          managed_layout(%(#{recursive_layout_source}\nChainLink.new("extra", nil, nil)))
+        end
+      end
+    end
+  end
+
+  describe "#copy_value?" do
+    it "copies a mutable struct before assigning it" do
+      run_managed_source(assigned_layout_source("struct")).should eq("before\nafter\n")
+    end
+
+    context "at the boundary" do
+      it "preserves a class reference across the same assignment" do
+        run_managed_source(assigned_layout_source("class")).should eq("after\nafter\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a missing assignment source" do
+        expect_raises(ArgumentError, /undefined local variable or method 'missing_position'/) do
+          managed_layout("copy = missing_position")
+        end
+      end
+    end
+  end
+end

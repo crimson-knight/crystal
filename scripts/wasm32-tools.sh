@@ -14,6 +14,7 @@
 #
 # Usage: scripts/wasm32-tools.sh                   fetch what is missing
 #        scripts/wasm32-tools.sh --gc              fetch only the WasmGC validator
+#        scripts/wasm32-tools.sh --gc-host         install the two arm64 macOS proof engines
 #        eval "$(scripts/wasm32-tools.sh --env)"   export PATH and the library path
 set -euo pipefail
 
@@ -58,6 +59,10 @@ wasm_ld_dir() {
 }
 
 if [ "${1:-}" = "--env" ]; then
+  if [ -x "$tools/gc-node-25/node-v25.2.1-darwin-arm64/bin/node" ]; then
+    echo "export PATH=\"$tools/gc-node-25/node-v25.2.1-darwin-arm64/bin:\$PATH\""
+    echo "export CHROME=\"$tools/headless/chrome-headless-shell-mac-arm64/chrome-headless-shell\""
+  fi
   echo "export PATH=\"$tools/binaryen/bin:$tools/wasmtime:$(wasm_ld_dir):\$PATH\""
   echo "export CRYSTAL_SPEC_WASM32_LIBS=\"$tools/wasm-libs\""
   exit 0
@@ -97,6 +102,16 @@ fetch() {
 }
 
 mkdir -p "$tools"
+if [ "${1:-}" = "--gc-host" ]; then
+  [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "Expected arm64 macOS" >&2; exit 1; }
+  # Node's published SHASUMS256 and the Chrome for Testing release archive.
+  fetch gc-node-25 https://nodejs.org/dist/v25.2.1/node-v25.2.1-darwin-arm64.tar.gz \
+    be87e21bd235a451fad02c89e5bf7cb17e206e4cd89dd5664f20d19e7dfde6f9 -xzf \
+    node-v25.2.1-darwin-arm64/bin/node
+  fetch headless https://storage.googleapis.com/chrome-for-testing-public/137.0.7151.119/mac-arm64/chrome-headless-shell-mac-arm64.zip \
+    bb970ac1288c9141fa362daffcd0f49c82613d2f2ed4deafd792f30750192b94 -xf
+  exit 0
+fi
 fetch binaryen-release "https://github.com/WebAssembly/binaryen/releases/download/version_126/$binaryen_asset" "$binaryen_sha256" -xzf
 ln -sfn "binaryen-release/binaryen-version_126" "$tools/binaryen"
 if [ "${1:-}" = "--gc" ]; then

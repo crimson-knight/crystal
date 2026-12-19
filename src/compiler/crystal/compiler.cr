@@ -853,6 +853,7 @@ module Crystal
       @link_skipped = false
 
       node = parse program, source
+      WasmGC::Refusals.check(node) if @codegen_target.wasm_gc?
 
       # Load incremental cache data once for the entire compilation
       if @incremental && !@no_cache
