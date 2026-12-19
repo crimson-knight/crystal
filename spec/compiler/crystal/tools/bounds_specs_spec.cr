@@ -921,8 +921,9 @@ describe "case book: other generator cases" do
 
   pending "OTH09 (#477): docs print the exception class by its full path" do
     code = %(module MyDomain\nclass ArgumentError < Exception\nend\n@[Bounds(a: {1..2, "bad a"}, b: {1..2, ArgumentError, "bad b"})]\ndef self.pick(a : Int32, b : Int32)\nend\nend)
-    bounds = doc_bounds(code, "pick").should_not be_nil
-    bounds["a"].should contain(%(raises ::ArgumentError: "bad a"))
-    bounds["b"].should contain(%(raises ::MyDomain::ArgumentError: "bad b"))
+    doc_bounds(code, "pick").should eq({
+      "a" => %(1..2 (non-nil); raises ::ArgumentError: "bad a"),
+      "b" => %(1..2 (non-nil); raises ::MyDomain::ArgumentError: "bad b"),
+    })
   end
 end
