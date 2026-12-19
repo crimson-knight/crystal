@@ -1,0 +1,88 @@
+# Crystal on WebAssembly GC
+
+The experimental `wasm32-gc` target emits a command module for hosts with WebAssembly GC, reference types, bulk memory and the current exception-handling proposal. The host owns collection. A program uses one of the two preludes at compile time. Use the ordinary prelude for the native reference and `wasm_gc/prelude` for this backend.
+
+## Build and run
+
+Use the compiler built from this checkout. The tool bootstrap verifies release archives against SHA-256. The host bootstrap installs Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 on arm64 macOS.
+
+```sh
+scripts/wasm32-tools.sh --gc
+scripts/wasm32-tools.sh --gc-host
+eval "$(scripts/wasm32-tools.sh --env)"
+printf 'puts "hello"\n' > hello.cr
+bin/crystal build --target wasm32-gc --prelude wasm_gc/prelude hello.cr -o hello.wasm
+bin/crystal spec spec/compiler/codegen_wasm_gc
+```
+
+The modules use `try_table` for exception handling. Older versions such as Node 23.6.0 require `--experimental-wasm-exnref`.
+
+A minimal Node host reads the exact returned bytes, including UTF-8 continuation bytes. Save this as `run.mjs` and run `node run.mjs hello.wasm`.
+
+```js
+import {readFileSync, writeSync} from "node:fs"
+
+const module = new WebAssembly.Module(readFileSync(process.argv[2]))
+const instance = new WebAssembly.Instance(module, {
+  crystal_host: {
+    write(fd, bytes, offset, length) {
+      const out = Buffer.alloc(length)
+      for (let i = 0; i < length; i++) {
+        out[i] = instance.exports.bytes_get(bytes, offset + i)
+      }
+      writeSync(fd, out)
+    },
+    exit(code) { process.exit(code) }
+  }
+})
+instance.exports._start()
+```
+
+The host must terminate the guest when it receives `exit`. Browser hosts can throw a private sentinel and catch it around `_start()`. The write import accepts an i32 file descriptor, a non-null reference to the mutable i8 array, then an i32 offset and length. Standard output is fd 1. Uncaught Crystal errors go to fd 2 with status 1.
+
+## Pipeline
+
+1. `src/compiler/crystal/command.cr` recognizes the target and `codegen/target.cr` identifies the managed environment. `compiler.cr` runs the existing parser and semantic passes. The managed route skips target machine construction and branches before LLVM compilation units and linking.
+2. `src/compiler/crystal/codegen_wasm_gc/refusals.cr` checks normalized source positions for unsupported operations. A typed external call has a second guard in `lowering.cr`. A source position belongs to the operation that needs the unavailable feature.
+3. `type_planner.cr` registers ancestors before descendants. Mutable field zero stores the module-local type index. Concrete specializations have distinct types. Value records copy on assignment. Nil is a null reference. The common expression representation is eqref. Primitive boxes retain an i32 or f64 payload so mixed unions never put references in raw bytes.
+4. `lowering.cr` walks cleaned AST nodes and registers functions before visiting their bodies, including recursive calls. `frame.cr` assigns local indices after parameters. `instructions.cr` retains structured blocks, loops, branches, ifs and try tables until serialization. `numeric.cr` checks integer operations in a wider intermediate. `managed_values.cr` handles buffers, blocks and closures.
+5. `module_builder.cr` groups types in a recursion group, resolves indices and emits the sections in binary order. `binary.cr` provides the byte and signed and unsigned LEB128 encodings. Passive byte data becomes an array through `array.new_data`. `wat_printer.cr` disassembles the encoded bytes through Binaryen. Unreachable declarations can disappear from this rendering.
+6. `backend.cr` validates with Binaryen before writing the output. Release builds also request closed-world optimization and validate the transformed bytes. `scripts/wasm32-tools.sh` supplies Binaryen 126.
+7. `src/wasm_gc/prelude.cr` declares the host and buffer primitives and loads `array.cr`, `string.cr`, `string_build.cr` and `hash.cr`. The builder appends packed bytes to a growable array. The small map keeps parallel key and value arrays and uses linear lookup. Every container uses a traced buffer.
+
+## Ladder
+
+The compiler and prelude sources at `b33dfcbf2` produced all 16 modules on the Studio. Binaryen 126 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `0453168b6` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+
+| Rung | Behavior | Evidence | Bytes |
+| --- | --- | --- | ---: |
+| 01 | Literal line | Pass | 626 |
+| 02 | Checked arithmetic and overflow rescue | Pass | 1,636 |
+| 03 | While, conditionals and recursion | Pass | 1,157 |
+| 04 | Mutable class instances | Pass | 1,266 |
+| 05 | Virtual dispatch | Pass | 907 |
+| 06 | Nilable and reference unions | Pass | 1,251 |
+| 07 | Mixed unions | Pass | 1,163 |
+| 08 | Generic specializations | Pass | 1,120 |
+| 09 | Struct assignment | Pass | 1,307 |
+| 10 | Yield, break and next | Pass | 1,225 |
+| 11 | Independent captured state | Pass | 1,320 |
+| 12 | Raise, rescue and ensure | Pass | 1,192 |
+| 13 | String building and UTF-8 indexing | Pass | 3,798 |
+| 14 | Array growth and bounds | Pass | 3,958 |
+| 15 | Hash update and missing lookup | Pass | 6,602 |
+| 16 | Retained linked graph under allocation | Pass | 2,282 |
+
+A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module measured 247 bytes after optimization and wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
+
+The graph fixture constructed 32,768 chains of 128 links and retained two other links. Both engines printed `255`, `266338304` and `0` on separate lines.
+
+## Limits and next steps
+
+The target is a proof of concept. The supported subset is defined by the tested cases above. Pointer access to managed data, address-taking, C calls and fiber scheduling are outside this milestone. Floating-point printing currently uses fixed notation for small finite values. Allocation pressure alone does not measure collections or prove a memory bound.
+
+1. Extend the native differential tests to negative, subnormal, nonfinite and round-trip floating-point values and replace the limited decimal formatter.
+2. Cover nested struct copies, captures in nested and escaping blocks and nonlocal exits through nested ensure blocks.
+3. Specialize common local and parameter types and measure the effect of reducing boxed numeric values and casts.
+4. Expand the container tests to randomized growth, collisions, deletion and iteration and replace the linear map with indexed lookup.
+5. Exercise a small browser application under sustained allocation, measuring retained objects, collections and latency separately from compiler memory.
