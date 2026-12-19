@@ -8,6 +8,9 @@
 #   wasmtime 41.0.3                       runs WASI modules outside a browser
 #   lbguilherme/wasm-libs 0.0.3           wasi-libc, libgc, libpcre2 for wasm32
 #   wasi-sdk 34.0 (bin/lld as wasm-ld, and lib/)   the linker (LLD 23.1)
+#   --proof: wasm-tools 1.264.0           independent WasmGC validator and WAT reader
+#   --check-host: verify the preinstalled Node and Chrome on the proof mini
+#   --bench-node: install Node 23.6.0 on an arm64 Mac without a browser
 #
 # The tools go to $WASM32_TOOLS_DIR when it is set (a cache shared by several
 # checkouts), else to .wasm32-tools/ in this checkout.
@@ -21,6 +24,8 @@ tools="${WASM32_TOOLS_DIR:-$root/.wasm32-tools}"
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
+    proof_asset=wasm-tools-1.264.0-aarch64-macos.tar.gz
+    proof_sha256=d62e818727b3ee2d7c90835ab8cf6f0c5aea3eb14e02ea883dc8332b8ee6a3f1
     binaryen_asset=binaryen-version_126-arm64-macos.tar.gz
     binaryen_sha256=3f1e1379894944531501a8ccc6b59c57f0c7a00fc136dd933f8a6b0c53515a88
     wasmtime_asset=wasmtime-v41.0.3-aarch64-macos.tar.xz
@@ -29,6 +34,8 @@ case "$(uname -s)-$(uname -m)" in
     wasi_sdk_sha256=9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9
     ;;
   Linux-x86_64)
+    proof_asset=wasm-tools-1.264.0-x86_64-linux.tar.gz
+    proof_sha256=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
     binaryen_asset=binaryen-version_126-x86_64-linux.tar.gz
     binaryen_sha256=e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
     wasmtime_asset=wasmtime-v41.0.3-x86_64-linux.tar.xz
@@ -37,6 +44,8 @@ case "$(uname -s)-$(uname -m)" in
     wasi_sdk_sha256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
     ;;
   Linux-aarch64)
+    proof_asset=wasm-tools-1.264.0-aarch64-linux.tar.gz
+    proof_sha256=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c79340c942df5bda
     binaryen_asset=binaryen-version_126-aarch64-linux.tar.gz
     binaryen_sha256=4013cbcee8928abca015884e3f89d01804f6e1d9f40a4ea01dcdd0aba3e609f5
     wasmtime_asset=wasmtime-v41.0.3-aarch64-linux.tar.xz
@@ -57,7 +66,7 @@ wasm_ld_dir() {
 }
 
 if [ "${1:-}" = "--env" ]; then
-  echo "export PATH=\"$tools/binaryen/bin:$tools/wasmtime:$(wasm_ld_dir):\$PATH\""
+  echo "export PATH=\"$tools/proof/bin:$tools/binaryen/bin:$tools/wasmtime:$(wasm_ld_dir):\$PATH\""
   echo "export CRYSTAL_SPEC_WASM32_LIBS=\"$tools/wasm-libs\""
   exit 0
 fi
@@ -65,6 +74,19 @@ fi
 sha256_of() {
   if command -v shasum >/dev/null; then shasum -a 256 "$1" | cut -d' ' -f1; else sha256sum "$1" | cut -d' ' -f1; fi
 }
+
+if [ "${1:-}" = "--check-host" ]; then
+  # Versions installed on the arm64 macOS measurement host.
+  app="/Applications/Google Chrome.app/Contents"
+  [ "$(sha256_of "$(command -v node)")" = 61c31f0be5ddc3d1f8e728a01fe4d4ed47138436d322b3ac2e7a471f7d8d6fbe ] || { echo "Node digest mismatch" >&2; exit 1; }
+  [ "$(node --version)" = v23.6.0 ]
+  [ "$(sha256_of "$app/MacOS/Google Chrome")" = 7025a2a0452265ba872f425d8b8365a1839a8151ae50321d9ef8bd3eac7d15dd ] || { echo "Chrome digest mismatch" >&2; exit 1; }
+  framework="$app/Frameworks/Google Chrome Framework.framework/Versions/Current"
+  [ "$(sha256_of "$framework/Google Chrome Framework")" = 242e5120db9eec8f22d7f464a540745b578eaf429b3d42670ac225ef57a29dfb ] || { echo "Chrome framework digest mismatch" >&2; exit 1; }
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = 137.0.7151.120 ]
+  echo "Verified Node 23.6.0 and Chrome 137.0.7151.120"
+  exit 0
+fi
 
 # fetch NAME URL SHA256 TAR_FLAGS [MEMBER...] downloads URL, checks it and
 # unpacks it (only MEMBER, when given) into $tools/NAME, unless $tools/NAME
@@ -94,6 +116,23 @@ fetch() {
   rm -rf "$destination.download"
   echo "$name: fetched and checked ($sha256)"
 }
+
+if [ "${1:-}" = "--bench-node" ]; then
+  [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "Expected arm64 macOS" >&2; exit 1; }
+  # Digest from nodejs.org/dist/v23.6.0/SHASUMS256.txt.
+  mkdir -p "$tools"
+  fetch bench-node https://nodejs.org/dist/v23.6.0/node-v23.6.0-darwin-arm64.tar.gz \
+    93e84485e41e7f35246e11329ea920ee5a8e7e12e90bfcea2f8205953c869bc2 -xzf \
+    node-v23.6.0-darwin-arm64/bin/node
+  exit 0
+fi
+
+if [ "${1:-}" = "--proof" ]; then
+  mkdir -p "$tools/proof"
+  fetch proof/release "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$proof_asset" "$proof_sha256" -xzf
+  ln -sfn "release/${proof_asset%.tar.gz}" "$tools/proof/bin"
+  exit 0
+fi
 
 mkdir -p "$tools"
 fetch binaryen-release "https://github.com/WebAssembly/binaryen/releases/download/version_126/$binaryen_asset" "$binaryen_sha256" -xzf
