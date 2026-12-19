@@ -13,10 +13,15 @@
 # macOS-specific paths are the native bindings: the code that differs by
 # platform or talks to C or the operating system, where macOS can break while
 # Linux passes, and the build, CI and samples that exercise it. A changed file
-# counts when either:
+# counts when any of these holds:
 #
 #   - it matches a pattern of NATIVE_BINDING_PATHS, the workflow's documented
-#     list; or
+#     list;
+#   - it is a Crystal spec file under spec/ whose code, at the merge base or
+#     at the head, branches on an operating system (as below; a `skip_file`
+#     that leaves out macOS still leaves the revision out). Its C library
+#     declarations do not count: they are fixtures, and the compiler specs
+#     hold `lib` and `fun` inside the source strings they compile; or
 #   - it is a Crystal file under src/ that macOS arm64 compiles, and, at the
 #     merge base or at the head, its code (comments left out, trailing ones
 #     included) either:
@@ -48,8 +53,8 @@
 #
 # Only the macOS jobs follow this decision. Every Linux job runs on every
 # event, every merged change runs the whole macOS suite on its push to
-# incremental-compilation, and every release tag runs it again before the
-# release ships.
+# incremental-compilation, and every release tag runs it again on the tagged
+# commit (release.yml does not wait for that run).
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames
@@ -233,13 +238,14 @@ skips_macos_arm64() {
   [[ "${excludes_macos}" == true ]]
 }
 
-# native_content FILE: prints why FILE counts and returns true when FILE, at
-# the merge base or at the head, is code macOS arm64 compiles that declares a
-# C library or a C-ABI entry point, or that branches on an operating system.
+# native_content FILE KIND: prints why FILE counts and returns true when FILE,
+# at the merge base or at the head, is code macOS arm64 compiles that
+# declares a C library or a C-ABI entry point (KIND `source` only), or that
+# branches on an operating system (KIND `source` or `spec`).
 # A revision without the file is passed over; a file git lists but cannot
 # read refuses (exit 2), so the decision fails instead of skipping.
 native_content() {
-  local changed_file="$1" revision listing contents
+  local changed_file="$1" kind="$2" revision listing contents
   for revision in "${merge_base}" "${head_sha}"; do
     listing="$(git ls-tree -r --name-only "${revision}" -- "${changed_file}")" ||
       refuse "git cannot list ${changed_file} at ${revision}"
@@ -251,7 +257,7 @@ native_content() {
     if skips_macos_arm64 "${contents}"; then
       continue
     fi
-    if grep -qE "${declaration_regex}" <<<"${contents}"; then
+    if [[ "${kind}" == source ]] && grep -qE "${declaration_regex}" <<<"${contents}"; then
       echo "declares a C library or a C-ABI entry point"
       return 0
     fi
@@ -263,14 +269,14 @@ native_content() {
   return 1
 }
 
-# The src/ Crystal files the list does not name, whose contents decide. In a
+# The src/ and spec/ Crystal files the list does not name, whose contents decide. In a
 # partial clone (filter: blob:none) one `git diff --patch` fetches both sides'
 # blobs in a single batch, instead of one fetch per file below.
 list_of_unlisted_crystal_files=()
 while IFS= read -r changed_file; do
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
-    src/*.cr) ;;
+    src/*.cr | spec/*.cr) ;;
     *) continue ;;
   esac
   for regex in "${list_of_regexes[@]}"; do
@@ -300,7 +306,19 @@ while IFS= read -r changed_file; do
       # native_content runs in a subshell, so its refusal (exit 2) is
       # passed on here rather than read as "not native".
       content_status=0
-      reason="$(native_content "${changed_file}")" || content_status=$?
+      reason="$(native_content "${changed_file}" source)" || content_status=$?
+      case "${content_status}" in
+        0) list_of_matches+=("${changed_file} (${reason})") ;;
+        1) ;;
+        *) exit 2 ;;
+      esac
+      ;;
+    spec/*.cr)
+      # A spec file counts only for an operating system branch: its C
+      # library declarations are fixtures, and compiler specs hold `lib` and
+      # `fun` inside the Crystal source strings they compile.
+      content_status=0
+      reason="$(native_content "${changed_file}" spec)" || content_status=$?
       case "${content_status}" in
         0) list_of_matches+=("${changed_file} (${reason})") ;;
         1) ;;

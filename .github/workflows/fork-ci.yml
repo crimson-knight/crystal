@@ -63,7 +63,15 @@ name: Fork CI
 # `agent-merge --macos-follow-up`). Every push to incremental-compilation,
 # every release tag (v*-incremental-*) and every workflow_dispatch runs the
 # whole macOS suite, so each merged change gets the full macOS run as it lands
-# and each release is checked on macOS before it ships.
+# and each tagged commit runs it again (release.yml publishes on the same tag
+# push and does not wait for this run).
+#
+# A macOS job waiting for the Mac Studio runner is never cancelled on its
+# own, so it holds spec-slice-coverage pending. To merge without it, cancel
+# the run (`gh run cancel RUN -R crimson-knight/crystal`): spec-slice-coverage
+# then runs with MACOS_JOBS=cancelled and passes on Linux, `agent-merge
+# --macos-follow-up` merges past the cancelled macOS jobs, and macos-follow-up
+# reruns them after the merge.
 #
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
 # (SEPARATION.md): it fails a pull request that carries a commit of an
@@ -151,7 +159,8 @@ env:
   # these files, or a src/ Crystal file macOS arm64 compiles that declares a C
   # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
   # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
-  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`);
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
+  # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
   # Pure standard library and compiler semantic changes skip them; Linux
   # runs every job on every pull request, and the push and release tags run
@@ -166,8 +175,9 @@ env:
   #   - the compiler's native side: targets and the target triple
   #     (config.cr, with its spec), the platform flags (semantic/flags.cr), the
   #     C ABI (aarch64-darwin included), linking (link.cr, the linker command
-  #     in compiler.cr, dsymutil in object_stage.cr and temp_executable.cr,
-  #     with the dsymutil spec), the Mach-O and ELF object patcher
+  #     in compiler.cr, dsymutil in object_stage.cr, temp_executable.cr and
+  #     command/spec.cr, with the dsymutil and compiler specs), the Mach-O and
+  #     ELF object patcher
   #     (line_patch_object.cr, with its spec), the dynamic library loader, and
   #     the files that call the OS (allocator, memory limits and census, GC
   #     tuning, machine cores, codegen workers, the build server's fork,
@@ -197,6 +207,7 @@ env:
     src/compiler/crystal/temp_executable.cr
     src/compiler/crystal/codegen/line_patch_object.cr spec/compiler/codegen/line_patch_spec.cr
     spec/compiler-cli/crystal-build-dsymutil_spec.cr
+    src/compiler/crystal/command/spec.cr spec/compiler/compiler_spec.cr
     src/compiler/crystal/config.cr src/compiler/crystal/semantic/flags.cr
     src/compiler/crystal/loader.cr src/compiler/crystal/loader/unix.cr
     src/compiler/crystal/c_allocator.cr src/compiler/crystal/gc_tuning.cr

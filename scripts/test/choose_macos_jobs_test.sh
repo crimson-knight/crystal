@@ -28,7 +28,9 @@
 #          Linux-only `skip_file` removed; a `skip_file` condition that is
 #          not a plain list of `flag?` terms (`unless ! flag?(:win32)`,
 #          `unless !(... && ...)`, `== false`, a ternary, `if ! flag?(:darwin)`,
-#          `if !(flag?(:darwin))`); native code after a string that holds
+#          `if !(flag?(:darwin))`); a spec file that branches on an
+#          operating system (`flag?(:darwin)`, `unless flag?(:win32)`,
+#          `target.macos?`); native code after a string that holds
 #          ` # `; a byte that is not UTF-8; `#0` and `#{...}` beside code;
 #          the Makefile, bin/, the workflow, its scripts; the nightly macOS
 #          workflow (macos.yml); the Objective-C bridge and macOS app samples;
@@ -50,7 +52,9 @@
 #          printing `"asm("` as text; files macOS arm64 never compiles: a
 #          Linux-only `skip_file` syscall file with `asm(`, an edit beside
 #          one, a `skip_file if flag?(:darwin)` file, x86-64 assembly
-#          (`x86_64_*.cr`, `i386-*.cr`); a spec file that
+#          (`x86_64_*.cr`, `i386-*.cr`); a spec file that names darwin
+#          only in a comment; a spec file whose `skip_file` leaves out
+#          macOS; a spec file that
 #          declares a C library; codegen/targets/ (a directory, not a
 #          target*.cr file); a docs-only pull request whose base branch
 #          changed LibC after the branch point (the diff starts at the merge
@@ -269,10 +273,15 @@ expect_pull_request run "the Mach-O and ELF object patcher" change src/compiler/
 expect_pull_request run "the object patcher's spec" change spec/compiler/codegen/line_patch_spec.cr
 expect_pull_request run "dsymutil cleanup (temp_executable.cr)" change src/compiler/crystal/temp_executable.cr
 expect_pull_request run "the dsymutil spec" change spec/compiler-cli/crystal-build-dsymutil_spec.cr
+expect_pull_request run "dsymutil in crystal spec (command/spec.cr)" change src/compiler/crystal/command/spec.cr
+expect_pull_request run "the compiler spec (dsymutil cases)" change spec/compiler/compiler_spec.cr
 expect_pull_request run "the aarch64 big number assembly" change src/crystal/big_num/limbs_aarch64.cr
 expect_pull_request run "the call stack spec (Mach-O and DWARF)" change spec/std/exception/call_stack_spec.cr
 expect_pull_request run "the aarch64 C ABI spec" change spec/compiler/codegen/abi/aarch64_spec.cr
 expect_pull_request run "LibC for iOS" change src/lib_c/aarch64-ios/c/stdlib.cr
+expect_pull_request run "a spec file that branches on Darwin" put_file spec/std/darwin_spec.cr '{%% if flag?(:darwin) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "a spec file with a pending on Windows (macOS runs the else)" put_file spec/std/pending_win_spec.cr 'pending_win32 "x" { }\n{%% unless flag?(:win32) %%}\n  it "y" { }\n{%% end %%}\n'
+expect_pull_request run "a compiler-cli spec that branches on target.macos?" put_file spec/compiler-cli/handoff_spec.cr 'if target.macos?\n  check_dsym\nend\n'
 
 # Pull requests that change none.
 expect_pull_request skip "a pure std change (src/string.cr and its spec)" change src/string.cr spec/std/string_spec.cr
@@ -301,7 +310,8 @@ expect_pull_request skip "a std file that mentions macOS in other words" put_fil
 expect_pull_request skip "a doc comment that shows @[Link(...)] and flag?(:darwin)" put_file src/link_docs.cr '# `@[Link("pcre")]` looks up a shared library.\n  # {%% if flag?(:darwin) %%} in a comment\n'
 expect_pull_request skip "the compiler printing asm( as text" put_file src/compiler/crystal/syntax/printer.cr '@str << "asm("\n'
 expect_pull_request skip "a spec file that declares a C library" put_file spec/std/lib_spec.cr 'lib LibSpecOnly\nend\n'
-expect_pull_request skip "a spec file that branches on Darwin" put_file spec/std/darwin_spec.cr '{%% if flag?(:darwin) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request skip "a spec file that names darwin only in a comment" put_file spec/std/darwin_words_spec.cr '# flag?(:darwin) is in a comment\nit "runs" { }\n'
+expect_pull_request skip "a spec file that skips macOS (skip_file unless flag?(:linux))" put_file spec/std/linux_only_spec.cr '{%% skip_file unless flag?(:linux) %%}\n{%% if flag?(:darwin) %%}{%% end %%}\n'
 expect_pull_request skip "another workflow file" change .github/workflows/linux.yml
 expect_pull_request skip "fork-ci.yml under another name" change .github/workflows/fork-ci.yml.orig
 
