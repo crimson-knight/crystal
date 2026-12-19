@@ -1048,7 +1048,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     node.def.args.each do |arg|
       @vars[arg.name] = MetaVar.new(arg.name)
+      arg.restriction.try &.accept self
     end
+    node.def.return_type.try &.accept self
 
     node.def.body.accept self
 
@@ -1122,6 +1124,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     case var = node.var
     when Var
       @vars[var.name] = MetaVar.new(var.name)
+      node.declared_type.accept self
     when Path
       type_assign(var, node.value, node, node.declared_type)
       return false
@@ -1137,6 +1140,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     if (var = node.var).is_a?(Var)
       @vars[var.name] = MetaVar.new(var.name)
     end
+    node.declared_type.accept self
     false
   end
 
@@ -1158,6 +1162,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       @vars[name] = MetaVar.new(name)
     end
 
+    node.types.try &.each &.accept self
     node.body.accept self
 
     false
@@ -1180,7 +1185,22 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     expand_macro(call, raise_on_missing_const: false, first_pass: true)
 
+    node.args.each &.accept self
+
     false
+  end
+
+  # The expressions of a `typeof` are typed where the type is used, never
+  # by this pass, so their annotations are checked once every declaration
+  # is known, as a method body's are.
+  def visit(node : TypeOf) : Bool
+    @list_of_unread_bodies << UnreadBody.new(node, current_type)
+    false
+  end
+
+  # A type written in an expression can hold a `typeof` at any depth.
+  def visit(node : Generic | ProcNotation | Union | Metaclass) : Bool
+    true
   end
 
   def visit(node : Out)

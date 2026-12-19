@@ -1822,6 +1822,40 @@ describe "case book: placement" do
   # expression computes is checked there (build, and the tool for a body
   # the program calls); `crystal docs` types no body, and no pass types a
   # body nothing calls.
+  # A typeof's expressions are typed where the type is used, never by the
+  # top-level pass, so that pass hands every typeof it passes by to the walk
+  # that reads method bodies: build, docs and the tool answer alike.
+  {
+    "a typeof in a top-level expression"         => "x = TYPEOF",
+    "a typeof at class level"                    => "class Holder\nx = TYPEOF\nend",
+    "a typeof in a generic's arguments"          => "class Crate(T)\nend\nx = Crate(TYPEOF).new",
+    "a typeof under sizeof"                      => "x = sizeof(TYPEOF)",
+    "an uninitialized variable's typeof"         => "x = uninitialized TYPEOF",
+    "a local variable's declared typeof"         => "x : TYPEOF = 1",
+    "a proc literal's parameter typeof"          => "f = ->(x : TYPEOF) { x }",
+    "a proc literal's return typeof"             => "f = ->(x : Int32) : TYPEOF { x }",
+    "a proc pointer's argument typeof"           => "def take(x : Int32)\nx\nend\nf = ->take(TYPEOF)",
+    "a rescued type's typeof"                    => "begin\n1\nrescue ex : TYPEOF\n2\nend",
+    "a typeof in a block at the top level"       => "def run(&)\nyield\nend\nrun do\nx = TYPEOF\nend",
+    "a typeof a top-level macro call expands to" => "macro make\nx = TYPEOF\nend\nmake",
+  }.each do |place, code|
+    it "refuses Bounds written inside #{place} in build, docs and the tool" do
+      case_outcomes(code.gsub("TYPEOF", "typeof(begin\n@[Bounds(x: 1..2)]\ny = 1\n1\nend)")).should eq([CASE_PLACEMENT] * 3)
+    end
+  end
+
+  it "reads a typeof at the top level as it reads a body: another annotation and a string compile, an unknown name does not" do
+    case_outcomes("x = typeof(begin\n@[Deprecated]\ny = 1\n1\nend)").should eq(["compiles"] * 3)
+    case_outcomes(%(x = typeof(begin\ny = "@[Bounds(x: 1..2)]"\n1\nend))).should eq(["compiles"] * 3)
+    case_outcomes("x = typeof(1)\nclass Crate(T)\nend\ny = Crate(typeof(1)).new").should eq(["compiles"] * 3)
+    case_outcomes("x = typeof(begin\n@[NoSuchAnnotation]\ny = 1\n1\nend)", "undefined constant NoSuchAnnotation").should eq(["undefined constant NoSuchAnnotation"] * 3)
+    case_outcomes("x = typeof(begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend)").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "PL17: a {{ }} expression inside a top-level typeof writes @[Bounds] only where the main pass types it: the same limit" do
+    case_outcomes(%(x = typeof(begin\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\n1\nend))).should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+
   it "PL17: a {{ }} expression in a called body that writes @[Bounds]: refused by build and the tool, a documented limit for docs" do
     case_outcomes(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).should eq(["compiles", "compiles", CASE_PLACEMENT])
   end
