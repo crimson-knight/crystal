@@ -822,3 +822,116 @@ describe "crystal tool bounds-specs" do
     end
   end
 end
+
+# Writes *fixture*, generates its spec and runs it, returning the run.
+private def run_case_specs(fixture : String) : Process::Result
+  with_tempfile("case.cr", "case_spec.cr") do |source, output|
+    File.write(source, fixture)
+    capture_result_within([crystal, "tool", "bounds-specs", source, "-o", output]).should be_success
+    capture_result_within([crystal, "spec", output, "--no-color", "--verbose"], limit: 180.seconds)
+  end
+end
+
+# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
+# one example per case that needs the generated spec run or the output
+# folder inspected. A `pending` example is a case that does not work yet;
+# its name carries the case id and its issue.
+describe "crystal tool bounds-specs case book" do
+  it "WT01: runs a wrong-type probe for a :nilable union of Bool, String, Char and Nil" do
+    run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Nil)\n  x\nend\n", 3_u8)
+    run.should contain("refuses the wrong type for x")
+  end
+
+  it "WT05: runs a wrong-type probe for a union with an enum a symbol literal would autocast to" do
+    run = run_boundary_specs("enum Color\n  Wrong\nend\n\n@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Color | Nil)\n  x\nend\n", 3_u8)
+    run.should contain("refuses the wrong type for x")
+  end
+
+  it "FX01: runs the calls that hold required unbounded Object and Value parameters at nil" do
+    run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      @[Bounds(x: 1..2)]
+      def pick(x : Int32, y : Object, z : Value)
+        raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+        raise "fixture" unless y.nil? && z.nil?
+        x
+      end
+      CRYSTAL
+  end
+
+  it "VIS09: runs the specs of a method whose receiver takes only **opts" do
+    run_boundary_specs(<<-'CRYSTAL', 7_u8)
+      class Maker
+        def initialize(**opts)
+        end
+
+        @[Bounds(x: 1..2)]
+        def check(x : Int32)
+          raise ArgumentError.new("Invalid x") unless 1 <= x <= 2
+          x
+        end
+      end
+      CRYSTAL
+  end
+
+  it "OUT01: writes an output whose name is 255 bytes" do
+    with_tempfile("out01.cr", "out01") do |source, folder|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef out01(x : Int32)\nend")
+      Dir.mkdir(folder)
+      name = "#{"a" * 247}_spec.cr"
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(folder, name)]).should be_success
+      Dir.children(folder).should eq([name])
+    end
+  end
+
+  it "OUT02: refuses an output whose name is 256 bytes and leaves the folder as it was" do
+    with_tempfile("out02.cr", "out02") do |source, folder|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef out02(x : Int32)\nend")
+      Dir.mkdir(folder)
+      capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(folder, "#{"a" * 248}_spec.cr")]).should be_failure(1)
+      Dir.children(folder).should be_empty
+    end
+  end
+
+  pending "WT02 (#498): runs a wrong-type probe the compiler refuses for a union that also accepts Symbol and Int32" do
+    run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Int32 | Nil)\n  x\nend\n", 3_u8)
+    run.should contain("refuses the wrong type for x")
+  end
+
+  pending "WT03 (#498): runs a wrong-type probe for a union of Bool, String, Char, Symbol and Nil" do
+    run = run_boundary_specs("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Symbol | Nil)\n  x\nend\n", 3_u8)
+    run.should contain("refuses the wrong type for x")
+  end
+
+  pending "OTH03 (#469): a source that exits at the top level never gives a green run of 0 examples" do
+    run = run_case_specs("@[Bounds(v: 1..2)]\ndef ok(v : Int32)\n  raise ArgumentError.new(\"Invalid v\") unless 1 <= v <= 2\n  v\nend\nexit\n")
+    (run.success? && run.output.includes?("0 examples")).should be_false
+  end
+
+  pending "OTH04 (#470): the generated spec fails a float guard that lets NaN through" do
+    run_case_specs("@[Bounds(x: 0.0..1.0)]\ndef ratio(x : Float64)\n  raise ArgumentError.new(\"Invalid x\") if x < 0.0 || x > 1.0\n  x\nend\n").should be_failure
+  end
+
+  pending "OTH05 (#470): the generated spec fails a one-sided guard on an allowed-value list" do
+    run_case_specs("@[Bounds(mode: [1, 2])]\ndef pick(mode : Int32)\n  raise ArgumentError.new(\"Invalid mode\") unless mode >= 1\n  mode\nend\n").should be_failure
+  end
+
+  pending "OUT03 (#483): writes to a folder on a filesystem without hard links, or refuses before writing and names it" do
+    with_tempfile("out03.cr", "out03.dmg") do |source, image|
+      File.write(source, "@[Bounds(x: 1..2)]\ndef out03(x : Int32)\nend")
+      Process.run("hdiutil", ["create", "-size", "16m", "-fs", "MS-DOS", "-volname", "B442FAT", image]).success?.should be_true
+      attach = Process.capture_result("hdiutil", "attach", "-nobrowse", image)
+      volume = attach.output.lines.compact_map(&.split('\t').last?.try(&.strip).presence).find!(&.starts_with?("/Volumes/"))
+      begin
+        result = capture_result_within([crystal, "tool", "bounds-specs", source, "-o", File.join(volume, "out03_spec.cr")])
+        if result.success?
+          File.read(File.join(volume, "out03_spec.cr")).should contain(%(describe "::out03"))
+        else
+          result.error.should contain(volume)
+          File.exists?(File.join(volume, "out03_spec.cr")).should be_false
+        end
+      ensure
+        Process.run("hdiutil", ["detach", volume])
+      end
+    end
+  end
+end

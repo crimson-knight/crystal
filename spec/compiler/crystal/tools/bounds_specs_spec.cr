@@ -811,3 +811,118 @@ describe "receivers, nil fixtures and docs" do
     specs.should contain(%(expect_raises(::MyDomain::ArgumentError) { MyDomain.check(a: 1, b: 0) }.message.should eq("bad b")))
   end
 end
+
+# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
+# one example per case the generator decides. A `pending` example is a case
+# that does not work yet; its name carries the case id and its issue.
+describe "case book: fixture choice" do
+  it "FX01: holds required unbounded Object and Value parameters at nil" do
+    specs = bounds_generator("@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Object, z : Value)\nend").specs("./sample")
+    specs.should contain("pick(x: 1, y: nil, z: nil)")
+    specs.should contain("pick(x: 2, y: nil, z: nil)")
+  end
+
+  {
+    "FX02" => {"@[Bounds(x: 0..2)]\ndef take(x : Array(Object)) : Int32\nend", "provide a scalar fixture for Object"},
+    "FX03" => {"@[Bounds(x: 0..2)]\ndef take(x : Array(Value)) : Int32\nend", "provide a scalar fixture for Value"},
+    "FX04" => {"@[Bounds(x: :non_nil)]\ndef take(x : Array(Object)) : Int32\nend", "provide a scalar fixture for Object"},
+    "FX05" => {"@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Reference)\nend", "provide a scalar fixture for Reference"},
+  }.each do |id, (code, message)|
+    it "#{id}: refuses a fixture it cannot write: #{message}" do
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator(code).specs("./sample") }
+    end
+  end
+
+  pending "FX06 (#471): -o and --openapi agree on a length bound on Array(Item?)" do
+    generator = bounds_generator("class Item\nend\n@[Bounds(x: 0..2)]\ndef take(x : Array(Item?)) : Int32\nend")
+    writes_specs = begin
+      generator.specs("./sample")
+      true
+    rescue Crystal::BoundsSpecs::Error
+      false
+    end
+    writes_schemas = begin
+      generator.schemas
+      true
+    rescue Crystal::BoundsSpecs::Error
+      false
+    end
+    writes_specs.should eq(writes_schemas)
+  end
+end
+
+describe "case book: wrong-type probe" do
+  it "WT01: probes a :nilable union of Bool, String, Char and Nil with a Symbol call" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef select_value(x : Bool | String | Char | Nil)\nend").specs("./sample")
+    specs.should contain(%|expect_bounds_diagnostic("select_value(x: :wrong.itself)"|)
+  end
+
+  it "WT04: says why a :nilable Object parameter has no wrong-type probe" do
+    specs = bounds_generator("@[Bounds(x: :nilable)]\ndef take(x : Object)\nend").specs("./sample")
+    specs.should_not contain("refuses the wrong type for x")
+    specs.should contain("# No wrong-type probe for x: Object")
+  end
+
+  it "WT05: probes a union with an enum through a Symbol call, which never autocasts to the enum" do
+    specs = bounds_generator("enum Color\nWrong\nend\n@[Bounds(x: :nilable)]\ndef take(x : Bool | String | Char | Color | Nil)\nend").specs("./sample")
+    specs.should contain(%|expect_bounds_diagnostic("take(x: :wrong.itself)"|)
+  end
+end
+
+describe "case book: visibility" do
+  {
+    "VIS01" => {"class Public\nend\nprivate class Hidden < Public\nend\n@[Bounds(x: 1..2)]\ndef pick(x : Int32, y : Public | Hidden = Public.new)\nend", "type Public | Hidden of 'y' in ::pick names Hidden, which is private to its file"},
+    "VIS02" => {"class Public\nend\nprivate class Hidden < Public\nend\n@[Bounds(returns: :non_nil)]\ndef result : Public | Hidden\nend", "return type Public | Hidden of ::result names Hidden, which is private to its file"},
+    "VIS03" => {"private alias Port = Int32\n@[Bounds(p: 1..2)]\ndef take(p : Port)\nend", "type Port of 'p' in ::take is private to its file"},
+    "VIS04" => {"private alias MaybePort = Int32?\n@[Bounds(p: :nilable)]\ndef take(p : MaybePort)\nend", "type MaybePort of 'p' in ::take is private to its file"},
+    "VIS06" => {"private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef secrets : Array(Secret)\nend", "return type Array(Secret) of ::secrets names Secret, which is private to its file"},
+    "VIS07" => {"private class Secret\nend\n@[Bounds(returns: :non_nil)]\ndef table : Hash(String, Secret)\nend", "return type Hash(String, Secret) of ::table names Secret, which is private to its file"},
+    "VIS08" => {"class Maker\ndef initialize(*args : Int32)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend", "cannot construct a receiver for Maker#check: Maker.new needs arguments"},
+    "VIS10" => {"class ProtInit\nprotected def initialize\nend\n@[Bounds(x: 1..2)]\ndef f(x : Int32)\nend\nend", "cannot construct a receiver for ProtInit#f: ProtInit.new is protected"},
+  }.each do |id, (code, message)|
+    it "#{id}: refuses before writing: #{message}" do
+      expect_raises(Crystal::BoundsSpecs::Error, message) { bounds_generator_in(code, "case.cr").specs("./case") }
+    end
+  end
+
+  it "VIS09: constructs a receiver whose constructor takes only **opts" do
+    specs = bounds_generator_in("class Maker\ndef initialize(**opts)\nend\n@[Bounds(x: 1..2)]\ndef check(x : Int32)\nend\nend", "case.cr").specs("./case")
+    specs.should contain("Maker.new.check(x: 1)")
+  end
+
+  pending "VIS05 (#489): a public alias to a union with a private member is refused by name" do
+    code = "class Public\nend\nprivate class Hidden < Public\nend\nalias Result = Public | Hidden\n@[Bounds(x: 1..2)]\ndef pick(x : Int32) : Result\nend"
+    expect_raises(Crystal::BoundsSpecs::Error, "names Hidden, which is private to its file") { bounds_generator_in(code, "case.cr").specs("./case") }
+  end
+
+  pending "VIS11 (#468): --openapi leaves a private method out, as the docs do" do
+    code = "class Crate\n@[Bounds(x: 1..2)]\ndef shown(x : Int32)\nend\n@[Bounds(x: 1..2)]\nprivate def hidden(x : Int32)\nend\nend"
+    schemas = bounds_generator_in(code, "case.cr").schemas.to_json
+    schemas.should contain("Crate#shown")
+    schemas.should_not contain("hidden")
+  end
+end
+
+describe "case book: other generator cases" do
+  pending "CT17 (#472): generates specs for a class method on a generic class" do
+    specs = bounds_generator("class Box(T)\n@[Bounds(x: 1..2)]\ndef self.read(x : Int32)\nend\nend").specs("./sample")
+    specs.should contain("Box.read(x: 1)")
+  end
+
+  pending "OTH01 (#467): calls Type.new at each edge of a bounded initialize and keys its schema Type.new" do
+    generator = bounds_generator("class Crate\n@[Bounds(size: 1..2)]\ndef initialize(size : Int32)\nend\nend")
+    generator.specs("./sample").should contain("Crate.new(size: 1)")
+    generator.schemas.to_json.should contain(%("Crate.new"))
+  end
+
+  pending "OTH02 (#468): generates specs for a keyword-only method" do
+    bounds_generator("@[Bounds(port: 1..2)]\ndef connect(*, port : Int32)\nend").specs("./sample").should contain("connect(port: 1)")
+  end
+
+  pending "OTH09 (#477): docs print the exception class by its full path" do
+    code = %(module MyDomain\nclass ArgumentError < Exception\nend\n@[Bounds(a: {1..2, "bad a"}, b: {1..2, ArgumentError, "bad b"})]\ndef self.pick(a : Int32, b : Int32)\nend\nend)
+    bounds = doc_bounds(code, "pick").should_not be_nil
+    bounds["a"].should contain(%(raises ::ArgumentError: "bad a"))
+    bounds["b"].should contain(%(raises ::MyDomain::ArgumentError: "bad b"))
+  end
+end

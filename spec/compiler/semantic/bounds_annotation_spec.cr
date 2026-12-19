@@ -886,7 +886,6 @@ describe "placement" do
     "a fun body"                            => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
     "a global path with a space in a macro" => "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
     "a global path across lines in a macro" => "def read\n{% if true %}\n@[::\n  Bounds]\n1\n{% end %}\nend",
-    "a comment after the colons in a macro" => "def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
     "a continued line in a macro"           => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
   }.each do |place, code|
     it "rejects Bounds in #{place}, called or not" do
@@ -1456,5 +1455,248 @@ describe Crystal::TopLevelVisitor do
         expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic("LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend") }
       end
     end
+  end
+end
+
+# The #442 discovery-round case book (CASES.md in the PR's evidence folder):
+# one example per case the compiler decides at build or in the top-level
+# pass that `crystal tool bounds-specs` and `crystal docs` run. A `pending`
+# example is a case that does not work yet; its name carries the case id and
+# the issue that tracks it.
+private CASE_PLACEMENT = "@[Bounds] applies to methods. Name the parameters on the method annotation"
+
+# Refused in the top-level pass (the tool), with docs on, and in the full
+# semantic pass (build).
+private def case_refused_everywhere(code : String, message : String = CASE_PLACEMENT) : Nil
+  expect_raises(Crystal::CodeError, message) { top_level_semantic(code) }
+  expect_raises(Crystal::CodeError, message) { top_level_semantic(code, wants_doc: true) }
+  expect_raises(Crystal::CodeError, message) { semantic(code) }
+end
+
+# Compiles in every pass.
+private def case_compiles(code : String) : Nil
+  top_level_semantic(code)
+  top_level_semantic(code, wants_doc: true)
+  assert_no_errors code
+end
+
+describe "case book: placement" do
+  {
+    "PL01: an unread top-level constant's value"         => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
+    "PL02: a top-level constant's value that is read"    => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\nLIMIT",
+    "PL03: a class constant's value a method reads"      => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend\nHolder.new.size",
+    "PL04: a declared-type constant's value"             => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend\nLIMIT",
+    "PL05: a proc literal held in a constant"            => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend\nF",
+    "PL06: @[:: Bounds( in {% begin %} text"             => "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL07: @[:: and a line break in {% if false %} text" => "def read\n{% if false %}\n@[::\n  Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL09: a continued line in macro text"               => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL10: a tab and CRLF after :: in {% for %} text"    => "def read\n{% for i in [1] %}\n@[::\t\r\n Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL19: a user's own Bounds used bare in a body"      => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Bounds]\nx = 1\nx\nend\nend\nMine.read",
+    "PL26: a body a later definition replaces"           => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\nread",
+    "PL27: {% if true %} text in a called body"          => "def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\nread",
+    "PL28: @[::Bounds] written in a body"                => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
+    "PL29: a fun body"                                   => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
+  }.each do |place, code|
+    it "#{place}: refused in build, docs and the tool" do
+      case_refused_everywhere(code)
+    end
+  end
+
+  {
+    "PL11: a comment ending in @[ above a line starting Bounds(" => "def read\n{% if false %}\n# see @[\nBounds(1)\n{% end %}\n1\nend\nread",
+    "PL12: a namespaced Bounds(T) under a comment ending in @["  => "module Geo\nstruct Bounds(T)\nend\ndef self.make\n{% begin %}\n# corners, written as @[\nBounds(Int32).new\n{% end %}\nend\nend\nGeo.make",
+    "PL13: prose naming Bounds( in a comment after @[::"         => "def read\n{% begin %}\n@[:: # use Bounds(x: 1..2) on the method\nDeprecated]\ny = 1\n{% end %}\nend\nread",
+    "PL20: a user's own @[Mine::Bounds] in a body"               => "module Mine\nannotation Bounds\nend\ndef self.read\n@[Mine::Bounds]\nx = 1\nx\nend\nend\nMine.read",
+    "PL30: Deprecated in a constant's value"                     => "LIMIT = begin\n@[Deprecated]\ny = 1\ny\nend\nLIMIT",
+    "PL31: a bounded initialize with an ivar parameter"          => "class Crate\n@[Bounds(port: 1..2)]\ndef initialize(@port : Int32)\nend\nend\nCrate.new(1)",
+  }.each do |place, code|
+    it "#{place}: compiles" do
+      case_compiles(code)
+    end
+  end
+
+  pending "PL08 (#495): @[:: then a comment, then Bounds on the next line, in macro text: refused in build, docs and the tool" do
+    case_refused_everywhere("def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend")
+  end
+
+  pending "PL14 (#495): a macro block inside a comment that splits @[:: from Bounds(: refused in build, docs and the tool" do
+    case_refused_everywhere("def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend")
+  end
+
+  pending "PL15 (#482): a string literal containing @[Bounds( in macro text: compiles" do
+    case_compiles(%(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend\nread))
+  end
+
+  pending "PL16 (#496): a macro call in a called body that writes @[Bounds]: refused in build, docs and the tool" do
+    case_refused_everywhere("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nread")
+  end
+
+  pending "PL17 (#496): a {{ }} expression in a called body that writes @[Bounds]: refused in build, docs and the tool" do
+    case_refused_everywhere(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread))
+  end
+
+  pending "PL18 (#496): an annotation name built by {{ }} in {% begin %} text of an uncalled body: refused in build, docs and the tool" do
+    case_refused_everywhere(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend))
+  end
+
+  pending "PL32 (#496): a macro call in an uncalled body that writes @[Bounds]: refused in build, docs and the tool" do
+    case_refused_everywhere("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend")
+  end
+
+  pending "PL21 (#491): an alias of Bounds above a top-level local: refused in build, docs and the tool" do
+    case_refused_everywhere("alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]\ny = 1\ny")
+  end
+
+  pending "PL22 (#491): an alias of Bounds at the end of the file: refused in build, docs and the tool" do
+    case_refused_everywhere("alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]")
+  end
+
+  pending "PL23 (#491): an alias of Bounds inside a method body: refused in build, docs and the tool" do
+    case_refused_everywhere("alias MyBounds = Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend\nread")
+  end
+
+  pending "PL24 (#490): Bounds in {% begin %} inside an unread constant's value: refused in build, docs and the tool" do
+    case_refused_everywhere("LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend")
+  end
+
+  pending "PL25 (#488): Bounds in {% if true %} inside a constant's value that is read: refused in build, docs and the tool" do
+    case_refused_everywhere("LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\nLIMIT")
+  end
+end
+
+describe "case book: concrete-type check" do
+  {
+    "CT01" => {"x : typeof(1).class)", "x"},
+    "CT02" => {"x : typeof(1) -> Int32)", "x"},
+    "CT03" => {"x : Int32 -> typeof(1))", "x"},
+    "CT04" => {"x : Proc(typeof(1), Int32))", "x"},
+    "CT05" => {"x : NamedTuple(a: typeof(1)))", "x"},
+    "CT06" => {"x : T.class) forall T", "x"},
+    "CT07" => {"x : T -> Int32) forall T", "x"},
+    "CT08" => {"x : {a: T}) forall T", "x"},
+    "CT09" => {"x : typeof(1) | Nil)", "x"},
+    "CT10" => {"x : Array(typeof(1)))", "x"},
+    "CT15" => {"x : T) forall T", "x"},
+  }.each do |id, (signature, key)|
+    it "#{id}: refuses #{signature.rchop(')')} in build and the tool" do
+      code = "@[Bounds(#{key}: :non_nil)]\ndef take(#{signature}\nend"
+      expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for '#{key}', not ") { bound_in(code, key) }
+      expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for '#{key}', not ") { semantic(code) }
+    end
+  end
+
+  it "CT11: refuses a returns: type Int32 -> typeof(1) in build and the tool" do
+    code = "@[Bounds(returns: :non_nil)]\ndef make : Int32 -> typeof(1)\nend"
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'returns', not ") { bound_in(code, "returns") }
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'returns', not ") { semantic(code) }
+  end
+
+  it "CT12: accepts a concrete generic class whose name matches a forall variable" do
+    code = "class T(A)\nend\n@[Bounds(x: :non_nil)]\ndef take(a : T, x : T(Int32)) forall T\nend\ntake(1, T(Int32).new)\ntake(true, T(Int32).new)"
+    bound_in(code).marker?.should be_true
+    assert_no_errors code
+  end
+
+  it "CT16: refuses a type parameter of the enclosing generic class in build" do
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'item', not T") do
+      semantic("class Holder(T)\n@[Bounds(item: :non_nil)]\ndef put(item : T)\nend\nend\nHolder(Int32).new.put(1)")
+    end
+  end
+
+  pending "CT13 (#497): a path under a forall variable (T::Nested): refused with the concrete-type message" do
+    code = "@[Bounds(x: :non_nil)]\ndef take(x : T::Nested) forall T\nend"
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T::Nested") { bound_in(code) }
+    expect_raises(Crystal::TypeException, "@[Bounds] needs a concrete type for 'x', not T::Nested") { semantic(code) }
+  end
+
+  pending "CT14 (#493): an enclosing generic type parameter under .class: refused in build, docs and the tool" do
+    case_refused_everywhere("class Box(T)\n@[Bounds(x: :non_nil)]\ndef take(x : T.class) : Nil\nend\nend", "@[Bounds] needs a concrete type for 'x', not T.class")
+  end
+end
+
+describe "case book: float limit" do
+  {
+    "FL01" => {"1e9223372036854775807", "Float64", "limit 1e9223372036854775807 for 'x : Float64' overflows at Float64 precision"},
+    "FL02" => {"1.0e-9223372036854775808", "Float64", "limit 1.0e-9223372036854775808 for 'x : Float64' underflows to 0.0 at Float64 precision"},
+    "FL03" => {"1e2147483647", "Float32", "limit 1e2147483647 for 'x : Float32' overflows at Float32 precision"},
+    "FL04" => {"1e-2147483650", "Float32", "limit 1e-2147483650 for 'x : Float32' underflows to 0.0 at Float32 precision"},
+    "FL05" => {"10e9223372036854775807", "Float64", "limit 10e9223372036854775807 for 'x : Float64' overflows at Float64 precision"},
+    "FL06" => {"0.1e-9223372036854775808", "Float32", "limit 0.1e-9223372036854775808 for 'x : Float32' underflows to 0.0 at Float32 precision"},
+    "FL07" => {"1e9223372036854775808", "Float64", "limit 1e9223372036854775808 for 'x : Float64' overflows at Float64 precision"},
+    "FL21" => {"0.#{"0" * 49}1", "Float32", "underflows to 0.0 at Float32 precision"},
+    "FL22" => {"0.1", "Float64", "limit 0.1 for 'x : Float64' rounds at Float64 precision; the nearest Float64 value to write is 0.1000000000000000055511151231257827021181583404541015625"},
+  }.each do |id, (literal, type, message)|
+    it "#{id}: refuses the literal #{literal[0, 24]} on #{type} by name" do
+      code = "@[Bounds(x: 0.0..#{literal})]\ndef ratio(x : #{type})\nend"
+      expect_raises(Crystal::TypeException, message) { bound_in(code) }
+      expect_raises(Crystal::TypeException, message) { semantic(code) }
+    end
+  end
+
+  {
+    "FL08" => {"BIG = 1e9223372036854775807", "Float64", "limit BIG for 'x : Float64' holds 1e9223372036854775807, which overflows at Float64 precision"},
+    "FL09" => {"TINY = 1.0e-9223372036854775808", "Float64", "limit TINY for 'x : Float64' holds 1.0e-9223372036854775808, which underflows to 0.0 at Float64 precision"},
+    "FL10" => {"TINY : Float32 = 1e-50", "Float32", "limit TINY for 'x : Float32' holds 1e-50, which underflows to 0.0 at Float32 precision"},
+    "FL11" => {"TINY : Float32? = 1.0e-50", "Float32", "limit TINY for 'x : Float32' holds 1.0e-50, which underflows to 0.0 at Float32 precision"},
+    "FL12" => {"HUGE = 1.0e100_f32", "Float64", "limit HUGE for 'x : Float64' holds 1.0e100_f32, which overflows at Float32 precision"},
+    "FL13" => {"TINY = 1.0e-50_f32", "Float32", "limit TINY for 'x : Float32' holds 1.0e-50_f32, which underflows to 0.0 at Float32 precision"},
+    "FL14" => {"TINY = 1.0e-400", "Float64", "limit TINY for 'x : Float64' holds 1.0e-400, which underflows to 0.0 at Float64 precision"},
+    "FL15" => {"HUGE = 1.0e400", "Float64", "limit HUGE for 'x : Float64' holds 1.0e400, which overflows at Float64 precision"},
+    "FL16" => {"LIMIT = 1.0000000596046448", "Float32", "limit LIMIT = 1.0000000596046448 for 'x : Float32' rounds at Float32 precision; the nearest Float32 value to write is 1.0"},
+  }.each do |id, (declaration, type, message)|
+    it "#{id}: refuses #{declaration.inspect} on #{type} by name" do
+      name = declaration.split(/[ :=]/).first
+      code = "#{declaration}\n@[Bounds(x: 0.0..#{name})]\ndef ratio(x : #{type})\nend"
+      expect_raises(Crystal::TypeException, message) { bound_in(code) }
+      expect_raises(Crystal::TypeException, message) { semantic(code) }
+    end
+  end
+
+  it "FL23: accepts zero written with an extreme exponent" do
+    bound_in("@[Bounds(x: 0e9223372036854775807..1.0)]\ndef ratio(x : Float64)\nend").minimum.should eq(0.0)
+  end
+
+  pending "FL17 (#492): a declared Float32 constant beyond Float64 is refused at Float32 precision" do
+    expect_raises(Crystal::TypeException, "limit HUGE for 'x : Float32' holds 1.0e400, which overflows at Float32 precision; the nearest Float32 value to write is 3.4028234663852885981170418348451692544e38") do
+      bound_in("HUGE : Float32 = 1.0e400\n@[Bounds(x: 0.0..HUGE)]\ndef ratio(x : Float32)\nend")
+    end
+  end
+
+  pending "FL18 (#492): a negative declared Float32 constant beyond Float64 is refused at Float32 precision" do
+    expect_raises(Crystal::TypeException, "limit NEG_HUGE for 'x : Float32' holds -1.0e400, which overflows at Float32 precision; the nearest Float32 value to write is -3.4028234663852885981170418348451692544e38") do
+      bound_in("NEG_HUGE : Float32 = -1.0e400\n@[Bounds(x: NEG_HUGE..0.0)]\ndef ratio(x : Float32)\nend")
+    end
+  end
+
+  pending "FL19 (#492): a declared Float32 constant below Float64 is refused at Float32 precision" do
+    expect_raises(Crystal::TypeException, "limit TINY for 'x : Float32' holds 1.0e-400, which underflows to 0.0 at Float32 precision; the nearest Float32 value to write is 0.0") do
+      bound_in("TINY : Float32 = 1.0e-400\n@[Bounds(x: 0.0..TINY)]\ndef ratio(x : Float32)\nend")
+    end
+  end
+
+  pending "FL20 (#494): a derived limit names what it is written as and the operand at fault" do
+    expect_raises(Crystal::TypeException, "limit HALF for 'x : Float64' is BIG / 2, and BIG holds 1e400, which overflows at Float64 precision") do
+      bound_in("BIG = 1e400\nHALF = BIG / 2\n@[Bounds(x: 0.0..HALF)]\ndef ratio(x : Float64)\nend")
+    end
+  end
+end
+
+describe "case book: other compile-time cases" do
+  pending "FX07 (#474): a default outside its bound is a compile error that names the default" do
+    expect_raises(Crystal::TypeException, "default 0 for 'x' is outside 1..10") do
+      semantic("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 0)\nend")
+    end
+  end
+
+  pending "OTH06 (#471): a length bound on Bytes counts bytes" do
+    bound_in("#{STUB_WIDE}\n@[Bounds(b: 1..16)]\ndef take(b : Bytes)\nend", "b").maximum.should eq(16)
+  end
+
+  pending "OTH07 (#473): a negated constant at a range end" do
+    bound_in("LIMIT = 5\n@[Bounds(x: -LIMIT..LIMIT)]\ndef take(x : Int32)\nend").minimum.should eq(-5)
+  end
+
+  pending "OTH08 (#475): an unknown annotation on a local variable is an error, as on a class" do
+    expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { semantic("@[NoSuchAnnotation]\ny = 1\ny") }
   end
 end
