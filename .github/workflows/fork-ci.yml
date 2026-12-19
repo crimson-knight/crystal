@@ -63,8 +63,10 @@ name: Fork CI
 # `agent-merge --macos-follow-up`). Every push to incremental-compilation,
 # every release tag (v*-incremental-*) and every workflow_dispatch runs the
 # whole macOS suite, so each merged change gets the full macOS run as it lands
-# and each tagged commit runs it again (release.yml publishes on the same tag
-# push and does not wait for this run).
+# and each tagged commit runs it again. release.yml publishes a tag only after
+# the tag's run here completes green with every macOS job succeeded
+# (scripts/check_release_macos_gate.sh); macos-decision tests that gate on
+# fixture runs, so a pull request that changes it proves it first.
 #
 # A macOS job waiting for the Mac Studio runner is never cancelled on its
 # own, so it holds spec-slice-coverage pending. To merge without it, cancel
@@ -87,8 +89,8 @@ on:
   push:
     branches:
       - incremental-compilation
-    # Release tags, as release.yml builds them: the whole macOS suite runs on
-    # the tagged commit.
+    # Release tags: the whole macOS suite runs on the tagged commit, and
+    # release.yml publishes the tag only when this run passes.
     tags:
       - "v*-incremental-*"
   workflow_dispatch:
@@ -1032,6 +1034,9 @@ jobs:
 
       - name: Test the decision on fixture histories
         run: scripts/test/choose_macos_jobs_test.sh
+
+      - name: Test release.yml's macOS gate on fixture runs
+        run: scripts/test/check_release_macos_gate_test.sh
 
       - name: Decide for this event
         id: choose
