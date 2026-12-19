@@ -891,9 +891,6 @@ class Crystal::Command
     if compiler.straight_through? && compiler.incremental?
       raise CompilerError.new("--straight-through and --incremental are mutually exclusive", :USAGE_ERROR)
     end
-    if compiler.straight_through? && compiler.emit_targets.llvm_bc?
-      raise CompilerError.new("--emit llvm-bc and --straight-through are mutually exclusive: the bitcode is copied from the cache, which a straight-through build does not write", :USAGE_ERROR)
-    end
   end
 
   private def setup_simple_compiler_options(compiler, opts)

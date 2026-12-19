@@ -2,6 +2,10 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **LLVM bitcode emission** works with `--no-cache` and
+  `--straight-through` (#409). Use `--emit llvm-bc` to save the same
+  unoptimized module as a cached native build.
+
 - **Base 62** strings round-trip through `BigInt.new` and `BigInt#to_s`
   (#100). The parser now reads `a` as 10 and `A` as 36. Swap ASCII letter
   case once before importing stored GMP-order strings. Strings produced by
