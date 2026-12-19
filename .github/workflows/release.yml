@@ -22,8 +22,8 @@ name: Release
 #     (`gh run rerun RUN --failed -R crimson-knight/crystal`); its completion
 #     starts this workflow again.
 #   - the gate passed and the release job failed: rerun this workflow's run
-#     (`gh run rerun RELEASE_RUN --failed -R crimson-knight/crystal`); the
-#     gate checks the same Fork CI run again.
+#     whole (`gh run rerun RELEASE_RUN -R crimson-knight/crystal`), so the
+#     gate checks the same Fork CI run again before the release job.
 #   - the tag's Fork CI run never started: nothing is published, and a
 #     manually started Fork CI run does not count (the gate accepts only the
 #     tag push's run). Delete the tag and push it again.
