@@ -51,11 +51,11 @@
         (call $write (ref.as_non_null (struct.get $view $right (local.get $v))) (local.get $b))
         (call $tag (local.get $b) (i32.const 4) (i32.const 5)))))
 
-  (func (export "render") (param $frame i32) (result i32)
+  (func (export "render") (param $label i32) (result i32)
     (local $b (ref $builder)) (local $digest i32) (local $i i32)
     (local.set $b (struct.new $builder (array.new_default $bytes (i32.const 64)) (i32.const 0)))
     (call $write (call $tree (i32.const 8)
-      (i32.add (i32.const 65) (i32.rem_u (local.get $frame) (i32.const 2)))) (local.get $b))
+      (local.get $label)) (local.get $b))
     (loop $hash
       (local.set $digest (i32.add (local.get $digest) (i32.mul
         (array.get_u $bytes (struct.get $builder $data (local.get $b)) (local.get $i))

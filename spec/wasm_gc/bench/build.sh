@@ -30,6 +30,11 @@ build handwritten wasm-tools parse "$bench/handwritten.wat" -o "$dir/handwritten
 if [ -n "${2:-}" ]; then
   build compiled "$2" build --target wasm32-gc --prelude wasm_gc/prelude \
     -Dwasm_gc_bench "$src" -o "$dir/compiled.wasm"
+  build release "$2" build --release --target wasm32-gc --prelude wasm_gc/prelude \
+    -Dwasm_gc_bench "$src" -o "$dir/release.wasm"
+  for lane in compiled release; do
+    node "$bench/prepare.mjs" "$dir/$lane.wasm" "$dir/$lane-timed.wasm"
+  done
 fi
 for binary in "$dir"/*.wasm; do wasm-tools validate "$binary"; done
 shasum -a 256 "$dir/native" "$dir"/*.wasm > "$dir/binaries.sha256"

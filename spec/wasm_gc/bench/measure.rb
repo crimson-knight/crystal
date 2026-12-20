@@ -32,7 +32,8 @@ module RenderProof
 
   def self.measure(dir, lane, path, number)
     prefix = File.join(dir, "#{lane}-#{number}")
-    argv = lane == "native" ? [path] : ["node", File.join(__dir__, "run.mjs"), lane, path]
+    executable = %w[compiled release].include?(lane) ? path.sub(/\.wasm\z/, "-timed.wasm") : path
+    argv = lane == "native" ? [path] : ["node", File.join(__dir__, "run.mjs"), lane, executable]
     ok = system("/usr/bin/time", "-l", *argv, out: "#{prefix}.txt", err: "#{prefix}.log")
     log = File.read("#{prefix}.log")
     raise "#{lane} run #{number}: #{$?.inspect} #{log} #{File.binread("#{prefix}.txt", 500)}" unless ok
@@ -44,7 +45,7 @@ module RenderProof
   def self.run(dir, compiled)
     lanes = {"native" => "native", "wasi" => "wasi.wasm",
              "handwritten" => "handwritten.wasm"}
-    lanes["compiled"] = "compiled.wasm" if compiled
+    lanes.merge!("compiled" => "compiled.wasm", "release" => "release.wasm") if compiled
     data = Hash.new { |hash, key| hash[key] = [] }
     CSV.open(File.join(dir, "runs.csv"), "w") do |csv|
       csv << %w[lane run raw_bytes gzip_bytes p50_ns p99_ns longest_render_ns peak_rss_bytes]

@@ -1,43 +1,56 @@
-import { readFileSync } from "node:fs";
-import { run } from "../host.mjs";
+import {readFileSync, writeFileSync} from "node:fs";
+import {recorder} from "./clock.mjs";
 
-const [, , lane, path] = process.argv;
+const [, , lane, path, profile] = process.argv;
 const bytes = readFileSync(path);
 if (lane === "wasi") {
-  const { WASI } = await import("node:wasi");
+  const {WASI} = await import("node:wasi");
   const wasi = new WASI({version: "preview1", args: ["render.wasm"], returnOnExit: true});
-  const { instance } = await WebAssembly.instantiate(bytes, wasi.getImportObject());
+  const {instance} = await WebAssembly.instantiate(bytes, wasi.getImportObject());
   process.exitCode = wasi.start(instance);
 } else {
+  if (!["handwritten", "compiled", "release"].includes(lane))
+    throw new Error("expected wasi, handwritten, compiled or release");
   const digests = new Uint32Array(2200);
   const times = new Float64Array(2200);
-  const now = () => Number(process.hrtime.bigint());
-  if (lane === "handwritten") {
-    const { instance } = await WebAssembly.instantiate(bytes);
-    const render = instance.exports.render;
-    for (let frame = 0; frame < times.length; ++frame) {
-      const start = now();
-      const value = render(frame);
-      times[frame] = now() - start;
-      digests[frame] = value;
-    }
-  } else if (lane === "compiled") {
-    // _start has no clock import. Measure complete newline-delimited records.
-    let previous = now(), index = 0;
-    const result = run(bytes, (fd, byte) => {
-      if (fd === 1 && byte === 10) {
-        const end = now();
-        times[index++] = end - previous;
-        previous = end;
+  let clock;
+  const refuse = () => { throw new Error("unexpected render I/O"); };
+  const {instance} = await WebAssembly.instantiate(bytes, {
+    crystal_host: {write: refuse, exit: refuse},
+    bench: {begin: () => clock.begin(), finish: value => clock.finish(value)}
+  });
+  const {render, _start} = instance.exports;
+  function batch() {
+    clock = recorder(digests, times);
+    if (lane === "handwritten") {
+      for (let frame = 0; frame < times.length; ++frame) {
+        const label = 65 + frame % 2;
+        clock.begin();
+        clock.finish(render(label));
       }
-    });
-    const lines = new TextDecoder().decode(result.stdout).split("\n");
-    if (result.code || result.stderr.length || index !== times.length ||
-        lines.pop() !== "" || lines.some(s => !/^\d+$/.test(s) || +s > 0xffffffff))
-      throw new Error("invalid compiled render records");
-    digests.set(lines.map(Number));
-  } else {
-    throw new Error("expected wasi, handwritten or compiled");
+    } else {
+      _start();
+    }
+    clock.check();
+  }
+  batch();
+  if (profile) {
+    // Profile a separate warm loop. Keep these samples out of runs.csv.
+    const {Session} = await import("node:inspector/promises");
+    const session = new Session();
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.setSamplingInterval", {interval: 100});
+    await session.post("Profiler.start");
+    const expected = digests.slice();
+    for (let i = 0; i < 24; ++i) {
+      batch();
+      if (digests.some((value, index) => value !== expected[index]))
+        throw new Error("profile checksum mismatch");
+    }
+    const result = await session.post("Profiler.stop");
+    session.disconnect();
+    writeFileSync(profile, JSON.stringify(result.profile));
   }
   for (let i = 0; i < times.length; ++i) console.log(digests[i] + "\n" + times[i]);
 }
