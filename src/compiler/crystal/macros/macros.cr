@@ -332,8 +332,7 @@ class Crystal::Program
         unless compiler.cross_compile?
           host_compiler.flags = compiler.flags
           host_compiler.dump_ll = compiler.dump_ll?
-          # Application link flags may name objects that call into the
-          # application. Macro programs link independently on the host.
+          host_compiler.link_flags = compiler.link_flags
           host_compiler.mcpu = compiler.mcpu
           host_compiler.mattr = compiler.mattr
           host_compiler.mcmodel = compiler.mcmodel

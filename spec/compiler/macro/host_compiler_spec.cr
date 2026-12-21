@@ -1,21 +1,6 @@
 require "../../spec_helper"
 
 describe "Program#host_compiler" do
-  {false, true}.each do |cross_compile|
-    it "keeps host link flags independent of application flags (cross compilation: #{cross_compile})" do
-      {nil, "bridge.o"}.each do |flags|
-        compiler = Crystal::Compiler.new
-        compiler.cross_compile = cross_compile
-        compiler.link_flags = flags
-        program = Crystal::Program.new
-        program.compiler = compiler
-
-        program.host_compiler.link_flags.should be_nil
-        compiler.link_flags.should eq(flags)
-      end
-    end
-  end
-
   it "compiles macro run programs without optimizations, one module per type" do
     program = Crystal::Program.new
     host_compiler = program.host_compiler

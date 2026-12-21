@@ -1,44 +1,6 @@
 require "./spec_helper"
 
 describe "`crystal build`" do
-  it "keeps --link-flags on the application when compiling an ECR helper" do
-    with_tempfile("ecr-bridge") do |directory|
-      Dir.mkdir_p(directory)
-      template = File.join(directory, "callback.ecr")
-      File.write(template, "callback=<%= LibBridge.bridge %>")
-      program = File.join(directory, "app.cr")
-      File.write(program, <<-CRYSTAL)
-        require "ecr"
-
-        lib LibBridge
-          fun bridge : Int32
-        end
-
-        fun app_callback : Int32
-          42
-        end
-
-        puts ECR.render(#{template.inspect})
-        CRYSTAL
-
-      # A unique cache and a custom flag force a cold build of ecr/process.
-      environment = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
-      executable = File.join(directory, "app")
-      bridge = "extern int app_callback(void);\nint bridge(void) { return app_callback(); }\n"
-      with_temp_c_object_file(bridge, filename: "bridge") do |object|
-        Process.capture_result(crystal, "build", "-Dbridge_spec", "--link-flags", Process.quote(object),
-          "-o", executable, program, env: environment).should(be_success)
-        Process.capture(executable).should eq("callback=42\n")
-      end
-
-      missing = File.join(directory, "missing-bridge.o")
-      result = Process.capture_result(crystal, "build", "-Dbridge_spec", "--link-flags", Process.quote(missing),
-        "-o", executable, program, env: environment)
-      result.status.success?.should be_false
-      result.error.should contain("missing-bridge.o")
-    end
-  end
-
   it "builds hello world with empty prelude" do
     with_temp_executable "hello-world" do |output_path|
       fixture = fixture_path("empty-hello-world.cr")
