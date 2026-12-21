@@ -233,7 +233,7 @@ end
     start = LibUnwind.get_region_start(context)
     ip = LibUnwind.get_ip(context)
     lsd = LibUnwind.get_language_specific_data(context)
-    return LibUnwind::ReasonCode::CONTINUE_UNWIND if lsd.null?
+    return LibUnwind::ReasonCode::CONTINUE_UNWIND unless lsd
 
     # The table walker uses HANDLER_FRAME to install a landing pad.
     # For foreign cleanups the actual handler is farther up the stack.
@@ -242,8 +242,11 @@ end
     reason = traverse_eh_table(leb, start, ip, table_actions) do |unwind_ip|
       LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_0, exception_object.address)
       # Selector zero tells the landing pad to run only the ensure path.
-      selector = foreign ? LibC::SizeT.zero : LibC::SizeT.new(exception_object.value.exception_type_id)
-      LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_1, selector)
+      if foreign
+        LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_1, 0)
+      else
+        LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_1, exception_object.value.exception_type_id)
+      end
       LibUnwind.set_ip(context, unwind_ip)
     end
     return reason if reason
