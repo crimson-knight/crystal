@@ -1,11 +1,5 @@
 # :nodoc: Forward declarations
 struct BigInt < Int
-  # Both engines read uppercase digits first. Crystal prints lowercase
-  # digits first in base 62. Only translate ASCII letters on input.
-  private def base62_input(text : String) : String
-    text.tr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
-  end
 end
 
 struct BigFloat < Float

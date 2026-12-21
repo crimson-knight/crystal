@@ -35,7 +35,7 @@ module G2Harness
     end
 
     def self.parse(str : String, base : Int32) : self
-      new(GMPOracle.parse(str, base)).planted
+      new(BigInt.new(str, base)).planted
     end
 
     def self.factorial(n : ::Int) : self

@@ -799,8 +799,8 @@ module Crystal::BigNum
 
   struct Integer
     # Parses *str* in *base* (0 or 2 to 62) with exactly the syntax of GMP's
-    # `mpz_set_str`. The public `BigInt` wrapper handles a leading `+`,
-    # underscores and Crystal's base 62 letter order before parsing.
+    # `mpz_set_str`, which `BigInt.new(str, base)` calls after removing a
+    # leading `+` and every `_`; raises `ArgumentError` as `BigInt` does.
     def self.parse(str : String, base : Int32) : Integer
       parse?(str, base) || raise ArgumentError.new("Invalid BigInt: #{str}")
     end

@@ -6,11 +6,6 @@
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
   unoptimized module as a cached native build.
 
-- **Base 62** strings round-trip through `BigInt.new` and `BigInt#to_s`
-  (#100). The parser now reads `a` as 10 and `A` as 36. Swap ASCII letter
-  case once before importing stored GMP-order strings. Strings produced by
-  Crystal's `to_s(62)` already use the correct order.
-
 - **BigInt modulo** now gives the floored remainder for negative primitive
   divisors in both builds (#99). For example, `BigInt.new(-5) % -3` and
   `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Remove any
