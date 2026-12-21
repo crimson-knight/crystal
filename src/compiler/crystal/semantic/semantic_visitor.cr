@@ -557,7 +557,8 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     end
   end
 
-  def lookup_annotation(ann)
+  # Resolves *ann* in the scope where its name was written.
+  def lookup_annotation(ann : Annotation, lookup_scope : Type = current_type) : AnnotationType
     # TODO: Since there's `Int::Primitive`, and now we'll have
     # `::Primitive`, but there's no way to specify ::Primitive
     # just yet in annotations, we temporarily hardcode
@@ -570,7 +571,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     elsif ann.path.single?("Flags")
       type = @program.flags_annotation
     else
-      type = lookup_type(ann.path)
+      type = lookup_scope.lookup_type(ann.path, allow_typeof: false)
     end
 
     unless type.is_a?(AnnotationType)
@@ -669,9 +670,15 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   # Returns the current annotations and clears them for subsequent readers.
-  def read_annotations
+  # Set *resolve_names* for targets that otherwise ignore annotation arguments.
+  def read_annotations(*, resolve_names : Bool = false) : Array(Annotation)?
     annotations = @annotations
     @annotations = nil
+    if resolve_names && annotations
+      # A local inside a method resolves names in the method's defining scope.
+      lookup_scope = @path_lookup || @scope || @current_type
+      annotations.each { |ann| lookup_annotation(ann, lookup_scope) }
+    end
     annotations
   end
 end

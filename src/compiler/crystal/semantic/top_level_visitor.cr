@@ -629,7 +629,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : CStructOrUnionDef)
-    annotations = read_annotations
+    annotations = read_annotations(resolve_names: node.union?)
 
     packed = false
     unless node.union?
@@ -668,7 +668,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : TypeDef)
-    annotations = read_annotations
+    annotations = read_annotations(resolve_names: true)
     type = current_type.types[node.name]?
 
     if type

@@ -504,6 +504,8 @@ module Crystal
     def visit(node : TypeDeclaration)
       case var = node.var
       when Var
+        read_annotations(resolve_names: true) if @annotations
+
         if @meta_vars[var.name]?
           node.raise "variable '#{var.name}' already declared"
         end
@@ -564,6 +566,8 @@ module Crystal
     def visit(node : UninitializedVar)
       case var = node.var
       when Var
+        read_annotations(resolve_names: true) if @annotations
+
         if @vars[var.name]?
           var.raise "variable '#{var.name}' already declared"
         end
@@ -815,6 +819,7 @@ module Crystal
     end
 
     def type_assign(target : Var, value, node, restriction = nil)
+      read_annotations(resolve_names: true) if @annotations
       value.accept self
 
       var_name = target.name
