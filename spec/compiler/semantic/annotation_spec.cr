@@ -1344,35 +1344,7 @@ describe Crystal::MainVisitor do
         assert_error "@[NoSuchAnnotation]; value = uninitialized Int32", "undefined constant NoSuchAnnotation"
       end
     end
-  end
 
-  describe "#type_assign" do
-    it "infers the type of a plain local assignment" do
-      assert_type("value = 1") { int32 }
-    end
-
-    context "at the boundary with a defined annotation" do
-      it "preserves inference for the assignment and its next use" do
-        assert_type("annotation Tag; end; @[Tag]; value = 1; other = value") { int32 }
-      end
-    end
-
-    context "just past the boundary with an invalid annotation name" do
-      it "rejects an unknown name on a local assignment" do
-        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
-          semantic "@[NoSuchAnnotation]; value = 1"
-        end
-      end
-
-      it "rejects an ordinary type on a local assignment" do
-        assert_error "@[Int32]; value = 1", "Int32 is not an annotation, it's a struct"
-      end
-
-      assert_syntax_error "@[]; value = 1", "expecting token 'CONST', not ']'"
-    end
-  end
-
-  describe "#visit" do
     [
       {"value = false", "value = true", :bool},
       {"value = false", "value ||= true", :bool},
@@ -1448,6 +1420,32 @@ describe Crystal::MainVisitor do
         semantic "@[NoSuchAnnotation]; value = 1 if MissingCondition"
       end
       error.message.should eq("undefined constant NoSuchAnnotation")
+    end
+  end
+
+  describe "#type_assign" do
+    it "infers the type of a plain local assignment" do
+      assert_type("value = 1") { int32 }
+    end
+
+    context "at the boundary with a defined annotation" do
+      it "preserves inference for the assignment and its next use" do
+        assert_type("annotation Tag; end; @[Tag]; value = 1; other = value") { int32 }
+      end
+    end
+
+    context "just past the boundary with an invalid annotation name" do
+      it "rejects an unknown name on a local assignment" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "@[NoSuchAnnotation]; value = 1"
+        end
+      end
+
+      it "rejects an ordinary type on a local assignment" do
+        assert_error "@[Int32]; value = 1", "Int32 is not an annotation, it's a struct"
+      end
+
+      assert_syntax_error "@[]; value = 1", "expecting token 'CONST', not ']'"
     end
   end
 end
