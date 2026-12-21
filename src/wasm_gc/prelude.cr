@@ -55,6 +55,14 @@ end
 class OverflowError < Exception
 end
 
+# Signals an invalid arithmetic argument, including MIN // -1.
+class ArgumentError < Exception
+end
+
+# Signals division or modulo by zero.
+class DivisionByZeroError < Exception
+end
+
 # Signals an index outside the used portion of an array or string.
 class IndexError < Exception
 end
@@ -141,6 +149,8 @@ class ::String
   end
 end
 
+require "./integer"
+require "./array_iteration"
 require "./array"
 require "./string"
 require "./string_build"

@@ -33,19 +33,19 @@ class Crystal::WasmGC::Lowering
     end
   end
 
-  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?
+  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, result : Type
   @yield_sites = [] of YieldSite
-  @yielding = false
 
-  private def inline_block(target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32)) : Nil
-    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables)
+  private def inline_block(target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32), result : Type) : Nil
+    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables, result)
     @yield_sites << site
     @frame.bindings = {"self" => receiver}
     @frame.owner = target.owner
     @frame.variables = target.vars
     target.args.each_with_index { |arg, index| @frame.bindings[arg.name] = arguments[index] }
-    enter(2, @plan.storage(target.type), :yield_break)
+    enter(2, @plan.storage(result), :yield_break)
     visit_as(target.body, target.type)
+    coerce(target.type, result)
     leave
     @frame.bindings = site.bindings
     @frame.owner = site.owner
@@ -73,12 +73,12 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = bindings
     @frame.owner = site.owner
     @frame.variables = site.variables
-    outer = @yielding
-    @yielding = true
+    outer = @frame.block_results
+    @frame.block_results = {site.result, node.type}
     enter(2, @plan.storage(node.type), :yield_next)
     visit_as(site.block.body, node.type)
     leave
-    @yielding = outer
+    @frame.block_results = outer
     @frame.bindings = caller
     @frame.owner = owner
     @frame.variables = variables

@@ -30,7 +30,13 @@ class Crystal::WasmGC::Lowering
       else          comparison(node, 0x5b_u8 + offset, false, false)
       end
     elsif type.is_a?(IntegerType)
-      if operation == "+" || operation == "-" || operation == "*"
+      if operation == "unsafe_div" || operation == "unsafe_mod"
+        # The prelude checks zero and MIN / -1 before entering Wasm div_s.
+        opcode = type.bytes == 8 ? 0x7f_u8 : 0x6d_u8
+        opcode += 2_u8 if operation == "unsafe_mod"
+        opcode += 1_u8 if type.unsigned?
+        code.load(receiver).load(argument).op(opcode)
+      elsif operation == "+" || operation == "-" || operation == "*"
         if operation == "*" && type == @program.uint32 && narrow_unsigned?(node.obj) && narrow_unsigned?(node.args.first)
           # Even 65535 squared fits in UInt32. Only trust a primitive
           # widening conversion, since user-defined to_u32 may return more.

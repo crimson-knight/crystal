@@ -84,8 +84,14 @@ module Crystal::WasmGC
         end
       when FileNode
         visit(node.node)
-      when Nop, NilLiteral, Def, ClassDef, ModuleDef, Annotation, AnnotationDef, Macro, Include, Extend, LibDef, FunDef, Alias, Path, Generic
+      when Nop, NilLiteral, Def, ClassDef, ModuleDef, Annotation, AnnotationDef, Macro, Include, Extend, LibDef, FunDef, Alias, Generic
         code.null
+      when Path
+        literal = node.target_const.try(&.value)
+        literal.is_a?(NumberLiteral) ? number(literal) : code.null
+      when Not
+        condition(node.exp)
+        code.op(0x45)
       when NumberLiteral
         number(node)
       when BoolLiteral
@@ -140,23 +146,26 @@ module Crystal::WasmGC
         enter(3, VOID, :repeat)
         condition(node.cond)
         code.op(0x45).op(0x0d).u(code.depth(:done))
+        outer = @frame.block_results
+        @frame.block_results = nil
         visit(node.body)
+        @frame.block_results = outer
         code.op(0x1a).op(0x0c).u(code.depth(:repeat))
         leave
         leave
         code.null
-      when Break
-        if @yielding
-          code.null.op(0x0c).u(code.depth(:yield_break))
+      when Break, Next
+        if results = @frame.block_results
+          if value = node.exp
+            visit_as(value, node.is_a?(Break) ? results[0] : results[1])
+          else
+            code.null
+          end
+          label = node.is_a?(Break) ? :yield_break : :yield_next
         else
-          code.op(0x0c).u(code.depth(:done))
+          label = node.is_a?(Break) ? :done : :repeat
         end
-      when Next
-        if @yielding
-          code.null.op(0x0c).u(code.depth(:yield_next))
-        else
-          code.op(0x0c).u(code.depth(:repeat))
-        end
+        code.op(0x0c).u(code.depth(label))
       when IsA
         visit(node.obj)
         if scalar?(node.obj.type)
@@ -379,7 +388,7 @@ module Crystal::WasmGC
       elsif direct_constructor?(target, arguments)
         construct(target.type)
       elsif block = node.block
-        inline_block(target, block, receiver, arguments)
+        return inline_block(target, block, receiver, arguments, node.type)
       else
         index = function(target)
         if target.owner.is_a?(Program) || target.owner.metaclass?
@@ -460,8 +469,8 @@ module Crystal::WasmGC
         Instructions.new.i(text.bytesize).gc(7).u(BYTES).i(text.bytesize).gc(0).u(index).emit_into(initializer)
         slot = @builder.add_global(HeapRef.new(index, false), initializer, mutable: false)
         unless text.empty?
-          data = @builder.add_data(text.to_slice)
-          @initialize_literals.op(0x23).u(slot).gc(2).u(index).u(0).i(0).i(0).i(text.bytesize).gc(18).u(BYTES).u(data)
+          segment = @builder.add_data(text.to_slice)
+          @initialize_literals.op(0x23).u(slot).gc(2).u(index).u(0).i(0).i(0).i(text.bytesize).gc(18).u(BYTES).u(segment)
         end
         slot
       end

@@ -8,6 +8,7 @@ module Crystal::WasmGC
     getter captured_slots = {} of UInt32 => UInt32
     getter types = {} of UInt32 => Type
     property variables : MetaVars?
+    property block_results : Tuple(Type, Type)?
 
     property owner : Type
     property code = Instructions.new

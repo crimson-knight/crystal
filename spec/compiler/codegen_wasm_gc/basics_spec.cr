@@ -1,0 +1,259 @@
+require "./spec_helper"
+
+describe "WasmGC language basics" do
+  describe "#!" do
+    it "negates only false and nil and evaluates its operand once" do
+      source = <<-'CRYSTAL'
+        def negate(value : Bool | Nil | Int32 | String) : Bool
+          !value
+        end
+        def test(value : Bool) : Bool
+          puts "once"
+          value
+        end
+        puts !test(false)
+        puts !true
+        puts !nil
+        puts !""
+        puts !0
+        puts negate(false)
+        puts negate(true)
+        puts negate(nil)
+        puts negate(0)
+        puts negate("yes")
+        CRYSTAL
+      run_managed_source(source).should eq("once\ntrue\nfalse\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\nfalse\nfalse\n")
+    end
+    context "at the boundary" do
+      it "accepts puts !!false" do
+        run_managed_source("puts !!false").should eq("false\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "requires exactly one operand" do
+        run_managed_source("puts !false").should eq("true\n")
+        expect_raises(Exception, /unexpected|expecting/) { run_managed_source("!") }
+      end
+    end
+  end
+
+  describe "#%" do
+    it "uses the divisor's sign and returns zero at MIN % -1" do
+      source = <<-'CRYSTAL'
+        puts -5 % 3
+        puts 5 % -3
+        puts -5 % -3
+        puts -6 % 3
+        puts Int32::MIN % -1
+        puts 1 % Int32::MIN
+        puts UInt32::MAX % 2_u32
+        CRYSTAL
+      run_managed_source(source).should eq("1\n-1\n-2\n0\n0\n-2147483647\n1\n")
+    end
+    context "at the boundary" do
+      it "accepts puts UInt64::MAX % 1_u64" do
+        run_managed_source("puts UInt64::MAX % 1_u64").should eq("0\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects 1.%() with missing input" do
+        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("1.%()") }
+      end
+    end
+  end
+
+  describe "#//" do
+    it "rounds toward negative infinity and accepts exact negative quotients" do
+      source = <<-'CRYSTAL'
+        puts -5 // 3
+        puts 5 // -3
+        puts -5 // -3
+        puts -6 // 3
+        puts 1 // Int32::MIN
+        puts UInt32::MAX // 2_u32
+        CRYSTAL
+      run_managed_source(source).should eq("-2\n-2\n1\n-2\n-1\n2147483647\n")
+    end
+    context "at the boundary" do
+      it "accepts puts Int64::MIN // 1_i64" do
+        run_managed_source("puts Int64::MIN // 1_i64").should eq("-9223372036854775808\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects 1.//() with missing input" do
+        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("1.//()") }
+      end
+    end
+  end
+
+  {% for bits in [8, 16, 32, 64] %}
+    it "checks signed and unsigned {{bits}}-bit limits and refuses zero for both operations" do
+      source = <<-CRYSTAL
+        puts Int{{bits}}::MIN // 1_i{{bits}}
+        puts Int{{bits}}::MAX // -1_i{{bits}}
+        puts Int{{bits}}::MIN % -1_i{{bits}}
+        puts -1_i{{bits}} % Int{{bits}}::MAX
+        puts -1_i{{bits}} // Int{{bits}}::MAX
+        puts UInt{{bits}}::MAX // 1_u{{bits}}
+        puts UInt{{bits}}::MAX % UInt{{bits}}::MAX
+        puts UInt{{bits}}::MIN // 1_u{{bits}}
+        begin
+          puts Int{{bits}}::MIN // -1_i{{bits}}
+        rescue error : ArgumentError
+          puts error.message
+        end
+        begin
+          puts Int{{bits}}::MAX % 0_i{{bits}}
+        rescue error : DivisionByZeroError
+          puts error.message
+        end
+        begin
+          puts UInt{{bits}}::MIN // 0_u{{bits}}
+        rescue error : DivisionByZeroError
+          puts error.message
+        end
+        CRYSTAL
+      expected = "#{Int{{bits.id}}::MIN}\n#{-Int{{bits.id}}::MAX}\n0\n#{Int{{bits.id}}::MAX - 1}\n-1\n#{UInt{{bits.id}}::MAX}\n0\n0\nOverflow: Int{{bits}}::MIN / -1\nDivision by 0\nDivision by 0\n"
+      run_managed_source(source, release: true).should eq(expected)
+    end
+  {% end %}
+
+  describe "#each" do
+    it "visits zero, one and grown value arrays in order with next and break" do
+      source = <<-'CRYSTAL'
+        values = Array(Int32).new
+        values.each { |v| puts "unexpected" }
+        values << 1
+        values.each { |v| puts v }
+        values << 2
+        values << 3
+        values << 4
+        total = 0
+        values.each do |value|
+          next if value == 2
+          break if value == 4
+          puts value
+          total += value
+        end
+        puts total
+        CRYSTAL
+      run_managed_source(source).should eq("1\n1\n3\n4\n")
+    end
+
+    it "reads references again after a block grows the array" do
+      source = <<-'CRYSTAL'
+        words = Array(String).new
+        words << "first"
+        words.each do |word|
+          puts word
+          words << "second" if word == "first"
+        end
+        puts words.size
+        CRYSTAL
+      run_managed_source(source).should eq("first\nsecond\n2\n")
+    end
+    context "at the boundary" do
+      it "accepts [255_u8].each { |byte| puts byte }" do
+        run_managed_source("[255_u8].each { |byte| puts byte }").should eq("255\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects [1].each with missing input" do
+        expect_raises(Exception, /block/) { run_managed_source("[1].each") }
+      end
+    end
+  end
+
+  describe "array literals" do
+    it "constructs nested, reference and typed empty literals with independent storage" do
+      source = <<-'CRYSTAL'
+        empty = [] of Int32
+        puts empty.size
+        empty << 42
+        puts empty[0]
+        words = ["a", "b"]
+        puts words[0]
+        puts words[1]
+        matrix = [[1, 2, 3], [4]]
+        puts matrix.size
+        puts matrix[0][2]
+        matrix[0] << 5
+        puts matrix[0][3]
+        puts matrix[1][0]
+        CRYSTAL
+      run_managed_source(source).should eq("0\n42\na\nb\n2\n3\n5\n4\n")
+    end
+
+    it "evaluates each element once from left to right before the first growth" do
+      source = <<-'CRYSTAL'
+        def trace(index : Int32) : Int32
+          puts index
+          index * 2
+        end
+        values = [trace(1), trace(2) + 1, trace(3)]
+        puts values.size
+        puts values[0]
+        puts values[1]
+        puts values[2]
+        values << 7
+        puts values[2]
+        puts values[3]
+        puts "end" unless values[4]?
+        CRYSTAL
+      run_managed_source(source).should eq("1\n2\n3\n3\n2\n5\n6\n6\n7\nend\n")
+    end
+  end
+end
+
+describe "WasmGC iteration boundaries" do
+  it "returns the break value and limits a nested loop exit to that loop" do
+    source = <<-'CRYSTAL'
+      found = [1, 2, 3].each do |value|
+        while value == 1
+          puts "nested"
+          break
+        end
+        next if value == 1
+        break value if value == 2
+        puts "missed"
+      end
+      if found
+        puts found
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("nested\n2\n")
+  end
+
+  it "rejects an untyped empty literal and a mismatched element" do
+    run_managed_source("puts ![1]").should eq("false\n")
+    expect_raises(Exception, /empty array|empty arrays|array type|use .* of/) { run_managed_source("[]") }
+    expect_raises(Exception, /Int32/) { run_managed_source(%(["x"] of Int32)) }
+  end
+
+  it "retains a literal's last value when refusing an invalid index or signed divisor" do
+    source = <<-'CRYSTAL'
+      items = [127_i8]
+      puts items[0]
+      begin
+        puts items[1]
+      rescue IndexError
+        puts "end"
+      end
+      begin
+        puts items[0] // 0_i8
+      rescue DivisionByZeroError
+        puts items[0]
+      end
+      begin
+        puts 255_u8 % 0_u8
+      rescue DivisionByZeroError
+        puts "zero"
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("127\nend\n127\nzero\n")
+  end
+end

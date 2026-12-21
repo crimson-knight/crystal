@@ -2,6 +2,8 @@
 
 # Stores a contiguous prefix of initialized elements in a managed buffer.
 class ::Array(T)
+  include ArrayIteration(T)
+
   @buffer : Buffer(T)
   @size : UInt32
 
@@ -41,6 +43,11 @@ class ::Array(T)
     self[index.to_u32]
   end
 
+  # Handles the default type of an integer literal without ambiguous casts.
+  def [](index : Int32) : T
+    self[checked_index(index)]
+  end
+
   # Returns nil for an index past the last element.
   def []?(index : UInt32) : T?
     @buffer[index] if index < @size
@@ -49,6 +56,16 @@ class ::Array(T)
   # :ditto:
   def []?(index : UInt8) : T?
     self[index.to_u32]?
+  end
+
+  # :ditto:
+  def []?(index : Int32) : T?
+    self[checked_index(index)]?
+  end
+
+  private def checked_index(index : Int32) : UInt32
+    raise IndexError.new("Expected a UInt32 array index") if index < 0
+    index.to_u32
   end
 
   # Replaces an existing element while preserving the logical size.

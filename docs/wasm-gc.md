@@ -86,3 +86,9 @@ The target is a proof of concept. The supported subset is defined by the tested 
 3. Extend checked arithmetic to additional mixed-width operations and conversions.
 4. Expand the container tests to randomized growth, collisions, deletion and iteration and replace the linear map with indexed lookup.
 5. Exercise a small browser application under sustained allocation, measuring retained objects, collections and latency separately from compiler memory.
+
+## Scalar and array operations
+
+Logical negation treats only nil and false as falsey. For equal-width integer operands of the same signedness, `//` rounds down and `%` follows the divisor's sign. Both raise `DivisionByZeroError` on zero. Signed `MIN // -1` raises `ArgumentError`, and `MIN % -1` returns zero.
+
+The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. Negative indexes remain unsupported.
