@@ -3,29 +3,22 @@
 ## crystal-alpha (crimson-knight fork), unreleased
 
 - **Application link flags** now apply only to the application (#148).
-  Macro programs such as the ECR helper link with host defaults, where
-  Crystal 1.22 passes them the application's flags too. Declare any native
-  dependencies of a macro program in its source with `@[Link]`. To give
-  macro programs a library directory or another linker, set
-  `CRYSTAL_LIBRARY_PATH` or `CC`; both also apply to the application.
+  Macro programs such as the ECR helper link with host defaults. Declare
+  any native dependencies of a macro program in its source with `@[Link]`.
 
 - **LLVM bitcode emission** works with `--no-cache` and
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
   unoptimized module as a cached native build.
 
 - **Base 62** strings round-trip through `BigInt.new` and `BigInt#to_s`
-  (#100). The parser now reads `a` as 10 and `A` as 36, as
-  `String#to_i(62)` does. This differs from Crystal 1.22 and upstream
-  master, where `BigInt.new(text, 62)` reads `A` as 10 and `a` as 36: the
-  same text now gives another number, with no error. Swap ASCII letter
+  (#100). The parser now reads `a` as 10 and `A` as 36. Swap ASCII letter
   case once before importing stored GMP-order strings. Strings produced by
   Crystal's `to_s(62)` already use the correct order.
 
 - **BigInt modulo** now gives the floored remainder for negative primitive
   divisors in both builds (#99). For example, `BigInt.new(-5) % -3` and
-  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Crystal 1.22
-  returns `-1`; upstream master has the same fix. Remove any workaround
-  that adjusted the former result.
+  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Remove any
+  workaround that adjusted the former result of `-1`.
 
 - **Fork generation** uses `UInt32` in `Thread` and both pthread wrappers
   (#452). Update runtime overlays that copy these fields together. The

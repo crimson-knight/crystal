@@ -1885,10 +1885,8 @@ module Crystal
     end
 
     # Tests if `mold` or `lld` are available and prefers them as linkers over
-    # the default `ld`. Only works when `cc` is the linker driver.
-    # `--link-flags=-fuse-ld=bfd` disables it for the application. Macro
-    # programs do not receive those flags: setting `CC`, for example
-    # `CC="cc -fuse-ld=bfd"`, chooses the linker for both.
+    # the default `ld`. Only works when `cc` is the linker driver and can be
+    # disabled with `--link-flags=-fuse-ld=bfd`.
     private def use_modern_linker(link_flags)
       return link_flags unless DEFAULT_LINKER == "cc"
       return link_flags if link_flags.includes?("-fuse-ld=")
