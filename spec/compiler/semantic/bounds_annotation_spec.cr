@@ -1499,16 +1499,16 @@ end
 
 # The `@[` starts the lexer lists for each macro literal token of *text*, as
 # {offset in the token, line, column}.
-private def macro_literal_tokens(text : String) : Array(Array({Int32, Int32, Int32}))
+private def macro_literal_tokens(text : String) : Array(Array({UInt32, Int32, Int32}))
   lexer = Crystal::Lexer.new(text)
   state = Crystal::Token::MacroState.default
-  list_of_tokens = [] of Array({Int32, Int32, Int32})
+  list_of_tokens = [] of Array({UInt32, Int32, Int32})
   loop do
     token = lexer.next_macro_token(state, false)
     break if token.type.eof? || token.type.macro_end?
     state = token.macro_state
     next unless token.type.macro_literal?
-    list_of_tokens << lexer.list_of_macro_annotation_starts.map { |start| {start.offset, start.line_number, start.column_number} }
+    list_of_tokens << lexer.list_of_macro_annotation_starts.map { |start| {start.offset.to_u32, start.line_number, start.column_number} }
   end
   list_of_tokens
 end
@@ -1520,6 +1520,20 @@ describe Crystal::Lexer do
     end
 
     context "at the boundary" do
+      it "X4: counts unsigned bytes from zero through the last possible @[ in a long token" do
+        # Four ASCII bytes followed by 32,766 two-byte characters put the
+        # last start one byte beyond UInt16::MAX.
+        prefix = "@[A]#{"é" * 32_766}"
+        text = "#{prefix}@["
+        lexer = Crystal::Lexer.new(text)
+        lexer.next_macro_token(Crystal::Token::MacroState.default, false)
+        starts = lexer.list_of_macro_annotation_starts
+        starts.first.offset.class.should eq(UInt32)
+        starts.map(&.offset).should eq([0_u32, 65_536_u32])
+        macro_literal_tokens("#{text}x").first.last.should eq({65_536_u32, 1, 32_771})
+        macro_literal_tokens("#{prefix}@").should eq([[{0_u32, 1, 1}]])
+      end
+
       it "lists every @[ of one token, and one that ends the text" do
         macro_literal_tokens("@[A] @[B]").should eq([[{0, 1, 1}, {5, 1, 6}]])
         macro_literal_tokens("x @[").should eq([[{2, 1, 3}]])
@@ -1638,6 +1652,10 @@ describe Crystal::Parser do
   end
 
   describe "#parse_macro_body" do
+    it "X4: keeps the heads on both sides of a nested macro control and at the final end" do
+      annotation_heads("macro mark\n{% if true %}\n@[A]\n{% else %}\n@[B]\n{% end %}\n@[C]\nend").should eq(["A", "B", "C"])
+    end
+
     it "records the annotation a macro block in a method body starts" do
       annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
     end
@@ -1862,6 +1880,25 @@ describe "case book: placement" do
     case_outcomes("macro ignore(x)\nend\nignore(begin\n@[Bounds(x: 1..2)]\n1\nend)").should eq(["compiles"] * 3)
     case_outcomes("macro make(x = begin\n@[Bounds(x: 1..2)]\n1\nend)\nend\nmake").should eq(["compiles"] * 3)
     case_outcomes("macro paste(x)\n{{ x }}\nend\npaste(begin\n@[Bounds(x: 1..2)]\ny = 1\nend)").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "PL35: leaves discarded arguments and unused macro defaults alone in called and uncalled methods" do
+    argument = "begin\n@[Bounds(x: 3..4)]\n9\nend"
+    discard = "macro discard_it(x = #{argument})\n42\nend"
+    {"", "\npreview"}.each do |call|
+      case_outcomes("#{discard}\ndef preview\ndiscard_it\nend#{call}").should eq(["compiles"] * 3)
+      case_outcomes("#{discard}\ndef preview\ndiscard_it(#{argument})\nend#{call}").should eq(["compiles"] * 3)
+      case_outcomes("#{discard}\ndef preview\ndiscard_it(x: #{argument})\nend#{call}").should eq(["compiles"] * 3)
+    end
+  end
+
+  it "PL35: checks ordinary arguments as written and pasted arguments only where the macro expands" do
+    argument = "begin\n@[Bounds(x: 3..4)]\ny = 9\nend"
+    body = "def preview\nuse_it(#{argument})\nend"
+    case_outcomes("def use_it(x)\nx\nend\n#{body}").should eq([CASE_PLACEMENT] * 3)
+    paste = "macro use_it(x)\n{{ x }}\nend\n#{body}"
+    case_outcomes("#{paste}\npreview").should eq(["compiles", "compiles", CASE_PLACEMENT])
+    case_outcomes(paste).should eq(["compiles"] * 3)
   end
 
   it "has no typeof to read where the grammar takes only a type's name: a rescued type" do
@@ -2174,6 +2211,78 @@ describe "case book: other compile-time cases" do
 
   it "FX07: the default is refused in build, docs and the tool, called or not" do
     case_outcomes("@[Bounds(x: 1..10)]\ndef scaled(x : Int32 = 11)\nend", "default 11 for 'x' is outside 1..10").should eq(["default 11 for 'x' is outside 1..10"] * 3)
+  end
+
+  it "FX09: counts characters in a constant default at both edges and refuses each outside neighbor" do
+    method = "@[Bounds(title: 1..2)]\ndef heading(title : String = TITLE)\ntitle\nend"
+    {"", "\nheading"}.each do |call|
+      {"é", "éé"}.each do |title|
+        case_outcomes(%(TITLE = "#{title}"\n#{method}#{call})).should eq(["compiles"] * 3)
+      end
+      {"abc", ""}.each do |title|
+        message = "default TITLE for 'title' has #{title.size} characters, outside 1..2"
+        case_outcomes(%(TITLE = "#{title}"\n#{method}#{call}), message).should eq([message] * 3)
+      end
+    end
+  end
+
+  it "FX09: follows a chain in the constant's own namespace and reports the written default" do
+    code = <<-CRYSTAL
+      BASE = "a"
+      module Titles
+        BASE = "abc"
+        TITLE = BASE
+      end
+      @[Bounds(title: 1..2)]
+      def heading(title : String = Titles::TITLE)
+      end
+      CRYSTAL
+    message = "default Titles::TITLE for 'title' has 3 characters, outside 1..2"
+    case_outcomes(code, message).should eq([message] * 3)
+  end
+
+  it "FX09: checks named array lengths and preserves numeric constant ranges and arithmetic" do
+    number = "@[Bounds(x: 1..2)]\ndef pick(x : Int32 = N)\nend"
+    case_outcomes("N = 1\n#{number}").should eq(["compiles"] * 3)
+    case_outcomes("BASE = 1\nN = BASE + 1\n#{number}").should eq(["compiles"] * 3)
+    message = "default N for 'x' is outside 1..2"
+    case_outcomes("N = 0\n#{number}", message).should eq([message] * 3)
+    case_outcomes("N = 3\n#{number}", message).should eq([message] * 3)
+    array_method = "@[Bounds(x: 1..2)]\ndef pick(x : Array(Int32) = ITEMS)\nend"
+    case_outcomes("ITEMS = [1, 2]\n#{array_method}").should eq(["compiles"] * 3)
+    message = "default ITEMS for 'x' has 3 items, outside 1..2"
+    case_outcomes("ITEMS = [1, 2, 3]\n#{array_method}", message).should eq([message] * 3)
+  end
+
+  it "FX10: accepts either listed String constant and refuses a missing member, called or not" do
+    method = %(@[Bounds(mode: ["red", "gold"])]\ndef color_for(mode : String = MODE)\nmode\nend)
+    {"", "\ncolor_for"}.each do |call|
+      {"red", "gold"}.each do |mode|
+        case_outcomes(%(MODE = "#{mode}"\n#{method}#{call})).should eq(["compiles"] * 3)
+      end
+      message = %(default MODE for 'mode' is not one of ["red", "gold"])
+      case_outcomes(%(MODE = "blue"\n#{method}#{call}), message).should eq([message] * 3)
+      case_outcomes(%(BASE = "blue"\nMODE = BASE\n#{method}#{call}), message).should eq([message] * 3)
+    end
+  end
+
+  it "FX10: checks false through a constant chain and keeps the scalar list domains" do
+    {"Char", "Symbol"}.each do |type|
+      literal = type == "Char" ? "'r'" : ":red"
+      marker = "VALUE = #{literal}\n@[Bounds(x: :non_nil)]\ndef pick(x : #{type} = VALUE)\nend"
+      case_outcomes(marker).should eq(["compiles"] * 3)
+      code = "VALUE = #{literal}\n@[Bounds(x: [#{literal}])]\ndef pick(x : #{type} = VALUE)\nend"
+      message = "allowed-value lists take String, Bool, integer or float values; 'x' is #{type}"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+    number = "@[Bounds(x: [0.5, 1.0])]\ndef pick(x : Float64 = N)\nend"
+    case_outcomes("N = 0.5\n#{number}").should eq(["compiles"] * 3)
+    message = "default N for 'x' is not one of [0.5, 1.0]"
+    case_outcomes("N = 1.5\n#{number}", message).should eq([message] * 3)
+    code = "BASE = false\nFLAG = BASE\n@[Bounds(x: [false])]\ndef pick(x : Bool = FLAG)\nend"
+    case_outcomes(code).should eq(["compiles"] * 3)
+    message = "default FLAG for 'x' is not one of [true]"
+    case_outcomes(code.sub("[false]", "[true]"), message).should eq([message] * 3)
   end
 
   it "OTH06 (#471): a length bound on Bytes counts bytes" do

@@ -10,6 +10,21 @@ private def run_boundary_specs(fixture : String, examples : UInt8) : String
   end
 end
 
+# Checks that each command refuses a declaration before the tool writes a spec.
+private def expect_default_refusal(fixture : String, message : String) : Nil
+  with_tempfile("named.cr", "named_spec.cr", "named_docs") do |source, output, docs|
+    File.write(source, fixture)
+    {
+      [crystal, "build", "--no-codegen", "--no-color", source],
+      [crystal, "docs", "--no-color", "--project-name=Named", "--project-version=1", "-o", docs, source],
+      [crystal, "tool", "bounds-specs", source, "-o", output],
+    }.each do |args|
+      capture_result_within(args).should(be_failure(1)).error.should contain(message)
+      File.exists?(output).should be_false
+    end
+  end
+end
+
 describe "crystal tool bounds-specs" do
   describe "#run" do
     it "advertises the tool" do
@@ -580,7 +595,8 @@ describe "crystal tool bounds-specs" do
         raise ArgumentError.new("Invalid x") unless 0.0_f32 <= x <= LIMIT.to_f32
       end
       CRYSTAL
-    run.should contain("accepts x = Float32.new(#{18014400656965632.0})")
+    expected_value = 18014400656965632.0
+    run.should contain("accepts x = Float32.new(#{expected_value})")
   end
 
   it "selects bounded methods produced by a macro and by {% if %} in the source" do
@@ -686,6 +702,16 @@ describe "crystal tool bounds-specs" do
     run.should contain("accepts x = Float32.new(#{0.1_f32.to_f64})")
   end
 
+  it "FX09: refuses a named default of the wrong length in build, docs and the tool" do
+    fixture = %(TITLE = "abc"\n@[Bounds(title: 1..2)]\ndef heading(title : String = TITLE)\ntitle\nend)
+    expect_default_refusal(fixture, "default TITLE for 'title' has 3 characters, outside 1..2")
+  end
+
+  it "FX10: refuses a named default missing from the list in build, docs and the tool" do
+    fixture = %(MODE = "blue"\n@[Bounds(mode: ["red", "gold"])]\ndef color_for(mode : String = MODE)\nmode\nend\ncolor_for)
+    expect_default_refusal(fixture, %(default MODE for 'mode' is not one of ["red", "gold"]))
+  end
+
   it "refuses a default outside its bound in build and in the tool, and fails the generated default call for one known only at run time" do
     with_tempfile("default.cr", "default_spec.cr") do |source, output|
       fixture = <<-'CRYSTAL'
@@ -761,6 +787,41 @@ describe "crystal tool bounds-specs" do
           capture_result_within(args).should(be_failure(1)).error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
           File.exists?(output).should be_false
         end
+      end
+    end
+  end
+
+  it "PL35: accepts discarded macro inputs and refuses pasted code at expansion" do
+    argument = "begin\n@[Bounds(x: 3..4)]\ny = 9\nend"
+    {"42", "{{ x }}"}.each do |expansion|
+      with_tempfile("inputs.cr", "inputs_spec.cr", "inputs_docs") do |source, output, docs|
+        File.write(source, <<-CRYSTAL)
+          @[Bounds(valid: :non_nil)]
+          def sentinel(valid : Bool) : Bool
+            valid
+          end
+          macro pick(x = #{argument})
+            #{expansion}
+          end
+          def preview
+            pick
+            pick(#{argument})
+          end
+          def unused
+            pick(#{argument})
+          end
+          preview
+          CRYSTAL
+        capture_result_within([crystal, "docs", "--project-name=Inputs", "--project-version=1", "-o", docs, source]).should be_success
+        {[crystal, "build", "--no-codegen", "--no-color", source], [crystal, "tool", "bounds-specs", source, "-o", output]}.each do |args|
+          result = capture_result_within(args)
+          if expansion == "42"
+            result.should be_success
+          else
+            result.should(be_failure(1)).error.should contain("@[Bounds] applies to methods")
+          end
+        end
+        File.exists?(output).should eq(expansion == "42")
       end
     end
   end
