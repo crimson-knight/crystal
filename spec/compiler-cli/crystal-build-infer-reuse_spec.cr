@@ -468,6 +468,81 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "types the whole program again, and refuses, when an edited body nobody calls holds @[Bounds]" do
+    with_project("infer-reuse-bounds-in-body") do |project|
+      with_spare = MAIN.sub("  def total : Int32\n", "  def spare : Int32\n    2\n  end\n\n  def total : Int32\n")
+      project.write("main.cr", with_spare)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+
+      # A fresh build checks the annotations inside every body, called or
+      # not; the kept program gives an edited body the same check, and that
+      # check's refusal is what sends this build to a fresh type check.
+      project.write("main.cr", with_spare.sub("    2\n", "    @[Bounds(x: 1..2)]\n    y = 2\n    y\n"))
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+      report["reused"].as_bool.should be_false
+      report["reason"].as_s.should contain("@[Bounds] applies to methods")
+
+      # A body with macro code is never re-typed alone, so the fresh type
+      # check reads its macro text as written.
+      project.write("main.cr", with_spare.sub("    2\n", "    {% if false %}\n    @[Bounds(x: 1..2)]\n    y = 2\n    {% end %}\n    2\n"))
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+      report["reason"].as_s.should contain("has macro code in its body")
+
+      project.write("main.cr", with_spare.sub("    2\n", "    3\n"))
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
+  it "types the whole program again when a method comes between an annotation and its method, or leaves from there" do
+    with_project("infer-reuse-moved-annotation") do |project|
+      total = "  def total : Int32\n"
+      bonus = "  def bonus : Int32\n    5\n  end\n\n"
+      annotated = MAIN.sub(total, "  @[AlwaysInline]\n#{total}")
+      between = MAIN.sub(total, "  @[AlwaysInline]\n#{bonus}#{total}")
+      project.write("main.cr", annotated)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      project.write("main.cr", between)
+      report = expect_build(project, "Hello world\n11\n0\n", reused: false)
+      report["reason"].as_s.should contain("an annotation applies to the added or removed method 'bonus'")
+      project.write("main.cr", annotated)
+      report = expect_build(project, "Hello world\n11\n0\n", reused: false)
+      report["reason"].as_s.should contain("an annotation applies to the added or removed method 'bonus'")
+
+      # With the blank line and the method after it, the edit is an ordinary
+      # added method.
+      project.write("main.cr", annotated.sub("  @[AlwaysInline]\n", "#{bonus}  @[AlwaysInline]\n"))
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
+  it "refuses, as a fresh build does, a @[Bounds] that an inserted method takes, and a limit whose constant changed" do
+    with_project("infer-reuse-moved-bounds") do |project|
+      greet = "  def greet(name : String) : String\n"
+      bounded = "LONGEST = 5\n\n#{MAIN.sub(greet, "  @[Bounds(name: 1..LONGEST)]\n#{greet}")}"
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      {
+        bounded.sub(greet, "  def bonus(size : Int32) : Int32\n    size\n  end\n\n#{greet}") => "unknown @[Bounds] parameter 'name' on 'bonus'",
+        bounded.sub("LONGEST = 5", "LONGEST = 0")                                            => "empty range for 'name'",
+      }.each do |text, message|
+        project.write("main.cr", text)
+        result, printed, report = project.build
+        result.status.success?.should be_false
+        printed.should be_nil
+        result.error.should contain(message)
+        report["reused"].as_bool.should be_false
+      end
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
   it "prunes dispatch again when a re-typed body creates a type that was left out" do
     with_project("infer-reuse-prune-dispatch") do |project|
       main = <<-CRYSTAL

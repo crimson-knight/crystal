@@ -1056,8 +1056,7 @@ struct Time
 
   def_hash total_seconds, nanosecond
 
-  # Returns the number of days in *month* (value range: `1..12`) taking account
-  # of the *year*.
+  # Returns the number of days in *month* taking account of the *year*.
   #
   # The returned value is either `28`, `29`, `30` or `31` depending on the
   # month and whether *year* is leap.
@@ -1066,6 +1065,7 @@ struct Time
   # Time.days_in_month(2016, 2) # => 29
   # Time.days_in_month(1990, 4) # => 30
   # ```
+  @[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]
   def self.days_in_month(year : Int, month : Int) : Int32
     unless 1 <= month <= 12
       raise ArgumentError.new "Invalid month"
@@ -1083,12 +1083,14 @@ struct Time
   # Time.days_in_year(1990) # => 365
   # Time.days_in_year(2004) # => 366
   # ```
+  @[Bounds(year: 1..9999, returns: [365, 366])]
   def self.days_in_year(year : Int) : Int32
     leap_year?(year) ? 366 : 365
   end
 
   # Returns `true` if *year* is a leap year in the proleptic Gregorian
   # calendar.
+  @[Bounds(year: 1..9999)]
   def self.leap_year?(year : Int) : Bool
     unless 1 <= year <= 9999
       raise ArgumentError.new "Invalid year"
