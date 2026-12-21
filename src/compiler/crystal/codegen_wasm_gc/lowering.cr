@@ -1,8 +1,8 @@
 # crystal: strict
 
 module Crystal::WasmGC
-  # Every expression yields one eqref. Nil is ref.null and numbers carry a
-  # typed payload. This keeps locals stable through narrowing and loop joins.
+  # Expressions leave their semantic representation on the operand stack.
+  # Coerce only where a value crosses into a different static type.
   class Lowering
     private EQ       = 0x6d_u8
     private I32      = 0x7f_u8
@@ -21,9 +21,9 @@ module Crystal::WasmGC
     @exception_tag : UInt32
 
     def initialize(@program : Program)
-      @builder.add_array(0x78)
+      @builder.add_array(0x78_u8)
       @plan = TypePlanner.new(@program, @builder)
-      @frame = Frame.new(@program, 0_u32)
+      @frame = Frame.new(@program, 0_u32, @program.nil)
       write_type = @builder.add_signature([I32, BYTE_REF, I32, I32], [] of UInt8)
       exit_type = @builder.add_signature([I32], [] of UInt8)
       @write = @builder.add_import("crystal_host", "write", write_type)
@@ -47,6 +47,7 @@ module Crystal::WasmGC
       visit(node)
       code.op(0x1a).op(0x0f)
       end_catch
+      code.cast(@plan.index(@program.exception))
       field(@program.exception, "@message")
       write_string(2)
       code.i(1).op(0x10).u(@exit)
@@ -58,7 +59,7 @@ module Crystal::WasmGC
       @frame.code
     end
 
-    private def enter(opcode : UInt8, result : UInt8 = VOID, label : Symbol = :nested) : Nil
+    private def enter(opcode : UInt8, result : Storage = VOID, label : Symbol = :nested) : Nil
       @frame.code = code.open(opcode, result, label)
     end
 
@@ -81,20 +82,22 @@ module Crystal::WasmGC
       when NumberLiteral
         number(node)
       when BoolLiteral
-        box_header(@program.bool)
         code.i(node.value ? 1 : 0)
-        construct(@program.bool)
+      when CharLiteral
+        code.i(node.value.ord)
       when StringLiteral
         string(node.value)
       when Var
-        slot = @frame.slot(node.name)
+        slot = binding(node.name, node.type)
         code.load(slot)
         if cell = @frame.captured_slots[slot]?
-          code.cast(cell).gc(2).u(cell).u(1)
+          code.gc(2).u(cell).u(0)
         end
+        coerce(@frame.types[slot], node.type)
       when InstanceVar
         code.load(@frame.slot("self"))
         field(@frame.owner, node.name)
+        coerce(@frame.owner.lookup_instance_var(node.name).type, node.type)
       when Assign
         assign(node)
       when Call
@@ -105,7 +108,7 @@ module Crystal::WasmGC
         yield_block(node)
       when Return
         if value = node.exp
-          visit(value)
+          visit_as(value, @frame.result)
         else
           code.null
         end
@@ -116,13 +119,13 @@ module Crystal::WasmGC
         if node.truthy? || node.falsey?
           visit(node.cond)
           code.op(0x1a)
-          visit(node.truthy? ? node.then : node.else)
+          visit_as(node.truthy? ? node.then : node.else, node.type)
         else
           condition(node.cond)
-          enter(4, EQ)
-          visit(node.then)
+          enter(4, @plan.storage(node.type))
+          visit_as(node.then, node.type)
           code.op(5)
-          visit(node.else)
+          visit_as(node.else, node.type)
           leave
         end
       when While
@@ -148,18 +151,16 @@ module Crystal::WasmGC
           code.op(0x0c).u(code.depth(:repeat))
         end
       when IsA
-        box_header(@program.bool)
         visit(node.obj)
-        if node.nil_check? || node.const.type.nil_type?
+        if scalar?(node.obj.type)
+          code.op(0x1a).i(node.obj.type.implements?(node.const.type.instance_type) ? 1 : 0)
+        elsif node.nil_check? || node.const.type.nil_type?
           code.op(0xd1)
         else
           code.test(@plan.index(node.const.type.instance_type))
         end
-        construct(@program.bool)
       when RespondsTo
-        box_header(@program.bool)
         code.i(node.obj.type.filter_by_responds_to(node.name) ? 1 : 0)
-        construct(@program.bool)
       when ExceptionHandler
         handle(node)
       when PointerOf
@@ -169,8 +170,38 @@ module Crystal::WasmGC
       end
     end
 
-    private def box_header(type : Type) : Nil
-      code.i(@plan.index(type).to_i32)
+    private def scalar?(type : Type) : Bool
+      type.is_a?(PrimitiveType) && !type.nil_type?
+    end
+
+    private def visit_as(node : ASTNode, type : Type) : Nil
+      visit(node)
+      coerce(node.type, type)
+    end
+
+    private def coerce(source : Type, destination : Type) : Nil
+      return if source == destination || source.no_return?
+      if destination.nil_type?
+        code.op(0x1a).null
+      elsif source.nil_type?
+        code.op(0x1a).op(0xd0).op(0x71) # none is the bottom of the internal heap hierarchy
+      elsif scalar?(source)
+        construct(source) unless scalar?(destination)
+      elsif scalar?(destination)
+        code.cast(@plan.index(destination))
+        field(destination, "@value")
+      elsif (storage = @plan.storage(destination)).is_a?(HeapRef) && storage != @plan.storage(source)
+        code.cast(storage.index, destination.nilable?)
+      end
+    end
+
+    private def binding(identifier : String, fallback : Type) : UInt32
+      @frame.bindings[identifier] ||= begin
+        type = @frame.variables.try(&.[identifier]?.try(&.type?)) || fallback
+        slot = @frame.reserve(@plan.storage(type))
+        @frame.types[slot] = type
+        slot
+      end
     end
 
     private def construct(type : Type) : Nil
@@ -179,64 +210,82 @@ module Crystal::WasmGC
 
     private def field(type : Type, identifier : String) : Nil
       index = @plan.index(type)
-      code.cast(index).gc(2).u(index).u(@plan.field_index(type, identifier))
+      payload = type.is_a?(PrimitiveType) ? type : type.lookup_instance_var?(identifier).try(&.type?)
+      opcode = payload ? @plan.load_opcode(payload, 2) : 2_u32
+      code.gc(opcode).u(index).u(@plan.field_index(type, identifier))
     end
 
     private def assign(node : Assign) : Nil
       target = node.target
+      type = node.value.type
       visit(node.value)
-      if @plan.copy_value?(node.value.type)
-        copy_struct(node.value.type)
-      end
+      copy_struct(type) if @plan.copy_value?(type)
       case target
       when Var
-        slot = @frame.slot(target.name)
+        slot = binding(target.name, type)
+        stored = @frame.types[slot]
         if cell = @frame.captured_slots[slot]?
-          value = @frame.reserve
-          code.store(value).load(slot).cast(cell).load(value).gc(5).u(cell).u(1).load(value)
-        else
+          value = @frame.reserve(@plan.storage(type))
+          code.store(value).load(slot).load(value)
+          coerce(type, stored)
+          code.gc(5).u(cell).u(0).load(value)
+        elsif stored == type
           code.op(0x22).u(slot)
+        else
+          value = @frame.reserve(@plan.storage(type))
+          code.op(0x22).u(value)
+          coerce(type, stored)
+          code.store(slot).load(value)
         end
       when InstanceVar
-        value = @frame.reserve
+        value = @frame.reserve(@plan.storage(type))
         index = @plan.index(@frame.owner)
-        code.store(value).load(@frame.slot("self")).cast(index).load(value)
-        code.gc(5).u(index).u(@plan.field_index(@frame.owner, target.name)).load(value)
+        position = @plan.field_index(@frame.owner, target.name)
+        @builder.mark_mutable(index, position)
+        code.store(value).load(@frame.slot("self")).load(value)
+        coerce(type, @frame.owner.lookup_instance_var(target.name).type)
+        code.gc(5).u(index).u(position).load(value)
       else
         target.raise "wasm32-gc unsupported assignment to #{target.class}"
       end
+      coerce(type, node.type)
     end
 
     private def copy_struct(type : Type) : Nil
-      source = @frame.reserve
-      index = @plan.index(type)
+      source = @frame.reserve(@plan.storage(type))
       code.store(source)
-      box_header(type)
-      @plan.field_count(type).times do |position|
-        code.load(source).cast(index).gc(2).u(index).u(position.to_u32 + 1_u32)
+      type.all_instance_vars.each_key do |key|
+        code.load(source)
+        field(type, key)
       end
       construct(type)
     end
 
     private def condition(node : ASTNode) : Nil
       visit(node)
-      if node.type == @program.bool
-        field(@program.bool, "@value")
-      else
+      type = node.type
+      return if type == @program.bool
+      if scalar?(type)
+        code.op(0x1a).i(1)
+      elsif type.is_a?(UnionType) && type.union_types.includes?(@program.bool)
         value = @frame.reserve
         code.store(value).load(value).test(@plan.index(@program.bool))
         enter(4, I32)
-        code.load(value)
+        code.load(value).cast(@plan.index(@program.bool))
         field(@program.bool, "@value")
         code.op(5).load(value).op(0xd1).op(0x45)
         leave
+      else
+        code.op(0xd1).op(0x45)
       end
     end
 
     private def invoke(node : Call) : Nil
       targets = node.target_defs
       node.raise "wasm32-gc unresolved call #{node.name}" unless targets && !targets.empty?
-      receiver = @frame.reserve
+      receiver_type = node.obj.try(&.type?) || @frame.owner
+      receiver = @frame.reserve(@plan.storage(receiver_type))
+      @frame.types[receiver] = receiver_type
       if object = node.obj
         visit(object)
       elsif current = @frame.bindings["self"]?
@@ -248,7 +297,8 @@ module Crystal::WasmGC
       arguments = node.args.map do |argument|
         visit(argument)
         copy_struct(argument.type) if @plan.copy_value?(argument.type)
-        index = @frame.reserve
+        index = @frame.reserve(@plan.storage(argument.type))
+        @frame.types[index] = argument.type
         code.store(index)
         index
       end
@@ -260,7 +310,7 @@ module Crystal::WasmGC
       if position + 1 < targets.size
         # The semantic pass orders the applicable definitions by specificity.
         code.load(receiver).test(@plan.index(target.owner))
-        enter(4, EQ)
+        enter(4, @plan.storage(node.type))
         invoke_target(node, target, receiver, arguments)
         code.op(5)
         dispatch(node, targets, position + 1_u32, receiver, arguments)
@@ -274,19 +324,33 @@ module Crystal::WasmGC
       if target.is_a?(External)
         node.raise "wasm32-gc does not support lib call #{target.name}"
       end
+      if target.owner != @frame.types[receiver] && !target.owner.is_a?(Program) && !target.owner.metaclass?
+        code.load(receiver)
+        coerce(@frame.types[receiver], target.owner)
+        receiver = @frame.reserve(@plan.storage(target.owner))
+        @frame.types[receiver] = target.owner
+        code.store(receiver)
+      end
+      arguments = arguments.map_with_index do |slot, index|
+        type = target.args[index].type
+        next slot if type == @frame.types[slot]
+        code.load(slot)
+        coerce(@frame.types[slot], type)
+        converted = @frame.reserve(@plan.storage(type))
+        @frame.types[converted] = type
+        code.store(converted)
+        converted
+      end
       primitive = target.body
       if primitive.is_a?(Primitive)
         case primitive.name
         when "allocate"
-          box_header(node.type)
-          @plan.field_count(node.type).times { code.null }
-          construct(node.type)
+          code.gc(1).u(@plan.index(node.type))
         when "wasm_gc_puts"
           print_value(target.args.first.type, arguments.first)
           code.null
         when "wasm_gc_raise"
-          if node.args.first.type == @program.string
-            box_header(@program.exception)
+          if target.args.first.type == @program.string
             code.load(arguments.first)
             construct(@program.exception)
           else
@@ -301,21 +365,55 @@ module Crystal::WasmGC
              "wasm_gc_buffer_size", "wasm_gc_string_bytes", "wasm_gc_string_new"
           buffer_operation(node, target, primitive.name, receiver, arguments)
         when "convert", "unchecked_convert"
-          box_header(node.type)
-          code.load(receiver)
-          field(target.owner, "@value")
-          construct(node.type)
+          convert(target.owner, node.type, receiver, primitive.name == "convert")
         else
           node.raise "wasm32-gc unsupported primitive #{primitive.name}"
         end
+      elsif direct_constructor?(target, arguments)
+        construct(target.type)
       elsif block = node.block
         inline_block(target, block, receiver, arguments)
       else
         index = function(target)
-        code.load(receiver)
+        if target.owner.is_a?(Program) || target.owner.metaclass?
+          code.null
+        else
+          code.load(receiver)
+        end
         arguments.each { |argument| code.load(argument) }
         code.op(0x10).u(index)
       end
+      coerce(target.type, node.type)
+    end
+
+    # A generated new whose entire initializer copies parameters to fields
+    # can construct the object in one step. Keep arbitrary initializers intact.
+    private def direct_constructor?(target : Def, arguments : Array(UInt32)) : Bool
+      return false unless target.new? && !arguments.empty?
+      body = target.body
+      return false unless body.is_a?(Expressions)
+      init = body.expressions[1]?
+      return false unless init.is_a?(Call) && init.name == "initialize"
+      definitions = init.target_defs
+      return false unless definitions && definitions.size == 1
+      definition = definitions.first
+      fields = target.type.all_instance_vars
+      assignments = definition.body
+      writes = assignments.is_a?(Expressions) ? assignments.expressions : [assignments]
+      return false unless writes.size == fields.size && writes.size == arguments.size
+      writes.each_with_index do |write, index|
+        return false unless write.is_a?(Assign)
+        field = write.target
+        value = write.value
+        return false unless field.is_a?(InstanceVar) && value.is_a?(Var)
+        return false unless @plan.field_index(target.type, field.name) == index && value.name == definition.args[index].name
+      end
+      fields.values.each_with_index do |variable, index|
+        slot = arguments[index]
+        code.load(slot)
+        coerce(@frame.types[slot], variable.type)
+      end
+      true
     end
 
     private def function(target : Def) : UInt32
@@ -323,25 +421,30 @@ module Crystal::WasmGC
         return index
       end
       count = target.args.size.to_u32 + 1_u32
-      signature = @builder.add_signature(Array(UInt8).new(count, EQ), [EQ])
-      frame = Frame.new(target.owner, count)
+      params = [@plan.storage(target.owner)] of Storage
+      target.args.each { |arg| params << @plan.storage(arg.type) }
+      signature = @builder.add_signature(params, [@plan.storage(target.type)] of Storage)
+      frame = Frame.new(target.owner, count, target.type)
       frame.bindings["self"] = 0_u32
-      target.args.each_with_index { |arg, index| frame.bindings[arg.name] = index.to_u32 + 1_u32 }
+      frame.types[0_u32] = target.owner
+      target.args.each_with_index do |arg, position|
+        slot = position.to_u32 + 1_u32
+        frame.bindings[arg.name] = slot
+        frame.types[slot] = arg.type
+      end
       body = Binary.new
       index = @builder.add_function(target.name, signature, frame.list_of_locals, body)
       @functions[target.object_id] = index
       caller = @frame
       @frame = frame
       prepare_captures(target.vars)
-      visit(target.body)
-      code.op(0x1a).null if target.type.nil_type?
+      visit_as(target.body, target.type)
       code.emit_into(body)
       @frame = caller
       index
     end
 
     private def string(text : String) : Nil
-      box_header(@program.string)
       code.i(0).i(text.bytesize).gc(9).u(BYTES).u(@builder.add_data(text.to_slice))
       construct(@program.string)
     end
@@ -378,14 +481,14 @@ module Crystal::WasmGC
     end
 
     private def handle(node : ExceptionHandler) : Nil
-      result = @frame.reserve
+      result = @frame.reserve(@plan.storage(node.type))
       exception = @frame.reserve
       enter(2, VOID, :handled)
       begin_catch
-      visit(node.body)
+      visit_as(node.body, node.type)
       code.store(result)
       if alternative = node.else
-        visit(alternative)
+        visit_as(alternative, node.type)
         code.store(result)
       end
       code.op(0x0c).u(code.depth(:handled))
@@ -403,9 +506,12 @@ module Crystal::WasmGC
           end
           enter(4)
           if identifier = handler.name
-            code.load(exception).store(@frame.slot(identifier))
+            slot = binding(identifier, @program.exception)
+            code.load(exception)
+            coerce(@program.object, @frame.types[slot])
+            code.store(slot)
           end
-          visit(handler.body)
+          visit_as(handler.body, node.type)
           code.store(result).op(0x0c).u(code.depth(:handled))
           leave
         end

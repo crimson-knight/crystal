@@ -43,6 +43,15 @@ module Crystal::WasmGC
       self
     end
 
+    # Emits an IEEE 754 single.
+    def single(value : Float32) : self
+      op(0x43)
+      bytes = uninitialized UInt8[4]
+      IO::ByteFormat::LittleEndian.encode(value, bytes.to_slice)
+      @run.raw(bytes.to_slice)
+      self
+    end
+
     # Emits an IEEE 754 double.
     def double(value : Float64) : self
       op(0x44)
@@ -51,8 +60,8 @@ module Crystal::WasmGC
     end
 
     # Emits a nonnullable cast with a signed heap type index.
-    def cast(index : UInt32) : self
-      gc(0x16)
+    def cast(index : UInt32, nullable : Bool = false) : self
+      gc(nullable ? 0x17_u32 : 0x16_u32)
       @run.signed64(index.to_i64)
       self
     end
@@ -80,8 +89,13 @@ module Crystal::WasmGC
     end
 
     # Starts a nested instruction sequence, retaining its label until end.
-    def open(opcode : UInt8, result : UInt8 = 0x40_u8, label : Symbol = :nested) : Instructions
-      op(opcode).op(result)
+    def open(opcode : UInt8, result : Storage = 0x40_u8, label : Symbol = :nested) : Instructions
+      op(opcode)
+      if result.is_a?(HeapRef)
+        result.emit_into(@run)
+      else
+        op(result)
+      end
       child = Instructions.new(self, label)
       @parts << @run << child
       @run = Binary.new

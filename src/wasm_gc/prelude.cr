@@ -28,6 +28,13 @@ end
 def puts(value : UInt32) : Nil
 end
 
+{% for type in [Int8, Int16, Int64, UInt64, Float32, Char, Bool] %}
+  # Writes one scalar followed by a newline.
+  @[Primitive(:wasm_gc_puts)]
+  def puts(value : {{type}}) : Nil
+  end
+{% end %}
+
 # Writes a floating-point value followed by a newline.
 @[Primitive(:wasm_gc_puts)]
 def puts(value : Float64) : Nil

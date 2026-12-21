@@ -4,10 +4,12 @@ require "./binary"
 # Assigns module indices in declaration order. Keeps each function open until
 # encoding so a recursive call can reference a function still being lowered.
 class Crystal::WasmGC::ModuleBuilder
-  private alias PendingFunction = Tuple(UInt32, Array(UInt8), Binary)
+  private alias Vector = Array(UInt8) | Array(Storage)
+  private alias PendingFunction = Tuple(UInt32, Vector, Binary)
+  record Layout, parent : UInt32?, fields : Array(Storage), mutable : Array(Bool)
 
   @list_of_types = [] of Binary
-  @struct_fields = {} of UInt32 => Array(UInt8)
+  @layouts = {} of UInt32 => Layout
   @void_signatures = {} of UInt32 => Bool
   @list_of_imports = [] of Binary
   @list_of_functions = [] of PendingFunction
@@ -21,7 +23,7 @@ class Crystal::WasmGC::ModuleBuilder
 
   # Declares a GC array with mutable elements. Index zero is reserved for
   # the host byte array whenever a function uses the host reference type.
-  def add_array(element : UInt8) : UInt32
+  def add_array(element : Storage) : UInt32
     entry = Binary.new
     entry.byte(0x5e)
     field(entry, element)
@@ -29,36 +31,57 @@ class Crystal::WasmGC::ModuleBuilder
     register(entry)
   end
 
-  # Declares an extensible struct. Mutable fields are invariant, including
-  # the type identifier and every field inherited from the optional parent.
-  def add_struct(parent : UInt32?, fields : Array(UInt8)) : UInt32
-    unless fields.first? == 0x7f
-      raise ArgumentError.new("WasmGC field zero must be an i32 type_id")
-    end
-    entry = Binary.new
-    entry.byte(0x50)
+  # Reserves a recursion-group member before resolving its field types.
+  def reserve_type : UInt32
+    register(Binary.new)
+  end
+
+  # Declares an extensible struct, including a possibly empty parent prefix.
+  def add_struct(parent : UInt32?, fields : Vector, mutable : Bool = true, slot : UInt32? = nil) : UInt32
     if parent
-      prefix = @struct_fields[parent]? || raise ArgumentError.new("Unknown WasmGC parent")
-      prefix.each_with_index do |field_type, index|
+      prefix = @layouts[parent]? || raise ArgumentError.new("Unknown WasmGC parent")
+      prefix.fields.each_with_index do |field_type, index|
         unless fields[index]? == field_type
           raise ArgumentError.new("WasmGC subtype changes inherited field #{index}")
         end
       end
+    end
+    index = slot || reserve_type
+    @layouts[index] = Layout.new(parent, Array(Storage).new(fields.size) { |i| fields[i] }, Array(Bool).new(fields.size, mutable))
+    index
+  end
+
+  # Inherited fields share their declaring type's mutability. Delay encoding
+  # until all reachable stores, including those in subclasses, are known.
+  def mark_mutable(index : UInt32, position : UInt32) : Nil
+    declaring_layout(index, position).mutable[position] = true
+  end
+
+  private def declaring_layout(index : UInt32, position : UInt32) : Layout
+    layout = @layouts[index]
+    if (parent = layout.parent) && position < @layouts[parent].fields.size
+      return declaring_layout(parent, position)
+    end
+    layout
+  end
+
+  private def emit_struct(entry : Binary, index : UInt32, layout : Layout) : Nil
+    entry.byte(0x50)
+    if parent = layout.parent
       entry.byte(1)
       entry.unsigned(parent)
     else
       entry.byte(0)
     end
     entry.byte(0x5f)
-    entry.unsigned(fields.size.to_u32)
-    fields.each { |field_type| field(entry, field_type) }
-    index = register(entry)
-    @struct_fields[index] = fields.dup
-    index
+    entry.unsigned(layout.fields.size.to_u32)
+    layout.fields.each_with_index do |storage, position|
+      field(entry, storage, declaring_layout(index, position.to_u32).mutable[position])
+    end
   end
 
   # Declares a function type. The special 0x64 entry expands to (ref 0).
-  def add_signature(params : Array(UInt8), results : Array(UInt8)) : UInt32
+  def add_signature(params : Vector, results : Vector) : UInt32
     entry = Binary.new
     entry.byte(0x60)
     types(entry, params)
@@ -87,7 +110,7 @@ class Crystal::WasmGC::ModuleBuilder
 
   # Reserves an index and retains the supplied locals and body until encode.
   # The writer adds the local declarations and final function end.
-  def add_function(function_name : String, signature : UInt32, locals : Array(UInt8), body : Binary) : UInt32
+  def add_function(function_name : String, signature : UInt32, locals : Vector, body : Binary) : UInt32
     check_signature(signature)
     index = @list_of_names.size.to_u32
     @list_of_functions << {signature, locals, body}
@@ -115,7 +138,7 @@ class Crystal::WasmGC::ModuleBuilder
   end
 
   # Adds a global initialized by a constant expression, excluding its final end.
-  def add_global(value_type : UInt8, initializer : Binary, mutable : Bool = true) : UInt32
+  def add_global(value_type : Storage, initializer : Binary, mutable : Bool = true) : UInt32
     raise ArgumentError.new("Missing WasmGC global initializer") if initializer.bytes.empty?
     entry = Binary.new
     value(entry, value_type)
@@ -153,7 +176,13 @@ class Crystal::WasmGC::ModuleBuilder
         group.byte(1)
         group.byte(0x4e)
         group.unsigned(@list_of_types.size.to_u32)
-        @list_of_types.each { |entry| group.raw(entry.bytes) }
+        @list_of_types.each_with_index do |entry, index|
+          if layout = @layouts[index.to_u32]?
+            emit_struct(group, index.to_u32, layout)
+          else
+            group.raw(entry.bytes)
+          end
+        end
       end
     end
     entries(output, 2, @list_of_imports)
@@ -239,21 +268,22 @@ class Crystal::WasmGC::ModuleBuilder
     raise ArgumentError.new("Unknown WasmGC function #{index}") if index >= @list_of_names.size
   end
 
-  private def field(entry : Binary, field_type : UInt8) : Nil
-    if field_type == 0x78 || field_type == 0x77
+  private def field(entry : Binary, field_type : Storage, mutable : Bool = true) : Nil
+    if field_type.is_a?(UInt8) && (field_type == 0x78 || field_type == 0x77)
       entry.byte(field_type)
     else
       value(entry, field_type)
     end
-    entry.byte(1)
+    entry.byte(mutable ? 1_u8 : 0_u8)
   end
 
-  private def types(entry : Binary, list_of_types : Array(UInt8)) : Nil
+  private def types(entry : Binary, list_of_types : Vector) : Nil
     entry.unsigned(list_of_types.size.to_u32)
     list_of_types.each { |value_type| value(entry, value_type) }
   end
 
-  private def value(entry : Binary, value_type : UInt8) : Nil
+  private def value(entry : Binary, value_type : Storage) : Nil
+    return value_type.emit_into(entry) if value_type.is_a?(HeapRef)
     case value_type
     when 0x64
       raise ArgumentError.new("WasmGC host reference requires byte array at index zero") unless @has_byte_array

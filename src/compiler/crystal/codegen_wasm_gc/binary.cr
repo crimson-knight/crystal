@@ -1,6 +1,15 @@
 # crystal: strict
 
 module Crystal::WasmGC
+  # Heap indices are signed LEB33 immediates, including indices above 63.
+  record HeapRef, index : UInt32, nullable : Bool = true do
+    def emit_into(binary : Binary) : Nil
+      binary.byte(nullable ? 0x63_u8 : 0x64_u8)
+      binary.signed64(index.to_i64)
+    end
+  end
+
+  alias Storage = UInt8 | HeapRef
 end
 
 # Writes length-prefixed WebAssembly sections and vectors.

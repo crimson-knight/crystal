@@ -27,23 +27,23 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#add_array" do
     it "writes one recursion group containing one packed, mutable array" do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      builder.add_array(0x78).should eq(0_u32)
+      builder.add_array(0x78_u8).should eq(0_u32)
       builder.encode.should eq(Bytes[0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x4e, 1, 0x5e, 0x78, 1])
     end
 
     context "at the boundary" do
       it "accepts both packed storage types" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        builder.add_array(0x77).should eq(0_u32)
-        builder.add_array(0x78).should eq(1_u32)
+        builder.add_array(0x77_u8).should eq(0_u32)
+        builder.add_array(0x78_u8).should eq(1_u32)
       end
     end
 
     context "just past the boundary" do
       it "refuses a reserved storage code before reserving a type" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        expect_raises(ArgumentError, "Invalid WasmGC value type 121") { builder.add_array(0x79) }
-        builder.add_array(0x78).should eq(0_u32)
+        expect_raises(ArgumentError, "Invalid WasmGC value type 121") { builder.add_array(0x79_u8) }
+        builder.add_array(0x78_u8).should eq(0_u32)
       end
     end
   end
@@ -54,7 +54,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       parent = builder.add_struct(nil, [0x7f_u8])
       child = builder.add_struct(parent, [0x7f_u8, 0x6d_u8])
       child.should eq(1_u32)
-      # Allocate a child and read its type_id through the parent. This also
+      # Allocate a child and read its first field through the parent. This also
       # keeps both types reachable when Binaryen prints the module.
       signature = builder.add_signature([] of UInt8, [0x7f_u8])
       body = Crystal::WasmGC::Binary.new
@@ -75,6 +75,11 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
 
     context "at the boundary" do
+      it "accepts a fieldless root without an artificial type id" do
+        builder = Crystal::WasmGC::ModuleBuilder.new
+        builder.add_struct(nil, [] of UInt8).should eq(0_u32)
+      end
+
       it "accepts an exact parent prefix and snapshots the definition" do
         builder = Crystal::WasmGC::ModuleBuilder.new
         fields = [0x7f_u8]
@@ -85,9 +90,8 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
 
     context "just past the boundary" do
-      it "rejects a missing type identifier, missing parent and changed inherited field" do
+      it "rejects a missing parent and changed inherited field" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        expect_raises(ArgumentError, /field zero/) { builder.add_struct(nil, [] of UInt8) }
         expect_raises(ArgumentError, /Unknown WasmGC parent/) { builder.add_struct(0_u32, [0x7f_u8]) }
         parent = builder.add_struct(nil, [0x7f_u8, 0x6d_u8])
         expect_raises(ArgumentError, /inherited field 1/) { builder.add_struct(parent, [0x7f_u8, 0x7e_u8]) }
@@ -99,7 +103,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#add_signature" do
     it "uses one type index space for functions and data types" do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      builder.add_array(0x78)
+      builder.add_array(0x78_u8)
       builder.add_signature([0x64_u8, 0x7f_u8], [0x7f_u8]).should eq(1_u32)
     end
 
@@ -115,7 +119,7 @@ describe Crystal::WasmGC::ModuleBuilder do
         expect_raises(ArgumentError, /byte array at index zero/) do
           builder.add_signature([0x64_u8], [] of UInt8)
         end
-        builder.add_array(0x78).should eq(0_u32)
+        builder.add_array(0x78_u8).should eq(0_u32)
         builder.add_signature([0x64_u8], [] of UInt8).should eq(1_u32)
       end
     end
@@ -171,7 +175,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     context "just past the boundary" do
       it "refuses an array index as a function signature" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        signature = builder.add_array(0x78)
+        signature = builder.add_array(0x78_u8)
         expect_raises(ArgumentError, /Unknown WasmGC signature 0/) do
           builder.add_function("bad", signature, [] of UInt8, Crystal::WasmGC::Binary.new)
         end
@@ -237,7 +241,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       empty_wasm_function(builder)
       initializer = Crystal::WasmGC::Binary.new
       initializer.length_constant(42)
-      builder.add_global(0x7f, initializer).should eq(0_u32)
+      builder.add_global(0x7f_u8, initializer).should eq(0_u32)
     end
 
     context "at the boundary" do
@@ -245,7 +249,7 @@ describe Crystal::WasmGC::ModuleBuilder do
         builder = Crystal::WasmGC::ModuleBuilder.new
         initializer = Crystal::WasmGC::Binary.new
         initializer.length_constant(0)
-        builder.add_global(0x7f, initializer, false)
+        builder.add_global(0x7f_u8, initializer, false)
         Crystal::WasmGC::WatPrinter.print(builder.encode).should contain("i32.const 0")
       end
     end
@@ -254,7 +258,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       it "rejects a missing initializer" do
         builder = Crystal::WasmGC::ModuleBuilder.new
         expect_raises(ArgumentError, /Missing WasmGC global initializer/) do
-          builder.add_global(0x7f, Crystal::WasmGC::Binary.new)
+          builder.add_global(0x7f_u8, Crystal::WasmGC::Binary.new)
         end
       end
     end
@@ -316,13 +320,13 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#encode" do
     it "orders type, import, function, tag, global, export, element, data count, code, data and names" do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      builder.add_array(0x78)
+      builder.add_array(0x78_u8)
       signature = empty_wasm_signature(builder)
       builder.add_import("host", "run", signature)
       builder.add_tag(signature)
       initializer = Crystal::WasmGC::Binary.new
       initializer.length_constant(0)
-      builder.add_global(0x7f, initializer)
+      builder.add_global(0x7f_u8, initializer)
       body = Crystal::WasmGC::Binary.new
       body.raw(Bytes[0x41, 0, 0x41, 1, 0xfb, 9, 0])
       body.unsigned(builder.add_data(Bytes[42]))

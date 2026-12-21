@@ -3,130 +3,225 @@
 class Crystal::WasmGC::Lowering
   private def number(node : NumberLiteral) : Nil
     type = node.type
-    box_header(type)
     if type == @program.float64
       code.double(node.value.to_f64)
-    elsif type.is_a?(IntegerType) && type.bits <= 32
+    elsif type == @program.float32
+      code.single(node.value.to_f32)
+    elsif type.is_a?(IntegerType) && type.bytes <= 4
       code.i(node.integer_value.to_i32!)
+    elsif type.is_a?(IntegerType) && type.bytes == 8
+      code.wide(node.integer_value.to_i64!)
     else
       node.raise "wasm32-gc unsupported number #{type}"
     end
-    construct(type)
   end
 
   private def arithmetic(node : Call, target : Def, receiver : UInt32, argument : UInt32) : Nil
     type = target.owner
     operation = target.name
-    box_header(node.type)
-    if type == @program.float64
-      code.load(receiver)
-      field(type, "@value")
-      code.load(argument)
-      field(type, "@value")
+    if type.is_a?(FloatType)
+      code.load(receiver).load(argument)
+      offset = type.bytes == 4 ? 0_u8 : 6_u8
       case operation
-      when "+"  then code.op(0xa0)
-      when "-"  then code.op(0xa1)
-      when "*"  then code.op(0xa2)
-      when "/"  then code.op(0xa3)
-      when "==" then code.op(0x61)
-      when "!=" then code.op(0x62)
-      when "<"  then code.op(0x63)
-      when ">"  then code.op(0x64)
-      when "<=" then code.op(0x65)
-      when ">=" then code.op(0x66)
-      else           node.raise "wasm32-gc unsupported Float64 operator #{operation}"
+      when "+" then code.op(type.bytes == 4 ? 0x92_u8 : 0xa0_u8)
+      when "-" then code.op(type.bytes == 4 ? 0x93_u8 : 0xa1_u8)
+      when "*" then code.op(type.bytes == 4 ? 0x94_u8 : 0xa2_u8)
+      when "/" then code.op(type.bytes == 4 ? 0x95_u8 : 0xa3_u8)
+      else          comparison(node, 0x5b_u8 + offset, false, false)
       end
     elsif type.is_a?(IntegerType)
-      signed = type.kind.signed_int?
-      checked = operation == "+" || operation == "-" || operation == "*"
-      code.load(receiver)
-      field(type, "@value")
-      code.op(signed ? 0xac_u8 : 0xad_u8) if checked
-      code.load(argument)
-      field(target.args.first.type, "@value")
-      code.op(signed ? 0xac_u8 : 0xad_u8) if checked
-      case operation
-      when "+"  then code.op(0x7c)
-      when "-"  then code.op(0x7d)
-      when "*"  then code.op(0x7e)
-      when "==" then code.op(0x46)
-      when "!=" then code.op(0x47)
-      when "<"  then code.op(signed ? 0x48_u8 : 0x49_u8)
-      when ">"  then code.op(signed ? 0x4a_u8 : 0x4b_u8)
-      when "<=" then code.op(signed ? 0x4c_u8 : 0x4d_u8)
-      when ">=" then code.op(signed ? 0x4e_u8 : 0x4f_u8)
-      else           node.raise "wasm32-gc unsupported integer operator #{operation}"
+      if operation == "+" || operation == "-" || operation == "*"
+        if type.bytes == 8
+          checked_wide(operation, type.signed?, receiver, argument)
+        else
+          extend_integer(receiver, type)
+          extend_integer(argument, target.args.first.type)
+          code.op(operation == "+" ? 0x7c_u8 : operation == "-" ? 0x7d_u8 : 0x7e_u8)
+          check_range(type)
+        end
+      else
+        code.load(receiver).load(argument)
+        comparison(node, type.bytes == 8 ? 0x51_u8 : 0x46_u8, true, type.signed?)
       end
-      check_range(node.type) if checked
+    elsif type == @program.char || type == @program.bool
+      code.load(receiver).load(argument)
+      comparison(node, 0x46_u8, true, false)
     else
       node.raise "wasm32-gc unsupported #{type} operator #{operation}"
     end
-    construct(node.type)
   end
 
-  # The product of two UInt32 values fits in 64 unsigned bits. An unsigned
-  # comparison also catches subtraction that wrapped past zero.
-  private def check_range(type : Type) : Nil
+  private def comparison(node : Call, base : UInt8, integer : Bool, signed : Bool) : Nil
+    step = integer ? 2_u8 : 1_u8
+    less = base + (integer && !signed ? 3_u8 : 2_u8)
+    case node.name
+    when "==" then code.op(base)
+    when "!=" then code.op(base + 1_u8)
+    when "<"  then code.op(less)
+    when ">"  then code.op(less + step)
+    when "<=" then code.op(less + 2_u8 * step)
+    when ">=" then code.op(less + 3_u8 * step)
+    else           node.raise "wasm32-gc unsupported comparison #{node.name}"
+    end
+  end
+
+  private def extend_integer(slot : UInt32, type : Type) : Nil
+    code.load(slot)
+    return if type.is_a?(IntegerType) && type.bytes == 8
+    code.op(type.is_a?(IntegerType) && type.signed? ? 0xac_u8 : 0xad_u8)
+  end
+
+  private def convert(source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
+    if source.is_a?(IntegerType) && destination.is_a?(IntegerType)
+      if destination.bytes == 8
+        extend_integer(receiver, source)
+        if checked && source.signed? != destination.signed? && (source.signed? || source.bytes == 8)
+          result = @frame.reserve(I64)
+          code.op(0x22).u(result).wide(0).op(0x53)
+          overflow
+          code.load(result)
+        end
+      elsif checked && !source.subset_of?(destination)
+        extend_integer(receiver, source)
+        check_range(destination, source.unsigned? && source.bytes == 8)
+      else
+        code.load(receiver)
+        code.op(0xa7) if source.bytes == 8
+        if !checked && destination.bytes < 4
+          if destination.signed?
+            code.op(destination.bytes == 1 ? 0xc0_u8 : 0xc1_u8)
+          else
+            code.i(destination.range.last.to_i32).op(0x71)
+          end
+        end
+      end
+    else
+      code.load(receiver)
+    end
+  end
+
+  # Signed addition overflows when both operands differ in sign from the
+  # result. Subtraction flips the second operand's sign test.
+  private def checked_wide(operation : String, signed : Bool, left : UInt32, right : UInt32) : Nil
+    result = @frame.reserve(I64)
+    code.load(left).load(right)
+    code.op(operation == "+" ? 0x7c_u8 : operation == "-" ? 0x7d_u8 : 0x7e_u8).store(result)
+    if operation == "*"
+      code.load(right).op(0x50)
+      enter(4, I32)
+      code.i(0).op(5)
+      if signed
+        # Guard the only signed division that traps, even for a wrapped product.
+        code.load(right).wide(-1).op(0x51)
+        enter(4, I32)
+        code.load(left).wide(Int64::MIN).op(0x51).op(5)
+      end
+      code.load(result).load(right).op(signed ? 0x7f_u8 : 0x80_u8).load(left).op(0x52)
+      leave if signed
+      leave
+    elsif signed
+      code.load(left).load(result).op(0x85)
+      code.load(right).load(operation == "+" ? result : left).op(0x85).op(0x83).wide(0).op(0x53)
+    else
+      code.load(result).load(left).op(operation == "+" ? 0x54_u8 : 0x56_u8)
+    end
+    overflow
+    code.load(result)
+  end
+
+  private def check_range(type : IntegerType, unsigned_source : Bool = false) : Nil
     value = @frame.reserve(I64)
     code.store(value)
-    if type == @program.int32
-      code.load(value).wide(-2147483648_i64).op(0x53)
-      code.load(value).wide(2147483647_i64).op(0x55).op(0x72)
+    minimum, maximum = type.range
+    if type.signed? && !unsigned_source
+      code.load(value).wide(minimum.to_i64).op(0x53)
+      code.load(value).wide(maximum.to_i64).op(0x55).op(0x72)
     else
-      maximum = case type
-                when @program.uint8  then 255_i64
-                when @program.uint16 then 65535_i64
-                when @program.uint32 then 4294967295_i64
-                else                      raise CompilerError.new("wasm32-gc cannot check #{type}")
-                end
-      code.load(value).wide(maximum).op(0x56)
+      code.load(value).wide(maximum.to_i64).op(0x56)
     end
+    overflow
+    code.load(value).op(0xa7)
+  end
+
+  private def overflow : Nil
     enter(4)
-    error_type = @program.lookup_type(Path.global("OverflowError"))
-    box_header(error_type)
     string("Arithmetic overflow")
-    construct(error_type)
+    construct(@program.lookup_type(Path.global("OverflowError")))
     code.op(8).u(@exception_tag)
     leave
-    code.load(value).op(0xa7)
   end
 
   private def print_value(type : Type, argument : UInt32) : Nil
     code.load(argument)
     if type == @program.string
       write_string(1)
-    else
-      field(type, "@value")
-      if type == @program.float64
-        print_decimal
-      else
-        print_integer(type == @program.int32)
-      end
-      write_byte(1, 10)
+      return
+    elsif type == @program.bool
+      enter(4, @plan.storage(@program.string))
+      string("true")
+      code.op(5)
+      string("false")
+      leave
+      write_string(1)
+      return
+    elsif type == @program.char
+      print_char(argument)
+    elsif type.is_a?(FloatType)
+      code.op(0xbb) if type.bytes == 4
+      print_decimal
+    elsif type.is_a?(IntegerType)
+      print_integer(type.signed?, type.bytes == 8)
     end
+    write_byte(1, 10)
   end
 
-  # Formats the magnitude from the end of a ten-byte managed buffer. Unsigned
-  # division handles the magnitude of Int32::MIN without signed overflow.
-  private def print_integer(signed : Bool) : Nil
-    value = @frame.reserve(I32)
-    bytes = @frame.reserve
+  private def print_char(argument : UInt32) : Nil
+    code.op(0x1a)
+    {0x80, 0x800, 0x10000, 0x110000}.each_with_index do |limit, extra|
+      code.load(argument).i(limit).op(0x49)
+      enter(4)
+      code.i(1).load(argument).i(extra * 6).op(0x76).i({0, 0xc0, 0xe0, 0xf0}[extra]).op(0x72)
+      output_byte
+      extra.times do |index|
+        code.i(1).load(argument).i((extra - index - 1) * 6).op(0x76).i(63).op(0x71).i(128).op(0x72)
+        output_byte
+      end
+      code.op(5)
+    end
+    4.times { leave }
+  end
+
+  private def output_byte : Nil
+    code.i(1).gc(6).u(BYTES).i(0).i(1).op(0x10).u(@write)
+  end
+
+  # Unsigned magnitude also handles the signed minimum.
+  private def print_integer(signed : Bool, wide : Bool = false) : Nil
+    storage = wide ? I64 : I32
+    value = @frame.reserve(storage)
+    bytes = @frame.reserve(HeapRef.new(BYTES))
     offset = @frame.reserve(I32)
+    length = wide ? 20 : 10
     code.store(value)
     if signed
-      code.load(value).i(0).op(0x48)
+      wide ? code.load(value).wide(0).op(0x53) : code.load(value).i(0).op(0x48)
       enter(4)
       write_byte(1, 45)
-      code.i(0).load(value).op(0x6b).store(value)
+      wide ? code.wide(0).load(value).op(0x7d) : code.i(0).load(value).op(0x6b)
+      code.store(value)
       leave
     end
-    code.i(10).op(0x22).u(offset).gc(7).u(BYTES).store(bytes)
+    code.i(length).op(0x22).u(offset).gc(7).u(BYTES).store(bytes)
     enter(3)
-    code.load(bytes).cast(BYTES).load(offset).i(1).op(0x6b).op(0x22).u(offset)
-    code.load(value).i(10).op(0x70).i(48).op(0x6a).gc(14).u(BYTES)
-    code.load(value).i(10).op(0x6e).op(0x22).u(value).op(0x0d).u(0)
+    code.load(bytes).load(offset).i(1).op(0x6b).op(0x22).u(offset)
+    wide ? code.load(value).wide(10).op(0x82).op(0xa7) : code.load(value).i(10).op(0x70)
+    code.i(48).op(0x6a).gc(14).u(BYTES)
+    wide ? code.load(value).wide(10).op(0x80) : code.load(value).i(10).op(0x6e)
+    code.op(0x22).u(value)
+    code.op(0x50).op(0x45) if wide
+    code.op(0x0d).u(0)
     leave
-    code.i(1).load(bytes).cast(BYTES).load(offset).i(10).load(offset).op(0x6b).op(0x10).u(@write)
+    code.i(1).load(bytes).op(0xd4).load(offset).i(length).load(offset).op(0x6b).op(0x10).u(@write)
   end
 
   # Fixed notation for the finite, small decimal values in the M1 prelude.

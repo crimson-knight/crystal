@@ -64,12 +64,12 @@ end
 
 describe "Crystal::WasmGC::TypePlanner" do
   describe "#index" do
-    it "emits one managed string header and packed storage for repeated literals" do
+    it "emits one immutable string layout and packed storage for repeated literals" do
       wat = managed_layout(%(puts "hello"\nputs "again"))
       wat.should contain("(array (mut i8))")
       wat.should contain("(struct.new ")
       wat.should contain("(sub ")
-      wat.should contain("(mut i32)")
+      wat.should_not contain("(mut i32)")
       wat.scan(/\(array \(mut i8\)\)/).size.should eq(1)
     end
 
@@ -137,10 +137,10 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "at the boundary" do
-      it "reads both payload slots after the type id" do
+      it "reads both payload slots starting at zero" do
         wat = managed_layout(recursive_layout_source)
         wat.should match(/\(struct\.get \S+ 1\s/)
-        wat.should match(/\(struct\.get \S+ 2\s/)
+        wat.should match(/\(struct\.get \S+ 0\s/)
       end
     end
 
@@ -156,11 +156,11 @@ describe "Crystal::WasmGC::TypePlanner" do
   describe "#field_count" do
     it "allocates all declared fields on a recursive class" do
       wat = managed_layout(recursive_layout_source)
-      wat.should match(/\(struct\.set \S+ 2\s/)
+      wat.should match(/\(struct\.new \S+\s/)
     end
 
     context "at the boundary" do
-      it "allocates a header-only class" do
+      it "allocates a fieldless class" do
         output = run_managed_source(<<-CRYSTAL)
           class Empty
             def label : String
@@ -200,5 +200,77 @@ describe "Crystal::WasmGC::TypePlanner" do
         end
       end
     end
+  end
+end
+
+describe "WasmGC concrete storage" do
+  it "passes wide integers and single precision values without allocating boxes" do
+    source = <<-'CRYSTAL'
+      def wide(value : UInt64) : UInt64
+        value
+      end
+      def single(value : Float32) : Float32
+        value + 0.5_f32
+      end
+      puts wide(18446744073709551615_u64)
+      puts -9223372036854775808_i64
+      puts single(1.0_f32)
+      puts 'λ'
+      CRYSTAL
+    run_managed_source(source).should eq("18446744073709551615\n-9223372036854775808\n1.5\nλ\n")
+    wat = managed_layout(source)
+    wat.should contain("(result i64)")
+    wat.should contain("(result f32)")
+  end
+
+  it "sign extends packed fields and array elements across zero and growth" do
+    source = <<-'CRYSTAL'
+      class Pair
+        def initialize(@a : Int8, @b : Int16)
+        end
+        def show : Nil
+          puts @a
+          puts @b
+        end
+      end
+      Pair.new(-128_i8, -32768_i16).show
+      list = Array(Int16).new
+      list << -32768_i16
+      list << 32767_i16
+      puts list[0_u8]
+      puts list[1_u8]
+      CRYSTAL
+    run_managed_source(source).should eq("-128\n-32768\n-32768\n32767\n")
+    wat = managed_layout(source)
+    wat.should contain("struct.get_s")
+    wat.should contain("array.get_s")
+  end
+
+  it "checks both edges of 64-bit arithmetic before returning a wrapped result" do
+    source = <<-'CRYSTAL'
+      puts 9223372036854775806_i64 + 1_i64
+      puts 18446744073709551614_u64 + 1_u64
+      begin
+        puts 9223372036854775807_i64 + 1_i64
+      rescue OverflowError
+        puts "high"
+      end
+      begin
+        puts -9223372036854775808_i64 - 1_i64
+      rescue OverflowError
+        puts "low"
+      end
+      begin
+        puts 18446744073709551615_u64 * 2_u64
+      rescue OverflowError
+        puts "product"
+      end
+      begin
+        puts -1_i64 * -9223372036854775808_i64
+      rescue OverflowError
+        puts "minimum"
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("9223372036854775807\n18446744073709551615\nhigh\nlow\nproduct\nminimum\n")
   end
 end
