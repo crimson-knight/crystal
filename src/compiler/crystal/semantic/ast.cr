@@ -673,10 +673,11 @@ module Crystal
       end
     end
 
-    # True if this variable belongs to the given context
-    # but must be allocated in a closure.
-    def closure_in?(context)
-      closured? && belongs_to?(context)
+    # Returns whether this context needs a closure slot for the variable.
+    # An assignment whose right side never returns leaves no value to
+    # capture. Its NoReturn type would make an unsized LLVM void field.
+    def closure_in?(context : ASTNode | NonGenericModuleType | Nil) : Bool
+      closured? && belongs_to?(context) && !type?.is_a?(NoReturnType)
     end
 
     # True if this variable belongs to the given context.
