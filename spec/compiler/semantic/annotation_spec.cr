@@ -1371,6 +1371,85 @@ describe Crystal::MainVisitor do
       assert_syntax_error "@[]; value = 1", "expecting token 'CONST', not ']'"
     end
   end
+
+  describe "#visit" do
+    [
+      {"value = false", "value = true", :bool},
+      {"value = false", "value ||= true", :bool},
+      {"value = true", "value &&= false", :bool},
+      {"value = 0", "value = 1 if true", :int32},
+    ].each do |initial, assignment, expected_type|
+      context "with a local assignment `#{assignment}`" do
+        it "rejects an unknown annotation" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[NoSuchAnnotation]; #{assignment}"
+          end
+          error.message.should eq("undefined constant NoSuchAnnotation")
+        end
+
+        it "rejects an ordinary type as an annotation" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[Int32]; #{assignment}"
+          end
+          error.message.should eq("Int32 is not an annotation, it's a struct")
+        end
+
+        it "preserves the next read's type with an omitted or locally defined tag" do
+          untagged = "#{initial}; #{assignment}; value"
+          tagged = <<-CRYSTAL
+            module Container
+              annotation Tag; end
+              @@count = 1
+
+              def self.read
+                #{initial}
+                @[Tag]
+                #{assignment}
+                @@count
+                value
+              end
+            end
+            Container.read
+            CRYSTAL
+
+          if expected_type == :int32
+            assert_type(untagged) { int32 }
+            assert_type(tagged) { int32 }
+          else
+            assert_type(untagged) { bool }
+            assert_type(tagged) { bool }
+          end
+        end
+      end
+    end
+
+    it "consumes both local tags before the postfix condition and the next statement" do
+      assert_type(<<-CRYSTAL) { int32 }
+        class Example
+          annotation Tag; end
+          @@enabled = true
+          @@count = 1
+
+          def self.read
+            value = 0
+            @[Tag]
+            @[Tag]
+            value = 1 if @@enabled
+            @@count
+            value
+          end
+        end
+        Example.read
+        CRYSTAL
+    end
+
+    it "reports the annotation before an invalid postfix condition" do
+      error = expect_raises(Crystal::TypeException) do
+        semantic "@[NoSuchAnnotation]; value = 1 if MissingCondition"
+      end
+      error.message.should eq("undefined constant NoSuchAnnotation")
+    end
+  end
 end
 
 describe Crystal::SemanticVisitor do
