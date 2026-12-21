@@ -113,10 +113,13 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
   getter? owned_virtual_files_before_release : Bool = false
   @heap_bytes_before_front_end : UInt64 = 0_u64
 
-  private def new_program(sources)
+  private def new_program(sources : Array(Crystal::Compiler::Source)) : Crystal::Program
+    # Program.new replaces the previous build's current virtual files. Take
+    # the baseline after that handoff and before parsing so collecting an
+    # earlier build cannot count toward this one's recovery.
+    program = super
     GC.collect
     @heap_bytes_before_front_end = heap_bytes_in_use
-    program = super
     @program_ref = WeakRef.new(program)
     program
   end
