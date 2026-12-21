@@ -1350,6 +1350,11 @@ describe Crystal::MainVisitor do
       {"value = false", "value ||= true", :bool},
       {"value = true", "value &&= false", :bool},
       {"value = 0", "value = 1 if true", :int32},
+      {"value = 0", "value = 1 unless false", :int32},
+      {"value = false", "value ||= true if true", :bool},
+      {"value = true", "value &&= false if true", :bool},
+      {"value = false", "value ||= true unless false", :bool},
+      {"value = true", "value &&= false unless false", :bool},
     ].each do |initial, assignment, expected_type|
       context "with a local assignment `#{assignment}`" do
         it "rejects an unknown annotation" do
@@ -1420,6 +1425,56 @@ describe Crystal::MainVisitor do
         semantic "@[NoSuchAnnotation]; value = 1 if MissingCondition"
       end
       error.message.should eq("undefined constant NoSuchAnnotation")
+    end
+
+    [
+      {"value = 0", "value = 1 unless", :int32},
+      {"value = false", "value ||= true if", :bool},
+      {"value = true", "value &&= false if", :bool},
+      {"value = false", "value ||= true unless", :bool},
+      {"value = true", "value &&= false unless", :bool},
+    ].each do |initial, assignment, expected_type|
+      context "before the condition in `#{assignment}`" do
+        it "reports the first invalid tag before the condition" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[NoSuchAnnotation]; @[Int32]; #{assignment} MissingCondition"
+          end
+          error.message.should eq("undefined constant NoSuchAnnotation")
+        end
+
+        it "consumes both lexical tags before either class variable is read" do
+          source = <<-CRYSTAL
+            class Example
+              annotation Tag; end
+              @@enabled = true
+              @@count = 1
+
+              def self.read
+                #{initial}
+                @[Tag]
+                @[Tag]
+                #{assignment} @@enabled
+                @@count
+                value
+              end
+            end
+            Example.read
+            CRYSTAL
+
+          if expected_type == :int32
+            assert_type(source) { int32 }
+          else
+            assert_type(source) { bool }
+          end
+        end
+      end
+    end
+
+    it "checks the condition first when a separate branch contains the assignment" do
+      error = expect_raises(Crystal::TypeException) do
+        semantic "@[NoSuchAnnotation]; if MissingCondition; value = 1; end"
+      end
+      error.message.should eq("undefined constant MissingCondition")
     end
   end
 
