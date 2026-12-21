@@ -121,16 +121,16 @@ module Crystal::InferReuse
       list_of_removed_ranges = [] of Range(Int32, Int32)
       list_of_old_spans.each_with_index do |span, index|
         next if old_matched.includes?(index)
-        check_not_annotated(span)
         list_of_removed_ranges << mark_whole_def(span, @list_of_old_lines, old_skipped, old_absorbable)
       end
       list_of_new_spans.each_with_index do |span, index|
         next if new_matched.includes?(index)
-        check_not_annotated(span)
         mark_whole_def(span, @list_of_new_lines, new_skipped, new_absorbable)
       end
 
       list_of_line_pairs = paired_outside_lines(old_skipped, new_skipped, old_absorbable, new_absorbable)
+      list_of_old_spans.each_with_index { |span, index| check_not_annotated(span) unless old_matched.includes?(index) }
+      list_of_new_spans.each_with_index { |span, index| check_not_annotated(span) unless new_matched.includes?(index) }
 
       edit_changes = [] of FileEdit::ChangedDef
       list_of_pairs.each do |(old_index, new_index)|
