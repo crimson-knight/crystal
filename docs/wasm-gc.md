@@ -92,3 +92,17 @@ The target is a proof of concept. The supported subset is defined by the tested 
 Logical negation treats only nil and false as falsey. For equal-width integer operands of the same signedness, `//` rounds down and `%` follows the divisor's sign. Both raise `DivisionByZeroError` on zero. Signed `MIN // -1` raises `ArgumentError`, and `MIN % -1` returns zero.
 
 The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. Negative indexes remain unsupported.
+
+## Reproduce the render counter
+
+Use the pinned proof fixture and host from commit `9f83e9c4ea29fe4f8a0815aaca4d81d65fab88d8` of `wasmgc/m1-proof`. The commands below expect that revision in `$proof`, a new output directory in `$out`, and the checked Node 25.2.1, Binaryen 126 and wasm-tools 1.264.0 on PATH.
+
+```sh
+fixture="$proof/spec/wasm_gc"
+bin/crystal build --target wasm32-gc --prelude wasm_gc/prelude -Dwasm_gc_bench --release \
+  "$fixture/bench/render.cr" -o "$out/release.wasm"
+node scripts/wasm-gc-prepare.mjs "$fixture" "$out/release.wasm" "$out/release-timed.wasm"
+node scripts/wasm-gc-allocations.mjs "$out/release-timed.wasm"
+```
+
+Omit `--release` for plain output. The adapter checks 2,200 records against the original module. The counter instruments a separate copy and compares every frame with an independent HTML checksum. Counts measure executed allocation instructions before engine optimization. Use only the timed copy for latency measurements.
