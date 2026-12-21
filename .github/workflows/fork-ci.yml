@@ -60,13 +60,11 @@ name: Fork CI
 # compares the slices' union with the whole list
 # (scripts/check_spec_shard_coverage.sh).
 #
-# macOS runs last, and only after Linux passes: every macOS job needs the
-# Linux jobs (linux, wasm32-simd, llvm15-simd), so a pull request that fails
-# on Linux spends no Apple hardware; its macOS jobs show as skipped and the
-# run is red from the Linux failure. Every macOS job (macos-build, macos and
-# macos-compiler) also runs on a pull request only when it changes a
-# macOS-specific path: the macos-decision job decides with
-# scripts/choose_macos_jobs.sh from NATIVE_BINDING_PATHS below and from the
+# macOS jobs wait for Linux to pass. If linux, wasm32-simd or llvm15-simd
+# fails, the macOS jobs are skipped and the run fails.
+# On pull requests, macos-build, macos and macos-compiler also require
+# a change to a macOS-specific path. The macos-decision job runs
+# scripts/choose_macos_jobs.sh to check NATIVE_BINDING_PATHS below and the
 # changed files' C library declarations and operating system branches. A pull
 # request that changes none shows its macOS jobs as skipped, and a skipped job
 # passes. spec-slice-coverage requires the macOS slices exactly when the
@@ -774,8 +772,8 @@ jobs:
 
   macos-build:
     name: "macOS arm64 (build)"
-    # Linux first: no Apple hardware for a change that fails on Linux. On a
-    # pull request, only when it changes a macOS-specific path (macos-decision).
+    # macOS jobs wait for Linux to pass. On a pull request, macos-decision
+    # also requires a change to a macOS-specific path.
     # With no status function in `if`, a failed or cancelled Linux job skips it.
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner]
     if: needs.macos-decision.outputs.decision == 'run'
@@ -946,7 +944,7 @@ jobs:
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
-    # Linux first, and only when macos-decision says run (see macos-build).
+    # macOS jobs wait for Linux to pass and for macos-decision to say run.
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
     if: needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.

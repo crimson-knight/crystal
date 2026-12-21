@@ -8,9 +8,9 @@
 #   GitHub's runner     a pull request from an outside fork, from a fork whose
 #                       name differs by one character or by case, from a
 #                       deleted head repository; a pull_request_target, a
-#                       schedule or an unknown event; the workflow running in
-#                       another repository, including names one character
-#                       longer, shorter or in another case than
+#                       schedule or an unknown event; an unset, empty or
+#                       different repository name, including names one
+#                       character longer, shorter or in another case than
 #                       crimson-knight/crystal; any event while
 #                       FORK_CI_LINUX_RUNNER is `hosted` (in any case, with
 #                       leading or trailing spaces) or any value other than
@@ -98,6 +98,26 @@ for event_name in push workflow_dispatch; do
 done
 expect_runner "${hosted}" "a pull request from a ${own} head, inside another repository" "someone/crystal" pull_request "${own}" ""
 
+work="$(mktemp -d "${TMPDIR:-/tmp}/choose-linux-runner-test.XXXXXX")"
+trap 'rm -rf "${work}"' EXIT
+
+# Exercise both forms even when the invoking shell exports REPOSITORY.
+expect_missing_repository() {
+  local state="$1" status=0
+  shift
+  case_count=$((case_count + 1))
+  ARCH=aarch64 EVENT_NAME=push HEAD_REPOSITORY="" RUNNER_SETTING="" \
+    env "$@" "${CHOOSE}" >"${work}/stdout" 2>/dev/null || status=$?
+  if [[ "${status}" == 0 ]] && printf '%s\n' "${hosted}" | cmp -s - "${work}/stdout"; then
+    echo "ok   a push with REPOSITORY ${state}: ${hosted}"
+  else
+    echo "FAIL a push with REPOSITORY ${state}: exit ${status}, printed '$(<"${work}/stdout")', expected ${hosted}"
+    failure_count=$((failure_count + 1))
+  fi
+}
+expect_missing_repository unset -u REPOSITORY
+expect_missing_repository empty REPOSITORY=""
+
 # x86_64 always runs on GitHub's runner, whatever the event or setting.
 ARCH=x86_64 expect_runner "${hosted_x86_64}" "x86_64: a push to ${own}" "${own}" push "" ""
 ARCH=x86_64 expect_runner "${hosted_x86_64}" "x86_64: a pull request from a branch of ${own}" "${own}" pull_request "${own}" ""
@@ -105,15 +125,18 @@ ARCH=x86_64 expect_runner "${hosted_x86_64}" "x86_64: a pull request from an out
 ARCH=x86_64 expect_runner "${hosted_x86_64}" "x86_64: FORK_CI_LINUX_RUNNER studio" "${own}" push "" "studio"
 ARCH=x86_64 expect_runner "${hosted_x86_64}" "x86_64: FORK_CI_LINUX_RUNNER hosted" "${own}" push "" "hosted"
 
-# An ARCH that is neither x86_64 nor aarch64 fails with status 64 and prints no runner.
+# Invalid architectures emit one error on stderr and no runner on stdout.
 for bad_arch in "" aarch6 aarch644 AARCH64 x86_6 x86_644 X86_64 arm64 amd64; do
   case_count=$((case_count + 1))
   bad_status=0
-  bad_output="$(ARCH="${bad_arch}" REPOSITORY="${own}" EVENT_NAME=push HEAD_REPOSITORY="" RUNNER_SETTING="" "${CHOOSE}" 2>/dev/null)" || bad_status=$?
-  if [[ "${bad_status}" == 64 && -z "${bad_output}" ]]; then
+  ARCH="${bad_arch}" REPOSITORY="${own}" EVENT_NAME=push HEAD_REPOSITORY="" RUNNER_SETTING="" \
+    "${CHOOSE}" >"${work}/stdout" 2>"${work}/stderr" || bad_status=$?
+  expected_error="::error::ARCH is '${bad_arch}', neither x86_64 nor aarch64"
+  if [[ "${bad_status}" == 64 && ! -s "${work}/stdout" ]] &&
+      printf '%s\n' "${expected_error}" | cmp -s - "${work}/stderr"; then
     echo "ok   ARCH '${bad_arch}' is refused"
   else
-    echo "FAIL ARCH '${bad_arch}' is refused: exit ${bad_status}, printed '${bad_output}'"
+    echo "FAIL ARCH '${bad_arch}': exit ${bad_status}, stdout '$(<"${work}/stdout")', stderr '$(<"${work}/stderr")', expected '${expected_error}'"
     failure_count=$((failure_count + 1))
   fi
 done
