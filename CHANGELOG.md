@@ -8,8 +8,9 @@
 
 - **BigInt modulo** now gives the floored remainder for negative primitive
   divisors in both builds (#99). For example, `BigInt.new(-5) % -3` and
-  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Remove any
-  workaround that adjusted the former result of `-1`.
+  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Crystal 1.22
+  returns `-1`; upstream master has the same fix (crystal-lang/crystal#18132).
+  Remove any workaround that adjusted the former result.
 
 - **Fork generation** uses `UInt32` in `Thread` and both pthread wrappers
   (#452). Update runtime overlays that copy these fields together. The
