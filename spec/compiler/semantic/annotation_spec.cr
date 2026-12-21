@@ -1035,6 +1035,79 @@ describe "Semantic: annotation" do
         CRYSTAL
     end
 
+    it "resolves annotations on lib types" do
+      assert_no_errors <<-CRYSTAL
+        annotation Tag; end
+        lib LibX
+          type Plain = Int32
+          @[Tag]
+          type Handle = Int32
+        end
+        CRYSTAL
+
+      assert_error "lib LibX; @[NoSuchAnnotation]; type Handle = Int32; end", "undefined constant NoSuchAnnotation"
+      assert_error "lib LibX; @[Int32]; type Handle = Int32; end", "Int32 is not an annotation, it's a struct"
+    end
+
+    it "resolves annotations on lib unions" do
+      assert_no_errors <<-CRYSTAL
+        annotation Tag; end
+        lib LibX
+          union Plain
+            i : Int32
+          end
+          @[Tag]
+          union Value
+            i : Int32
+          end
+        end
+        CRYSTAL
+
+      assert_error "lib LibX; @[NoSuchAnnotation]; union Value; i : Int32; end; end", "undefined constant NoSuchAnnotation"
+      assert_error "lib LibX; @[Int32]; union Value; i : Int32; end; end", "Int32 is not an annotation, it's a struct"
+    end
+
+    it "resolves annotations before assigning a local variable" do
+      assert_type(<<-CRYSTAL) { int32 }
+        annotation Tag; end
+        @[Tag]
+        value = 1
+        other = value
+        CRYSTAL
+
+      assert_error "@[NoSuchAnnotation]; value = 1", "undefined constant NoSuchAnnotation"
+      assert_error "@[Int32]; value = 1", "Int32 is not an annotation, it's a struct"
+    end
+
+    it "resolves annotations on a local type declaration" do
+      assert_type("annotation Tag; end; @[Tag]; value : Int32; value = 1") { int32 }
+      assert_error "@[NoSuchAnnotation]; value : Int32", "undefined constant NoSuchAnnotation"
+    end
+
+    it "resolves annotations on an uninitialized local" do
+      assert_type("annotation Tag; end; @[Tag]; value = uninitialized Int32; value = 1") { int32 }
+      assert_error "@[NoSuchAnnotation]; value = uninitialized Int32", "undefined constant NoSuchAnnotation"
+    end
+
+    it "checks every local annotation in the defining method's scope" do
+      assert_error <<-CRYSTAL, "undefined constant NoSuchAnnotation"
+        module Container
+          annotation Tag; end
+
+          def self.read
+            @[Tag]
+            @[NoSuchAnnotation]
+            value = 1
+            value
+          end
+        end
+
+        Container.read
+        CRYSTAL
+    end
+
+    assert_syntax_error "@[]; value = 1", "expecting token 'CONST', not ']'"
+
     it "errors if annotation doesn't point to an annotation type" do
       assert_error <<-CRYSTAL, "Int32 is not an annotation, it's a struct"
         @[Int32]
