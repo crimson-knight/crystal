@@ -35,6 +35,17 @@ extern "C" void throw_in_host(void *original) {
 #endif
 }
 
+// Give both searches a native root above the Crystal rescue. On Linux
+// AArch64, mark the link register undefined here as at process entry,
+// so unwinding stops before the startup frames of the test runner.
+extern "C" void search_from_host(void (*callback)(uint64_t)) {
+#if defined(__linux__) && defined(__aarch64__)
+  __asm__ volatile(".cfi_undefined 30");
+#endif
+  callback(1);
+  callback(UINT64_MAX);
+}
+
 // With no host handler, the search must return to this call.
 extern "C" bool search_without_handler(uint64_t exception_class) {
   _Unwind_Exception exception = {};

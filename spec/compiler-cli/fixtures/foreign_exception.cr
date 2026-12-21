@@ -1,6 +1,7 @@
 # crystal: strict
 lib LibHost
   fun catch_in_host(callback : Void* ->) : Bool
+  fun search_from_host(callback : UInt64 ->) : Void
 
   @[Raises]
   fun throw_in_host(original : Void*) : NoReturn
@@ -56,6 +57,5 @@ when "rescue"
   STDOUT.print LibHost.catch_in_host(->throw_from_rescue(Void*)) ? "host\n" : "lost\n"
   STDOUT.print LibHost.catch_in_host(->rescue_only(Void*)) ? "host\n" : "lost\n"
 when "search"
-  search_without_handler(1_u64)
-  search_without_handler(UInt64::MAX)
+  LibHost.search_from_host(->search_without_handler(UInt64))
 end
