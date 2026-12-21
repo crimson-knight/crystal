@@ -22,6 +22,12 @@ private LIFECYCLE_PROGRAM = <<-CRYSTAL
 
 private LIFECYCLE_OUTPUT = "30,70\n"
 
+# The least share of the heap the front end grew that a released build hands
+# back before object code generation. Measured on macOS arm64 for issue #462:
+# a released build handed back 98 to 100 percent, and a build whose AST was
+# still strongly held handed back 44 to 50 percent.
+private MINIMUM_RECLAIMED_PERCENT = 75_u8
+
 class FrontendMemoryLifecycleSpecTracker < Crystal::ProgressTracker
   getter collections_in_semantic_release = 0_u64
 
@@ -35,21 +41,108 @@ class FrontendMemoryLifecycleSpecTracker < Crystal::ProgressTracker
   end
 end
 
+# What `FrontendMemoryReclamationCompiler` saw when object code generation
+# was about to start, after the compiler released its front end and ran its
+# collections.
+#
+# The collector scans stacks, registers and the heap conservatively, and
+# every `Type`, `Def` and AST node of a build reaches its `Program` (types
+# keep `@program`, top-level defs and calls keep it as owner and scope). One
+# stale word anywhere that names any of those objects therefore keeps the
+# `Program` object itself reachable. Measured on issue #462: at 30adc19eb the
+# `Program` was still reachable after four collections in 37 of 40 fresh
+# processes on macOS arm64, held through a few hundred objects of about
+# 900,000, while the compiler field and the current virtual files were nil.
+# The stale words were addresses of fiber stacks that the runtime had
+# unmapped and the collector's heap had since grown into, exclusive stack
+# ends that are the first byte of a neighboring heap block, and plain stale
+# pointers in roots no build controls. Removing the first two in the runtime
+# still left the `Program` reachable in 3 of 16 processes.
+#
+# So "this `Program` object was collected" is not a state a build can
+# guarantee, and this record holds what it can: the collections ran, the
+# `Program` is either collected or left as an emptied shell that keeps none
+# of its tables, and the heap the front end grew was handed back.
+struct FrontEndReleaseObservation
+  getter collections : UInt64
+  getter? program_collected : Bool
+  getter? program_emptied : Bool
+  getter heap_bytes_before_front_end : UInt64
+  getter heap_bytes_at_release : UInt64
+  getter heap_bytes_after_collections : UInt64
+
+  def initialize(*, @collections : UInt64, @program_collected : Bool, @program_emptied : Bool,
+                 @heap_bytes_before_front_end : UInt64, @heap_bytes_at_release : UInt64,
+                 @heap_bytes_after_collections : UInt64)
+  end
+
+  # The share, in percent, of the heap the front end grew that the
+  # collections after the release took back.
+  def reclaimed_percent : UInt8
+    return 0_u8 if heap_bytes_at_release <= heap_bytes_before_front_end
+    return 0_u8 if heap_bytes_after_collections >= heap_bytes_at_release
+    grown = heap_bytes_at_release - heap_bytes_before_front_end
+    reclaimed = Math.min(heap_bytes_at_release - heap_bytes_after_collections, grown)
+    (reclaimed * 100_u64 // grown).to_u8
+  end
+end
+
 class FrontendMemoryReclamationCompiler < Crystal::Compiler
   getter program_ref : WeakRef(Crystal::Program)?
-  getter? program_collected_before_object_codegen = false
+  getter release_observation : FrontEndReleaseObservation?
+  @heap_bytes_before_front_end : UInt64 = 0_u64
 
   private def new_program(sources)
+    GC.collect
+    @heap_bytes_before_front_end = heap_bytes_in_use
     program = super
     @program_ref = WeakRef.new(program)
     program
   end
 
   private def return_free_memory_to_os : Nil
+    collections_before = Crystal::GCTuning.collection_number
+    heap_bytes_at_release = heap_bytes_in_use
     super
-    if ref = @program_ref
-      @program_collected_before_object_codegen = ref.value.nil?
-    end
+    heap_bytes_after_collections = heap_bytes_in_use
+    collections = Crystal::GCTuning.collection_number - collections_before
+    program_ref = @program_ref
+    return if program_ref.nil?
+
+    witness = program_ref.value
+    @release_observation = FrontEndReleaseObservation.new(
+      collections: collections,
+      program_collected: witness.nil?,
+      program_emptied: witness.nil? || FrontendMemoryReclamationCompiler.emptied?(witness),
+      heap_bytes_before_front_end: @heap_bytes_before_front_end,
+      heap_bytes_at_release: heap_bytes_at_release,
+      heap_bytes_after_collections: heap_bytes_after_collections,
+    )
+  end
+
+  # Whether *program* keeps none of the tables `Program#release_after_codegen`
+  # severs.
+  def self.emptied?(program : Crystal::Program) : Bool
+    program.types?.nil? && program.file_modules.empty? && program.unions.empty? &&
+      program.symbols.empty? && program.virtual_files.empty?
+  end
+
+  # The bytes of the collector's heap that are not on its free lists.
+  private def heap_bytes_in_use : UInt64
+    stats = GC.stats
+    stats.heap_size - stats.free_bytes
+  end
+end
+
+# A compiler that keeps a strong reference to the parsed AST across the
+# release, the mistake `FrontEndReleaseObservation` exists to catch.
+class AstRetainingCompiler < FrontendMemoryReclamationCompiler
+  @retained_node : Crystal::ASTNode?
+
+  private def parse(program, sources : Array)
+    node = super
+    @retained_node = node
+    node
   end
 end
 
@@ -181,7 +274,13 @@ describe "Compiler front-end memory lifecycle" do
           build_compiler.program?.should be_nil
           Crystal::VirtualFile.current_program_files.should be_nil
           {% unless flag?(:gc_none) || flag?(:wasm32) %}
-            build_compiler.program_collected_before_object_codegen?.should be_true
+            observation = build_compiler.release_observation
+            if observation.nil?
+              fail "the compiler never reached the release before object code generation"
+            end
+            observation.collections.should be >= 4_u64
+            observation.program_emptied?.should be_true
+            observation.reclaimed_percent.should be >= MINIMUM_RECLAIMED_PERCENT
           {% end %}
 
           # Also verify constrained partition workers (workers < parts) with early plan disposal.
@@ -205,10 +304,46 @@ describe "Compiler front-end memory lifecycle" do
           File.write(program_path, LIFECYCLE_PROGRAM)
           source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
 
-          compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 2, incremental: true)
+          compiler = FrontendMemoryReclamationCompiler.new
+          configure_release_compiler(compiler, release_units: 2, incremental: true)
           exe = lifecycle_executable_path(directory, "inc")
           compiler.build(source, exe)
-          compiler.program?.should_not be_nil
+          program = compiler.program?
+          if program.nil?
+            fail "an incremental build released its Program"
+          end
+          witness_ref = compiler.program_ref
+          if witness_ref.nil?
+            fail "the compiler never created a Program"
+          end
+          witness_ref.value.should be(program)
+          FrontendMemoryReclamationCompiler.emptied?(program).should be_false
+          Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
+        end
+      end
+    {% end %}
+
+    {% if (flag?(:darwin) || (flag?(:linux) && !flag?(:android))) && !flag?(:gc_none) %}
+      it "observes a build that still holds its AST as not reclaimed" do
+        with_tempfile("frontend_memory_retained_ast") do |directory|
+          Dir.mkdir_p(directory)
+          program_path = File.join(directory, "program.cr")
+          File.write(program_path, LIFECYCLE_PROGRAM)
+          source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
+
+          compiler = AstRetainingCompiler.new
+          configure_release_compiler(compiler, release_units: 4, straight_through: true)
+          exe = lifecycle_executable_path(directory, "retained")
+          compiler.build(source, exe)
+          compiler.program?.should be_nil
+
+          observation = compiler.release_observation
+          if observation.nil?
+            fail "the compiler never reached the release before object code generation"
+          end
+          observation.collections.should be >= 4_u64
+          observation.program_collected?.should be_false
+          observation.reclaimed_percent.should be < MINIMUM_RECLAIMED_PERCENT
           Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
         end
       end
