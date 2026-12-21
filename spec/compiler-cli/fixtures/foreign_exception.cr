@@ -1,12 +1,13 @@
 # crystal: strict
 lib LibHost
   fun catch_in_host(callback : Void* ->) : Bool
+  fun matches_native_search(exception_class : UInt64, callback : Void* -> UInt32) : Bool
 
   @[Raises]
   fun throw_in_host(original : Void*) : NoReturn
 
   @[Raises]
-  fun search_without_handler(exception_class : UInt64) : LibUnwind::ReasonCode
+  fun search_without_handler(header : Void*) : UInt32
 end
 
 private def nested_handlers(original : Void*) : Nil
@@ -40,34 +41,24 @@ rescue
   STDOUT.print "bare rescue "
 end
 
-private def protected_search(exception_class : UInt64) : LibUnwind::ReasonCode
-  LibHost.search_without_handler(exception_class)
+private def protected_search(header : Void*) : UInt32
+  LibHost.search_without_handler(header)
 rescue
   STDOUT.print "bare rescue "
-  LibUnwind::ReasonCode::HANDLER_FOUND
+  0_u32
 ensure
   STDOUT.print "ensure "
 end
 
 private def search_without_handler(exception_class : UInt64) : Nil
   STDOUT.print exception_class, " "
-  result = protected_search(exception_class)
-  return if result == LibUnwind::ReasonCode::HANDLER_FOUND
+  return unless LibHost.matches_native_search(exception_class, ->protected_search(Void*))
 
   # Foreign search must return before touching either a Crystal payload
   # or the frame's exception table.
   reason = __crystal_personality(1, LibUnwind::Action::SEARCH_PHASE, exception_class,
     Pointer(LibUnwind::Exception).null, Pointer(Void).null)
-  STDOUT.print reason, " "
-
-  # Linux AArch64's unwinder can return a different terminal code. Use
-  # the same native call outside any local rescue as the control there.
-  expected = if {{ flag?(:linux) && flag?(:aarch64) }}
-               LibHost.search_without_handler(exception_class)
-             else
-               LibUnwind::ReasonCode::END_OF_STACK
-             end
-  STDOUT.print result == expected ? "matched\n" : "got #{result}, expected #{expected}\n"
+  STDOUT.print reason, " matched\n"
 end
 
 case ARGV.first
