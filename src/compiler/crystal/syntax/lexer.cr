@@ -36,7 +36,7 @@ module Crystal
     # Where `@[` opens an annotation in the code of the current macro literal
     # token: *offset* counts bytes from the token's start, and the line and
     # column are the ones a `Location` takes.
-    record MacroAnnotationStart, offset : Int32, line_number : Int32, column_number : Int32
+    record MacroAnnotationStart, offset : UInt32, line_number : Int32, column_number : Int32
 
     # Every `@[` the current macro literal token holds as code. This lexer
     # alone knows which characters of macro text are code: a `@[` inside a
@@ -1963,7 +1963,7 @@ module Crystal
           end
         else
           if char == '@' && !delimiter_state && peek_next_char == '['
-            @list_of_macro_annotation_starts << MacroAnnotationStart.new(current_pos - start, @line_number, @column_number)
+            @list_of_macro_annotation_starts << MacroAnnotationStart.new((current_pos - start).to_u32, @line_number, @column_number)
           end
 
           if delimiter_state

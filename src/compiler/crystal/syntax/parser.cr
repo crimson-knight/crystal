@@ -3598,7 +3598,9 @@ module Crystal
       list_of_heads << head
     end
 
-    private def parse_macro_body_pieces(start_location, macro_state)
+    # Reads the body and its closing location. A control tag that returns
+    # parsing to an enclosing macro block leaves the location unset.
+    private def parse_macro_body_pieces(start_location : Location, macro_state : Token::MacroState) : Tuple(ASTNode, Location?)
       skip_whitespace = check_macro_skip_whitespace
       slash_is_regex!
 

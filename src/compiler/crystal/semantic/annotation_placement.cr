@@ -151,9 +151,14 @@ module Crystal
       false
     end
 
+    # Walks ordinary calls as written. A macro receives syntax as data.
+    # Check its own text here and let the main pass check any argument
+    # or default that the macro pastes into the expansion.
     def visit(node : Call) : Bool
-      check_macro_call(node) if @names_of_macros.includes?(node.name)
-      true
+      return true unless node.has_any_args? || node.block || @names_of_macros.includes?(node.name)
+      a_macro = macro_called_by(node) || return true
+      check_macro_call(node, a_macro)
+      false
     end
 
     def visit(node : ASTNode) : Bool
@@ -163,9 +168,8 @@ module Crystal
     # Refuses a call to a macro whose text writes `@[Bounds]`, or an
     # annotation whose name a macro expression builds: the call puts that
     # text inside this body.
-    private def check_macro_call(node : Call) : Nil
-      a_macro = macro_called_by(node)
-      return unless a_macro && @list_of_macros.any?(&.same?(a_macro))
+    private def check_macro_call(node : Call, a_macro : Macro) : Nil
+      return unless @list_of_macros.any?(&.same?(a_macro))
 
       HeadFinder.new.heads_of(a_macro).each do |head|
         path = head.path

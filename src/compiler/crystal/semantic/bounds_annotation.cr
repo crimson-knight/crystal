@@ -262,12 +262,18 @@ module Crystal
     def check_default(node : ASTNode, scope : Type) : Nil
       return if marker? || node.is_a?(NilLiteral)
 
+      # Keep the written node for diagnostics, even through a constant chain.
+      default = if length? || @value_type.bool_type?
+                  default_literal?(node, scope) || return
+                else
+                  node
+                end
       if list_of_values = @list_of_values
-        value = default_scalar(node, scope)
+        value = default_scalar(default, scope)
         return if value.nil? || list_of_values.includes?(value)
         node.raise "default #{node} for '#{@field}' is not one of #{@rule_text}"
       elsif length?
-        size = default_length(node) || return
+        size = default_length(default) || return
         return if within_range?(size.to_i128)
         node.raise "default #{node} for '#{@field}' has #{size} #{length_unit}, outside #{@rule_text}"
       else
@@ -285,7 +291,24 @@ module Crystal
       minimum <= value <= maximum
     end
 
-    # The length of a default written as a string or array literal.
+    # Follows a nonnumeric default through each constant's own namespace.
+    # A cycle or a value computed at run time yields no literal. Numeric
+    # defaults use `ConstantValue#number_of?` for declared widths and casts.
+    private def default_literal?(node : ASTNode, scope : Type) : StringLiteral | BoolLiteral | ArrayLiteral | Nil
+      literal = node.single_expression
+      if literal.is_a?(Path)
+        visited_constants = Set(Const).new
+        while literal.is_a?(Path)
+          constant = scope.lookup_path(literal)
+          return unless constant.is_a?(Const) && visited_constants.add?(constant)
+          literal = constant.value.single_expression
+          scope = constant.namespace
+        end
+      end
+      literal.as?(StringLiteral | BoolLiteral | ArrayLiteral)
+    end
+
+    # Counts characters or items in the literal a default resolves to.
     private def default_length(node : ASTNode) : UInt32?
       if node.is_a?(StringLiteral) && @value_type == @value_type.program.string
         node.value.size.to_u32

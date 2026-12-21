@@ -101,8 +101,10 @@ end
 # yours. Inside a method, a fun, a constant's value or a `typeof` it is an
 # error wherever the text writes it, called or not: in the body, in the text
 # of a macro block there, expanded or not, and in the text of a macro the
-# body calls by name. A string or a comment that mentions `@[Bounds(` is
-# text. An annotation in that macro text whose name a macro expression
+# body calls by name. Macro arguments and macro parameter defaults are
+# data until the macro pastes them into code. The compiler checks that
+# code where the macro expands. A string or a comment that mentions
+# `@[Bounds(` is text. An annotation in macro text whose name an expression
 # builds is an error; write the name out. What only expansion produces (the
 # output of a `{{ }}` expression, of a macro call written inside macro text,
 # or of a macro another macro calls) is refused where the compiler expands
@@ -191,9 +193,11 @@ end
 #
 # A parameter's default must satisfy its bound. A default written as a
 # literal, a constant or arithmetic on them is checked when the program
-# compiles (`def scaled(x : Int32 = 0)` under `x: 1..10` is an error); a
-# default computed only when the program runs is checked by the generated
-# spec's call that omits the parameter.
+# compiles. For example, `TITLE = "abc"` gives a default of three characters
+# in `def heading(title : String = TITLE)`, outside `title: 1..2`. A named
+# default must also belong to any allowed list, even when the constant
+# names another constant. The generated spec checks a run-time default
+# by calling the method with the parameter omitted.
 #
 # `crystal tool bounds-specs` generates executable examples, which expect
 # that class (or a subclass) with that exact message at each refused value

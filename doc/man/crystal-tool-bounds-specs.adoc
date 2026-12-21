@@ -65,7 +65,11 @@ a `{% begin %}`, `{% if %}` or `{% for %}` block, and the text of a macro the
 body calls by name. Macro text is read as the compiler reads code: the
 annotation may be spelled with spaces, line breaks, continued lines and
 comments around `::`, and a string or a comment that only mentions
-`@[Bounds(` is text and compiles. Two limits apply there:
+`@[Bounds(` is text and compiles. A macro can discard an argument or leave
+a parameter default unused, even inside a method. The compiler checks these
+inputs as code only where the macro pastes them into its expansion.
+
+Two limits apply there:
 
 * An annotation in that macro text, the body's own or that of a macro it
   calls by name, whose name a macro expression builds
@@ -119,8 +123,12 @@ String, Array and Bytes counts span zero through 2,147,483,647.
 A parameter's default must satisfy its bound. A default written as a
 literal, a constant or arithmetic on them is checked when the program
 compiles: `@[Bounds(x: 1..10)]` on `def scaled(x : Int32 = 0)` is the error
-"default 0 for 'x' is outside 1..10". A default the program computes only
-when it runs is checked by the generated example that omits the parameter.
+"default 0 for 'x' is outside 1..10". The compiler follows chains of
+constants and names the written default in the error. For example,
+`TITLE = "abc"` exceeds `title: 1..2` by one character, and `MODE = "blue"`
+falls outside `mode: ["red", "gold"]`. Build, docs and this tool check these
+defaults even on unused methods. The generated example that omits the
+parameter checks a default the program computes only when it runs.
 
 A float limit, written as a literal or as a named constant of any declared
 type, is accepted when its value (the number a literal's text writes, or the
