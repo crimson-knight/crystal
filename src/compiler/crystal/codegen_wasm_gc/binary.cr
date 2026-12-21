@@ -1,14 +1,7 @@
 # crystal: strict
 
 module Crystal::WasmGC
-  # Heap indices are signed LEB33 immediates, including indices above 63.
-  record HeapRef, index : UInt32, nullable : Bool = true do
-    def emit_into(binary : Binary) : Nil
-      binary.byte(nullable ? 0x63_u8 : 0x64_u8)
-      binary.signed64(index.to_i64)
-    end
-  end
-
+  record HeapRef, index : UInt32, nullable : Bool = true
   alias Storage = UInt8 | HeapRef
 end
 
@@ -24,6 +17,12 @@ class Crystal::WasmGC::Binary
   # Appends a sequence of opcodes or immediate bytes.
   def raw(payload : Bytes) : Nil
     @stream.write(payload)
+  end
+
+  # Encodes a reference with a signed LEB33 heap index, including indices above 63.
+  def heap_type(reference : HeapRef) : Nil
+    byte(reference.nullable ? 0x63_u8 : 0x64_u8)
+    signed64(reference.index.to_i64)
   end
 
   # Writes a single immediate byte.

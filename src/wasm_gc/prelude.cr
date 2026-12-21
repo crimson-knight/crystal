@@ -137,7 +137,6 @@ class ::String
   def wasm_bytes : Buffer(UInt8)
   end
 
-  # :nodoc:
   # Takes ownership of an initialized prefix of a packed byte array.
   def self.from_buffer(bytes : Buffer(UInt8), size : UInt32 = bytes.size) : String
     raise IndexError.new("Invalid buffer prefix") if size > bytes.size

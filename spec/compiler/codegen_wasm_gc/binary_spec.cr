@@ -396,3 +396,30 @@ describe Crystal::WasmGC::Binary do
     binary.bytes.should eq(Bytes[0x41, 255, 255, 255, 255, 7])
   end
 end
+
+describe Crystal::WasmGC::Binary do
+  describe "#heap_type" do
+    it "distinguishes the same concrete heap type with and without null" do
+      binary = Crystal::WasmGC::Binary.new
+      binary.heap_type(Crystal::WasmGC::HeapRef.new(0_u32))
+      binary.bytes.should eq(Bytes[0x63, 0])
+      binary.heap_type(Crystal::WasmGC::HeapRef.new(0_u32, false))
+      binary.bytes.should eq(Bytes[0x63, 0, 0x64, 0])
+    end
+
+    context "at the boundary" do
+      it "emits the largest legal heap index" do
+        binary = Crystal::WasmGC::Binary.new
+        binary.heap_type(Crystal::WasmGC::HeapRef.new(UInt32::MAX))
+        binary.bytes.should eq(Bytes[0x63, 255, 255, 255, 255, 15])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an out-of-range index before emitting bytes" do
+        expect_raises(ArgumentError, /UInt32/) { check_binary_call("heap_type(Crystal::WasmGC::HeapRef.new(4294967296_u64))") }
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("heap_type") }
+      end
+    end
+  end
+end

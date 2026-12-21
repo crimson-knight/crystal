@@ -59,7 +59,7 @@ module Crystal::WasmGC
       self
     end
 
-    # Emits a nonnullable cast with a signed heap type index.
+    # Emits a reference cast with a signed heap type index.
     def cast(index : UInt32, nullable : Bool = false) : self
       gc(nullable ? 0x17_u32 : 0x16_u32)
       @run.signed64(index.to_i64)
@@ -92,7 +92,7 @@ module Crystal::WasmGC
     def open(opcode : UInt8, result : Storage = 0x40_u8, label : Symbol = :nested) : Instructions
       op(opcode)
       if result.is_a?(HeapRef)
-        result.emit_into(@run)
+        @run.heap_type(result)
       else
         op(result)
       end

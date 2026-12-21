@@ -293,7 +293,7 @@ class Crystal::WasmGC::ModuleBuilder
   end
 
   private def value(entry : Binary, value_type : Storage) : Nil
-    return value_type.emit_into(entry) if value_type.is_a?(HeapRef)
+    return entry.heap_type(value_type) if value_type.is_a?(HeapRef)
     case value_type
     when 0x64
       raise ArgumentError.new("WasmGC host reference requires byte array at index zero") unless @has_byte_array

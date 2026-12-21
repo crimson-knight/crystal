@@ -167,8 +167,10 @@ describe "WasmGC language basics" do
       end
     end
   end
+end
 
-  describe "array literals" do
+describe "Crystal::LiteralExpander" do
+  describe "#expand" do
     it "constructs nested, reference and typed empty literals with independent storage" do
       source = <<-'CRYSTAL'
         empty = [] of Int32
@@ -188,23 +190,33 @@ describe "WasmGC language basics" do
       run_managed_source(source).should eq("0\n42\na\nb\n2\n3\n5\n4\n")
     end
 
-    it "evaluates each element once from left to right before the first growth" do
-      source = <<-'CRYSTAL'
-        def trace(index : Int32) : Int32
-          puts index
-          index * 2
-        end
-        values = [trace(1), trace(2) + 1, trace(3)]
-        puts values.size
-        puts values[0]
-        puts values[1]
-        puts values[2]
-        values << 7
-        puts values[2]
-        puts values[3]
-        puts "end" unless values[4]?
-        CRYSTAL
-      run_managed_source(source).should eq("1\n2\n3\n3\n2\n5\n6\n6\n7\nend\n")
+    context "at the boundary" do
+      it "evaluates each element once from left to right before the first growth" do
+        source = <<-'CRYSTAL'
+          def trace(index : Int32) : Int32
+            puts index
+            index * 2
+          end
+          values = [trace(1), trace(2) + 1, trace(3)]
+          puts values.size
+          puts values[0]
+          puts values[1]
+          puts values[2]
+          values << 7
+          puts values[2]
+          puts values[3]
+          puts "end" unless values[4]?
+          CRYSTAL
+        run_managed_source(source).should eq("1\n2\n3\n3\n2\n5\n6\n6\n7\nend\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an untyped empty literal and a mismatched element" do
+        run_managed_source("puts ![1]").should eq("false\n")
+        expect_raises(Exception, /empty array|empty arrays|array type|use .* of/) { run_managed_source("[]") }
+        expect_raises(Exception, /Int32/) { run_managed_source(%(["x"] of Int32)) }
+      end
     end
   end
 end
@@ -226,12 +238,6 @@ describe "WasmGC iteration boundaries" do
       end
       CRYSTAL
     run_managed_source(source).should eq("nested\n2\n")
-  end
-
-  it "rejects an untyped empty literal and a mismatched element" do
-    run_managed_source("puts ![1]").should eq("false\n")
-    expect_raises(Exception, /empty array|empty arrays|array type|use .* of/) { run_managed_source("[]") }
-    expect_raises(Exception, /Int32/) { run_managed_source(%(["x"] of Int32)) }
   end
 
   it "retains a literal's last value when refusing an invalid index or signed divisor" do
