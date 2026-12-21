@@ -59,6 +59,30 @@ describe Crystal::CrystalLLVMBuilder do
     end
 
     context "just past the boundary of a terminated block" do
+      it "keeps the caller closed when reentering the main module ends its block" do
+        result = semantic("nil")
+        visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+        builder = visitor.builder
+        entry = builder.insert_block
+        target = visitor.new_block("target")
+        builder.end.should be_false
+
+        branch = visitor.in_main do
+          instruction = builder.br(target)
+          builder.end.should be_true
+          builder.position_at_end(target)
+          builder.end.should be_false
+          instruction
+        end
+
+        builder.insert_block.should eq(entry)
+        builder.end.should be_true
+        builder.ret.should eq(builder.llvm_nil)
+        entry.instructions.to_a.should eq([branch])
+        builder.position_at_end(target)
+        visitor.finish
+      end
+
       it "refuses a return after revisiting unreachable (#116)" do
         builder, mod, function = new_position_fixture
         entry = function.basic_blocks.append("entry")
