@@ -29,6 +29,12 @@ describe "Crystal::CodeGenVisitor" do
       end
     end
 
+    context "when the host throws from else after a successful body" do
+      it "runs only the active ensures before the host catches the original exception" do
+        foreign_exception_trace("else").should eq("body else ensure host\nbody else inner outer host\nbody else host\n")
+      end
+    end
+
     context "just past the boundary of Crystal's exception class" do
       it "refuses class one through UInt64::MAX when the host handler is missing" do
         trace = foreign_exception_trace("search")

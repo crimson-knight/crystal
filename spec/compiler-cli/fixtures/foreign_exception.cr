@@ -41,6 +41,41 @@ rescue
   STDOUT.print "bare rescue "
 end
 
+private def throw_from_else(original : Void*) : Nil
+  STDOUT.print "body "
+rescue
+  STDOUT.print "rescue "
+else
+  STDOUT.print "else "
+  LibHost.throw_in_host(original)
+ensure
+  STDOUT.print "ensure "
+end
+
+private def throw_from_nested_else(original : Void*) : Nil
+  begin
+    STDOUT.print "body "
+  rescue
+    STDOUT.print "rescue "
+  else
+    STDOUT.print "else "
+    LibHost.throw_in_host(original)
+  ensure
+    STDOUT.print "inner "
+  end
+ensure
+  STDOUT.print "outer "
+end
+
+private def throw_from_else_without_ensure(original : Void*) : Nil
+  STDOUT.print "body "
+rescue
+  STDOUT.print "rescue "
+else
+  STDOUT.print "else "
+  LibHost.throw_in_host(original)
+end
+
 private def protected_search(header : Void*) : UInt32
   LibHost.search_without_handler(header)
 rescue
@@ -67,6 +102,10 @@ when "nested"
 when "rescue"
   STDOUT.print LibHost.catch_in_host(->throw_from_rescue(Void*)) ? "host\n" : "lost\n"
   STDOUT.print LibHost.catch_in_host(->rescue_only(Void*)) ? "host\n" : "lost\n"
+when "else"
+  STDOUT.print LibHost.catch_in_host(->throw_from_else(Void*)) ? "host\n" : "lost\n"
+  STDOUT.print LibHost.catch_in_host(->throw_from_nested_else(Void*)) ? "host\n" : "lost\n"
+  STDOUT.print LibHost.catch_in_host(->throw_from_else_without_ensure(Void*)) ? "host\n" : "lost\n"
 when "search"
   search_without_handler(1_u64)
   search_without_handler(UInt64::MAX)
