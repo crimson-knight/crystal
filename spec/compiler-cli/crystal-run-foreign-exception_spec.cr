@@ -33,7 +33,7 @@ describe "Crystal::CodeGenVisitor" do
       it "refuses class one through UInt64::MAX when the host handler is missing" do
         trace = foreign_exception_trace("search")
         trace.should_not contain("rescue")
-        trace.should eq("1 end ensure\n18446744073709551615 end ensure\n")
+        trace.should eq("1 ensure CONTINUE_UNWIND matched\n18446744073709551615 ensure CONTINUE_UNWIND matched\n")
       end
     end
   end
