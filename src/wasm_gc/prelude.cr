@@ -98,16 +98,24 @@ class Buffer(T)
   def []=(index : UInt32, value : T) : T
   end
 
+  # Copies a prefix, rejecting either overrun before changing any element.
+  def copy_from(source : Buffer(T), offset : UInt32, count : UInt32) : Nil
+    raise IndexError.new("Invalid buffer prefix") if count > source.size
+    raise IndexError.new("Invalid buffer prefix") if offset > size
+    raise IndexError.new("Invalid buffer prefix") if count > size - offset
+    copy_unchecked(source, offset, count)
+  end
+
+  @[Primitive(:wasm_gc_buffer_copy)]
+  protected def copy_unchecked(source : Buffer(T), offset : UInt32, count : UInt32) : Nil
+  end
+
   # Copies the initialized prefix before publishing a replacement buffer.
   def resized(capacity : UInt32, count : UInt32) : Buffer(T)
     raise IndexError.new("Invalid buffer prefix") if count > size
     raise IndexError.new("Invalid buffer prefix") if count > capacity
     replacement = Buffer(T).new(capacity)
-    position = 0_u32
-    while position < count
-      replacement[position] = self[position]
-      position += 1_u32
-    end
+    replacement.copy_unchecked(self, 0_u32, count)
     replacement
   end
 end
@@ -122,9 +130,14 @@ class ::String
   end
 
   # :nodoc:
-  # Takes ownership of an exact-length packed byte array.
+  # Takes ownership of an initialized prefix of a packed byte array.
+  def self.from_buffer(bytes : Buffer(UInt8), size : UInt32 = bytes.size) : String
+    raise IndexError.new("Invalid buffer prefix") if size > bytes.size
+    from_prefix(bytes, size)
+  end
+
   @[Primitive(:wasm_gc_string_new)]
-  def self.from_buffer(bytes : Buffer(UInt8)) : String
+  private def self.from_prefix(bytes : Buffer(UInt8), size : UInt32) : String
   end
 end
 

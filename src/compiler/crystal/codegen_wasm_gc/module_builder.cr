@@ -20,6 +20,7 @@ class Crystal::WasmGC::ModuleBuilder
   @list_of_segments = [] of Binary
   @list_of_names = [] of String
   @has_byte_array = false
+  @start : UInt32?
 
   # Declares a GC array with mutable elements. Index zero is reserved for
   # the host byte array whenever a function uses the host reference type.
@@ -137,6 +138,12 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
+  # Registers the literal initializer, executed once per instance.
+  def start=(index : UInt32) : Nil
+    check_function(index)
+    @start = index
+  end
+
   # Adds a global initialized by a constant expression, excluding its final end.
   def add_global(value_type : Storage, initializer : Binary, mutable : Bool = true) : UInt32
     raise ArgumentError.new("Missing WasmGC global initializer") if initializer.bytes.empty?
@@ -203,6 +210,9 @@ class Crystal::WasmGC::ModuleBuilder
           exports.unsigned(index)
         end
       end
+    end
+    if start = @start
+      output.section(8) { |section| section.unsigned(start) }
     end
     unless @list_of_declarations.empty?
       output.section(9) do |elements|

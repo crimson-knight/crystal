@@ -13,6 +13,8 @@ module Crystal::WasmGC
     private BYTE_REF = 0x64_u8
 
     @builder = ModuleBuilder.new
+    @literals = {} of String => UInt32
+    @initialize_literals = Instructions.new
     @functions = {} of UInt64 => UInt32
     @plan : TypePlanner
     @frame : Frame
@@ -52,6 +54,11 @@ module Crystal::WasmGC
       write_string(2)
       code.i(1).op(0x10).u(@exit)
       code.emit_into(entry)
+      unless @literals.empty?
+        initializer = Binary.new
+        @initialize_literals.emit_into(initializer)
+        @builder.start = @builder.add_function("initialize_literals", signature, [] of UInt8, initializer)
+      end
       @builder.encode
     end
 
@@ -362,7 +369,7 @@ module Crystal::WasmGC
         when "proc_call"
           call_proc(target.owner, receiver, arguments)
         when "wasm_gc_buffer_new", "wasm_gc_buffer_get", "wasm_gc_buffer_set",
-             "wasm_gc_buffer_size", "wasm_gc_string_bytes", "wasm_gc_string_new"
+             "wasm_gc_buffer_size", "wasm_gc_buffer_copy", "wasm_gc_string_bytes", "wasm_gc_string_new", "wasm_gc_string_size"
           buffer_operation(node, target, primitive.name, receiver, arguments)
         when "convert", "unchecked_convert"
           convert(target.owner, node.type, receiver, primitive.name == "convert")
@@ -444,20 +451,35 @@ module Crystal::WasmGC
       index
     end
 
+    # array.init_data needs a function body. Allocate each immutable global
+    # in its constant expression and populate the bytes in the start function.
     private def string(text : String) : Nil
-      code.i(0).i(text.bytesize).gc(9).u(BYTES).u(@builder.add_data(text.to_slice))
-      construct(@program.string)
+      global = @literals[text] ||= begin
+        index = @plan.index(@program.string)
+        initializer = Binary.new
+        Instructions.new.i(text.bytesize).gc(7).u(BYTES).i(text.bytesize).gc(0).u(index).emit_into(initializer)
+        slot = @builder.add_global(HeapRef.new(index, false), initializer, mutable: false)
+        unless text.empty?
+          data = @builder.add_data(text.to_slice)
+          @initialize_literals.op(0x23).u(slot).gc(2).u(index).u(0).i(0).i(0).i(text.bytesize).gc(18).u(BYTES).u(data)
+        end
+        slot
+      end
+      code.op(0x23).u(global)
     end
 
     private def write_string(fd : Int32) : Nil
-      field(@program.string, "@bytes")
-      bytes = @frame.reserve
+      text = @frame.reserve(@plan.storage(@program.string))
+      bytes = @frame.reserve(HeapRef.new(BYTES))
       size = @frame.reserve(I32)
-      code.store(bytes).load(bytes).cast(BYTES).gc(15).store(size)
-      code.i(fd).load(bytes).cast(BYTES).i(0).load(size).op(0x10).u(@write)
+      code.store(text).load(text)
+      field(@program.string, "@bytesize")
+      code.store(size).load(text)
+      field(@program.string, "@bytes")
+      code.store(bytes).i(fd).load(bytes).op(0xd4).i(0).load(size).op(0x10).u(@write)
       code.load(size).op(0x45)
       enter(4, I32)
-      code.i(1).op(5).load(bytes).cast(BYTES).load(size).i(1).op(0x6b).gc(13).u(BYTES).i(10).op(0x47)
+      code.i(1).op(5).load(bytes).load(size).i(1).op(0x6b).gc(13).u(BYTES).i(10).op(0x47)
       leave
       enter(4)
       write_byte(fd, 10)

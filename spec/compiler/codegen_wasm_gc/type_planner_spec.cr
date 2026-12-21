@@ -2,11 +2,12 @@ require "./spec_helper"
 require "../../../src/compiler/crystal/codegen_wasm_gc/wat_printer"
 
 # Check the recursion group and field indices from the actual typed program.
-private def managed_layout(source : String) : String
+private def managed_layout(source : String, release : Bool = false) : String
   with_tempfile("layout.cr", "layout.wasm") do |input, output|
     File.write(input, source)
     diagnostics = IO::Memory.new
     flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
+    flags << "--release" if release
     status = Process.run("bin/crystal", flags, error: diagnostics)
     unless status.success?
       File.exists?(output).should be_false
@@ -272,5 +273,50 @@ describe "WasmGC concrete storage" do
       end
       CRYSTAL
     run_managed_source(source).should eq("9223372036854775807\n18446744073709551615\nhigh\nlow\nproduct\nminimum\n")
+  end
+end
+
+describe "WasmGC bulk storage" do
+  it "initializes one shared literal and copies each append with array.copy" do
+    source = <<-'CRYSTAL'
+      builder = String::Builder.new
+      builder << "tag"
+      builder << "tag"
+      puts builder.to_s
+      CRYSTAL
+    wat = managed_layout(source)
+    wat.should contain("array.copy")
+    wat.should contain("global.get")
+    wat.should_not contain("array.new_data")
+    run_managed_source(source).should eq("tagtag\n")
+  end
+end
+
+describe "WasmGC release checks" do
+  it "keeps overflow exception allocation inside the failing arm" do
+    source = <<-'CRYSTAL'
+      number = 0_u16
+      while number < 5_u16
+        number += 1_u16
+      end
+      puts number
+      CRYSTAL
+    wat = managed_layout(source, release: true)
+    wat.should_not match(/\(br_if [^\n]+\s+\(struct\.new /)
+    run_managed_source(source, release: true).should eq("5\n")
+  end
+end
+
+describe "WasmGC unsigned widening" do
+  it "elides a redundant overflow test only when both original widths fit the product" do
+    source = <<-'CRYSTAL'
+      def product(left : UInt16, right : UInt16) : UInt32
+        left.to_u32 * right.to_u32
+      end
+      puts product(65535_u16, 65535_u16)
+      CRYSTAL
+    managed_layout(source).should contain("i32.mul")
+    run_managed_source(source).should eq("4294836225\n")
+    run_managed_source("puts 65536_u32 * 65536_u32", exit_code: 1_u8, error_text: "Arithmetic overflow\n").should eq("")
   end
 end

@@ -20,7 +20,9 @@ class Crystal::WasmGC::Backend
     binary = Lowering.new(program).lower(node)
     validate(binary)
     if program.has_flag?("release")
-      binary = transform(binary, ["--closed-world", "-O3", "-o", "-"])
+      # Binaryen 126 converts if/throw into br_if with an eagerly evaluated
+      # exception object. Keep those allocations on the cold path.
+      binary = transform(binary, ["--closed-world", "-O3", "--skip-pass=remove-unused-brs", "-o", "-"])
       validate(binary)
     end
     File.write(output_filename, binary)

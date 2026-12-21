@@ -31,7 +31,23 @@ class Crystal::WasmGC::Lowering
       end
     elsif type.is_a?(IntegerType)
       if operation == "+" || operation == "-" || operation == "*"
-        if type.bytes == 8
+        if operation == "*" && type == @program.uint32 && narrow_unsigned?(node.obj) && narrow_unsigned?(node.args.first)
+          # Even 65535 squared fits in UInt32. Only trust a primitive
+          # widening conversion, since user-defined to_u32 may return more.
+          code.load(receiver).load(argument).op(0x6c)
+        elsif type.unsigned? && type.bytes <= 4 && type == target.args.first.type && operation == "+"
+          # Narrow sums fit in i32. A full-width unsigned sum overflows
+          # precisely when the result is smaller than either operand.
+          result = @frame.reserve(I32)
+          code.load(receiver).load(argument).op(0x6a).op(0x22).u(result)
+          if type.bytes == 4
+            code.load(receiver).op(0x49)
+          else
+            code.i(type.range.last.to_i32).op(0x4b)
+          end
+          overflow
+          code.load(result)
+        elsif type.bytes == 8
           checked_wide(operation, type.signed?, receiver, argument)
         else
           extend_integer(receiver, type)
@@ -49,6 +65,15 @@ class Crystal::WasmGC::Lowering
     else
       node.raise "wasm32-gc unsupported #{type} operator #{operation}"
     end
+  end
+
+  private def narrow_unsigned?(node : ASTNode?) : Bool
+    return false unless node.is_a?(Call) && node.type == @program.uint32
+    targets = node.target_defs
+    return false unless targets && targets.size == 1
+    target = targets.first
+    body = target.body
+    (target.owner == @program.uint16 || target.owner == @program.uint8) && body.is_a?(Primitive) && body.name == "convert"
   end
 
   private def comparison(node : Call, base : UInt8, integer : Bool, signed : Bool) : Nil

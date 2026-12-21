@@ -2,8 +2,8 @@
 
 class ::String
   # Returns the number of UTF-8 bytes in this string.
+  @[Primitive(:wasm_gc_string_size)]
   def bytesize : UInt32
-    wasm_bytes.size
   end
 
   # Reads one unsigned byte, raising for an out-of-bounds index.
@@ -38,27 +38,39 @@ class ::String
     true
   end
 
-  # Accumulates UTF-8 bytes in a growing managed array.
+  # Appends only beyond the live prefix, so previous snapshots remain valid.
   class Builder
-    @list_of_bytes : Array(UInt8)
+    @buffer : Buffer(UInt8)
+    @size : UInt32
 
-    def initialize
-      @list_of_bytes = Array(UInt8).new
+    def initialize(capacity : UInt32 = 64_u32)
+      @buffer = Buffer(UInt8).new(capacity)
+      @size = 0_u32
     end
 
-    # Appends the bytes of *text* in order.
+    # Reserves the entire append before publishing a new size.
     def <<(text : String) : self
-      index = 0_u32
-      while index < text.bytesize
-        @list_of_bytes << text.byte_at(index)
-        index += 1_u32
+      required = @size + text.bytesize
+      capacity = @buffer.size
+      if required > capacity
+        capacity = 1_u32 if capacity == 0_u32
+        while capacity < required
+          capacity *= 2_u32
+        end
+        @buffer = @buffer.resized(capacity, @size)
       end
+      @buffer.copy_from(text.wasm_bytes, @size, text.bytesize)
+      @size = required
       self
     end
 
-    # Returns a string independent of future appends.
+    # Trims only when more than half of a large buffer would go unused.
     def to_s : String
-      String.from_buffer(@list_of_bytes.to_buffer)
+      bytes = @buffer
+      if bytes.size > 256_u32 && bytes.size - @size > @size
+        bytes = bytes.resized(@size, @size)
+      end
+      String.from_buffer(bytes, @size)
     end
   end
 end

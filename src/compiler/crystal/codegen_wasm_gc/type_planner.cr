@@ -58,6 +58,7 @@ module Crystal::WasmGC
       case concrete
       when @program.string
         return 0_u32 if key == "@bytes"
+        return 1_u32 if key == "@bytesize"
       when PrimitiveType
         return 0_u32 if key == "@value"
       when ProcInstanceType
@@ -91,7 +92,7 @@ module Crystal::WasmGC
     private def fields(type : Type) : Array(Storage)
       case type
       when @program.string
-        [HeapRef.new(0_u32, false)] of Storage
+        [HeapRef.new(0_u32, false), I32] of Storage
       when PrimitiveType
         [storage(type, packed: true)] of Storage
       when ProcInstanceType

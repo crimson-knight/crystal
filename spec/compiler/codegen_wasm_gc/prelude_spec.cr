@@ -289,3 +289,99 @@ describe "WasmGC prelude" do
     end
   end
 end
+
+describe "WasmGC live prefixes" do
+  describe "#copy_from" do
+    it "copies a prefix into the last available slot and preserves neighbors on refusal" do
+      run_managed_source(<<-'CRYSTAL').should eq("9\n9\n255\n9\n255\n")
+        source = Buffer(UInt8).new(1_u32)
+        source[0_u32] = 255_u8
+        dest = Buffer(UInt8).new(2_u32)
+        dest[0_u32] = 9_u8
+        dest.copy_from(source, 2_u32, 0_u32)
+        puts dest[0_u32]
+        dest.copy_from(source, 1_u32, 1_u32)
+        puts dest[0_u32]
+        puts dest[1_u32]
+        begin
+          dest.copy_from(source, 2_u32, 1_u32)
+        rescue IndexError
+          puts dest[0_u32]
+          puts dest[1_u32]
+        end
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "allows empty buffers at zero" do
+        run_managed_source("b = Buffer(UInt8).new(0_u32)\nb.copy_from(b, 0_u32, 0_u32)\nputs b.size").should eq("0\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects source overrun, wrapped offsets and a missing count" do
+        prefix = "b = Buffer(UInt8).new(1_u32)\n"
+        {"0_u32, 2_u32", "4294967295_u32, 0_u32"}.each do |range|
+          run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n").should eq("")
+        end
+        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("#{prefix}b.copy_from(b, 0_u32)") }
+      end
+    end
+  end
+
+  describe "#to_s" do
+    it "keeps a snapshot stable through the 64th and 65th bytes and a large append" do
+      source = <<-CRYSTAL
+        b = String::Builder.new
+        puts b.to_s.wasm_bytes.size
+        b << "#{"a" * 63}"
+        saved = b.to_s
+        puts saved.bytesize
+        b << "X"
+        puts b.to_s.wasm_bytes.size
+        puts b.to_s.byte_at(63_u32)
+        b << "Y"
+        puts b.to_s.wasm_bytes.size
+        puts b.to_s.byte_at(63_u32)
+        puts b.to_s.byte_at(64_u32)
+        puts saved.bytesize
+        puts "end" unless saved.byte_at?(63_u32)
+        b << "#{"b" * 4096}"
+        puts b.to_s.bytesize
+        puts b.to_s.byte_at(64_u32)
+        puts b.to_s.byte_at(4160_u32)
+        CRYSTAL
+      run_managed_source(source).should eq("64\n63\n64\n88\n128\n88\n89\n63\nend\n4161\n89\n98\n")
+    end
+
+    context "at the boundary" do
+      it "grows from zero and one and trims only past both strict thresholds" do
+        source = <<-CRYSTAL
+          a = String::Builder.new(0_u32)
+          puts a.to_s.wasm_bytes.size
+          a << "a"
+          puts a.to_s.wasm_bytes.size
+          a << "b"
+          puts a.to_s
+          puts a.to_s.wasm_bytes.size
+          puts String::Builder.new(256_u32).to_s.wasm_bytes.size
+          puts String::Builder.new(257_u32).to_s.wasm_bytes.size
+          b = String::Builder.new(512_u32)
+          b << "#{"b" * 255}"
+          puts b.to_s.wasm_bytes.size
+          b << "b"
+          puts b.to_s.wasm_bytes.size
+          b << "b"
+          puts b.to_s.wasm_bytes.size
+          CRYSTAL
+        run_managed_source(source).should eq("0\n1\nab\n2\n256\n0\n255\n512\n512\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a logical size one past the backing array" do
+        run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n").should eq("")
+      end
+    end
+  end
+end

@@ -6,11 +6,18 @@ class Crystal::WasmGC::Lowering
     when "wasm_gc_string_bytes"
       code.load(receiver)
       field(@program.string, "@bytes")
+    when "wasm_gc_string_size"
+      code.load(receiver)
+      field(@program.string, "@bytesize")
     when "wasm_gc_string_new"
-      code.load(arguments.first).op(0xd4)
+      code.load(arguments.first).op(0xd4).load(arguments.last)
       construct(@program.string)
     when "wasm_gc_buffer_new"
       code.load(arguments.first).gc(7).u(@plan.index(node.type))
+    when "wasm_gc_buffer_copy"
+      index = @plan.index(target.owner)
+      code.load(receiver).load(arguments[1]).load(arguments.first).i(0).load(arguments.last)
+      code.gc(17).u(index).u(index).null
     when "wasm_gc_buffer_size"
       code.load(receiver).gc(15)
     when "wasm_gc_buffer_get", "wasm_gc_buffer_set"
