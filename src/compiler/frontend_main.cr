@@ -15,7 +15,15 @@
 # Usage:
 #
 #   crystal-frontend [--target TRIPLE] [--prelude NAME] [--error-format text|json]
-#                    [--no-color] [--stats] main.cr
+#                    [--no-color] [--stats] [--memory-limit BYTES]
+#                    [--collector-off | --collector-off-below BYTES] main.cr
+#
+# A browser host that starts a fresh instance for every check passes
+# `--collector-off`: the check makes no collection until the collector's heap
+# reaches `GCTuning::COLLECTOR_OFF_CEILING_BYTES` (1 GiB), then collects with
+# the wasm32 free space divisor (1) and finishes (see
+# `GCTuning.turn_off_collector_until`). `--collector-off-below BYTES` names
+# another ceiling, below `--memory-limit` when both are given.
 
 {% raise "frontend_main.cr must be built with -Dwithout_llvm" unless flag?(:without_llvm) %}
 
@@ -118,6 +126,7 @@ module Crystal
     end
 
     def self.run(args = ARGV) : Nil
+      GCTuning.configure_from_env
       target = nil
       prelude = "prelude"
       error_format = "text"
@@ -126,7 +135,8 @@ module Crystal
       defines = [] of String
       filenames = [] of String
       profile_path = nil
-      memory_limit = nil
+      memory_limit_text = nil
+      collector_off_ceiling_text = nil
       record_profile_path = nil
 
       parser = OptionParser.new do |opts|
@@ -138,7 +148,11 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
-        opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit = bytes.to_u64 }
+        opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit_text = bytes }
+        opts.on("--collector-off", "No collection until the GC heap reaches #{GCTuning::COLLECTOR_OFF_CEILING_BYTES} bytes, then collect (one check per process)") do
+          collector_off_ceiling_text = GCTuning::COLLECTOR_OFF_CEILING_BYTES.to_s
+        end
+        opts.on("--collector-off-below BYTES", "As --collector-off, with another ceiling (below --memory-limit)") { |bytes| collector_off_ceiling_text = bytes }
         opts.on("--stats", "Print elapsed time of each phase") { stats = true }
         opts.on("--version", "Show version") do
           puts Config.description
@@ -166,7 +180,19 @@ module Crystal
       end
       source_code = File.read(filename)
 
-      memory_limit.try { |bytes| FrontendMemoryLimit.apply(bytes) }
+      begin
+        memory_limit = nil
+        if limit_text = memory_limit_text
+          memory_limit = FrontendMemoryLimit.bytes(limit_text)
+          FrontendMemoryLimit.apply(memory_limit)
+        end
+        if ceiling_text = collector_off_ceiling_text
+          GCTuning.turn_off_collector_until(GCTuning.collector_off_ceiling_bytes(ceiling_text, memory_limit))
+        end
+      rescue ex : Crystal::Error
+        STDERR.puts "Error: #{ex.message}"
+        exit 1
+      end
 
       profile = profile_path.try { |path| FrontendTargetProfile.load(path) }
       target ||= profile.try(&.target)
