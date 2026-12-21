@@ -1220,6 +1220,11 @@ module Crystal
     end
 
     def visit(node : Def)
+      # The annotations above a def belong to it (the top-level pass has
+      # applied them); they must not reach the first instance variable
+      # assigned in its body.
+      read_annotations
+
       # If this method was redefined and this new method doesn't
       # call `previous_def`, this method will never be called,
       # so we ignore it
@@ -1265,6 +1270,7 @@ module Crystal
     end
 
     def visit(node : FunDef)
+      read_annotations
       if body = node.body
         @outside_def = false
         @args = node.args

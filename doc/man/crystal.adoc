@@ -93,6 +93,8 @@ Show version.
 
 === Tools
 
+*crystal-tool-bounds-specs(1)*:: Generate boundary specs and OpenAPI schemas
+
 *crystal-tool-context*:: Show context for given location
 
 *crystal-tool-dependencies(1)*:: Show tree of required source files

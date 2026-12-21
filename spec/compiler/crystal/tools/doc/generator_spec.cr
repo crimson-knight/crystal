@@ -177,6 +177,23 @@ describe Doc::Generator do
   end
 
   describe "#formatted_doc" do
+    it "renders checked bounds without prose and escapes allowed values" do
+      program = semantic(<<-CRYSTAL, wants_doc: true).program
+        @[Bounds(mode: ["<b>", "x"], returns: 1...4)]
+        def read(mode : String?) : Int32
+          1
+        end
+        CRYSTAL
+      generator = Doc::Generator.new(program, ["."])
+      method = Doc::Method.new(generator, generator.program_type, program.list_of_bounded_methods.first, false)
+      html = method.formatted_doc || fail "expected bounds"
+      html.should contain("<strong>Bounds</strong>")
+      html.should contain("&lt;b&gt;")
+      html.should contain("or nil")
+      html.should contain("<code>returns</code> 1..3 (non-nil)")
+      method.to_json.should contain(%("bounds":))
+    end
+
     ANNOTATION_COLORS.each do |ann, color|
       describe "with a #{ann} annotation, and no docs" do
         it "should generate just the #{ann} tag" do

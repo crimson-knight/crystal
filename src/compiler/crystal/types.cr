@@ -2843,6 +2843,8 @@ module Crystal
 
   # An alias type.
   class AliasType < NamedType
+    # The aliased type as the declaration writes it.
+    getter value : ASTNode
     getter? value_processed = false
     property! aliased_type : Type
     getter? simple

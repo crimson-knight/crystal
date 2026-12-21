@@ -160,6 +160,9 @@ module Crystal::InferReuse
       node = program.normalize(@node)
       visitor = TopLevelVisitor.new(program)
       node.accept visitor
+      # The new types' method bodies get the check a fresh build gives every
+      # body once its top-level pass ends.
+      visitor.check_annotations_inside_bodies
       program.define_new_methods(visitor.new_expansions)
       TypeDeclarationProcessor.new(program).process(node, finished_hooks: false)
       unless program.has_flag?("no_restrictions_augmenter")
