@@ -58,5 +58,7 @@ For example, `BigInt.new(-5) % -3` is `-2`, the same remainder as
 `BigInt.new(-5).divmod(-3)` returns.
 
 In base 62, `BigInt.new` and `BigInt#to_s` use Crystal's digit order
-(`0-9a-zA-Z`). The internal engine's parser and its differential oracle
-use GMP's order (`0-9A-Za-z`).
+(`0-9a-zA-Z`), so a printed number reads back as itself. Upstream Crystal's
+`BigInt.new(s, 62)` reads GMP's order (`0-9A-Za-z`) instead; swap the case of
+the ASCII letters to move such a string between the two. The internal
+engine's parser and its differential oracle use GMP's order.

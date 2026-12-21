@@ -84,7 +84,8 @@ crystal-build - Compile a Crystal program
   Pass additional flags to the application linker, such as a native object
   file or a library search path. Macro programs, including the ECR helper,
   link separately with host defaults. Declare any libraries a macro program
-  needs in its own source with `@[Link]`.
+  needs in its own source with `@[Link]`. *CRYSTAL_LIBRARY_PATH* and *CC*
+  apply to both the application and macro programs.
 *--mcpu* _CPU_::
   Specify the CPU to generate code for. This passes a `-mcpu` flag to LLVM.
   Without it, code is generated for the target's portable baseline, so the

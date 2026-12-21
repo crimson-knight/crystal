@@ -151,8 +151,9 @@ describe "Crystal::BigNum self-checks" do
   end
 
   describe "radix conversion" do
-    # Base 62 is the one asymmetric case, kept from `BigInt`: `to_s` writes
-    # 0-9a-zA-Z and `parse` reads GMP's 0-9A-Za-z, so the letters swap case.
+    # Base 62 is the engine's one asymmetric case: `to_s` writes 0-9a-zA-Z and
+    # `parse` reads GMP's 0-9A-Za-z, so the letters swap case. `BigInt.new`
+    # swaps them before it calls the engine, so public strings round-trip.
     it "reads back what to_s writes, in every base to_s takes and both cases" do
       random = Random::PCG32.new(4)
       [0, 1, 2, 3, 5, 9, 17, 33].each do |count|
