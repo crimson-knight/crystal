@@ -2,6 +2,10 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **UUID URNs** must use hyphens at all four separators (#455). Replace
+  other separators before parsing. `UUID.parse?` returns `nil` for a bad
+  separator and `UUID.new` reports its position in the full URN.
+
 - **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
   place and reads them through a pointer, so the `-O3` startup
   `:const_init` no longer copies 2,560-byte `StaticArray` values; the
