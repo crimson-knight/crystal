@@ -2342,15 +2342,27 @@ module Crystal
       false
     end
 
+    # Lowering preserves the statement start on each wrapper and the write.
+    # Stop at a different start so a separate branch can't claim the tags.
+    private def local_assignment_at?(node : ASTNode, start : Location) : Bool
+      return false unless node.location == start
+
+      case node
+      when Assign
+        node.target.is_a?(Var)
+      when And, Or
+        # A postfix condition can wrap &&= or ||= before literal expansion.
+        local_assignment_at?(node.right, start)
+      when If
+        local_assignment_at?(node.then, start) || local_assignment_at?(node.else, start)
+      else
+        false
+      end
+    end
+
     def visit(node : If)
-      # A postfix assignment and a lowered &&= or ||= share their starting
-      # location with the write. A separate assignment inside a branch starts
-      # later. Consume the local's tags before the condition can read them.
-      if @annotations && (location = node.location)
-        assignment = node.or? ? node.else : node.then
-        if assignment.is_a?(Assign) && assignment.target.is_a?(Var) && assignment.location == location
-          read_annotations(resolve_names: true)
-        end
+      if @annotations && (start = node.location)
+        read_annotations(resolve_names: true) if local_assignment_at?(node, start)
       end
 
       request_type_filters do
