@@ -380,6 +380,7 @@ describe "WasmGC live prefixes" do
 
     context "just past the boundary" do
       it "rejects a logical size one past the backing array" do
+        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("String::Builder.new.to_s(0_u32)") }
         run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n").should eq("")
       end
     end

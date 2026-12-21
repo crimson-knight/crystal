@@ -320,3 +320,57 @@ describe "WasmGC unsigned widening" do
     run_managed_source("puts 65536_u32 * 65536_u32", exit_code: 1_u8, error_text: "Arithmetic overflow\n").should eq("")
   end
 end
+
+describe "WasmGC representation boundaries" do
+  describe "#storage" do
+    it "leaves primitive parameters unboxed and boxes just a mixed return" do
+      source = <<-'CRYSTAL'
+        def mixed(value : UInt64, choose : Bool) : UInt64 | String
+          choose ? value : "empty"
+        end
+        if (result = mixed(18446744073709551615_u64, true)).is_a?(UInt64)
+          puts result
+        end
+        CRYSTAL
+      managed_layout(source).should contain("(field i64)")
+      run_managed_source(source).should eq("18446744073709551615\n")
+    end
+
+    context "at the boundary" do
+      it "keeps booleans in i32 and Float64 in f64" do
+        source = "def f(test : Bool) : Float64\ntest ? 1.0 : 0.0\nend\nputs f(false)"
+        managed_layout(source).should contain("(result f64)")
+        run_managed_source(source).should eq("0.0\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses unsupported 128-bit literals" do
+        run_managed_source("puts 9223372036854775807_i64").should eq("9223372036854775807\n")
+        expect_raises(ArgumentError, /unsupported number/) { managed_layout("v = 1_i128") }
+      end
+    end
+  end
+
+  describe "#load_opcode" do
+    it "zero extends full-width unsigned packed values" do
+      source = "values = [65535_u16]\nputs values[0]"
+      managed_layout(source).should contain("array.get_u")
+      run_managed_source(source).should eq("65535\n")
+    end
+
+    context "at the boundary" do
+      it "sign extends the lowest packed byte" do
+        run_managed_source("puts [-128_i8][0]").should eq("-128\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses values below and above the packed range" do
+        run_managed_source("puts [-128_i8][0]\nputs [65535_u16][0]").should eq("-128\n65535\n")
+        expect_raises(ArgumentError, /doesn't fit|out of range|Invalid/) { managed_layout("puts [-129_i8][0]") }
+        expect_raises(ArgumentError, /doesn't fit|out of range|Invalid/) { managed_layout("puts [65536_u16][0]") }
+      end
+    end
+  end
+end

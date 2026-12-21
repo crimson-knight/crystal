@@ -77,7 +77,7 @@ module Crystal::WasmGC
       concrete.struct? && !concrete.abstract? && !concrete.is_a?(PrimitiveType) && !concrete.proc? && !buffer_element(concrete)
     end
 
-    def buffer_element(type : Type) : Type?
+    private def buffer_element(type : Type) : Type?
       return unless type.is_a?(GenericClassInstanceType)
       return unless type.generic_type == @program.types["Buffer"]?
       type.type_vars["T"].type

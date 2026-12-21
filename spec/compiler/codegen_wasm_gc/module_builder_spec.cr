@@ -360,3 +360,71 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
   end
 end
+
+describe Crystal::WasmGC::ModuleBuilder do
+  describe "#mark_mutable" do
+    it "propagates a child store back to the declaring field only" do
+      builder = Crystal::WasmGC::ModuleBuilder.new
+      parent = builder.add_struct(nil, [0x7f_u8], mutable: false)
+      child = builder.add_struct(parent, [0x7f_u8, 0x7e_u8], mutable: false)
+      before = builder.encode
+      before[-2, 2].should eq(Bytes[0x7e, 0])
+      builder.mark_mutable(child, 0_u32)
+      after = builder.encode
+      after[-4, 4].should eq(Bytes[0x7f, 1, 0x7e, 0])
+      after.should_not eq(before)
+      builder.mark_mutable(parent, 0_u32)
+      builder.encode.should eq(after)
+    end
+
+    context "at the boundary" do
+      it "changes the last declared field" do
+        builder = Crystal::WasmGC::ModuleBuilder.new
+        slot = builder.reserve_type
+        builder.add_struct(nil, [0x7f_u8], mutable: false, slot: slot)
+        builder.encode.last.should eq(0)
+        builder.mark_mutable(slot, 0_u32)
+        builder.encode.last.should eq(1)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a missing type and out-of-range position without changing the layout" do
+        builder = Crystal::WasmGC::ModuleBuilder.new
+        slot = builder.add_struct(nil, [0x7f_u8], mutable: false)
+        before = builder.encode
+        expect_raises(KeyError) { builder.mark_mutable(1_u32, 0_u32) }
+        expect_raises(IndexError) { builder.mark_mutable(slot, 1_u32) }
+        builder.encode.should eq(before)
+      end
+    end
+  end
+
+  describe "#start=" do
+    it "inserts a start section only after registering the initializer" do
+      builder = Crystal::WasmGC::ModuleBuilder.new
+      index = empty_wasm_function(builder)
+      Crystal::WasmGC::WatPrinter.print(builder.encode).should_not contain("(start ")
+      builder.start = index
+      Crystal::WasmGC::WatPrinter.print(builder.encode).should contain("(start ")
+    end
+
+    context "at the boundary" do
+      it "accepts the last registered function" do
+        builder = Crystal::WasmGC::ModuleBuilder.new
+        empty_wasm_function(builder)
+        builder.start = empty_wasm_function(builder)
+        Crystal::WasmGC::WatPrinter.print(builder.encode).should contain("(start ")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a missing function before emitting the section" do
+        builder = Crystal::WasmGC::ModuleBuilder.new
+        expect_raises(ArgumentError, /Unknown WasmGC function/) { builder.start = 0_u32 }
+        empty_wasm_function(builder)
+        expect_raises(ArgumentError, /Unknown WasmGC function/) { builder.start = 1_u32 }
+      end
+    end
+  end
+end

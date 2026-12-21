@@ -292,3 +292,48 @@ describe "Crystal::WasmGC::Frame" do
     end
   end
 end
+
+describe Crystal::WasmGC::Instructions do
+  describe "#single" do
+    it "preserves negative zero in little-endian order" do
+      encoded_instructions(Crystal::WasmGC::Instructions.new.single(-0.0_f32)).should eq(Bytes[0x43, 0, 0, 0, 128])
+    end
+
+    context "at the boundary" do
+      it "represents the largest finite value and the next encoding, infinity" do
+        sequence = Crystal::WasmGC::Instructions.new.single(Float32::MAX).single(Float32::INFINITY)
+        encoded_instructions(sequence).should eq(Bytes[0x43, 255, 255, 127, 127, 0x43, 0, 0, 128, 127])
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a missing or wider argument" do
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_instruction_call("single") }
+        expect_raises(ArgumentError, /Float32/) { check_instruction_call("single(Float64::MAX)") }
+      end
+    end
+  end
+
+  describe "#open" do
+    it "encodes nullable heap types across the signed LEB boundary" do
+      root = Crystal::WasmGC::Instructions.new
+      root.open(2, Crystal::WasmGC::HeapRef.new(63_u32, false)).close
+      root.open(2, Crystal::WasmGC::HeapRef.new(64_u32)).close
+      encoded_instructions(root).should eq(Bytes[2, 0x64, 63, 11, 2, 0x63, 192, 0, 11])
+    end
+
+    context "at the boundary" do
+      it "preserves the entire unsigned heap index in signed LEB33" do
+        root = Crystal::WasmGC::Instructions.new
+        root.open(2, Crystal::WasmGC::HeapRef.new(UInt32::MAX)).close
+        encoded_instructions(root).should eq(Bytes[2, 0x63, 255, 255, 255, 255, 15, 11])
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an index outside UInt32" do
+        expect_raises(ArgumentError, /UInt32/) { check_instruction_call("open(2, Crystal::WasmGC::HeapRef.new(4294967296_u64))") }
+      end
+    end
+  end
+end
