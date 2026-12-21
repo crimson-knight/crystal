@@ -2343,6 +2343,16 @@ module Crystal
     end
 
     def visit(node : If)
+      # A postfix assignment and a lowered &&= or ||= share their starting
+      # location with the write. A separate assignment inside a branch starts
+      # later. Consume the local's tags before the condition can read them.
+      if @annotations && (location = node.location)
+        assignment = node.or? ? node.else : node.then
+        if assignment.is_a?(Assign) && assignment.target.is_a?(Var) && assignment.location == location
+          read_annotations(resolve_names: true)
+        end
+      end
+
       request_type_filters do
         node.cond.accept self
       end
