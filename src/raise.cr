@@ -224,14 +224,26 @@ end
   fun {{ mingw ? "__crystal_personality_imp".id : "__crystal_personality".id }}(
     version : Int32, actions : LibUnwind::Action, exception_class : UInt64, exception_object : LibUnwind::Exception*, context : Void*,
   ) : LibUnwind::ReasonCode
+    # Only raise_without_backtrace's class zero carries a Crystal payload.
+    foreign = exception_class != 0_u64
+    if foreign && !actions.includes?(LibUnwind::Action::CLEANUP_PHASE)
+      return LibUnwind::ReasonCode::CONTINUE_UNWIND
+    end
+
     start = LibUnwind.get_region_start(context)
     ip = LibUnwind.get_ip(context)
     lsd = LibUnwind.get_language_specific_data(context)
+    return LibUnwind::ReasonCode::CONTINUE_UNWIND if lsd.null?
 
+    # The table walker uses HANDLER_FRAME to install a landing pad.
+    # For foreign cleanups the actual handler is farther up the stack.
+    table_actions = foreign ? LibUnwind::Action::HANDLER_FRAME : actions
     leb = LEBReader.new(lsd)
-    reason = traverse_eh_table(leb, start, ip, actions) do |unwind_ip|
+    reason = traverse_eh_table(leb, start, ip, table_actions) do |unwind_ip|
       LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_0, exception_object.address)
-      LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_1, exception_object.value.exception_type_id)
+      # Selector zero tells the landing pad to run only the ensure path.
+      selector = foreign ? LibC::SizeT.zero : LibC::SizeT.new(exception_object.value.exception_type_id)
+      LibUnwind.set_gr(context, LibUnwind::EH_REGISTER_1, selector)
       LibUnwind.set_ip(context, unwind_ip)
     end
     return reason if reason
@@ -263,6 +275,10 @@ end
   # :nodoc:
   @[Raises]
   fun __crystal_raise(unwind_ex : LibUnwind::Exception*) : NoReturn
+    {% unless flag?(:arm) %}
+      # A foreign cleanup continues the host's phase two with its original header.
+      LibUnwind.resume(unwind_ex) if unwind_ex.value.exception_class != 0
+    {% end %}
     ret = LibUnwind.raise_exception(unwind_ex)
     Crystal::System.print_error "Failed to raise an exception: %s\n", ret.to_s
     Exception::CallStack.print_backtrace
@@ -312,7 +328,7 @@ end
   # :nodoc:
   def raise_without_backtrace(exception : Exception) : NoReturn
     unwind_ex = Pointer(LibUnwind::Exception).malloc
-    unwind_ex.value.exception_class = LibC::SizeT.zero
+    unwind_ex.value.exception_class = 0
     unwind_ex.value.exception_cleanup = LibC::SizeT.zero
     unwind_ex.value.exception_object = exception.as(Void*)
     unwind_ex.value.exception_type_id = exception.crystal_type_id

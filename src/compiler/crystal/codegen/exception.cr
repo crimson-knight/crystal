@@ -114,6 +114,7 @@ class Crystal::CodeGenVisitor
       position_at_end rescue_block
 
       old_catch_pad = @catch_pad
+      foreign_cleanup = nil
 
       if use_funclet_eh
         # Both MSVC and WASM use funclet-based EH (catchswitch/catchpad)
@@ -159,6 +160,12 @@ class Crystal::CodeGenVisitor
         lp = builder.landing_pad lp_ret_type, main_fun(personality_name).func, [] of LLVM::Value
         unwind_ex_obj = extract_value lp, 0
         exception_type_id = extract_value lp, 1
+
+        # Crystal type IDs start at one. Selector zero carries only an
+        # unwind header, so branch before reading the Crystal payload.
+        foreign_cleanup, crystal_rescue = new_blocks "foreign_cleanup", "crystal_rescue"
+        cond equal?(exception_type_id, int32(0)), foreign_cleanup, crystal_rescue
+        position_at_end crystal_rescue
 
         get_exception_fun = main_fun(GET_EXCEPTION_NAME)
         get_exception_arg_type = get_exception_fun.type.params_types.first # Void* or LibUnwind::Exception*
@@ -240,6 +247,10 @@ class Crystal::CodeGenVisitor
 
       # Codegen the ensure block. We are currently inside the last `next_rescue_block`,
       # and none of the `rescue` blocks have matched.
+      if foreign_cleanup
+        br foreign_cleanup
+        position_at_end foreign_cleanup
+      end
 
       # We are generating the ensure block, so returns should no longer go via the ensure block,
       # or it would execute twice (and segfault).
