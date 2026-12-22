@@ -549,9 +549,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
-  def process_annotations(annotations, &)
+  def process_annotations(annotations, lookup_scope : Type = current_type, &)
     annotations.try &.each do |ann|
-      annotation_type = lookup_annotation(ann)
+      annotation_type = lookup_annotation(ann, lookup_scope)
       validate_annotation(annotation_type, ann)
       yield annotation_type, ann
     end
@@ -578,6 +578,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       ann.raise "#{ann.path} is not an annotation, it's a #{type.type_desc}"
     end
 
+    ann.resolved = true
     type
   end
 
@@ -598,9 +599,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     annotations.try(&.first?).try &.doc
   end
 
-  def check_class_var_annotations
+  def check_class_var_annotations(lookup_scope : Type = current_type) : Bool
     thread_local = false
-    process_annotations(@annotations) do |annotation_type, ann|
+    process_annotations(@annotations, lookup_scope) do |annotation_type, ann|
       if annotation_type == @program.thread_local_annotation
         thread_local = true
       else

@@ -1499,14 +1499,24 @@ describe Crystal::MainVisitor do
       "a, b = 1, 2 if @@enabled",
       "*_, a = @@count, 2",
       "value = 1 rescue 2 if @@enabled",
-      "value = (@@count = 2)",
+      "sink(@@count)",
+      "sink(value: @@count)",
+      "sink(sink(@@count))",
+      "@@count + 1",
+      "@@count",
+      "@@enabled && sink(1)",
+      "@@enabled ? 1 : 2",
     ].each do |statement|
       it "keeps a tag off the class variable inside `#{statement}`" do
-        assert_type(<<-CRYSTAL) { int32 }
+        assert_type(<<-CRYSTAL, inject_primitives: true) { int32 }
           class Example
             annotation Tag; end
             @@enabled = true
             @@count = 1
+
+            def self.sink(value : Int32) : Int32
+              value
+            end
 
             def self.read
               @[Tag]
@@ -1516,6 +1526,81 @@ describe Crystal::MainVisitor do
           end
           Example.read
           CRYSTAL
+      end
+    end
+
+    it "leaves a class variable passed to a call shared between threads" do
+      result = semantic <<-CRYSTAL
+        class Example
+          @@count = 1
+
+          def self.sink(value : Int32) : Int32
+            value
+          end
+
+          def self.read
+            @[ThreadLocal]
+            sink(@@count)
+          end
+        end
+        Example.read
+        CRYSTAL
+      result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@count"].thread_local?.should be_false
+    end
+
+    [
+      "@@flag = 1",
+      "@@flag += 1",
+      "{% verbatim do %} @@flag = 1 {% end %}",
+      "begin; @@flag = 1; rescue; end",
+      "(@@flag ||= 1) rescue 2",
+      "@@flag || (@@flag = 1)",
+      "value = @@flag = 1",
+      "return @@flag = 1",
+    ].each do |statement|
+      it "applies ThreadLocal to the class variable that `#{statement}` writes" do
+        result = semantic <<-CRYSTAL
+          require "prelude"
+
+          class Example
+            @@flag = 0
+
+            def self.read
+              @[ThreadLocal]
+              #{statement}
+            end
+          end
+          Example.read
+          CRYSTAL
+        result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_true
+      end
+    end
+
+    it "names the rule when a tag of the class is on a class variable write" do
+      error = expect_raises(Crystal::TypeException) do
+        semantic <<-CRYSTAL
+          class Example
+            annotation Tag; end
+            @@count = 1
+
+            def self.read
+              @[Tag]
+              value = (@@count = 2)
+            end
+          end
+          Example.read
+          CRYSTAL
+      end
+      error.to_s.should contain("class variables can only be annotated with ThreadLocal")
+    end
+
+    {
+      "a lib"      => %(@[Link("m")]\n  lib LibM; end\n\n  class Link; end),
+      "a method"   => %(@[Deprecated("x")]\n  def self.old; end\n\n  class Deprecated; end),
+      "a constant" => %(@[Deprecated("x")]\n  OLD = 1\n\n  class Deprecated; end),
+    }.each do |target, body|
+      it "accepts the annotation of #{target} when a later type has the same name" do
+        semantic("module Example\n  #{body}\nend\n1")
       end
     end
 

@@ -230,30 +230,70 @@ module Crystal
 
     # Every annotation in code this visitor reaches is checked where it is
     # written. Lowering reorders, wraps or drops the statement that follows, so
-    # no check tied to that statement sees them all.
+    # no check tied to that statement sees them all. The top-level visitor has
+    # already resolved the ones on declarations, before later types could hide
+    # their names.
     def visit(node : Annotation)
-      lookup_annotation(node, @path_lookup || @scope || @current_type)
-      @annotated_statement = nil
+      lookup_annotation(node, annotation_scope) unless node.resolved?
+      @annotated_statement = false
+      @annotated_class_var = nil
       super
     end
 
-    # The start of the statement the pending annotations were written on.
-    # Lowering keeps it on the statement's target, so a class variable that is
-    # only read by the statement is told apart from an annotated one.
-    @annotated_statement : Location?
+    # Whether the statement that the pending annotations were written on is known.
+    @annotated_statement : Bool = false
+
+    # The class variable that statement writes first, the only one that the
+    # annotations apply to.
+    @annotated_class_var : ClassVar?
+
+    private def annotation_scope : Type
+      @path_lookup || @scope || @current_type
+    end
 
     private def mark_annotated_statement(node : ASTNode) : Nil
       case node
-      when Annotation, Expressions, Nop, Call, MacroExpression, MacroIf, MacroFor
+      when Annotation, Expressions, Nop, MacroExpression, MacroIf, MacroFor, MacroVerbatim
         # Not the statement itself, or it expands into the statement.
+      when Call
+        # It can be a macro call. `visit(Call)` knows, and marks other calls.
       else
-        @annotated_statement = node.location
+        mark_annotated_class_var(node)
       end
     end
 
+    private def mark_annotated_class_var(statement : ASTNode) : Nil
+      finder = ClassVarWriteFinder.new
+      statement.accept finder
+      @annotated_class_var = finder.class_var
+      @annotated_statement = true
+    end
+
+    # Lowering can visit a copy of the variable, or read it before the write, as
+    # in `@@flag ||= 1`, so compare names: one statement has one owner for each.
     private def annotated?(target : ClassVar) : Bool
-      start = @annotated_statement
-      start.nil? || target.location.nil? || target.location == start
+      target.name == @annotated_class_var.try(&.name)
+    end
+
+    # Finds the first class variable that a statement writes itself, leaving out
+    # code that runs in another scope.
+    private class ClassVarWriteFinder < Visitor
+      getter class_var : ClassVar?
+
+      def visit(node : Assign) : Bool
+        if (target = node.target).is_a?(ClassVar)
+          @class_var ||= target
+        end
+        @class_var.nil?
+      end
+
+      def visit(node : Block | ProcLiteral | Def | Macro) : Bool
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        @class_var.nil?
+      end
     end
 
     def visit(node : FileNode)
@@ -780,7 +820,7 @@ module Crystal
     end
 
     def visit(node : ClassVar)
-      thread_local = annotated?(node) && check_class_var_annotations
+      thread_local = annotated?(node) && check_class_var_annotations(annotation_scope)
 
       var = visit_class_var node
       var.thread_local = true if thread_local
@@ -1013,7 +1053,7 @@ module Crystal
     end
 
     def type_assign(target : ClassVar, value, node)
-      thread_local = annotated?(target) && check_class_var_annotations
+      thread_local = annotated?(target) && check_class_var_annotations(annotation_scope)
 
       # Outside a def is already handled by ClassVarsInitializerVisitor
       # (@exp_nest is 1 if we are at the top level because it was incremented
@@ -1676,6 +1716,8 @@ module Crystal
 
         return false
       end
+
+      mark_annotated_class_var(node) if @annotations && !@annotated_statement
 
       # If the call has splats or double splats, and any of them are
       # not variables, instance variables or global variables,
