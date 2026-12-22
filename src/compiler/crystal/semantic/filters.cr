@@ -28,6 +28,68 @@ module Crystal
     end
   end
 
+  # Has the types of *allowed* that the value of *node* can still have. It
+  # follows both, because either can gain types later.
+  #
+  # Every value here has a type of *allowed*, so a type is left out only when no
+  # type of *node* can be it. An intersection alone would leave out too much: the
+  # types `{Int32, Int32}` and `{String, String}` merge into one wider tuple type
+  # that implements neither.
+  class TypeLimitedNode < ASTNode
+    def initialize(@node : ASTNode, @allowed : ASTNode)
+      @dependencies.push @node
+      @dependencies.push @allowed
+      @node.add_observer self
+      @allowed.add_observer self
+      update
+    end
+
+    def update(from = nil) : Nil
+      return unless (node_type = @node.type?) && (allowed_type = @allowed.type?)
+
+      node_types = union_members(node_type)
+      types = [] of Type
+      union_members(allowed_type).each do |allowed_member|
+        node_types.each do |node_member|
+          common_type(node_member, allowed_member).try { |type| types << type }
+        end
+      end
+      self.type = types.empty? ? allowed_type : allowed_type.program.type_merge(types)
+    end
+
+    private def union_members(type : Type) : Array(Type)
+      type = type.remove_alias
+      type.is_a?(UnionType) ? type.union_types : [type] of Type
+    end
+
+    private def common_type(node_member : Type, allowed_member : Type) : Type?
+      if common = node_member.filter_by(allowed_member)
+        return common
+      end
+
+      # Types that merge into one, such as tuples, procs and classes with a common
+      # ancestor, can already be merged in *node*.
+      merged = allowed_member.program.type_merge([node_member, allowed_member] of Type)
+      merged.is_a?(UnionType) ? nil : allowed_member
+    end
+
+    def replace_dependency(old : ASTNode, new : ASTNode) : Nil
+      super
+      @node = new if @node.same?(old)
+      @allowed = new if @allowed.same?(old)
+    end
+
+    def clone_without_location : TypeLimitedNode
+      TypeLimitedNode.new(@node, @allowed)
+    end
+
+    def to_s(io : IO) : Nil
+      io << "limited("
+      @node.to_s(io)
+      io << ')'
+    end
+  end
+
   class ASTNode
     def filtered_by(filter)
       TypeFilteredNode.new(filter, self)
