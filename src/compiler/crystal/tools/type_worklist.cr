@@ -77,6 +77,7 @@ module Crystal
       def record_declaration(a_def : Def, owner : ModuleType, replaced : Def?) : Nil
       end
 
+      # Keeps the typed copy the compiler made, so ranking can read its result type.
       def record_instance(untyped_def : Def, receiver : Type, arg_types : Array(Type),
                           named_arg_types : Array(NamedArgumentType)?, block_arg_type : Type?,
                           typed_def : Def) : Nil
@@ -84,6 +85,7 @@ module Crystal
       end
     end
 
+    # The place in the source where a method or field is declared.
     record Site, scope : String, file : String, line : UInt32, column : UInt32, expansion_line : UInt32
 
     # Missing runtime and backend measurements are distinct from zero savings.
@@ -122,10 +124,13 @@ module Crystal
         @scope, @file, @line, @column, @expansion_line = site.scope, site.file, site.line, site.column, site.expansion_line
       end
 
+      # Multiplies the bytes saved per instance by the measured instance count, or by one
+      # when no count was measured.
       def estimated_bytes_saved : UInt64
         @bytes_saved * (@instance_count || 1_u64)
       end
 
+      # Writes one line for the entry, then one line for each signature.
       def print_to(io : IO) : Nil
         io << subject << " " << file << ':' << line << ':' << column << " [" << scope << "] "
         if kind == "method"
@@ -144,6 +149,8 @@ module Crystal
     @list_of_entries = [] of Entry
     @collected = false
 
+    # Expects the recorder that was installed on *program* before its semantic pass, and
+    # raises `ArgumentError` for another recorder or for a *scope* outside `SCOPES`.
     def initialize(@program : Program, @recorder : Recorder, @scope : String)
       raise ArgumentError.new("Unknown worklist scope: #{@scope}") unless @scope.in?(SCOPES)
       unless @recorder.same?(@program.strict_tool_recorder)
@@ -154,6 +161,8 @@ module Crystal
       @list_of_shard_roots = roots.reject { |path| path == @std_root || path == Dir.current.tr("\\", "/") }
     end
 
+    # Returns the *top* entries: most avoidable copies first, then most bytes saved, then
+    # source position. The first call that asks for any entry collects them all.
     def rank(top : UInt32) : Array(Entry)
       return [] of Entry if top == 0
       return ranked_prefix(top) if @collected

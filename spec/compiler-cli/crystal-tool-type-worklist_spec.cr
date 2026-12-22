@@ -132,7 +132,7 @@ describe "crystal tool type-worklist" do
           ["", "-1", "1.5", "4294967296"].each do |value|
             result = capture_result_within([crystal, "tool", "type-worklist", path, "--top", value])
             result.should be_failure
-            result.error.should contain("Invalid --top")
+            result.error.should contain("Invalid --top (expected 0 through 4294967295)")
           end
           ["-D", "--define"].each do |flag|
             empty_flag = capture_result_within([crystal, "tool", "type-worklist", path, flag, ""])
@@ -478,10 +478,10 @@ describe "crystal tool type-worklist" do
       alias MaybeCount = Int32?
       alias Count = Int32
       def direct(value : Int32) : Int32?
-        value
+        value > 0 ? value : nil
       end
       def through_alias(value : Int32) : MaybeCount
-        value
+        value > 0 ? value : nil
       end
       def exact_alias(value : Int32) : Count
         value
