@@ -31,6 +31,14 @@ module Crystal::Mica::Regex
         end
       end
 
+      append(read_class_body(start, @options.extended_more?))
+      @quantifiable = true
+    end
+
+    # Reads the class whose `[` is at *start* (@pos is just after it) up to
+    # and including its `]`, and returns it, charged. *blanks_ignored* skips space and tab, as
+    # `(?xx)` does and as an ordinary class inside `(?[...])` always does.
+    private def read_class_body(start : Int32, blanks_ignored : Bool) : Ast::CharClass
       class_options = @options
       negated = false
       c = 0
@@ -45,7 +53,7 @@ module Crystal::Mica::Regex
           else
             break
           end
-        elsif (c == ' '.ord || c == '\t'.ord) && @options.extended_more?
+        elsif (c == ' '.ord || c == '\t'.ord) && blanks_ignored
           next
         elsif !negated && c == '^'.ord
           negated = true
@@ -77,7 +85,7 @@ module Crystal::Mica::Regex
           else
             state = class_literal(c, state, true, forbid_offset, start)
           end
-        elsif (c == ' '.ord || c == '\t'.ord) && @options.extended_more?
+        elsif (c == ' '.ord || c == '\t'.ord) && blanks_ignored
           # Skipped in extended-more mode.
         elsif c == '['.ord && @bytes.size - @pos >= 3 && posix_opener?(@bytes[@pos]) && (terminator = posix_syntax_end(@pos))
           if state.started?
@@ -160,8 +168,7 @@ module Crystal::Mica::Regex
       charge_node(instance_sizeof(Ast::CharClass), start)
       list_of_items = Array(Ast::ClassItem).new(@class_items.size)
       @class_items.each { |item| list_of_items << item }
-      append(Ast::CharClass.new(start, list_of_items, negated, class_options))
-      @quantifiable = true
+      Ast::CharClass.new(start, list_of_items, negated, class_options)
     end
 
     # A literal character in a class: the end of a pending range, or a new

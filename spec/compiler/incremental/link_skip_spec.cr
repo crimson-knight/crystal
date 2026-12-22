@@ -127,6 +127,22 @@ private def touch_later(filename : String) : Nil
   File.touch(filename, Time.utc + 5.seconds)
 end
 
+{% if flag?(:unix) %}
+  # The writer takes its own cache stripe before waiting for the physical
+  # directory. Observing the held stripe rules out a slow compiler startup.
+  private def writer_holds_stripe?(stripe : String) : Bool
+    return false unless File.exists?(stripe)
+
+    File.open(stripe) do |file|
+      begin
+        file.flock_shared(blocking: false) { false }
+      rescue IO::Error
+        true
+      end
+    end
+  end
+{% end %}
+
 describe "Compiler with --incremental: skipping the linker" do
   it "keeps the executable when nothing changed, and when a touched file changes no object" do
     with_tempfile("link_skip_unchanged") do |directory|
@@ -328,8 +344,106 @@ describe "Compiler with --incremental: skipping the linker" do
     end
   end
 
+  {% if flag?(:unix) %}
+    {"--incremental", "--no-cache"}.each do |mode|
+      it "excludes a #{mode} writer through a symlink from another cache" do
+        with_tempfile("link_skip_alias_#{mode}") do |directory|
+          real = File.join(directory, "real")
+          _, first = write_program(real)
+          _, second = write_program(File.join(directory, "second"), HELPER_SOURCE.sub("110", "221"))
+          # A public -o may look exactly like an exclusive reservation.
+          output = File.join(real, "crystal-run-spec-pid#{Process.pid}-abcd1234.tmp")
+          build_incrementally(first, output)
+          Process.capture(output).should eq("111\n")
+          original = digest_of(output)
+          link = File.join(directory, "alias")
+          File.symlink(output, link)
+          cache = File.join(directory, "other-cache")
+          stripe = File.join(cache, File.basename(Crystal::LinkRecord.output_lock_filename(File.realpath(output))))
+          compiler = ENV.fetch("CRYSTAL_SPEC_COMPILER_BIN") { File.expand_path(".build/crystal") }
+          args = ["build", second, "--prelude=empty", "--no-debug", mode, "--threads", "2", "-o", link]
+          args << "--no-object-stage-handoff" if mode == "--incremental"
+          errors = IO::Memory.new
+          entered = File.join(directory, "linking")
+          release = File.join(directory, "publish")
+          linker = File.join(directory, "second-cc")
+          File.write(linker, <<-SH)
+            #!/bin/sh
+            touch #{Process.quote_posix(entered)} || exit 1
+            tries=600
+            until [ -f #{Process.quote_posix(release)} ]; do
+              if [ "$tries" -eq 0 ]; then
+                echo 'timed out waiting for publication' >&2
+                exit 1
+              fi
+              sleep 0.1
+              tries=$((tries - 1))
+            done
+            exec cc "$@"
+            SH
+          File.chmod(linker, 0o755_u16)
+
+          writer = Crystal::LinkRecord.with_output_lock(output) do
+            File.open(real) do |parent|
+              expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
+            end
+            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache, "CC" => linker}, error: errors)
+            begin
+              deadline = Time.instant + 60.seconds
+              until writer_holds_stripe?(stripe) || process.terminated? || Time.instant > deadline
+                sleep 10.milliseconds
+              end
+              writer_holds_stripe?(stripe).should be_true, errors.to_s
+              File.exists?(entered).should be_false
+              digest_of(output).should eq(original)
+              Process.capture(output).should eq("111\n")
+              process
+            rescue ex
+              File.write(release, "")
+              process.terminate(graceful: false) unless process.terminated?
+              process.wait
+              raise ex
+            end
+          end
+          # The first lock is gone. Only the second writer can now keep
+          # this probe out while its linker waits to publish.
+          begin
+            deadline = Time.instant + 60.seconds
+            until File.exists?(entered) || writer.terminated? || Time.instant > deadline
+              sleep 10.milliseconds
+            end
+            File.exists?(entered).should be_true, errors.to_s
+            File.open(real) do |parent|
+              expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
+            end
+            digest_of(output).should eq(original)
+          ensure
+            File.write(release, "")
+            status = writer.wait
+          end
+          status.exit_code.should eq(0), errors.to_s
+          File.symlink?(link).should be_true
+          Process.capture(output).should eq("222\n")
+          File.open(real) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  {% end %}
+end
+
+private def with_reserved_executable(directory : String, & : Crystal::TempExecutable::Reservation ->) : Nil
+  reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
+  begin
+    yield reservation
+  ensure
+    reservation.close
+  end
+end
+
+describe ".with_output_lock" do
   it "locks one output path at a time" do
     with_tempfile("link_skip_output_lock") do |directory|
+      Dir.mkdir_p(directory)
       executable = File.expand_path(File.join(directory, "program"))
 
       Crystal::LinkRecord.with_output_lock(executable) do
@@ -340,6 +454,544 @@ describe "Compiler with --incremental: skipping the linker" do
       File.open(Crystal::LinkRecord.output_lock_filename(executable), "w") do |lock_file|
         lock_file.flock_exclusive(blocking: false)
         lock_file.flock_unlock
+      end
+    end
+  end
+
+  context "at the boundary of a shared directory" do
+    it "leaves the reserved path's stripe available for another reservation" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("shared_parent") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          stripe = Crystal::LinkRecord.output_lock_filename(reservation.path)
+          File.open(directory) do |parent|
+            parent.flock_exclusive(blocking: false) { }
+            Crystal::LinkRecord.with_output_lock(reservation.path, reservation) do
+              reservation.@placeholder.closed?.should be_false
+              File.open(stripe, "w") { |file| file.flock_exclusive(blocking: false) }
+              parent.flock_shared(blocking: false) { }
+              expect_raises(IO::Error) { parent.flock_exclusive(blocking: false) }
+            end
+            parent.flock_exclusive(blocking: false) { }
+          end
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with the wrong name" do
+    it "rejects another reservation even in the same cache" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("unrelated_private") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |first|
+          with_reserved_executable(directory) do |second|
+            expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{second.path}") do
+              Crystal::LinkRecord.with_output_lock(second.path, first) { fail "entered second link" }
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+describe ".destination" do
+  it "retains an ordinary output before its first link" do
+    with_tempfile("new_app") do |output|
+      Crystal::LinkRecord.destination(output).should eq(File.expand_path(output))
+    end
+  end
+
+  context "at the boundary of a final alias" do
+    it "resolves the symlink before the linker chooses the output" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("target", "alias") do |target, link|
+        File.write(target, "")
+        File.symlink(target, link)
+        Crystal::LinkRecord.destination(link).should eq(File.realpath(target))
+      end
+    end
+  end
+
+  context "just past the boundary with the target missing" do
+    it "rejects a dangling alias" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("absent", "alias") do |target, link|
+        File.symlink(target, link)
+        expect_raises(File::NotFoundError) { Crystal::LinkRecord.destination(link) }
+      end
+    end
+  end
+end
+
+describe ".new" do
+  it "gives two reservations distinct placeholders in the same directory" do
+    with_tempfile("independent_names") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |first|
+        with_reserved_executable(directory) do |second|
+          first.path.should_not eq(second.path)
+          first.owns?(second.path).should be_false
+          second.owns?(first.path).should be_false
+        end
+      end
+    end
+  end
+
+  context "at the boundary of an empty reserved file" do
+    it "records the name created in the cache" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("reserved_name") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          File.dirname(reservation.path).should eq(directory)
+          File.size(reservation.path).should eq(0)
+          reservation.owns?(reservation.path).should be_true
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with a missing parent" do
+    it "refuses the reservation" do
+      with_tempfile("absent_parent") do |directory|
+        expect_raises(File::NotFoundError) { Crystal::TempExecutable::Reservation.new("spec", directory) }
+      end
+    end
+  end
+end
+
+describe "#owns?" do
+  it "recognizes only the original empty file at the path it reserved" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("private_identity") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        path = reservation.path
+        moved = File.join(directory, "moved")
+        reservation.owns?(path).should be_true
+        File.rename(path, moved)
+        reservation.owns?(moved).should be_false
+        reservation.owns?(path).should be_false
+        File.write(path, "")
+        reservation.owns?(path).should be_false
+        File.rename(moved, path)
+        reservation.owns?(path).should be_true
+        File.write(path, "x")
+        reservation.owns?(path).should be_false
+      end
+    end
+  end
+
+  context "at the boundary of one name for the placeholder" do
+    it "allows the original name again once the hard link is gone" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("private_alias") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          other = File.join(directory, "other")
+          reservation.owns?(reservation.path).should be_true
+          File.link(reservation.path, other)
+          reservation.owns?(reservation.path).should be_false
+          File.delete(other)
+          reservation.owns?(reservation.path).should be_true
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with the placeholder missing" do
+    it "refuses to enter the private link and releases the parent" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("missing_reservation") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          File.delete(reservation.path)
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            Crystal::LinkRecord.with_output_lock(reservation.path, reservation) { fail "linked without a reservation" }
+          end
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  end
+end
+
+describe "#with_output_lock" do
+  it "passes the private link result through the lock" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("private_link") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        reservation.with_output_lock(reservation.path) { :linked }.should eq(:linked)
+        reservation.lost?.should be_false
+      end
+    end
+  end
+
+  context "at the boundary of a failed linker" do
+    it "releases the parent and keeps cleanup enabled for its own output" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("failed_link") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          expect_raises(IO::Error, "failed link") do
+            reservation.with_output_lock(reservation.path) { raise IO::Error.new("failed link") }
+          end
+          reservation.lost?.should be_false
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with the descriptor closed" do
+    it "refuses the link and leaves the file alone" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("released_reservation") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          reservation.close
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            reservation.with_output_lock(reservation.path) { fail "linked after close" }
+          end
+          reservation.lost?.should be_true
+          File.size(reservation.path).should eq(0)
+        end
+      end
+    end
+  end
+end
+
+describe "#cleanup" do
+  it "removes an owned placeholder if the compiler exits before linking" do
+    with_tempfile("early_exit") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        File.exists?(reservation.path).should be_true
+        reservation.cleanup
+        reservation.@placeholder.closed?.should be_true
+        File.exists?(reservation.path).should be_false
+      end
+    end
+  end
+
+  context "at the boundary of linker startup" do
+    it "removes its own partial output after an interrupted link" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("partial_link") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          reservation.@link_started.should be_false
+          reservation.with_output_lock(reservation.path) do
+            reservation.@link_started.should be_true
+            File.write(reservation.path, "partial")
+          end
+          reservation.cleanup
+          reservation.lost?.should be_false
+          File.exists?(reservation.path).should be_false
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with a replacement before linker startup" do
+    it "leaves another writer's file intact on repeated cleanup" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("early_replacement") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          File.delete(reservation.path)
+          File.write(reservation.path, "another writer")
+          reservation.owns?(reservation.path).should be_false
+          reservation.cleanup
+          reservation.lost?.should be_true
+          reservation.cleanup
+          File.read(reservation.path).should eq("another writer")
+        end
+      end
+    end
+  end
+end
+
+describe "#close" do
+  it "closes the descriptor even if the caller releases it twice" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("close_twice") do |directory|
+      Dir.mkdir_p(directory)
+      with_reserved_executable(directory) do |reservation|
+        reservation.@placeholder.close_on_exec?.should be_true
+        reservation.@placeholder.closed?.should be_false
+        reservation.close
+        reservation.@placeholder.closed?.should be_true
+        reservation.close
+        reservation.owns?(reservation.path).should be_false
+      end
+    end
+  end
+
+  context "at the boundary of the link" do
+    it "keeps the original descriptor open through validation and the link" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("live_placeholder") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |reservation|
+          Crystal::LinkRecord.with_output_lock(reservation.path, reservation) do
+            reservation.@placeholder.closed?.should be_false
+            reservation.@placeholder.info.same_file?(File.info(reservation.path)).should be_true
+          end
+          reservation.close
+          reservation.@placeholder.closed?.should be_true
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with an unlinked and recreated empty placeholder" do
+    it "refuses the replacement, closes the original and releases the parent" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("empty_replacement") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          path = reservation.path
+          reservation.owns?(path).should be_true
+          File.delete(path)
+          reservation.@placeholder.closed?.should be_false
+          reservation.owns?(path).should be_false
+          File.write(path, "")
+          replacement = File.info(path)
+          reservation.@placeholder.info.same_file?(replacement).should be_false
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.lost?.should be_true
+          reservation.@placeholder.closed?.should be_true
+          reservation.cleanup
+          replacement.same_file?(File.info(path)).should be_true
+          File.size(path).should eq(0)
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+        end
+      end
+    end
+  end
+end
+
+describe "#build" do
+  it "publishes a public output with a reserved-looking name" do
+    with_tempfile("public_lookalike") do |directory|
+      _, program = write_program(directory)
+      output = File.join(directory, "crystal-run-spec-pid#{Process.pid}-abcd1234.tmp")
+      compiler = Crystal::Compiler.new
+      compiler.prelude = "empty"
+      compiler.debug = Crystal::Debug::None
+      compiler.build([Crystal::Compiler::Source.new(program, File.read(program))], output)
+      Process.capture(output).should eq("111\n")
+    end
+  end
+
+  context "at the boundary of the first link" do
+    it "replaces an empty reservation with the program and clears ownership" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("reserved_product") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          reservation.owns?(reservation.path).should be_true
+          compiler.build(sources, reservation)
+          reservation.@placeholder.closed?.should be_true
+          reservation.owns?(reservation.path).should be_false
+          Process.capture(reservation.path).should eq("111\n")
+          compiler.build(sources, File.join(directory, "public"))
+          Process.capture(File.join(directory, "public")).should eq("111\n")
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with a directory replacing the reservation" do
+    it "refuses the directory replacement and preserves its contents" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("directory_replacement") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          path = reservation.path
+          reservation.owns?(path).should be_true
+          File.delete(path)
+          Dir.mkdir_p(path)
+          sentinel = File.join(path, "keep")
+          File.write(sentinel, "other writer")
+          reservation.owns?(path).should be_false
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.lost?.should be_true
+          reservation.@placeholder.closed?.should be_true
+          File.open(directory) { |parent| parent.flock_exclusive(blocking: false) }
+          reservation.cleanup
+          File.read(sentinel).should eq("other writer")
+          output = File.join(directory, "public")
+          compiler.build(sources, output)
+          Process.capture(output).should eq("111\n")
+        end
+      end
+    end
+  end
+
+  context "just past the boundary with a byte in the placeholder" do
+    it "preserves the replacement and clears ownership after failure" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("occupied_product") do |directory|
+        _, program = write_program(directory)
+        compiler = Crystal::Compiler.new
+        compiler.prelude = "empty"
+        compiler.debug = Crystal::Debug::None
+        sources = [Crystal::Compiler::Source.new(program, File.read(program))]
+        with_reserved_executable(directory) do |reservation|
+          File.write(reservation.path, "x")
+          expect_raises(Crystal::CompilerError, "lost temporary output reservation: #{reservation.path}") do
+            compiler.build(sources, reservation)
+          end
+          reservation.@placeholder.closed?.should be_true
+          reservation.lost?.should be_true
+          reservation.cleanup
+          File.read(reservation.path).should eq("x")
+          compiler.build(sources, File.join(directory, "public"))
+          Process.capture(File.join(directory, "public")).should eq("111\n")
+        end
+      end
+    end
+  end
+end
+
+describe "#compile_configure_program" do
+  it "records the real product reached through the public alias" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("recorded_alias") do |directory|
+      _, program = write_program(directory)
+      target = File.join(directory, "app")
+      File.write(target, "")
+      link = File.join(directory, "alias")
+      File.symlink(target, link)
+      build_incrementally(program, link)
+      record = Crystal::LinkRecord.read?(cache_directory_of(program)).should_not be_nil
+      record.output_filename.should eq(File.realpath(target))
+    end
+  end
+
+  context "at the boundary of one public name" do
+    it "publishes through an alias and reuses the same destination" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("public_alias") do |directory|
+        _, program = write_program(directory)
+        output = File.join(directory, "app")
+        File.write(output, "")
+        link = File.join(directory, "alias")
+        File.symlink(output, link)
+        build_incrementally(program, link)
+        File.symlink?(link).should be_true
+        Process.capture(output).should eq("111\n")
+        build_incrementally(program, link).compilation_skipped?.should be_true
+      end
+    end
+  end
+
+  context "just past the boundary with two hard links to the product" do
+    it "preserves both names until the extra link is removed" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("public_hard_link") do |directory|
+        _, first = write_program(directory)
+        _, second = write_program(File.join(directory, "other"), HELPER_SOURCE.sub("110", "221"))
+        output = File.join(directory, "app")
+        other = File.join(directory, "extra")
+        build_incrementally(first, output)
+        Process.capture(output).should eq("111\n")
+        File.link(output, other)
+        expect_raises(Crystal::CompilerError, "ambiguous output destination: #{output}") do
+          build_incrementally(first, output)
+        end
+        Process.capture(output).should eq("111\n")
+        Process.capture(other).should eq("111\n")
+        expect_raises(Crystal::CompilerError, "ambiguous output destination: #{output}") do
+          build_incrementally(second, output)
+        end
+        Process.capture(other).should eq("111\n")
+        Process.capture(output).should eq("111\n")
+        File.delete(other)
+        build_incrementally(first, output).compilation_skipped?.should be_true
+        build_incrementally(second, output)
+        Process.capture(output).should eq("222\n")
+      end
+    end
+  end
+end
+
+# Drive the real object-stage process with its own root, including the
+# branch that publishes an executable without writing a link record.
+private def link_in_object_stage(program : String, output : String, cache : String) : Process::Result
+  compiler = ENV.fetch("CRYSTAL_SPEC_COMPILER_BIN") { File.expand_path(".build/crystal") }
+  Process.capture_result(compiler, "build", program, "--prelude=empty", "--no-debug", "--no-cache",
+    "--threads", "2", "--stats", "--no-color", "-o", output, env: {"CRYSTAL_CACHE_DIR" => cache})
+end
+
+describe "#link_object_files" do
+  it "publishes an uncached object-stage product" do
+    pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+    with_tempfile("handoff_product") do |directory|
+      _, program = write_program(directory)
+      output = File.join(directory, "app")
+      result = link_in_object_stage(program, output, File.join(directory, "cache"))
+      result.status.success?.should be_true, result.error
+      result.output.should contain("object stage handoff")
+      Process.capture(output).should eq("111\n")
+    end
+  end
+
+  context "at the boundary of a single destination" do
+    it "keeps the final symlink when publishing" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("handoff_alias") do |directory|
+        _, program = write_program(directory)
+        output = File.join(directory, "app")
+        link = File.join(directory, "alias")
+        File.write(output, "")
+        File.symlink(output, link)
+        result = link_in_object_stage(program, link, File.join(directory, "cache"))
+        result.status.success?.should be_true, result.error
+        result.output.should contain("object stage handoff")
+        File.symlink?(link).should be_true
+        Process.capture(output).should eq("111\n")
+      end
+    end
+  end
+
+  context "just past the boundary with two hard links" do
+    it "refuses to write either name" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("handoff_hard_link") do |directory|
+        _, program = write_program(directory)
+        output = File.join(directory, "app")
+        link = File.join(directory, "other")
+        File.write(output, "first")
+        File.link(output, link)
+        result = link_in_object_stage(program, link, File.join(directory, "cache"))
+        result.status.success?.should be_false
+        result.status.exit_code.should eq(1)
+        result.error.should contain("ambiguous output destination: #{link}")
+        File.read(output).should eq("first")
+        File.read(link).should eq("first")
       end
     end
   end

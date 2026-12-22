@@ -51,7 +51,7 @@ require "./v1/module_lattice_digital_signature_87"
 # | `X25519` | `DiffieHellmanOverCurve25519` | RFC 7748 |
 # | `Ed25519` | `EdwardsCurveSignaturesOverCurve25519` | RFC 8032 |
 # | `P256` | `EllipticCurveP256` (ECDSA with RFC 6979 nonces, ECDH) | FIPS 186-5, SP 800-186, RFC 6979 |
-# | `P384` | `EllipticCurveP384` (ECDSA verification) | FIPS 186-5, SP 800-186 |
+# | `P384` | `EllipticCurveP384` (ECDSA with RFC 6979 nonces, ECDH) | FIPS 186-5, SP 800-186, RFC 6979 |
 # | `RSA` | `RivestShamirAdleman` | RFC 8017 (PKCS #1 v1.5 and PSS signatures, OAEP) |
 # | `MLKEM768` | `ModuleLatticeKeyEncapsulation768` | FIPS 203 |
 # | `MLKEM1024` | `ModuleLatticeKeyEncapsulation1024` | FIPS 203 |

@@ -113,6 +113,41 @@ module Crystal::Beryl::Crypto::Compatibility
       start_encryption(initial_counter_block: initial_counter_block)
     end
 
+    # Returns how many 16-byte AES blocks cover *remaining_bytesize* bytes:
+    # at most 134,217,728, for `Int32::MAX` (2,147,483,647) bytes. Widens to
+    # `UInt64` before adding `BLOCK_BYTESIZE - 1`, so no input overflows.
+    # Raises `ArgumentError` when *remaining_bytesize* is negative.
+    #
+    # ```
+    # Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(37) # => 3_u32
+    # ```
+    def self.block_count_for(remaining_bytesize : Int32) : UInt32
+      if remaining_bytesize < 0
+        raise ArgumentError.new("remaining byte count cannot be negative: #{remaining_bytesize}")
+      end
+      return 0_u32 if remaining_bytesize == 0
+
+      ((remaining_bytesize.to_u64 + (BLOCK_BYTESIZE - 1).to_u64) // BLOCK_BYTESIZE.to_u64).to_u32
+    end
+
+    # Returns `{block_count, bytesize}` for the next non-wrapping 32-bit
+    # counter-mode step over *remaining_bytesize* bytes, starting from the low
+    # 64 bits *counter_low* of the 128-bit counter block. The step is at
+    # most `block_count_for(remaining_bytesize)` blocks and
+    # *remaining_bytesize* bytes, so both fit `UInt32`. Raises
+    # `ArgumentError` when *remaining_bytesize* is negative.
+    #
+    # ```
+    # Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(48, 0xffff_fffe_u64) # => {2_u32, 32_u32}
+    # ```
+    def self.step_for(remaining_bytesize : Int32, counter_low : UInt64) : {UInt32, UInt32}
+      blocks_before_wrap = (1_u64 << 32) - (counter_low & 0xffff_ffff_u64)
+      blocks_left = block_count_for(remaining_bytesize)
+      block_count = Math.min(blocks_left.to_u64, blocks_before_wrap).to_u32
+      bytesize = Math.min(block_count.to_u64 * BLOCK_BYTESIZE.to_u64, remaining_bytesize.to_u64).to_u32
+      {block_count, bytesize}
+    end
+
     # XORs *input* into *output* with the keystream that starts at
     # *counter_block*, and leaves *counter_block* holding the counter after
     # the last block used (a last block that is not full counts as used).
@@ -130,15 +165,14 @@ module Crystal::Beryl::Crypto::Compatibility
         while offset < input.size
           counter_high = Crystal::Beryl::Crypto::Declassification.reveal(IO::ByteFormat::BigEndian.decode(UInt64, counter_block[0, 8]))
           counter_low = Crystal::Beryl::Crypto::Declassification.reveal(IO::ByteFormat::BigEndian.decode(UInt64, counter_block[8, 8]))
-          blocks_before_wrap = (1_u64 << 32) - (counter_low & 0xffff_ffff_u64)
-          blocks_left = ((input.size - offset + BLOCK_BYTESIZE - 1) // BLOCK_BYTESIZE).to_u64
-          block_count = Math.min(blocks_left, blocks_before_wrap)
-          bytesize = Math.min((block_count * BLOCK_BYTESIZE).to_i64, (input.size - offset).to_i64).to_i32
+          block_count, step_bytesize = AdvancedEncryptionStandardInCounterMode.step_for(input.size - offset, counter_low)
+          # At most the bytes left in *input*, so it fits the slice's Int32.
+          bytesize = step_bytesize.to_i32
 
           counter_block.copy_to(scratch_block)
           xor_keystream_without_carry(scratch_block, input[offset, bytesize], output[offset, bytesize])
 
-          next_counter_low = counter_low &+ block_count
+          next_counter_low = counter_low &+ block_count.to_u64
           next_counter_high = next_counter_low < counter_low ? counter_high &+ 1 : counter_high
           IO::ByteFormat::BigEndian.encode(next_counter_high, counter_block[0, 8])
           IO::ByteFormat::BigEndian.encode(next_counter_low, counter_block[8, 8])

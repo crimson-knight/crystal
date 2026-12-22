@@ -2,6 +2,24 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **UUID URNs** must use hyphens at all four separators (#455). Replace
+  other separators before parsing. `UUID.parse?` returns `nil` for a bad
+  separator and `UUID.new` reports its position in the full URN.
+
+- **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
+  place and reads them through a pointer, so the `-O3` startup
+  `:const_init` no longer copies 2,560-byte `StaticArray` values; the
+  table's type and values are unchanged (amberframework/beryl#258). The
+  release also makes wiped keys raise `KeyWiped`, enforces the NIST
+  SP 800-38D limits on AES-GCM with 4- and 8-byte tags and non-12-byte
+  nonces, refuses `oid_filters` in a ClientHello with `illegal_parameter`,
+  raises `ArgumentError` for a non-positive `TLS::Limits` handshake timeout
+  and for `TLS::KeySchedule.expand_label` lengths outside 0 through 65,535,
+  and returns `UInt32` from the Compatibility AES-CBC/CTR size helpers. See
+  the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
+  `src/crystal/vendor/` is regenerated from the tag by
+  `scripts/vendor_beryl.rb --tag v0.2.13`.
+
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its
   own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,
@@ -9,7 +27,7 @@
   one, `Crystal::Mica` in `src/crystal/mica/`, generated from Mica v0.4.2:
   the regex engine, the YAML pull parser and emitter, DEFLATE with zlib and
   gzip, the encoding engine, and `Mica::Core` once. `Crystal::Beryl` is
-  regenerated from Beryl v0.2.11. `scripts/vendor_crystal_mica.cr` and
+  regenerated from Beryl v0.2.12. `scripts/vendor_crystal_mica.cr` and
   `scripts/vendor_beryl.rb` take a tag, stop unless it is the pinned tag
   object, resolves to the pinned commit and tree, and its release tarball
   (`git archive --format=tar.gz --prefix=NAME-VERSION/`) has the pinned
@@ -24,6 +42,21 @@
   (`-Dmica_generic_kernels` forces the generic bodies), and the UTF-16 and
   CJK legacy encoders and decoders take faster paths. From the newer Beryl:
   `Crystal::Beryl::TLS::Socket#close_write` and `#write_closed?`.
+
+- **Beryl 0.2.12** fixes AES-CTR counter wrap and wipes writable AES-CBC
+  output on decryption failure. TLS adds secp384r1 as the last default
+  group and warns on `crystal.beryl.tls` for each connection using a
+  classical group. ALPN setters now reject empty names and names over
+  255 bytes at configuration time. Verifier subclasses that previously
+  inherited a trust-anchor declaration must now explicitly declare it
+  for the CNSA 2.0 profile. Malformed P-256 share diagnostics now include
+  the required length of 65 bytes. The alert remains `illegal_parameter`.
+  `TLS::Socket#io` exposes the underlying transport even before acceptance.
+  Tests can now supply `instant_source` for the chain verification budget
+  and `now_unix_milliseconds` for server ticket issuance and resumption.
+  CBC size calculations now raise `ArgumentError` for invalid counts and
+  `MessageTooLong` for output exceeding the slice size limit.
+  See the [fork integration guide](doc/http_tls_opt_in.md#beryl-0212-in-the-fork).
 
 - **wasm32 programs run about twice as fast where they allocate.** Asyncify
   (the pass that lets fibers switch) assumes any indirect call can switch

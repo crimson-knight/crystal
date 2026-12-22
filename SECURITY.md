@@ -1,11 +1,22 @@
-# Reporting a Vulnerability
+# Security policy
 
-Should you find any security-related issue, please _do not share them openly_ in
-the issue tracker. We have a dedicated mailbox where we keep track of them:
+## Reporting a vulnerability
 
-<security@manas.tech>
+crystal-alpha is maintained here, separately from upstream Crystal, so report to this repository.
 
-You can encrypt your message via [Keybase](https://keybase.io/encrypt) (set
-recipient `crystal`) or with our [PGP key](https://crystal-lang.org/community/crystal-pgp-key.txt)
-(fingerprint `5995 C83C D754 BE44 8164 1929 0961 7FD3 7CC0 6B54`)
-also available on [Keybase server](https://keybase.io/crystal/pgp_keys.asc).
+Report it privately: [open a private advisory](https://github.com/crimson-knight/crystal/security/advisories/new). Please do not open a public issue or pull request for a vulnerability.
+
+Include the crystal-alpha version (`crystal-alpha --version`), what you did, what happened, and what you expected. We confirm each report, keep you posted while we fix it, and credit you in the advisory unless you would rather not be named.
+
+Email works too: agent_c@agentc.consulting.
+
+## What counts
+
+- The compiler or the standard library does something unsafe with input it should refuse: out-of-bounds reads or writes, malformed input acted on, a bypass of a check in `Crystal::Beryl` (TLS and cryptography) or `Crystal::Mica` (regex, YAML, compression, encodings).
+- A release archive, bottle or build step that does not match its published checksum.
+
+A problem that also exists in stock Crystal 1.22.x and that crystal-alpha does not change can go to the Crystal core team too ([security@manas.tech](mailto:security@manas.tech)); tell us as well so we can fix our copy.
+
+## Supported versions
+
+The latest release (see the [releases page](https://github.com/crimson-knight/crystal/releases)) and the `incremental-compilation` branch.

@@ -24,7 +24,8 @@ require "./tls/socket"
 # TLS 1.3 (RFC 9846) written in Crystal, on Beryl's own cryptography.
 #
 # Beryl offers `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
-# `TLS_AES_256_GCM_SHA384`, key exchange on `x25519` and `secp256r1`, and
-# never 0-RTT, renegotiation or compression (plan §2).
+# `TLS_AES_256_GCM_SHA384`, key exchange on `X25519MLKEM768`, `x25519`,
+# `secp256r1` and `secp384r1` (plus opt-in `MLKEM1024`), and never 0-RTT,
+# renegotiation or compression (plan §2).
 module Crystal::Beryl::TLS
 end

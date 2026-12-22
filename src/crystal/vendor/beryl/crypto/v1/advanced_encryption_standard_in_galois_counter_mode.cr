@@ -32,10 +32,43 @@ module Crystal::Beryl::Crypto::V1
     NONCE_BYTESIZE = 12
 
     # The tag sizes SP 800-38D §5.2.1.2 defines, in bytes. Sizes under 12
-    # exist for formats that already use them; a short tag is easy to forge.
+    # exist for formats that already use them; a short tag is easy to forge,
+    # and enforces the combined length and decryption count limits of
+    # SP 800-38D Appendix C (Table 1 for 4-byte tags, Table 2 for 8-byte tags).
     LIST_OF_TAG_BYTESIZES = [16, 15, 14, 13, 12, 8, 4]
 
+    # SP 800-38D Appendix C Table 1 (32-bit tags, row 6): at most 2^10 bytes
+    # of ciphertext and associated data per packet, and at most 2^11
+    # authenticated decryptions under one key. Accounting is per cipher
+    # instance; callers sharing one key across instances remain responsible
+    # for enforcing the aggregate decryption limit across them.
+    SHORT_TAG_32_BIT_LARGEST_PACKET_BYTESIZE = 1_024
+    SHORT_TAG_32_BIT_MOST_DECRYPTIONS        = 1_u64 << 11
+
+    # SP 800-38D Appendix C Table 2 (64-bit tags, row 1): at most 2^15 bytes
+    # of ciphertext and associated data per packet, and at most 2^32
+    # authenticated decryptions under one key. Accounting is per cipher
+    # instance; callers sharing one key across instances remain responsible
+    # for enforcing the aggregate decryption limit across them.
+    SHORT_TAG_64_BIT_LARGEST_PACKET_BYTESIZE = 32_768
+    SHORT_TAG_64_BIT_MOST_DECRYPTIONS        = 1_u64 << 32
+
+    # SP 800-38D §8.3: at most 2^32 authenticated encryptions across all IV
+    # lengths under one key whenever the key is not restricted to
+    # deterministically constructed 96-bit (12-byte) nonces. Accounting is
+    # per cipher instance; callers sharing one key across instances remain
+    # responsible for enforcing the aggregate limit across them.
+    LARGEST_NON_STANDARD_NONCE_ENCRYPTION_COUNT = 1_u64 << 32
+
+    # High bit of `@encryption_accounting` marks whether a non-12-byte nonce
+    # has been encrypted under this instance; the low 63 bits count every
+    # encryption under this instance across all nonce lengths.
+    private NON_STANDARD_NONCE_SEEN_BIT = 1_u64 << 63
+    private ENCRYPTION_COUNT_MASK       = NON_STANDARD_NONCE_SEEN_BIT - 1_u64
+
     @round_count : Int32
+    @encryption_accounting = Atomic(UInt64).new(0_u64)
+    @short_tag_decryption_count = Atomic(UInt64).new(0_u64)
 
     # The portable code's round keys and hash key; empty when the processor's
     # instructions run.
@@ -95,6 +128,72 @@ module Crystal::Beryl::Crypto::V1
 
     protected def ensure_nonce_is_accepted(nonce : Bytes) : Nil
       raise NonceSizeMismatch.new("a GCM nonce holds at least one byte") if nonce.empty?
+    end
+
+    protected def ensure_encryption_packet_size_is_within_limits(plaintext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+      ensure_short_tag_packet_size(plaintext_bytesize, associated_data_bytesize)
+    end
+
+    protected def ensure_decryption_packet_size_is_within_limits(ciphertext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+      ensure_short_tag_packet_size(ciphertext_bytesize, associated_data_bytesize)
+    end
+
+    protected def ensure_encryption_is_within_limits(nonce : Bytes, plaintext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+      is_non_standard_nonce = nonce.size != NONCE_BYTESIZE
+      loop do
+        current = @encryption_accounting.get
+        count = current & ENCRYPTION_COUNT_MASK
+        non_standard_applies = (current & NON_STANDARD_NONCE_SEEN_BIT) != 0_u64 || is_non_standard_nonce
+        if non_standard_applies && count >= LARGEST_NON_STANDARD_NONCE_ENCRYPTION_COUNT
+          raise InvocationLimitReached.new(
+            "AES-GCM allows at most #{LARGEST_NON_STANDARD_NONCE_ENCRYPTION_COUNT} encryptions under one key once a non-12-byte nonce is used (SP 800-38D §8.3)"
+          )
+        end
+        next_count = count < ENCRYPTION_COUNT_MASK ? count + 1_u64 : count
+        next_state = (non_standard_applies ? NON_STANDARD_NONCE_SEEN_BIT : 0_u64) | next_count
+        _, swapped = @encryption_accounting.compare_and_set(current, next_state)
+        return if swapped
+      end
+    end
+
+    protected def ensure_decryption_is_within_limits(nonce : Bytes, ciphertext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+      limit = short_tag_decryption_limit
+      return unless limit
+
+      loop do
+        current = @short_tag_decryption_count.get
+        if current >= limit
+          article = @tag_bytesize == 8 ? "an" : "a"
+          raise InvocationLimitReached.new(
+            "AES-GCM with #{article} #{@tag_bytesize}-byte tag allows at most #{limit} decryptions under one key (SP 800-38D Appendix C)"
+          )
+        end
+        _, swapped = @short_tag_decryption_count.compare_and_set(current, current + 1_u64)
+        return if swapped
+      end
+    end
+
+    private def ensure_short_tag_packet_size(message_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+      limit = case @tag_bytesize
+              when 4 then SHORT_TAG_32_BIT_LARGEST_PACKET_BYTESIZE
+              when 8 then SHORT_TAG_64_BIT_LARGEST_PACKET_BYTESIZE
+              else        return
+              end
+      combined = message_bytesize.to_i64 + associated_data_bytesize.to_i64
+      return if combined <= limit
+
+      article = @tag_bytesize == 8 ? "an" : "a"
+      raise MessageTooLong.new(
+        "AES-GCM with #{article} #{@tag_bytesize}-byte tag takes at most #{limit} bytes of message and associated data, not #{combined}"
+      )
+    end
+
+    private def short_tag_decryption_limit : UInt64?
+      case @tag_bytesize
+      when 4 then SHORT_TAG_32_BIT_MOST_DECRYPTIONS
+      when 8 then SHORT_TAG_64_BIT_MOST_DECRYPTIONS
+      else        nil
+      end
     end
 
     protected def apply_keystream(nonce : Bytes, input : Bytes, output : Bytes) : Nil

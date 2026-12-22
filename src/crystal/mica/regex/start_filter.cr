@@ -202,7 +202,8 @@ module Crystal::Mica::Regex
     # operation for each state and transition it reads, and for each run a
     # state read looks at, at haystack byte *at*, before it reads them.
     def self.required_bytes(program : Program, meter : SearchMeter? = nil, at : Int32 = 0) : RequiredBytes
-      seen = StaticArray(Bool, 128).new(false)
+      seen = uninitialized StaticArray(Bool, 128)
+      pointerof(seen).clear
       # The candidates in the order the states hold them, kept sorted by
       # rank as they arrive (ties in arrival order), on the stack: there
       # are at most 128, and a program's first search pays for every
@@ -243,8 +244,10 @@ module Crystal::Mica::Regex
     # that byte.
     private def self.avoided_on_the_way_to_a_match(program : Program, list_of_candidates : Slice(UInt8),
                                                    meter : SearchMeter?, at : Int32) : UInt8
-      blocking = StaticArray(UInt8, 128).new(0_u8)
+      blocking = uninitialized StaticArray(UInt8, 128)
+      pointerof(blocking).clear
       list_of_candidates.each_with_index { |byte, index| blocking[byte] = 1_u8 << index }
+      blocking_pointer = blocking.to_unsafe
       # The marks and the states to visit are scratch outside the
       # collector's heap, freed when the pass ends or the meter stops it.
       marks = OffHeap.pointer(UInt8, program.state_count)
@@ -271,16 +274,16 @@ module Crystal::Mica::Regex
           when .save?, .look?
             mark_avoided(state.next_state, here)
           when .byte_range?
-            mark_avoided(state.next_state, here & ~blocked_by(blocking, state.low, state.high))
+            mark_avoided(state.next_state, here & ~blocked_by(blocking_pointer, state.low, state.high))
           when .sparse?
             if state.low != 0
-              mark_avoided(state.next_state, past_shared_class(program, index, state, here, blocking, meter, at))
+              mark_avoided(state.next_state, past_shared_class(program, index, state, here, blocking_pointer, meter, at))
               next
             end
             state.alternate.times do |offset|
               meter.charge(1, at) if meter
               transition = program.transition_at(index, state, offset)
-              mark_avoided(transition.target, here & ~blocked_by(blocking, transition.low, transition.high))
+              mark_avoided(transition.target, here & ~blocked_by(blocking_pointer, transition.low, transition.high))
             end
           end
         end
@@ -319,7 +322,7 @@ module Crystal::Mica::Regex
     # the same. Otherwise every transition leaves the class at once, each
     # blocking the candidate it alone reads.
     private def self.past_shared_class(program : Program, index : Int32, state : Program::State, here : UInt8,
-                                       blocking : StaticArray(UInt8, 128), meter : SearchMeter?, at : Int32) : UInt8
+                                       blocking : Pointer(UInt8), meter : SearchMeter?, at : Int32) : UInt8
       avoided = 0_u8
       state.alternate.times do |offset|
         meter.charge(1, at) if meter
@@ -335,7 +338,7 @@ module Crystal::Mica::Regex
     # The candidate bits a step reading *low*..*high* blocks: the
     # candidate's own bit when it reads that one byte only.
     @[AlwaysInline]
-    private def self.blocked_by(blocking : StaticArray(UInt8, 128), low : UInt8, high : UInt8) : UInt8
+    private def self.blocked_by(blocking : Pointer(UInt8), low : UInt8, high : UInt8) : UInt8
       low == high && low < 0x80 ? blocking[low] : 0_u8
     end
 
