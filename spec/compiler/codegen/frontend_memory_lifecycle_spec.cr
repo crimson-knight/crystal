@@ -116,8 +116,8 @@ end
 record FrontEndBuildOutcome, met_at_release : Bool, collected_by_the_end : Bool do
   # A stale word can hide a release and cannot fake one, so one build that met
   # the target at its release proves that the release frees the front end. Every
-  # build must be gone by the end, or a leak in one build of the series, such as
-  # the first, would pass.
+  # build must be gone by the end, so a leak that is still held then fails. One
+  # that was let go before then passes, and only the printed counts show it.
   def self.released?(outcomes : Array(FrontEndBuildOutcome)) : Bool
     outcomes.any?(&.met_at_release) && outcomes.all?(&.collected_by_the_end)
   end
