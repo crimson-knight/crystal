@@ -832,8 +832,57 @@ describe "Semantic: exception" do
       CRYSTAL
   end
 
-  it "keeps a type assigned only midway through else out of the code after the handler (#119)" do
-    assert_type(<<-CRYSTAL) { int32 }
+  # No ensure here gives `x` a type other than Int32. The visitor still replaces
+  # its variables at each loop, branch, handler and block on the way.
+  {% for ensure_body, description in {
+                                       "x"                                                   => "reads",
+                                       "i = 0; while i < 1; i += 1; end"                     => "loops",
+                                       "until true; end"                                     => "has a loop that never runs",
+                                       "begin; 1.to_s; rescue; end"                          => "holds a handler",
+                                       "[1].each { |a| a }"                                  => "calls a method with a block",
+                                       "x = 4 if 1.even?"                                    => "assigns it on a condition",
+                                       "y = 1 if x"                                          => "branches",
+                                       "callback = ->(a : Int32) { a }; [1].each(&callback)" => "passes a block argument",
+                                     } %}
+    it "keeps a type assigned only midway through else out of the code after a handler whose ensure {{description.id}} (#119)" do
+      assert_type(<<-CRYSTAL) { int32 }
+        require "prelude"
+
+        x = 1
+        begin
+          1
+        rescue
+          x = 2
+        else
+          x = "a string"
+          x = 3
+        ensure
+          {{ensure_body.id}}
+        end
+        x
+        CRYSTAL
+    end
+
+    it "keeps a type assigned in a rescue that always raises out of the code after a handler whose ensure {{description.id}} (#119)" do
+      assert_type(<<-CRYSTAL) { int32 }
+        require "prelude"
+
+        x = 1
+        begin
+          1
+        rescue
+          x = "a string"
+          raise "again"
+        ensure
+          {{ensure_body.id}}
+        end
+        x
+        CRYSTAL
+    end
+  {% end %}
+
+  it "keeps a type assigned in the ensure for the code after the handler (#119)" do
+    assert_type(<<-CRYSTAL) { char }
       require "prelude"
 
       x = 1
@@ -845,7 +894,67 @@ describe "Semantic: exception" do
         x = "a string"
         x = 3
       ensure
-        x
+        x = 'c'
+      end
+      x
+      CRYSTAL
+  end
+
+  it "narrows a variable the ensure fills in when it is nil (#119)" do
+    assert_type(<<-CRYSTAL) { int32 }
+      require "prelude"
+
+      x = 1.even? ? 1 : nil
+      begin
+        1
+      rescue
+        x = "a string"
+        raise "again"
+      ensure
+        x = 2 if x.nil?
+      end
+      x
+      CRYSTAL
+  end
+
+  it "keeps a type the ensure assigns on a condition for the code after a handler without a rescue (#119)" do
+    assert_type(<<-CRYSTAL) { union_of(int32, string) }
+      require "prelude"
+
+      x = 1
+      begin
+        x = 'c'
+        x = 2
+      ensure
+        x = "a string" if 1.even?
+      end
+      x
+      CRYSTAL
+  end
+
+  it "keeps a variable first assigned on a condition in the ensure nilable after the handler (#119)" do
+    assert_type(<<-CRYSTAL) { nilable int32 }
+      require "prelude"
+
+      begin
+        1
+      ensure
+        y = 1 if 1.even?
+      end
+      y
+      CRYSTAL
+  end
+
+  it "keeps a variable the body assigned non-nil after an ensure that loops and reassigns it (#119)" do
+    assert_type(<<-CRYSTAL) { int32 }
+      require "prelude"
+
+      begin
+        x = 1
+      ensure
+        while 1.even?
+          x = 2
+        end
       end
       x
       CRYSTAL

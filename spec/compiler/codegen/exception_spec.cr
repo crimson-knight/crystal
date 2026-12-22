@@ -1619,4 +1619,60 @@ describe "Code gen: exception" do
         CRYSTAL
     end
   {% end %}
+
+  {% for nested in [false, true] %}
+    it "gives the ensure the exception a {{ nested ? "nested ".id : "".id }}rescue stored in the variable before raising (#119)" do
+      run(<<-CRYSTAL).to_string.should eq("first")
+        require "prelude"
+
+        def seen_by_ensure(seen : Array(String)) : Nil
+          x = 1
+          begin
+            raise "first"
+          {% if nested %}
+            rescue
+              begin
+                raise "first"
+              rescue x
+                raise "second"
+              end
+          {% else %}
+            rescue x
+              raise "second"
+          {% end %}
+          ensure
+            seen << (x.is_a?(Exception) ? x.message.to_s : "wrong type")
+          end
+        end
+
+        seen = [] of String
+        begin
+          seen_by_ensure(seen)
+        rescue
+        end
+        seen.join(",")
+        CRYSTAL
+    end
+  {% end %}
+
+  it "reads a variable as the body left it after a rescue that changes its type and raises (#119)" do
+    run(<<-CRYSTAL).to_i.should eq(41)
+      require "prelude"
+
+      def value_after(raises : Bool) : Int32
+        x = 41
+        begin
+          raise "enter rescue" if raises
+        rescue
+          x = "a string"
+          raise "boom"
+        ensure
+          1
+        end
+        x.is_a?(Int32) ? x : -1
+      end
+
+      value_after(false)
+      CRYSTAL
+  end
 end

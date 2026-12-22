@@ -28,6 +28,40 @@ module Crystal
     end
   end
 
+  # Has the types of *node* that *allowed* has too. It follows both, because
+  # either can gain types later.
+  class TypeLimitedNode < ASTNode
+    def initialize(@node : ASTNode, @allowed : ASTNode)
+      @dependencies.push @node
+      @dependencies.push @allowed
+      @node.add_observer self
+      @allowed.add_observer self
+      update
+    end
+
+    def update(from = nil) : Nil
+      return unless (node_type = @node.type?) && (allowed_type = @allowed.type?)
+
+      self.type = node_type.filter_by(allowed_type)
+    end
+
+    def replace_dependency(old : ASTNode, new : ASTNode) : Nil
+      super
+      @node = new if @node.same?(old)
+      @allowed = new if @allowed.same?(old)
+    end
+
+    def clone_without_location : TypeLimitedNode
+      TypeLimitedNode.new(@node, @allowed)
+    end
+
+    def to_s(io : IO) : Nil
+      io << "limited("
+      @node.to_s(io)
+      io << ')'
+    end
+  end
+
   class ASTNode
     def filtered_by(filter)
       TypeFilteredNode.new(filter, self)

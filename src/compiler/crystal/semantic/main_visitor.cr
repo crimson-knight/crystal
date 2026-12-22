@@ -3286,6 +3286,7 @@ module Crystal
         end
         var.type = unified_type
         var.freeze_type = unified_type
+        check_exception_handler_vars(node_name, var)
 
         node.set_type(var.type)
       end
@@ -3384,18 +3385,20 @@ module Crystal
             after_handler_vars = @vars
             @vars = after_handler_vars.dup
             bind_assigned_types @vars, rescue_and_else_vars
-            before_ensure_vars = @vars.dup
 
+            ensure_assigned_vars = MetaVars.new
+            all_exception_handler_vars.push ensure_assigned_vars
             with_block_kind :ensure do
               node_ensure.accept self
             end
+            all_exception_handler_vars.pop
 
-            # After the handler no exception was raised, so only the variables
-            # the ensure block assigned differ from the merged ones.
-            ensure_vars = @vars
-            @vars = after_handler_vars
-            ensure_vars.each do |name, var|
-              @vars[name] = var unless var.same?(before_ensure_vars[name]?)
+            # Code after the handler runs only if no exception left it, so the
+            # extra types end here.
+            rescue_and_else_vars.each_key do |name|
+              next unless after_handler_var = after_handler_vars[name]?
+
+              @vars[name] = without_raise_types(@vars[name], after_handler_var, ensure_assigned_vars[name]?)
             end
           end
         end
@@ -3404,7 +3407,9 @@ module Crystal
       # If there were no rescue/else blocks or all of them were unreachable
       unless all_rescue_vars
         if node_ensure = node.ensure
-          after_handler_vars = @vars
+          # Every rescue and else block is unreachable at its end, so code after
+          # the handler continues from the end of the begin block.
+          after_handler_vars = after_exception_handler_vars.dup
           @vars = exception_handler_vars
           bind_assigned_types @vars, rescue_and_else_vars
 
@@ -3418,17 +3423,27 @@ module Crystal
 
           before_ensure_vars = @vars.dup
 
+          ensure_assigned_vars = MetaVars.new
+          all_exception_handler_vars.push ensure_assigned_vars
           with_block_kind :ensure do
             node_ensure.accept self
           end
+          all_exception_handler_vars.pop
 
+          # A branch or a loop in the ensure block gives the visitor a new set of
+          # variables, so read the set it ended with.
+          ensure_vars = @vars
           @vars = after_handler_vars
 
           # Variables declared or overwritten inside the ensure block
           # must remain after the exception handler
-          exception_handler_vars.each do |name, var|
-            before_var = before_ensure_vars[name]?
-            @vars[name] = var unless var.same?(before_var)
+          ensure_vars.each do |name, var|
+            next if var.same?(before_ensure_vars[name]?)
+
+            if after_handler_var = after_handler_vars[name]?
+              var = without_raise_types(var, after_handler_var, ensure_assigned_vars[name]?)
+            end
+            @vars[name] = var
           end
 
           # However, those previous variables can't be nil afterwards:
@@ -3440,7 +3455,7 @@ module Crystal
             unless before_body_vars[name]?
               # But if the variable is already nilable after the begin
               # block it must remain nilable
-              unless after_exception_handler_vars[name]?.try &.nil_if_read?
+              if (body_var = after_exception_handler_vars[name]?) && !body_var.nil_if_read?
                 var.nil_if_read = false
               end
             end
@@ -3484,6 +3499,23 @@ module Crystal
         new_var.bind_to(assigned_var)
         vars[name] = new_var
       end
+    end
+
+    # Returns the variable that code after an exception handler sees, given the
+    # one its ensure block ends with. The ensure block starts with every type the
+    # variable had where an exception could leave the handler. Past it, only the
+    # types from *after_handler_var* and the ensure block's own assignments remain.
+    private def without_raise_types(ensure_var : MetaVar, after_handler_var : MetaVar, assigned_var : MetaVar?) : MetaVar
+      return after_handler_var unless assigned_var
+
+      allowed = MetaVar.new(ensure_var.name)
+      allowed.bind_to(after_handler_var)
+      allowed.bind_to(assigned_var)
+
+      new_var = new_meta_var(ensure_var.name)
+      new_var.nil_if_read = ensure_var.nil_if_read? && after_handler_var.nil_if_read?
+      new_var.bind_to(TypeLimitedNode.new(ensure_var, allowed))
+      new_var
     end
 
     def merge_rescue_vars(body_vars, all_rescue_vars)
