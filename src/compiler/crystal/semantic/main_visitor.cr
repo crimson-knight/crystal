@@ -224,7 +224,72 @@ module Crystal
 
     def visit_any(node)
       @unreachable = false
+      mark_annotated_statement(node) if @annotations && !@annotated_class_var
       super
+    end
+
+    # Every annotation in code this visitor reaches is checked where it is
+    # written. Lowering reorders, wraps or drops the statement that follows, so
+    # no check tied to that statement sees them all. The top-level visitor has
+    # already resolved the ones on declarations, before later types could hide
+    # their names.
+    def visit(node : Annotation)
+      lookup_annotation(node, annotation_scope) unless node.resolved?
+      @annotated_class_var = nil
+      super
+    end
+
+    # The class variable that the annotated statement writes first, the only one
+    # that the pending annotations apply to. A macro in the statement can hold
+    # the write, so each node is searched until one is found.
+    @annotated_class_var : ClassVar?
+
+    private def annotation_scope : Type
+      @path_lookup || @scope || @current_type
+    end
+
+    private def mark_annotated_statement(node : ASTNode) : Nil
+      case node
+      when Annotation, Expressions, Nop, MacroExpression, MacroIf, MacroFor, MacroVerbatim
+        # Not the statement itself, or it expands into the statement.
+      when Call
+        # It can be a macro call. `visit(Call)` knows, and marks other calls.
+      else
+        mark_annotated_class_var(node)
+      end
+    end
+
+    private def mark_annotated_class_var(statement : ASTNode) : Nil
+      finder = ClassVarWriteFinder.new
+      statement.accept finder
+      @annotated_class_var = finder.class_var
+    end
+
+    # Lowering can visit a copy of the variable, or read it before the write, as
+    # in `@@flag ||= 1`, so compare names: one statement has one owner for each.
+    private def annotated?(target : ClassVar) : Bool
+      target.name == @annotated_class_var.try(&.name)
+    end
+
+    # Finds the first class variable that a statement writes itself, leaving out
+    # code that runs in another scope.
+    private class ClassVarWriteFinder < Visitor
+      getter class_var : ClassVar?
+
+      def visit(node : Assign) : Bool
+        if (target = node.target).is_a?(ClassVar)
+          @class_var ||= target
+        end
+        @class_var.nil?
+      end
+
+      def visit(node : Block | ProcLiteral | Def | Macro) : Bool
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        @class_var.nil?
+      end
     end
 
     def visit(node : FileNode)
@@ -629,7 +694,7 @@ module Crystal
           node.raise "can only declare instance variables of a non-generic class, not a #{type.type_desc} (#{type})"
         end
       when ClassVar
-        thread_local = check_class_var_annotations
+        thread_local = check_class_var_annotations(annotation_scope)
 
         class_var = visit_class_var var
         class_var.thread_local = true if thread_local
@@ -751,7 +816,7 @@ module Crystal
     end
 
     def visit(node : ClassVar)
-      thread_local = check_class_var_annotations
+      thread_local = annotated?(node) && check_class_var_annotations(annotation_scope)
 
       var = visit_class_var node
       var.thread_local = true if thread_local
@@ -984,7 +1049,7 @@ module Crystal
     end
 
     def type_assign(target : ClassVar, value, node)
-      thread_local = check_class_var_annotations
+      thread_local = annotated?(target) && check_class_var_annotations(annotation_scope)
 
       # Outside a def is already handled by ClassVarsInitializerVisitor
       # (@exp_nest is 1 if we are at the top level because it was incremented
@@ -1647,6 +1712,8 @@ module Crystal
 
         return false
       end
+
+      mark_annotated_class_var(node) if @annotations && !@annotated_class_var
 
       # If the call has splats or double splats, and any of them are
       # not variables, instance variables or global variables,
