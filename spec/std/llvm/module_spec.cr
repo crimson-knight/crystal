@@ -594,6 +594,19 @@ describe LLVM::Module do
         other.should contain("define internal i32 @z_payload()")
       end
 
+      it "refuses one part, one step below the smallest split, and leaves the module unchanged" do
+        context = LLVM::Context.new
+        begin
+          mod = parse_ir_module(context, PARTITIONED_IR)
+          before = mod.to_s
+          mod.plan_partitions(1, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+            local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7).should be_nil
+          mod.to_s.should eq(before)
+        ensure
+          context.dispose
+        end
+      end
+
       it "refuses a declarations-only module and accepts its first function definition" do
         context = LLVM::Context.new
         begin

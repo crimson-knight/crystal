@@ -162,8 +162,9 @@ class LLVM::Module
 
   # Plans the split of this unoptimized module into *parts* modules that can
   # each be optimized and compiled on a thread of their own, and returns the
-  # plan, which holds this module's bitcode: `PartitionPlan#part_bitcode`
-  # then reads each part from it, on any thread, all at the same time.
+  # plan, which holds this module's bitcode: `PartitionPlan#load_part` or
+  # `PartitionPlan#part_bitcode` then reads each part from it, on any
+  # thread, all at the same time.
   #
   # A function stays in the part of its callers when they are all in one
   # part (as long as that cluster of functions stays within *cluster_share*
