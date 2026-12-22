@@ -3511,6 +3511,8 @@ module Crystal
       allowed = MetaVar.new(ensure_var.name)
       allowed.bind_to(after_handler_var)
       allowed.bind_to(assigned_var)
+      # Reading the variable in the ensure block clears the flag on its own copy.
+      allowed.bind_to(@program.nil_var) if after_handler_var.nil_if_read?
 
       new_var = new_meta_var(ensure_var.name)
       new_var.nil_if_read = ensure_var.nil_if_read? && after_handler_var.nil_if_read?

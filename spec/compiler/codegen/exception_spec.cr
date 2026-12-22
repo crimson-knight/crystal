@@ -1480,80 +1480,140 @@ describe "Code gen: exception" do
       CRYSTAL
   end
 
-  {% for exit in %w[return break next] %}
-    {% for section in %w[body rescue else] %}
-      it "runs a raising ensure once when {{exit.id}} leaves the {{section.id}} (#119)" do
-        run(<<-CRYSTAL).to_i.should eq(11)
+  describe Crystal::CodeGenVisitor do
+    describe "#execute_ensures_until" do
+      it "runs each nested ensure once when return leaves an else and the inner ensure raises (#119)" do
+        run(<<-CRYSTAL).to_string.should eq("inner outer caught")
           require "prelude"
 
-          class Counter
-            class_property ensures : Int32 = 0
-            class_property own_rescues : Int32 = 0
+          class Trace
+            class_property text : String = ""
           end
 
-          def leave(section : String) : Nil
-            done = false
-            until done
-              done = true
+          def leave : Nil
+            begin
               begin
-                {{exit.id}} if section == "body"
-                raise "enter rescue" if section == "rescue"
+                1
               rescue
-                Counter.own_rescues += 1
-                {{exit.id}} if section == "rescue"
               else
-                {{exit.id}} if section == "else"
+                return
               ensure
-                Counter.ensures += 1
+                Trace.text += "inner "
                 raise "from ensure"
               end
+            ensure
+              Trace.text += "outer "
             end
           end
 
-          caught = 0
           begin
-            leave({{section}})
-          rescue error
-            caught = 10 if error.message == "from ensure"
+            leave
+          rescue
+            Trace.text += "caught"
           end
-          expected_rescues = {{section}} == "rescue" ? 1 : 0
-          Counter.own_rescues == expected_rescues ? caught + Counter.ensures : -1
+          Trace.text
           CRYSTAL
       end
-    {% end %}
-  {% end %}
 
-  it "runs each nested ensure once when return leaves an else and the inner ensure raises (#119)" do
-    run(<<-CRYSTAL).to_string.should eq("inner outer caught")
-      require "prelude"
+      context "at the boundary where the ensure finishes normally" do
+        it "runs the ensure once and leaves the method (#119)" do
+          run(<<-CRYSTAL).to_i.should eq(1)
+            require "prelude"
 
-      class Trace
-        class_property text : String = ""
-      end
+            class Counter
+              class_property ensures : Int32 = 0
+            end
 
-      def leave : Nil
-        begin
-          begin
-            1
-          rescue
-          else
-            return
-          ensure
-            Trace.text += "inner "
-            raise "from ensure"
-          end
-        ensure
-          Trace.text += "outer "
+            def leave : Nil
+              begin
+                1
+              rescue
+                Counter.ensures += 10
+              else
+                return
+              ensure
+                Counter.ensures += 1
+              end
+              Counter.ensures += 100
+            end
+
+            leave
+            Counter.ensures
+            CRYSTAL
         end
       end
 
-      begin
-        leave
-      rescue
-        Trace.text += "caught"
+      context "just past the boundary, where the ensure raises" do
+        it "stays out of the rescue of the handler it leaves (#119)" do
+          run(<<-CRYSTAL).to_b.should be_false
+            require "prelude"
+
+            class Trace
+              class_property? own_rescue : Bool = false
+            end
+
+            def leave : Nil
+              begin
+                return
+              rescue
+                Trace.own_rescue = true
+              ensure
+                raise "from ensure"
+              end
+            end
+
+            begin
+              leave
+            rescue
+            end
+            Trace.own_rescue?
+            CRYSTAL
+        end
+
+        {% for exit in %w[return break next] %}
+          {% for section in %w[body rescue else] %}
+            it "runs a raising ensure once when {{exit.id}} leaves the {{section.id}} (#119)" do
+              run(<<-CRYSTAL).to_i.should eq(11)
+                require "prelude"
+
+                class Counter
+                  class_property ensures : Int32 = 0
+                  class_property own_rescues : Int32 = 0
+                end
+
+                def leave(section : String) : Nil
+                  done = false
+                  until done
+                    done = true
+                    begin
+                      {{exit.id}} if section == "body"
+                      raise "enter rescue" if section == "rescue"
+                    rescue
+                      Counter.own_rescues += 1
+                      {{exit.id}} if section == "rescue"
+                    else
+                      {{exit.id}} if section == "else"
+                    ensure
+                      Counter.ensures += 1
+                      raise "from ensure"
+                    end
+                  end
+                end
+
+                caught = 0
+                begin
+                  leave({{section}})
+                rescue error
+                  caught = 10 if error.message == "from ensure"
+                end
+                expected_rescues = {{section}} == "rescue" ? 1 : 0
+                Counter.own_rescues == expected_rescues ? caught + Counter.ensures : -1
+                CRYSTAL
+            end
+          {% end %}
+        {% end %}
       end
-      Trace.text
-      CRYSTAL
+    end
   end
 
   {% for section in %w[rescue else] %}
@@ -1673,6 +1733,28 @@ describe "Code gen: exception" do
       end
 
       value_after(false)
+      CRYSTAL
+  end
+
+  it "reads a tuple after a handler whose rescue and ensure also assign it (#119)" do
+    run(<<-CRYSTAL).to_string.should eq("3,7,nil")
+      require "prelude"
+
+      def value_after(reassigns : Bool, pair : {Int32, Int32}?) : {Int32, Int32}?
+        x = pair
+        begin
+          1
+        rescue
+          x = {"a", "b"}
+          raise "again"
+        ensure
+          x = {3, 4} if reassigns
+        end
+        x
+      end
+
+      sums = [value_after(false, {1, 2}), value_after(true, {1, 2}), value_after(false, nil)]
+      sums.map { |pair| pair ? (pair[0] + pair[1]).to_s : "nil" }.join(",")
       CRYSTAL
   end
 end

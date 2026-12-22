@@ -832,151 +832,227 @@ describe "Semantic: exception" do
       CRYSTAL
   end
 
-  # No ensure here gives `x` a type other than Int32. The visitor still replaces
-  # its variables at each loop, branch, handler and block on the way.
-  {% for ensure_body, description in {
-                                       "x"                                                   => "reads",
-                                       "i = 0; while i < 1; i += 1; end"                     => "loops",
-                                       "until true; end"                                     => "has a loop that never runs",
-                                       "begin; 1.to_s; rescue; end"                          => "holds a handler",
-                                       "[1].each { |a| a }"                                  => "calls a method with a block",
-                                       "x = 4 if 1.even?"                                    => "assigns it on a condition",
-                                       "y = 1 if x"                                          => "branches",
-                                       "callback = ->(a : Int32) { a }; [1].each(&callback)" => "passes a block argument",
-                                     } %}
-    it "keeps a type assigned only midway through else out of the code after a handler whose ensure {{description.id}} (#119)" do
-      assert_type(<<-CRYSTAL) { int32 }
-        require "prelude"
+  describe Crystal::MainVisitor do
+    describe "#visit" do
+      # No ensure here gives `x` a type other than Int32. The visitor still replaces
+      # its variables at each loop, branch, handler and block on the way.
+      {% for ensure_body, description in {
+                                           "x"                                                   => "reads",
+                                           "i = 0; while i < 1; i += 1; end"                     => "loops",
+                                           "until true; end"                                     => "has a loop that never runs",
+                                           "begin; 1.to_s; rescue; end"                          => "holds a handler",
+                                           "[1].each { |a| a }"                                  => "calls a method with a block",
+                                           "x = 4 if 1.even?"                                    => "assigns it on a condition",
+                                           "y = 1 if x"                                          => "branches",
+                                           "callback = ->(a : Int32) { a }; [1].each(&callback)" => "passes a block argument",
+                                         } %}
+        it "keeps a type assigned only midway through else out of the code after a handler whose ensure {{description.id}} (#119)" do
+          assert_type(<<-CRYSTAL) { int32 }
+            require "prelude"
 
-        x = 1
-        begin
-          1
-        rescue
-          x = 2
-        else
-          x = "a string"
-          x = 3
-        ensure
-          {{ensure_body.id}}
+            x = 1
+            begin
+              1
+            rescue
+              x = 2
+            else
+              x = "a string"
+              x = 3
+            ensure
+              {{ensure_body.id}}
+            end
+            x
+            CRYSTAL
         end
-        x
-        CRYSTAL
+
+        it "keeps a type assigned in a rescue that always raises out of the code after a handler whose ensure {{description.id}} (#119)" do
+          assert_type(<<-CRYSTAL) { int32 }
+            require "prelude"
+
+            x = 1
+            begin
+              1
+            rescue
+              x = "a string"
+              raise "again"
+            ensure
+              {{ensure_body.id}}
+            end
+            x
+            CRYSTAL
+        end
+      {% end %}
+
+      it "keeps a type assigned in the ensure for the code after the handler (#119)" do
+        assert_type(<<-CRYSTAL) { char }
+          require "prelude"
+
+          x = 1
+          begin
+            1
+          rescue
+            x = 2
+          else
+            x = "a string"
+            x = 3
+          ensure
+            x = 'c'
+          end
+          x
+          CRYSTAL
+      end
+
+      it "narrows a variable the ensure fills in when it is nil (#119)" do
+        assert_type(<<-CRYSTAL) { int32 }
+          require "prelude"
+
+          x = 1.even? ? 1 : nil
+          begin
+            1
+          rescue
+            x = "a string"
+            raise "again"
+          ensure
+            x = 2 if x.nil?
+          end
+          x
+          CRYSTAL
+      end
+
+      it "keeps a type the ensure assigns on a condition for the code after a handler without a rescue (#119)" do
+        assert_type(<<-CRYSTAL) { union_of(int32, string) }
+          require "prelude"
+
+          x = 1
+          begin
+            x = 'c'
+            x = 2
+          ensure
+            x = "a string" if 1.even?
+          end
+          x
+          CRYSTAL
+      end
+
+      it "keeps a variable first assigned on a condition in the ensure nilable after the handler (#119)" do
+        assert_type(<<-CRYSTAL) { nilable int32 }
+          require "prelude"
+
+          begin
+            1
+          ensure
+            y = 1 if 1.even?
+          end
+          y
+          CRYSTAL
+      end
+
+      it "keeps a variable the body assigned non-nil after an ensure that loops and reassigns it (#119)" do
+        assert_type(<<-CRYSTAL) { int32 }
+          require "prelude"
+
+          begin
+            x = 1
+          ensure
+            while 1.even?
+              x = 2
+            end
+          end
+          x
+          CRYSTAL
+      end
+
+      it "keeps a variable that only the rescue assigned nilable after an ensure that reads and assigns it (#119)" do
+        assert_type(<<-CRYSTAL) { nilable int32 }
+          require "prelude"
+
+          begin
+            1.to_s
+          rescue
+            y = "a string"
+            y = 1
+          else
+          ensure
+            y.to_s
+            y = 2 if 1.even?
+          end
+          y
+          CRYSTAL
+      end
+
+      # The two values merge into one wider type while the ensure runs.
+      {% for values in [
+                         {"a tuple", "{1, 2}", %({"a", "b"}), "tuple_of([int32, int32])"},
+                         {"a named tuple", "{a: 1}", %({a: "x"}), "named_tuple_of({\"a\" => int32})"},
+                         {"an object", "Dog.new", "Cat.new", "types[\"Dog\"]"},
+                         {"an array", "[1]", %(["a"]), "array_of(int32)"},
+                         {"a proc", "->{ 1 }", "->{ nil }", "proc_of([int32])"},
+                       ] %}
+        it "keeps the type of {{values[0].id}} that another type of the same kind replaced in the rescue (#119)" do
+          assert_type(<<-CRYSTAL) { {{values[3].id}} }
+            require "prelude"
+
+            class Pet; end
+            class Dog < Pet; end
+            class Cat < Pet; end
+
+            x = {{values[1].id}}
+            begin
+              1
+            rescue
+              x = {{values[2].id}}
+              raise "again"
+            ensure
+              x = {{values[1].id}} if 1.even?
+            end
+            x
+            CRYSTAL
+        end
+      {% end %}
+
+      context "at the boundary of an exception handler, inside its ensure" do
+        it "gives the ensure every type assigned inside else (#119)" do
+          assert_type(<<-CRYSTAL) { union_of(int32, string) }
+            require "prelude"
+
+            x = 1
+            y = nil
+            begin
+              1
+            rescue
+              x = 2
+            else
+              x = "a string"
+              x = 3
+            ensure
+              y = x
+            end
+            y
+            CRYSTAL
+        end
+      end
+
+      context "just past the boundary of an exception handler, after its ensure" do
+        it "refuses a method of a type that only an exception could have left (#119)" do
+          expect_raises(Crystal::TypeException, "undefined method 'size' for Int32") do
+            semantic <<-CRYSTAL
+              require "prelude"
+
+              x = 1
+              begin
+                1
+              rescue
+              else
+                x = "a string"
+                x = 3
+              ensure
+                x.to_s
+              end
+              x.size
+              CRYSTAL
+          end
+        end
+      end
     end
-
-    it "keeps a type assigned in a rescue that always raises out of the code after a handler whose ensure {{description.id}} (#119)" do
-      assert_type(<<-CRYSTAL) { int32 }
-        require "prelude"
-
-        x = 1
-        begin
-          1
-        rescue
-          x = "a string"
-          raise "again"
-        ensure
-          {{ensure_body.id}}
-        end
-        x
-        CRYSTAL
-    end
-  {% end %}
-
-  it "keeps a type assigned in the ensure for the code after the handler (#119)" do
-    assert_type(<<-CRYSTAL) { char }
-      require "prelude"
-
-      x = 1
-      begin
-        1
-      rescue
-        x = 2
-      else
-        x = "a string"
-        x = 3
-      ensure
-        x = 'c'
-      end
-      x
-      CRYSTAL
-  end
-
-  it "narrows a variable the ensure fills in when it is nil (#119)" do
-    assert_type(<<-CRYSTAL) { int32 }
-      require "prelude"
-
-      x = 1.even? ? 1 : nil
-      begin
-        1
-      rescue
-        x = "a string"
-        raise "again"
-      ensure
-        x = 2 if x.nil?
-      end
-      x
-      CRYSTAL
-  end
-
-  it "keeps a type the ensure assigns on a condition for the code after a handler without a rescue (#119)" do
-    assert_type(<<-CRYSTAL) { union_of(int32, string) }
-      require "prelude"
-
-      x = 1
-      begin
-        x = 'c'
-        x = 2
-      ensure
-        x = "a string" if 1.even?
-      end
-      x
-      CRYSTAL
-  end
-
-  it "keeps a variable first assigned on a condition in the ensure nilable after the handler (#119)" do
-    assert_type(<<-CRYSTAL) { nilable int32 }
-      require "prelude"
-
-      begin
-        1
-      ensure
-        y = 1 if 1.even?
-      end
-      y
-      CRYSTAL
-  end
-
-  it "keeps a variable the body assigned non-nil after an ensure that loops and reassigns it (#119)" do
-    assert_type(<<-CRYSTAL) { int32 }
-      require "prelude"
-
-      begin
-        x = 1
-      ensure
-        while 1.even?
-          x = 2
-        end
-      end
-      x
-      CRYSTAL
-  end
-
-  it "gives the ensure every type assigned inside else (#119)" do
-    assert_type(<<-CRYSTAL) { union_of(int32, string) }
-      require "prelude"
-
-      x = 1
-      y = nil
-      begin
-        1
-      rescue
-        x = 2
-      else
-        x = "a string"
-        x = 3
-      ensure
-        y = x
-      end
-      y
-      CRYSTAL
   end
 end
