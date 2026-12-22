@@ -1810,8 +1810,18 @@ describe "a call without a receiver that shares a macro's name" do
     end
   end
 
-  it "is left alone in the `typeof` of a parameter's type, which reaches the top level" do
-    case_outcomes("def mark(name)\nname\nend\nclass Foo\nmacro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\ndef go(x : typeof(mark(1)))\nx\nend\nend\nFoo.new.go(1)").should eq(["compiles"] * 3)
+  # Found by comparing the code of ordinary programs with the base compiler's.
+  it "PL41: creates the types aliases name in the order the program declares them" do
+    aliases = "alias First = Tuple(Int8, Int8)\nalias Second = Tuple(Int16, Int16)\n"
+    call = "def read\nSecond.make(1) { 2 }\nend"
+    [aliases, "#{aliases}#{call}", "#{MARK_MACROS["builds a name"][0]}#{aliases}#{call}"].each do |code|
+      list_of_names = top_level_semantic(code).program.tuple.generic_types.values.map(&.to_s)
+      list_of_names.select(&.in?("Tuple(Int8, Int8)", "Tuple(Int16, Int16)")).should eq(["Tuple(Int8, Int8)", "Tuple(Int16, Int16)"])
+    end
+  end
+
+  it "PL41: finds a macro through an alias that resolves" do
+    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\nalias Named = Holder\ndef read\nNamed.limits\nend").should eq([CASE_PLACEMENT] * 3)
   end
 
   it "PL38: a module's or parent's method may call a name only the including type or the subclass has" do

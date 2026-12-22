@@ -88,9 +88,9 @@ module Crystal
     @receiver : Type
     # The methods whose blocks hold the node being read, outermost first.
     @names_of_block_calls = [] of String
-    # Whether the node being read is part of a type, where a `typeof` is
-    # typed from the top level.
-    @is_inside_a_type = false
+    # Whether the body being read holds an annotation, or macro text that
+    # starts one.
+    @holds_an_annotation = false
     # Every type the program declares, read once a call needs it.
     @list_of_declared_types : Array(Type)?
     @list_of_macros : Set(Macro)
@@ -120,7 +120,7 @@ module Crystal
 
         @scope = body.scope
         @receiver = body.receiver
-        @is_inside_a_type = node.is_a?(TypeOf)
+        @holds_an_annotation = node.is_a?(Def) ? node.holds_an_annotation? : AnnotationFinder.new.found_in?(node)
         node.accept self
       end
     end
@@ -134,11 +134,7 @@ module Crystal
       node.parsed_annotations.try &.each do |ann|
         @program.check_annotation_without_declaration(ann, @scope)
       end
-      node.default_value.try &.accept self
-      was_inside_a_type, @is_inside_a_type = @is_inside_a_type, true
-      node.restriction.try &.accept self
-      @is_inside_a_type = was_inside_a_type
-      false
+      true
     end
 
     def visit(node : MacroLiteral) : Bool
@@ -187,8 +183,15 @@ module Crystal
 
     # Checks *node* when it calls a macro. Returns whether what is written
     # inside it is code.
+    #
+    # Looking a receiver up resolves the alias it names and creates the types
+    # that alias writes, ahead of the order a program without annotations
+    # has. So this looks up only the calls that can matter: one that shares a
+    # listed macro's name, and one whose arguments may hold an annotation.
     private def check_call(node : Call) : Bool
-      return true unless node.has_any_args? || node.block || @names_of_macros.includes?(node.name)
+      unless @names_of_macros.includes?(node.name)
+        return true unless @holds_an_annotation && (node.has_any_args? || node.block)
+      end
       a_macro = macro_called_by(node) || return true
       check_macro_call(node, a_macro)
       false
@@ -247,8 +250,6 @@ module Crystal
     # a method or another macro of that name.
     private def reaches_everywhere?(node : Call, a_macro : Macro) : Bool
       return true if node.global?
-      return false if @is_inside_a_type && answers_otherwise?(@program, node, a_macro)
-
       in_with_block = @names_of_block_calls.any? { |name| yields_with_an_object?(name) }
       declared_types.each do |type|
         {type, type.metaclass}.each do |receiver|
@@ -311,6 +312,35 @@ module Crystal
 
     private def raise_at(location : Location, message : String) : NoReturn
       Nop.new.at(location).raise message
+    end
+
+    # Looks for an annotation, or macro text that starts one.
+    private class AnnotationFinder < Visitor
+      @is_found = false
+
+      def found_in?(node : ASTNode) : Bool
+        node.accept self
+        @is_found
+      end
+
+      def visit(node : Annotation) : Bool
+        @is_found = true
+        false
+      end
+
+      def visit(node : Arg) : Bool
+        @is_found = true if node.parsed_annotations
+        !@is_found
+      end
+
+      def visit(node : MacroLiteral) : Bool
+        @is_found = true if node.list_of_annotation_heads
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        !@is_found
+      end
     end
 
     # Looks for `with object yield` in a method's body. Macro text that
