@@ -629,13 +629,11 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : CStructOrUnionDef)
-    annotations = read_annotations(resolve_names: node.union?)
+    annotations = read_annotations
 
     packed = false
-    unless node.union?
-      process_annotations(annotations) do |ann|
-        packed = true if ann == @program.packed_annotation
-      end
+    process_annotations(annotations) do |ann|
+      packed = true if ann == @program.packed_annotation && !node.union?
     end
 
     type = current_type.types[node.name]?
@@ -668,7 +666,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : TypeDef)
-    annotations = read_annotations(resolve_names: true)
+    annotations = read_annotations
+    # No annotation changes a lib type, but its name must still resolve.
+    process_annotations(annotations) { }
     type = current_type.types[node.name]?
 
     if type

@@ -670,15 +670,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   # Returns the current annotations and clears them for subsequent readers.
-  # Set *resolve_names* for targets that otherwise ignore annotation arguments.
-  def read_annotations(*, resolve_names : Bool = false) : Array(Annotation)?
+  def read_annotations
     annotations = @annotations
     @annotations = nil
-    if resolve_names && annotations
-      # A local inside a method resolves names in the method's defining scope.
-      lookup_scope = @path_lookup || @scope || @current_type
-      annotations.each { |ann| lookup_annotation(ann, lookup_scope) }
-    end
     annotations
   end
 end

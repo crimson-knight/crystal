@@ -224,7 +224,36 @@ module Crystal
 
     def visit_any(node)
       @unreachable = false
+      mark_annotated_statement(node) if @annotations && !@annotated_statement
       super
+    end
+
+    # Every annotation in code this visitor reaches is checked where it is
+    # written. Lowering reorders, wraps or drops the statement that follows, so
+    # no check tied to that statement sees them all.
+    def visit(node : Annotation)
+      lookup_annotation(node, @path_lookup || @scope || @current_type)
+      @annotated_statement = nil
+      super
+    end
+
+    # The start of the statement the pending annotations were written on.
+    # Lowering keeps it on the statement's target, so a class variable that is
+    # only read by the statement is told apart from an annotated one.
+    @annotated_statement : Location?
+
+    private def mark_annotated_statement(node : ASTNode) : Nil
+      case node
+      when Annotation, Expressions, Nop, Call, MacroExpression, MacroIf, MacroFor
+        # Not the statement itself, or it expands into the statement.
+      else
+        @annotated_statement = node.location
+      end
+    end
+
+    private def annotated?(target : ClassVar) : Bool
+      start = @annotated_statement
+      start.nil? || target.location.nil? || target.location == start
     end
 
     def visit(node : FileNode)
@@ -504,8 +533,6 @@ module Crystal
     def visit(node : TypeDeclaration)
       case var = node.var
       when Var
-        read_annotations(resolve_names: true) if @annotations
-
         if @meta_vars[var.name]?
           node.raise "variable '#{var.name}' already declared"
         end
@@ -566,8 +593,6 @@ module Crystal
     def visit(node : UninitializedVar)
       case var = node.var
       when Var
-        read_annotations(resolve_names: true) if @annotations
-
         if @vars[var.name]?
           var.raise "variable '#{var.name}' already declared"
         end
@@ -755,7 +780,7 @@ module Crystal
     end
 
     def visit(node : ClassVar)
-      thread_local = check_class_var_annotations
+      thread_local = annotated?(node) && check_class_var_annotations
 
       var = visit_class_var node
       var.thread_local = true if thread_local
@@ -819,7 +844,6 @@ module Crystal
     end
 
     def type_assign(target : Var, value, node, restriction = nil)
-      read_annotations(resolve_names: true) if @annotations
       value.accept self
 
       var_name = target.name
@@ -989,7 +1013,7 @@ module Crystal
     end
 
     def type_assign(target : ClassVar, value, node)
-      thread_local = check_class_var_annotations
+      thread_local = annotated?(target) && check_class_var_annotations
 
       # Outside a def is already handled by ClassVarsInitializerVisitor
       # (@exp_nest is 1 if we are at the top level because it was incremented
@@ -2342,29 +2366,7 @@ module Crystal
       false
     end
 
-    # Lowering preserves the statement start on each wrapper and the write.
-    # Stop at a different start so a separate branch can't claim the tags.
-    private def local_assignment_at?(node : ASTNode, start : Location) : Bool
-      return false unless node.location == start
-
-      case node
-      when Assign
-        node.target.is_a?(Var)
-      when And, Or
-        # A postfix condition can wrap &&= or ||= before literal expansion.
-        local_assignment_at?(node.right, start)
-      when If
-        local_assignment_at?(node.then, start) || local_assignment_at?(node.else, start)
-      else
-        false
-      end
-    end
-
     def visit(node : If)
-      if @annotations && (start = node.location)
-        read_annotations(resolve_names: true) if local_assignment_at?(node, start)
-      end
-
       request_type_filters do
         node.cond.accept self
       end

@@ -1400,7 +1400,7 @@ describe Crystal::MainVisitor do
       end
     end
 
-    it "consumes both local tags before the postfix condition and the next statement" do
+    it "keeps both local tags off the postfix condition and the next statement" do
       assert_type(<<-CRYSTAL) { int32 }
         class Example
           annotation Tag; end
@@ -1442,7 +1442,7 @@ describe Crystal::MainVisitor do
           error.message.should eq("undefined constant NoSuchAnnotation")
         end
 
-        it "consumes both lexical tags before either class variable is read" do
+        it "keeps both lexical tags off either class variable read" do
           source = <<-CRYSTAL
             class Example
               annotation Tag; end
@@ -1470,11 +1470,92 @@ describe Crystal::MainVisitor do
       end
     end
 
-    it "checks the condition first when a separate branch contains the assignment" do
-      error = expect_raises(Crystal::TypeException) do
-        semantic "@[NoSuchAnnotation]; if MissingCondition; value = 1; end"
+    # Each shape is lowered so that the write is wrapped, reordered or dropped.
+    [
+      "value : Int32 = 1 if true",
+      "value = uninitialized Int32 unless false",
+      "a, b = 1, 2 if true",
+      "*_, a, b = 1, 2, 3",
+      "value = 1 rescue 2 if true",
+      "value = 1 ensure 2 if true",
+      "value = false; value ||= true rescue false if true",
+      "if MissingCondition; value = 1; end",
+      "1 + 1",
+    ].each do |statement|
+      it "rejects an invalid annotation before `#{statement}`" do
+        {
+          "NoSuchAnnotation" => "undefined constant NoSuchAnnotation",
+          "Int32"            => "Int32 is not an annotation, it's a struct",
+        }.each do |name, message|
+          error = expect_raises(Crystal::TypeException) { semantic "@[#{name}]; #{statement}" }
+          error.message.should eq(message)
+        end
       end
-      error.message.should eq("undefined constant MissingCondition")
+    end
+
+    it "rejects an unknown annotation before a write that never completes" do
+      error = expect_raises(Crystal::TypeException) do
+        semantic "def foo; @[NoSuchAnnotation]; value = return; end; foo"
+      end
+      error.message.should eq("undefined constant NoSuchAnnotation")
+    end
+
+    [
+      "value : Int32 = 1 if @@enabled",
+      "a, b = 1, 2 if @@enabled",
+      "*_, a = @@count, 2",
+      "value = 1 rescue 2 if @@enabled",
+      "value = return @@count",
+      "value = (@@count = 2)",
+    ].each do |statement|
+      it "keeps a tag off the class variable inside `#{statement}`" do
+        assert_type(<<-CRYSTAL) { int32 }
+          class Example
+            annotation Tag; end
+            @@enabled = true
+            @@count = 1
+
+            def self.read
+              @[Tag]
+              #{statement}
+              1
+            end
+          end
+          Example.read
+          CRYSTAL
+      end
+    end
+
+    {"||=", "&&="}.each do |operator|
+      it "applies ThreadLocal to the class variable written with `#{operator}`" do
+        result = semantic <<-CRYSTAL
+          class Example
+            @@flag : Int32? = nil
+
+            def self.read
+              @[ThreadLocal]
+              @@flag #{operator} 1
+            end
+          end
+          Example.read
+          CRYSTAL
+        result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_true
+      end
+
+      it "rejects another defined annotation on the class variable written with `#{operator}`" do
+        assert_error <<-CRYSTAL, "class variables can only be annotated with ThreadLocal"
+          annotation Tag; end
+          class Example
+            @@flag : Int32? = nil
+
+            def self.read
+              @[Tag]
+              @@flag #{operator} 1
+            end
+          end
+          Example.read
+          CRYSTAL
+      end
     end
   end
 
@@ -1507,7 +1588,7 @@ end
 
 describe Crystal::SemanticVisitor do
   describe "#read_annotations" do
-    it "consumes the annotations before visiting the assigned value" do
+    it "keeps the annotation off a class variable in the assigned value" do
       assert_type(<<-CRYSTAL) { int32 }
         annotation Tag; end
         class Example
