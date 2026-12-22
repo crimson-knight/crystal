@@ -35,6 +35,7 @@ class Crystal::TypeWorklist
     end
     result = scope.lookup_type?(declared_result, self_type: receiver, allow_typeof: false)
     return false unless result
+    # The lookup unwraps a plain alias but returns a recursive one as an `AliasType`.
     resolved_result = result.remove_alias
     return false unless resolved_result == copy.target.type?
     return false if resolved_result.abstract? || resolved_result.is_a?(UnionType)

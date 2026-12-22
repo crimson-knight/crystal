@@ -473,9 +473,10 @@ describe "crystal tool type-worklist" do
     rows.map(&.typed_copies).should eq([1, 1])
   end
 
-  it "keeps a union result in the list whether it is written directly or through an alias" do
+  it "keeps a union result in the list whether it is written directly, through an alias or through a recursive alias" do
     rows = worklist(<<-CRYSTAL)
       alias MaybeCount = Int32?
+      alias Nested = Int32 | Array(Nested)
       alias Count = Int32
       def direct(value : Int32) : Int32?
         value > 0 ? value : nil
@@ -483,14 +484,18 @@ describe "crystal tool type-worklist" do
       def through_alias(value : Int32) : MaybeCount
         value > 0 ? value : nil
       end
+      def through_recursive_alias(value : Int32) : Nested
+        value > 0 ? value : [] of Nested
+      end
       def exact_alias(value : Int32) : Count
         value
       end
       direct(1)
       through_alias(1)
+      through_recursive_alias(1)
       exact_alias(1)
       CRYSTAL
-    rows.map(&.subject).should eq(["::direct", "::through_alias"])
+    rows.map(&.subject).should eq(["::direct", "::through_alias", "::through_recursive_alias"])
   end
 
   it "requires an allocation and excludes bypasses of initialize and aliased fields" do
