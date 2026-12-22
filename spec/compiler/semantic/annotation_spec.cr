@@ -1692,7 +1692,27 @@ describe Crystal::SemanticVisitor do
       end
     end
 
+    context "at the boundary, where the annotation is written through an alias" do
+      {
+        "an instance variable"               => %(alias Short = Tag; class Example; @[Short]; @x : Int32 = 1; end; annotation Tag; end; Example.new; 1),
+        "an include"                         => %(module Helper; end; alias Short = Tag; class Example; @[Short]; include Helper; end; annotation Tag; end; 1),
+        "a statement"                        => %(alias Short = Tag; @[Short]; value = 1; annotation Tag; end; value),
+        "a statement, by an aliased module"  => %(alias Short = Later; @[Short::Tag]; value = 1; module Later; annotation Tag; end; end; value),
+        "a statement, by a nested alias"     => %(module Later; alias Short = Tag; end; @[Later::Short]; value = 1; module Later; annotation Tag; end; end; value),
+        "a statement, by a global path"      => %(alias Short = Tag; @[::Short]; value = 1; annotation Tag; end; value),
+        "a statement, after the declaration" => %(annotation Tag; end; alias Short = Tag; @[Short]; value = 1; value),
+      }.each do |target, code|
+        it "accepts the annotation of #{target}" do
+          assert_type(code) { int32 }
+        end
+      end
+    end
+
     context "just past the boundary, with an unknown annotation" do
+      it "rejects an alias to it on a statement" do
+        assert_error "alias Short = NoSuchAnnotation; @[Short]; value = 1", "undefined constant NoSuchAnnotation"
+      end
+
       it "rejects it on an include and an extend" do
         {"include", "extend"}.each do |keyword|
           assert_error "module Helper; end; @[NoSuchAnnotation]; #{keyword} Helper", "undefined constant NoSuchAnnotation"

@@ -559,8 +559,25 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   # recorded now. Any other name can still be declared later: the statement it
   # is on checks it, or `MainVisitor` does.
   def visit(node : Annotation) : Bool
-    node.resolved = true if current_type.lookup_type?(node.path, allow_typeof: false).is_a?(AnnotationType)
+    node.resolved = true if names_declared_annotation?(node.path)
     super
+  end
+
+  # Resolving an alias here would fail for good when its target is declared
+  # later, so a path that goes through an alias is left to the later checks.
+  private def names_declared_annotation?(path : Path) : Bool
+    type = path.global? ? program : current_type
+    location = path.location unless path.global?
+
+    path.names.each_with_index do |name, i|
+      return false if type.is_a?(AliasType)
+
+      first = i == 0
+      type = type.lookup_path_item(name, lookup_self: first, lookup_in_namespace: first, include_private: first, location: location)
+      return false unless type.is_a?(Type)
+    end
+
+    type.is_a?(AnnotationType)
   end
 
   def visit(node : Include)
