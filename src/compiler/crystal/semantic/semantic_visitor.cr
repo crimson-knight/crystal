@@ -672,6 +672,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     @current_type = type
     read_annotations
     yield
+    # An annotation left at the end of the type's body belongs to nothing,
+    # and its name is one the body can see.
+    drop_annotations
     @current_type = old_type
   end
 

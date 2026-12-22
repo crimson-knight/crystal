@@ -1756,6 +1756,141 @@ private def case_outcomes(code : String, message : String = CASE_PLACEMENT) : Ar
   ].map { |text| text.includes?(message) ? message : text }
 end
 
+# A macro whose text writes a bounded method, and one whose text builds an
+# annotation's name: both are legal to call outside a body.
+private MARK_MACROS = {
+  "writes Bounds" => {"macro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\n", CASE_PLACEMENT},
+  "builds a name" => {"macro mark(name)\n@[{{ name }}]\ndef marked\nend\nend\nmark(Deprecated)\n", CASE_COMPUTED},
+}
+
+describe "a call without a receiver that shares a macro's name" do
+  MARK_MACROS.each do |kind, (mark_macro, message)|
+    # Each program calls a method; the macro never runs inside a body.
+    {
+      "an instance method"                       => "class Foo\ndef mark(name)\nname\nend\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "a getter"                                 => "class Foo\ndef initialize(@mark : Int32)\nend\ndef mark\n@mark\nend\ndef go\nmark\nend\nend\nFoo.new(1).go",
+      "an inherited method"                      => "class Base\ndef mark(name)\nname\nend\nend\nclass Foo < Base\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "an included method"                       => "module Marks\ndef mark(name)\nname\nend\nend\nclass Foo\ninclude Marks\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "a class method, from a class method"      => "class Foo\ndef self.mark(name)\nname\nend\ndef self.go\nmark(1)\nend\nend\nFoo.go",
+      "a method of the type that includes it"    => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\ninclude Runs\ndef mark(name)\nname\nend\nend\nFoo.new.go",
+      "a class method of the type it extends"    => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\nextend Runs\ndef self.mark(name)\nname\nend\nend\nFoo.go",
+      "a method of the only subclass"            => "abstract class Base\ndef go\nmark(1)\nend\nend\nclass Foo < Base\ndef mark(name)\nname\nend\nend\nFoo.new.go",
+      "a class method of the only subclass"      => "abstract class Base\ndef self.go\nmark(1)\nend\nend\nclass Foo < Base\ndef self.mark(name)\nname\nend\nend\nFoo.go",
+      "a method of a generic subclass"           => "abstract class Base(T)\ndef go\nmark(1)\nend\nend\nclass Foo(U) < Base(U)\ndef mark(name)\nname\nend\nend\nFoo(Int32).new.go",
+      "a method of the object a block runs with" => "class Foo\ndef mark(name)\nname\nend\nend\ndef configure(&)\nwith Foo.new yield\nend\ndef go\nconfigure { mark(1) }\nend\ngo",
+    }.each do |place, code|
+      it "PL36: is left alone when it reaches #{place} (#{kind})" do
+        case_outcomes("#{mark_macro}#{code}").should eq(["compiles"] * 3)
+      end
+    end
+
+    it "PL37: is refused, called or not, when only a class method hides the macro from an instance method (#{kind})" do
+      code = "#{mark_macro}class Foo\ndef self.mark(name)\nname\nend\ndef go\nmark(Deprecated)\nend\nend\n"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+
+    it "is refused, called or not, when only an instance method hides the macro from a class method (#{kind})" do
+      code = "#{mark_macro}class Foo\ndef mark(name)\nname\nend\ndef self.go\nmark(Deprecated)\nend\nend\n"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+
+    it "is refused in a block when no type has a method of that name (#{kind})" do
+      code = "#{mark_macro}def go\n[1].each { mark(Deprecated) }\nend\n"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+
+    it "is refused in an ordinary block even when some type has a method of that name (#{kind})" do
+      code = "#{mark_macro}class Other\ndef mark(name)\nname\nend\nend\ndef go\n[1].each { mark(Deprecated) }\nend\n"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+
+    it "is refused in a module's method when every type that includes it reaches the macro (#{kind})" do
+      code = "#{mark_macro}module Runs\ndef go\nmark(Deprecated)\nend\nend\nclass Foo\ninclude Runs\nend\n"
+      case_outcomes(code, message).should eq([message] * 3)
+    end
+  end
+
+  it "is left alone in the `typeof` of a parameter's type, which reaches the top level" do
+    case_outcomes("def mark(name)\nname\nend\nclass Foo\nmacro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\ndef go(x : typeof(mark(1)))\nx\nend\nend\nFoo.new.go(1)").should eq(["compiles"] * 3)
+  end
+
+  it "PL38: a module's or parent's method may call a name only the including type or the subclass has" do
+    mark_macro = MARK_MACROS["writes Bounds"][0]
+    case_outcomes("#{mark_macro}module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\ninclude Runs\ndef mark(name)\nname\nend\nend\nFoo.new.go").should eq(["compiles"] * 3)
+    case_outcomes("#{mark_macro}abstract class Base\ndef go\nmark(1)\nend\nend\nclass Foo < Base\ndef mark(name)\nname\nend\nend\nFoo.new.go").should eq(["compiles"] * 3)
+  end
+
+  it "is checked where the compiler types it when another type may answer it" do
+    code = "macro mark\n@[Bounds(x: 1..2)]\ny = 1\nend\nclass Base\ndef go\nmark\n1\nend\nend\nclass Foo < Base\ndef mark\n1\nend\nend\n"
+    case_outcomes(code).should eq(["compiles"] * 3)
+    case_outcomes("#{code}Foo.new.go").should eq(["compiles"] * 3)
+    case_outcomes("#{code}Base.new.go").should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+end
+
+describe "an annotation at the end of a type's body" do
+  {
+    "module"                            => "module Mine\nannotation Foo\nend\nBODY\nend",
+    "class"                             => "class Mine\nannotation Foo\nend\nBODY\nend",
+    "generic class"                     => "class Mine(T)\nannotation Foo\nend\nBODY\nend",
+    "class, above an empty macro"       => "class Mine\nannotation Foo\nend\nmacro nothing\nend\nBODY\nnothing\nend",
+    "reopened class"                    => "class Mine\nannotation Foo\nend\nend\nclass Mine\nBODY\nend",
+    "module inside the one that has it" => "module Mine\nannotation Foo\nend\nmodule Inner\nBODY\nend\nend",
+  }.each do |place, code|
+    it "PL39: names what the body can see (#{place})" do
+      case_outcomes(code.sub("BODY", "@[Foo]")).should eq(["compiles"] * 3)
+      case_outcomes(code.gsub("Foo", "Bounds").sub("BODY", "@[Bounds]")).should eq(["compiles"] * 3)
+    end
+
+    it "is refused there when it is the built-in Bounds or names nothing (#{place})" do
+      case_outcomes(code.sub("BODY", "@[Bounds(x: 1..2)]")).should eq([CASE_PLACEMENT] * 3)
+      case_outcomes(code.sub("BODY", "@[Nothing]"), "undefined constant Nothing").should eq(["undefined constant Nothing"] * 3)
+    end
+  end
+
+  it "does not reach the declaration after the type" do
+    program = top_level_semantic("annotation Foo\nend\nclass Mine\n@[Foo]\nend\nclass After\nend").program
+    program.types["After"].annotations(program.types["Foo"].as(Crystal::AnnotationType)).should be_nil
+  end
+end
+
+describe "a type parameter a generic parent or module passes on" do
+  {
+    "a class"                      => "class Crate(T)\nend\nclass Sub(U) < Crate(U)\nDEF\nend",
+    "a module"                     => "module Shelf(T)\nend\nclass Sub(U)\ninclude Shelf(U)\nDEF\nend",
+    "a class two levels up"        => "class Crate(T)\nend\nclass Middle(V) < Crate(V)\nend\nclass Sub(U) < Middle(U)\nDEF\nend",
+    "a class given an Array of it" => "class Crate(T)\nend\nclass Sub(U) < Crate(Array(U))\nDEF\nend",
+  }.each do |parent, code|
+    {"T" => ":non_nil", "T?" => ":nilable", "T.class" => ":non_nil", "Array(T)" => "1..2", "Array(T.class)" => "1..2", "{T, Int32}" => ":non_nil"}.each do |type, rule|
+      it "CT18: is not a concrete type: #{type}, from #{parent}" do
+        message = "@[Bounds] needs a concrete type for 'x', not "
+        case_outcomes(code.sub("DEF", "@[Bounds(x: #{rule})]\ndef a(x : #{type})\nend"), message).should eq([message] * 3)
+      end
+    end
+  end
+
+  it "is concrete when the parent is given a concrete type" do
+    case_outcomes("class Crate(T)\nend\nclass Sub < Crate(Int32)\n@[Bounds(x: 1..2)]\ndef a(x : T)\nend\nend").should eq(["compiles"] * 3)
+    case_outcomes("class Crate(T)\nend\nclass Sub(U) < Crate(Int32)\n@[Bounds(x: 1..2)]\ndef a(x : T)\nend\nend").should eq(["compiles"] * 3)
+  end
+
+  it "leaves a type of that name in the class's own body alone" do
+    case_outcomes("class Crate(T)\nend\nclass Sub(U) < Crate(U)\nclass T\nend\n@[Bounds(x: :non_nil)]\ndef a(x : T)\nend\nend").should eq(["compiles"] * 3)
+  end
+end
+
+describe "documented limits of @[Bounds]" do
+  it "PL40 limit: treats the arguments of another annotation as data" do
+    case_outcomes("annotation Foo\nend\n@[Foo(begin; @[Bounds(x: 1..2)]; 1; end)]\ndef read\nend").should eq(["compiles"] * 3)
+  end
+
+  it "CT19 limit: takes an optional number by its width, because the language keeps Int out of unions" do
+    message = "can't use Int in unions yet, use a more specific type"
+    case_outcomes("@[Bounds(x: 1..2)]\ndef read(x : Int?)\nend", message).should eq([message] * 3)
+    case_outcomes("@[Bounds(x: 1..2)]\ndef read(x : Int32?)\nend").should eq(["compiles"] * 3)
+  end
+end
+
 describe "case book: placement" do
   {
     "PL01: an unread top-level constant's value"         => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
@@ -2342,7 +2477,7 @@ end
 private def check_body(program_code : String, body_code : String, scope_name : String? = nil) : Nil
   program = top_level_semantic(program_code).program
   scope = scope_name ? program.types[scope_name] : program
-  body = Crystal::UnreadBody.new(parse(body_code), scope)
+  body = Crystal::UnreadBody.new(parse(body_code), scope, scope)
   Crystal::CheckAnnotationsInsideBodies.new(program, [body], program.list_of_macros_holding_annotations, program.names_of_aliases).perform
 end
 
@@ -2422,14 +2557,14 @@ describe Crystal::Program do
   describe "#check_annotations_inside" do
     it "accepts a body whose annotations are declared" do
       program = top_level_semantic("annotation Mark\nend").program
-      program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Mark]\ny = 1\ny\nend"), program)]).should be_nil
+      program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Mark]\ny = 1\ny\nend"), program, program)]).should be_nil
     end
 
     context "at the boundary" do
       it "accepts no bodies, and a body that holds no annotation" do
         program = top_level_semantic("annotation Mark\nend").program
         program.check_annotations_inside([] of Crystal::UnreadBody).should be_nil
-        program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n1\nend"), program)]).should be_nil
+        program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n1\nend"), program, program)]).should be_nil
       end
     end
 
@@ -2437,7 +2572,7 @@ describe Crystal::Program do
       it "refuses Bounds inside a body" do
         program = top_level_semantic("annotation Mark\nend").program
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
-          program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend"), program)])
+          program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend"), program, program)])
         end
       end
     end
@@ -2470,7 +2605,7 @@ describe Crystal::CheckAnnotationsInsideBodies do
         unmarked = parse("def read\n@[Bounds(x: 1..2)]\n1\nend").as(Crystal::Def)
         unmarked.holds_an_annotation = false
         program = top_level_semantic("").program
-        Crystal::CheckAnnotationsInsideBodies.new(program, [Crystal::UnreadBody.new(unmarked, program)], Array(Crystal::Macro).new, Set(String).new).perform.should be_nil
+        Crystal::CheckAnnotationsInsideBodies.new(program, [Crystal::UnreadBody.new(unmarked, program, program)], Array(Crystal::Macro).new, Set(String).new).perform.should be_nil
       end
     end
 

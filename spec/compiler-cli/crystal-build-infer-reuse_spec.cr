@@ -521,6 +521,25 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "types the whole program again when a removed method hid a macro that writes @[Bounds]" do
+    with_project("infer-reuse-hidden-macro") do |project|
+      total = "  def total : Int32\n"
+      macro_text = "macro limits\n  @[Bounds(x: 1..2)]\n  def limited(x : Int32) : Int32\n    x\n  end\nend\n\n"
+      caller = "  def spare : Int32\n    limits\n  end\n\n"
+      hiding = "  def limits : Int32\n    2\n  end\n\n"
+      project.write("main.cr", macro_text + MAIN.sub(total, "#{hiding}#{caller}#{total}"))
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+
+      project.write("main.cr", macro_text + MAIN.sub(total, "#{caller}#{total}"))
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("Macro 'limits' writes @[Bounds] at ")
+      report["reused"].as_bool.should be_false
+      report["reason"].as_s.should contain("removed method 'limits' has the name of a macro that writes an annotation")
+    end
+  end
+
   it "refuses, as a fresh build does, a @[Bounds] that an inserted method takes, and a limit whose constant changed" do
     with_project("infer-reuse-moved-bounds") do |project|
       greet = "  def greet(name : String) : String\n"

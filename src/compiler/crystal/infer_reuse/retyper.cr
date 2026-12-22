@@ -375,6 +375,7 @@ module Crystal::InferReuse
       end
       list_of_removals = @list_of_file_edits.flat_map(&.list_of_removed_defs).map do |removed|
         program_def = find_program_def(def_by_location, removed.old_def.name, removed.filename, removed.old_line, removed.old_column)
+        check_hides_no_macro(program_def)
         {program_def, removed}
       end
       list_of_removed_instances = list_of_removals.flat_map { |(program_def, removed)| removable_instances(program_def, removed) }
@@ -403,9 +404,9 @@ module Crystal::InferReuse
       # A fresh build checks the annotations inside every body once its
       # top-level pass ends, called or not; the added and edited bodies get
       # the same check here.
-      list_of_new_bodies = list_of_added.map { |a_def| UnreadBody.new(a_def, a_def.owner.instance_type) }
+      list_of_new_bodies = list_of_added.map { |a_def| UnreadBody.new(a_def, a_def.owner.instance_type, a_def.owner) }
       list_of_retypes.each do |(program_def, changed)|
-        list_of_new_bodies << UnreadBody.new(changed.new_def, program_def.owner.instance_type)
+        list_of_new_bodies << UnreadBody.new(changed.new_def, program_def.owner.instance_type, program_def.owner)
       end
       program.check_annotations_inside(list_of_new_bodies)
 
@@ -565,6 +566,13 @@ module Crystal::InferReuse
         read_instance = read_type.metaclass? ? read_type.instance_type : read_type
         refuse.call("belongs to #{owner_instance}, which a macro asked overrides? about (#{read_type})") if related?(read_instance, owner_instance)
       end
+    end
+
+    # A call the removed method answered can now reach a macro that writes an
+    # annotation. Only a fresh build reads every body for such a call.
+    private def check_hides_no_macro(removed_def : Def) : Nil
+      return unless program.list_of_macros_holding_annotations.any? { |a_macro| a_macro.name == removed_def.name }
+      raise Refusal.new("removed method '#{removed_def.name}' has the name of a macro that writes an annotation")
     end
 
     # Runs again every macro expansion that listed methods of a type whose

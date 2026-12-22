@@ -511,7 +511,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     replaced = target_type.add_def node
     @program.list_of_bounded_methods << node if node.annotation(@program.bounds_annotation)
-    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type)
+    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type, target_type)
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -949,7 +949,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     # This pass does not visit a constant's value (it is typed where the
     # constant is used); its annotations are checked once every declaration
     # is known.
-    @list_of_unread_bodies << UnreadBody.new(value, current_type)
+    @list_of_unread_bodies << UnreadBody.new(value, current_type, current_type.metaclass)
 
     name = target.names.last
     scope = lookup_type_def_scope(target, target)
@@ -1077,7 +1077,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     if body = node.body
-      @list_of_unread_bodies << UnreadBody.new(body, current_type)
+      @list_of_unread_bodies << UnreadBody.new(body, current_type, current_type.metaclass)
     end
 
     external = External.new(node.name, external_args, node.body, node.real_name).at(node)
@@ -1193,7 +1193,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   # by this pass, so their annotations are checked once every declaration
   # is known, as a method body's are.
   def visit(node : TypeOf) : Bool
-    @list_of_unread_bodies << UnreadBody.new(node, current_type)
+    @list_of_unread_bodies << UnreadBody.new(node, current_type, current_type.metaclass)
     false
   end
 

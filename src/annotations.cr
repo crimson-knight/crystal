@@ -101,10 +101,13 @@ end
 # yours. Inside a method, a fun, a constant's value or a `typeof` it is an
 # error wherever the text writes it, called or not: in the body, in the text
 # of a macro block there, expanded or not, and in the text of a macro the
-# body calls by name. Macro arguments and macro parameter defaults are
-# data until the macro pastes them into code. The compiler checks that
-# code where the macro expands. A string or a comment that mentions
-# `@[Bounds(` is text. An annotation in macro text whose name an expression
+# body calls by name. When a subclass, a type that includes the module or
+# the object of a `with ... yield` block can answer that name with a method
+# or another macro, the compiler checks the call where it types it. Macro
+# arguments and macro parameter defaults are data until the macro pastes
+# them into code. The compiler checks that code where the macro expands.
+# The arguments of another annotation are data too. A string or a comment
+# that mentions `@[Bounds(` is text. An annotation in macro text whose name an expression
 # builds is an error; write the name out. What only expansion produces (the
 # output of a `{{ }}` expression, of a macro call written inside macro text,
 # or of a macro another macro calls) is refused where the compiler expands
@@ -119,8 +122,10 @@ end
 # restriction, such as `def initialize(@value : Int32)`, even when an
 # instance variable declaration already names the type. The type must be
 # concrete where it is written: a `forall` variable, a type parameter of the
-# enclosing generic type, `self` in a generic type and `typeof`, anywhere in
-# the restriction, are an error.
+# enclosing generic type or passed on to its parent, `self` in a generic type
+# and `typeof`, anywhere in the restriction, are an error. The language keeps
+# abstract number types such as `Int` out of unions, so an optional number
+# names its width: `Int32?`.
 # A range measures numeric values, characters in a String, items in an
 # Array, or bytes in `Bytes`. An array literal lists allowed scalar values.
 # Nil is allowed exactly when the corresponding type allows it. Use

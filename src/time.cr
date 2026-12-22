@@ -1056,7 +1056,8 @@ struct Time
 
   def_hash total_seconds, nanosecond
 
-  # Returns the number of days in *month* taking account of the *year*.
+  # Returns the number of days in *month* (value range: `1..12`) taking account
+  # of the *year*.
   #
   # The returned value is either `28`, `29`, `30` or `31` depending on the
   # month and whether *year* is leap.

@@ -1,8 +1,11 @@
 module Crystal
   # Code the top-level pass passes by without reading inside: a method or
   # fun with its parameters and body, a constant's value, or a `typeof`.
-  # *scope* is the type the names written inside are looked up from.
-  record UnreadBody, node : ASTNode, scope : Type
+  # *scope* is the type the names written inside are looked up from, and
+  # *receiver* the type a call without a receiver goes to: the type itself
+  # for an instance method, its metaclass for a class method and for code
+  # in the type's own body.
+  record UnreadBody, node : ASTNode, scope : Type, receiver : Type
 
   class Program
     BOUNDS_PLACEMENT_ERROR = "@[Bounds] applies to methods. Name the parameters on the method annotation"
@@ -71,11 +74,25 @@ module Crystal
   # is refused, and one whose name a macro expression builds is refused
   # because it cannot be read. The text of a macro the body calls by name
   # counts as the body's text, under both rules.
+  #
+  # A call without a receiver can reach a macro in one type and a method of
+  # the same name in another: in a subclass, in a type that includes the
+  # module, or in a block that runs `with` another object. Such a call is
+  # refused here only when it reaches the same macro everywhere it can run.
+  # Otherwise the main pass, which knows the type, checks what it expands.
   class CheckAnnotationsInsideBodies < Visitor
     COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun, constant or typeof must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
     PUT_BY_A_CALL       = "and this call puts it inside a method, fun, constant or typeof"
 
     @scope : Type
+    @receiver : Type
+    # The methods whose blocks hold the node being read, outermost first.
+    @names_of_block_calls = [] of String
+    # Whether the node being read is part of a type, where a `typeof` is
+    # typed from the top level.
+    @is_inside_a_type = false
+    # Every type the program declares, read once a call needs it.
+    @list_of_declared_types : Array(Type)?
     @list_of_macros : Set(Macro)
     @names_of_macros : Set(String)
 
@@ -85,6 +102,7 @@ module Crystal
     # a name a macro expression builds.
     def initialize(@program : Program, @list_of_bodies : Array(UnreadBody), list_of_macros : Array(Macro), names_of_aliases : Set(String))
       @scope = @program
+      @receiver = @program
       @list_of_macros = Set(Macro).new.compare_by_identity
       list_of_macros.each do |a_macro|
         @list_of_macros << a_macro if can_name_bounds?(a_macro, names_of_aliases)
@@ -101,6 +119,8 @@ module Crystal
         next if node.is_a?(Def) && !node.holds_an_annotation? && !reads_every_body
 
         @scope = body.scope
+        @receiver = body.receiver
+        @is_inside_a_type = node.is_a?(TypeOf)
         node.accept self
       end
     end
@@ -114,7 +134,11 @@ module Crystal
       node.parsed_annotations.try &.each do |ann|
         @program.check_annotation_without_declaration(ann, @scope)
       end
-      true
+      node.default_value.try &.accept self
+      was_inside_a_type, @is_inside_a_type = @is_inside_a_type, true
+      node.restriction.try &.accept self
+      @is_inside_a_type = was_inside_a_type
+      false
     end
 
     def visit(node : MacroLiteral) : Bool
@@ -152,6 +176,18 @@ module Crystal
     # Check its own text here and let the main pass check any argument
     # or default that the macro pastes into the expansion.
     def visit(node : Call) : Bool
+      reads_inside = check_call(node)
+      @names_of_block_calls << node.name if node.block
+      reads_inside
+    end
+
+    def end_visit(node : Call) : Nil
+      @names_of_block_calls.pop if node.block
+    end
+
+    # Checks *node* when it calls a macro. Returns whether what is written
+    # inside it is code.
+    private def check_call(node : Call) : Bool
       return true unless node.has_any_args? || node.block || @names_of_macros.includes?(node.name)
       a_macro = macro_called_by(node) || return true
       check_macro_call(node, a_macro)
@@ -167,6 +203,7 @@ module Crystal
     # text inside this body.
     private def check_macro_call(node : Call, a_macro : Macro) : Nil
       return unless @list_of_macros.includes?(a_macro)
+      return unless node.obj || reaches_everywhere?(node, a_macro)
 
       HeadFinder.new.heads_of(a_macro).each do |head|
         path = head.path
@@ -201,12 +238,104 @@ module Crystal
         found = receiver_type.remove_alias.metaclass.lookup_macro(node.name, node.args, node.named_args)
         found.is_a?(Macro) ? found : nil
       elsif receiver.nil?
-        node.lookup_macro(node.global? ? @program : @scope.metaclass)
+        node.lookup_macro(node.global? ? @program : @receiver)
+      end
+    end
+
+    # Whether *node*, a call without a receiver, reaches *a_macro* from every
+    # type its body can run in, and no type a block could run it `with` has
+    # a method or another macro of that name.
+    private def reaches_everywhere?(node : Call, a_macro : Macro) : Bool
+      return true if node.global?
+      return false if @is_inside_a_type && answers_otherwise?(@program, node, a_macro)
+
+      in_with_block = @names_of_block_calls.any? { |name| yields_with_an_object?(name) }
+      declared_types.each do |type|
+        {type, type.metaclass}.each do |receiver|
+          return false if runs_in?(receiver) && !node.lookup_macro(receiver).same?(a_macro)
+          return false if in_with_block && answers_otherwise?(receiver, node, a_macro)
+        end
+      end
+      true
+    end
+
+    # Whether *type* itself has a method or another macro that *node* names.
+    private def answers_otherwise?(type : Type, node : Call, a_macro : Macro) : Bool
+      found = type.lookup_macro(node.name, node.args, node.named_args)
+      return false if found.nil?
+      !(found.is_a?(Macro) && found.same?(a_macro))
+    end
+
+    # Whether a method called *name* runs its block `with` another object.
+    private def yields_with_an_object?(name : String) : Bool
+      @list_of_bodies.any? do |body|
+        node = body.node
+        node.is_a?(Def) && node.name == name && WithYieldFinder.new.found_in?(node)
+      end
+    end
+
+    # Whether the body, written for calls to `@receiver`, also runs for calls
+    # to *type*: a subclass of it, or a type that includes or extends it.
+    private def runs_in?(type : Type) : Bool
+      if @receiver.metaclass?
+        return false if !type.metaclass? || @receiver.instance_type.module?
+        inherits?(type.instance_type, @receiver.instance_type)
+      else
+        inherits?(type, @receiver)
+      end
+    end
+
+    private def inherits?(type : Type, ancestor : Type) : Bool
+      type.ancestors.any? do |found|
+        found == ancestor || (found.is_a?(GenericInstanceType) && found.generic_type == ancestor)
+      end
+    end
+
+    private def declared_types : Array(Type)
+      @list_of_declared_types ||= begin
+        list_of_types = [] of Type
+        add_types_in(@program, list_of_types)
+        @program.file_modules.each_value { |file_module| add_types_in(file_module, list_of_types) }
+        list_of_types
+      end
+    end
+
+    # An alias names a type that is already in the list.
+    private def add_types_in(namespace : Type, list_of_types : Array(Type)) : Nil
+      namespace.types?.try &.each_value do |type|
+        next if type.is_a?(AliasType)
+        list_of_types << type
+        add_types_in(type, list_of_types)
       end
     end
 
     private def raise_at(location : Location, message : String) : NoReturn
       Nop.new.at(location).raise message
+    end
+
+    # Looks for `with object yield` in a method's body. Macro text that
+    # mentions `yield` counts, because it can expand to one.
+    private class WithYieldFinder < Visitor
+      @is_found = false
+
+      def found_in?(a_def : Def) : Bool
+        a_def.body.accept self
+        @is_found
+      end
+
+      def visit(node : Yield) : Bool
+        @is_found = true if node.scope
+        !@is_found
+      end
+
+      def visit(node : MacroLiteral) : Bool
+        @is_found = true if node.value.includes?("yield")
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        !@is_found
+      end
     end
 
     # Collects the annotation starts in a macro's text.

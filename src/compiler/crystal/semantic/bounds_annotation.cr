@@ -98,7 +98,7 @@ module Crystal
       if scope.is_a?(GenericType)
         list_of_names.concat(scope.type_vars)
       end
-      reader = TypeVariableReader.new(list_of_names, scope.is_a?(GenericType))
+      reader = TypeVariableReader.new(list_of_names, scope)
       restriction.accept(reader)
       reader.found?
     end
@@ -113,14 +113,20 @@ module Crystal
     #   (`T::Nested` under `forall T` is looked up inside whatever `T`
     #   becomes), so the first name decides, at any depth: in a union, a
     #   generic's type or named arguments, a proc type, a metaclass or a
-    #   splat. `::T` names the top-level type.
+    #   splat. `::T` names the top-level type;
+    # - a path that starts with a type parameter of a generic parent or
+    #   module, when the owner passes one of its own type parameters there.
+    #   Under `class Pair < Crate(Int32)` that name means Int32.
     #
     # A generic's own name is a type, as the call matcher looks it up:
     # `T(Int32)` names a class `T` even under `forall T`.
     private class TypeVariableReader < Visitor
       getter? found : Bool = false
 
-      def initialize(@list_of_variable_names : Array(String), @owner_is_generic : Bool)
+      @owner_is_generic : Bool
+
+      def initialize(@list_of_variable_names : Array(String), @owner : Type)
+        @owner_is_generic = @owner.is_a?(GenericType)
       end
 
       def visit(node : TypeOf) : Bool
@@ -134,8 +140,18 @@ module Crystal
       end
 
       def visit(node : Path) : Bool
-        @found = true if !node.global? && @list_of_variable_names.includes?(node.names.first)
+        return false if node.global?
+        first_name = node.names.first
+        @found = true if @list_of_variable_names.includes?(first_name) || inherits_unbound?(first_name)
         false
+      end
+
+      # Whether *name* is a parent's type parameter that has no type until
+      # the owner's own type parameters do.
+      private def inherits_unbound?(name : String) : Bool
+        return false unless @owner_is_generic
+        found = @owner.lookup_path(Path.new(name))
+        found.is_a?(Type) && found.unbound?
       end
 
       def visit(node : Generic) : Bool
