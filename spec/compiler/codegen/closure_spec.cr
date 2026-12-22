@@ -1,6 +1,92 @@
 require "../../spec_helper"
 
+describe Crystal::MetaVar do
+  describe "#closure_in?" do
+    it "reserves a slot for a captured Nil value" do
+      program = Crystal::Program.new
+      result = Crystal::MetaVar.new("result", program.nil)
+      result.context = program
+      result.mark_as_closured
+      result.closure_in?(program).should be_true
+    end
+
+    context "at the boundary of a captured value" do
+      it "reserves a slot only in the owning context after capture" do
+        program = Crystal::Program.new
+        listener = Crystal::MetaVar.new("listener", program.uint8)
+        listener.context = program
+        listener.closure_in?(program).should be_false
+
+        listener.mark_as_closured
+        listener.closure_in?(program).should be_true
+        listener.closure_in?(nil).should be_false
+      end
+    end
+
+    context "just past the boundary when assignment never returns" do
+      it "keeps the capture but omits its storage" do
+        program = Crystal::Program.new
+        listener = Crystal::MetaVar.new("listener", program.no_return)
+        listener.context = program
+        listener.mark_as_closured
+        listener.closured?.should be_true
+        listener.closure_in?(program).should be_false
+      end
+    end
+  end
+end
+
 describe "Code gen: closure" do
+  it "only captures a value when the factory returns (#147)" do
+    run(<<-CRYSTAL).to_b.should be_true
+      require "prelude"
+
+      class Server
+        getter calls = 0_u8
+
+        def build_listener : UInt8
+          17_u8
+        end
+
+        def register(&handler : -> UInt8) : UInt8
+          @calls += 1_u8
+          handler.call
+        end
+
+        def start : UInt8
+          listener = build_listener
+          register { listener }
+        end
+
+        def start_directly : UInt8
+          listener = build_listener
+          listener
+        end
+      end
+
+      class StoppedServer < Server
+        def build_listener : UInt8
+          raise "stopped"
+        end
+      end
+
+      running = Server.new
+      stopped = StoppedServer.new
+      direct = begin
+        stopped.start_directly
+      rescue ex
+        ex.message
+      end
+      captured = begin
+        stopped.start
+      rescue ex
+        ex.message
+      end
+      direct == "stopped" && captured == "stopped" && stopped.calls == 0_u8 &&
+        running.start == 17_u8 && running.calls == 1_u8
+      CRYSTAL
+  end
+
   it "codegens simple closure at global scope" do
     run(<<-CRYSTAL).to_i.should eq(1)
       a = 1

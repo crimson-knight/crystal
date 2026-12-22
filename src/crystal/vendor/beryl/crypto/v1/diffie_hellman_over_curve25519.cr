@@ -56,6 +56,12 @@ module Crystal::Beryl::Crypto::V1
     # time they are used.
     class PrivateKey
       @secret : Bytes
+      @is_wiped = false
+
+      # True once this private key has been wiped with `wipe`.
+      def wiped? : Bool
+        @is_wiped
+      end
 
       # Returns a new private key from `Random::Secure`.
       def self.generate : self
@@ -74,15 +80,19 @@ module Crystal::Beryl::Crypto::V1
         @secret = secret.dup
       end
 
-      # Returns the matching public key, X25519(secret, 9).
+      # Returns the matching public key, X25519(secret, 9). Raises `KeyWiped`
+      # after `wipe`.
       def public_key : PublicKey
+        refuse_if_wiped
         PublicKey.new(DiffieHellmanOverCurve25519.multiply_base_point(@secret))
       end
 
       # Returns the 32-byte shared secret with *peer*, or `nil` when it is
       # all zero, which happens only when the peer sent a point of small
-      # order (RFC 7748 §6.1; RFC 9846 §7.4.2 requires the check).
+      # order (RFC 7748 §6.1; RFC 9846 §7.4.2 requires the check). Raises
+      # `KeyWiped` after `wipe`.
       def shared_secret(peer : PublicKey) : Bytes?
+        refuse_if_wiped
         shared = DiffieHellmanOverCurve25519.scalar_multiply(@secret, peer.to_slice)
         is_all_zero = ConstantTimeSelection.all_zero_bit(shared)
         return shared unless Declassification.reveal(is_all_zero == 1_u64)
@@ -91,16 +101,28 @@ module Crystal::Beryl::Crypto::V1
         nil
       end
 
+      # Returns an independent copy of the private key with its own secret
+      # storage. Raises `KeyWiped` after `wipe`.
+      def dup : self
+        refuse_if_wiped
+        self.class.new(@secret)
+      end
+
       # Returns a copy of the private key's 32 bytes.
       def to_slice : Bytes
         @secret.dup
       end
 
       # Overwrites the private key's bytes with zeros, through a call the
-      # optimizer keeps. The key then holds a zero scalar anyone can compute,
-      # so callers drop it after wiping it.
+      # optimizer keeps. A wiped key cannot be used afterward: `public_key`
+      # and `shared_secret` raise `KeyWiped`, and `to_slice` returns zeros.
       def wipe : Nil
+        @is_wiped = true
         SecretWiping.wipe(@secret)
+      end
+
+      private def refuse_if_wiped : Nil
+        raise KeyWiped.new("this X25519 private key was wiped") if @is_wiped
       end
 
       def finalize

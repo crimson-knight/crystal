@@ -57,6 +57,27 @@ module Crystal::Beryl::Crypto::V1
     # Raises `NonceSizeMismatch` unless this cipher accepts *nonce*.
     protected abstract def ensure_nonce_is_accepted(nonce : Bytes) : Nil
 
+    # Checks cipher-specific packet-size limits without mutating state, before
+    # output-size arithmetic or buffer allocation on encryption.
+    protected def ensure_encryption_packet_size_is_within_limits(plaintext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+    end
+
+    # Checks cipher-specific packet-size limits without mutating state, before
+    # buffer allocation or invocation accounting on decryption and tag checks.
+    protected def ensure_decryption_packet_size_is_within_limits(ciphertext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+    end
+
+    # Checks cipher-specific limits before sealing *plaintext_bytesize* bytes
+    # with *associated_data_bytesize* bytes of associated data under *nonce*.
+    protected def ensure_encryption_is_within_limits(nonce : Bytes, plaintext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+    end
+
+    # Checks cipher-specific limits before opening or authenticating
+    # *ciphertext_bytesize* bytes with *associated_data_bytesize* bytes of
+    # associated data under *nonce*.
+    protected def ensure_decryption_is_within_limits(nonce : Bytes, ciphertext_bytesize : Int32, associated_data_bytesize : Int32) : Nil
+    end
+
     # XORs *input* into *output* with the keystream of *nonce*.
     protected abstract def apply_keystream(nonce : Bytes, input : Bytes, output : Bytes) : Nil
 
@@ -90,11 +111,29 @@ module Crystal::Beryl::Crypto::V1
       compute_tag(nonce, associated_data, ciphertext, full_tag)
     end
 
+    # :nodoc:
+    #
+    # Returns the encrypted slice size (`plaintext_bytesize + tag_bytesize`) as
+    # `Int32`, or raises `MessageTooLong` when it exceeds `Int32::MAX`.
+    def self.checked_encrypted_bytesize(plaintext_bytesize : Int32, tag_bytesize : Int32) : Int32
+      expected_size = plaintext_bytesize.to_i64 + tag_bytesize
+      if expected_size > Int32::MAX
+        raise MessageTooLong.new("the encrypted message is #{expected_size} bytes, which exceeds the largest slice size")
+      end
+      expected_size.to_i32
+    end
+
     # Returns *plaintext* encrypted under *nonce*: the ciphertext, then the
     # tag.
     def encrypt(plaintext : Bytes | String, *, nonce : Bytes, associated_data : Bytes | String = Bytes.empty) : Bytes
-      ciphertext_and_tag = Bytes.new(plaintext.to_slice.size + @tag_bytesize)
-      encrypt(plaintext, into: ciphertext_and_tag, nonce: nonce, associated_data: associated_data)
+      ensure_key_is_not_wiped
+      plaintext_bytes = plaintext.to_slice
+      ensure_nonce_is_accepted(nonce)
+      associated_data_bytes = associated_data.to_slice
+      ensure_encryption_packet_size_is_within_limits(plaintext_bytes.size, associated_data_bytes.size)
+      expected_size = AuthenticatedEncryption.checked_encrypted_bytesize(plaintext_bytes.size, @tag_bytesize)
+      ciphertext_and_tag = Bytes.new(expected_size)
+      encrypt(plaintext_bytes, into: ciphertext_and_tag, nonce: nonce, associated_data: associated_data_bytes)
       ciphertext_and_tag
     end
 
@@ -105,16 +144,20 @@ module Crystal::Beryl::Crypto::V1
       ensure_key_is_not_wiped
       plaintext_bytes = plaintext.to_slice
       ensure_nonce_is_accepted(nonce)
-      unless ciphertext_and_tag.size == plaintext_bytes.size + @tag_bytesize
+      associated_data_bytes = associated_data.to_slice
+      ensure_encryption_packet_size_is_within_limits(plaintext_bytes.size, associated_data_bytes.size)
+      expected_size = plaintext_bytes.size.to_i64 + @tag_bytesize
+      unless ciphertext_and_tag.size.to_i64 == expected_size
         raise OutputSizeMismatch.new(
-          "the encrypted message is #{plaintext_bytes.size + @tag_bytesize} bytes, the buffer holds #{ciphertext_and_tag.size}"
+          "the encrypted message is #{expected_size} bytes, the buffer holds #{ciphertext_and_tag.size}"
         )
       end
+      ensure_encryption_is_within_limits(nonce, plaintext_bytes.size, associated_data_bytes.size)
 
       ciphertext = ciphertext_and_tag[0, plaintext_bytes.size]
       full_tag_storage = uninitialized UInt8[FULL_TAG_BYTESIZE]
       DataIndependentTiming.run do
-        seal(nonce, associated_data.to_slice, plaintext_bytes, ciphertext, full_tag_storage.to_slice)
+        seal(nonce, associated_data_bytes, plaintext_bytes, ciphertext, full_tag_storage.to_slice)
         full_tag_storage.to_slice[0, @tag_bytesize].copy_to(ciphertext_and_tag[plaintext_bytes.size, @tag_bytesize])
         SecretWiping.wipe(full_tag_storage.to_slice)
       end
@@ -127,8 +170,12 @@ module Crystal::Beryl::Crypto::V1
       ensure_nonce_is_accepted(nonce)
       return nil if ciphertext_and_tag.size < @tag_bytesize
 
-      plaintext = Bytes.new(ciphertext_and_tag.size - @tag_bytesize)
-      return nil unless decrypt(ciphertext_and_tag, into: plaintext, nonce: nonce, associated_data: associated_data)
+      ciphertext_bytesize = ciphertext_and_tag.size - @tag_bytesize
+      associated_data_bytes = associated_data.to_slice
+      ensure_decryption_packet_size_is_within_limits(ciphertext_bytesize, associated_data_bytes.size)
+
+      plaintext = Bytes.new(ciphertext_bytesize)
+      return nil unless decrypt(ciphertext_and_tag, into: plaintext, nonce: nonce, associated_data: associated_data_bytes)
 
       plaintext
     end
@@ -150,11 +197,19 @@ module Crystal::Beryl::Crypto::V1
           "the plaintext is #{ciphertext_and_tag.size - @tag_bytesize} bytes, the buffer holds #{plaintext.size}"
         )
       end
+      associated_data_bytes = associated_data.to_slice
+      begin
+        ensure_decryption_packet_size_is_within_limits(plaintext.size, associated_data_bytes.size)
+        ensure_decryption_is_within_limits(nonce, plaintext.size, associated_data_bytes.size)
+      rescue error : MessageTooLong | InvocationLimitReached
+        SecretWiping.wipe(plaintext)
+        raise error
+      end
 
       # `open` reveals its verdict where it computes it; revealing it again
       # here tells the secret-flow check that the caller sees a public value.
       is_authentic = Declassification.reveal(DataIndependentTiming.run do
-        open(nonce, associated_data.to_slice, ciphertext_and_tag[0, plaintext.size],
+        open(nonce, associated_data_bytes, ciphertext_and_tag[0, plaintext.size],
           ciphertext_and_tag[plaintext.size, @tag_bytesize], plaintext)
       end)
       # The same buffer on a failure from every cipher and every path: zeros.
@@ -171,9 +226,12 @@ module Crystal::Beryl::Crypto::V1
       return false if ciphertext_and_tag.size < @tag_bytesize
 
       ciphertext_bytesize = ciphertext_and_tag.size - @tag_bytesize
+      associated_data_bytes = associated_data.to_slice
+      ensure_decryption_packet_size_is_within_limits(ciphertext_bytesize, associated_data_bytes.size)
+      ensure_decryption_is_within_limits(nonce, ciphertext_bytesize, associated_data_bytes.size)
       full_tag_storage = uninitialized UInt8[FULL_TAG_BYTESIZE]
       tags_match = DataIndependentTiming.run do
-        compute_tag(nonce, associated_data.to_slice, ciphertext_and_tag[0, ciphertext_bytesize], full_tag_storage.to_slice)
+        compute_tag(nonce, associated_data_bytes, ciphertext_and_tag[0, ciphertext_bytesize], full_tag_storage.to_slice)
         ::Crypto::Subtle.constant_time_compare(
           full_tag_storage.to_slice[0, @tag_bytesize],
           ciphertext_and_tag[ciphertext_bytesize, @tag_bytesize]

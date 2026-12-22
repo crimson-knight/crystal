@@ -2,6 +2,24 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **UUID URNs** must use hyphens at all four separators (#455). Replace
+  other separators before parsing. `UUID.parse?` returns `nil` for a bad
+  separator and `UUID.new` reports its position in the full URN.
+
+- **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
+  place and reads them through a pointer, so the `-O3` startup
+  `:const_init` no longer copies 2,560-byte `StaticArray` values; the
+  table's type and values are unchanged (amberframework/beryl#258). The
+  release also makes wiped keys raise `KeyWiped`, enforces the NIST
+  SP 800-38D limits on AES-GCM with 4- and 8-byte tags and non-12-byte
+  nonces, refuses `oid_filters` in a ClientHello with `illegal_parameter`,
+  raises `ArgumentError` for a non-positive `TLS::Limits` handshake timeout
+  and for `TLS::KeySchedule.expand_label` lengths outside 0 through 65,535,
+  and returns `UInt32` from the Compatibility AES-CBC/CTR size helpers. See
+  the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
+  `src/crystal/vendor/` is regenerated from the tag by
+  `scripts/vendor_beryl.rb --tag v0.2.13`.
+
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its
   own `Mica::Core`, at three versions (`Regex::Mica` from v0.2.0,

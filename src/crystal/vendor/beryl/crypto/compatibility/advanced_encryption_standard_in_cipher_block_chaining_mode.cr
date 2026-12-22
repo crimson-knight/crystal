@@ -167,7 +167,7 @@ module Crystal::Beryl::Crypto::Compatibility
     #
     # Raises `ArgumentError` without writing when *padded_plaintext* is a
     # non-empty read-only slice (such as `String#to_slice`). An empty
-    # read-only slice such as `Bytes.empty` is accepted because no bytes are
+    # read-only slice such as `"".to_slice` is accepted because no bytes are
     # written to it.
     def decrypt(ciphertext : Bytes, *, into padded_plaintext : Bytes, initialization_vector : Bytes,
                 padding : Padding = Padding::PKCS7) : Int32?
@@ -312,9 +312,9 @@ module Crystal::Beryl::Crypto::Compatibility
       # `Int32::MAX`.
       #
       # ```
-      # Crystal::Beryl::Crypto::Compatibility::AESCBC::Encryption.output_bytesize_for(15, 17) # => 32
+      # Crystal::Beryl::Crypto::Compatibility::AESCBC::Encryption.output_bytesize_for(15, 17) # => 32_u32
       # ```
-      def self.output_bytesize_for(pending_bytesize : Int32, input_bytesize : Int32) : Int32
+      def self.output_bytesize_for(pending_bytesize : Int32, input_bytesize : Int32) : UInt32
         unless 0 <= pending_bytesize < BLOCK_BYTESIZE
           raise ArgumentError.new("pending byte count must be 0..#{BLOCK_BYTESIZE - 1}, not #{pending_bytesize}")
         end
@@ -327,7 +327,7 @@ module Crystal::Beryl::Crypto::Compatibility
         if whole_bytesize > Int32::MAX.to_i64
           raise Crystal::Beryl::Crypto::MessageTooLong.new("CBC encryption chunk output of #{whole_bytesize} bytes exceeds maximum slice size #{Int32::MAX}")
         end
-        whole_bytesize.to_i32
+        whole_bytesize.to_u32
       end
 
       # Takes the next part of the message and returns the ciphertext of
@@ -335,7 +335,9 @@ module Crystal::Beryl::Crypto::Compatibility
       def update(plaintext : Bytes | String) : Bytes
         raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC encryption has ended; start another") if @is_finished
         plaintext_bytes = plaintext.to_slice
-        whole_bytesize = Encryption.output_bytesize_for(@pending_bytesize, plaintext_bytes.size)
+        # At most `Int32::MAX`, which `output_bytesize_for` checks: the
+        # conversion for slicing cannot fail.
+        whole_bytesize = Encryption.output_bytesize_for(@pending_bytesize, plaintext_bytes.size).to_i32
         ciphertext = Bytes.new(whole_bytesize)
         if whole_bytesize == 0
           plaintext_bytes.copy_to(@pending_block[@pending_bytesize, plaintext_bytes.size])
@@ -433,9 +435,9 @@ module Crystal::Beryl::Crypto::Compatibility
       # `Int32::MAX`.
       #
       # ```
-      # Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(16, 16) # => 16
+      # Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(16, 16) # => 16_u32
       # ```
-      def self.output_bytesize_for(pending_bytesize : Int32, input_bytesize : Int32, padding : Padding = Padding::PKCS7) : Int32
+      def self.output_bytesize_for(pending_bytesize : Int32, input_bytesize : Int32, padding : Padding = Padding::PKCS7) : UInt32
         max_pending = padding.none? ? BLOCK_BYTESIZE - 1 : BLOCK_BYTESIZE
         unless 0 <= pending_bytesize <= max_pending
           raise ArgumentError.new("pending byte count must be 0..#{max_pending}, not #{pending_bytesize}")
@@ -454,14 +456,16 @@ module Crystal::Beryl::Crypto::Compatibility
         if whole_bytesize > Int32::MAX.to_i64
           raise Crystal::Beryl::Crypto::MessageTooLong.new("CBC decryption chunk output of #{whole_bytesize} bytes exceeds maximum slice size #{Int32::MAX}")
         end
-        whole_bytesize.to_i32
+        whole_bytesize.to_u32
       end
 
       # Takes the next part of the ciphertext and returns the plaintext of
       # the blocks it completes: a multiple of 16 bytes, possibly none.
       def update(ciphertext : Bytes) : Bytes
         raise Crystal::Beryl::Crypto::StreamEnded.new("this CBC decryption has ended; start another") if @is_finished
-        whole_bytesize = Decryption.output_bytesize_for(@pending_bytesize, ciphertext.size, @padding)
+        # At most `Int32::MAX`, which `output_bytesize_for` checks: the
+        # conversion for slicing cannot fail.
+        whole_bytesize = Decryption.output_bytesize_for(@pending_bytesize, ciphertext.size, @padding).to_i32
         plaintext = Bytes.new(whole_bytesize)
         if whole_bytesize == 0
           ciphertext.copy_to(@pending_block[@pending_bytesize, ciphertext.size])

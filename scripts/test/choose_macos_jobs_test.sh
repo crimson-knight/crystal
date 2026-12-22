@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Test for scripts/choose_macos_compiler_slices.sh. It builds a fixture git
+# Test for scripts/choose_macos_jobs.sh. It builds a fixture git
 # history, makes one pull request branch per case, and checks the decision the
 # script prints for it, with the native binding list read from fork-ci.yml:
 #
@@ -28,12 +28,19 @@
 #          Linux-only `skip_file` removed; a `skip_file` condition that is
 #          not a plain list of `flag?` terms (`unless ! flag?(:win32)`,
 #          `unless !(... && ...)`, `== false`, a ternary, `if ! flag?(:darwin)`,
-#          `if !(flag?(:darwin))`); native code after a string that holds
+#          `if !(flag?(:darwin))`); a spec file that branches on an
+#          operating system (`flag?(:darwin)`, `unless flag?(:win32)`,
+#          `target.macos?`); native code after a string that holds
 #          ` # `; a byte that is not UTF-8; `#0` and `#{...}` beside code;
-#          the Makefile, bin/, the workflow, its scripts;
+#          the Makefile, bin/, the workflow, its scripts; the nightly macOS
+#          workflow (macos.yml); the Objective-C bridge and macOS app samples;
+#          the Mach-O object patcher and its spec; dsymutil cleanup and its
+#          spec; the aarch64 big number assembly; the call stack spec; the
+#          aarch64 C ABI spec; LibC for iOS;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
-#   skip   a pure std change (src/string.cr and its spec); src/pointer.cr
+#   skip   a pure std change (src/string.cr and its spec); a sample outside
+#          samples/cross_platform; src/pointer.cr
 #          (#153); a compiler semantic change; compiler codegen outside the
 #          native files (codegen.cr); spec/compiler outside the native specs;
 #          a docs-only change; an empty change; the Windows and WASI system
@@ -45,7 +52,9 @@
 #          printing `"asm("` as text; files macOS arm64 never compiles: a
 #          Linux-only `skip_file` syscall file with `asm(`, an edit beside
 #          one, a `skip_file if flag?(:darwin)` file, x86-64 assembly
-#          (`x86_64_*.cr`, `i386-*.cr`); a spec file that
+#          (`x86_64_*.cr`, `i386-*.cr`); a spec file that names darwin
+#          only in a comment; a spec file whose `skip_file` leaves out
+#          macOS; a spec file that
 #          declares a C library; codegen/targets/ (a directory, not a
 #          target*.cr file); a docs-only pull request whose base branch
 #          changed LibC after the branch point (the diff starts at the merge
@@ -54,14 +63,14 @@
 #          history lacks, an empty path list, a pattern the script cannot
 #          read, a changed file whose contents git cannot read
 #
-# Run it from anywhere: scripts/test/choose_macos_compiler_slices_test.sh
+# Run it from anywhere: scripts/test/choose_macos_jobs_test.sh
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly SCRIPT_DIR REPO_ROOT
-readonly CHOOSE="${REPO_ROOT}/scripts/choose_macos_compiler_slices.sh"
+readonly CHOOSE="${REPO_ROOT}/scripts/choose_macos_jobs.sh"
 readonly WORKFLOW="${REPO_ROOT}/.github/workflows/fork-ci.yml"
 
 # The NATIVE_BINDING_PATHS block of the workflow's env: the lines after its
@@ -79,7 +88,7 @@ if [[ "${pattern_count}" -lt 30 ]]; then
 fi
 echo "NATIVE_BINDING_PATHS from fork-ci.yml: ${pattern_count} patterns"
 
-fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/choose-macos-compiler-slices-test.XXXXXX")"
+fixture_directory="$(mktemp -d "${TMPDIR:-/tmp}/choose-macos-jobs-test.XXXXXX")"
 readonly fixture_directory
 trap 'rm -rf "${fixture_directory}"' EXIT
 readonly repository="${fixture_directory}/repository"
@@ -256,6 +265,23 @@ expect_pull_request run "the macOS compiler link check" change scripts/check_mac
 expect_pull_request run "the spec group runner" change scripts/run_fork_spec_group.sh
 expect_pull_request run "the per-file guard" change scripts/check_spec_group_files_ran.sh
 expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
+expect_pull_request run "the nightly macOS workflow" change .github/workflows/macos.yml
+expect_pull_request run "the macOS decision script" change scripts/choose_macos_jobs.sh
+expect_pull_request run "the Objective-C bridge sample" change samples/cross_platform/objc_bridge.c
+expect_pull_request run "the macOS app sample" change samples/cross_platform/macos_app.cr
+expect_pull_request run "the Mach-O and ELF object patcher" change src/compiler/crystal/codegen/line_patch_object.cr
+expect_pull_request run "the object patcher's spec" change spec/compiler/codegen/line_patch_spec.cr
+expect_pull_request run "dsymutil cleanup (temp_executable.cr)" change src/compiler/crystal/temp_executable.cr
+expect_pull_request run "the dsymutil spec" change spec/compiler-cli/crystal-build-dsymutil_spec.cr
+expect_pull_request run "dsymutil in crystal spec (command/spec.cr)" change src/compiler/crystal/command/spec.cr
+expect_pull_request run "the compiler spec (dsymutil cases)" change spec/compiler/compiler_spec.cr
+expect_pull_request run "the aarch64 big number assembly" change src/crystal/big_num/limbs_aarch64.cr
+expect_pull_request run "the call stack spec (Mach-O and DWARF)" change spec/std/exception/call_stack_spec.cr
+expect_pull_request run "the aarch64 C ABI spec" change spec/compiler/codegen/abi/aarch64_spec.cr
+expect_pull_request run "LibC for iOS" change src/lib_c/aarch64-ios/c/stdlib.cr
+expect_pull_request run "a spec file that branches on Darwin" put_file spec/std/darwin_spec.cr '{%% if flag?(:darwin) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request run "a spec file with a pending on Windows (macOS runs the else)" put_file spec/std/pending_win_spec.cr 'pending_win32 "x" { }\n{%% unless flag?(:win32) %%}\n  it "y" { }\n{%% end %%}\n'
+expect_pull_request run "a compiler-cli spec that branches on target.macos?" put_file spec/compiler-cli/handoff_spec.cr 'if target.macos?\n  check_dsym\nend\n'
 
 # Pull requests that change none.
 expect_pull_request skip "a pure std change (src/string.cr and its spec)" change src/string.cr spec/std/string_spec.cr
@@ -266,6 +292,7 @@ expect_pull_request skip "compiler codegen outside the native files (codegen.cr)
 expect_pull_request skip "codegen/targets/ (a directory, not codegen/target*.cr)" change src/compiler/crystal/codegen/targets/x.cr
 expect_pull_request skip "spec/compiler outside the native specs" change spec/compiler/semantic/def_spec.cr
 expect_pull_request skip "a docs-only change" change doc/guide.md README.md
+expect_pull_request skip "a sample outside cross_platform" change samples/fibonacci.cr
 expect_pull_request skip "an empty change" true
 expect_pull_request skip "the Windows system code" change src/crystal/system/win32/file.cr
 expect_pull_request skip "Windows code that declares a C library" put_file src/crystal/system/win32/wmain.cr 'lib LibCrystalMain\nend\n'
@@ -283,7 +310,8 @@ expect_pull_request skip "a std file that mentions macOS in other words" put_fil
 expect_pull_request skip "a doc comment that shows @[Link(...)] and flag?(:darwin)" put_file src/link_docs.cr '# `@[Link("pcre")]` looks up a shared library.\n  # {%% if flag?(:darwin) %%} in a comment\n'
 expect_pull_request skip "the compiler printing asm( as text" put_file src/compiler/crystal/syntax/printer.cr '@str << "asm("\n'
 expect_pull_request skip "a spec file that declares a C library" put_file spec/std/lib_spec.cr 'lib LibSpecOnly\nend\n'
-expect_pull_request skip "a spec file that branches on Darwin" put_file spec/std/darwin_spec.cr '{%% if flag?(:darwin) %%}\n  X = 1\n{%% end %%}\n'
+expect_pull_request skip "a spec file that names darwin only in a comment" put_file spec/std/darwin_words_spec.cr '# flag?(:darwin) is in a comment\nit "runs" { }\n'
+expect_pull_request skip "a spec file that skips macOS (skip_file unless flag?(:linux))" put_file spec/std/linux_only_spec.cr '{%% skip_file unless flag?(:linux) %%}\n{%% if flag?(:darwin) %%}{%% end %%}\n'
 expect_pull_request skip "another workflow file" change .github/workflows/linux.yml
 expect_pull_request skip "fork-ci.yml under another name" change .github/workflows/fork-ci.yml.orig
 
@@ -298,7 +326,7 @@ moved_base_sha="$(fixture_git rev-parse HEAD)"
 expect_decision skip "a docs-only pull request after the base changed LibC" \
   pull_request "${moved_base_sha}" "${docs_head_sha}"
 
-# Events other than a pull request run every slice, without comparing commits.
+# Events other than a pull request run every macOS job, without comparing commits.
 expect_decision run "a push" push "" ""
 expect_decision run "a workflow_dispatch" workflow_dispatch "" ""
 expect_decision run "a pull_request_target" pull_request_target "" ""
