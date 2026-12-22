@@ -512,7 +512,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     replaced = target_type.add_def node
     @program.list_of_bounded_methods << node if node.annotation(@program.bounds_annotation)
-    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type, target_type)
+    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type, node.owner)
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -638,7 +638,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     packed = false
     if node.union?
-      check_annotations_without_declaration(annotations)
+      check_later(annotations)
     else
       process_annotations(annotations) do |ann|
         packed = true if ann == @program.packed_annotation
@@ -676,7 +676,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
   def visit(node : TypeDef)
     annotations = read_annotations
-    check_annotations_without_declaration(annotations)
+    check_later(annotations)
     type = current_type.types[node.name]?
 
     if type
@@ -799,7 +799,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       visit_enum_members(node, member.expressions, existed, enum_type, previous_counter)
     when Arg
       # An annotation above a member stays queued for the next declaration.
-      check_annotations_without_declaration(@annotations)
+      check_later(@annotations)
       if existed
         node.raise "can't reopen enum and add more constants to it"
       end
@@ -950,7 +950,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     # This pass does not visit a constant's value (it is typed where the
     # constant is used); its annotations are checked once every declaration
     # is known.
-    @list_of_unread_bodies << UnreadBody.new(value, current_type, current_type.metaclass)
+    record_unread(value)
 
     name = target.names.last
     scope = lookup_type_def_scope(target, target)
@@ -989,16 +989,50 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     false
   end
 
-  # The top-level pass sees every declaration, so an annotation it drops
-  # was written above something else: its name must exist, and `@[Bounds]`
-  # is refused there.
+  # How many blocks hold the node being read.
+  @block_depth : UInt32 = 0_u32
+  # The code this pass did not read inside.
+  @list_of_unread_bodies = [] of UnreadBody
+  # The annotations `#check_later` has recorded. One left at the end of a
+  # type's body is dropped only after the type, where its name can mean
+  # something else, so only the first scope counts.
+  @list_of_annotations_to_check = Set(Annotation).new.compare_by_identity
+
+  # Leaves *node* for `#check_annotations_inside_bodies`.
+  private def record_unread(node : ASTNode) : Nil
+    @list_of_unread_bodies << UnreadBody.new(node, current_type, current_type.metaclass, in_block: @block_depth > 0)
+  end
+
+  # Leaves *annotations*, which no method takes, for
+  # `#check_annotations_inside_bodies`, which refuses a `@[Bounds]` among
+  # them. An alias or an annotation declared later can still decide what a
+  # name means.
+  private def check_later(annotations : Array(Annotation)?) : Nil
+    annotations.try &.each do |ann|
+      record_unread(ann) if @list_of_annotations_to_check.add?(ann)
+    end
+  end
+
+  # Records the annotations still waiting for a declaration once a file ends.
+  def check_unclaimed_annotations : Nil
+    check_later(@annotations)
+  end
+
+  # This pass sees every declaration, so an annotation it drops was written
+  # above something else.
   def drop_annotations : Nil
-    check_annotations_without_declaration(@annotations)
+    check_later(@annotations)
     super
   end
 
-  # The methods, funs and constant values this pass did not read inside.
-  @list_of_unread_bodies = [] of UnreadBody
+  # An annotation left at the end of a type's body belongs to nothing, and
+  # its name is one the body can see.
+  def pushing_type(type : ModuleType, &)
+    super(type) do
+      yield
+      check_later(@annotations)
+    end
+  end
 
   # Checks the annotations inside the bodies this pass did not read, once
   # every declaration is known.
@@ -1049,9 +1083,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     node.def.args.each do |arg|
       @vars[arg.name] = MetaVar.new(arg.name)
-      arg.restriction.try &.accept self
+      arg.restriction.try { |restriction| record_unread(restriction) }
     end
-    node.def.return_type.try &.accept self
+    node.def.return_type.try { |return_type| record_unread(return_type) }
 
     node.def.body.accept self
 
@@ -1078,7 +1112,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     if body = node.body
-      @list_of_unread_bodies << UnreadBody.new(body, current_type, current_type.metaclass)
+      record_unread(body)
     end
 
     external = External.new(node.name, external_args, node.body, node.real_name).at(node)
@@ -1125,7 +1159,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     case var = node.var
     when Var
       @vars[var.name] = MetaVar.new(var.name)
-      node.declared_type.accept self
+      record_unread(node.declared_type)
     when Path
       type_assign(var, node.value, node, node.declared_type)
       return false
@@ -1141,7 +1175,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     if (var = node.var).is_a?(Var)
       @vars[var.name] = MetaVar.new(var.name)
     end
-    node.declared_type.accept self
+    record_unread(node.declared_type)
     false
   end
 
@@ -1185,22 +1219,18 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
 
     expand_macro(call, raise_on_missing_const: false, first_pass: true)
 
-    node.args.each &.accept self
+    node.args.each { |arg| record_unread(arg) }
 
     false
   end
 
   # The expressions of a `typeof` are typed where the type is used, never
-  # by this pass, so their annotations are checked once every declaration
-  # is known, as a method body's are.
-  def visit(node : TypeOf) : Bool
-    @list_of_unread_bodies << UnreadBody.new(node, current_type, current_type.metaclass)
+  # by this pass, so what is written in them is checked once every
+  # declaration is known, as a method's body is. A type written in an
+  # expression can hold a `typeof` at any depth.
+  def visit(node : TypeOf | Generic | ProcNotation | Union | Metaclass) : Bool
+    record_unread(node)
     false
-  end
-
-  # A type written in an expression can hold a `typeof` at any depth.
-  def visit(node : Generic | ProcNotation | Union | Metaclass) : Bool
-    true
   end
 
   def visit(node : Out)
@@ -1222,7 +1252,9 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       @vars[arg.name] = MetaVar.new(arg.name)
     end
 
+    @block_depth += 1
     node.body.accept self
+    @block_depth -= 1
 
     # After the block we should have the same number of local vars
     # (blocks can't declare inject local vars to the outer scope)

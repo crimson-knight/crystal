@@ -62,6 +62,7 @@ module Crystal::InferReuse
       # An annotation left at the end of the text has nothing to apply to,
       # which a fresh build checks when its top-level pass ends.
       visitor.check_unclaimed_annotations
+      visitor.check_annotations_inside_bodies
       # Macros at the top level expanded now; their code may define things.
       if reason = DeclarationFinder.reason(node)
         refuse(reason)

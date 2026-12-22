@@ -31,15 +31,10 @@
 
   Upgrade notes: the top-level name `Bounds` is reserved for the annotation,
   so an application's own top-level `Bounds` type moves into a namespace
-  (inside it, the bare name `Bounds` still means your type). An annotation
-  written where no declaration takes it (above a statement, inside a method
-  body, a constant's value or a `typeof`, at the end of a file) used to be
-  dropped unread; its name is now looked up, so a misspelled or missing
-  annotation there is an "undefined constant" error. Macro text inside a
-  method, a fun, a constant's value or a `typeof`, and the text of a macro
-  called by name from there outside a block, is checked without expanding it, so an
-  annotation in that text has its name written out: `@[{{ name }}]` there is
-  an error that says so.
+  (inside it, the bare name `Bounds` still means your type). A `@[Bounds]`
+  written anywhere else (above a type or a statement, inside a method body, a
+  constant's value or a `typeof`, at the end of a file) is an error. Every
+  other annotation behaves as before.
 
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its

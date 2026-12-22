@@ -4,52 +4,31 @@ module Crystal
   # *scope* is the type the names written inside are looked up from, and
   # *receiver* the type a call without a receiver goes to: the type itself
   # for an instance method, its metaclass for a class method and for code
-  # in the type's own body.
-  record UnreadBody, node : ASTNode, scope : Type, receiver : Type
+  # in the type's own body. *in_block* is true for code a block holds.
+  record UnreadBody, node : ASTNode, scope : Type, receiver : Type, in_block : Bool = false
 
   class Program
     BOUNDS_PLACEMENT_ERROR = "@[Bounds] applies to methods. Name the parameters on the method annotation"
 
-    # The annotation type *ann* names, looked up from *scope*. An unknown
-    # name, or a name that is not an annotation, is an error wherever the
-    # annotation is written.
-    def lookup_annotation(ann : Annotation, scope : Type) : AnnotationType
-      # `Int::Primitive` and `File::Flags` exist beside the top-level
-      # annotations of those names, and an annotation cannot yet be written
-      # `::Primitive`, so the bare names mean the annotations.
-      if ann.path.single?("Primitive")
-        type = primitive_annotation
-      elsif ann.path.single?("Flags")
-        type = flags_annotation
-      else
-        type = scope.lookup_type(ann.path, allow_typeof: false)
-      end
-
-      unless type.is_a?(AnnotationType)
-        ann.raise "#{ann.path} is not an annotation, it's a #{type.type_desc}"
-      end
-
-      type
+    # Refuses *ann*, which no method takes, when it names `@[Bounds]` from
+    # *scope*. Does nothing for any other annotation.
+    def refuse_misplaced_bounds(ann : Annotation, scope : Type) : Nil
+      ann.raise BOUNDS_PLACEMENT_ERROR if names_bounds_annotation?(ann.path, scope)
     end
 
-    # Looks up an annotation no declaration takes: its name must exist, and
-    # `@[Bounds]`, which applies to a method, is refused.
-    def check_annotation_without_declaration(ann : Annotation, scope : Type) : Nil
-      return unless lookup_annotation(ann, scope) == bounds_annotation
-      ann.raise BOUNDS_PLACEMENT_ERROR
-    end
-
-    # Whether *path*, read from text that is not code yet, names `@[Bounds]`
-    # when looked up from *scope*. A name that does not exist there names
-    # nothing.
+    # Whether *path* names `@[Bounds]` when looked up from *scope*. Only
+    # `Bounds` and the name of an alias can, so no other name is looked up.
+    # A name that does not exist there names nothing.
     def names_bounds_annotation?(path : Path, scope : Type) : Bool
+      name = path.names.last
+      return false unless name == "Bounds" || names_of_aliases.includes?(name)
       scope.lookup_type?(path, allow_typeof: false) == bounds_annotation
     end
 
     # The macros whose text starts an annotation, and the last name of
     # every alias, as the top-level pass declares them: what
     # `CheckAnnotationsInsideBodies` needs to know which macro calls can put
-    # `@[Bounds]`, or an annotation whose name cannot be read, inside a body.
+    # `@[Bounds]` inside a body.
     getter list_of_macros_holding_annotations = [] of Macro
     getter names_of_aliases = Set(String).new
 
@@ -70,13 +49,13 @@ module Crystal
   # runs once every declaration is known, so each name is looked up as the
   # compiler looks up any type name.
   #
-  # Inside those places an annotation has no declaration to apply to, so its
-  # name must exist and `@[Bounds]` is refused. Macro text there is not code
-  # until it expands, and a method that nothing calls never expands it, so
-  # the text is read as written: an annotation start that names `@[Bounds]`
-  # is refused, and one whose name a macro expression builds is refused
-  # because it cannot be read. The text of a macro the body calls by name
-  # counts as the body's text, under both rules.
+  # Inside those places `@[Bounds]` has no method to apply to, so it is
+  # refused; every other annotation is left alone. Macro text there is not
+  # code until it expands, and a method that nothing calls never expands it,
+  # so the text is read as written: an annotation start that names
+  # `@[Bounds]` is refused. The text of a macro the body calls by name counts
+  # as the body's text. A name a macro expression builds cannot be read
+  # here; the main pass reads it where the macro expands.
   #
   # A call without a receiver can reach a macro in one type and a method of
   # the same name in another: in a subclass, or in a type that includes the
@@ -88,8 +67,7 @@ module Crystal
   # a macro called inside a block writes is always checked there. An
   # annotation written out in a block is refused here like any other.
   class CheckAnnotationsInsideBodies < Visitor
-    COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun, constant or typeof must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
-    PUT_BY_A_CALL       = "and this call puts it inside a method, fun, constant or typeof"
+    PUT_BY_A_CALL = "and this call puts it inside a method, fun, constant or typeof"
 
     @scope : Type
     @receiver : Type
@@ -105,8 +83,7 @@ module Crystal
 
     # *list_of_macros* holds every macro whose text starts an annotation,
     # and *names_of_aliases* the last name of every alias: an annotation
-    # start can name `@[Bounds]` only as `Bounds`, through an alias, or by
-    # a name a macro expression builds.
+    # start can name `@[Bounds]` only as `Bounds` or through an alias.
     def initialize(@program : Program, @list_of_bodies : Array(UnreadBody), list_of_macros : Array(Macro), names_of_aliases : Set(String))
       @scope = @program
       @receiver = @program
@@ -127,31 +104,28 @@ module Crystal
 
         @scope = body.scope
         @receiver = body.receiver
+        @block_depth = body.in_block ? 1_u32 : 0_u32
         @holds_an_annotation = node.is_a?(Def) ? node.holds_an_annotation? : AnnotationFinder.new.found_in?(node)
         node.accept self
       end
     end
 
     def visit(node : Annotation) : Bool
-      @program.check_annotation_without_declaration(node, @scope)
-      true
+      @program.refuse_misplaced_bounds(node, @scope)
+      # The arguments of another annotation are data.
+      false
     end
 
     def visit(node : Arg) : Bool
       node.parsed_annotations.try &.each do |ann|
-        @program.check_annotation_without_declaration(ann, @scope)
+        @program.refuse_misplaced_bounds(ann, @scope)
       end
       true
     end
 
     def visit(node : MacroLiteral) : Bool
       node.list_of_annotation_heads.try &.each do |head|
-        path = head.path
-        if path.nil?
-          raise_at(head.location, COMPUTED_NAME_ERROR)
-        elsif @program.names_bounds_annotation?(path, @scope)
-          raise_at(head.location, Program::BOUNDS_PLACEMENT_ERROR)
-        end
+        raise_at(head.location, Program::BOUNDS_PLACEMENT_ERROR) if @program.names_bounds_annotation?(head.path, @scope)
       end
       false
     end
@@ -202,8 +176,8 @@ module Crystal
       end
     end
 
-    # Checks *node*, a call outside any block, when it calls a macro. Returns whether what is written
-    # inside it is code.
+    # Checks *node*, a call outside any block, when it calls a macro. Returns
+    # whether what is written inside it is code.
     #
     # Looking a receiver up resolves the alias it names and creates the types
     # that alias writes, ahead of the order a program without annotations
@@ -222,31 +196,24 @@ module Crystal
       true
     end
 
-    # Refuses a call to a macro whose text writes `@[Bounds]`, or an
-    # annotation whose name a macro expression builds: the call puts that
-    # text inside this body.
+    # Refuses a call to a macro whose text writes `@[Bounds]`: the call puts
+    # that text inside this body.
     private def check_macro_call(node : Call, a_macro : Macro) : Nil
       return unless @list_of_macros.includes?(a_macro)
       return unless node.obj || reaches_everywhere?(node, a_macro)
 
       HeadFinder.new.heads_of(a_macro).each do |head|
-        path = head.path
-        if path.nil?
-          node.raise "#{COMPUTED_NAME_ERROR}. Macro '#{a_macro.name}' builds an annotation's name at #{head.location}, #{PUT_BY_A_CALL}"
-        elsif @program.names_bounds_annotation?(path, @scope)
+        if @program.names_bounds_annotation?(head.path, @scope)
           node.raise "#{Program::BOUNDS_PLACEMENT_ERROR}. Macro '#{a_macro.name}' writes @[Bounds] at #{head.location}, #{PUT_BY_A_CALL}"
         end
       end
     end
 
     # Whether the text of *a_macro* starts an annotation that can be
-    # `@[Bounds]`: by that name, by an alias's, or by one it computes.
+    # `@[Bounds]`: by that name or by an alias's.
     private def can_name_bounds?(a_macro : Macro, names_of_aliases : Set(String)) : Bool
       HeadFinder.new.heads_of(a_macro).any? do |head|
-        path = head.path
-        next true if path.nil?
-
-        name = path.names.last
+        name = head.path.names.last
         name == "Bounds" || names_of_aliases.includes?(name)
       end
     end

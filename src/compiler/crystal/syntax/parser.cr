@@ -3584,12 +3584,9 @@ module Crystal
 
     # A macro expression or a macro block outside a comment ends the text an
     # open annotation start can be read from: its name is built only when
-    # the macro expands, so it is recorded without a path.
+    # the macro expands.
     private def interrupt_annotation_head(macro_state : Token::MacroState) : Nil
-      return if macro_state.comment
-      return unless open_head = @open_annotation_head
-      add_annotation_head(open_head.literal, MacroAnnotationHead.new(nil, open_head.location))
-      @open_annotation_head = nil
+      @open_annotation_head = nil unless macro_state.comment
     end
 
     private def add_annotation_head(literal : MacroLiteral, head : MacroAnnotationHead) : Nil

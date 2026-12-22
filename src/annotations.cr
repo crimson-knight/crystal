@@ -109,11 +109,11 @@ end
 # arguments and macro parameter defaults are data until the macro pastes
 # them into code. The compiler checks that code where the macro expands.
 # The arguments of another annotation are data too. A string or a comment
-# that mentions `@[Bounds(` is text. An annotation in macro text whose name an expression
-# builds is an error; write the name out. What only expansion produces (the
-# output of a `{{ }}` expression, of a macro call written inside macro text,
-# or of a macro another macro calls) is refused where the compiler expands
-# it: in a method that is called, a constant that is read, or a `typeof` in
+# that mentions `@[Bounds(` is text; in macro text, write a regular
+# expression that mentions it as `%r(...)`. What only expansion produces (an
+# annotation name built by `{{ }}`, the output of a `{{ }}` expression, of a
+# macro call written inside macro text, or of a macro another macro calls) is
+# refused where the compiler expands it: in a method that is called, a constant that is read, or a `typeof` in
 # top-level code. `@[Bounds]` belongs to the def it is written on: a
 # redefinition or an override without its own `@[Bounds]` has no bound, and
 # documentation inherited with `:inherit:` does not carry it.

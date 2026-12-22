@@ -3234,10 +3234,10 @@ module Crystal
   end
 
   # The start of an annotation written in macro text: `@[`, the annotation's
-  # path, then `(` or `]`. *path* is nil when a macro expression or a macro
-  # block interrupts the start, so the name is built only when the text
+  # path, then `(` or `]`. A start whose name a macro expression or a macro
+  # block builds is not one of these: the name exists only once the text
   # expands.
-  record MacroAnnotationHead, path : Path?, location : Location
+  record MacroAnnotationHead, path : Path, location : Location
 
   # Free text that is part of a macro
   class MacroLiteral < ASTNode

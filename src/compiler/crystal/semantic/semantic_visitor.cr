@@ -319,23 +319,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   # Clears the annotations no declaration took. The top-level pass, which
-  # reads every declaration, looks them up first.
+  # reads every declaration, records them first to refuse a `@[Bounds]`.
   def drop_annotations : Nil
     @annotations = nil
-  end
-
-  # Looks up the annotations still waiting for a declaration once a file
-  # ends.
-  def check_unclaimed_annotations : Nil
-    check_annotations_without_declaration(@annotations)
-  end
-
-  # Looks up *annotations*, which no declaration takes: an unknown name is
-  # an error, and so is `@[Bounds]`, which applies to a method.
-  def check_annotations_without_declaration(annotations : Array(Annotation)?) : Nil
-    annotations.try &.each do |ann|
-      @program.check_annotation_without_declaration(ann, current_type)
-    end
   end
 
   # Returns free variables
@@ -584,7 +570,26 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   def lookup_annotation(ann)
-    @program.lookup_annotation(ann, current_type)
+    # TODO: Since there's `Int::Primitive`, and now we'll have
+    # `::Primitive`, but there's no way to specify ::Primitive
+    # just yet in annotations, we temporarily hardcode
+    # that `Primitive` inside annotations means the top
+    # level primitive.
+    # We also have the same problem with File::Flags, which
+    # is an enum marked with Flags annotation.
+    if ann.path.single?("Primitive")
+      type = @program.primitive_annotation
+    elsif ann.path.single?("Flags")
+      type = @program.flags_annotation
+    else
+      type = lookup_type(ann.path)
+    end
+
+    unless type.is_a?(AnnotationType)
+      ann.raise "#{ann.path} is not an annotation, it's a #{type.type_desc}"
+    end
+
+    type
   end
 
   def validate_annotation(annotation_type, ann)
@@ -672,9 +677,6 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     @current_type = type
     read_annotations
     yield
-    # An annotation left at the end of the type's body belongs to nothing,
-    # and its name is one the body can see.
-    drop_annotations
     @current_type = old_type
   end
 
