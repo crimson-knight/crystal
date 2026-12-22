@@ -160,59 +160,61 @@ describe "Compiler front-end memory lifecycle" do
   end
 
   describe "#build" do
-    {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
-      it "drops @program after IR generation and produces a byte-identical release executable to #compile" do
-        with_tempfile("frontend_memory_build_identity") do |directory|
-          Dir.mkdir_p(directory)
-          program_path = File.join(directory, "program.cr")
-          File.write(program_path, LIFECYCLE_PROGRAM)
-          source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
+    context "at the boundary where incremental mode determines program retention" do
+      {% if flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
+        it "drops @program after IR generation and produces a byte-identical release executable to #compile" do
+          with_tempfile("frontend_memory_build_identity") do |directory|
+            Dir.mkdir_p(directory)
+            program_path = File.join(directory, "program.cr")
+            File.write(program_path, LIFECYCLE_PROGRAM)
+            source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
 
-          compile_compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 4, straight_through: true)
-          compile_exe = lifecycle_executable_path(directory, "compile")
-          result = compile_compiler.compile(source, compile_exe)
-          compile_compiler.program?.should_not be_nil
-          result.program.should eq(compile_compiler.program)
+            compile_compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 4, straight_through: true)
+            compile_exe = lifecycle_executable_path(directory, "compile")
+            result = compile_compiler.compile(source, compile_exe)
+            compile_compiler.program?.should_not be_nil
+            result.program.should eq(compile_compiler.program)
 
-          build_compiler = FrontendMemoryReclamationCompiler.new
-          configure_release_compiler(build_compiler, release_units: 4, straight_through: true)
-          build_exe = lifecycle_executable_path(directory, "build")
-          build_compiler.build(source, build_exe)
-          build_compiler.program?.should be_nil
-          Crystal::VirtualFile.current_program_files.should be_nil
-          {% unless flag?(:gc_none) || flag?(:wasm32) %}
-            build_compiler.program_collected_before_object_codegen?.should be_true
-          {% end %}
+            build_compiler = FrontendMemoryReclamationCompiler.new
+            configure_release_compiler(build_compiler, release_units: 4, straight_through: true)
+            build_exe = lifecycle_executable_path(directory, "build")
+            build_compiler.build(source, build_exe)
+            build_compiler.program?.should be_nil
+            Crystal::VirtualFile.current_program_files.should be_nil
+            {% unless flag?(:gc_none) || flag?(:wasm32) %}
+              build_compiler.program_collected_before_object_codegen?.should be_true
+            {% end %}
 
-          # Also verify constrained partition workers (workers < parts) with early plan disposal.
-          throttled_compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 4, release_partition_workers: 2, straight_through: true)
-          throttled_exe = lifecycle_executable_path(directory, "throttled")
-          throttled_compiler.build(source, throttled_exe)
-          throttled_compiler.program?.should be_nil
+            # Also verify constrained partition workers (workers < parts) with early plan disposal.
+            throttled_compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 4, release_partition_workers: 2, straight_through: true)
+            throttled_exe = lifecycle_executable_path(directory, "throttled")
+            throttled_compiler.build(source, throttled_exe)
+            throttled_compiler.program?.should be_nil
 
-          compile_bytes = File.read(compile_exe)
-          File.read(build_exe).should eq(compile_bytes)
-          File.read(throttled_exe).should eq(compile_bytes)
-          Process.capture(build_exe).should eq(LIFECYCLE_OUTPUT)
-          Process.capture(throttled_exe).should eq(LIFECYCLE_OUTPUT)
+            compile_bytes = File.read(compile_exe)
+            File.read(build_exe).should eq(compile_bytes)
+            File.read(throttled_exe).should eq(compile_bytes)
+            Process.capture(build_exe).should eq(LIFECYCLE_OUTPUT)
+            Process.capture(throttled_exe).should eq(LIFECYCLE_OUTPUT)
+          end
         end
-      end
 
-      it "keeps @program in incremental builds so signatures and cache save succeed" do
-        with_tempfile("frontend_memory_incremental") do |directory|
-          Dir.mkdir_p(directory)
-          program_path = File.join(directory, "program.cr")
-          File.write(program_path, LIFECYCLE_PROGRAM)
-          source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
+        it "keeps @program in incremental builds so signatures and cache save succeed" do
+          with_tempfile("frontend_memory_incremental") do |directory|
+            Dir.mkdir_p(directory)
+            program_path = File.join(directory, "program.cr")
+            File.write(program_path, LIFECYCLE_PROGRAM)
+            source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
 
-          compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 2, incremental: true)
-          exe = lifecycle_executable_path(directory, "inc")
-          compiler.build(source, exe)
-          compiler.program?.should_not be_nil
-          Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
+            compiler = configure_release_compiler(Crystal::Compiler.new, release_units: 2, incremental: true)
+            exe = lifecycle_executable_path(directory, "inc")
+            compiler.build(source, exe)
+            compiler.program?.should_not be_nil
+            Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
+          end
         end
-      end
-    {% end %}
+      {% end %}
+    end
 
     {% unless flag?(:gc_none) || flag?(:wasm32) %}
       it "prunes collected VirtualFile WeakRef shells in Location while preserving live ones" do
@@ -249,31 +251,36 @@ describe "Compiler front-end memory lifecycle" do
       program.object.subclasses.empty?.should be_true
     end
 
-    it "prints the same cross-compile linker command after dropping @program" do
-      with_tempfile("frontend_memory_cross_compile") do |directory|
-        Dir.mkdir_p(directory)
-        program_path = File.join(directory, "program.cr")
-        File.write(program_path, "puts 42\n")
-        source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
+    context "just past the boundary of program access after a cross-compile" do
+      it "prints the same cross-compile linker command after dropping @program" do
+        with_tempfile("frontend_memory_cross_compile") do |directory|
+          Dir.mkdir_p(directory)
+          program_path = File.join(directory, "program.cr")
+          File.write(program_path, "puts 42\n")
+          source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
 
-        compile_out = IO::Memory.new
-        c1 = Crystal::Compiler.new
-        c1.cross_compile = true
-        c1.debug = Crystal::Debug::None
-        c1.stdout = compile_out
-        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| c1.flags.concat(flags.split) }
-        c1.compile(source, File.join(directory, "cross1.o"))
+          compile_out = IO::Memory.new
+          c1 = Crystal::Compiler.new
+          c1.cross_compile = true
+          c1.debug = Crystal::Debug::None
+          c1.stdout = compile_out
+          ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| c1.flags.concat(flags.split) }
+          c1.compile(source, File.join(directory, "cross1.o"))
 
-        build_out = IO::Memory.new
-        c2 = Crystal::Compiler.new
-        c2.cross_compile = true
-        c2.debug = Crystal::Debug::None
-        c2.stdout = build_out
-        ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| c2.flags.concat(flags.split) }
-        c2.build(source, File.join(directory, "cross2.o"))
-        c2.program?.should be_nil
+          build_out = IO::Memory.new
+          c2 = Crystal::Compiler.new
+          c2.cross_compile = true
+          c2.debug = Crystal::Debug::None
+          c2.stdout = build_out
+          ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| c2.flags.concat(flags.split) }
+          c2.build(source, File.join(directory, "cross2.o"))
+          c2.program?.should be_nil
+          expect_raises(NilAssertionError, "Crystal::Compiler#program cannot be nil") do
+            c2.program
+          end
 
-        build_out.to_s.gsub("cross2", "cross").should eq(compile_out.to_s.gsub("cross1", "cross"))
+          build_out.to_s.gsub("cross2", "cross").should eq(compile_out.to_s.gsub("cross1", "cross"))
+        end
       end
     end
   end

@@ -36,7 +36,9 @@ private LIST_OF_SOURCES = {
   "macros.cr" => <<-CRYSTAL,
     macro define_reader(name, value)
       def {{name}} : Int32
-        {{value}} &+ @base
+        result = {{value}} &+ @base
+        raise "raised inside generated answer" if @base < 0
+        result
       end
     end
     CRYSTAL
@@ -54,7 +56,7 @@ private LIST_OF_SOURCES = {
     require "./bystander"
 
     mode = ARGV[0]? || ""
-    model = Model.new(mode == "boom" ? 1000 : 0)
+    model = Model.new(mode == "boom" ? 1000 : (mode == "macro" ? -1 : 0))
     puts model.total
     puts model.answer
     puts model.narrow(mode == "cast" ? "text" : 3)
@@ -167,6 +169,159 @@ private def expect_exact_backtrace(line_patch_program : LinePatchProgram) : Nil
   cast_message.should contain("Cast from String to Int32 failed, at #{line_patch_program.directory}/model.cr:#{cast_line}:")
 end
 
+private def expect_macro_backtrace(recipient : LinePatchProgram, donor : LinePatchProgram, line : Int32) : Nil
+  {% if flag?(:darwin) || flag?(:linux) %}
+    recipient.line_of("model.cr", "define_reader answer, 42").should eq(line)
+    trace = recipient.error_output("macro")
+    trace.should contain("raised inside generated answer")
+    trace.should contain("./model.cr:#{line}:3 in 'answer'")
+    trace.should_not contain(donor.directory)
+  {% end %}
+end
+
+# Stop at the public configuration callback. The skip decision immediately
+# after it needs the effective state, including the exact marker contents.
+private def portable_configuration(marker : String?, incremental : Bool = true) : {Bool, String}
+  with_tempdir do
+    source = Crystal::Compiler::Source.new(File.expand_path("program.cr"), "1")
+    compiler = Crystal::Compiler.new
+    compiler.incremental = incremental
+    local = Crystal::CacheDir.instance.directory_for(source.filename)
+    path = File.join(local, Crystal::PrebuiltCache::PORTABLE_PATHS_MARKER)
+    File.write(path, marker) if marker
+    begin
+      compiler.compile_configure_program(source, "app") do |program|
+        return {program.portable_cache_paths?, compiler.build_shape_identity}
+      end
+    ensure
+      File.delete?(path) if marker
+    end
+  end
+  raise "missing program configuration callback"
+end
+
+describe Crystal::Compiler do
+  describe "#compile_configure_program" do
+    it "keeps the original paths when the marker is absent" do
+      portable_configuration(nil)[0].should be_false
+    end
+
+    context "at the boundary of a complete marker" do
+      it "enables portable paths for an incremental edit" do
+        portable_configuration("1\n")[0].should be_true
+      end
+    end
+
+    context "just past the boundary of a complete marker" do
+      it "ignores empty, truncated, unknown and oversized markers" do
+        {"", "1", "2\n", "1\nx"}.each do |marker|
+          portable_configuration(marker)[0].should be_false
+        end
+      end
+    end
+  end
+
+  describe "#build_shape_identity" do
+    it "keeps an ordinary build distinct from a portable build" do
+      portable_configuration(nil)[1].should_not eq(portable_configuration("1\n")[1])
+    end
+
+    context "at the boundary of incremental reuse" do
+      it "includes the selected path policy" do
+        portable_configuration("1\n")[1].should contain("|portable_paths=true")
+      end
+    end
+
+    context "just past the boundary of incremental reuse" do
+      it "leaves the marker out of an ordinary nonincremental build" do
+        portable_configuration("1\n", incremental: false)[1].should_not contain("|portable_paths=")
+      end
+    end
+  end
+end
+
+private def portable_debug_file(filename : String) : {String, String}
+  result = semantic("1", inject_primitives: true)
+  result.program.portable_cache_paths = true
+  result.program.portable_project_root = "/project"
+  visitor = Crystal::CodeGenVisitor.new(result.program, result.node, single_module: true, debug: Crystal::Debug::None)
+  visitor.file_and_dir(filename)
+end
+
+describe Crystal::CodeGenVisitor do
+  describe "#file_and_dir" do
+    it "emits a project-relative debug directory" do
+      portable_debug_file("/project/src/main.cr").should eq({"main.cr", "src"})
+    end
+
+    context "at the boundary of the project directory" do
+      it "retains the current directory for a top-level source" do
+        portable_debug_file("/project/main.cr").should eq({"main.cr", "."})
+      end
+    end
+
+    context "just past the boundary of the project directory" do
+      it "keeps the complete sibling directory" do
+        portable_debug_file("/project2/main.cr").should_not eq({"main.cr", "."})
+        portable_debug_file("/project2/main.cr").should eq({"main.cr", "/project2"})
+      end
+    end
+  end
+end
+
+# Hold the AST constant while changing just the location carried by a cast.
+private def prebuilt_walk(root : String, *, line : Int32 = 1, upcast : Bool = false, portable : Bool = true) : Crystal::IrSkip::Walk
+  program = Crystal::Program.new
+  program.portable_cache_paths = portable
+  program.portable_project_root = root
+  cast = Crystal::Cast.new(Crystal::NilLiteral.new, Crystal::Nop.new)
+  cast.upcast = upcast
+  cast.location = Crystal::Location.new("#{root}/model.cr", line, 1)
+  walker = Crystal::IrSkip::KeyWalker.new(program, Crystal::IrSkip::TypeDescriptors.new(program), nil, false)
+  walker.walk("narrow", Crystal::Def.new("narrow", body: cast), program.int32)
+end
+
+describe Crystal::IrSkip::KeyWalker do
+  describe "#walk" do
+    it "produces the same portable line key across app roots" do
+      first = prebuilt_walk("/a")
+      first.blocker.should be_nil
+      first.line_key.should eq(prebuilt_walk("/b").line_key)
+    end
+
+    context "at the boundary of a source location" do
+      it "keeps the same key for the same line" do
+        prebuilt_walk("/a", line: 1).line_key.should eq(prebuilt_walk("/a").line_key)
+      end
+    end
+
+    context "just past the boundary of a source location" do
+      it "distinguishes the next line and ordinary absolute locations" do
+        prebuilt_walk("/a", line: 2).line_key.should_not eq(prebuilt_walk("/a").line_key)
+        prebuilt_walk("/a", portable: false).line_key.should_not eq(prebuilt_walk("/b", portable: false).line_key)
+      end
+    end
+  end
+
+  describe "#visit" do
+    it "keeps the cast code key stable across a line-only edit" do
+      prebuilt_walk("/a").code_key.should eq(prebuilt_walk("/a", line: 2).code_key)
+    end
+
+    context "at the boundary of a non-raising cast" do
+      it "shares an upcast across roots" do
+        prebuilt_walk("/a", upcast: true).code_key.should eq(prebuilt_walk("/b", upcast: true).code_key)
+      end
+    end
+
+    context "just past the boundary of a non-raising cast" do
+      it "keeps the runtime filename in the code key for a checked cast" do
+        prebuilt_walk("/a").code_key.should_not eq(prebuilt_walk("/b").code_key)
+      end
+    end
+  end
+end
+
 describe "Code gen: patching the lines of modules whose source only moved" do
   describe Crystal::LinePatch::LineMap do
     it "maps lines around an insertion and a deletion" do
@@ -184,17 +339,142 @@ describe "Code gen: patching the lines of modules whose source only moved" do
     end
   end
 
-  it "keeps the object of a module shifted down and patches its lines" do
-    with_line_patch_program("line_patch_down") do |line_patch_program|
-      line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Added one.\n# Added two.\n# Added three.\n")
-      stats, _ = line_patch_program.build
+  describe Crystal::LinePatch::Maps do
+    describe "#changed?" do
+      it "resolves a portable top-level file with and without DWARF's current directory" do
+        old = {"./model.cr" => [1_u64, 2_u64]}
+        current = {"./model.cr" => [3_u64, 1_u64, 2_u64]}
+        maps = Crystal::LinePatch::Maps.compute(old, current)
+        maps.changed?("model.cr").should be_false
+        maps.runtime_paths = {"/recipient/model.cr" => "./model.cr"}
+        {"model.cr", "./model.cr"}.each do |path|
+          maps.changed?(path).should be_true
+          line_map = maps.map_of?(path) || raise "missing portable line map"
+          line_map.map?(2).should eq(3)
+        end
+        maps.changed?("other/model.cr").should be_false
+        maps.changed?("unknown.cr").should be_false
+        maps.map_of?("unknown.cr").should be_nil
+      end
 
-      patched?(stats, "Model").should be_true
-      regenerated?(stats, "Model").should be_false
-      regenerated?(stats, "Bystander").should be_false
-      stats.shifted_functions.should be > 0
-      line_patch_program.output.should eq(EXPECTED_OUTPUT)
-      expect_exact_backtrace(line_patch_program)
+      context "at the boundary of a root filename" do
+        it "matches the current directory only in portable mode" do
+          maps = Crystal::LinePatch::Maps.new({"./a.cr" => nil} of String => Crystal::LinePatch::LineMap?)
+          maps.runtime_paths = {} of String => String
+          maps.changed?("a.cr").should be_true
+        end
+      end
+
+      context "just past the boundary of a root filename" do
+        it "does not collapse a subdirectory to a root file" do
+          maps = Crystal::LinePatch::Maps.new({"./a.cr" => nil} of String => Crystal::LinePatch::LineMap?)
+          maps.runtime_paths = {} of String => String
+          maps.changed?("lib/a.cr").should be_false
+        end
+      end
+    end
+
+    describe "#each_message_path" do
+      it "yields the original absolute path for ordinary builds" do
+        maps = Crystal::LinePatch::Maps.compute({"/a.cr" => [1_u64]}, {"/a.cr" => [2_u64]})
+        paths = [] of {String, String}
+        maps.each_message_path { |path, key| paths << {path, key} }
+        paths.should eq([{"/a.cr", "/a.cr"}])
+      end
+
+      context "at the boundary of the message lookup" do
+        it "pairs the recipient with the portable key" do
+          maps = Crystal::LinePatch::Maps.new
+          maps.runtime_paths = {"/b/a.cr" => "./a.cr"}
+          paths = [] of {String, String}
+          maps.each_message_path { |path, key| paths << {path, key} }
+          paths.should eq([{"/b/a.cr", "./a.cr"}])
+        end
+      end
+
+      context "just past the boundary of the message lookup" do
+        it "never substitutes a relative suffix for a missing runtime path" do
+          maps = Crystal::LinePatch::Maps.compute({"./a.cr" => [1_u64]}, {"./a.cr" => [2_u64]})
+          maps.runtime_paths = {} of String => String
+          paths = [] of String
+          maps.each_message_path { |path, _| paths << path }
+          paths.should be_empty
+        end
+      end
+    end
+  end
+
+  describe "#patch" do
+    it "keeps recipient backtraces and cast locations after a prebuilt seed and a shifted macro call" do
+      with_tempfile("prebuilt-line-patch") do |root|
+        Dir.mkdir_p(root)
+        parent = File.realpath(root)
+        donor = LinePatchProgram.new(File.join(parent, "donor"))
+        recipient = LinePatchProgram.new(File.join(parent, "recipient"))
+        bundle = File.join(parent, "bundle")
+        local = donor.cache_directory
+        File.write(File.join(local, Crystal::PrebuiltCache::PORTABLE_PATHS_MARKER), "1\n")
+        Dir.cd(donor.directory) { donor.build }
+        link = Crystal::LinkRecord.read?(local) || raise "missing donor link"
+        flags = File.read(File.join(local, "bc_flags.o0"))
+        key = Crystal::PrebuiltCache::Key.new("test", "a" * 64, "b" * 64, "native", "c" * 64, "d" * 40, "21.1.8")
+        cache = Crystal::PrebuiltCache.new(key, 1, flags, Crystal::PrebuiltCache::MODE_MULTI_MODULE, "bc_flags.o0")
+        cache.export(local, bundle, link.list_of_object_names)
+        pin = Crystal::PrebuiltCache.sha256(File.join(bundle, "manifest.json"))
+        cache.seed(bundle, recipient.cache_directory, pin).should be > 0
+
+        Dir.cd(recipient.directory) do
+          macro_line = recipient.line_of("model.cr", "define_reader answer, 42")
+          seeded, _ = recipient.build
+          seeded.skipped_units.should be > 0
+          recipient.output.should eq(EXPECTED_OUTPUT)
+          expect_exact_backtrace(recipient)
+          expect_macro_backtrace(recipient, donor, macro_line)
+          recipient.error_output("cast").should_not contain(donor.directory)
+          recipient.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Inserted.\n")
+          shifted, _ = recipient.build
+          patched?(shifted, "Model").should be_true
+          shifted.shifted_functions.should be > 0
+          recipient.output.should eq(EXPECTED_OUTPUT)
+          expect_exact_backtrace(recipient)
+          expect_macro_backtrace(recipient, donor, macro_line + 1)
+        end
+      end
+    end
+
+    context "at the boundary of encodable line numbers" do
+      it "keeps the object of a module shifted down and patches its lines" do
+        with_line_patch_program("line_patch_down") do |line_patch_program|
+          line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n# Added one.\n# Added two.\n# Added three.\n")
+          stats, _ = line_patch_program.build
+
+          patched?(stats, "Model").should be_true
+          regenerated?(stats, "Model").should be_false
+          regenerated?(stats, "Bystander").should be_false
+          stats.shifted_functions.should be > 0
+          line_patch_program.output.should eq(EXPECTED_OUTPUT)
+          expect_exact_backtrace(line_patch_program)
+        end
+      end
+    end
+
+    context "just past the boundary of encodable line numbers" do
+      it "generates a module whose patch the patcher refuses" do
+        with_line_patch_program("line_patch_refused_object") do |line_patch_program|
+          # `Model` starts at line 250: ten more lines move its declarations past
+          # 255, which `DW_FORM_data1` cannot hold.
+          line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n" + "#\n" * 246)
+          line_patch_program.build
+          line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n" + "#\n" * 10)
+          stats, _ = line_patch_program.build
+
+          patched?(stats, "Model").should be_false
+          regenerated?(stats, "Model").should be_true
+          stats.patch_refusals_by_cause.keys.any?(&.includes?("DW_FORM_data1")).should be_true
+          line_patch_program.output.should eq(EXPECTED_OUTPUT)
+          expect_exact_backtrace(line_patch_program)
+        end
+      end
     end
   end
 
@@ -278,23 +558,6 @@ describe "Code gen: patching the lines of modules whose source only moved" do
       regenerated?(stats, "Model").should be_true
       stats.unshifted_functions_by_cause["a position on an edited line"]?.should_not be_nil
       line_patch_program.output.should eq(EXPECTED_OUTPUT)
-    end
-  end
-
-  it "generates a module whose patch the patcher refuses" do
-    with_line_patch_program("line_patch_refused_object") do |line_patch_program|
-      # `Model` starts at line 250: ten more lines move its declarations past
-      # 255, which `DW_FORM_data1` cannot hold.
-      line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n" + "#\n" * 246)
-      line_patch_program.build
-      line_patch_program.edit("model.cr", "# Comment line one.\n", "# Comment line one.\n" + "#\n" * 10)
-      stats, _ = line_patch_program.build
-
-      patched?(stats, "Model").should be_false
-      regenerated?(stats, "Model").should be_true
-      stats.patch_refusals_by_cause.keys.any?(&.includes?("DW_FORM_data1")).should be_true
-      line_patch_program.output.should eq(EXPECTED_OUTPUT)
-      expect_exact_backtrace(line_patch_program)
     end
   end
 

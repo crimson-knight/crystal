@@ -77,13 +77,12 @@ module Crystal::LinePatch
     # change the size of the string, and refuses the object.
     private def patch_messages(object : ObjectFile, bytes : Bytes) : Int32
       changed_count = 0
-      list_of_changed_paths = @maps.maps_by_filename.keys
-      return 0 if list_of_changed_paths.empty?
+      return 0 if @maps.empty?
       object.list_of_sections.each do |section|
         next unless section.holds_data?
         contents = bytes[section.file_offset, section.size]
-        list_of_changed_paths.each do |path|
-          pattern = "#{path}:".to_slice
+        @maps.each_message_path do |absolute, path|
+          pattern = "#{absolute}:".to_slice
           position = 0
           while found = index_of(contents, pattern, position)
             position = found + pattern.size

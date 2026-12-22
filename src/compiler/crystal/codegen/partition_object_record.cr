@@ -21,13 +21,45 @@ module Crystal
 
     FILE_EXTENSION = ".partition"
 
+    # LLVM symbol names are bytes. A string literal can give a promoted
+    # global a non-UTF-8 name. JSON would replace those bytes and a reused
+    # partition would stop requesting a definition it still links against.
+    # Reserve a leading NUL for hex. Older records with a replacement
+    # character are ambiguous, so rebuild them once.
+    module SymbolName
+      # Writes a symbol losslessly, including binary and NUL-prefixed names.
+      def self.to_json(value : String, builder : JSON::Builder) : Nil
+        if value.valid_encoding? && !value.starts_with?('\0') && !value.includes?(Char::REPLACEMENT)
+          value.to_json(builder)
+        else
+          "\0#{value.to_slice.hexstring}".to_json(builder)
+        end
+      end
+
+      # Reads a symbol or raises a parse error for ambiguous legacy names.
+      def self.from_json(pull : JSON::PullParser) : String
+        value = pull.read_string
+        if encoded = value.lchop?('\0')
+          bytes = encoded.hexbytes?
+          pull.raise("Invalid encoded partition symbol") unless bytes && !bytes.empty?
+          return String.new(bytes)
+        end
+        if !value.valid_encoding? || value.includes?(Char::REPLACEMENT)
+          pull.raise("Lossy partition symbol")
+        end
+        value
+      end
+    end
+
     # The hash of the partition's unoptimized bitcode (`BitcodeHash.of_part`).
     getter bitcode_hash : String
 
     # The declarations the optimized partition used.
+    @[JSON::Field(converter: JSON::ArrayConverter(Crystal::PartitionObjectRecord::SymbolName))]
     getter list_of_referenced_names : Array(String)
 
     # The promotions the partition kept external, in its order of promotions.
+    @[JSON::Field(converter: JSON::ArrayConverter(Crystal::PartitionObjectRecord::SymbolName))]
     getter list_of_exports : Array(String)
 
     # The stamp of the partition's object file.
