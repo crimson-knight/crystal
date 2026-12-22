@@ -65,6 +65,7 @@ class Crystal::Command
         implementations          show implementations for given call in location
         macro_code_coverage      generate a macro code coverage report
         strict                   convert files to strict files from inferred types
+        type-worklist            rank argument specializations and instance variable narrowings
         types                    show type of main variables
         unreachable              show methods that are never called
         --help, -h               show this help
@@ -312,6 +313,9 @@ class Crystal::Command
     when "strict" == tool
       options.shift
       strict
+    when "type-worklist" == tool
+      options.shift
+      type_worklist
     when "--help" == tool, "-h" == tool
       puts COMMANDS_USAGE
       exit
