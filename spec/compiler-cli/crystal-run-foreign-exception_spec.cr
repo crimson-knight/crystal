@@ -35,6 +35,12 @@ describe "Crystal::CodeGenVisitor" do
       end
     end
 
+    context "when return or break leaves else and the ensure throws" do
+      it "runs the ensure once before the host catches the original exception" do
+        foreign_exception_trace("leave_else").should eq("body else ensure host\nbody else ensure host\n")
+      end
+    end
+
     context "just past the boundary of Crystal's exception class" do
       it "refuses class one through UInt64::MAX when the host handler is missing" do
         trace = foreign_exception_trace("search")

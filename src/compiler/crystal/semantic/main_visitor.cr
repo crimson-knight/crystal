@@ -3324,7 +3324,13 @@ module Crystal
 
       all_exception_handler_vars.pop
 
+      # An exception can also leave a rescue or else block at any point, and the
+      # ensure block then sees any type assigned to a variable inside them.
+      rescue_and_else_vars = MetaVars.new
+
       if node.rescues || node.else
+        all_exception_handler_vars.push rescue_and_else_vars
+
         # Any variable introduced in the begin block is possibly nil
         # in the rescue blocks because we can't know if an exception
         # was raised before assigning any of the vars.
@@ -3363,6 +3369,8 @@ module Crystal
           all_rescue_vars << @vars unless @unreachable
         end
 
+        all_exception_handler_vars.pop
+
         # If all rescue/else blocks are unreachable, then afterwards
         # the flow continues as if there were no rescue/else blocks.
         if all_rescue_vars.empty?
@@ -3372,8 +3380,23 @@ module Crystal
           merge_rescue_vars exception_handler_vars, all_rescue_vars
 
           # And then accept the ensure part
-          with_block_kind :ensure do
-            node.ensure.try &.accept self
+          if node_ensure = node.ensure
+            after_handler_vars = @vars
+            @vars = after_handler_vars.dup
+            bind_assigned_types @vars, rescue_and_else_vars
+            before_ensure_vars = @vars.dup
+
+            with_block_kind :ensure do
+              node_ensure.accept self
+            end
+
+            # After the handler no exception was raised, so only the variables
+            # the ensure block assigned differ from the merged ones.
+            ensure_vars = @vars
+            @vars = after_handler_vars
+            ensure_vars.each do |name, var|
+              @vars[name] = var unless var.same?(before_ensure_vars[name]?)
+            end
           end
         end
       end
@@ -3383,6 +3406,7 @@ module Crystal
         if node_ensure = node.ensure
           after_handler_vars = @vars
           @vars = exception_handler_vars
+          bind_assigned_types @vars, rescue_and_else_vars
 
           # Variables in the ensure block might be nil because we don't know
           # if an exception was thrown before any assignment.
@@ -3446,6 +3470,20 @@ module Crystal
       end
 
       false
+    end
+
+    # Replaces each variable of *vars* that *assigned_vars* also holds with one
+    # that has the types of both.
+    private def bind_assigned_types(vars : MetaVars, assigned_vars : MetaVars) : Nil
+      assigned_vars.each do |name, assigned_var|
+        next unless var = vars[name]?
+
+        new_var = new_meta_var(name)
+        new_var.nil_if_read = var.nil_if_read?
+        new_var.bind_to(var)
+        new_var.bind_to(assigned_var)
+        vars[name] = new_var
+      end
     end
 
     def merge_rescue_vars(body_vars, all_rescue_vars)

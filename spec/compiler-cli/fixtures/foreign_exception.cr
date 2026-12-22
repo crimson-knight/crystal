@@ -76,6 +76,34 @@ else
   LibHost.throw_in_host(original)
 end
 
+private def return_from_else(original : Void*) : Nil
+  STDOUT.print "body "
+rescue
+  STDOUT.print "rescue "
+else
+  STDOUT.print "else "
+  return
+ensure
+  STDOUT.print "ensure "
+  LibHost.throw_in_host(original)
+end
+
+private def break_from_else(original : Void*) : Nil
+  while true
+    begin
+      STDOUT.print "body "
+    rescue
+      STDOUT.print "rescue "
+    else
+      STDOUT.print "else "
+      break
+    ensure
+      STDOUT.print "ensure "
+      LibHost.throw_in_host(original)
+    end
+  end
+end
+
 private def protected_search(header : Void*) : UInt32
   LibHost.search_without_handler(header)
 rescue
@@ -106,6 +134,9 @@ when "else"
   STDOUT.print LibHost.catch_in_host(->throw_from_else(Void*)) ? "host\n" : "lost\n"
   STDOUT.print LibHost.catch_in_host(->throw_from_nested_else(Void*)) ? "host\n" : "lost\n"
   STDOUT.print LibHost.catch_in_host(->throw_from_else_without_ensure(Void*)) ? "host\n" : "lost\n"
+when "leave_else"
+  STDOUT.print LibHost.catch_in_host(->return_from_else(Void*)) ? "host\n" : "lost\n"
+  STDOUT.print LibHost.catch_in_host(->break_from_else(Void*)) ? "host\n" : "lost\n"
 when "search"
   search_without_handler(1_u64)
   search_without_handler(UInt64::MAX)

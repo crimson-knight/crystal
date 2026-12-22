@@ -274,7 +274,7 @@ module Crystal
 
     alias LLVMVars = Hash(String, LLVMVar)
 
-    record Handler, node : ExceptionHandler, context : Context
+    record Handler, node : ExceptionHandler, context : Context, outer_rescue_block : LLVM::BasicBlock?
 
     @abi : ABI
     @main_ret_type : Type

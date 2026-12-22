@@ -831,4 +831,43 @@ describe "Semantic: exception" do
       a
       CRYSTAL
   end
+
+  it "keeps a type assigned only midway through else out of the code after the handler (#119)" do
+    assert_type(<<-CRYSTAL) { int32 }
+      require "prelude"
+
+      x = 1
+      begin
+        1
+      rescue
+        x = 2
+      else
+        x = "a string"
+        x = 3
+      ensure
+        x
+      end
+      x
+      CRYSTAL
+  end
+
+  it "gives the ensure every type assigned inside else (#119)" do
+    assert_type(<<-CRYSTAL) { union_of(int32, string) }
+      require "prelude"
+
+      x = 1
+      y = nil
+      begin
+        1
+      rescue
+        x = 2
+      else
+        x = "a string"
+        x = 3
+      ensure
+        y = x
+      end
+      y
+      CRYSTAL
+  end
 end
