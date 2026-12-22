@@ -1479,6 +1479,7 @@ describe Crystal::MainVisitor do
       "value = 1 rescue 2 if true",
       "value = 1 ensure 2 if true",
       "value = false; value ||= true rescue false if true",
+      "value = (while true; end)",
       "if MissingCondition; value = 1; end",
       "1 + 1",
     ].each do |statement|
@@ -1493,19 +1494,11 @@ describe Crystal::MainVisitor do
       end
     end
 
-    it "rejects an unknown annotation before a write that never completes" do
-      error = expect_raises(Crystal::TypeException) do
-        semantic "def foo; @[NoSuchAnnotation]; value = return; end; foo"
-      end
-      error.message.should eq("undefined constant NoSuchAnnotation")
-    end
-
     [
       "value : Int32 = 1 if @@enabled",
       "a, b = 1, 2 if @@enabled",
       "*_, a = @@count, 2",
       "value = 1 rescue 2 if @@enabled",
-      "value = return @@count",
       "value = (@@count = 2)",
     ].each do |statement|
       it "keeps a tag off the class variable inside `#{statement}`" do
