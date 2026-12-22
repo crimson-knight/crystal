@@ -22,10 +22,15 @@ private LIFECYCLE_PROGRAM = <<-CRYSTAL
 
 private LIFECYCLE_OUTPUT = "30,70\n"
 
-# The least share of the sampled method definitions that a released build has
-# collected before object code generation. The count is of this build's own
-# definitions, so earlier examples in the same process cannot change it.
+# The least share of each sample that a released build has collected before
+# object code generation. The samples hold only this build's own definitions, so
+# earlier examples in the same process cannot change the count.
 private MINIMUM_COLLECTED_PERCENT = 75_u8
+
+# How many builds `build_until_released` makes at most. One stale word can keep
+# part of a released front end reachable: 1 of 72 runs of this file at ee71983ff
+# collected 65 percent.
+private MAXIMUM_BUILDS = 3_u8
 
 class FrontendMemoryLifecycleSpecTracker < Crystal::ProgressTracker
   getter collections_in_semantic_release = 0_u64
@@ -62,33 +67,59 @@ end
 # witness lets us inspect selected tables even after the collections.
 #
 # What the release promises is that the bulk of the front end goes, so sample
-# the build's own method definitions through weak references and count how many
-# are gone. Heap totals cannot answer that inside a long spec process: garbage
-# that earlier examples left behind is collected in the same window and counts
-# as recovery, even while this build's AST is still held.
+# the build's own untyped and typed method definitions through weak references
+# and count how many are gone. Heap totals cannot answer that inside a long spec
+# process: garbage that earlier examples left behind is collected in the same
+# window and counts as recovery, even while this build's AST is still held.
 struct FrontEndReleaseObservation
+  # How many of the sampled objects the collector took.
+  record Census, sampled : UInt32, collected : UInt32 do
+    def self.of(refs : Array(WeakRef(Crystal::Def))) : Census
+      new(sampled: refs.size.to_u32, collected: refs.count(&.value.nil?).to_u32)
+    end
+
+    # An empty sample proves nothing, so it counts as zero.
+    def percent : UInt8
+      return 0_u8 if sampled.zero?
+      (collected.to_u64 * 100_u64 // sampled).to_u8
+    end
+
+    def meets_target? : Bool
+      percent >= MINIMUM_COLLECTED_PERCENT
+    end
+
+    def to_s(io : IO) : Nil
+      io << collected << " of " << sampled
+    end
+  end
+
   getter collections : UInt64
   getter? compiler_program_cleared : Bool
   getter? current_files_cleared : Bool
   getter? program_collected : Bool
   getter? program_emptied : Bool
-  getter sampled_definitions : UInt32
-  getter collected_definitions : UInt32
+  getter definitions : Census
+  getter instances : Census
 
   def initialize(*, @collections : UInt64, @program_collected : Bool, @program_emptied : Bool,
                  @compiler_program_cleared : Bool, @current_files_cleared : Bool,
-                 @sampled_definitions : UInt32, @collected_definitions : UInt32)
+                 @definitions : Census, @instances : Census)
   end
 
   def meets_collection_target? : Bool
-    collections >= 4_u64 && collected_percent >= MINIMUM_COLLECTED_PERCENT
+    collections >= 4_u64 && definitions.meets_target? && instances.meets_target?
   end
+end
 
-  # The share, in percent, of the sampled definitions the collections took.
-  # An empty sample proves nothing, so it counts as zero.
-  def collected_percent : UInt8
-    return 0_u8 if sampled_definitions.zero?
-    (collected_definitions.to_u64 * 100_u64 // sampled_definitions).to_u8
+# What one build of a series showed: at its own release, and after the last
+# build of the series had run its collections.
+record FrontEndBuildOutcome, met_at_release : Bool, collected_by_the_end : Bool do
+  # A stale word can hide a release and cannot fake one, so one build that met
+  # the target at its release proves that the release frees the front end. Every
+  # build must be gone by the end, or a leak in one build of the series, such as
+  # the first, would pass.
+  def self.released?(outcomes : Array(FrontEndBuildOutcome)) : Bool
+    outcomes.any?(&.met_at_release) && outcomes.all?(&.collected_by_the_end)
   end
 end
 
@@ -96,12 +127,13 @@ private def require_release_observation(observation : FrontEndReleaseObservation
   observation || fail "the compiler never reached the release before object code generation"
 end
 
-private def release_sample(*, collected : UInt32, sampled : UInt32 = 100_u32,
-                           collections : UInt64 = 4_u64) : FrontEndReleaseObservation
+private def release_sample(*, definitions : UInt32 = 100_u32, instances : UInt32 = 100_u32,
+                           sampled : UInt32 = 100_u32, collections : UInt64 = 4_u64) : FrontEndReleaseObservation
   FrontEndReleaseObservation.new(
     collections: collections, program_collected: true, program_emptied: true,
     compiler_program_cleared: true, current_files_cleared: true,
-    sampled_definitions: sampled, collected_definitions: collected,
+    definitions: FrontEndReleaseObservation::Census.new(sampled, definitions),
+    instances: FrontEndReleaseObservation::Census.new(sampled, instances),
   )
 end
 
@@ -111,6 +143,7 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
   getter? owned_program_before_release : Bool = false
   getter? owned_virtual_files_before_release : Bool = false
   @definition_refs = [] of WeakRef(Crystal::Def)
+  @instance_refs = [] of WeakRef(Crystal::Def)
 
   private def new_program(sources : Array(Crystal::Compiler::Source)) : Crystal::Program
     program = super
@@ -128,15 +161,49 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
     super
   end
 
-  # Takes a weak reference to each method definition of the top-level types.
+  # Takes a weak reference to each untyped and typed method definition.
   @[NoInline]
   private def sample_definitions(program : Crystal::Program) : Nil
     @definition_refs.clear
-    program.types.each_value do |type|
-      type.defs.try &.each_value do |overloads|
-        overloads.each { |overload| @definition_refs << WeakRef.new(overload.def) }
+    @instance_refs.clear
+    each_front_end_type(program) do |type|
+      if type.is_a?(Crystal::ModuleType)
+        type.defs.try &.each_value do |overloads|
+          overloads.each { |overload| @definition_refs << WeakRef.new(overload.def) }
+        end
+      end
+      if type.is_a?(Crystal::DefInstanceContainer)
+        type.def_instances?.try &.each_value { |typed_def| @instance_refs << WeakRef.new(typed_def) }
       end
     end
+  end
+
+  # Yields the types that `Program#release_semantic_only_data` walks.
+  private def each_front_end_type(program : Crystal::Program, &block : Crystal::Type ->) : Nil
+    visited = Set(UInt64).new
+    each_front_end_type(program, visited, &block)
+    program.file_modules.each_value { |file_module| each_front_end_type(file_module, visited, &block) }
+  end
+
+  private def each_front_end_type(type : Crystal::Type, visited : Set(UInt64), &block : Crystal::Type ->) : Nil
+    return unless visited.add?(type.object_id)
+
+    block.call(type)
+    if type.is_a?(Crystal::GenericType)
+      type.each_instantiated_type { |instance| each_front_end_type(instance, visited, &block) }
+    end
+    type.types?.try &.each_value { |nested| each_front_end_type(nested, visited, &block) }
+    each_front_end_type(type.metaclass, visited, &block) unless type.metaclass?
+    type.existing_virtual_type.try { |virtual_type| each_front_end_type(virtual_type, visited, &block) }
+  end
+
+  # Counts again, now that later collections have run.
+  def outcome : FrontEndBuildOutcome
+    FrontEndBuildOutcome.new(
+      met_at_release: !!release_observation.try(&.meets_collection_target?),
+      collected_by_the_end: FrontEndReleaseObservation::Census.of(@definition_refs).meets_target? &&
+                            FrontEndReleaseObservation::Census.of(@instance_refs).meets_target?,
+    )
   end
 
   private def return_free_memory_to_os : Nil
@@ -155,8 +222,8 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
       current_files_cleared: current_files_cleared,
       program_collected: witness.nil?,
       program_emptied: witness.nil? || FrontendMemoryReclamationCompiler.emptied?(witness),
-      sampled_definitions: @definition_refs.size.to_u32,
-      collected_definitions: @definition_refs.count(&.value.nil?).to_u32,
+      definitions: FrontEndReleaseObservation::Census.of(@definition_refs),
+      instances: FrontEndReleaseObservation::Census.of(@instance_refs),
     )
   end
 
@@ -178,6 +245,20 @@ class AstRetainingCompiler < FrontendMemoryReclamationCompiler
     node = super
     @retained_node = node
     node
+  end
+end
+
+# A compiler that keeps a strong reference to every typed method instance, the
+# part of the front end that a leak in code generation would keep.
+class InstanceRetainingCompiler < FrontendMemoryReclamationCompiler
+  getter retained_instances = [] of Crystal::Def
+
+  private def snapshot_macro_run_stats(program : Crystal::Program) : Array(Crystal::Compiler::MacroRunStat)
+    each_front_end_type(program) do |type|
+      next unless type.is_a?(Crystal::DefInstanceContainer)
+      type.def_instances?.try &.each_value { |typed_def| retained_instances << typed_def }
+    end
+    super
   end
 end
 
@@ -220,6 +301,45 @@ private def configure_release_compiler(compiler : Crystal::Compiler, *, release_
   compiler
 end
 
+# Builds *source* with a new compiler each time, until the builds show that the
+# release frees the front end or `MAXIMUM_BUILDS` is reached. Each build must
+# also hand over its Program and its tables. Prints the counts of a series that
+# needed more than one build, so that a rising rate shows in the CI logs.
+private def build_until_released(source : Crystal::Compiler::Source, directory : String,
+                                 & : -> FrontendMemoryReclamationCompiler) : Array(FrontendMemoryReclamationCompiler)
+  compilers = [] of FrontendMemoryReclamationCompiler
+  MAXIMUM_BUILDS.times do |index|
+    compiler = yield
+    configure_release_compiler(compiler, release_units: 4, straight_through: true)
+    compiler.build(source, lifecycle_executable_path(directory, "build-#{index}"))
+    compiler.owned_program_before_release?.should be_true, "the compiler lost its Program before discard"
+    compiler.owned_virtual_files_before_release?.should be_true, "the current virtual files changed before discard"
+    compiler.program?.should be_nil
+    Crystal::VirtualFile.current_program_files.should be_nil
+    compilers << compiler
+    {% if flag?(:gc_none) || flag?(:wasm32) %}
+      return compilers
+    {% end %}
+    observation = require_release_observation(compiler.release_observation)
+    observation.compiler_program_cleared?.should be_true, "the compiler still owned its Program at collection"
+    observation.current_files_cleared?.should be_true, "virtual files were still current at collection"
+    observation.program_emptied?.should be_true, "a surviving Program kept a front-end table"
+    observation.collections.should be >= 4_u64
+    observation.definitions.sampled.should be > 1000_u32
+    observation.instances.sampled.should be > 1000_u32
+    break if FrontEndBuildOutcome.released?(compilers.map(&.outcome))
+  end
+  STDERR.puts "front-end release: #{describe_builds(compilers)}" if compilers.size > 1
+  compilers
+end
+
+private def describe_builds(compilers : Array(FrontendMemoryReclamationCompiler)) : String
+  compilers.join("; ") do |compiler|
+    observation = require_release_observation(compiler.release_observation)
+    "#{compiler.class} collected #{observation.definitions} definitions and #{observation.instances} instances, #{compiler.outcome.collected_by_the_end ? "gone" : "still held"} at the end"
+  end
+end
+
 describe "Compiler front-end memory lifecycle" do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -228,39 +348,43 @@ describe "Compiler front-end memory lifecycle" do
   describe FrontEndReleaseObservation do
     describe "#meets_collection_target?" do
       context "at the boundary of the collection target" do
-        it "accepts 75 percent after four collections" do
-          edge = release_sample(collected: 75_u32, collections: 4_u64)
-          edge.collected_percent.should eq(75_u8)
+        it "accepts 75 percent of both samples after four collections" do
+          edge = release_sample(definitions: 75_u32, instances: 75_u32, collections: 4_u64)
+          edge.definitions.percent.should eq(75_u8)
+          edge.instances.percent.should eq(75_u8)
           edge.meets_collection_target?.should be_true
         end
       end
 
       context "just past the boundary of the collection target" do
         it "refuses one definition less than 75 percent" do
-          short = release_sample(collected: 74_u32)
-          short.collected_percent.should eq(74_u8)
-          short.meets_collection_target?.should be_false
+          release_sample(definitions: 74_u32).meets_collection_target?.should be_false
+        end
+
+        it "refuses one instance less than 75 percent" do
+          release_sample(instances: 74_u32).meets_collection_target?.should be_false
         end
 
         it "refuses a fraction below 75 percent" do
-          short = release_sample(collected: 749_u32, sampled: 1000_u32)
-          short.collected_percent.should eq(74_u8)
+          short = release_sample(definitions: 749_u32, instances: 1000_u32, sampled: 1000_u32)
+          short.definitions.percent.should eq(74_u8)
           short.meets_collection_target?.should be_false
         end
 
         it "refuses three collections even with every definition collected" do
-          release_sample(collected: 100_u32, collections: 3_u64).meets_collection_target?.should be_false
+          release_sample(collections: 3_u64).meets_collection_target?.should be_false
         end
       end
 
       it "refuses an empty sample and a sample with nothing collected" do
-        release_sample(collected: 0_u32, sampled: 0_u32).meets_collection_target?.should be_false
-        release_sample(collected: 0_u32).meets_collection_target?.should be_false
+        release_sample(definitions: 0_u32, instances: 0_u32, sampled: 0_u32).meets_collection_target?.should be_false
+        release_sample(definitions: 0_u32).meets_collection_target?.should be_false
+        release_sample(instances: 0_u32).meets_collection_target?.should be_false
       end
 
       it "handles the full width of the counters" do
-        full = release_sample(collected: UInt32::MAX, sampled: UInt32::MAX, collections: UInt64::MAX)
-        full.collected_percent.should eq(100_u8)
+        full = release_sample(definitions: UInt32::MAX, instances: UInt32::MAX, sampled: UInt32::MAX, collections: UInt64::MAX)
+        full.definitions.percent.should eq(100_u8)
         full.meets_collection_target?.should be_true
       end
     end
@@ -268,6 +392,36 @@ describe "Compiler front-end memory lifecycle" do
     it "fails when the release observation is missing" do
       expect_raises(Spec::AssertionFailed, /\Athe compiler never reached the release before object code generation\z/) do
         require_release_observation(nil)
+      end
+    end
+  end
+
+  describe FrontEndBuildOutcome do
+    describe ".released?" do
+      clean = FrontEndBuildOutcome.new(met_at_release: true, collected_by_the_end: true)
+      hidden = FrontEndBuildOutcome.new(met_at_release: false, collected_by_the_end: true)
+      held = FrontEndBuildOutcome.new(met_at_release: false, collected_by_the_end: false)
+
+      it "accepts a clean first build" do
+        FrontEndBuildOutcome.released?([clean]).should be_true
+      end
+
+      context "at the boundary, where only the last build is clean" do
+        it "accepts a series whose earlier builds a stale word hid" do
+          FrontEndBuildOutcome.released?([hidden, hidden, clean]).should be_true
+        end
+      end
+
+      context "just past the boundary, without a clean build or with a leak" do
+        it "refuses a series without a build that met the target at its release" do
+          FrontEndBuildOutcome.released?([] of FrontEndBuildOutcome).should be_false
+          FrontEndBuildOutcome.released?([hidden, hidden, hidden]).should be_false
+        end
+
+        it "refuses a leak in one build of a series, first or later" do
+          FrontEndBuildOutcome.released?([held, clean, clean]).should be_false
+          FrontEndBuildOutcome.released?([clean, held]).should be_false
+        end
       end
     end
   end
@@ -349,21 +503,9 @@ describe "Compiler front-end memory lifecycle" do
           compile_compiler.program?.should_not be_nil
           result.program.should eq(compile_compiler.program)
 
-          build_compiler = FrontendMemoryReclamationCompiler.new
-          configure_release_compiler(build_compiler, release_units: 4, straight_through: true)
-          build_exe = lifecycle_executable_path(directory, "build")
-          build_compiler.build(source, build_exe)
-          build_compiler.owned_program_before_release?.should be_true, "the compiler lost its Program before discard"
-          build_compiler.owned_virtual_files_before_release?.should be_true, "the current virtual files changed before discard"
-          build_compiler.program?.should be_nil
-          Crystal::VirtualFile.current_program_files.should be_nil
+          builds = build_until_released(source, directory) { FrontendMemoryReclamationCompiler.new }
           {% unless flag?(:gc_none) || flag?(:wasm32) %}
-            observation = require_release_observation(build_compiler.release_observation)
-            observation.compiler_program_cleared?.should be_true, "the compiler still owned its Program at collection"
-            observation.current_files_cleared?.should be_true, "virtual files were still current at collection"
-            observation.program_emptied?.should be_true, "a surviving Program kept a front-end table"
-            observation.sampled_definitions.should be > 1000_u32
-            observation.meets_collection_target?.should be_true, "collected #{observation.collected_definitions} of #{observation.sampled_definitions} definitions after #{observation.collections} collections"
+            FrontEndBuildOutcome.released?(builds.map(&.outcome)).should be_true, describe_builds(builds)
           {% end %}
 
           # Also verify constrained partition workers (workers < parts) with early plan disposal.
@@ -373,10 +515,11 @@ describe "Compiler front-end memory lifecycle" do
           throttled_compiler.program?.should be_nil
 
           compile_bytes = File.read(compile_exe)
-          File.read(build_exe).should eq(compile_bytes)
+          build_exes = builds.map_with_index { |_, index| lifecycle_executable_path(directory, "build-#{index}") }
+          build_exes.each { |build_exe| File.read(build_exe).should eq(compile_bytes) }
           File.read(throttled_exe).should eq(compile_bytes)
           Process.capture(compile_exe).should eq(LIFECYCLE_OUTPUT)
-          Process.capture(build_exe).should eq(LIFECYCLE_OUTPUT)
+          Process.capture(build_exes.first).should eq(LIFECYCLE_OUTPUT)
           Process.capture(throttled_exe).should eq(LIFECYCLE_OUTPUT)
         end
       end
@@ -427,28 +570,42 @@ describe "Compiler front-end memory lifecycle" do
         end
       end
 
-      it "observes a build that still holds its AST as not collected" do
+      # The two controls get as many builds as the release example does.
+      it "refuses every build of a compiler that still holds its AST" do
         with_tempfile("frontend_memory_retained_ast") do |directory|
           Dir.mkdir_p(directory)
           program_path = File.join(directory, "program.cr")
           File.write(program_path, LIFECYCLE_PROGRAM)
           source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
 
-          compiler = AstRetainingCompiler.new
-          configure_release_compiler(compiler, release_units: 4, straight_through: true)
-          exe = lifecycle_executable_path(directory, "retained")
-          compiler.retained_node.should be_nil
-          compiler.build(source, exe)
-          compiler.retained_node.should_not be_nil, "parse did not retain the AST"
-          compiler.program?.should be_nil
+          retaining = [] of AstRetainingCompiler
+          builds = build_until_released(source, directory) { AstRetainingCompiler.new.tap { |compiler| retaining << compiler } }
+          builds.size.should eq(MAXIMUM_BUILDS)
+          retaining.each(&.retained_node.should_not be_nil)
+          builds.each do |build|
+            build.outcome.should eq(FrontEndBuildOutcome.new(met_at_release: false, collected_by_the_end: false)), describe_builds(builds)
+            require_release_observation(build.release_observation).program_collected?.should be_false
+          end
+          Process.capture(lifecycle_executable_path(directory, "build-0")).should eq(LIFECYCLE_OUTPUT)
+        end
+      end
 
-          observation = require_release_observation(compiler.release_observation)
-          observation.collections.should be >= 4_u64
-          observation.program_collected?.should be_false
-          observation.program_emptied?.should be_true
-          observation.sampled_definitions.should be > 1000_u32
-          observation.meets_collection_target?.should be_false, "collected #{observation.collected_definitions} of #{observation.sampled_definitions} definitions while the AST was held"
-          Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
+      it "refuses every build of a compiler that still holds its typed method instances" do
+        with_tempfile("frontend_memory_retained_instances") do |directory|
+          Dir.mkdir_p(directory)
+          program_path = File.join(directory, "program.cr")
+          File.write(program_path, LIFECYCLE_PROGRAM)
+          source = Crystal::Compiler::Source.new(program_path, File.read(program_path))
+
+          retaining = [] of InstanceRetainingCompiler
+          builds = build_until_released(source, directory) { InstanceRetainingCompiler.new.tap { |compiler| retaining << compiler } }
+          builds.size.should eq(MAXIMUM_BUILDS)
+          retaining.each(&.retained_instances.size.should be > 1000)
+          builds.each do |build|
+            build.outcome.should eq(FrontEndBuildOutcome.new(met_at_release: false, collected_by_the_end: false)), describe_builds(builds)
+            require_release_observation(build.release_observation).instances.collected.should eq(0_u32)
+          end
+          Process.capture(lifecycle_executable_path(directory, "build-0")).should eq(LIFECYCLE_OUTPUT)
         end
       end
     {% end %}
