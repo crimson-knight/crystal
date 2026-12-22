@@ -555,12 +555,12 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
-  # Looks up and validates each of *annotations*, then yields its type and
-  # node. *on_method* is true only when the annotations sit above a method,
-  # the one place `@[Bounds]` is accepted.
-  def process_annotations(annotations : Array(Annotation)?, *, on_method : Bool = false, &) : Nil
+  # Looks up each of *annotations* from *lookup_scope*, validates it, then
+  # yields its type and node. *on_method* is true only when the annotations sit
+  # above a method, the one place `@[Bounds]` is accepted.
+  def process_annotations(annotations : Array(Annotation)?, lookup_scope : Type = current_type, *, on_method : Bool = false, & : AnnotationType, Annotation ->) : Nil
     annotations.try &.each do |ann|
-      annotation_type = lookup_annotation(ann)
+      annotation_type = lookup_annotation(ann, lookup_scope)
       if !on_method && annotation_type == @program.bounds_annotation
         ann.raise Program::BOUNDS_PLACEMENT_ERROR
       end
@@ -569,7 +569,8 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     end
   end
 
-  def lookup_annotation(ann)
+  # Resolves *ann* in the scope where its name was written.
+  def lookup_annotation(ann : Annotation, lookup_scope : Type = current_type) : AnnotationType
     # TODO: Since there's `Int::Primitive`, and now we'll have
     # `::Primitive`, but there's no way to specify ::Primitive
     # just yet in annotations, we temporarily hardcode
@@ -582,13 +583,14 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     elsif ann.path.single?("Flags")
       type = @program.flags_annotation
     else
-      type = lookup_type(ann.path)
+      type = lookup_scope.lookup_type(ann.path, allow_typeof: false)
     end
 
     unless type.is_a?(AnnotationType)
       ann.raise "#{ann.path} is not an annotation, it's a #{type.type_desc}"
     end
 
+    ann.resolved = true
     type
   end
 
@@ -609,9 +611,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     annotations.try(&.first?).try &.doc
   end
 
-  def check_class_var_annotations
+  def check_class_var_annotations(lookup_scope : Type = current_type) : Bool
     thread_local = false
-    process_annotations(@annotations) do |annotation_type, ann|
+    process_annotations(@annotations, lookup_scope) do |annotation_type, ann|
       if annotation_type == @program.thread_local_annotation
         thread_local = true
       else

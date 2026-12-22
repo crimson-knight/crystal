@@ -101,8 +101,9 @@ describe Crystal::InferReuse::TopLevelEdit do
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { retype_top_level("typeof(begin\n@[Bounds(x: 1..2)]\n1\nend)\nkept_call\n") }
       end
 
-      it "drops a name that is no annotation, as a fresh build does" do
-        retype_top_level("kept_call\n@[NoSuchAnnotation]\n").should be_a(Crystal::FileNode)
+      it "refuses a name that is no annotation, as a fresh build does" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { retype_top_level("kept_call\n@[NoSuchAnnotation]\n") }
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { semantic("#{KEPT_CODE}\nkept_call\n@[NoSuchAnnotation]\n") }
       end
     end
   end

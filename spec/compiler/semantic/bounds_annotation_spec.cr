@@ -1191,8 +1191,7 @@ describe Crystal::SemanticVisitor do
         top_level_semantic("module Mine\nclass Row\n@[Bounds]\nend\nannotation Bounds\nend\nend").program.list_of_bounded_methods.should be_empty
       end
 
-      it "leaves a name that is no annotation as it was, above a lib type and above a local" do
-        top_level_semantic("lib LibSample\n@[NoSuchAnnotation]\ntype Handle = Int32\nend").program.list_of_bounded_methods.should be_empty
+      it "leaves a name that is no annotation, above a local, to the pass that types it" do
         top_level_semantic("@[NoSuchAnnotation]\nlimit = 1").program.list_of_bounded_methods.should be_empty
         top_level_semantic("class Sample\nend\n@[Sample]\nlimit = 1").program.list_of_bounded_methods.should be_empty
       end
@@ -1930,9 +1929,9 @@ describe "an annotation at the end of a type's body" do
       case_outcomes(code.gsub("Foo", "Bounds").sub("BODY", "@[Bounds]")).should eq(["compiles"] * 3)
     end
 
-    it "is refused there when it is the built-in Bounds, and dropped when it names nothing (#{place})" do
+    it "is refused there when it is the built-in Bounds, and by the main pass when it names nothing (#{place})" do
       case_outcomes(code.sub("BODY", "@[Bounds(x: 1..2)]")).should eq([CASE_PLACEMENT] * 3)
-      case_outcomes(code.sub("BODY", "@[Nothing]")).should eq(["compiles"] * 3)
+      case_outcomes(code.sub("BODY", "@[Nothing]"), "undefined constant Nothing").should eq(["compiles", "compiles", "undefined constant Nothing"])
     end
   end
 
@@ -2109,11 +2108,11 @@ describe "case book: placement" do
     end
   end
 
-  it "reads a typeof at the top level as it reads a body: another annotation, an unknown one and a string compile" do
+  it "reads a typeof at the top level as it reads a body: another annotation and a string compile" do
     case_outcomes("x = typeof(begin\n@[Deprecated]\ny = 1\n1\nend)").should eq(["compiles"] * 3)
     case_outcomes(%(x = typeof(begin\ny = "@[Bounds(x: 1..2)]"\n1\nend))).should eq(["compiles"] * 3)
     case_outcomes("x = typeof(1)\nclass Crate(T)\nend\ny = Crate(typeof(1)).new").should eq(["compiles"] * 3)
-    case_outcomes("x = typeof(begin\n@[NoSuchAnnotation]\ny = 1\n1\nend)").should eq(["compiles"] * 3)
+    case_outcomes("x = typeof(begin\n@[NoSuchAnnotation]\ny = 1\n1\nend)", "undefined constant NoSuchAnnotation").should eq(["compiles", "compiles", "undefined constant NoSuchAnnotation"])
     case_outcomes("x = typeof(begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend)").should eq([CASE_PLACEMENT] * 3)
   end
 
@@ -2173,8 +2172,8 @@ describe "case book: placement" do
     case_outcomes(%(class Holder\nSIZE = begin\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\n1\nend\ndef size\nSIZE\nend\nend\nHolder.new.size)).should eq(["compiles", "compiles", CASE_PLACEMENT])
   end
 
-  it "PL17: an alias of Bounds a {{ }} expression writes is refused where the body is typed, and an unknown annotation is dropped" do
-    case_outcomes(%(def read\n{{ "@[NoSuchAnnotation]\\ny = 1".id }}\nend\nread)).should eq(["compiles"] * 3)
+  it "PL17: an alias of Bounds or an unknown annotation a {{ }} expression writes is refused where the body is typed" do
+    case_outcomes(%(def read\n{{ "@[NoSuchAnnotation]\\ny = 1".id }}\nend\nread), "undefined constant NoSuchAnnotation").should eq(["compiles", "compiles", "undefined constant NoSuchAnnotation"])
     case_outcomes(%(alias MyBounds = Bounds\ndef read\n{{ "@[MyBounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).last.should eq(CASE_PLACEMENT)
   end
 
@@ -2227,19 +2226,31 @@ describe "case book: placement" do
     case_outcomes("def read\n{% begin %}\n%r(@[Bounds])\n{% end %}\nend").should eq(["compiles"] * 3)
   end
 
-  it "OTH08 (#475): leaves an unknown annotation nothing takes as it was, and an error above a class" do
+  it "OTH08 (#475): keeps the compiler's own answer for an unknown annotation: refused where the code is typed" do
+    message = "undefined constant NoSuchAnnotation"
     {
       "@[NoSuchAnnotation]\ny = 1\ny",
       "def read\n@[NoSuchAnnotation]\ny = 1\ny\nend\nread",
       "def read\n{% begin %}\n@[NoSuchAnnotation]\ny = 1\n{% end %}\n1\nend\nread",
       "LIMIT = begin\n@[NoSuchAnnotation]\n1\nend\nLIMIT",
-      "enum Color\n@[NoSuchAnnotation]\nRed\nend",
       "def read\nend\n@[NoSuchAnnotation]",
     }.each do |code|
-      case_outcomes(code).should eq(["compiles"] * 3)
+      case_outcomes(code, message).should eq(["compiles", "compiles", message])
     end
-    message = "undefined constant NoSuchAnnotation"
+    case_outcomes("def read\n@[NoSuchAnnotation]\ny = 1\ny\nend").should eq(["compiles"] * 3)
     case_outcomes("@[NoSuchAnnotation]\nclass Sample\nend", message).should eq([message] * 3)
+  end
+end
+
+# `MainVisitor#visit(node : Annotation)` holds two checks that came from two
+# branches. Written as two methods, the later one would replace the earlier
+# without a word, so this example needs both.
+describe Crystal::MainVisitor do
+  describe "#visit" do
+    it "refuses an unknown annotation on a local, and a Bounds only the expansion of a called body writes" do
+      expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") { semantic("@[NoSuchAnnotation]\ny = 1") }
+      case_outcome { semantic(%(def read\n{{ "@[Bounds(x: 1..2)]\\ny = 1".id }}\nend\nread)) }.should contain(CASE_PLACEMENT)
+    end
   end
 end
 
@@ -2264,10 +2275,9 @@ describe "an annotation that is not Bounds" do
     assert_type("#{code}Row.new.read") { string }
   end
 
-  it "PL47: is looked up only where a declaration takes it" do
-    ["lib LibSample\n@[Later]\ntype Handle = Int32\nend", "lib LibSample\n@[Later]\nunion Both\na : Int32\nend\nend", "enum Color\n@[Later]\nRed\nend", "@[Later]\nlimit = 1"].each do |code|
+  it "PL47: may be declared below the statement or the enum member it is written on" do
+    ["enum Color\n@[Later]\nRed\nend", "@[Later]\nlimit = 1", "def read\n@[Later]\ny = 1\ny\nend\nread"].each do |code|
       case_outcomes("#{code}\nannotation Later\nend").should eq(["compiles"] * 3)
-      case_outcomes(code).should eq(["compiles"] * 3)
     end
   end
 end

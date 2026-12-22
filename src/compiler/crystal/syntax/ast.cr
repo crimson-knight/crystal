@@ -3174,6 +3174,9 @@ module Crystal
     property named_args : Array(NamedArgument)?
     property doc : String?
 
+    # Whether a semantic pass already found the annotation type of `path`.
+    property? resolved : Bool = false
+
     def initialize(@path, @args = [] of ASTNode, @named_args = nil)
     end
 

@@ -1274,3 +1274,580 @@ describe "Semantic: annotation" do
       CRYSTAL
   end
 end
+
+describe Crystal::TopLevelVisitor do
+  describe "#visit" do
+    it "accepts lib declarations without annotations" do
+      assert_no_errors "lib LibX; type Handle = Int32; union Value; i : Int32; end; end"
+    end
+
+    context "at the boundary with defined annotations" do
+      it "accepts lib types and unions" do
+        assert_no_errors <<-CRYSTAL
+          annotation Tag; end
+          lib LibX
+            @[Tag]
+            type Handle = Int32
+
+            @[Tag]
+            union Value
+              i : Int32
+            end
+          end
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary with an invalid annotation name" do
+      it "rejects an unknown annotation on a lib type" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "lib LibX; @[NoSuchAnnotation]; type Handle = Int32; end"
+        end
+      end
+
+      it "rejects an unknown annotation on a lib union" do
+        assert_error "lib LibX; @[NoSuchAnnotation]; union Value; i : Int32; end; end", "undefined constant NoSuchAnnotation"
+      end
+
+      it "rejects an ordinary type on a lib type" do
+        assert_error "lib LibX; @[Int32]; type Handle = Int32; end", "Int32 is not an annotation, it's a struct"
+      end
+
+      it "rejects an ordinary type on a lib union" do
+        assert_error "lib LibX; @[Int32]; union Value; i : Int32; end; end", "Int32 is not an annotation, it's a struct"
+      end
+    end
+  end
+end
+
+describe Crystal::MainVisitor do
+  describe "#visit" do
+    it "accepts a plain local declaration" do
+      assert_type("value : Int32; value = 1") { int32 }
+    end
+
+    context "at the boundary with a defined annotation" do
+      it "preserves the declared local type" do
+        assert_type("annotation Tag; end; @[Tag]; value : Int32; value = 1") { int32 }
+        assert_type("annotation Tag; end; @[Tag]; value = uninitialized Int32; value = 1") { int32 }
+      end
+    end
+
+    context "just past the boundary with an unknown annotation" do
+      it "rejects it on a local type declaration" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "@[NoSuchAnnotation]; value : Int32"
+        end
+      end
+
+      it "rejects it on an uninitialized local" do
+        assert_error "@[NoSuchAnnotation]; value = uninitialized Int32", "undefined constant NoSuchAnnotation"
+      end
+    end
+
+    [
+      {"value = false", "value = true", :bool},
+      {"value = false", "value ||= true", :bool},
+      {"value = true", "value &&= false", :bool},
+      {"value = 0", "value = 1 if true", :int32},
+      {"value = 0", "value = 1 unless false", :int32},
+      {"value = false", "value ||= true if true", :bool},
+      {"value = true", "value &&= false if true", :bool},
+      {"value = false", "value ||= true unless false", :bool},
+      {"value = true", "value &&= false unless false", :bool},
+    ].each do |initial, assignment, expected_type|
+      context "with a local assignment `#{assignment}`" do
+        it "rejects an unknown annotation" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[NoSuchAnnotation]; #{assignment}"
+          end
+          error.message.should eq("undefined constant NoSuchAnnotation")
+        end
+
+        it "rejects an ordinary type as an annotation" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[Int32]; #{assignment}"
+          end
+          error.message.should eq("Int32 is not an annotation, it's a struct")
+        end
+
+        it "preserves the next read's type with an omitted or locally defined tag" do
+          untagged = "#{initial}; #{assignment}; value"
+          tagged = <<-CRYSTAL
+            module Container
+              annotation Tag; end
+              @@count = 1
+
+              def self.read
+                #{initial}
+                @[Tag]
+                #{assignment}
+                @@count
+                value
+              end
+            end
+            Container.read
+            CRYSTAL
+
+          if expected_type == :int32
+            assert_type(untagged) { int32 }
+            assert_type(tagged) { int32 }
+          else
+            assert_type(untagged) { bool }
+            assert_type(tagged) { bool }
+          end
+        end
+      end
+    end
+
+    it "keeps both local tags off the postfix condition and the next statement" do
+      assert_type(<<-CRYSTAL) { int32 }
+        class Example
+          annotation Tag; end
+          @@enabled = true
+          @@count = 1
+
+          def self.read
+            value = 0
+            @[Tag]
+            @[Tag]
+            value = 1 if @@enabled
+            @@count
+            value
+          end
+        end
+        Example.read
+        CRYSTAL
+    end
+
+    it "reports the annotation before an invalid postfix condition" do
+      error = expect_raises(Crystal::TypeException) do
+        semantic "@[NoSuchAnnotation]; value = 1 if MissingCondition"
+      end
+      error.message.should eq("undefined constant NoSuchAnnotation")
+    end
+
+    [
+      {"value = 0", "value = 1 unless", :int32},
+      {"value = false", "value ||= true if", :bool},
+      {"value = true", "value &&= false if", :bool},
+      {"value = false", "value ||= true unless", :bool},
+      {"value = true", "value &&= false unless", :bool},
+    ].each do |initial, assignment, expected_type|
+      context "before the condition in `#{assignment}`" do
+        it "reports the first invalid tag before the condition" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic "#{initial}; @[NoSuchAnnotation]; @[Int32]; #{assignment} MissingCondition"
+          end
+          error.message.should eq("undefined constant NoSuchAnnotation")
+        end
+
+        it "keeps both lexical tags off either class variable read" do
+          source = <<-CRYSTAL
+            class Example
+              annotation Tag; end
+              @@enabled = true
+              @@count = 1
+
+              def self.read
+                #{initial}
+                @[Tag]
+                @[Tag]
+                #{assignment} @@enabled
+                @@count
+                value
+              end
+            end
+            Example.read
+            CRYSTAL
+
+          if expected_type == :int32
+            assert_type(source) { int32 }
+          else
+            assert_type(source) { bool }
+          end
+        end
+      end
+    end
+
+    # Each shape is lowered so that the write is wrapped, reordered or dropped.
+    [
+      "value : Int32 = 1 if true",
+      "value = uninitialized Int32 unless false",
+      "a, b = 1, 2 if true",
+      "*_, a, b = 1, 2, 3",
+      "value = 1 rescue 2 if true",
+      "value = 1 ensure 2 if true",
+      "value = false; value ||= true rescue false if true",
+      "value = (while true; end)",
+      "if MissingCondition; value = 1; end",
+      "1 + 1",
+    ].each do |statement|
+      it "rejects an invalid annotation before `#{statement}`" do
+        {
+          "NoSuchAnnotation" => "undefined constant NoSuchAnnotation",
+          "Int32"            => "Int32 is not an annotation, it's a struct",
+        }.each do |name, message|
+          error = expect_raises(Crystal::TypeException) { semantic "@[#{name}]; #{statement}" }
+          error.message.should eq(message)
+        end
+      end
+    end
+  end
+
+  describe "#visit_any" do
+    [
+      "value : Int32 = 1 if @@enabled",
+      "a, b = 1, 2 if @@enabled",
+      "*_, a = @@count, 2",
+      "value = 1 rescue 2 if @@enabled",
+      "sink(@@count)",
+      "sink(value: @@count)",
+      "sink(sink(@@count))",
+      "@@count + 1",
+      "@@count",
+      "@@enabled && sink(1)",
+      "@@enabled ? 1 : 2",
+      "value = readcount",
+      "value = 1; writecount",
+      "sink(1); @@count = 2",
+      "if @@enabled; value = 1; end; @@count = 2",
+      "writecount if false",
+      "@@count = 1 if @@enabled",
+      "run { @@count = 1 }",
+      "->{ @@count = 1 }",
+    ].each do |statement|
+      it "keeps a tag off the class variable inside `#{statement}`" do
+        assert_type(<<-CRYSTAL, inject_primitives: true) { int32 }
+          class Example
+            annotation Tag; end
+            @@enabled = true
+            @@count = 1
+
+            def self.run(&)
+              yield
+            end
+
+            macro readcount
+              @@count
+            end
+
+            macro writecount
+              @@count = 1
+            end
+
+            def self.sink(value : Int32) : Int32
+              value
+            end
+
+            def self.read
+              @[Tag]
+              #{statement}
+              1
+            end
+          end
+          Example.read
+          CRYSTAL
+      end
+    end
+
+    it "leaves a class variable passed to a call shared between threads" do
+      result = semantic <<-CRYSTAL
+        class Example
+          @@count = 1
+
+          def self.sink(value : Int32) : Int32
+            value
+          end
+
+          def self.read
+            @[ThreadLocal]
+            sink(@@count)
+          end
+        end
+        Example.read
+        CRYSTAL
+      result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@count"].thread_local?.should be_false
+    end
+
+    context "at the boundary, where the statement writes the class variable" do
+      [
+        "@@flag = 1",
+        "@@flag += 1",
+        "{% verbatim do %} @@flag = 1 {% end %}",
+        "begin; @@flag = 1; rescue; end",
+        "(@@flag ||= 1) rescue 2",
+        "@@flag || (@@flag = 1)",
+        "value = @@flag = 1",
+        "return @@flag = 1",
+        "value = setflag",
+        "begin; setflag; rescue; end",
+        "begin; {% if true %} @@flag = 1 {% end %}; rescue; end",
+        "return setflag",
+        "setflag_or",
+        "value = setflag_or",
+        "[setflag_or]",
+      ].each do |statement|
+        it "applies ThreadLocal to the class variable that `#{statement}` writes" do
+          result = semantic <<-CRYSTAL
+            require "prelude"
+
+            class Example
+              @@flag = 0
+
+              macro setflag
+                @@flag = 1
+              end
+
+              macro setflag_or
+                @@flag ||= 1
+              end
+
+              def self.read
+                @[ThreadLocal]
+                #{statement}
+              end
+            end
+            Example.read
+            CRYSTAL
+          result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary, with a tag that a class variable refuses" do
+      {"value = (@@count = 2)", "@@count = uninitialized Int32"}.each do |statement|
+        it "names the rule when a tag of the class is on `#{statement}`" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic <<-CRYSTAL
+              class Example
+                annotation Tag; end
+                @@count = 1
+
+                def self.read
+                  @[Tag]
+                  #{statement}
+                end
+              end
+              Example.read
+              CRYSTAL
+          end
+          error.to_s.should contain("class variables can only be annotated with ThreadLocal")
+        end
+      end
+    end
+  end
+
+  describe "#type_assign" do
+    it "infers the type of a plain local assignment" do
+      assert_type("value = 1") { int32 }
+    end
+
+    context "at the boundary with a defined annotation" do
+      it "preserves inference for the assignment and its next use" do
+        assert_type("annotation Tag; end; @[Tag]; value = 1; other = value") { int32 }
+      end
+    end
+
+    context "just past the boundary with an invalid annotation name" do
+      it "rejects an unknown name on a local assignment" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "@[NoSuchAnnotation]; value = 1"
+        end
+      end
+
+      it "rejects an ordinary type on a local assignment" do
+        assert_error "@[Int32]; value = 1", "Int32 is not an annotation, it's a struct"
+      end
+
+      assert_syntax_error "@[]; value = 1", "expecting token 'CONST', not ']'"
+    end
+  end
+end
+
+describe Crystal::SemanticVisitor do
+  describe "#process_annotations" do
+    it "keeps the type of a method with a defined annotation" do
+      assert_type(%(@[Deprecated("x")]\ndef old; 1; end\nold)) { int32 }
+    end
+
+    context "at the boundary, where a later type has the annotation's name" do
+      {
+        "a lib"       => %(@[Link("m")]\n  lib LibM; end\n\n  class Link; end),
+        "a method"    => %(@[Deprecated("x")]\n  def self.old; end\n\n  class Deprecated; end),
+        "a constant"  => %(@[Deprecated("x")]\n  OLD = 1\n\n  class Deprecated; end),
+        "an include"  => %(module Helper; end\n  @[Deprecated("x")]\n  include Helper\n\n  class Deprecated; end),
+        "an extend"   => %(module Helper; end\n  @[Deprecated("x")]\n  extend Helper\n\n  class Deprecated; end),
+        "a statement" => %(@[Deprecated("x")]\n  value = 1\n\n  class Deprecated; end),
+      }.each do |target, body|
+        it "accepts the annotation of #{target} when a later type has the same name" do
+          assert_type("module Example\n  #{body}\nend\n1") { int32 }
+        end
+      end
+    end
+
+    context "at the boundary, where the annotation is declared after an include" do
+      it "accepts the annotation" do
+        assert_type("module Helper; end; @[Tag]; include Helper; annotation Tag; end; 1") { int32 }
+      end
+    end
+
+    context "at the boundary, where the annotation is written through an alias" do
+      {
+        "an instance variable"               => %(alias Short = Tag; class Example; @[Short]; @x : Int32 = 1; end; annotation Tag; end; Example.new; 1),
+        "an include"                         => %(module Helper; end; alias Short = Tag; class Example; @[Short]; include Helper; end; annotation Tag; end; 1),
+        "a statement"                        => %(alias Short = Tag; @[Short]; value = 1; annotation Tag; end; value),
+        "a statement, by an aliased module"  => %(alias Short = Later; @[Short::Tag]; value = 1; module Later; annotation Tag; end; end; value),
+        "a statement, by a nested alias"     => %(module Later; alias Short = Tag; end; @[Later::Short]; value = 1; module Later; annotation Tag; end; end; value),
+        "a statement, by a global path"      => %(alias Short = Tag; @[::Short]; value = 1; annotation Tag; end; value),
+        "a statement, after the declaration" => %(annotation Tag; end; alias Short = Tag; @[Short]; value = 1; value),
+      }.each do |target, code|
+        it "accepts the annotation of #{target}" do
+          assert_type(code) { int32 }
+        end
+      end
+    end
+
+    context "just past the boundary, with an unknown annotation" do
+      it "rejects an alias to it on a statement" do
+        assert_error "alias Short = NoSuchAnnotation; @[Short]; value = 1", "undefined constant NoSuchAnnotation"
+      end
+
+      it "rejects it on an include and an extend" do
+        {"include", "extend"}.each do |keyword|
+          assert_error "module Helper; end; @[NoSuchAnnotation]; #{keyword} Helper", "undefined constant NoSuchAnnotation"
+        end
+      end
+
+      it "rejects it on a method" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "@[NoSuchAnnotation]; def old; end"
+        end
+      end
+    end
+  end
+
+  describe "#check_class_var_annotations" do
+    it "leaves a class variable without an annotation shared between threads" do
+      result = semantic("class Example; @@flag = 0; end; 1")
+      result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_false
+    end
+
+    context "at the boundary with ThreadLocal, the only annotation allowed" do
+      {"||=", "&&="}.each do |operator|
+        it "applies ThreadLocal to the class variable written with `#{operator}`" do
+          result = semantic <<-CRYSTAL
+            class Example
+              @@flag : Int32? = nil
+
+              def self.read
+                @[ThreadLocal]
+                @@flag #{operator} 1
+              end
+            end
+            Example.read
+            CRYSTAL
+          result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary with another defined annotation" do
+      {"||=", "&&="}.each do |operator|
+        it "rejects another defined annotation on the class variable written with `#{operator}`" do
+          error = expect_raises(Crystal::TypeException) do
+            semantic <<-CRYSTAL
+              annotation Tag; end
+              class Example
+                @@flag : Int32? = nil
+
+                def self.read
+                  @[Tag]
+                  @@flag #{operator} 1
+                end
+              end
+              Example.read
+              CRYSTAL
+          end
+          error.to_s.should contain("class variables can only be annotated with ThreadLocal")
+        end
+      end
+    end
+  end
+
+  describe "#read_annotations" do
+    it "keeps the annotation off a class variable in the assigned value" do
+      assert_type(<<-CRYSTAL) { int32 }
+        annotation Tag; end
+        class Example
+          @@count = 1
+
+          def self.read
+            @[Tag]
+            value = @@count
+          end
+        end
+        Example.read
+        CRYSTAL
+    end
+
+    context "at the boundary with two defined annotations" do
+      it "accepts both and leaves the next statement unannotated" do
+        assert_type("annotation Tag; end; @[Tag]; @[Tag]; value = 1; other = value") { int32 }
+      end
+    end
+
+    context "just past the boundary with an unknown first annotation" do
+      it "checks the first name before the second" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic "@[NoSuchAnnotation]; @[Int32]; value = 1"
+        end
+      end
+    end
+  end
+
+  describe "#lookup_annotation" do
+    it "resolves a qualified annotation" do
+      assert_type("module Container; annotation Tag; end; end; @[Container::Tag]; value = 1") { int32 }
+    end
+
+    context "at the boundary with a name defined in the method's module" do
+      it "resolves a local annotation in the defining scope" do
+        assert_type(<<-CRYSTAL) { int32 }
+          module Container
+            annotation Tag; end
+
+            def self.read
+              @[Tag]
+              value = 1
+              value
+            end
+          end
+
+          Container.read
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary with an unknown second annotation" do
+      it "reports the unresolved name after resolving the first" do
+        expect_raises(Crystal::TypeException, "undefined constant NoSuchAnnotation") do
+          semantic <<-CRYSTAL
+            module Container
+              annotation Tag; end
+
+              def self.read
+                @[Tag]
+                @[NoSuchAnnotation]
+                value = 1
+                value
+              end
+            end
+
+            Container.read
+            CRYSTAL
+        end
+      end
+    end
+  end
+end
