@@ -555,6 +555,14 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     node.body = primitive
   end
 
+  # A later type can take the name of an annotation, so one that is known here is
+  # recorded now. Any other name can still be declared later: the statement it
+  # is on checks it, or `MainVisitor` does.
+  def visit(node : Annotation) : Bool
+    node.resolved = true if current_type.lookup_type?(node.path, allow_typeof: false).is_a?(AnnotationType)
+    super
+  end
+
   def visit(node : Include)
     check_outside_exp node, "include"
     include_in current_type, node, :included

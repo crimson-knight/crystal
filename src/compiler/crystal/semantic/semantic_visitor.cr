@@ -549,7 +549,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     node.raise "expanding macro", ex
   end
 
-  def process_annotations(annotations, lookup_scope : Type = current_type, &)
+  def process_annotations(annotations : Array(Annotation)?, lookup_scope : Type = current_type, & : AnnotationType, Annotation ->) : Nil
     annotations.try &.each do |ann|
       annotation_type = lookup_annotation(ann, lookup_scope)
       validate_annotation(annotation_type, ann)

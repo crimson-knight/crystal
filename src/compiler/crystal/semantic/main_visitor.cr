@@ -224,7 +224,7 @@ module Crystal
 
     def visit_any(node)
       @unreachable = false
-      mark_annotated_statement(node) if @annotations && !@annotated_statement
+      mark_annotated_statement(node) if @annotations && !@annotated_class_var
       super
     end
 
@@ -235,16 +235,13 @@ module Crystal
     # their names.
     def visit(node : Annotation)
       lookup_annotation(node, annotation_scope) unless node.resolved?
-      @annotated_statement = false
       @annotated_class_var = nil
       super
     end
 
-    # Whether the statement that the pending annotations were written on is known.
-    @annotated_statement : Bool = false
-
-    # The class variable that statement writes first, the only one that the
-    # annotations apply to.
+    # The class variable that the annotated statement writes first, the only one
+    # that the pending annotations apply to. A macro in the statement can hold
+    # the write, so each node is searched until one is found.
     @annotated_class_var : ClassVar?
 
     private def annotation_scope : Type
@@ -266,7 +263,6 @@ module Crystal
       finder = ClassVarWriteFinder.new
       statement.accept finder
       @annotated_class_var = finder.class_var
-      @annotated_statement = true
     end
 
     # Lowering can visit a copy of the variable, or read it before the write, as
@@ -698,7 +694,7 @@ module Crystal
           node.raise "can only declare instance variables of a non-generic class, not a #{type.type_desc} (#{type})"
         end
       when ClassVar
-        thread_local = check_class_var_annotations
+        thread_local = check_class_var_annotations(annotation_scope)
 
         class_var = visit_class_var var
         class_var.thread_local = true if thread_local
@@ -1717,7 +1713,7 @@ module Crystal
         return false
       end
 
-      mark_annotated_class_var(node) if @annotations && !@annotated_statement
+      mark_annotated_class_var(node) if @annotations && !@annotated_class_var
 
       # If the call has splats or double splats, and any of them are
       # not variables, instance variables or global variables,
