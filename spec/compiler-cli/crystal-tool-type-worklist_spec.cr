@@ -152,7 +152,7 @@ describe "crystal tool type-worklist" do
           missing = capture_result_within([crystal, "tool", "type-worklist"])
           missing.should be_failure
           missing.output.should be_empty
-          missing.error.should contain("FILE")
+          missing.error.should contain("Expected exactly one FILE")
           extra = capture_result_within([crystal, "tool", "type-worklist", path, path])
           extra.should be_failure
           extra.error.should contain("Expected exactly one FILE")
@@ -471,6 +471,26 @@ describe "crystal tool type-worklist" do
       CRYSTAL
     rows.map(&.subject).should eq(["::run_block", "::run_yield"])
     rows.map(&.typed_copies).should eq([1, 1])
+  end
+
+  it "keeps a union result in the list whether it is written directly or through an alias" do
+    rows = worklist(<<-CRYSTAL)
+      alias MaybeCount = Int32?
+      alias Count = Int32
+      def direct(value : Int32) : Int32?
+        value
+      end
+      def through_alias(value : Int32) : MaybeCount
+        value
+      end
+      def exact_alias(value : Int32) : Count
+        value
+      end
+      direct(1)
+      through_alias(1)
+      exact_alias(1)
+      CRYSTAL
+    rows.map(&.subject).should eq(["::direct", "::through_alias"])
   end
 
   it "requires an allocation and excludes bypasses of initialize and aliased fields" do

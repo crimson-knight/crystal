@@ -34,8 +34,10 @@ class Crystal::TypeWorklist
       return false unless declared_block && declared_block.remove_alias == copy.target.block_arg.try(&.type?)
     end
     result = scope.lookup_type?(declared_result, self_type: receiver, allow_typeof: false)
-    return false unless result && result.remove_alias == copy.target.type?
-    return false if result.abstract? || result.is_a?(UnionType)
+    return false unless result
+    resolved_result = result.remove_alias
+    return false unless resolved_result == copy.target.type?
+    return false if resolved_result.abstract? || resolved_result.is_a?(UnionType)
     return false unless source.args.size == copy.call.arg_types.size
     source.args.each_with_index do |argument, index|
       restriction = argument.restriction || return false
