@@ -1,14 +1,14 @@
 # Type worklist snapshots
 
-These three JSON files are acceptance fixtures for the worklist command. The CLI suite reads them on every incremental CI run, validates the schema and ordering, and checks Hash#fit_in_indices at 194 copies across 97 receivers for Amber, 442 across 221 for tier_50 and 472 across 236 for the compiler. Keep the pinned answers tied to these source revisions. To refresh a fixture, analyze the matching input, reproduce its independent counts and update the test and this record together.
+This record describes three reference analyses of the worklist command and how to reproduce them. The reports themselves (3.2 MB of JSON) are kept outside the repository; the last commit that carries them is `56fb62d8b67581e7125d458ef926d5df440cd503`. Hash#fit_in_indices has 194 copies across 97 receivers for Amber, 442 across 221 for tier_50 and 472 across 236 for the compiler.
 
-These are the first 100 ranked entries of each analysis with all their signatures. The compiler was built from a85f9c7420dd83841f55fe3f323d550f9b629c2e with the Crystal 1.22.3 alpha bootstrap and LLVM 21.1.8. Its SHA-256 was `871f85af8a79cfc05b63cd93429c066588b21185aaba484268a2d91a7dcd89c2`.
+Each report holds the first 100 ranked entries of its analysis with all their signatures. The compiler was built from a85f9c7420dd83841f55fe3f323d550f9b629c2e with the Crystal 1.22.3 alpha bootstrap and LLVM 21.1.8. Its SHA-256 was `871f85af8a79cfc05b63cd93429c066588b21185aaba484268a2d91a7dcd89c2`.
 
 | Snapshot | Input | SHA-256 of the input tree or Git commit |
 |---|---|---|
-| [reference_app](reference_app.json) | 1,124 files | `38b1554a112cdef430702e1ea69a95da8514576a0aefd2e31d88bef6be1c13a2` |
-| [tier_50](tier_50.json) | 2,812 files | `466202284a910a48765d6332ee2eb03af64b46d96781c90a6daac0cb1f21ef0a` |
-| [compiler](compiler.json) | src/compiler/crystal.cr | `a85f9c7420dd83841f55fe3f323d550f9b629c2e` |
+| reference_app | 1,124 files | `38b1554a112cdef430702e1ea69a95da8514576a0aefd2e31d88bef6be1c13a2` |
+| tier_50 | 2,812 files | `466202284a910a48765d6332ee2eb03af64b46d96781c90a6daac0cb1f21ef0a` |
+| compiler | src/compiler/crystal.cr | `a85f9c7420dd83841f55fe3f323d550f9b629c2e` |
 
 Use the compiler_benchmark trees at `a984c4247d6ebf3684e3cbabb0262c9d198b0a43` and the standard library at `bc3bb9a09622e1040362b6c087031bdf45256b5c` for the two application runs. Set CRYSTAL_PATH to the app's lib and the absolute path to that standard library. Run each from the corresponding project root. For the self-analysis use the compiler checkout's lib and src, its wrapper environment and the Makefile defines.
 
