@@ -375,9 +375,10 @@ module Crystal::InferReuse
       end
       list_of_removals = @list_of_file_edits.flat_map(&.list_of_removed_defs).map do |removed|
         program_def = find_program_def(def_by_location, removed.old_def.name, removed.filename, removed.old_line, removed.old_column)
-        check_hides_no_macro(program_def)
+        check_shares_no_macro_name(program_def)
         {program_def, removed}
       end
+      @list_of_file_edits.each &.list_of_added_defs.each { |added| check_shares_no_macro_name(added.new_def) }
       list_of_removed_instances = list_of_removals.flat_map { |(program_def, removed)| removable_instances(program_def, removed) }
       list_of_candidate_calls = candidate_calls(@list_of_file_edits.flat_map(&.list_of_added_defs).map(&.new_def.name).to_set)
 
@@ -568,11 +569,12 @@ module Crystal::InferReuse
       end
     end
 
-    # A call the removed method answered can now reach a macro that writes an
-    # annotation. Only a fresh build reads every body for such a call.
-    private def check_hides_no_macro(removed_def : Def) : Nil
-      return unless program.list_of_macros_holding_annotations.any? { |a_macro| a_macro.name == removed_def.name }
-      raise Refusal.new("removed method '#{removed_def.name}' has the name of a macro that writes an annotation")
+    # A call can reach a method in one program and a macro of that name in
+    # another. That decides what the call writes and whether its arguments
+    # are code, in every body, and only a fresh build reads every body.
+    private def check_shares_no_macro_name(a_def : Def) : Nil
+      return unless program.names_of_macros.includes?(a_def.name)
+      raise Refusal.new("the added or removed method '#{a_def.name}' has the name of a macro")
     end
 
     # Runs again every macro expansion that listed methods of a type whose

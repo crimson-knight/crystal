@@ -151,7 +151,24 @@ module Crystal
       private def inherits_unbound?(name : String) : Bool
         return false unless @owner_is_generic
         found = @owner.lookup_path(Path.new(name))
-        found.is_a?(Type) && found.unbound?
+        found.is_a?(Type) && waits_for_the_owner?(found)
+      end
+
+      # Whether *type*, passed on to a parent, holds one of the owner's type
+      # parameters. `Type#unbound?` does not look inside a splat (`*U`) or a
+      # metaclass (`U.class`), alone or as part of another type.
+      private def waits_for_the_owner?(type : Type) : Bool
+        case type
+        when TypeSplat              then true
+        when UnionType              then type.union_types.any? { |member| waits_for_the_owner?(member) }
+        when TupleInstanceType      then type.tuple_types.any? { |member| waits_for_the_owner?(member) }
+        when NamedTupleInstanceType then type.entries.any? { |entry| waits_for_the_owner?(entry.type) }
+        when GenericInstanceType
+          type.type_vars.each_value.any? { |type_var| type_var.is_a?(Var) && waits_for_the_owner?(type_var.type) }
+        else
+          instance_type = type.instance_type
+          instance_type.same?(type) ? type.unbound? : waits_for_the_owner?(instance_type)
+        end
       end
 
       def visit(node : Generic) : Bool

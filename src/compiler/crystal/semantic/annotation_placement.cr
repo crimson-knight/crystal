@@ -53,6 +53,9 @@ module Crystal
     getter list_of_macros_holding_annotations = [] of Macro
     getter names_of_aliases = Set(String).new
 
+    # The name of every macro the top-level pass declares.
+    getter names_of_macros = Set(String).new
+
     # Checks the annotations inside *list_of_bodies*, the code a top-level
     # pass did not read inside, once every declaration it made is known.
     # Raises `Crystal::TypeException` for the first annotation that cannot
@@ -76,25 +79,29 @@ module Crystal
   # counts as the body's text, under both rules.
   #
   # A call without a receiver can reach a macro in one type and a method of
-  # the same name in another: in a subclass, in a type that includes the
-  # module, or in a block that runs `with` another object. Such a call is
-  # refused here only when it reaches the same macro everywhere it can run.
-  # Otherwise the main pass, which knows the type, checks what it expands.
+  # the same name in another: in a subclass, or in a type that includes the
+  # module. Such a call is refused here only when it reaches the same macro
+  # everywhere it can run. Otherwise the main pass, which knows the type,
+  # checks what it expands.
+  #
+  # A block can run `with` an object that only the main pass knows, so what
+  # a macro called inside a block writes is always checked there. An
+  # annotation written out in a block is refused here like any other.
   class CheckAnnotationsInsideBodies < Visitor
     COMPUTED_NAME_ERROR = "an annotation in macro text inside a method, fun, constant or typeof must have its name written out, because the text is checked without expanding it. Write the annotation's name in place of the macro expression"
     PUT_BY_A_CALL       = "and this call puts it inside a method, fun, constant or typeof"
 
     @scope : Type
     @receiver : Type
-    # The methods whose blocks hold the node being read, outermost first.
-    @names_of_block_calls = [] of String
+    # How many blocks hold the node being read.
+    @block_depth : UInt32 = 0_u32
     # Whether the body being read holds an annotation, or macro text that
     # starts one.
     @holds_an_annotation = false
     # Every type the program declares, read once a call needs it.
     @list_of_declared_types : Array(Type)?
     @list_of_macros : Set(Macro)
-    @names_of_macros : Set(String)
+    @names_of_writing_macros : Set(String)
 
     # *list_of_macros* holds every macro whose text starts an annotation,
     # and *names_of_aliases* the last name of every alias: an annotation
@@ -107,7 +114,7 @@ module Crystal
       list_of_macros.each do |a_macro|
         @list_of_macros << a_macro if can_name_bounds?(a_macro, names_of_aliases)
       end
-      @names_of_macros = @list_of_macros.map(&.name).to_set
+      @names_of_writing_macros = @list_of_macros.map(&.name).to_set
     end
 
     # Reads every body in turn. Raises `Crystal::TypeException` for the first
@@ -172,16 +179,30 @@ module Crystal
     # Check its own text here and let the main pass check any argument
     # or default that the macro pastes into the expansion.
     def visit(node : Call) : Bool
-      reads_inside = check_call(node)
-      @names_of_block_calls << node.name if node.block
-      reads_inside
+      @block_depth > 0 ? holds_code?(node) : check_call(node)
     end
 
-    def end_visit(node : Call) : Nil
-      @names_of_block_calls.pop if node.block
+    def visit(node : Block) : Bool
+      @block_depth += 1
+      true
     end
 
-    # Checks *node* when it calls a macro. Returns whether what is written
+    def end_visit(node : Block) : Nil
+      @block_depth -= 1
+    end
+
+    # Whether what is written inside *node*, a call in a block, is certainly
+    # code. A macro takes it as data, and without a receiver any macro of
+    # that name may be the one the call reaches.
+    private def holds_code?(node : Call) : Bool
+      case node.obj
+      when Nil  then !@program.names_of_macros.includes?(node.name)
+      when Path then !(@holds_an_annotation && @program.names_of_macros.includes?(node.name) && macro_called_by(node))
+      else           true
+      end
+    end
+
+    # Checks *node*, a call outside any block, when it calls a macro. Returns whether what is written
     # inside it is code.
     #
     # Looking a receiver up resolves the alias it names and creates the types
@@ -189,7 +210,7 @@ module Crystal
     # has. So this looks up only the calls that can matter: one that shares a
     # listed macro's name, and one whose arguments may hold an annotation.
     private def check_call(node : Call) : Bool
-      unless @names_of_macros.includes?(node.name)
+      unless @names_of_writing_macros.includes?(node.name)
         return true unless @holds_an_annotation && (node.has_any_args? || node.block)
       end
       a_macro = macro_called_by(node) || return true
@@ -246,33 +267,15 @@ module Crystal
     end
 
     # Whether *node*, a call without a receiver, reaches *a_macro* from every
-    # type its body can run in, and no type a block could run it `with` has
-    # a method or another macro of that name.
+    # type its body can run in.
     private def reaches_everywhere?(node : Call, a_macro : Macro) : Bool
       return true if node.global?
-      in_with_block = @names_of_block_calls.any? { |name| yields_with_an_object?(name) }
       declared_types.each do |type|
         {type, type.metaclass}.each do |receiver|
           return false if runs_in?(receiver) && !node.lookup_macro(receiver).same?(a_macro)
-          return false if in_with_block && answers_otherwise?(receiver, node, a_macro)
         end
       end
       true
-    end
-
-    # Whether *type* itself has a method or another macro that *node* names.
-    private def answers_otherwise?(type : Type, node : Call, a_macro : Macro) : Bool
-      found = type.lookup_macro(node.name, node.args, node.named_args)
-      return false if found.nil?
-      !(found.is_a?(Macro) && found.same?(a_macro))
-    end
-
-    # Whether a method called *name* runs its block `with` another object.
-    private def yields_with_an_object?(name : String) : Bool
-      @list_of_bodies.any? do |body|
-        node = body.node
-        node.is_a?(Def) && node.name == name && WithYieldFinder.new.found_in?(node)
-      end
     end
 
     # Whether the body, written for calls to `@receiver`, also runs for calls
@@ -335,31 +338,6 @@ module Crystal
 
       def visit(node : MacroLiteral) : Bool
         @is_found = true if node.list_of_annotation_heads
-        false
-      end
-
-      def visit(node : ASTNode) : Bool
-        !@is_found
-      end
-    end
-
-    # Looks for `with object yield` in a method's body. Macro text that
-    # mentions `yield` counts, because it can expand to one.
-    private class WithYieldFinder < Visitor
-      @is_found = false
-
-      def found_in?(a_def : Def) : Bool
-        a_def.body.accept self
-        @is_found
-      end
-
-      def visit(node : Yield) : Bool
-        @is_found = true if node.scope
-        !@is_found
-      end
-
-      def visit(node : MacroLiteral) : Bool
-        @is_found = true if node.value.includes?("yield")
         false
       end
 

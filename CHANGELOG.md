@@ -37,7 +37,7 @@
   dropped unread; its name is now looked up, so a misspelled or missing
   annotation there is an "undefined constant" error. Macro text inside a
   method, a fun, a constant's value or a `typeof`, and the text of a macro
-  called by name from there, is checked without expanding it, so an
+  called by name from there outside a block, is checked without expanding it, so an
   annotation in that text has its name written out: `@[{{ name }}]` there is
   an error that says so.
 

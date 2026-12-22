@@ -101,9 +101,11 @@ end
 # yours. Inside a method, a fun, a constant's value or a `typeof` it is an
 # error wherever the text writes it, called or not: in the body, in the text
 # of a macro block there, expanded or not, and in the text of a macro the
-# body calls by name. When a subclass, a type that includes the module or
-# the object of a `with ... yield` block can answer that name with a method
-# or another macro, the compiler checks the call where it types it. Macro
+# body calls by name outside a block. When a subclass or a type that
+# includes the module can answer that name with a method or another macro,
+# and always inside a block, whose `with` object is known only then, the
+# compiler checks what the macro writes where it types the call: in a method
+# nothing calls it goes unreported, and `crystal docs` accepts it. Macro
 # arguments and macro parameter defaults are data until the macro pastes
 # them into code. The compiler checks that code where the macro expands.
 # The arguments of another annotation are data too. A string or a comment

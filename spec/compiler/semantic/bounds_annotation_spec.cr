@@ -1767,17 +1767,23 @@ describe "a call without a receiver that shares a macro's name" do
   MARK_MACROS.each do |kind, (mark_macro, message)|
     # Each program calls a method; the macro never runs inside a body.
     {
-      "an instance method"                       => "class Foo\ndef mark(name)\nname\nend\ndef go\nmark(1)\nend\nend\nFoo.new.go",
-      "a getter"                                 => "class Foo\ndef initialize(@mark : Int32)\nend\ndef mark\n@mark\nend\ndef go\nmark\nend\nend\nFoo.new(1).go",
-      "an inherited method"                      => "class Base\ndef mark(name)\nname\nend\nend\nclass Foo < Base\ndef go\nmark(1)\nend\nend\nFoo.new.go",
-      "an included method"                       => "module Marks\ndef mark(name)\nname\nend\nend\nclass Foo\ninclude Marks\ndef go\nmark(1)\nend\nend\nFoo.new.go",
-      "a class method, from a class method"      => "class Foo\ndef self.mark(name)\nname\nend\ndef self.go\nmark(1)\nend\nend\nFoo.go",
-      "a method of the type that includes it"    => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\ninclude Runs\ndef mark(name)\nname\nend\nend\nFoo.new.go",
-      "a class method of the type it extends"    => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\nextend Runs\ndef self.mark(name)\nname\nend\nend\nFoo.go",
-      "a method of the only subclass"            => "abstract class Base\ndef go\nmark(1)\nend\nend\nclass Foo < Base\ndef mark(name)\nname\nend\nend\nFoo.new.go",
-      "a class method of the only subclass"      => "abstract class Base\ndef self.go\nmark(1)\nend\nend\nclass Foo < Base\ndef self.mark(name)\nname\nend\nend\nFoo.go",
-      "a method of a generic subclass"           => "abstract class Base(T)\ndef go\nmark(1)\nend\nend\nclass Foo(U) < Base(U)\ndef mark(name)\nname\nend\nend\nFoo(Int32).new.go",
-      "a method of the object a block runs with" => "class Foo\ndef mark(name)\nname\nend\nend\ndef configure(&)\nwith Foo.new yield\nend\ndef go\nconfigure { mark(1) }\nend\ngo",
+      "an instance method"                                 => "class Foo\ndef mark(name)\nname\nend\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "a getter"                                           => "class Foo\ndef initialize(@mark : Int32)\nend\ndef mark\n@mark\nend\ndef go\nmark\nend\nend\nFoo.new(1).go",
+      "an inherited method"                                => "class Base\ndef mark(name)\nname\nend\nend\nclass Foo < Base\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "an included method"                                 => "module Marks\ndef mark(name)\nname\nend\nend\nclass Foo\ninclude Marks\ndef go\nmark(1)\nend\nend\nFoo.new.go",
+      "a class method, from a class method"                => "class Foo\ndef self.mark(name)\nname\nend\ndef self.go\nmark(1)\nend\nend\nFoo.go",
+      "a method of the type that includes it"              => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\ninclude Runs\ndef mark(name)\nname\nend\nend\nFoo.new.go",
+      "a class method of the type it extends"              => "module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\nextend Runs\ndef self.mark(name)\nname\nend\nend\nFoo.go",
+      "a method of the only subclass"                      => "abstract class Base\ndef go\nmark(1)\nend\nend\nclass Foo < Base\ndef mark(name)\nname\nend\nend\nFoo.new.go",
+      "a class method of the only subclass"                => "abstract class Base\ndef self.go\nmark(1)\nend\nend\nclass Foo < Base\ndef self.mark(name)\nname\nend\nend\nFoo.go",
+      "a method of a generic subclass"                     => "abstract class Base(T)\ndef go\nmark(1)\nend\nend\nclass Foo(U) < Base(U)\ndef mark(name)\nname\nend\nend\nFoo(Int32).new.go",
+      "a method the block of super runs with"              => "class Row\ndef mark(name)\nname\nend\nend\nclass Table\ndef rows(&)\nwith Row.new yield\nend\nend\nclass Wide < Table\ndef rows(&)\nsuper { mark(1) }\nend\nend\nWide.new.rows { 1 }",
+      "a method the block of super(...) runs with"         => "class Row\ndef mark(name)\nname\nend\nend\nclass Table\ndef rows(size, &)\nwith Row.new yield\nend\nend\nclass Wide < Table\ndef rows(size, &)\nsuper(size: size) { mark(1) }\nend\nend\nWide.new.rows(1) { 1 }",
+      "a method the block of previous_def runs with"       => "class Row\ndef mark(name)\nname\nend\nend\ndef rows(&)\nwith Row.new yield\nend\ndef rows(&)\nprevious_def { mark(1) }\nend\nrows { 1 }",
+      "a method a block runs with, through a macro"        => "class Row\ndef mark(name)\nname\nend\nend\nmacro run_it\nwith Row.new yield\nend\ndef rows(&)\nrun_it\nend\ndef go\nrows { mark(1) }\nend\ngo",
+      "a method a block runs with, through a type's macro" => "class Row\ndef mark(name)\nname\nend\nend\nclass Table\nmacro run_it\nwith Row.new yield\nend\ndef rows(&)\nrun_it\nend\nend\ndef go\nTable.new.rows { mark(1) }\nend\ngo",
+      "a method a block runs with, through an expression"  => "class Row\ndef mark(name)\nname\nend\nend\ndef rows(&)\n{{ \"with Row.new yield\".id }}\nend\ndef go\nrows { mark(1) }\nend\ngo",
+      "a method of the object a block runs with"           => "class Foo\ndef mark(name)\nname\nend\nend\ndef configure(&)\nwith Foo.new yield\nend\ndef go\nconfigure { mark(1) }\nend\ngo",
     }.each do |place, code|
       it "PL36: is left alone when it reaches #{place} (#{kind})" do
         case_outcomes("#{mark_macro}#{code}").should eq(["compiles"] * 3)
@@ -1791,16 +1797,6 @@ describe "a call without a receiver that shares a macro's name" do
 
     it "is refused, called or not, when only an instance method hides the macro from a class method (#{kind})" do
       code = "#{mark_macro}class Foo\ndef mark(name)\nname\nend\ndef self.go\nmark(Deprecated)\nend\nend\n"
-      case_outcomes(code, message).should eq([message] * 3)
-    end
-
-    it "is refused in a block when no type has a method of that name (#{kind})" do
-      code = "#{mark_macro}def go\n[1].each { mark(Deprecated) }\nend\n"
-      case_outcomes(code, message).should eq([message] * 3)
-    end
-
-    it "is refused in an ordinary block even when some type has a method of that name (#{kind})" do
-      code = "#{mark_macro}class Other\ndef mark(name)\nname\nend\nend\ndef go\n[1].each { mark(Deprecated) }\nend\n"
       case_outcomes(code, message).should eq([message] * 3)
     end
 
@@ -1835,6 +1831,67 @@ describe "a call without a receiver that shares a macro's name" do
     case_outcomes(code).should eq(["compiles"] * 3)
     case_outcomes("#{code}Foo.new.go").should eq(["compiles"] * 3)
     case_outcomes("#{code}Base.new.go").should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+end
+
+# Only the main pass knows the object a block runs `with`, so it checks every
+# macro call in a block. What is written out in a block is checked early.
+describe "a call inside a block" do
+  limits = "macro limits(x = 1)\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef run(x = 1, &)\nyield\nend\n"
+  text_yield = "class Items\ndef each(&)\n{% if true %}\nyield 1\n{% end %}\nend\nend\n"
+
+  {
+    "PL42 limit: a macro that writes Bounds"                      => {"#{limits}def go\nrun { limits }\n1\nend", "go"},
+    "PL42 limit: the same in a block inside a block"              => {"#{limits}def go\nrun { run { limits } }\n1\nend", "go"},
+    "PL42 limit: a macro called by its type's path"               => {"class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\ndef run(&)\nyield\nend\ndef go\nrun { Holder.limits }\n1\nend", "go"},
+    "PL43 limit: the block of a method whose yield is macro text" => {"#{limits}#{text_yield}class Other\ndef limits(x)\nx\nend\nend\ndef go\nItems.new.each { limits(1) }\n1\nend", "go"},
+  }.each do |place, (code, use)|
+    it "#{place}: is refused by build once the block is typed, and not before" do
+      case_outcomes(code).should eq(["compiles"] * 3)
+      case_outcomes("#{code}\n#{use}").should eq(["compiles", "compiles", CASE_PLACEMENT])
+    end
+  end
+
+  it "PL42 limit: reads an annotation name a macro builds where the macro expands" do
+    code = "macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\ndef run(&)\nyield\nend\ndef go\nrun { tag NAME }\n1\nend\ngo"
+    case_outcomes(code.sub("NAME", "Deprecated")).should eq(["compiles"] * 3)
+    case_outcomes(code.sub("NAME", "Bounds")).should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+
+  it "PL43: is checked early in the arguments and the receiver, which are outside the block" do
+    case_outcomes("#{limits}def go\nrun(limits(1)) { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{limits}#{text_yield}class Row\ndef limits(x)\nx\nend\nend\ndef with_row(x, &)\nwith Row.new yield\nend\ndef go\nwith_row(limits(1)) { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{limits}def go\nlimits.run { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "is checked early again after the block ends" do
+    case_outcomes("#{limits}def go\nrun { 1 }\nlimits\n1\nend").should eq([CASE_PLACEMENT] * 3)
+  end
+
+  it "leaves an annotation written out in the block an error, called or not" do
+    written = "begin\n@[Bounds(x: 1..2)]\ny = 1\nend"
+    ["run { WRITTEN }", "run { run { WRITTEN } }", "run { run(WRITTEN) { 1 } }", "run { 1.limits(WRITTEN) }"].each do |body|
+      case_outcomes("#{limits}def go\n#{body.sub("WRITTEN", written)}\n1\nend").should eq([CASE_PLACEMENT] * 3)
+    end
+  end
+
+  it "takes what is written in a call that a macro may answer as the macro's data, until the call is typed" do
+    written = "begin\n@[Bounds(x: 1..2)]\ny = 1\nend"
+    dropped = "class Row\nmacro take(x)\n42\nend\nend\ndef run(&)\nwith Row.new yield\nend\ndef go\nrun { take(#{written}) }\nend"
+    case_outcomes(dropped).should eq(["compiles"] * 3)
+    case_outcomes("#{dropped}\ngo").should eq(["compiles"] * 3)
+    kept = "macro take(x)\n42\nend\nclass Row\ndef take(x)\nx\nend\nend\ndef run(&)\nwith Row.new yield\nend\ndef go\nrun { take(#{written}) }\nend"
+    case_outcomes(kept).should eq(["compiles"] * 3)
+    case_outcomes("#{kept}\ngo").should eq(["compiles", "compiles", CASE_PLACEMENT])
+  end
+
+  it "PL43: gets the same answers in the standard library's each and map" do
+    code = %(require "prelude"\n#{limits}class Other\ndef limits(x)\nx\nend\nend\n)
+    ["[1].each { limits(1) }", "{1, 2}.map { limits(1) }"].each do |body|
+      case_outcomes("#{code}def go\n#{body}\n1\nend").should eq(["compiles"] * 3)
+      case_outcomes("#{code}def go\n#{body}\n1\nend\ngo").should eq(["compiles", "compiles", CASE_PLACEMENT])
+    end
+    case_outcomes("#{code}class Row\ndef mark(x)\nx\nend\nend\ndef go\n[1].each { @[Bounds(x: 1..2)]\ny = 1 }\nend").should eq([CASE_PLACEMENT] * 3)
   end
 end
 
@@ -1876,6 +1933,26 @@ describe "a type parameter a generic parent or module passes on" do
         message = "@[Bounds] needs a concrete type for 'x', not "
         case_outcomes(code.sub("DEF", "@[Bounds(x: #{rule})]\ndef a(x : #{type})\nend"), message).should eq([message] * 3)
       end
+    end
+  end
+
+  {
+    "a splat in a union, to a class"  => "class Crate(T)\nend\nclass Sub(*U) < Crate(Union(*U))\nDEF\nend",
+    "a splat in a union, to a module" => "module Shelf(T)\nend\nclass Sub(*U)\ninclude Shelf(Union(*U))\nDEF\nend",
+    "an array of a splat's union"     => "class Crate(T)\nend\nclass Sub(*U) < Crate(Array(Union(*U)))\nDEF\nend",
+    "a splat, to a splat"             => "class Many(*T)\nend\nclass Sub(*U) < Many(*U)\nDEF\nend",
+    "a metaclass"                     => "class Crate(T)\nend\nclass Sub(U) < Crate(U.class)\nDEF\nend",
+    "a metaclass in a union"          => "class Crate(T)\nend\nclass Sub(U) < Crate(U.class | Nil)\nDEF\nend",
+  }.each do |passed, code|
+    it "CT18: is not a concrete type when the owner passes on #{passed}" do
+      message = "@[Bounds] needs a concrete type for 'x', not T"
+      case_outcomes(code.sub("DEF", "@[Bounds(x: :non_nil)]\ndef a(x : T)\nend"), message).should eq([message] * 3)
+    end
+  end
+
+  it "is concrete when the parent is given a concrete metaclass, tuple or union" do
+    {"Int32.class" => ":non_nil", "{Int32, String}" => ":non_nil", "Int32 | String" => ":non_nil", "Int32.class | Nil" => ":nilable"}.each do |type, rule|
+      case_outcomes("class Crate(T)\nend\nclass Sub(U) < Crate(#{type})\n@[Bounds(x: #{rule})]\ndef a(x : T)\nend\nend").should eq(["compiles"] * 3)
     end
   end
 
@@ -2633,7 +2710,7 @@ describe Crystal::CheckAnnotationsInsideBodies do
         expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nclass Holder\nend", "def read\nlimits\nend", scope_name: "Holder") }
         expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\nlimits\nend", scope_name: "Holder") }
         expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\n::Holder.limits\nend") }
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("alias MyBounds = Bounds\nmacro limits\n@[MyBounds(x: 1..2)]\ny = 1\nend", "def read\n[1].each do |i|\nlimits\nend\nend") }
+        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("alias MyBounds = Bounds\nmacro limits\n@[MyBounds(x: 1..2)]\ny = 1\nend", "def read\nlimits\nend") }
       end
 
       it "refuses an annotation name a macro expression builds" do
@@ -2643,7 +2720,7 @@ describe Crystal::CheckAnnotationsInsideBodies do
       it "refuses a call to a macro whose text builds an annotation's name, found from the body's own type" do
         expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend", "def read\ntag Deprecated\nend") }
         expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend", "def read\ntag Deprecated\nend", scope_name: "Holder") }
-        expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend", "def read\n[1].each do |i|\nHolder.tag Deprecated\nend\nend") }
+        expect_raises(Crystal::TypeException, "Macro 'tag' builds an annotation's name at ") { check_body("class Holder\nmacro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nend", "def read\nHolder.tag Deprecated\nend") }
       end
     end
   end

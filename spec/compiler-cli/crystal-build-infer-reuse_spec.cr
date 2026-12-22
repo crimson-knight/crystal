@@ -22,13 +22,14 @@ private class InferReuseProject
   end
 
   # Builds `main.cr` and returns the build result, what the program printed
-  # (or `nil` when the build failed) and the build server's report.
-  def build(list_of_extra_args = [] of String) : {Process::Result, String?, JSON::Any}
+  # (or `nil` when the build failed) and the build server's report. *verify*
+  # turns off the comparison with a fresh type check.
+  def build(list_of_extra_args = [] of String, verify : Bool = true) : {Process::Result, String?, JSON::Any}
     File.delete?(report_filename)
     env = {
       "CRYSTAL_CACHE_DIR"                 => File.join(@directory, "cache"),
       "CRYSTAL_INFER_REUSE"               => "1",
-      "CRYSTAL_INFER_REUSE_VERIFY"        => "1",
+      "CRYSTAL_INFER_REUSE_VERIFY"        => verify ? "1" : nil,
       "CRYSTAL_INFER_REUSE_REPORT"        => report_filename,
       "CRYSTAL_INFER_SERVER_IDLE_SECONDS" => "120",
     }
@@ -536,7 +537,50 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       printed.should be_nil
       result.error.should contain("Macro 'limits' writes @[Bounds] at ")
       report["reused"].as_bool.should be_false
-      report["reason"].as_s.should contain("removed method 'limits' has the name of a macro that writes an annotation")
+      report["reason"].as_s.should contain("the added or removed method 'limits' has the name of a macro")
+    end
+  end
+
+  # An edit can change which method or macro a call reaches in a body that
+  # stays as it was. Each answer here is the one a fresh build gives.
+  bounds_macro = "macro limits(x)\n  @[Bounds(x: 1..2)]\n  y = 1\nend\n\n"
+  holder = "class Holder\n  def limits(x : Int32) : Int32\n    x\n  end\nend\n\n"
+  runs_with = "  def configure(&)\n    with Holder.new yield\n  end\n\n"
+  runner = "class Runner\n#{runs_with}  def other : Int32\n    1\n  end\nend\n\n"
+  caller = "def configure(&)\n  yield\nend\n\ndef spare\n  configure { limits(1) }\nend\n\n"
+  taker = "macro take(x)\n  1\nend\n\nclass Taker\n  def spare\n    take(begin\n      @[Bounds(x: 1..2)]\n      y = 1\n      y\n    end)\n  end\n\n  def other : Int32\n    1\n  end\nend\n\n"
+
+  it "PL44: answers as a fresh build when a method that runs a block with an object comes, changes and goes" do
+    with_project("infer-reuse-block-object") do |project|
+      code = "#{bounds_macro}#{holder}#{runner}#{caller}" + MAIN
+      ["", runs_with, runs_with.sub("with Holder.new yield", "yield"), runs_with].each do |method|
+        project.write("main.cr", code.sub(runs_with, method))
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+      end
+
+      # The kept program answers for this one. Its comparison with a fresh
+      # type check fails for any method removed from a first build (#537).
+      project.write("main.cr", code.sub(runs_with, ""))
+      result, printed, report = project.build(verify: false)
+      result.should be_success
+      printed.should eq("Hello world\n11\n0\n")
+      report["reused"].as_bool.should be_true
+      report["reason"].as_s.should contain("1 methods removed")
+    end
+  end
+
+  it "PL44: refuses, as a fresh build does, code that was a macro's data until a method took the macro's name" do
+    with_project("infer-reuse-hiding-method") do |project|
+      project.write("main.cr", taker + MAIN)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+
+      project.write("main.cr", taker.sub("  def other : Int32\n", "  def take(x)\n    x\n  end\n\n  def other : Int32\n") + MAIN)
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods")
+      report["reused"].as_bool.should be_false
+      report["reason"].as_s.should contain("the added or removed method 'take' has the name of a macro")
     end
   end
 

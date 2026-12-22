@@ -430,6 +430,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     rescue ex : Crystal::CodeError
       node.raise ex.message
     end
+    @program.names_of_macros << node.name
     @program.list_of_macros_holding_annotations << node if node.holds_an_annotation?
 
     false
