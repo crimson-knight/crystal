@@ -22,11 +22,10 @@ private LIFECYCLE_PROGRAM = <<-CRYSTAL
 
 private LIFECYCLE_OUTPUT = "30,70\n"
 
-# The least share of the heap the front end grew that a released build hands
-# back before object code generation. In the initial macOS arm64 probes
-# for issue #462, isolated releases recovered 98 to 100 percent. With a held
-# AST the isolated, whole-file and neighboring runs recovered 33 to 50 percent.
-private MINIMUM_RECLAIMED_PERCENT = 75_u8
+# The least share of the sampled method definitions that a released build has
+# collected before object code generation. The count is of this build's own
+# definitions, so earlier examples in the same process cannot change it.
+private MINIMUM_COLLECTED_PERCENT = 75_u8
 
 class FrontendMemoryLifecycleSpecTracker < Crystal::ProgressTracker
   getter collections_in_semantic_release = 0_u64
@@ -61,34 +60,35 @@ end
 #
 # Record the two owners separately from the weak witness. A surviving
 # witness lets us inspect selected tables even after the collections.
+#
+# What the release promises is that the bulk of the front end goes, so sample
+# the build's own method definitions through weak references and count how many
+# are gone. Heap totals cannot answer that inside a long spec process: garbage
+# that earlier examples left behind is collected in the same window and counts
+# as recovery, even while this build's AST is still held.
 struct FrontEndReleaseObservation
   getter collections : UInt64
   getter? compiler_program_cleared : Bool
   getter? current_files_cleared : Bool
   getter? program_collected : Bool
   getter? program_emptied : Bool
-  getter heap_bytes_before_front_end : UInt64
-  getter heap_bytes_at_release : UInt64
-  getter heap_bytes_after_collections : UInt64
+  getter sampled_definitions : UInt32
+  getter collected_definitions : UInt32
 
   def initialize(*, @collections : UInt64, @program_collected : Bool, @program_emptied : Bool,
                  @compiler_program_cleared : Bool, @current_files_cleared : Bool,
-                 @heap_bytes_before_front_end : UInt64, @heap_bytes_at_release : UInt64,
-                 @heap_bytes_after_collections : UInt64)
+                 @sampled_definitions : UInt32, @collected_definitions : UInt32)
   end
 
-  def meets_recovery_target? : Bool
-    collections >= 4_u64 && reclaimed_percent >= MINIMUM_RECLAIMED_PERCENT
+  def meets_collection_target? : Bool
+    collections >= 4_u64 && collected_percent >= MINIMUM_COLLECTED_PERCENT
   end
 
-  # The share, in percent, of the heap the front end grew that the
-  # collections after the release took back.
-  def reclaimed_percent : UInt8
-    return 0_u8 if heap_bytes_at_release <= heap_bytes_before_front_end
-    return 0_u8 if heap_bytes_after_collections >= heap_bytes_at_release
-    grown = heap_bytes_at_release - heap_bytes_before_front_end
-    reclaimed = Math.min(heap_bytes_at_release - heap_bytes_after_collections, grown)
-    (reclaimed.to_u128 * 100_u128 // grown).to_u8
+  # The share, in percent, of the sampled definitions the collections took.
+  # An empty sample proves nothing, so it counts as zero.
+  def collected_percent : UInt8
+    return 0_u8 if sampled_definitions.zero?
+    (collected_definitions.to_u64 * 100_u64 // sampled_definitions).to_u8
   end
 end
 
@@ -96,13 +96,12 @@ private def require_release_observation(observation : FrontEndReleaseObservation
   observation || fail "the compiler never reached the release before object code generation"
 end
 
-private def release_sample(*, after : UInt64, before : UInt64 = 100_u64, at_release : UInt64 = 200_u64,
+private def release_sample(*, collected : UInt32, sampled : UInt32 = 100_u32,
                            collections : UInt64 = 4_u64) : FrontEndReleaseObservation
   FrontEndReleaseObservation.new(
     collections: collections, program_collected: true, program_emptied: true,
     compiler_program_cleared: true, current_files_cleared: true,
-    heap_bytes_before_front_end: before, heap_bytes_at_release: at_release,
-    heap_bytes_after_collections: after,
+    sampled_definitions: sampled, collected_definitions: collected,
   )
 end
 
@@ -111,34 +110,40 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
   getter release_observation : FrontEndReleaseObservation?
   getter? owned_program_before_release : Bool = false
   getter? owned_virtual_files_before_release : Bool = false
-  @heap_bytes_before_front_end : UInt64 = 0_u64
+  @definition_refs = [] of WeakRef(Crystal::Def)
 
   private def new_program(sources : Array(Crystal::Compiler::Source)) : Crystal::Program
-    # Program.new replaces the previous build's current virtual files. Take
-    # the baseline after that handoff and before parsing so collecting an
-    # earlier build cannot count toward this one's recovery.
     program = super
-    GC.collect
-    @heap_bytes_before_front_end = heap_bytes_in_use
     @program_ref = WeakRef.new(program)
     program
   end
 
   # This is the last compiler callback after IR generation and before discard.
-  # Keep only the identity comparisons so the probe adds no strong roots.
+  # Keep only identity comparisons and weak references so the probe adds no
+  # strong roots.
   private def snapshot_macro_run_stats(program : Crystal::Program) : Array(Crystal::Compiler::MacroRunStat)
     @owned_program_before_release = @program.same?(program)
     @owned_virtual_files_before_release = Crystal::VirtualFile.current_program_files.same?(program.virtual_files)
+    sample_definitions(program)
     super
+  end
+
+  # Takes a weak reference to each method definition of the top-level types.
+  @[NoInline]
+  private def sample_definitions(program : Crystal::Program) : Nil
+    @definition_refs.clear
+    program.types.each_value do |type|
+      type.defs.try &.each_value do |overloads|
+        overloads.each { |overload| @definition_refs << WeakRef.new(overload.def) }
+      end
+    end
   end
 
   private def return_free_memory_to_os : Nil
     compiler_program_cleared = @program.nil?
     current_files_cleared = Crystal::VirtualFile.current_program_files.nil?
     collections_before = Crystal::GCTuning.collection_number
-    heap_bytes_at_release = heap_bytes_in_use
     super
-    heap_bytes_after_collections = heap_bytes_in_use
     collections = Crystal::GCTuning.collection_number - collections_before
     program_ref = @program_ref
     return if program_ref.nil?
@@ -150,9 +155,8 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
       current_files_cleared: current_files_cleared,
       program_collected: witness.nil?,
       program_emptied: witness.nil? || FrontendMemoryReclamationCompiler.emptied?(witness),
-      heap_bytes_before_front_end: @heap_bytes_before_front_end,
-      heap_bytes_at_release: heap_bytes_at_release,
-      heap_bytes_after_collections: heap_bytes_after_collections,
+      sampled_definitions: @definition_refs.size.to_u32,
+      collected_definitions: @definition_refs.count(&.value.nil?).to_u32,
     )
   end
 
@@ -162,12 +166,6 @@ class FrontendMemoryReclamationCompiler < Crystal::Compiler
       program.symbols.empty? && program.virtual_files.empty? && program.requires.empty? &&
       program.file_dependencies.empty? && program.compiled_macros_cache.empty? &&
       program.object.subclasses.empty?
-  end
-
-  # The bytes of the collector's heap that are not on its free lists.
-  private def heap_bytes_in_use : UInt64
-    stats = GC.stats
-    stats.heap_size - stats.free_bytes
   end
 end
 
@@ -228,50 +226,42 @@ describe "Compiler front-end memory lifecycle" do
   end
 
   describe FrontEndReleaseObservation do
-    describe "#meets_recovery_target?" do
-      context "at the boundary of the recovery target" do
+    describe "#meets_collection_target?" do
+      context "at the boundary of the collection target" do
         it "accepts 75 percent after four collections" do
-          edge = release_sample(after: 125_u64, collections: 4_u64)
-          edge.reclaimed_percent.should eq(75_u8)
-          edge.meets_recovery_target?.should be_true
+          edge = release_sample(collected: 75_u32, collections: 4_u64)
+          edge.collected_percent.should eq(75_u8)
+          edge.meets_collection_target?.should be_true
         end
       end
 
-      context "just past the boundary of the recovery target" do
-        it "refuses one byte less than 75 percent" do
-          short = release_sample(after: 126_u64)
-          short.reclaimed_percent.should eq(74_u8)
-          short.meets_recovery_target?.should be_false
+      context "just past the boundary of the collection target" do
+        it "refuses one definition less than 75 percent" do
+          short = release_sample(collected: 74_u32)
+          short.collected_percent.should eq(74_u8)
+          short.meets_collection_target?.should be_false
         end
 
-        it "refuses three collections even at full recovery" do
-          release_sample(after: 100_u64, collections: 3_u64).meets_recovery_target?.should be_false
+        it "refuses a fraction below 75 percent" do
+          short = release_sample(collected: 749_u32, sampled: 1000_u32)
+          short.collected_percent.should eq(74_u8)
+          short.meets_collection_target?.should be_false
+        end
+
+        it "refuses three collections even with every definition collected" do
+          release_sample(collected: 100_u32, collections: 3_u64).meets_collection_target?.should be_false
         end
       end
 
-      it "reports zero when the heap did not grow or nothing was recovered" do
-        unchanged = release_sample(before: 200_u64, after: 100_u64)
-        unchanged.reclaimed_percent.should eq(0_u8)
-        unchanged.meets_recovery_target?.should be_false
-        release_sample(before: 201_u64, after: 100_u64).reclaimed_percent.should eq(0_u8)
-
-        unrecovered = release_sample(after: 200_u64)
-        unrecovered.reclaimed_percent.should eq(0_u8)
-        unrecovered.meets_recovery_target?.should be_false
-        release_sample(after: 201_u64).reclaimed_percent.should eq(0_u8)
+      it "refuses an empty sample and a sample with nothing collected" do
+        release_sample(collected: 0_u32, sampled: 0_u32).meets_collection_target?.should be_false
+        release_sample(collected: 0_u32).meets_collection_target?.should be_false
       end
 
-      it "caps recovery at 100 percent even one byte beyond growth" do
-        release_sample(after: 100_u64).reclaimed_percent.should eq(100_u8)
-        extra = release_sample(after: 99_u64)
-        extra.reclaimed_percent.should eq(100_u8)
-        extra.meets_recovery_target?.should be_true
-      end
-
-      it "handles the full width of the collector counters" do
-        full = release_sample(before: 0_u64, at_release: UInt64::MAX, after: 0_u64, collections: UInt64::MAX)
-        full.reclaimed_percent.should eq(100_u8)
-        full.meets_recovery_target?.should be_true
+      it "handles the full width of the counters" do
+        full = release_sample(collected: UInt32::MAX, sampled: UInt32::MAX, collections: UInt64::MAX)
+        full.collected_percent.should eq(100_u8)
+        full.meets_collection_target?.should be_true
       end
     end
 
@@ -372,7 +362,8 @@ describe "Compiler front-end memory lifecycle" do
             observation.compiler_program_cleared?.should be_true, "the compiler still owned its Program at collection"
             observation.current_files_cleared?.should be_true, "virtual files were still current at collection"
             observation.program_emptied?.should be_true, "a surviving Program kept a front-end table"
-            observation.meets_recovery_target?.should be_true, "recovered #{observation.reclaimed_percent}% after #{observation.collections} collections"
+            observation.sampled_definitions.should be > 1000_u32
+            observation.meets_collection_target?.should be_true, "collected #{observation.collected_definitions} of #{observation.sampled_definitions} definitions after #{observation.collections} collections"
           {% end %}
 
           # Also verify constrained partition workers (workers < parts) with early plan disposal.
@@ -436,7 +427,7 @@ describe "Compiler front-end memory lifecycle" do
         end
       end
 
-      it "observes a build that still holds its AST as not reclaimed" do
+      it "observes a build that still holds its AST as not collected" do
         with_tempfile("frontend_memory_retained_ast") do |directory|
           Dir.mkdir_p(directory)
           program_path = File.join(directory, "program.cr")
@@ -455,8 +446,8 @@ describe "Compiler front-end memory lifecycle" do
           observation.collections.should be >= 4_u64
           observation.program_collected?.should be_false
           observation.program_emptied?.should be_true
-          observation.meets_recovery_target?.should be_false
-          observation.reclaimed_percent.should be < MINIMUM_RECLAIMED_PERCENT
+          observation.sampled_definitions.should be > 1000_u32
+          observation.meets_collection_target?.should be_false, "collected #{observation.collected_definitions} of #{observation.sampled_definitions} definitions while the AST was held"
           Process.capture(exe).should eq(LIFECYCLE_OUTPUT)
         end
       end
