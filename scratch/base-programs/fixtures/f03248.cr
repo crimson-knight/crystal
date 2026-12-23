@@ -1,0 +1,2 @@
+private def foo
+end

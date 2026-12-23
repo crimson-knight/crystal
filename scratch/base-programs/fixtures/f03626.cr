@@ -1,0 +1,3 @@
+{% begin %}
+  "hello %s"
+{% end %}

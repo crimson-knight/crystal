@@ -1,0 +1,233 @@
+name: Scratch Linux checks
+
+# A temporary branch only: checks one unreviewed commit (this branch's parent)
+# on hosted Linux runners. Deleted when its results are saved.
+on:
+  push:
+    branches:
+      - 'scratch/linux-**'
+
+permissions:
+  contents: read
+
+env:
+  SPEC_SPLIT_DOTS: 160
+  # Compiler flags of `make compiler_spec`, for the spec groups below.
+  FORK_SPEC_FLAGS: >-
+    -D strict_multi_assign -D preview_overload_order
+    -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib
+    --exclude-warnings spec/std --exclude-warnings spec/compiler
+    --exclude-warnings src/float/printer --exclude-warnings src/random.cr
+  # The compiler spec groups. A spec file a branch adds that matches one of
+  # these patterns joins the run on its own; a pattern with no file is left out.
+  RELEASE_SPEC_GROUP: >-
+    spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/main_parts_spec.cr
+    spec/compiler/machine_cores_spec.cr
+  INCREMENTAL_SPEC_GROUP: >-
+    spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-tool-strict_spec.cr
+    spec/compiler/incremental_rebuild_spec.cr
+    spec/compiler/incremental/*_spec.cr
+    spec/compiler/infer_reuse/*_spec.cr
+    spec/compiler/codegen/module_segments_spec.cr
+    spec/compiler/codegen/module_spill_spec.cr
+    spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler/codegen/stable_numbering_spec.cr
+    spec/compiler/codegen/released_body_spec.cr
+    spec/compiler/memory_budget_spec.cr
+    spec/compiler/macro/macro_run_seed_spec.cr
+  # The patterns above that may match no file: open pull requests add these
+  # files, and a branch from before they existed still runs the rest. Every other pattern must match a file, so a
+  # renamed or deleted spec file fails its job instead of leaving it quietly.
+  SPEC_FILES_THAT_MAY_BE_ABSENT: >-
+    spec/compiler/machine_cores_spec.cr
+    spec/compiler/incremental/*_spec.cr
+  # Cross-target CLI specs that need the Android NDK or a wasm32 toolchain,
+  # which these runners do not carry. The wasm32 SIMD job, which has wasm-ld
+  # and Binaryen, runs crystal-build-wasm32_spec.cr.
+  FORK_SPEC_EXCLUDED: >-
+    spec/compiler-cli/crystal-build-android_spec.cr
+    spec/compiler-cli/crystal-build-wasm32_spec.cr
+  # Spec files of the incremental group that skip macOS with
+  # `{% skip_file %}` (the release group has none). Every other file of a
+  # group must run every example its spec binary lists, on every platform
+  # (scripts/check_spec_group_files_ran.sh); a file listed here must have no
+  # example on macOS and must be one of the group's files.
+  INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
+    spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
+  # Examples of the release group that may be pending in the Linux build
+  # image, one per line as "SPEC_FILE: FULL NAME" (the name the JUnit report
+  # gives): the image has no mold, so the release_units order example for
+  # mold is pending there. Its lld and bfd siblings, which share its line,
+  # must still run.
+  RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
+    spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
+  # The macOS-specific paths (native bindings): code that differs by platform
+  # or talks to C or the operating system, where macOS can break while Linux
+  # passes. A pull request runs the macOS jobs only when it changes one of
+  # these files, or a src/ Crystal file macOS arm64 compiles that declares a C
+  # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
+  # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
+  # Crystal file that branches on any operating system;
+  # scripts/choose_macos_jobs.sh finds those itself.
+  # Pure standard library and compiler semantic changes skip them; Linux
+  # runs every job on every pull request, and the push and release tags run
+  # macOS.
+  # `*` matches within one path segment, `/**` everything under a directory.
+  #   - C and OS bindings: LibC for every target, the system layer shared by
+  #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
+  #     and C++ extension, the event loops (kqueue on macOS), fiber context
+  #     switching, stack unwinding and Mach-O/DWARF reading, the collector,
+  #     the OS calls in vendored Beryl (TLS fiber stack pages), and the
+  #     aarch64 big number assembly
+  #   - the compiler's native side: targets and the target triple
+  #     (config.cr, with its spec), the platform flags (semantic/flags.cr), the
+  #     C ABI (aarch64-darwin included), linking (link.cr, the linker command
+  #     in compiler.cr, dsymutil in object_stage.cr, temp_executable.cr and
+  #     command/spec.cr, with the dsymutil and compiler specs), the Mach-O and
+  #     ELF object patcher
+  #     (line_patch_object.cr, with its spec), the dynamic library loader, and
+  #     the files that call the OS (allocator, memory limits and census, GC
+  #     tuning, machine cores, codegen workers, the build server's fork,
+  #     client and socket, persisted inference's off-heap memory, the file
+  #     watchers), with their specs
+  #   - Objective-C interop: the cross-platform samples (the Objective-C
+  #     bridge and the macOS app)
+  #   - the build and CI: Makefile, bin/, this workflow, the nightly macOS
+  #     workflow (macos.yml) and the scripts
+  NATIVE_BINDING_PATHS: >-
+    src/lib_c.cr src/lib_c/**
+    src/crystal/system.cr src/crystal/system/*.cr src/crystal/system/unix/**
+    src/llvm.cr src/llvm/**
+    src/crystal/event_loop.cr src/crystal/event_loop/**
+    src/fiber/context.cr src/fiber/context/**
+    src/exception/call_stack.cr src/exception/call_stack/** src/exception/lib_unwind.cr
+    src/crystal/dwarf.cr src/crystal/dwarf/**
+    src/gc.cr src/gc/**
+    src/crystal/vendor/beryl/tls/fiber_stack_pages.cr
+    src/crystal/big_num/limbs_aarch64.cr
+    spec/std/exception/call_stack_spec.cr
+
+    src/compiler/crystal/codegen/target*.cr
+    src/compiler/crystal/codegen/abi.cr src/compiler/crystal/codegen/abi/**
+    src/compiler/crystal/codegen/link.cr src/compiler/crystal/codegen/link_record.cr
+    src/compiler/crystal/compiler.cr src/compiler/crystal/object_stage.cr
+    src/compiler/crystal/temp_executable.cr
+    src/compiler/crystal/codegen/line_patch_object.cr spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler-cli/crystal-build-dsymutil_spec.cr
+    src/compiler/crystal/command/spec.cr spec/compiler/compiler_spec.cr
+    src/compiler/crystal/config.cr src/compiler/crystal/semantic/flags.cr
+    src/compiler/crystal/loader.cr src/compiler/crystal/loader/unix.cr
+    src/compiler/crystal/c_allocator.cr src/compiler/crystal/gc_tuning.cr
+    src/compiler/crystal/machine_cores.cr src/compiler/crystal/memory_budget.cr
+    src/compiler/crystal/frontend/memory_limit.cr
+    src/compiler/crystal/semantic/memory_census.cr
+    src/compiler/crystal/semantic/inference_state_census.cr
+    src/compiler/crystal/codegen_worker.cr src/compiler/crystal/codegen_worker_pool.cr
+    src/compiler/crystal/codegen/peak_probe.cr
+    src/compiler/crystal/infer_reuse/client.cr src/compiler/crystal/infer_reuse/server.cr
+    src/compiler/crystal/infer_reuse/forking.cr
+    src/compiler/crystal/infer_persist/byte_streams.cr src/compiler/crystal/infer_persist/session.cr
+    src/compiler/crystal/infer_persist/snapshot_reader.cr
+    src/compiler/crystal/tools/watch/**
+    spec/compiler/codegen/target*_spec.cr spec/compiler/codegen/abi/**
+    spec/compiler/codegen/c_abi/** spec/compiler/codegen/library_path_spec.cr
+    spec/compiler/loader/** spec/compiler/infer_reuse/forking_spec.cr
+    spec/compiler/c_allocator_spec.cr spec/compiler/machine_cores_spec.cr
+    spec/compiler/memory_budget_spec.cr spec/compiler/config_spec.cr
+
+    samples/cross_platform/**
+
+    Makefile bin/** .github/workflows/fork-ci.yml .github/workflows/macos.yml
+    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
+    scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
+    scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
+    scripts/check_macos_compiler_links.sh
+    scripts/check_spec_group_files_ran.sh
+    scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
+    scripts/test/**
+
+jobs:
+  check:
+    name: "${{ matrix.item }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        item: [breaks-0of5, matrix, base, breaks-1of5, breaks-2of5, breaks-3of5, breaks-4of5]
+    env:
+      BUILD_IMAGE: crystallang/crystal:1.20.0-build@sha256:8e53b027cd2e9d18051500399ad12ca80d99e5c4230de6a3b32cb9fe944afe61
+      BASE_COMMIT: 25f0b1931445ee99e4cf63b2479f234d2fbae5a7
+      ITEM: ${{ matrix.item }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Name the tested commit
+        run: git log -1 --format='tested commit %H' HEAD^
+
+      - name: Prepare the build image
+        run: |
+          docker pull "$BUILD_IMAGE"
+          mkdir -p .ci/home .ci/cache
+          cat > "$RUNNER_TEMP/in-image" <<'EOS'
+          #!/bin/sh
+          # As in fork-ci.yml: one shell command in the build image, in the checkout.
+          exec docker run --rm --init -t -u "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE":/mnt -w /mnt \
+            -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
+            -e HOME=/mnt/.ci/home -e CRYSTAL_CACHE_DIR=/mnt/.ci/cache \
+            -e CRYSTAL_PATH=lib:/mnt/src \
+            -e SPEC_SPLIT_DOTS -e TZ=America/New_York \
+            --security-opt seccomp=unconfined \
+            "$BUILD_IMAGE" /bin/sh -c "$1"
+          EOS
+          chmod +x "$RUNNER_TEMP/in-image"
+
+      - name: Build the compiler from this commit
+        run: |
+          "$RUNNER_TEMP/in-image" 'make crystal'
+          "$RUNNER_TEMP/in-image" 'bin/crystal --version'
+          sha256sum .build/crystal
+
+      - name: Build the base compiler
+        if: matrix.item == 'base' || matrix.item == 'matrix'
+        run: |
+          git fetch --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$BASE_COMMIT"
+          git worktree add --detach base-tree "$BASE_COMMIT"
+          "$RUNNER_TEMP/in-image" 'cd base-tree && CRYSTAL_CACHE_DIR=/mnt/.ci/cache-base CRYSTAL_PATH=lib:/mnt/base-tree/src make crystal'
+          sha256sum base-tree/.build/crystal
+          cp base-tree/.build/crystal base-tree/crystal-base
+          # The base with one line more: the annotation type is declared.
+          perl -pi -e 'print qq{      types["Bounds"] = AnnotationType.new self, self, "Bounds"\n} if /^      types\["CallConvention"\] = /' base-tree/src/compiler/crystal/program.cr
+          git -C base-tree diff --stat
+          "$RUNNER_TEMP/in-image" 'cd base-tree && CRYSTAL_CACHE_DIR=/mnt/.ci/cache-base CRYSTAL_PATH=lib:/mnt/base-tree/src make crystal && cp .build/crystal crystal-declared'
+          git -C base-tree checkout -q -- src
+
+      - name: Run the check
+        if: matrix.item != 'incremental'
+        run: '"$RUNNER_TEMP/in-image" "bash scratch/item.sh $ITEM"'
+
+      - name: Run the incremental spec group as Fork CI does
+        if: matrix.item == 'incremental'
+        run: PART=incremental scripts/run_fork_spec_group.sh
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-${{ matrix.item }}
+          path: scratch-out/
+          if-no-files-found: ignore
+          retention-days: 7

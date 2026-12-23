@@ -1,0 +1,14 @@
+module Moo
+end
+
+class Foo
+  include Moo
+
+  def foo
+    1
+  end
+end
+
+p = Pointer(Moo).malloc(1_u64)
+p.value = Foo.new
+p.value.foo

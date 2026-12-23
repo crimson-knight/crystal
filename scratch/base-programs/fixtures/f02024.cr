@@ -1,0 +1,3 @@
+private {{ decl.id }}
+
+Bar

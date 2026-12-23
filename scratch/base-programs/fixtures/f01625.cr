@@ -1,0 +1,3 @@
+{% begin %}
+  Bar
+{% end %}

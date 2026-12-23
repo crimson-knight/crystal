@@ -1,0 +1,4 @@
+lib Thing
+end
+
+Thing

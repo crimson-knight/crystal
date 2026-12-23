@@ -1,0 +1,1 @@
+pointerof(foo)

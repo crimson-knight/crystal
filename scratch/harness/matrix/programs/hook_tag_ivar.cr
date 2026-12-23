@@ -1,0 +1,24 @@
+annotation Tag
+end
+
+class Row
+  macro method_added(method)
+    {% if method.name.stringify == "read" %}
+      @seen : Int32 = 3
+    {% end %}
+  end
+
+  @[Tag]
+  def read(x : Int32) : Int32
+    x
+  end
+
+  def report
+    {% for ivar in @type.instance_vars %}
+      puts {{ ivar.name.stringify }}, {{ ivar.annotation(Tag) ? "tag" : "plain" }}
+    {% end %}
+  end
+end
+
+puts Row.new.read(1)
+Row.new.report

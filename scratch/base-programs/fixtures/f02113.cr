@@ -1,0 +1,4 @@
+macro bar
+end
+
+->bar

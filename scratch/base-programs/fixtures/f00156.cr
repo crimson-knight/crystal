@@ -1,0 +1,3 @@
+@[DoesntExist]
+class Moo
+end

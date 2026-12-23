@@ -1,0 +1,9 @@
+require "json"
+annotation Mark
+end
+
+[1].each do
+  @[Mark(1)]
+  value = 1
+end
+puts 2

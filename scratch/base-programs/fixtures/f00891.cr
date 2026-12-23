@@ -1,0 +1,2 @@
+struct Foo < Enum
+end
