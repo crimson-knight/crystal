@@ -2536,14 +2536,16 @@ describe "a program that never writes @[Bounds]" do
     assert_type("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\n{% if @top_level.methods.find(&.name.==(\"read\")).annotation(Crystal::MethodBounds) %} 1 {% else %} \"none\" {% end %}") { int32 }
   end
 
-  it "sees one declaration on Time.leap_year? through a macro: the standard library's own" do
-    code = %(require "prelude"\n{% if Time.class.methods.find(&.name.==("leap_year?")).annotations.size == 1 %} 1 {% else %} "none" {% end %})
+  it "shows a method's declaration to a macro that lists its annotations" do
+    code = %(struct Clock\n@[Bounds(year: 1..9999)]\ndef self.leap_year?(year : Int32)\nend\nend\n{% if Clock.class.methods.find(&.name.==("leap_year?")).annotations.size == 1 %} 1 {% else %} "none" {% end %})
     assert_type(code) { int32 }
   end
 
-  it "that reopens Time with a type called Int is refused: Time's own methods then take that type" do
-    message = "'year' is Time::Int"
-    case_outcomes(%(require "prelude"\nstruct Time\nmodule Int\nend\nend), message).should eq([message] * 3)
+  it "reads a type name as the method does: a type called Int beside the method is the one its parameter takes" do
+    message = "'year' is Clock::Int"
+    code = "struct Clock\nmodule Int\nend\n@[Bounds(year: 1..9999)]\ndef self.leap_year?(year : %s)\nend\nend"
+    case_outcomes(code % "Int", message).should eq([message] * 3)
+    case_outcomes(code % "::Int").should eq(["compiles"] * 3)
   end
 
   it "reads an annotation through an alias declared below the getter" do

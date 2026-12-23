@@ -32,8 +32,7 @@
   Upgrade notes: the annotation is `Crystal::MethodBounds`, and `@[Bounds]` names
   it wherever a program has no annotation of its own called `Bounds`. No
   top-level name is taken: your own `Bounds` type or annotation keeps
-  working. Macros can see the declarations on `Time.days_in_month`,
-  `Time.days_in_year` and `Time.leap_year?`.
+  working. The standard library's own methods carry no `@[Bounds]` yet.
 
   A `@[Bounds]` above anything but a method is an error in `crystal build`
   and `crystal docs`. One written inside a method, a `fun`, a constant's value
