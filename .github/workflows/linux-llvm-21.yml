@@ -113,8 +113,12 @@ jobs:
           test "$("$llvm/bin/llvm-config" --version)" = 21.1.8
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           echo "LLVM_CONFIG=$llvm/bin/llvm-config" >> "$GITHUB_ENV"
-          # The compiler finds the poured libLLVM at run time.
-          echo "LD_LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
+          # The system's loader finds the poured libLLVM. LD_LIBRARY_PATH would
+          # not do: std_spec links libLLVM and starts itself with an empty
+          # environment (spec/std/process_spec.cr).
+          echo "$llvm/lib" | sudo tee /etc/ld.so.conf.d/llvm-21.conf
+          sudo ldconfig
+          ldconfig -p | grep -F "$llvm/lib/libLLVM"
 
       - name: Build the compiler from this branch, then with itself in release mode
         run: |
