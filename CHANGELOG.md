@@ -1,6 +1,44 @@
 # Changelog
 
-## crystal-alpha (crimson-knight fork), unreleased
+## crystal-alpha 1.22.3-incremental-12 (2026-12-23)
+
+1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12. The compiler and
+the rest of the standard library are those of 1.22.3-incremental-11.
+
+- **Beryl 0.2.14** is a security release for certificate verification. A
+  certificate check now counts its work instead of its time, so a slow or
+  busy machine gives the same answer, and a peer's certificate chain cannot
+  make one check cost more than its budget
+  ([GHSA-7w3q-w36p-rx82](https://github.com/amberframework/beryl/security/advisories/GHSA-7w3q-w36p-rx82),
+  [GHSA-h667-pq85-8f78](https://github.com/amberframework/beryl/security/advisories/GHSA-h667-pq85-8f78)).
+  Names from a peer's certificate are printed on one line, escaped and cut
+  at 512 bytes, in error messages and logs
+  ([GHSA-wfpq-vx2q-gg5f](https://github.com/amberframework/beryl/security/advisories/GHSA-wfpq-vx2q-gg5f)).
+  `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` use it
+  without a change in your program. A program that compares the printed form
+  of a `Crystal::Beryl::Certificates::DistinguishedName` or
+  `GeneralName` compares the names with `==` instead. See the
+  [fork integration guide](doc/http_tls_opt_in.md#beryl-0214-in-the-fork) and the
+  [Beryl 0.2.14 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.14/CHANGELOG.md#0214-2026-12-23).
+  `src/crystal/vendor/` is regenerated from the tag by
+  `scripts/vendor_beryl.rb --tag v0.2.14`.
+
+- **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
+  place and reads them through a pointer, so the `-O3` startup
+  `:const_init` no longer copies 2,560-byte `StaticArray` values; the
+  table's type and values are unchanged (amberframework/beryl#258). The
+  release also makes wiped keys raise `KeyWiped`, enforces the NIST
+  SP 800-38D limits on AES-GCM with 4- and 8-byte tags and non-12-byte
+  nonces, refuses `oid_filters` in a ClientHello with `illegal_parameter`,
+  raises `ArgumentError` for a non-positive `TLS::Limits` handshake timeout
+  and for `TLS::KeySchedule.expand_label` lengths outside 0 through 65,535,
+  and returns `UInt32` from the Compatibility AES-CBC/CTR size helpers. See
+  the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
+
+- A release tag is published only after the tag's own CI run passed on every
+  platform, macOS included (`.github/workflows/release.yml`).
+
+## crystal-alpha (crimson-knight fork), through 1.22.3-incremental-11
 
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its

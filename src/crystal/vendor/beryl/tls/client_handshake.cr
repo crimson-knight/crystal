@@ -50,24 +50,30 @@ module Crystal::Beryl::TLS
       offer = build_first_offer
       @record_layer.write_handshake(offer.message, legacy_record_version: ProtocolVersion::TLS_1_0)
       @record_layer.flush
-      complete(offer)
+      finish_handshake(offer)
+    ensure
+      @secrets.wipe
     end
 
     # :nodoc:
     #
-    # Runs the handshake from the point where *offer* was sent. `perform`
-    # calls it; the RFC 8448 specs call it with the trace's ClientHello.
+    # Runs the handshake from the point where *offer* was sent. The RFC 8448
+    # specs call it with the trace's ClientHello.
     #
     # Every secret the handshake derived and does not hand on is wiped when
     # it ends, and on failure the ones it would have handed on too.
     def complete(offer : Offer) : HandshakeOutcome
       offer.session_ticket.try { |ticket| @secrets.held(ticket.resumption_pre_shared_key) }
       offer.list_of_key_exchanges.each { |exchange| @secrets.held(exchange) }
+      finish_handshake(offer)
+    ensure
+      @secrets.wipe
+    end
+
+    private def finish_handshake(offer : Offer) : HandshakeOutcome
       outcome = run_handshake(offer)
       @secrets.complete
       outcome
-    ensure
-      @secrets.wipe
     end
 
     private def run_handshake(offer : Offer) : HandshakeOutcome
@@ -433,7 +439,7 @@ module Crystal::Beryl::TLS
       list_of_suites.unshift(grease[0]) if grease
 
       list_of_key_exchanges = @context.list_of_key_share_groups.select { |group| @context.list_of_groups.includes?(group) }
-        .map { |group| KeyExchange.generate(group, @randomness) }
+        .map { |group| @secrets.held(KeyExchange.generate(group, @randomness)) }
       list_of_extensions = [] of Messages::Extension
       list_of_extensions << Messages::Extension.new(grease[1], Bytes.empty) if grease
       if (hostname = @hostname) && Certificates::ServiceIdentity.parse_ip_address(hostname).nil?
@@ -478,13 +484,19 @@ module Crystal::Beryl::TLS
       return nil unless hostname
       ticket = @context.session_cache.take(hostname)
       return nil unless ticket
-      return nil unless @context.list_of_cipher_suites.any? { |suite| suite.hash_algorithm == ticket.cipher_suite.hash_algorithm }
       # Resumption skips certificate checks, so a ticket is used only by a
-      # context that would have verified its server the same way.
-      return nil unless ticket.certificate_verifier.same?(@context.certificate_verifier)
-      # Nor does it stand in for a connection held to the CNSA 2.0 profile
-      # unless it came from one.
-      return nil if @context.requires_cnsa_2_profile? && !ticket.is_established_under_cnsa_2_profile
+      # context with a compatible cipher-suite hash, the same verifier, and,
+      # when this context requires the CNSA 2.0 profile, a ticket established
+      # under that profile (a general context may still resume a
+      # profile-established ticket). A rejected ticket's PSK is wiped
+      # immediately instead of waiting for the handshake to finish.
+      if !@context.list_of_cipher_suites.any? { |suite| suite.hash_algorithm == ticket.cipher_suite.hash_algorithm } ||
+         !ticket.certificate_verifier.same?(@context.certificate_verifier) ||
+         (@context.requires_cnsa_2_profile? && !ticket.is_established_under_cnsa_2_profile)
+        Crypto::SecretWiping.wipe(ticket.resumption_pre_shared_key)
+        return nil
+      end
+      @secrets.held(ticket.resumption_pre_shared_key)
       @is_resuming_profile_session = ticket.is_established_under_cnsa_2_profile
       ticket
     end

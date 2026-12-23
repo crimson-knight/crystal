@@ -51,6 +51,7 @@ module Crystal::Beryl::TLS
         raise ArgumentError.new("a record_size_limit of #{@record_size_limit}; RFC 8449 allows 64 to 16,385 in TLS 1.3")
       end
       raise ArgumentError.new("a key must seal at least one record") if @largest_record_count_per_key == 0
+      raise ArgumentError.new("a handshake timeout must be positive") if @handshake_timeout <= Time::Span.zero
     end
   end
 end
