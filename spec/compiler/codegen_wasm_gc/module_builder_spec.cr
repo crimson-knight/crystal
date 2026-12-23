@@ -1,5 +1,4 @@
-require "spec"
-require "../../support/tempfile"
+require "./spec_helper"
 require "../../../src/compiler/crystal/codegen_wasm_gc/module_builder"
 require "../../../src/compiler/crystal/codegen_wasm_gc/wat_printer"
 
@@ -49,7 +48,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   end
 
   describe "#add_struct" do
-    it "places the parent first and appends fields" do
+    it_with_wasm_gc "places the parent first and appends fields", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       parent = builder.add_struct(nil, [0x7f_u8])
       child = builder.add_struct(parent, [0x7f_u8, 0x6d_u8])
@@ -151,7 +150,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   end
 
   describe "#add_function" do
-    it "retains the body and locals across recursive index assignment" do
+    it_with_wasm_gc "retains the body and locals across recursive index assignment", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       body = Crystal::WasmGC::Binary.new
       locals = [] of UInt8
@@ -185,14 +184,14 @@ describe Crystal::WasmGC::ModuleBuilder do
   end
 
   describe "#add_export" do
-    it "exports an existing function by name" do
+    it_with_wasm_gc "exports an existing function by name", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       builder.add_export("_start", empty_wasm_function(builder))
       Crystal::WasmGC::WatPrinter.print(builder.encode).should contain(%(export "_start"))
     end
 
     context "at the boundary" do
-      it "allows distinct names to alias the same last function" do
+      it_with_wasm_gc "allows distinct names to alias the same last function", node: false do
         builder = Crystal::WasmGC::ModuleBuilder.new
         index = empty_wasm_function(builder)
         builder.add_export("a", index)
@@ -245,7 +244,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
 
     context "at the boundary" do
-      it "encodes a zero constant" do
+      it_with_wasm_gc "encodes a zero constant", node: false do
         builder = Crystal::WasmGC::ModuleBuilder.new
         initializer = Crystal::WasmGC::Binary.new
         initializer.length_constant(0)
@@ -318,7 +317,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   end
 
   describe "#encode" do
-    it "orders type, import, function, tag, global, export, element, data count, code, data and names" do
+    it_with_wasm_gc "orders type, import, function, tag, global, export, element, data count, code, data and names", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       builder.add_array(0x78_u8)
       signature = empty_wasm_signature(builder)
@@ -349,7 +348,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
 
     context "just past the boundary" do
-      it "rejects a packed local and permits a corrected second encoding" do
+      it_with_wasm_gc "rejects a packed local and permits a corrected second encoding", node: false do
         builder = Crystal::WasmGC::ModuleBuilder.new
         locals = [0x78_u8]
         builder.add_function("bad", empty_wasm_signature(builder), locals, Crystal::WasmGC::Binary.new)
@@ -401,7 +400,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   end
 
   describe "#start=" do
-    it "inserts a start section only after registering the initializer" do
+    it_with_wasm_gc "inserts a start section only after registering the initializer", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       index = empty_wasm_function(builder)
       Crystal::WasmGC::WatPrinter.print(builder.encode).should_not contain("(start ")
@@ -410,7 +409,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     end
 
     context "at the boundary" do
-      it "accepts the last registered function" do
+      it_with_wasm_gc "accepts the last registered function", node: false do
         builder = Crystal::WasmGC::ModuleBuilder.new
         empty_wasm_function(builder)
         builder.start = empty_wasm_function(builder)

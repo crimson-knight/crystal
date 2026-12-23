@@ -1,7 +1,9 @@
-require "spec"
+require "./spec_helper"
 require "../../../src/compiler/crystal/codegen_wasm_gc/wat_printer"
 
 describe Crystal::WasmGC::WatPrinter do
+  before_each { require_wasm_gc_tools(node: false) }
+
   describe ".print" do
     it "disassembles a module with a named export" do
       binary = Bytes[

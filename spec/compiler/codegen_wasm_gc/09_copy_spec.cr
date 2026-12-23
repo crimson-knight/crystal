@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 09" do
+  before_each { require_wasm_gc_tools }
+
   it "isolates a copied struct from later mutation" do
     source = <<-'CRYSTAL'
       # crystal: strict

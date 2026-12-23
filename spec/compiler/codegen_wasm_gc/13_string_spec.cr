@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 13" do
+  before_each { require_wasm_gc_tools }
+
   it "builds UTF-8 and reads its last byte and missing index" do
     source = <<-'CRYSTAL'
       # crystal: strict

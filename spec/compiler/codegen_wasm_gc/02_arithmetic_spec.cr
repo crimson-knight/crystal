@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 02" do
+  before_each { require_wasm_gc_tools }
+
   it "handles the signed minimum, unsigned maximum and first overflow outside the byte range" do
     source = <<-'CRYSTAL'
       puts -2147483648

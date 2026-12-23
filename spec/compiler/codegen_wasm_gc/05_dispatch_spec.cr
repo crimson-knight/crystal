@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 05" do
+  before_each { require_wasm_gc_tools }
+
   it "selects the override through a base reference" do
     source = <<-'CRYSTAL'
       # crystal: strict

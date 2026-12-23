@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 12" do
+  before_each { require_wasm_gc_tools }
+
   it "keeps an uncaught message on stderr and terminates after ensure" do
     source = <<-'CRYSTAL'
       begin

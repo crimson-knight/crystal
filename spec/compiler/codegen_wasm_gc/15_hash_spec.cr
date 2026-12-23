@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 15" do
+  before_each { require_wasm_gc_tools }
+
   it "overwrites a value without adding a key" do
     source = <<-'CRYSTAL'
       # crystal: strict

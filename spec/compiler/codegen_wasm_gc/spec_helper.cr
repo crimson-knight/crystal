@@ -1,6 +1,46 @@
 require "spec"
 require "../../support/tempfile"
 
+private module WasmGCSpecHelpers
+  enum ToolAction : UInt8
+    Run
+    Pending
+    Fail
+  end
+
+  private def wasm_gc_tool_action(found : Bool, required : String?) : ToolAction
+    return ToolAction::Run if found
+    required == "1" ? ToolAction::Fail : ToolAction::Pending
+  end
+
+  # Check before entering the example so expect_raises(Exception) cannot
+  # catch the spec runner's pending or failure exception.
+  private def require_wasm_gc_tools(*, node : Bool = true) : Nil
+    required = ENV["CRYSTAL_SPEC_REQUIRE_WASM_GC"]?
+    list_of_tools = node ? {"wasm-opt", "node"} : {"wasm-opt"}
+    list_of_tools.each do |tool|
+      action = wasm_gc_tool_action(!!Process.find_executable(tool), required)
+      next if action.run?
+
+      message = "Missing #{tool} on PATH. Run scripts/wasm32-tools.sh --gc-spec"
+      fail(message) if action.fail?
+      # Spec's pending summary prints only the example description.
+      STDERR.puts message
+      pending!(message)
+    end
+  end
+
+  # Mixed groups also contain examples that can run without these tools.
+  private def it_with_wasm_gc(description : String, *, node : Bool, file : String = __FILE__, line : Int32 = __LINE__, end_line : Int32 = __END_LINE__, &block : ->) : Nil
+    it(description, file, line, end_line) do
+      require_wasm_gc_tools(node: node)
+      block.call
+    end
+  end
+end
+
+include WasmGCSpecHelpers
+
 # Uses the driver and the host ABI so an invalid module or wrong bytes fail here.
 # Compares the guest's termination status and stderr before returning stdout.
 def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false) : String

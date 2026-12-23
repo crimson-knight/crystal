@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 08" do
+  before_each { require_wasm_gc_tools }
+
   it "specializes a generic box for bytes and references" do
     source = <<-'CRYSTAL'
       # crystal: strict

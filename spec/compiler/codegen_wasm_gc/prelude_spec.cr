@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "WasmGC prelude" do
+  before_each { require_wasm_gc_tools }
+
   describe "#[]" do
     it "reads the latest value under an existing key" do
       run_managed_source(%(h = Hash(String, UInt8).new\nh["x"] = 2_u8\nh["x"] = 3_u8\nputs h["x"])).should eq("3\n")
@@ -291,6 +293,8 @@ describe "WasmGC prelude" do
 end
 
 describe "WasmGC live prefixes" do
+  before_each { require_wasm_gc_tools }
+
   describe "#copy_from" do
     it "copies a prefix into the last available slot and preserves neighbors on refusal" do
       run_managed_source(<<-'CRYSTAL').should eq("9\n9\n255\n9\n255\n")

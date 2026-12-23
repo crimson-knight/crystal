@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc driver" do
+  before_each { require_wasm_gc_tools }
+
   describe ".build" do
     it "preserves the order of separate calls" do
       run_managed_source(%(puts "first"\nputs "second")).should eq("first\nsecond\n")

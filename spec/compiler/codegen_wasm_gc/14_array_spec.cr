@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 14" do
+  before_each { require_wasm_gc_tools }
+
   it "preserves the saved slot across growth and a bounds error" do
     source = <<-'CRYSTAL'
       # crystal: strict

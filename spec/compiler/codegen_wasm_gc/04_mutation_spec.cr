@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 04" do
+  before_each { require_wasm_gc_tools }
+
   it "shares mutated fields across object aliases" do
     source = <<-'CRYSTAL'
       # crystal: strict

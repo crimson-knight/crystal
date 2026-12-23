@@ -257,6 +257,8 @@ describe Crystal::WasmGC::Instructions do
 end
 
 describe "Crystal::WasmGC::Frame" do
+  before_each { require_wasm_gc_tools }
+
   describe "#slot" do
     it "keeps the first local separate from method parameters" do
       run_managed_source(<<-CRYSTAL).should eq("42\n7\n")

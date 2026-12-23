@@ -65,7 +65,7 @@ end
 
 describe "Crystal::WasmGC::TypePlanner" do
   describe "#index" do
-    it "emits one immutable string layout and packed storage for repeated literals" do
+    it_with_wasm_gc "emits one immutable string layout and packed storage for repeated literals", node: false do
       wat = managed_layout(%(puts "hello"\nputs "again"))
       wat.should contain("(array (mut i8))")
       wat.should contain("(struct.new ")
@@ -74,7 +74,7 @@ describe "Crystal::WasmGC::TypePlanner" do
       wat.scan(/\(array \(mut i8\)\)/).size.should eq(1)
     end
 
-    it "keeps the payload types of two concrete generic instances distinct" do
+    it_with_wasm_gc "keeps the payload types of two concrete generic instances distinct", node: true do
       output = run_managed_source(<<-CRYSTAL)
         class Boxed(T)
           def initialize(@content : T)
@@ -92,7 +92,7 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "at the boundary" do
-      it "plans a nil-terminated recursive object graph in one recursion group" do
+      it_with_wasm_gc "plans a nil-terminated recursive object graph in one recursion group", node: true do
         wat = managed_layout(recursive_layout_source)
         wat.should contain("(rec")
         run_managed_source(recursive_layout_source).should eq("last\nfirst\n")
@@ -100,7 +100,7 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
-      it "rejects a missing type before publishing a module" do
+      it_with_wasm_gc "rejects a missing type before publishing a module", node: false do
         expect_raises(ArgumentError, /undefined constant MissingType/) do
           managed_layout("MissingType.new")
         end
@@ -109,7 +109,7 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#field_index" do
-    it "keeps inherited fields ahead of newly declared fields" do
+    it_with_wasm_gc "keeps inherited fields ahead of newly declared fields", node: true do
       output = run_managed_source(<<-CRYSTAL)
         class Entry
           def initialize(@prefix : String)
@@ -138,7 +138,7 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "at the boundary" do
-      it "reads both payload slots starting at zero" do
+      it_with_wasm_gc "reads both payload slots starting at zero", node: false do
         wat = managed_layout(recursive_layout_source)
         wat.should match(/\(struct\.get \S+ 1\s/)
         wat.should match(/\(struct\.get \S+ 0\s/)
@@ -146,7 +146,7 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
-      it "refuses a read beyond the last declared property" do
+      it_with_wasm_gc "refuses a read beyond the last declared property", node: false do
         expect_raises(ArgumentError, /undefined method 'extra'/) do
           managed_layout("#{recursive_layout_source}\nputs head.extra")
         end
@@ -155,13 +155,13 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#field_count" do
-    it "allocates all declared fields on a recursive class" do
+    it_with_wasm_gc "allocates all declared fields on a recursive class", node: false do
       wat = managed_layout(recursive_layout_source)
       wat.should match(/\(struct\.new \S+\s/)
     end
 
     context "at the boundary" do
-      it "allocates a fieldless class" do
+      it_with_wasm_gc "allocates a fieldless class", node: true do
         output = run_managed_source(<<-CRYSTAL)
           class Empty
             def label : String
@@ -175,7 +175,7 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
-      it "rejects an extra initializer argument" do
+      it_with_wasm_gc "rejects an extra initializer argument", node: false do
         expect_raises(ArgumentError, /wrong number of arguments/) do
           managed_layout(%(#{recursive_layout_source}\nChainLink.new("extra", nil, nil)))
         end
@@ -184,18 +184,18 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#copy_value?" do
-    it "copies a mutable struct before assigning it" do
+    it_with_wasm_gc "copies a mutable struct before assigning it", node: true do
       run_managed_source(assigned_layout_source("struct")).should eq("before\nafter\n")
     end
 
     context "at the boundary" do
-      it "preserves a class reference across the same assignment" do
+      it_with_wasm_gc "preserves a class reference across the same assignment", node: true do
         run_managed_source(assigned_layout_source("class")).should eq("after\nafter\n")
       end
     end
 
     context "just past the boundary" do
-      it "rejects a missing assignment source" do
+      it_with_wasm_gc "rejects a missing assignment source", node: false do
         expect_raises(ArgumentError, /undefined local variable or method 'missing_position'/) do
           managed_layout("copy = missing_position")
         end
@@ -205,6 +205,8 @@ describe "Crystal::WasmGC::TypePlanner" do
 end
 
 describe "WasmGC concrete storage" do
+  before_each { require_wasm_gc_tools }
+
   it "passes wide integers and single precision values without allocating boxes" do
     source = <<-'CRYSTAL'
       def wide(value : UInt64) : UInt64
@@ -277,6 +279,8 @@ describe "WasmGC concrete storage" do
 end
 
 describe "WasmGC bulk storage" do
+  before_each { require_wasm_gc_tools }
+
   it "initializes one shared literal and copies each append with array.copy" do
     source = <<-'CRYSTAL'
       builder = String::Builder.new
@@ -293,6 +297,8 @@ describe "WasmGC bulk storage" do
 end
 
 describe "WasmGC release checks" do
+  before_each { require_wasm_gc_tools }
+
   it "keeps overflow exception allocation inside the failing arm" do
     source = <<-'CRYSTAL'
       number = 0_u16
@@ -308,6 +314,8 @@ describe "WasmGC release checks" do
 end
 
 describe "WasmGC unsigned widening" do
+  before_each { require_wasm_gc_tools }
+
   it "elides a redundant overflow test only when both original widths fit the product" do
     source = <<-'CRYSTAL'
       def product(left : UInt16, right : UInt16) : UInt32
@@ -322,6 +330,8 @@ describe "WasmGC unsigned widening" do
 end
 
 describe "WasmGC representation boundaries" do
+  before_each { require_wasm_gc_tools }
+
   describe "#storage" do
     it "leaves primitive parameters unboxed and boxes just a mixed return" do
       source = <<-'CRYSTAL'

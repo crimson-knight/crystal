@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 07" do
+  before_each { require_wasm_gc_tools }
+
   it "preserves signed payloads in a mixed union" do
     source = <<-'CRYSTAL'
       # crystal: strict

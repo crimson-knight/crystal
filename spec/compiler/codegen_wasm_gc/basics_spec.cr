@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "WasmGC language basics" do
+  before_each { require_wasm_gc_tools }
+
   describe "#!" do
     it "negates only false and nil and evaluates its operand once" do
       source = <<-'CRYSTAL'
@@ -170,6 +172,8 @@ describe "WasmGC language basics" do
 end
 
 describe "Crystal::LiteralExpander" do
+  before_each { require_wasm_gc_tools }
+
   describe "#expand" do
     it "constructs nested, reference and typed empty literals with independent storage" do
       source = <<-'CRYSTAL'
@@ -222,6 +226,8 @@ describe "Crystal::LiteralExpander" do
 end
 
 describe "WasmGC iteration boundaries" do
+  before_each { require_wasm_gc_tools }
+
   it "returns the break value and limits a nested loop exit to that loop" do
     source = <<-'CRYSTAL'
       found = [1, 2, 3].each do |value|

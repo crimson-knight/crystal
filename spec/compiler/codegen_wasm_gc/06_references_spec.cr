@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 06" do
+  before_each { require_wasm_gc_tools }
+
   it "narrows nilable and unrelated reference types" do
     source = <<-'CRYSTAL'
       # crystal: strict

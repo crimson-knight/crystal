@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 10" do
+  before_each { require_wasm_gc_tools }
+
   it "keeps next and break scoped to the yielding call" do
     source = <<-'CRYSTAL'
       # Ordinary mode keeps yield and nonlocal break on the compiler path under test.

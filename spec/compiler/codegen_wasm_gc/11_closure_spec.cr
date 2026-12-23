@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 11" do
+  before_each { require_wasm_gc_tools }
+
   it "shares a mutable binding between sibling closures and their caller" do
     source = <<-'CRYSTAL'
       def observe : Nil

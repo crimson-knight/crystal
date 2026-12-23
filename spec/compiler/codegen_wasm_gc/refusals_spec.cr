@@ -18,18 +18,18 @@ end
 
 describe "wasm32-gc refusals" do
   describe ".check" do
-    it "preserves source text that names unsupported constructs" do
+    it_with_wasm_gc "preserves source text that names unsupported constructs", node: true do
       line = "pointerof Pointer(String) Fiber.yield spawn LibC.puts"
       run_managed_source(%(puts "#{line}")).should eq("#{line}\n")
     end
 
     context "at the boundary" do
-      it "permits a pointer to a scalar in an unused declaration" do
+      it_with_wasm_gc "permits a pointer to a scalar in an unused declaration", node: true do
         source = "def read_byte(value : Pointer(UInt8)) : Nil\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end
 
-      it "permits an unused library declaration" do
+      it_with_wasm_gc "permits an unused library declaration", node: true do
         source = "lib Native\n  fun ping : Int32\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end
@@ -67,12 +67,12 @@ describe "wasm32-gc refusals" do
   end
 
   describe "#visit" do
-    it "leaves ordinary calls intact" do
+    it_with_wasm_gc "leaves ordinary calls intact", node: true do
       run_managed_source(%(puts "ready")).should eq("ready\n")
     end
 
     context "at the boundary" do
-      it "distinguishes a method named spawn from bare spawn" do
+      it_with_wasm_gc "distinguishes a method named spawn from bare spawn", node: true do
         source = "class Factory\n  def spawn : Nil\n  end\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end

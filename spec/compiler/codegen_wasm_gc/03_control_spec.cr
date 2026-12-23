@@ -1,6 +1,8 @@
 require "./spec_helper"
 
 describe "wasm32-gc rung 03" do
+  before_each { require_wasm_gc_tools }
+
   it "evaluates recursion inside a loop at zero and five" do
     source = <<-'CRYSTAL'
       # crystal: strict
