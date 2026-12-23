@@ -1,0 +1,156 @@
+name: Linux with LLVM 21
+
+# The standard library specs and the whole compiler suite on Linux with the
+# LLVM that our Homebrew bottles are built with. Fork CI tests Linux with
+# LLVM 20.1, the version in its build image. Started by hand, and on a release
+# commit before its tag:
+#   gh workflow run linux-llvm-21.yml -R crimson-knight/crystal --ref BRANCH
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  specs:
+    name: "Linux ${{ matrix.arch }}, LLVM 21 (what we ship)"
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs-on: ubuntu-24.04
+            crystal_sha256: 08b5779df8cf280c4a799599862bbe4d42103ba082aa73429562713c8a9f3b43
+            # name, version_revision, bottle sha256; dependencies first
+            bottles: |-
+              lz4 1.11.1_0 f89740f8da822dda3870cefc3993db46d721944f4c8eb10755aee79ec5b0706e
+              xz 5.8.5_0 60fa9e09e59eef224c09287035db7e09c36820b8bf876cf4d6ac8657541de4e3
+              zlib-ng-compat 2.3.3_1 b8d7e8802092be9ecc516a0a43f35da61f3a83c73ba2e65b55419195a7ce7718
+              zstd 1.6.0_0 f9fb6295ab9b8cbaef315f84ed29b42b86e4d54848d67153b2373b9d9a5dab47
+              ncurses 6.6_0 12c037b176c3300398cc53f0f278ba14195ae525cb6188dc085fd07236e5db48
+              libedit 20260512-3.1_0 4d9a605075987c2f832b9caa24b1a5b56dee88ae662cb6a4efee375fce1d8dcf
+              libffi 3.8.3_0 9d07d36474c86dff6294f97117eca1af4d8bc97cdf4e9480a7f8f0e8cca6a39c
+              llvm@21 21.1.8_1 b133e6bc26a1c352f3280ed27510617986881da02ed5593354b48e9bb9050956
+          - arch: aarch64
+            runs-on: ubuntu-24.04-arm
+            crystal_sha256: a37365b79f58d4cd32b6113bbb9983e21eb41d233667e003c019520e3c245e49
+            bottles: |-
+              lz4 1.11.1_0 14205882471527eb17656af9519512f70b76e9f944f6b68f3395253a175e15f4
+              xz 5.8.5_0 261e036ddd1634931d5fb0bc3a4a14b761c0e65e34afae711940f9fa58277cfe
+              zlib-ng-compat 2.3.3_1 e5fb75f8592d741139b0490622f5d2b232cfefeb79397b3158aba630258da6a4
+              zstd 1.6.0_0 0b6bc6c6f35848f5205ef7619a6f415bd149af2d5ab9e82317f12bd178c20406
+              ncurses 6.6_0 02abc7eacf7d1f27c992888494a19a397bd4911fc6a92c34db232714488aec12
+              libedit 20260512-3.1_0 3ee15b0b1cc6e265dd7a39326cfdeb7e2c72ad5e8943f40f328ddfcb72690e81
+              libffi 3.8.3_0 ac2a53bbc849d1f1cb290e335294dcc1fe3c643070d31d202de51fd65dadf367
+              llvm@21 21.1.8_1 95b388f71ef7c9321db7a383be2dfcddcf883b1861839514230cec8545f2cad3
+    env:
+      CRYSTAL_CACHE_DIR: ${{ github.workspace }}/.ci/cache
+      SPEC_SPLIT_DOTS: 160
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Crystal source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Homebrew at a pinned commit
+        # The bottles are built for this prefix. The commit is release 7.0.22.
+        env:
+          BREW_COMMIT: 32a8866f741cf6a8768c5ce368005f2c52a9b1f0
+        run: |
+          set -euo pipefail
+          prefix=/home/linuxbrew/.linuxbrew
+          if [ -e "$prefix" ]; then sudo mv "$prefix" "$RUNNER_TEMP/preinstalled-linuxbrew"; fi
+          sudo mkdir -p "$prefix/bin"
+          sudo chown -R "$(id -u):$(id -g)" /home/linuxbrew
+          git init -q "$prefix/Homebrew"
+          git -C "$prefix/Homebrew" fetch -q --depth 1 https://github.com/Homebrew/brew "$BREW_COMMIT"
+          git -C "$prefix/Homebrew" checkout -q FETCH_HEAD
+          test "$(git -C "$prefix/Homebrew" rev-parse HEAD)" = "$BREW_COMMIT"
+          ln -s ../Homebrew/bin/brew "$prefix/bin/brew"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          HOMEBREW_NO_AUTO_UPDATE=1 "$prefix/bin/brew" --version
+
+      - name: Install stock Crystal and Homebrew's LLVM 21, verified by sha256
+        # Each bottle comes from GHCR by its sha256, is checked against it, and
+        # is poured from the file, as on macOS in fork-ci.yml.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_ENV_HINTS: 1
+          ARCH: ${{ matrix.arch }}
+          CRYSTAL_SHA256: ${{ matrix.crystal_sha256 }}
+          BOTTLES: ${{ matrix.bottles }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libgc-dev libpcre2-dev libxml2-dev libyaml-dev libgmp-dev libssl-dev zlib1g-dev libevent-dev lld pkg-config
+          downloads="$RUNNER_TEMP/downloads"; mkdir -p "$downloads" "$RUNNER_TEMP/crystal" "$CRYSTAL_CACHE_DIR" .junit
+          curl -fsSL -o "$downloads/crystal.tar.gz" "https://github.com/crystal-lang/crystal/releases/download/1.21.1/crystal-1.21.1-1-linux-${ARCH}.tar.gz"
+          echo "${CRYSTAL_SHA256}  $downloads/crystal.tar.gz" | sha256sum -c -
+          tar -xzf "$downloads/crystal.tar.gz" -C "$RUNNER_TEMP/crystal" --strip-components=1
+          case "$ARCH" in x86_64) tag=x86_64_linux ;; aarch64) tag=arm64_linux ;; esac
+          while read -r formula pinned_version sha256; do
+            version="${pinned_version%_0}"
+            bottle="$downloads/${formula}--${version}.${tag}.bottle.tar.gz"
+            curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle" "https://ghcr.io/v2/homebrew/core/${formula//@//}/blobs/sha256:${sha256}"
+            echo "${sha256}  ${bottle}" | sha256sum -c -
+            if brew list --versions "$formula" > /dev/null 2>&1; then brew uninstall --force --ignore-dependencies "$formula"; fi
+            brew install --ignore-dependencies "$bottle"
+            test "$(brew list --versions "$formula")" = "$formula $version"
+          done <<< "$BOTTLES"
+          llvm="$(brew --prefix llvm@21)"
+          test "$("$llvm/bin/llvm-config" --version)" = 21.1.8
+          echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$llvm/bin/llvm-config" >> "$GITHUB_ENV"
+          # The compiler finds the poured libLLVM at run time.
+          echo "LD_LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
+
+      - name: Build the compiler from this branch, then with itself in release mode
+        run: |
+          crystal --version
+          make crystal
+          touch src/compiler/crystal.cr
+          make crystal release=1 FLAGS=--no-debug
+          version="$(bin/crystal --version)"
+          echo "$version"
+          grep -q "LLVM: 21\.1\.8" <<< "$version"
+
+      - name: Standard library specs
+        run: make std_spec threads=1 junit_output=.junit/std_spec.xml
+
+      # A failure in one suite does not hide the result of the next.
+      - name: Primitives specs
+        if: ${{ !cancelled() }}
+        run: make primitives_spec threads=1 junit_output=.junit/primitives_spec.xml
+
+      - name: Whole compiler spec suite
+        if: ${{ !cancelled() }}
+        run: |
+          export CRYSTAL_PATH="lib:$PWD/src"
+          make compiler_spec junit_output=.junit/compiler_spec.xml < /dev/null
+
+      - name: Check the examples that need LLVM 17 or later
+        if: ${{ !cancelled() }}
+        run: scripts/check_llvm_17_examples.rb 21 spec/compiler/needs_llvm_17.txt .junit/compiler_spec.xml
+
+      - name: Keep the list of examples that ran
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux-${{ matrix.arch }}-llvm-21
+          path: .junit/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

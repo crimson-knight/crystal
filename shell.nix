@@ -100,5 +100,9 @@ pkgs.stdenv.mkDerivation rec {
 
   LLVM_CONFIG = "${llvmPackages.libllvm.dev}/bin/llvm-config";
 
+  # The compiler specs compare line tables with it. It is in the package's main
+  # output, not beside llvm-config, and the pure shell has no other one.
+  CRYSTAL_LLVM_DWARFDUMP = "${llvmPackages.libllvm}/bin/llvm-dwarfdump";
+
   MACOSX_DEPLOYMENT_TARGET = "10.11";
 }
