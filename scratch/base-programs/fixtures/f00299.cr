@@ -1,0 +1,4 @@
+foo = ->{
+  next
+}
+foo.call

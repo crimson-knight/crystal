@@ -1,0 +1,3 @@
+BAR = 10
+FOO = BAR
+FOO

@@ -1,0 +1,4 @@
+OTHER = 1
+
+CONST = OTHER
+CONST

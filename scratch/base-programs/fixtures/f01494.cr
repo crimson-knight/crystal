@@ -1,0 +1,3 @@
+@[Link]
+lib LibFoo
+end

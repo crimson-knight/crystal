@@ -1,0 +1,3 @@
+lib L
+  @[Deprecated]
+end

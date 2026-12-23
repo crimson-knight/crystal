@@ -1,0 +1,2 @@
+CONST = 'a'
+CONST

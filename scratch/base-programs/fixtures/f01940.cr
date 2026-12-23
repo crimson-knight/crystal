@@ -1,0 +1,20 @@
+require "prelude"
+
+a = 1
+c = nil
+x = nil
+
+while a < 10
+  if a == 2
+    b = "hello"
+    x.not_nil!
+  end
+
+  if b
+    c = b
+  end
+
+  a += 1
+end
+
+c

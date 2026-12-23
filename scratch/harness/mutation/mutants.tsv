@@ -1,0 +1,226 @@
+# id	file	occurrence	old	new	description  (\n in old/new is a newline, \\ a backslash)
+L01	src/compiler/crystal/syntax/lexer.cr	1	if char == '@' && !delimiter_state && peek_next_char == '['	if char == '@' && peek_next_char == '['	a @[ inside a string in macro text is listed as code
+L03	src/compiler/crystal/syntax/lexer.cr	1	MacroAnnotationStart.new((current_pos - start).to_u32, @line_number, @column_number)	MacroAnnotationStart.new((current_pos - start).to_u32, @line_number, @column_number + 1)	an annotation start in macro text is located one column to the right
+L04	src/compiler/crystal/syntax/lexer.cr	1	MacroAnnotationStart.new((current_pos - start).to_u32, @line_number, @column_number)	MacroAnnotationStart.new((current_pos - start + 1).to_u32, @line_number, @column_number)	an annotation start in macro text is read from one byte past its @[
+L05	src/compiler/crystal/syntax/lexer.cr	1	      @list_of_macro_annotation_starts.clear unless @list_of_macro_annotation_starts.empty?\n		the starts of one macro literal stay listed for the next
+P01	src/compiler/crystal/syntax/parser.cr	1	path if @token.type.op_lparen? || @token.type.op_rsquare?	path if @token.type.op_lparen?	an annotation without arguments is not read in macro text
+P02	src/compiler/crystal/syntax/parser.cr	1	path if @token.type.op_lparen? || @token.type.op_rsquare?	path if @token.type.op_rsquare?	an annotation with arguments is not read in macro text
+P03	src/compiler/crystal/syntax/parser.cr	1	      elsif reader.text_ended?\n        @open_annotation_head = OpenAnnotationHead.new(literal, location, text)\n		an annotation start is not continued into the next literal
+P04	src/compiler/crystal/syntax/parser.cr	1	      @open_annotation_head = nil unless macro_state.comment\n	      @open_annotation_head = nil\n	a macro block inside a comment interrupts an open annotation start
+P05	src/compiler/crystal/syntax/parser.cr	1	      @open_annotation_head = nil unless macro_state.comment\n		an annotation start is read across the macro expression that builds its name
+P06	src/compiler/crystal/syntax/parser.cr	1	      @annotation_count += 1\n		an annotation written in a body does not mark the method as holding one
+P07	src/compiler/crystal/syntax/parser.cr	2	      @annotation_count += 1\n		an annotation start in macro text does not mark its method or macro
+P08	src/compiler/crystal/syntax/parser.cr	1	        node.holds_an_annotation = true if holds_an_annotation\n		a macro whose text starts an annotation is not marked
+P09	src/compiler/crystal/syntax/parser.cr	1	      a_def.holds_an_annotation = true if @annotation_count != annotation_count\n		a method is never marked as holding an annotation
+P10	src/compiler/crystal/syntax/parser.cr	1	continue_annotation_head(literal, location, text.byte_slice(start.offset))	continue_annotation_head(literal, location, text)	an annotation start is read from the start of its literal, not from its @[
+P11	src/compiler/crystal/syntax/parser.cr	1	      @open_annotation_head = nil if @macro_body_nest == 0\n		an open annotation start outlives its macro text
+P13	src/compiler/crystal/syntax/parser.cr	1	        continue_annotation_head(open_head.literal, open_head.location, open_head.text + text)\n	        nil\n	an open annotation start never reads the text that follows
+P14	src/compiler/crystal/syntax/parser.cr	1	      @open_annotation_head = nil\n      if path\n	      if path\n	an open annotation start is kept after it was read
+A01	src/compiler/crystal/semantic/annotation_placement.cr	1	scope.lookup_type?(path, allow_typeof: false) == bounds_annotation	path.names == ["Bounds"]	macro text is matched by the word Bounds, not by what the name means
+A02	src/compiler/crystal/semantic/annotation_placement.cr	1	name == "Bounds" || names_of_aliases.includes?(name)	name == "Bounds"	a macro that writes an alias of Bounds is not a candidate
+A03	src/compiler/crystal/semantic/annotation_placement.cr	1	next if node.is_a?(Def) && !node.holds_an_annotation? && !reads_every_body	next if node.is_a?(Def) && !node.holds_an_annotation?	a body that only calls a macro is not read
+A04	src/compiler/crystal/semantic/annotation_placement.cr	1	      check_macro_call(node, a_macro)\n		macro calls inside a body are not checked
+A05	src/compiler/crystal/semantic/annotation_placement.cr	1	        @program.refuse_misplaced_bounds(ann, @scope)\n		an annotation on a parameter is not checked
+A07	src/compiler/crystal/semantic/annotation_placement.cr	1	      node.then.accept self\n      node.else.accept self\n	      node.then.accept self\n	the {% else %} text of a macro block is not read
+A08	src/compiler/crystal/semantic/annotation_placement.cr	1	      node.then.accept self\n      node.else.accept self\n	      node.else.accept self\n	the {% if %} text of a macro block is not read
+A09	src/compiler/crystal/semantic/annotation_placement.cr	1	      node.body.accept self\n      false	      false	the text of a {% for %} block is not read
+A10	src/compiler/crystal/semantic/annotation_placement.cr	1	node.lookup_macro(node.global? ? @program : @receiver)	node.lookup_macro(@program)	a macro call is looked up from the program, not from the body's type
+A11	src/compiler/crystal/semantic/annotation_placement.cr	1	        found = receiver_type.remove_alias.metaclass.lookup_macro(node.name, node.args, node.named_args)\n	        found = nil\n	a macro called on a type is not found
+A12	src/compiler/crystal/semantic/annotation_placement.cr	1	        if @program.names_bounds_annotation?(head.path, @scope)\n          node.raise	        if true\n          node.raise	a called macro that writes any annotation is refused
+A13	src/compiler/crystal/semantic/annotation_placement.cr	1	raise_at(head.location, Program::BOUNDS_PLACEMENT_ERROR) if @program	nil if @program	Bounds in a body's macro text is accepted
+A14	src/compiler/crystal/semantic/annotation_placement.cr	1	      ann.raise BOUNDS_PLACEMENT_ERROR if names_bounds_annotation?(ann.path, scope)\n		Bounds without a method below it is accepted
+A16	src/compiler/crystal/semantic/annotation_placement.cr	1	        @scope = body.scope\n		every body is read from the program's scope
+A17	src/compiler/crystal/semantic/annotation_placement.cr	1	    def visit(node : MacroExpression | MacroVar) : Bool\n      false	    def visit(node : MacroExpression | MacroVar) : Bool\n      true	the inside of a macro expression is read as body text
+T01	src/compiler/crystal/semantic/semantic_visitor.cr	1	if !on_method && annotation_type == @program.bounds_annotation	if false && annotation_type == @program.bounds_annotation	Bounds above a declaration that is not a method is accepted
+T02	src/compiler/crystal/semantic/top_level_visitor.cr	1	process_annotations(annotations, on_method: !node.is_a?(External))	process_annotations(annotations, on_method: true)	Bounds above a fun is accepted
+T03	src/compiler/crystal/semantic/top_level_visitor.cr	1	    check_later(@annotations)\n    super	    super	annotations the top-level pass drops are not checked
+T04	src/compiler/crystal/semantic/top_level_visitor.cr	1	    record_unread(value)\n		a constant's value is not read for annotations
+T05	src/compiler/crystal/semantic/top_level_visitor.cr	1	      record_unread(body)\n		a fun's body is not read for annotations
+T06	src/compiler/crystal/semantic/top_level_visitor.cr	1	UnreadBody.new(node, target_type.instance_type, node.owner)	UnreadBody.new(node, @program, @program)	a method body is read from the program's scope, not its type's
+T07	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @program.names_of_aliases << name\n		aliases are not remembered for the macro-text check
+T08	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @program.list_of_macros_holding_annotations << node if node.holds_an_annotation?\n		macros that write annotations are not remembered
+T09	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @list_of_unread_bodies << UnreadBody.new(node, target_type.instance_type, node.owner)\n		method bodies are not read for annotations
+T10	src/compiler/crystal/semantic.cr	1	      visitor.check_unclaimed_annotations\n		an annotation at the end of the program is not looked up
+T11	src/compiler/crystal/semantic.cr	1	      visitor.check_annotations_inside_bodies\n		the bodies the top-level pass skipped are not checked
+T12	src/compiler/crystal/semantic.cr	1	      list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }\n		the bounds of a method nothing calls are not checked
+T14	src/compiler/crystal/semantic/top_level_visitor.cr	1	      check_later(@annotations)\n      if existed	      if existed	an annotation above an enum member is not checked
+T15	src/compiler/crystal/semantic/top_level_visitor.cr	1	    record_unread(node)\n    false	    false	a typeof the top-level pass passes by is not read for annotations
+T16	src/compiler/crystal/semantic/top_level_visitor.cr	1	TypeOf | Generic | ProcNotation | Union | Metaclass	TypeOf	a typeof inside a type's arguments is not read
+T17	src/compiler/crystal/semantic/top_level_visitor.cr	1	      arg.restriction.try { |restriction| record_unread(restriction) }\n		a proc literal's parameter types are not read for a typeof
+T18	src/compiler/crystal/semantic/top_level_visitor.cr	1	    end\n    record_unread(node.declared_type)\n    false	    end\n    false	an uninitialized variable's type is not read for a typeof
+T19	src/compiler/crystal/semantic/top_level_visitor.cr	1	      record_unread(node.declared_type)\n    when Path	    when Path	a local variable's declared type is not read for a typeof
+T21	src/compiler/crystal/semantic/top_level_visitor.cr	1	    node.args.each { |arg| record_unread(arg) }\n\n    false	    false	a proc pointer's argument types are not read for a typeof
+T22	src/compiler/crystal/semantic/top_level_visitor.cr	1	    node.def.return_type.try { |return_type| record_unread(return_type) }\n		a proc literal's return type is not read for a typeof
+M01	src/compiler/crystal/semantic/main_visitor.cr	1	 if @typed_def || @exp_nest > 1\n	 if @exp_nest > 1\n	an annotation a macro produces at the first level of a method body is not checked
+M02	src/compiler/crystal/semantic/main_visitor.cr	1	 if @typed_def || @exp_nest > 1\n	 if @typed_def\n	an annotation a macro produces inside a top-level expression is not checked
+M03	src/compiler/crystal/semantic/main_visitor.cr	1	refuse_misplaced_bounds(node, annotation_scope.instance_type)	refuse_misplaced_bounds(node, @program)	an annotation a macro produces is looked up from the program's scope
+C01	src/compiler/crystal/semantic/call.cr	1	    program = node_scope.program\n	    program = scope.program\n	the macro lookup reads the program from the call's own scope
+I01	src/compiler/crystal/infer_reuse/new_file.cr	1	      visitor.check_annotations_inside_bodies\n		a new file's bodies are not checked on a warm build
+I02	src/compiler/crystal/infer_reuse/top_level_edit.cr	1	      visitor.check_unclaimed_annotations\n		a top-level edit's trailing annotation is not checked on a warm build
+I03	src/compiler/crystal/infer_reuse/retyper.cr	1	      program.check_annotations_inside(list_of_new_bodies)\n		an added or edited body is not checked on a warm build
+B01	src/compiler/crystal/semantic/bounds_annotation.cr	1	TypeVariableReader.new(list_of_names, scope)	TypeVariableReader.new([] of String, scope)	type variables are no longer refused
+B02	src/compiler/crystal/semantic/bounds_annotation.cr	1	      def visit(node : TypeOf) : Bool\n        @found = true	      def visit(node : TypeOf) : Bool\n        @found = false	typeof is no longer refused
+B03	src/compiler/crystal/semantic/bounds_annotation.cr	1	@found = true if @owner_is_generic	@found = false if @owner_is_generic	self in a generic type is no longer refused
+B04	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return false if node.global?\n        first_name	        first_name	::T is read as the type variable T
+B05	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return false if node.global?\n        first_name = node.names.first\n        @found = true if @list_of_variable_names.includes?(first_name) || inherits_unbound?(first_name)	        return false if node.global? || node.names.size > 1\n        first_name = node.names.first\n        @found = true if @list_of_variable_names.includes?(first_name) || inherits_unbound?(first_name)	a path under a type variable (T::Nested) is read as concrete
+B06	src/compiler/crystal/semantic/bounds_annotation.cr	1	        node.type_vars.each &.accept(self)\n		a generic's type arguments are not read for type variables
+B07	src/compiler/crystal/semantic/bounds_annotation.cr	1	          list_of_named.each &.value.accept(self)\n		a generic's named arguments are not read for type variables
+B08	src/compiler/crystal/semantic/bounds_annotation.cr	1	        list_of_names.concat(scope.type_vars)\n		the owner's type parameters are not type variables
+B09	src/compiler/crystal/semantic/bounds_annotation.cr	1	if members.size == 2 && members.any?(&.nil_type?)	if members.size >= 2 && members.any?(&.nil_type?)	a union of two types and Nil is read as a single type
+B10	src/compiler/crystal/semantic/bounds_annotation.cr	1	rule.raise "empty range for '#{@field}'" if last <= first	rule.raise "empty range for '#{@field}'" if last < first	an exclusive range ending at its start is not refused on that line
+B11	src/compiler/crystal/semantic/bounds_annotation.cr	1	rule.raise "empty range for '#{@field}'" if first > last	rule.raise "empty range for '#{@field}'" if first >= last	a one-value range is refused
+B12	src/compiler/crystal/semantic/bounds_annotation.cr	1	            last = BoundsAnnotation.previous_integer(last)\n		an exclusive integer end is read as inclusive
+B13	src/compiler/crystal/semantic/bounds_annotation.cr	1	            last = previous_float(last)\n		an exclusive float end is read as inclusive
+B14	src/compiler/crystal/semantic/bounds_annotation.cr	1	if rule.elements.empty? || rule.of || rule.name || @element_type	if rule.elements.empty? || rule.of || rule.name	a list of values is accepted on an Array
+B15	src/compiler/crystal/semantic/bounds_annotation.cr	1	expected = @nullable ? "nilable" : "non_nil"	expected = @nullable ? "non_nil" : "nilable"	the nilability markers are swapped
+B16	src/compiler/crystal/semantic/bounds_annotation.cr	1	return -1_i128 if value == 0	return 0_i128 if value == 0	the integer below 0 is 0
+B17	src/compiler/crystal/semantic/bounds_annotation.cr	1	      value - 1\n	      value - 2\n	the previous integer skips one
+B18	src/compiler/crystal/semantic/bounds_annotation.cr	1	      value + 1\n	      value + 2\n	the next integer skips one
+B19	src/compiler/crystal/semantic/bounds_annotation.cr	1	      return if low <= value <= high\n	      return if low <= value\n	an integer limit above the type's maximum is accepted
+B20	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return limit.value if limit.accepted?\n	        return limit.value\n	a named float limit that rounds is accepted
+B21	src/compiler/crystal/semantic/bounds_annotation.cr	2	      return limit.value if limit.accepted?\n	      return limit.value\n	a float literal limit that rounds is accepted
+B22	src/compiler/crystal/semantic/bounds_annotation.cr	1	!slice.nil? && slice.generic_type == program.slice && slice.type_vars.values.first.type == program.uint8	!slice.nil? && slice.generic_type == program.slice	a slice of any element counts as Bytes
+B23	src/compiler/crystal/semantic/bounds_annotation.cr	1	      if bytes?\n        "bytes"	      if false\n        "bytes"	a Bytes length is counted in characters
+B24	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return if value.nil? || list_of_values.includes?(value)\n	        return\n	a default outside an allowed-value list is accepted
+B25	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return if within_range?(size.to_i128)\n	        return\n	a default whose length is outside the range is accepted
+B26	src/compiler/crystal/semantic/bounds_annotation.cr	1	        return if within_range?(value)\n	        return\n	a default number outside the range is accepted
+B27	src/compiler/crystal/semantic/bounds_annotation.cr	1	      minimum <= value <= maximum\n	      minimum <= value\n	a default above the maximum is accepted
+B28	src/compiler/crystal/semantic/bounds_annotation.cr	1	      minimum <= value <= maximum\n	      value <= maximum\n	a default below the minimum is accepted
+B29	src/compiler/crystal/semantic/bounds_annotation.cr	1	      elsif node.is_a?(ArrayLiteral) && @element_type\n        node.elements.size	      elsif node.is_a?(ArrayLiteral) && @element_type\n        0	an array default counts as empty
+B30	src/compiler/crystal/semantic/bounds_annotation.cr	1	return nil unless node.is_a?(Call) && node.name == "-" && node.args.empty?	return nil unless node.is_a?(Call) && node.name == "-"	a subtraction is read as a negated constant
+B32	src/compiler/crystal/semantic/bounds_annotation.cr	1	            bound.check_default(default_value, scope)\n	            nil\n	defaults are not checked against their bounds
+B34	src/compiler/crystal/semantic/bounds_annotation.cr	1	      if node.is_a?(StringLiteral) && @value_type == @value_type.program.string\n        node.value.size	      if node.is_a?(StringLiteral) && @value_type == @value_type.program.string\n        node.value.bytesize	a string default is measured in bytes
+B35	src/compiler/crystal/semantic/bounds_annotation.cr	1	          float32? ? number.to_f32!.to_f64 : number.to_f64!	          number.to_f64!	a Float32 default is compared at Float64 precision
+V01	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	            return value if limit.is_a?(Path)\n	            return value\n	a negated constant is read without its minus
+V02	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	-operand if operand.is_a?(Int::Signed) || operand.is_a?(Float::Primitive)	-operand if operand.is_a?(Int::Signed)	a float constant cannot be negated
+V03	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	      rescue Refusal\n        nil	      rescue LiteralRefusal\n        nil	a default the compiler cannot compute is an error instead of a run-time value
+G01	src/compiler/crystal/tools/bounds_specs/generator.cr	1	if constructor && method.owner.metaclass.lookup_defs("new").any? { |other| !other.new? }	if false && method.owner.metaclass.lookup_defs("new").any? { |other| !other.new? }	a hand-written self.new beside a bounded initialize is not refused
+G02	src/compiler/crystal/tools/bounds_specs/generator.cr	1	.any? { |other| !other.same?(method) && !same_signature?(method, other) }	.any? { |other| false }	competing overloads are not refused
+G03	src/compiler/crystal/tools/bounds_specs/generator.cr	1	takes_a_splat = !splat_index.nil? && !method.args[splat_index].name.empty?	takes_a_splat = !splat_index.nil?	a keyword-only method is refused
+G04	src/compiler/crystal/tools/bounds_specs/generator.cr	1	method.abstract? || !public?(method)	method.abstract?	a private method gets a spec
+G05	src/compiler/crystal/tools/bounds_specs/generator.cr	1	raise Error.new("expected a concrete receiver for #{reference}") if constructor || !owner.metaclass?	raise Error.new("expected a concrete receiver for #{reference}") if constructor	an instance method of a generic class is not refused
+G06	src/compiler/crystal/tools/bounds_specs/generator.cr	1	          check_signature_without_type_parameters(method, receiver, reference)\n		a generic class method that names a type parameter is not refused
+G07	src/compiler/crystal/tools/bounds_specs/generator.cr	1	        check_constructible(receiver, reference) unless owner.metaclass? || constructor\n		an instance method's receiver is not checked for a callable new
+G08	src/compiler/crystal/tools/bounds_specs/generator.cr	1	refusal = compiler_refusal("#{receiver}.new") || return	refusal = nil || return	every receiver counts as constructible
+G09	src/compiler/crystal/tools/bounds_specs/generator.cr	1	finder.list_of_paths.each do |path|	finder.list_of_paths.first(0).each do |path|	written type names are not checked for privacy
+G10	src/compiler/crystal/tools/bounds_specs/generator.cr	1	      when UnionType\n        type.union_types\n	      when UnionType\n        type.union_types.first(1)\n	only the first union member is checked for privacy
+G11	src/compiler/crystal/tools/bounds_specs/generator.cr	1	            list_of_parts << var_type\n		generic arguments are not checked for privacy
+G12	src/compiler/crystal/tools/bounds_specs/generator.cr	1	if written.is_a?(AliasType) && list_of_seen.add?(written)	if false && written.is_a?(AliasType)	an alias is not followed into its value
+G13	src/compiler/crystal/tools/bounds_specs/generator.cr	1	examples << "nil" if bound.nullable? && (nil_only || !bound.value_type.nil_type?)	examples << "nil" if false	nil is never an accepted example
+G14	src/compiler/crystal/tools/bounds_specs/generator.cr	1	samples.refused.each do |value|	samples.refused.first(1).each do |value|	only the first refused value is written
+G15	src/compiler/crystal/tools/bounds_specs/generator.cr	1	        unless bound.nullable?\n          write_probe(io, "nil for #{arg.name}"	        if bound.nullable?\n          write_probe(io, "nil for #{arg.name}"	the nil probe is written for the wrong parameters
+G16	src/compiler/crystal/tools/bounds_specs/generator.cr	1	          write_probe(io, "missing #{arg.name}", omitted, missing: true)\n	          nil\n	no probe for a missing argument
+G17	src/compiler/crystal/tools/bounds_specs/generator.cr	1	!refusal.nil? && refusal.matches?(/\\A(#{REFUSED_ARGUMENT})/)	refusal.nil?	the wrong-type probe picks a value the compiler accepts
+G18	src/compiler/crystal/tools/bounds_specs/generator.cr	1	next if actual && actual.matches?(/\\A(#{expected})/)	next if actual	a probe refused with any error counts as the expected refusal
+G19	src/compiler/crystal/tools/bounds_specs/generator.cr	1	        elsif actual\n          raise Error.new("cannot write a spec that passes: the generated call	        elsif false\n          raise Error.new("cannot write a spec that passes: the generated call	a generated call that does not compile is written
+G20	src/compiler/crystal/tools/bounds_specs/generator.cr	1	if list_of_parts.size > 1	if list_of_parts.size > 2	a message with one %{value} is checked as literal text
+G21	src/compiler/crystal/tools/bounds_specs/generator.cr	1	      !made.nil? && made.visibility.public?	      !made.nil?	a private initialize counts as public
+G22	src/compiler/crystal/tools/bounds_specs/generator.cr	1	return method.visibility.public? unless constructor?(method)	return true unless constructor?(method)	a private method counts as public
+G23	src/compiler/crystal/tools/bounds_specs/generator.cr	1	        next unless public?(method)\n		--openapi lists private methods
+G24	src/compiler/crystal/tools/bounds_specs/generator.cr	1	"#{owner.instance_type.to_s(generic_args: false)}."	"#{owner.instance_type}."	a generic class method is called on Box(T)
+G25	src/compiler/crystal/tools/bounds_specs/generator.cr	1	        message = inner.message || message\n	        message = inner.message\n	a trace below the error replaces its message
+G26	src/compiler/crystal/tools/bounds_specs/generator.cr	1	elsif refusal.matches?(/\\A(#{REFUSED_OMISSION})/)	elsif false	a constructor that needs arguments is reported as not compiling
+G27	src/compiler/crystal/tools/bounds_specs/generator.cr	1	if refusal.starts_with?("private method")	if false	a private constructor is reported as not compiling
+G28	src/compiler/crystal/tools/bounds_specs/generator.cr	1	if bound.nullable? && (!arg.default_value || bound.marker?)	if bound.nullable? && !arg.default_value	a defaulted :nilable parameter is not held at nil
+G29	src/compiler/crystal/tools/bounds_specs/generator.cr	1	return "#{owner}.new(#{args.join(", ")})" if constructor?(method)	return "#{owner}.initialize(#{args.join(", ")})" if constructor?(method)	a bounded initialize is called as initialize
+G30	src/compiler/crystal/tools/bounds_specs/generator.cr	1	constructor?(method) ? "#{method.owner}.new" : method.short_reference	method.short_reference	a bounded initialize is named Type#initialize
+S01	src/compiler/crystal/tools/bounds_specs/samples.cr	1	[example(low), example(high)].uniq	[example(low)]	only the lower edge is accepted in the spec
+S02	src/compiler/crystal/tools/bounds_specs/samples.cr	1	outside << example(BoundsAnnotation.previous_integer(low)) if low > first	outside << example(BoundsAnnotation.previous_integer(low)) if low >= first	a neighbor below the type's minimum is written
+S03	src/compiler/crystal/tools/bounds_specs/samples.cr	1	outside << example(BoundsAnnotation.next_integer(high)) if high < last	outside << example(BoundsAnnotation.next_integer(high)) if high <= last	a neighbor above the type's maximum is written
+S04	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        outside << literal(Float64::NAN)\n		NaN is not a refused value of a float range
+S05	src/compiler/crystal/tools/bounds_specs/samples.cr	1	      check = "result.nil? || #{check}" if @bound.nullable?\n		a nilable result must not be nil
+S06	src/compiler/crystal/tools/bounds_specs/samples.cr	1	"#{low} <= result.size <= #{high}"	"#{low} <= result.size"	a result's length is not checked against its maximum
+S07	src/compiler/crystal/tools/bounds_specs/samples.cr	1	"#{literal(low)} <= result <= #{literal(high)}"	"#{literal(low)} <= result"	a result is not checked against its maximum
+S08	src/compiler/crystal/tools/bounds_specs/samples.cr	1	          list_of_neighbors << BoundsAnnotation.next_integer(value) if value < last\n		the value above each listed integer is not refused
+S09	src/compiler/crystal/tools/bounds_specs/samples.cr	1	          list_of_neighbors << BoundsAnnotation.previous_integer(value) if value > first\n		the value below each listed integer is not refused
+S10	src/compiler/crystal/tools/bounds_specs/samples.cr	1	list_of_neighbors.reject { |neighbor| allowed.includes?(neighbor) }.uniq!.sort!	list_of_neighbors.uniq!.sort!	a listed integer next to another is written as refused
+S11	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        list_of_neighbors << Float64::NAN\n		NaN is not a refused value of a float list
+S12	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        while allowed.includes?(candidate)\n          candidate += "x"\n        end\n		the refused string can be a listed one
+S13	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        outside << literal(@bound.previous_float(low))\n		no refused neighbor below a float range
+S14	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        outside << literal(@bound.next_float(high))\n		no refused neighbor above a float range
+S15	src/compiler/crystal/tools/bounds_specs/samples.cr	1	      if @bound.bytes?\n        "Bytes.new(#{value})"	      if false\n        "Bytes.new(#{value})"	a Bytes length is written as a string
+S16	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        return "Bytes.new(0)" if Samples.bytes?(type)\n		an unbounded Bytes parameter has no fixture
+S17	src/compiler/crystal/tools/bounds_specs/samples.cr	1	      return "nil" if type.nilable?\n		a nilable type gets no nil fixture
+S18	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        return "#{type}::NAN" if value.nan?\n		NaN is written as an infinity
+S19	src/compiler/crystal/tools/bounds_specs/samples.cr	1	        list_of_neighbors.reject! { |neighbor| allowed.includes?(neighbor) }\n		a listed float next to another is written as refused
+H01	src/compiler/crystal/tools/bounds_specs/schema.cr	1	element = bound.bytes? ? bound.value_type.program.uint8 : bound.element_type	element = bound.element_type	Bytes has no array schema
+H02	src/compiler/crystal/tools/bounds_specs/schema.cr	1	    rescue Error\n      nil\n    end\n\n    # Maps a checked field	    end\n\n    # Maps a checked field	an array of a class has no schema
+H03	src/compiler/crystal/tools/bounds_specs/schema.cr	1	values << nil if bound.nullable?	values << nil if false	a nilable list's schema leaves null out
+O01	src/compiler/crystal/tools/bounds_specs/output_folder.cr	1	return nil unless os_error.is_a?(Errno) && ERRORS_WITHOUT_HARD_LINKS.includes?(os_error.value)	return nil unless os_error.is_a?(Errno)	any link error is reported as a filesystem without hard links
+O02	src/compiler/crystal/tools/bounds_specs/output_folder.cr	1	        raise refusal(error) || error\n	        raise error\n	a filesystem without hard links gets the raw error
+O03	src/compiler/crystal/tools/bounds_specs/output_folder.cr	1	        File.delete?(link)\n		the hard-link probe leaves its link behind
+D01	src/compiler/crystal/semantic/bounds_annotation/float_limit.cr	1	@exponent = exponent.clamp(Int64::MIN // 2, Int64::MAX // 2)	@exponent = exponent	the Digits constructor keeps any exponent it is given
+D02	src/compiler/crystal/tools/doc/method.cr	1	"::#{bound.exception_class || "ArgumentError"}"	"#{bound.exception_class || "ArgumentError"}"	docs print the exception class without its full path
+A20	src/compiler/crystal/semantic/annotation_placement.cr	1	      check_macro_call(node, a_macro)\n      false	      check_macro_call(node, a_macro)\n      true	a macro's arguments are walked again as if they were code
+A21	src/compiler/crystal/semantic/annotation_placement.cr	1	      a_macro = macro_called_by(node) || return true\n      check_macro_call(node, a_macro)	      a_macro = macro_called_by(node) || return true\n      check_macro_call(node, a_macro) if node.args.empty?	a macro call with arguments skips the macro's own text
+I11	src/compiler/crystal/infer_reuse/file_edit.cr	1	      return unless span.annotated\n	      return\n	a warm build keeps an annotation on the old method when a method comes between
+V11	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	2	lookup_type?(declared, allow_typeof: false)	lookup_type?(declared)	a limit's constant may be declared with typeof when it holds a literal
+V12	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	lookup_type?(declared, allow_typeof: false)	lookup_type?(declared)	a limit's constant may be declared with typeof when it holds arithmetic
+V13	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	        @reads_as_stored = true\n		a float default that overflows is not compared
+B40	src/compiler/crystal/semantic/bounds_annotation.cr	1	 unless node.elements.any?(Splat)		a splat in an array default counts as one item
+B41	src/compiler/crystal/semantic/bounds_annotation.cr	1	          literal = constant.value.single_expression\n	          return\n          literal = constant.value.single_expression\n	a default is not followed through a constant
+A30	src/compiler/crystal/semantic/top_level_visitor.cr	1	target_type.instance_type, node.owner)	target_type.instance_type, node.owner.metaclass)	an instance method's calls are looked up from the class side
+A31	src/compiler/crystal/semantic/annotation_placement.cr	1	      return unless node.obj || reaches_everywhere?(node, a_macro)\n		a call is refused from its own type alone
+A32	src/compiler/crystal/semantic/annotation_placement.cr	1	        inherits?(type, @receiver)\n	        false\n	subclasses and includers are not asked
+A33	src/compiler/crystal/semantic/annotation_placement.cr	1	        inherits?(type.instance_type, @receiver.instance_type)\n	        false\n	subclasses are not asked for a class method's call
+A34	src/compiler/crystal/semantic/annotation_placement.cr	1	found == ancestor || (found.is_a?(GenericInstanceType) && found.generic_type == ancestor)	found == ancestor	a generic subclass is not recognized
+A35	src/compiler/crystal/semantic/annotation_placement.cr	1	        {type, type.metaclass}.each do |receiver|	        {type}.each do |receiver|	a type that extends the module is not asked
+T30	src/compiler/crystal/semantic/top_level_visitor.cr	1	      yield\n      check_later(@annotations)	      yield	an annotation at the end of a body is looked up outside it
+C30	src/compiler/crystal/semantic/bounds_annotation.cr	1	|| inherits_unbound?(first_name)		a parent's type parameter counts as concrete
+I30	src/compiler/crystal/infer_reuse/retyper.cr	1	        check_shares_no_macro_name(program_def)\n		a warm build keeps a program after a method with a macro's name is removed
+A38	src/compiler/crystal/semantic/annotation_placement.cr	1	        return true unless @holds_an_annotation && (node.has_any_args? || node.block)\n	        return true unless node.has_any_args? || node.block\n	every call with arguments is looked up, which resolves its alias
+A40	src/compiler/crystal/semantic/annotation_placement.cr	1	      @block_depth > 0 ? holds_code?(node) : check_call(node)\n	      check_call(node)\n	a macro called in a block is judged early
+A41	src/compiler/crystal/semantic/annotation_placement.cr	1	      @block_depth -= 1\n		the code after a block counts as inside it
+A42	src/compiler/crystal/semantic/annotation_placement.cr	1	      when Nil  then !@program.names_of_macros.includes?(node.name)\n	      when Nil  then true\n	a macro's arguments in a block are read as code
+A43	src/compiler/crystal/semantic/annotation_placement.cr	1	      when Nil  then !@program.names_of_macros.includes?(node.name)\n	      when Nil  then false\n	the arguments and blocks of a method called in a block are not read
+A44	src/compiler/crystal/semantic/annotation_placement.cr	1	!(@holds_an_annotation && @program.names_of_macros.includes?(node.name) && macro_called_by(node))	true	the arguments of a macro called by its type's path in a block are read as code
+T31	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @program.names_of_macros << node.name\n		the names of macros are not remembered
+I31	src/compiler/crystal/infer_reuse/retyper.cr	1	      @list_of_file_edits.each &.list_of_added_defs.each { |added| check_shares_no_macro_name(added.new_def) }\n		a warm build keeps a program after a method takes a macro's name
+B50	src/compiler/crystal/semantic/bounds_annotation.cr	1	        when TypeSplat              then true\n		a splat passed on to a parent counts as concrete
+B51	src/compiler/crystal/semantic/bounds_annotation.cr	1	instance_type.same?(type) ? type.unbound? : waits_for_the_owner?(instance_type)	type.unbound?	a metaclass passed on to a parent counts as concrete
+A45	src/compiler/crystal/semantic/annotation_placement.cr	1	        @block_depth = body.in_block ? 1_u32 : 0_u32\n	        @block_depth = 0_u32\n	a typeof in a top-level block is judged as if no block held it
+A46	src/compiler/crystal/semantic/annotation_placement.cr	1	      # The arguments of another annotation are data.\n      false	      true	the arguments of another annotation are read as code
+T32	src/compiler/crystal/semantic/top_level_visitor.cr	1	target_type.instance_type, node.owner)	target_type.instance_type, target_type)	a private top-level method's calls are looked up from the program, not its file
+T33	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @block_depth += 1\n    node.body.accept self\n    @block_depth -= 1\n	    node.body.accept self\n	the top-level pass does not count the blocks it reads
+T34	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @block_depth += 1\n    node.body.accept self\n    @block_depth -= 1\n	    @block_depth += 1\n    node.body.accept self\n	the code after a top-level block counts as inside it
+T37	src/compiler/crystal/semantic/top_level_visitor.cr	1	      record_unread(ann) if @list_of_annotations_to_check.add?(ann)	      record_unread(ann)	an annotation at the end of a type's body is also read from outside the type
+T38	src/compiler/crystal/semantic/top_level_visitor.cr	1	  def check_unclaimed_annotations : Nil\n    check_later(@annotations)	  def check_unclaimed_annotations : Nil	an annotation at the end of the file is not checked
+U01	src/compiler/crystal/semantic/type_guess_visitor.cr	1	      take_out_bounds\n\n	      read_annotations\n\n	a method's other annotations no longer reach the variable its body assigns
+U02	src/compiler/crystal/semantic/type_guess_visitor.cr	1	      take_out_bounds\n\n		a method's Bounds reaches the variable its body assigns
+U03	src/compiler/crystal/semantic/type_guess_visitor.cr	1	annotations.reject { |ann| @program.names_bounds_annotation?(ann.path, current_type) }	nil	a bounded method's other annotations are lost with its Bounds
+I32	src/compiler/crystal/infer_reuse/top_level_edit.cr	1	      visitor.check_annotations_inside_bodies\n		a top-level edit's unread code is not checked on a warm build
+M04	src/compiler/crystal/semantic/main_visitor.cr	1	      lookup_annotation(node, annotation_scope) unless node.resolved?\n		the main pass no longer looks an annotation's name up, as when a second visit(Annotation) replaced the first
+M05	src/compiler/crystal/semantic/main_visitor.cr	1	      @program.refuse_misplaced_bounds(node, annotation_scope.instance_type) if @typed_def || @exp_nest > 1\n		the main pass no longer refuses a Bounds a macro writes, as when a second visit(Annotation) replaced the first
+K01	src/compiler/crystal/semantic/top_level_visitor.cr	1	      record_unclaimed_annotations\n      if existed	      if existed	an annotation above an enum member is not recorded
+K02	src/compiler/crystal/semantic/top_level_visitor.cr	1	  def drop_annotations : Nil\n    record_unclaimed_annotations\n	  def drop_annotations : Nil\n	an annotation above a declaration that takes none is not recorded
+K03	src/compiler/crystal/semantic/top_level_visitor.cr	1	      yield\n      record_unclaimed_annotations\n	      yield\n	an annotation at the end of a type's body is read from outside the type
+K04	src/compiler/crystal/semantic/top_level_visitor.cr	1	@dropped_annotations.put_if_absent(ann, current_type)	@dropped_annotations[ann] = current_type	the last type an annotation is seen from counts, not the first
+K05	src/compiler/crystal/semantic/top_level_visitor.cr	1	    @program.names_of_aliases << name\n		the names of aliases are not remembered
+K06	src/compiler/crystal/semantic.cr	1	      visitor.record_unclaimed_annotations\n		an annotation at the end of the file is not recorded
+K07	src/compiler/crystal/semantic.cr	1	    visitor.check_dropped_annotations\n		recorded annotations are never checked
+K08	src/compiler/crystal/semantic.cr	1	    list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }\n		declarations are not checked
+K09	src/compiler/crystal/semantic.cr	1	      visitor.record_unclaimed_annotations\n	      visitor.record_unclaimed_annotations\n      visitor.check_dropped_annotations\n	recorded annotations are checked before the aliases are resolved
+K10	src/compiler/crystal/semantic.cr	1	      visitor.record_unclaimed_annotations\n	      visitor.record_unclaimed_annotations\n      list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }\n	declarations are checked before the aliases are resolved
+K11	src/compiler/crystal/infer_reuse/new_file.cr	1	      visitor.record_unclaimed_annotations\n      visitor.check_dropped_annotations\n		a new file's dropped annotations are not checked on a warm build
+K12	src/compiler/crystal/infer_reuse/top_level_edit.cr	1	      visitor.record_unclaimed_annotations\n      visitor.check_dropped_annotations\n		a top-level edit's dropped annotations are not checked on a warm build
+K13	src/compiler/crystal/infer_reuse/top_level_edit.cr	1	      visitor.record_unclaimed_annotations\n		an annotation at the end of a top-level edit is not checked on a warm build
+K14	src/compiler/crystal/semantic/main_visitor.cr	1	if !node.resolved? && lookup_annotation(node, annotation_scope) == @program.bounds_annotation	if !node.resolved? && lookup_annotation(node, annotation_scope).nil?	the main pass no longer refuses a Bounds
+K15	src/compiler/crystal/semantic/main_visitor.cr	1	if !node.resolved? && lookup_annotation	if lookup_annotation	the main pass refuses a Bounds a method took
+K16	src/compiler/crystal/semantic/semantic_visitor.cr	1	    take_out_bounds(node)\n		a method's Bounds reaches the variable its body or hook declares
+K17	src/compiler/crystal/semantic/semantic_visitor.cr	1	@annotations.try &.reject { |ann| list_of_bounds.any?(&.same?(ann)) }	nil	a bounded method's other annotations are lost with its Bounds
+K18	src/compiler/crystal/semantic/annotation_placement.cr	1	name.in?("Bounds", "MethodBounds") || names_of_aliases.includes?(name)	name.in?("Bounds", "MethodBounds")	a misplaced alias of the annotation is not looked up
+K19	src/compiler/crystal/semantic/annotation_placement.cr	1	names_bounds_annotation?(ann.path, scope) || annotation_at?	annotation_at?	a misplaced annotation written with the short name is not refused
+K20	src/compiler/crystal/semantic/annotation_placement.cr	1	 || annotation_at?(ann.path, scope) == bounds_annotation		a misplaced annotation written with the full name or an alias is not refused
+K21	src/compiler/crystal/semantic/annotation_placement.cr	1	found.nil? || found == bounds_annotation	true	a program's own annotation named Bounds is taken for the built-in one
+K22	src/compiler/crystal/semantic/annotation_placement.cr	1	    rescue CodeError\n	    rescue OverflowError\n	a name the scope may not use stops the check with its own error
+K23	src/compiler/crystal/semantic/semantic_visitor.cr	1	    elsif @program.names_bounds_annotation?(ann.path, lookup_scope)\n      type = @program.bounds_annotation\n		the short name does not find the annotation
+K24	src/compiler/crystal/program.cr	1	crystal.types["MethodBounds"] = @bounds_annotation = AnnotationType.new self, crystal, "MethodBounds"	types["MethodBounds"] = @bounds_annotation = AnnotationType.new self, self, "MethodBounds"	the annotation takes the top-level name
+K25	src/compiler/crystal/semantic/top_level_visitor.cr	1	    file_node = super\n    record_unclaimed_annotations\n	    file_node = super\n	an annotation at the end of a required file goes to the next file
+K26	src/compiler/crystal/semantic/top_level_visitor.cr	1	  def visit(node : Require) : Bool\n    record_unclaimed_annotations\n	  def visit(node : Require) : Bool\n	an annotation above a require goes to that file
+K27	src/compiler/crystal/semantic/top_level_visitor.cr	1	      # The next hook's code belongs to another place.\n      record_unclaimed_annotations\n		an annotation at the end of a finished hook goes to the next hook
+K32	src/compiler/crystal/semantic/bounds_annotation/constant_value.cr	1	@value_by_constant[constant] ||= compute(constant)	compute(constant)	a shared constant is computed again for each use
+K33	src/compiler/crystal/semantic/bounds_annotation.cr	1	          if free_variable = free_variable_in(pair.value, method)	          if false && (free_variable = free_variable_in(pair.value, method))	a free variable's name is read as a constant
+K34	src/compiler/crystal/semantic/bounds_annotation.cr	1	@found ||= node if !node.global? && @list	@found ||= node if @list	a global path is read as a free variable
+K28	src/compiler/crystal/infer_reuse/retyper.cr	1	      check_moves_no_bounds\n		a warm build moves a @[Bounds] when a method is added or removed
+K29	src/compiler/crystal/infer_reuse/retyper.cr	1	program.refuse_misplaced_bounds(ann, target)	ann	a warm build adds a parameter's @[Bounds] unread
+K30	src/compiler/crystal/infer_reuse/retyper.cr	1	edit.filename unless edit.bodies_only?	edit.filename	a changed body in a file with a @[Bounds] types the whole program again

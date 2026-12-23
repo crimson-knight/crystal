@@ -1,0 +1,11 @@
+CONST = 1
+
+class Foo
+  CONST = 2.5_f32
+
+  def foo
+    CONST
+  end
+end
+
+Foo.new.foo

@@ -1,0 +1,3 @@
+# Hello
+struct Foo
+end
