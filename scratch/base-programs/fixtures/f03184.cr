@@ -1,0 +1,2 @@
+CONST = true
+CONST

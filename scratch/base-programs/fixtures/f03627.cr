@@ -1,0 +1,3 @@
+{% begin %}
+  %q(hello)
+{% end %}

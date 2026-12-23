@@ -1,0 +1,20 @@
+abstract struct Foo
+  def initialize
+    @x = 21
+  end
+
+  def x
+    @x
+  end
+end
+
+struct Bar < Foo
+  def initialize
+    @x = 42
+  end
+end
+
+struct Baz < Foo
+end
+
+Bar.new.as(Foo).x

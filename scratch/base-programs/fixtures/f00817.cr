@@ -1,0 +1,2 @@
+# Hello
+CONST = 1

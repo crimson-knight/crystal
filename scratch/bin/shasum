@@ -1,0 +1,4 @@
+#!/bin/sh
+# The harness calls `shasum -a 256`; the build image has sha256sum.
+[ "$1" = -a ] && shift 2
+exec sha256sum "$@"

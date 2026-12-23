@@ -1,0 +1,12 @@
+require "json"
+annotation Mark
+end
+
+class Outer
+  @[JSON::Field(ignore: true)]
+  class Inner
+  end
+end
+{% for ann in [JSON::Field, Deprecated, Mark] %}
+  puts "{{ann}} {{Outer::Inner.annotations(ann).map(&.stringify).join(";").id.gsub(/"/, "'")}}"
+{% end %}

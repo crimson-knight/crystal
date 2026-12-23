@@ -1,0 +1,3 @@
+require "prelude"
+
+{"foo" => ->{ true }}

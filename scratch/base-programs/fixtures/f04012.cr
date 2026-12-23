@@ -1,0 +1,6 @@
+data = uninitialized StaticArray(Float32, 8)
+pointer = pointerof(data).as(Pointer(Float32))
+a = Float32x4.load(pointer)
+b = Float32x4.load_aligned(pointer)
+a.store(pointer)
+b.store_aligned(pointer)

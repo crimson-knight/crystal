@@ -1,0 +1,4 @@
+def bar
+end
+
+baz

@@ -1,0 +1,4 @@
+def foo; with 1 yield; end
+
+foo do
+end
