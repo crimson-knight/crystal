@@ -42,8 +42,9 @@ end
 include WasmGCSpecHelpers
 
 # Uses the driver and the host ABI so an invalid module or wrong bytes fail here.
-# Compares the guest's termination status and stderr before returning stdout.
-def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false) : String
+# Set *native_difference* to the reason a managed-only program lacks a native oracle.
+def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false, native_difference : String? = nil) : String
+  raise ArgumentError.new("Give a reason for the native difference") if native_difference.try(&.blank?)
   with_tempfile("wasm-gc-example.cr", "wasm-gc-example.wasm") do |input, path|
     File.write(input, source_text)
     diagnostics = IO::Memory.new
@@ -69,9 +70,27 @@ def run_managed_source(source_text : String, target : String = "wasm32-gc", *, e
       }})
       instance.exports._start()
       JS
-    unless status.exit_code == exit_code && errors.to_s == error_text
-      raise "Node exited #{status.exit_code}: #{errors}"
+    stdout = output.to_s
+    if ENV["CRYSTAL_SPEC_COMPARE_NATIVE"]? == "1" && !native_difference
+      compare_native_source(input, status, stdout)
     end
-    output.to_s
+    unless status.exit_code? == exit_code && errors.to_s == error_text
+      raise "Node exited #{status}: #{errors}"
+    end
+    stdout
+  end
+end
+
+private def compare_native_source(input : String, guest_status : Process::Status, guest_output : String) : Nil
+  with_temp_executable("wasm-gc-native") do |executable|
+    diagnostics = IO::Memory.new
+    compilation = Process.run("bin/crystal", ["build", input, "-o", executable], error: diagnostics)
+    raise "Native compilation failed: #{diagnostics}" unless compilation.success?
+
+    output = IO::Memory.new
+    status = Process.run(executable, [] of String, output: output)
+    unless status.normal_exit? && status.exit_code? == guest_status.exit_code? && output.to_s == guest_output
+      fail "Native (#{status}) stdout #{output.to_s.inspect}\nWasmGC (#{guest_status}) stdout #{guest_output.inspect}"
+    end
   end
 end

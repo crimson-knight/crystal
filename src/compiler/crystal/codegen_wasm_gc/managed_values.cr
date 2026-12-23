@@ -1,7 +1,7 @@
 # crystal: strict
 
 class Crystal::WasmGC::Lowering
-  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32), as_value : Bool) : Nil
+  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32)) : Nil
     case operation
     when "wasm_gc_string_bytes"
       code.load(receiver)
@@ -28,7 +28,7 @@ class Crystal::WasmGC::Lowering
       else
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
-      copy_value(target.type) if as_value
+      copy_value(target.type)
     else
       node.raise "wasm32-gc does not support buffer operation #{operation}"
     end
@@ -55,7 +55,10 @@ class Crystal::WasmGC::Lowering
     enter(2, @plan.storage(node.type), :yield_break)
     @frame.push_target(node, code, node.type)
     @frame.push_target(target, code, node.type)
-    visit_as(target.body, target.type, as_value: !target.new?)
+    visit_as(target.body, target.type)
+    if target.type != node.type && !node.type.nil_type? && target.body.type == target.type
+      transfer(target.body)
+    end
     coerce(target.type, node.type)
     @frame.list_of_targets.pop
     @frame.list_of_targets.pop
@@ -82,15 +85,25 @@ class Crystal::WasmGC::Lowering
     node.exps.each_with_index(0_u32) do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
-        visit_as(expression, type)
+        visit(expression)
+        coerce(expression.type, type)
         slot = @frame.reserve(@plan.storage(type))
         @frame.types[slot] = type
         bindings[parameter.name] = slot
         code.store(slot)
       else
-        visit(expression)
+        visit(expression, discarded: true)
         code.op(0x1a)
       end
+    end
+    # A later yield argument may still write through an earlier place.
+    node.exps.each_with_index(0_u32) do |expression, index|
+      next unless parameter = site.block.args[index]?
+      next if parameter.name == "_" || !has_struct?(expression.type) || !place?(expression)
+      slot = bindings[parameter.name]
+      code.load(slot)
+      copy_value(@frame.types[slot])
+      code.store(slot)
     end
     @frame.bindings = bindings
     @frame.owner = site.owner
@@ -212,7 +225,7 @@ class Crystal::WasmGC::Lowering
       code.load(0).cast(environment).gc(2).u(environment).u(position).store(slot)
     end
     prepare_variables(definition.vars, definition)
-    visit_as(definition.body, node.return_type)
+    function_result(definition.body, node.return_type)
     code.emit_into(body)
     @frame = outer
     code.op(0xd2).u(function_index)
@@ -224,11 +237,14 @@ class Crystal::WasmGC::Lowering
     construct(node.type)
   end
 
-  private def call_proc(type : Type, receiver : UInt32, arguments : Array(UInt32)) : Nil
+  private def call_proc(node : Call, type : Type, receiver : UInt32, arguments : Array(UInt32)) : Nil
     signature = proc_signature(type)
     code.load(receiver)
     field(type, "@environment")
-    arguments.each { |argument| code.load(argument) }
+    arguments.each_with_index(0_u32) do |argument, index|
+      code.load(argument)
+      copy_value(@frame.types[argument]) if place?(node.args[index])
+    end
     code.load(receiver)
     field(type, "@function")
     code.cast(signature).op(0x14).u(signature)

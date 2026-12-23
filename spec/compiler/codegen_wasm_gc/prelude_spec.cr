@@ -34,8 +34,8 @@ describe "WasmGC prelude" do
     end
 
     context "just past the boundary" do
-      it "rejects a negative signed index before execution" do
-        expect_raises(Exception, /UInt8|UInt32/) { run_managed_source("Array(UInt8).new[-1]?") }
+      it "rejects a negative signed index in the managed prelude" do
+        expect_raises(Exception, /UInt8|UInt32/) { run_managed_source("Array(UInt8).new[-1]?", native_difference: "Native []? accepts negative indices and returns nil here") }
       end
     end
   end
@@ -115,7 +115,7 @@ describe "WasmGC prelude" do
 
   describe ".from_buffer" do
     it "preserves the bytes of a built string after another append" do
-      run_managed_source(<<-CRYSTAL).should eq("first\nfirst!\n")
+      run_managed_source(<<-CRYSTAL, native_difference: "Native String::Builder#to_s finishes the builder on the first call").should eq("first\nfirst!\n")
         builder = String::Builder.new
         builder << "first"
         snapshot = builder.to_s
@@ -127,7 +127,7 @@ describe "WasmGC prelude" do
 
     context "at the boundary" do
       it "accepts an empty byte buffer" do
-        run_managed_source("puts String.from_buffer(Buffer(UInt8).new(0_u32))").should eq("\n")
+        run_managed_source("puts String.from_buffer(Buffer(UInt8).new(0_u32))", native_difference: "Buffer is specific to the managed prelude").should eq("\n")
       end
     end
 
@@ -142,7 +142,7 @@ describe "WasmGC prelude" do
 
   describe "#resized" do
     it "copies only the requested prefix and keeps the source independent" do
-      run_managed_source(<<-CRYSTAL).should eq("1\n255\n0\n255\n42\n")
+      run_managed_source(<<-CRYSTAL, native_difference: "Buffer is specific to the managed prelude").should eq("1\n255\n0\n255\n42\n")
         bytes = Buffer(UInt8).new(2_u32)
         bytes[0_u32] = 255_u8
         bytes[1_u32] = 42_u8
@@ -158,17 +158,17 @@ describe "WasmGC prelude" do
 
     context "at the boundary" do
       it "copies an empty prefix into an empty buffer" do
-        run_managed_source("puts Buffer(UInt8).new(0_u32).resized(0_u32, 0_u32).size").should eq("0\n")
+        run_managed_source("puts Buffer(UInt8).new(0_u32).resized(0_u32, 0_u32).size", native_difference: "Buffer is specific to the managed prelude").should eq("0\n")
       end
     end
 
     context "just past the boundary" do
       it "rejects source and destination overruns before copying" do
         expect_raises(Exception, /Invalid buffer prefix/) do
-          run_managed_source("Buffer(UInt8).new(1_u32).resized(2_u32, 2_u32)")
+          run_managed_source("Buffer(UInt8).new(1_u32).resized(2_u32, 2_u32)", native_difference: "Buffer is specific to the managed prelude")
         end
         expect_raises(Exception, /Invalid buffer prefix/) do
-          run_managed_source("Buffer(UInt8).new(2_u32).resized(1_u32, 2_u32)")
+          run_managed_source("Buffer(UInt8).new(2_u32).resized(1_u32, 2_u32)", native_difference: "Buffer is specific to the managed prelude")
         end
       end
     end
@@ -297,7 +297,7 @@ describe "WasmGC live prefixes" do
 
   describe "#copy_from" do
     it "copies a prefix into the last available slot and preserves neighbors on refusal" do
-      run_managed_source(<<-'CRYSTAL').should eq("9\n9\n255\n9\n255\n")
+      run_managed_source(<<-'CRYSTAL', native_difference: "Buffer is specific to the managed prelude").should eq("9\n9\n255\n9\n255\n")
         source = Buffer(UInt8).new(1_u32)
         source[0_u32] = 255_u8
         dest = Buffer(UInt8).new(2_u32)
@@ -318,7 +318,7 @@ describe "WasmGC live prefixes" do
 
     context "at the boundary" do
       it "allows empty buffers at zero" do
-        run_managed_source("b = Buffer(UInt8).new(0_u32)\nb.copy_from(b, 0_u32, 0_u32)\nputs b.size").should eq("0\n")
+        run_managed_source("b = Buffer(UInt8).new(0_u32)\nb.copy_from(b, 0_u32, 0_u32)\nputs b.size", native_difference: "Buffer is specific to the managed prelude").should eq("0\n")
       end
     end
 
@@ -326,7 +326,7 @@ describe "WasmGC live prefixes" do
       it "rejects source overrun, wrapped offsets and a missing count" do
         prefix = "b = Buffer(UInt8).new(1_u32)\n"
         {"0_u32, 2_u32", "4294967295_u32, 0_u32"}.each do |range|
-          run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n").should eq("")
+          run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
         end
         expect_raises(Exception, /wrong number of arguments/) { run_managed_source("#{prefix}b.copy_from(b, 0_u32)") }
       end
@@ -355,7 +355,7 @@ describe "WasmGC live prefixes" do
         puts b.to_s.byte_at(64_u32)
         puts b.to_s.byte_at(4160_u32)
         CRYSTAL
-      run_managed_source(source).should eq("64\n63\n64\n88\n128\n88\n89\n63\nend\n4161\n89\n98\n")
+      run_managed_source(source, native_difference: "Only the managed prelude exposes string capacity through wasm_bytes").should eq("64\n63\n64\n88\n128\n88\n89\n63\nend\n4161\n89\n98\n")
     end
 
     context "at the boundary" do
@@ -378,14 +378,14 @@ describe "WasmGC live prefixes" do
           b << "b"
           puts b.to_s.wasm_bytes.size
           CRYSTAL
-        run_managed_source(source).should eq("0\n1\nab\n2\n256\n0\n255\n512\n512\n")
+        run_managed_source(source, native_difference: "Only the managed prelude exposes string capacity through wasm_bytes").should eq("0\n1\nab\n2\n256\n0\n255\n512\n512\n")
       end
     end
 
     context "just past the boundary" do
       it "rejects a logical size one past the backing array" do
         expect_raises(Exception, /wrong number of arguments/) { run_managed_source("String::Builder.new.to_s(0_u32)") }
-        run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n").should eq("")
+        run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
       end
     end
   end

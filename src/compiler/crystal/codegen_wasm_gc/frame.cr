@@ -8,8 +8,8 @@ module Crystal::WasmGC
   # Uses a nil branch for a function return and a nil result for a void branch.
   record ExitTarget, node : ASTNode, branch : Instructions?, result : Type?, cleanup_depth : UInt32, repeat : Bool
   # :nodoc:
-  # Pairs a deferred exit with the local index of its saved value, if any.
-  record PendingExit, target : ExitTarget, slot : UInt32?
+  # Holds the place across cleanups and records whether leaving it transfers a value.
+  record PendingExit, target : ExitTarget, slot : UInt32?, copy_result : Bool
   # :nodoc:
   # Groups exits that resume after the same ensure body.
   record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
