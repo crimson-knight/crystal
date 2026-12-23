@@ -1,7 +1,7 @@
 # crystal: strict
 
 class Crystal::WasmGC::Lowering
-  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32)) : Nil
+  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32), as_value : Bool) : Nil
     case operation
     when "wasm_gc_string_bytes"
       code.load(receiver)
@@ -28,6 +28,7 @@ class Crystal::WasmGC::Lowering
       else
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
+      copy_value(node, target.type) if as_value
     else
       node.raise "wasm32-gc does not support buffer operation #{operation}"
     end
@@ -50,11 +51,11 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = bindings
     @frame.owner = target.owner
     target.args.each_with_index { |arg, index| @frame.bindings[arg.name] = arguments[index] }
-    prepare_captures(target.vars)
+    prepare_variables(target.vars, target, inline: true)
     enter(2, @plan.storage(node.type), :yield_break)
     @frame.push_target(node, code, node.type)
     @frame.push_target(target, code, node.type)
-    visit_as(target.body, target.type)
+    visit_as(target.body, target.type, as_value: !target.new?)
     coerce(target.type, node.type)
     @frame.list_of_targets.pop
     @frame.list_of_targets.pop
@@ -74,6 +75,10 @@ class Crystal::WasmGC::Lowering
     owner = @frame.owner
     variables = @frame.variables
     bindings = site.bindings.dup
+    block_vars = site.block.vars
+    block_vars.try &.each_value do |variable|
+      bindings.delete(variable.name) if variable.belongs_to?(site.block) && !variable.special_var?
+    end
     node.exps.each_with_index do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
@@ -89,7 +94,7 @@ class Crystal::WasmGC::Lowering
     end
     @frame.bindings = bindings
     @frame.owner = site.owner
-    @frame.variables = site.variables
+    prepare_variables(block_vars, site.block, inline: true)
     # A yield inside the block refers to the block of its lexical caller.
     @frame.list_of_yield_sites.pop
     enter(2, @plan.storage(node.type), :yield_next)
@@ -115,22 +120,42 @@ class Crystal::WasmGC::Lowering
     end
   end
 
-  # Allocate one typed cell per captured binding before branching. Sibling
-  # closures must see the same updates without boxing each assignment.
-  private def prepare_captures(variables : MetaVars?) : Nil
+  # A Wasm local lasts for the entire function. Reentering an inlined scope
+  # must recreate its cells and restore its implicit nil assignments.
+  private def prepare_variables(variables : MetaVars?, scope : Def | Block | Nil = nil, *, inline : Bool = false) : Nil
     @frame.variables = variables
     return unless variables
     variables.each_value do |variable|
-      next unless variable.closured? && variable.type?
+      next if scope && !variable.belongs_to?(scope)
+      next unless type = variable.type?
+      next if type.no_return? || variable.name == "self"
       initial = @frame.bindings[variable.name]?
-      next if initial && @frame.captured_slots[initial]?
-      cell = @builder.add_struct(@plan.root_index, [@plan.storage(variable.type)] of Storage)
+      unless variable.closured?
+        if initial && @frame.types[initial] != type
+          slot = @frame.reserve(@plan.storage(type))
+          @frame.types[slot] = type
+          @frame.bindings[variable.name] = slot
+          code.load(initial)
+          coerce(@frame.types[initial], type)
+          code.store(slot)
+        elsif inline && !initial && variable.dependencies.any?(&.same?(@program.nil_var))
+          slot = binding(variable.name, type)
+          code.null
+          coerce(@program.nil, type)
+          code.store(slot)
+        end
+        next
+      end
+
+      cell = @builder.add_struct(@plan.root_index, [@plan.storage(type)] of Storage)
       slot = @frame.reserve(HeapRef.new(cell))
-      @frame.types[slot] = variable.type
+      @frame.types[slot] = type
       @frame.bindings[variable.name] = slot
       @frame.captured_slots[slot] = cell
       if initial
-        code.load(initial).gc(0).u(cell)
+        code.load(initial)
+        coerce(@frame.types[initial], type)
+        code.gc(0).u(cell)
       else
         code.gc(1).u(cell)
       end
@@ -172,7 +197,7 @@ class Crystal::WasmGC::Lowering
       end
       code.load(0).cast(environment).gc(2).u(environment).u(position.to_u32).store(slot)
     end
-    prepare_captures(definition.vars)
+    prepare_variables(definition.vars, definition)
     visit_as(definition.body, node.return_type)
     code.emit_into(body)
     @frame = outer

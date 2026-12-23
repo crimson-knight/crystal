@@ -65,6 +65,28 @@ end
 
 describe "Crystal::WasmGC::TypePlanner" do
   describe "#index" do
+    it "copies the packed field of a concrete generic struct" do
+      require_wasm_gc_tools
+      source = <<-'CRYSTAL'
+        struct Slot(T)
+          def initialize(@value : T)
+          end
+          def value : T
+            @value
+          end
+          def value=(value : T) : T
+            @value = value
+          end
+        end
+        original = Slot(UInt8).new(255_u8)
+        copy = original
+        copy.value = 0_u8
+        puts original.value
+        puts copy.value
+        CRYSTAL
+      run_managed_source(source).should eq("255\n0\n")
+    end
+
     it_with_wasm_gc "emits one immutable string layout and packed storage for repeated literals", node: false do
       wat = managed_layout(%(puts "hello"\nputs "again"))
       wat.should contain("(array (mut i8))")
@@ -100,6 +122,20 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
+      it "reports a recursive generic field at its source declaration" do
+        require_wasm_gc_tools(node: false)
+        source = <<-'CRYSTAL'
+          struct RecursiveSlot(T)
+            def initialize(@previous : RecursiveSlot(T)?)
+            end
+          end
+          original = RecursiveSlot(Int32).new(nil)
+          copy = original
+          CRYSTAL
+        error = expect_raises(ArgumentError, /recursive struct RecursiveSlot/) { managed_layout(source) }
+        (error.message || "").should contain("layout.cr:1:")
+      end
+
       it_with_wasm_gc "rejects a missing type before publishing a module", node: false do
         expect_raises(ArgumentError, /undefined constant MissingType/) do
           managed_layout("MissingType.new")
