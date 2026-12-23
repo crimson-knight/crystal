@@ -3,7 +3,8 @@
 ## crystal-alpha 1.22.3-incremental-12 (2026-12-23)
 
 1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12. The compiler and
-the rest of the standard library are those of 1.22.3-incremental-11.
+the rest of the standard library are those of 1.22.3-incremental-11, but for one
+alias named below.
 
 - **Beryl 0.2.14** is a security release for certificate verification. A
   certificate check now counts its work instead of its time, so a slow or
@@ -40,6 +41,13 @@ the rest of the standard library are those of 1.22.3-incremental-11.
   works, but optimizes a release build as one module instead of splitting it;
   the macOS tests cover LLVM 16 without the 30 examples that need the split
   (named in `spec/compiler/needs_llvm_17.txt`). LLVM 17 to 19 are not covered.
+
+- A program that loads the compiler's own syntax (`compiler/crystal/syntax`)
+  can read a certificate directory with
+  `Crystal::Beryl::Certificates::TrustStore.from_directory`, which is new in
+  this copy: `Path` inside the copy is the file path, not the compiler's node
+  of that name. This is one alias in `src/compiler/crystal/syntax/ast.cr`; no
+  compiler behavior changes.
 
 - Test and workflow files only: the macOS tests run with LLVM 16 and with
   LLVM 21, the compatibility test runs on macOS 26, and the front-end release
