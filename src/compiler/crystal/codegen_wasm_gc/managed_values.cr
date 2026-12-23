@@ -28,7 +28,7 @@ class Crystal::WasmGC::Lowering
       else
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
-      copy_value(node, target.type) if as_value
+      copy_value(target.type) if as_value
     else
       node.raise "wasm32-gc does not support buffer operation #{operation}"
     end

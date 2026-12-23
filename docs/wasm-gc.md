@@ -88,7 +88,7 @@ The graph fixture constructed 32,768 chains of 128 links and retained two other 
 
 The target is a proof of concept. The [exit and exception examples](../spec/compiler/codegen_wasm_gc/early_exit_spec.cr) cover nested handlers, cleanup on early exits and typed rescue matching. A `while` expression returns its `break` value or nil on exhaustion. A block's `break` supplies the call result and `next` supplies the yield result. A return in an inlined method finishes that call. A return in its attached block leaves the method that contains the block. Captured blocks use `next` to finish the proc.
 
-The [block storage](../spec/compiler/codegen_wasm_gc/block_storage_spec.cr) and [struct value](../spec/compiler/codegen_wasm_gc/struct_value_spec.cr) examples cover escaping captures and nested copies. A plain `while` keeps the enclosing scope's cells across iterations. A concrete generic struct can be copied when its fields have a finite layout. Recursive value layouts and unresolved generic layouts produce source diagnostics.
+The [block storage](../spec/compiler/codegen_wasm_gc/block_storage_spec.cr) and [struct value](../spec/compiler/codegen_wasm_gc/struct_value_spec.cr) examples cover escaping captures and nested copies. A plain `while` keeps the enclosing scope's cells across iterations. A concrete generic struct can be copied when its fields have a finite layout. The semantic pass refuses recursive structs.
 
 [Float output](../spec/compiler/codegen_wasm_gc/float_spec.cr) follows `Float::Printer`. Decimal point positions from −3 through 15 use fixed notation. Other finite nonzero values use a signed exponent. Both widths preserve `-0.0` and print `Infinity`, `-Infinity` and `NaN`.
 

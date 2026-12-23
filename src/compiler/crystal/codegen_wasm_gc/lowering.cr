@@ -120,12 +120,12 @@ module Crystal::WasmGC
           code.gc(2).u(cell).u(0)
         end
         coerce(@frame.types[slot], node.type)
-        copy_value(node, node.type) if as_value
+        copy_value(node.type) if as_value
       when InstanceVar
         code.load(@frame.slot("self"))
         field(@frame.owner, node.name)
         coerce(@frame.owner.lookup_instance_var(node.name).type, node.type)
-        copy_value(node, node.type) if as_value
+        copy_value(node.type) if as_value
       when Assign
         if node.discarded? || node.target.is_a?(Path)
           code.null # Literal constants are materialized at each read.
@@ -197,7 +197,7 @@ module Crystal::WasmGC
       else
         node.raise "wasm32-gc does not support #{node.class}"
       end
-    rescue error : TypePlanner::UnsupportedLayout
+    rescue error : TypePlanner::UnsupportedNumber
       node.raise "wasm32-gc does not support #{error.message}"
     end
 
@@ -413,14 +413,13 @@ module Crystal::WasmGC
       end
       coerce(type, result)
       # A chained assignment also reads the just-written place.
-      copy_value(target, result) if as_value
+      copy_value(result) if as_value
     end
 
-    @copy_path = [] of Type
-
     # Only the active variant owns fields. Keep references, boxed scalars
-    # and nil intact, including inside another struct.
-    private def copy_value(node : ASTNode, type : Type) : Nil
+    # and nil intact, including inside another struct. The semantic pass
+    # refuses recursive structs, so the nesting is finite.
+    private def copy_value(type : Type) : Nil
       type = type.remove_alias.remove_typedef
       if type.is_a?(UnionType)
         source = nil
@@ -434,7 +433,7 @@ module Crystal::WasmGC
           code.load(source).test(index)
           enter(4)
           code.load(source).cast(index)
-          copy_value(node, member)
+          copy_value(member)
           code.store(source)
           leave
         end
@@ -442,19 +441,14 @@ module Crystal::WasmGC
         return
       end
       return unless @plan.copy_value?(type)
-      if @copy_path.includes?(type)
-        node.raise "wasm32-gc does not support copying #{type} without a finite struct layout"
-      end
-      @copy_path << type
       source = @frame.reserve(@plan.storage(type))
       code.store(source)
       type.all_instance_vars.each do |key, variable|
         code.load(source)
         field(type, key)
-        copy_value(node, variable.type)
+        copy_value(variable.type)
       end
       construct(type)
-      @copy_path.pop
     end
 
     private def condition(node : ASTNode) : Nil

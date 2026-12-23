@@ -5,7 +5,7 @@ module Crystal::WasmGC
   # engine's runtime types, so the first Crystal field lives at offset zero.
   class TypePlanner
     # Raised during layout so the visitor can attach the triggering source token.
-    class UnsupportedLayout < Exception
+    class UnsupportedNumber < Exception
     end
 
     private I32   = 0x7f_u8
@@ -23,7 +23,7 @@ module Crystal::WasmGC
       concrete = type.remove_alias.remove_typedef
       case concrete
       when IntegerType
-        raise UnsupportedLayout.new("#{type} (unsupported number)") if concrete.bytes > 8
+        raise UnsupportedNumber.new("#{type} (unsupported number)") if concrete.bytes > 8
         return 0x78_u8 if packed && concrete.bytes == 1
         return 0x77_u8 if packed && concrete.bytes == 2
         concrete.bytes == 8 ? 0x7e_u8 : I32
@@ -45,9 +45,6 @@ module Crystal::WasmGC
       concrete = type.remove_alias.remove_typedef.devirtualize
       if cached = @type_indices[concrete]?
         return cached
-      end
-      if concrete.is_a?(GenericClassType) && concrete.struct?
-        raise UnsupportedLayout.new("copying #{concrete} without a finite struct layout")
       end
       if element = buffer_element(concrete)
         slot = element == @program.uint8 ? 0_u32 : @builder.add_array(storage(element, packed: true))
@@ -105,10 +102,7 @@ module Crystal::WasmGC
       when ProcInstanceType
         [0x70_u8, EQREF] of Storage
       else
-        type.all_instance_vars.values.map do |variable|
-          field_type = variable.type? || raise UnsupportedLayout.new("field #{variable.name} of #{type} without a static layout")
-          storage(field_type, packed: true)
-        end
+        type.all_instance_vars.values.map { |variable| storage(variable.type, packed: true) }
       end
     end
   end
