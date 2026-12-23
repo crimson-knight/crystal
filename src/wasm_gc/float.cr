@@ -10,16 +10,20 @@ def puts(value : Float64) : Nil
   puts WasmFloatPrinter.format(value, 52_u8, -1022_i16)
 end
 
-# Dragon4 with integer distances to the two binary rounding boundaries.
+# :nodoc:
+# Formats the shortest round-tripping decimal using Dragon4 and integer
+# distances to the two binary rounding boundaries.
 private class WasmFloatPrinter
-  # The largest denominator is 4 * 2^1074. Even ten times that fits in
-  # 41 base-10^8 limbs, and a limb times ten plus carry fits in UInt32.
+  # :nodoc:
+  # Stores a nonnegative integer in up to 41 base-10^8 limbs. Even ten
+  # times the largest denominator (4 * 2^1074) fits in that space.
   private class Natural
     BASE = 100_000_000_u32
 
     @limbs : Buffer(UInt32)
     @size : UInt8
 
+    # Splits *value* into base-10^8 limbs, least significant first.
     def initialize(value : UInt64)
       @limbs = Buffer(UInt32).new(41_u32)
       @size = 0_u8
@@ -38,6 +42,8 @@ private class WasmFloatPrinter
       index < @size ? @limbs[index.to_u32] : 0_u32
     end
 
+    # Returns -1, 0 or 1 when this integer is less than, equal to or greater
+    # than *other*, respectively.
     def compare(other : Natural) : Int8
       return -1_i8 if @size < other.size
       return 1_i8 if @size > other.size
@@ -52,6 +58,8 @@ private class WasmFloatPrinter
       0_i8
     end
 
+    # Multiplies this integer in place by 2 or 10. Each limb product plus
+    # carry fits in `UInt32`. Raises `OverflowError` on arithmetic overflow.
     def multiply(factor : UInt8) : Nil
       carry = 0_u32
       index = 0_u8
@@ -67,7 +75,8 @@ private class WasmFloatPrinter
       end
     end
 
-    # Low limbs are consumed first so the remainder can replace the minuend.
+    # Replaces this integer with *left* minus *right* for *left* >= *right*.
+    # Reads low limbs first so the result can replace the minuend.
     def difference(left : Natural, right : Natural) : Nil
       borrow = 0_u32
       index = 0_u8
@@ -90,6 +99,7 @@ private class WasmFloatPrinter
   @bytes : Buffer(UInt8)
   @size : UInt8
 
+  # Allocates space for up to 17 decimal digits and 24 output bytes.
   def initialize
     @digits = Buffer(UInt8).new(17_u32)
     @length = 0_u8
@@ -98,8 +108,9 @@ private class WasmFloatPrinter
     @size = 0_u8
   end
 
-  # Widening binary32 is exact. Its own precision and minimum exponent
-  # determine the spacing, including throughout the subnormal range.
+  # Returns the decimal string for *value* with *bits* fraction bits and
+  # minimum normal binary exponent *minimum*. Uses the original spacing
+  # of a binary32 value widened exactly to binary64.
   def self.format(value : Float64, bits : UInt8, minimum : Int16) : String
     return "NaN" if value != value
     if value == 0.0

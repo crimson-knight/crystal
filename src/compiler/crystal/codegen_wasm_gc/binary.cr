@@ -1,15 +1,22 @@
 # crystal: strict
 
+# :nodoc:
+# Lowers typed Crystal programs to WebAssembly GC modules.
 module Crystal::WasmGC
+  # :nodoc:
+  # Identifies a heap type by its zero-based module type index and nullability.
   record HeapRef, index : UInt32, nullable : Bool = true
+  # :nodoc:
+  # Represents a one-byte storage code or an indexed heap reference.
   alias Storage = UInt8 | HeapRef
 end
 
-# Writes length-prefixed WebAssembly sections and vectors.
+# :nodoc:
+# Writes WebAssembly instructions, sections and length-prefixed byte vectors.
 class Crystal::WasmGC::Binary
   @stream = IO::Memory.new
 
-  # Returns the bytes written so far.
+  # Returns a view of the bytes written so far.
   def bytes : Bytes
     @stream.to_slice
   end
@@ -30,12 +37,12 @@ class Crystal::WasmGC::Binary
     @stream.write_byte(value)
   end
 
-  # Writes an instruction opcode.
+  # Writes the single opcode byte.
   def op(opcode : UInt8) : Nil
     byte(opcode)
   end
 
-  # Writes a GC instruction's prefix and unsigned extended opcode.
+  # Writes the GC prefix and a u32 subopcode in unsigned LEB128.
   def gc(opcode : UInt32) : Nil
     byte(0xfb)
     unsigned(opcode)
@@ -60,7 +67,7 @@ class Crystal::WasmGC::Binary
     signed64(value.to_i64)
   end
 
-  # Preserves bit 6 as the sign of the last seven-bit group.
+  # Writes a signed LEB128 integer, preserving the sign in the last group.
   def signed64(value : Int64) : Nil
     while value < -64 || value > 63
       byte((value & 127).to_u8 | 0x80_u8)
@@ -74,14 +81,16 @@ class Crystal::WasmGC::Binary
     value.to_io(@stream, IO::ByteFormat::LittleEndian)
   end
 
-  # Emits a nonnegative i32.const for the size of a Crystal byte slice.
+  # Emits the byte count as an i32 constant. Raises `ArgumentError` if the
+  # count exceeds `Int32::MAX`, the largest Crystal byte slice length.
   def length_constant(length : UInt32) : Nil
     raise ArgumentError.new("WasmGC length exceeds Int32::MAX") if length > Int32::MAX
     op(0x41)
     signed(length.to_i32)
   end
 
-  # Emits a section with its encoded byte size.
+  # Writes the one-byte section ID, the payload size in bytes and the
+  # payload produced by *emit*. Propagates errors from the block.
   def section(id : UInt8, &emit : Binary -> Nil) : Nil
     payload = Binary.new
     emit.call(payload)

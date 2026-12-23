@@ -1,10 +1,14 @@
 # crystal: strict
 
+# :nodoc:
+# Plans WebAssembly GC storage for Crystal types.
 module Crystal::WasmGC
-  # All layouts belong to the same recursion group. Type tests use the
-  # engine's runtime types, so the first Crystal field lives at offset zero.
+  # :nodoc:
+  # Assigns heap layouts in a single recursion group. Uses engine type tests
+  # so the first payload field has index zero.
   class TypePlanner
-    # Raised during layout so the visitor can attach the triggering source token.
+    # :nodoc:
+    # Signals an unsupported numeric width so lowering can report the source token.
     class UnsupportedNumber < Exception
     end
 
@@ -12,13 +16,17 @@ module Crystal::WasmGC
     private EQREF = 0x6d_u8
 
     @type_indices = {} of Type => UInt32
+    # Returns the zero-based heap type index of `Object`.
     getter root_index : UInt32
 
+    # Registers the root object layout in *builder* for *program*.
     def initialize(@program : Program, @builder : ModuleBuilder)
-      @root_index = @builder.add_struct(nil, [] of UInt8)
+      @root_index = @builder.add_struct(nil, [] of Storage)
       @type_indices[@program.object] = @root_index
     end
 
+    # Returns the stack representation or, when *packed*, the field or array
+    # element representation. Raises `UnsupportedNumber` for integers wider than 64 bits.
     def storage(type : Type, packed : Bool = false) : Storage
       concrete = type.remove_alias.remove_typedef
       case concrete
@@ -41,6 +49,9 @@ module Crystal::WasmGC
       end
     end
 
+    # Returns the zero-based heap type index, reserving the layout before
+    # resolving recursive fields. Raises `UnsupportedNumber` for unsupported
+    # field widths and `ArgumentError` for incompatible inherited fields.
     def index(type : Type) : UInt32
       concrete = type.remove_alias.remove_typedef.devirtualize
       if cached = @type_indices[concrete]?
@@ -57,6 +68,8 @@ module Crystal::WasmGC
       @type_indices[concrete] = slot
     end
 
+    # Returns the zero-based field index for *key*, including the inherited
+    # prefix. Raises `CompilerError` for an unknown field.
     def field_index(type : Type, key : String) : UInt32
       concrete = type.remove_alias.remove_typedef.devirtualize
       case concrete
@@ -76,6 +89,7 @@ module Crystal::WasmGC
       raise CompilerError.new("wasm32-gc: unknown field #{key} on #{type}")
     end
 
+    # Returns whether a concrete value needs its own struct when transferred.
     def copy_value?(type : Type) : Bool
       concrete = type.remove_alias.remove_typedef
       concrete.struct? && !concrete.abstract? && !concrete.is_a?(PrimitiveType) && !concrete.proc? && !buffer_element(concrete)
@@ -87,10 +101,11 @@ module Crystal::WasmGC
       type.type_vars["T"].type
     end
 
-    # Selects sign or zero extension for packed struct and array loads.
-    def load_opcode(type : Type, base : UInt8) : UInt32
-      return base.to_u32 unless type.is_a?(IntegerType) && type.bytes < 4
-      base.to_u32 + (type.signed? ? 1_u32 : 2_u32)
+    # Returns the load subopcode for the given storage width and signedness.
+    # Uses base 2 for struct fields and 11 for array elements.
+    def load_opcode(type : Type, base : UInt8) : UInt8
+      return base unless type.is_a?(IntegerType) && type.bytes < 4
+      base + (type.signed? ? 1_u8 : 2_u8)
     end
 
     private def fields(type : Type) : Array(Storage)

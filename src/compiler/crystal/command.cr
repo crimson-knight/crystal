@@ -828,6 +828,10 @@ class Crystal::Command
       memory_budget.apply(compiler)
     end
 
+    if compiler.codegen_target.wasm_gc? && !compiler.emit_targets.none?
+      raise CompilerError.new("wasm32-gc does not support --emit", :USAGE_ERROR)
+    end
+
     apply_straight_through_setting(compiler, codegen: !no_codegen)
 
     # CRYSTAL_NO_CACHE env var (command-line flags take precedence)

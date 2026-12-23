@@ -24,7 +24,7 @@ class Crystal::WasmGC::Lowering
       index = @plan.index(target.owner)
       code.load(receiver).load(arguments.first)
       if operation == "wasm_gc_buffer_get"
-        code.gc(@plan.load_opcode(target.type, 11)).u(index)
+        code.gc(@plan.load_opcode(target.type, 11).to_u32).u(index)
       else
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
@@ -50,8 +50,8 @@ class Crystal::WasmGC::Lowering
     @frame.list_of_yield_sites << site
     @frame.bindings = bindings
     @frame.owner = target.owner
-    target.args.each_with_index { |arg, index| @frame.bindings[arg.name] = arguments[index] }
-    prepare_variables(target.vars, target, inline: true)
+    target.args.each_with_index(0_u32) { |arg, index| @frame.bindings[arg.name] = arguments[index] }
+    prepare_method(target, inline: true)
     enter(2, @plan.storage(node.type), :yield_break)
     @frame.push_target(node, code, node.type)
     @frame.push_target(target, code, node.type)
@@ -79,7 +79,7 @@ class Crystal::WasmGC::Lowering
     block_vars.try &.each_value do |variable|
       bindings.delete(variable.name) if variable.belongs_to?(site.block) && !variable.special_var?
     end
-    node.exps.each_with_index do |expression, index|
+    node.exps.each_with_index(0_u32) do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
         visit_as(expression, type)
@@ -118,6 +118,20 @@ class Crystal::WasmGC::Lowering
       type.arg_types.each { |argument| params << @plan.storage(argument) }
       @builder.add_signature(params, [@plan.storage(type.return_type)] of Storage)
     end
+  end
+
+  # The method still writes to its receiver. All procs created during this
+  # invocation share the struct as it was on entry, including nested fields.
+  private def prepare_method(target : Def, *, inline : Bool = false) : Nil
+    if target.self_closured? && @plan.copy_value?(target.owner)
+      receiver = @frame.slot("self")
+      snapshot = @frame.reserve(@plan.storage(target.owner))
+      code.load(receiver)
+      copy_value(target.owner)
+      code.store(snapshot)
+      @frame.self_copies[receiver] = snapshot
+    end
+    prepare_variables(target.vars, target, inline: inline)
   end
 
   # A Wasm local lasts for the entire function. Reentering an inlined scope
@@ -178,8 +192,8 @@ class Crystal::WasmGC::Lowering
     environment = @builder.add_struct(@plan.root_index, fields, mutable: false)
     callee = Frame.new(outer.owner, definition.args.size.to_u32 + 1_u32)
     callee.push_target(definition, nil, node.return_type)
-    definition.args.each_with_index do |arg, index|
-      slot = index.to_u32 + 1_u32
+    definition.args.each_with_index(0_u32) do |arg, index|
+      slot = index + 1_u32
       callee.bindings[arg.name] = slot
       callee.types[slot] = arg.type
     end
@@ -187,7 +201,7 @@ class Crystal::WasmGC::Lowering
     function_index = @builder.add_function("closure", proc_signature(node.type), callee.list_of_locals, body)
     @builder.declare_function(function_index)
     @frame = callee
-    names.each_with_index do |identifier, position|
+    names.each_with_index(0_u32) do |identifier, position|
       next if callee.bindings[identifier]?
       slot = callee.reserve(fields[position])
       callee.bindings[identifier] = slot
@@ -195,14 +209,17 @@ class Crystal::WasmGC::Lowering
       if cell = outer.captured_slots[outer.slot(identifier)]?
         callee.captured_slots[slot] = cell
       end
-      code.load(0).cast(environment).gc(2).u(environment).u(position.to_u32).store(slot)
+      code.load(0).cast(environment).gc(2).u(environment).u(position).store(slot)
     end
     prepare_variables(definition.vars, definition)
     visit_as(definition.body, node.return_type)
     code.emit_into(body)
     @frame = outer
     code.op(0xd2).u(function_index)
-    names.each { |identifier| code.load(outer.slot(identifier)) }
+    names.each do |identifier|
+      slot = outer.slot(identifier)
+      code.load(outer.self_copies[slot]? || slot)
+    end
     code.gc(0).u(environment)
     construct(node.type)
   end

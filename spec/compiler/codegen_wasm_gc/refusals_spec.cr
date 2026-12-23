@@ -4,11 +4,12 @@ require "./spec_helper"
 private class ManagedCompilationError < Exception
 end
 
-private def compile_refusal(source_text : String) : Nil
+private def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
   with_tempfile("refusal.cr", "refusal.wasm") do |input, output|
     File.write(input, source_text)
     diagnostics = IO::Memory.new
     flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
+    flags << "--emit" << emit if emit
     status = Process.run("bin/crystal", flags, error: diagnostics)
     status.exit_code.should eq(1)
     File.exists?(output).should be_false
@@ -17,6 +18,20 @@ private def compile_refusal(source_text : String) : Nil
 end
 
 describe "wasm32-gc refusals" do
+  describe "--emit" do
+    it "rejects each emit kind before writing a module" do
+      {"llvm-ir", "llvm-bc", "asm", "obj", "asm,obj"}.each do |kind|
+        expect_raises(ManagedCompilationError, /wasm32-gc does not support --emit/) do
+          compile_refusal(%(puts "ok"), emit: kind)
+        end
+      end
+    end
+
+    it_with_wasm_gc "builds a runnable module without --emit", node: true do
+      run_managed_source(%(puts "ok")).should eq("ok\n")
+    end
+  end
+
   describe ".check" do
     it_with_wasm_gc "preserves source text that names unsupported constructs", node: true do
       line = "pointerof Pointer(String) Fiber.yield spawn LibC.puts"

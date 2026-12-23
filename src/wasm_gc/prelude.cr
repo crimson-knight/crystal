@@ -37,6 +37,7 @@ end
 
 # Holds a managed error message across throw, rescue and ensure.
 class ::Exception
+  # Stores the text that `#message` returns for this exception.
   def initialize(@message : String)
   end
 

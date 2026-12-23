@@ -6,6 +6,7 @@ class ::Hash(K, V)
   @list_of_keys : Array(K)
   @list_of_values : Array(V)
 
+  # Creates an empty map with separate storage for keys and values.
   def initialize
     @list_of_keys = Array(K).new
     @list_of_values = Array(V).new

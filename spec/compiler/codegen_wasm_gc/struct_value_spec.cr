@@ -15,8 +15,298 @@ private def mutable_inner : String
     CRYSTAL
 end
 
+private def abstract_shapes : String
+  <<-'CRYSTAL'
+    abstract struct Shape
+      abstract def x : Int32
+      abstract def x=(value : Int32) : Int32
+    end
+    struct Square < Shape
+      def initialize(@x : Int32)
+      end
+      def x : Int32
+        @x
+      end
+      def x=(value : Int32) : Int32
+        @x = value
+      end
+    end
+    struct Circle < Shape
+      def initialize(@radius : Int32)
+      end
+      def x : Int32
+        @radius * 10
+      end
+      def x=(value : Int32) : Int32
+        @radius = value
+      end
+    end
+    def pick(square : Bool) : Shape
+      square ? Square.new(1) : Circle.new(2)
+    end
+    CRYSTAL
+end
+
 describe "wasm32-gc struct values" do
   before_each { require_wasm_gc_tools }
+
+  it "copies each concrete layout on assignment through an abstract struct" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      def change(original : Shape)
+        copy = original
+        copy.x = 7
+        puts original.x
+        puts copy.x
+      end
+      change(pick(true))
+      change(pick(false))
+      CRYSTAL
+    expected = "1\n7\n20\n70\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "detaches abstract array elements on insertion and retrieval" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      list = Array(Shape).new
+      original = pick(true)
+      list << original
+      list << pick(false)
+      original.x = 9
+      list[1].x = 6
+      puts list[0].x
+      puts list[1].x
+      CRYSTAL
+    run_managed_source(source).should eq("1\n20\n")
+  end
+
+  it "copies an abstract field when copying its enclosing struct" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      struct Drawing
+        def initialize(@shape : Shape)
+        end
+        def change
+          @shape.x = 8
+        end
+        def x
+          @shape.x
+        end
+      end
+      original = Drawing.new(pick(false))
+      copy = original
+      copy.change
+      puts original.x
+      puts copy.x
+      CRYSTAL
+    run_managed_source(source).should eq("20\n80\n")
+  end
+
+  it "yields a separate abstract struct" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      def draw(shape : Shape, &)
+        yield shape
+        puts shape.x
+      end
+      draw(pick(true)) { |shape| shape.x = 4; puts shape.x }
+      CRYSTAL
+    run_managed_source(source).should eq("4\n1\n")
+  end
+
+  it "copies a nilable abstract struct and preserves nil" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      def maybe_shape(present : Bool) : Shape?
+        pick(false) if present
+      end
+      def draw(present : Bool)
+        original = maybe_shape(present)
+        copy = original
+        if copy
+          copy.x = 7
+          puts copy.x
+        else
+          puts "nil"
+        end
+        puts original.x if original
+      end
+      draw(true)
+      draw(false)
+      CRYSTAL
+    run_managed_source(source).should eq("70\n20\nnil\n")
+  end
+
+  it "copies a module's struct implementation and shares its class implementation" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      module Mutable
+        def change
+          @x = 7
+        end
+      end
+      struct Inner
+        include Mutable
+      end
+      class Box
+        include Mutable
+        def initialize(@x : Int32)
+        end
+        def x
+          @x
+        end
+      end
+      struct Holder
+        def initialize(@item : Mutable)
+        end
+        def change
+          @item.change
+        end
+        def x
+          @item.x
+        end
+      end
+      def change(original : Holder)
+        copy = original
+        copy.change
+        puts original.x
+        puts copy.x
+      end
+      change(Holder.new(Inner.new(1)))
+      change(Holder.new(Box.new(2)))
+      CRYSTAL
+    run_managed_source(source).should eq("1\n7\n7\n7\n")
+  end
+
+  it "captures self on method entry before the method writes a field" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Inner
+        def reader
+          @x = 3
+          read = ->{ @x }
+          @x = 5
+          read
+        end
+      end
+      value = Inner.new(1)
+      read = value.reader
+      puts read.call
+      puts value.x
+      CRYSTAL
+    run_managed_source(source).should eq("1\n5\n")
+  end
+
+  it "keeps a nested struct independent of later receiver writes" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Wrap
+        def initialize(@inner : Inner)
+        end
+        def reader
+          ->{ @inner.x }
+        end
+        def change
+          @inner.x = 5
+        end
+      end
+      value = Wrap.new(Inner.new(1))
+      read = value.reader
+      value.change
+      puts read.call
+      puts value.reader.call
+      CRYSTAL
+    expected = "1\n5\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "shares a mutable self between sibling procs from only one call" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Inner
+        def counters
+          list = Array(Proc(Int32)).new
+          list << ->{ @x += 1 }
+          list << ->{ @x }
+          list
+        end
+      end
+      value = Inner.new(1)
+      first = value.counters
+      second = value.counters
+      puts first[0].call
+      puts first[0].call
+      puts first[1].call
+      puts second[1].call
+      puts value.x
+      CRYSTAL
+    run_managed_source(source).should eq("2\n3\n3\n1\n1\n")
+  end
+
+  it "shares captured self with a nested proc" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Inner
+        def factory
+          ->{ ->{ @x += 1 } }
+        end
+      end
+      value = Inner.new(1)
+      factory = value.factory
+      first = factory.call
+      second = factory.call
+      puts first.call
+      puts second.call
+      puts value.x
+      CRYSTAL
+    run_managed_source(source).should eq("2\n3\n1\n")
+  end
+
+  it "captures a fresh self on every entry to an inlined method" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Inner
+        def each_counter(&)
+          @x += 10
+          yield ->{ @x += 1 }
+        end
+      end
+      value = Inner.new(1)
+      list = Array(Proc(Int32)).new
+      while list.size < 2_u32
+        value.each_counter { |counter| list << counter }
+      end
+      puts list[0].call
+      puts list[1].call
+      puts list[0].call
+      puts value.x
+      CRYSTAL
+    run_managed_source(source).should eq("2\n12\n3\n21\n")
+  end
+
+  it "keeps the class receiver shared with its proc" do
+    source = <<-'CRYSTAL'
+      class Counter
+        def initialize(@count : Int32)
+        end
+        def advance
+          @count += 1
+        end
+        def counter
+          ->{ @count += 1 }
+        end
+      end
+      value = Counter.new(1)
+      counter = value.counter
+      puts value.advance
+      puts counter.call
+      puts value.advance
+      CRYSTAL
+    run_managed_source(source).should eq("2\n3\n4\n")
+  end
 
   it "copies the struct inside another struct" do
     source = <<-CRYSTAL

@@ -1,8 +1,11 @@
 # crystal: strict
 
+# :nodoc:
+# Translates typed Crystal expressions to WebAssembly GC.
 module Crystal::WasmGC
-  # Expressions leave their semantic representation on the operand stack.
-  # Coerce only where a value crosses into a different static type.
+  # :nodoc:
+  # Lowers each expression to its semantic stack representation and
+  # converts values where they cross a static type boundary.
   class Lowering
     private EQ       = 0x6d_u8
     private I32      = 0x7f_u8
@@ -21,26 +24,29 @@ module Crystal::WasmGC
     @exit : UInt32
     @exception_tag : UInt32
 
+    # Registers the host imports, byte array and exception tag for *program*.
     def initialize(@program : Program)
       @builder.add_array(0x78_u8)
       @plan = TypePlanner.new(@program, @builder)
       @frame = Frame.new(@program, 0_u32)
-      write_type = @builder.add_signature([I32, BYTE_REF, I32, I32], [] of UInt8)
-      exit_type = @builder.add_signature([I32], [] of UInt8)
+      write_type = @builder.add_signature([I32, BYTE_REF, I32, I32] of Storage, [] of Storage)
+      exit_type = @builder.add_signature([I32] of Storage, [] of Storage)
       @write = @builder.add_import("crystal_host", "write", write_type)
       @exit = @builder.add_import("crystal_host", "exit", exit_type)
-      @exception_tag = @builder.add_tag(@builder.add_signature([EQ], [] of UInt8))
+      @exception_tag = @builder.add_tag(@builder.add_signature([EQ] of Storage, [] of Storage))
     end
 
-    # Exports the host ABI and compiles all reachable method specializations.
+    # Returns the encoded module bytes for *node* and its reachable methods.
+    # Raises `TypeException` for unsupported source constructs or `CompilerError`
+    # for missing bindings or invalid layouts.
     def lower(node : ASTNode) : Bytes
-      getter_type = @builder.add_signature([BYTE_REF, I32], [I32])
+      getter_type = @builder.add_signature([BYTE_REF, I32] of Storage, [I32] of Storage)
       getter_body = Binary.new
       Instructions.new.load(0).load(1).gc(13).u(BYTES).emit_into(getter_body)
-      getter = @builder.add_function("bytes_get", getter_type, [] of UInt8, getter_body)
+      getter = @builder.add_function("bytes_get", getter_type, [] of Storage, getter_body)
       @builder.add_export("bytes_get", getter)
       entry = Binary.new
-      signature = @builder.add_signature([] of UInt8, [] of UInt8)
+      signature = @builder.add_signature([] of Storage, [] of Storage)
       start = @builder.add_function("_start", signature, @frame.list_of_locals, entry)
       @builder.add_export("_start", start)
       begin_catch
@@ -56,7 +62,7 @@ module Crystal::WasmGC
       unless @literals.empty?
         initializer = Binary.new
         @initialize_literals.emit_into(initializer)
-        @builder.start = @builder.add_function("initialize_literals", signature, [] of UInt8, initializer)
+        @builder.start = @builder.add_function("initialize_literals", signature, [] of Storage, initializer)
       end
       @builder.encode
     end
@@ -79,9 +85,9 @@ module Crystal::WasmGC
       case node
       when Expressions
         code.null
-        node.expressions.each_with_index do |expression, index|
+        node.expressions.each_with_index(0_u32) do |expression, index|
           code.op(0x1a)
-          visit(expression, as_value && index == node.expressions.size - 1)
+          visit(expression, as_value && index + 1_u32 == node.expressions.size)
         end
       when FileNode
         visit(node.node, as_value)
@@ -375,8 +381,8 @@ module Crystal::WasmGC
     private def field(type : Type, identifier : String) : Nil
       index = @plan.index(type)
       payload = type.is_a?(PrimitiveType) ? type : type.lookup_instance_var?(identifier).try(&.type?)
-      opcode = payload ? @plan.load_opcode(payload, 2) : 2_u32
-      code.gc(opcode).u(index).u(@plan.field_index(type, identifier))
+      opcode = payload ? @plan.load_opcode(payload, 2) : 2_u8
+      code.gc(opcode.to_u32).u(index).u(@plan.field_index(type, identifier))
     end
 
     private def assign(target : ASTNode, expression : ASTNode, result : Type, as_value : Bool) : Nil
@@ -416,14 +422,15 @@ module Crystal::WasmGC
       copy_value(result) if as_value
     end
 
-    # Only the active variant owns fields. Keep references, boxed scalars
-    # and nil intact, including inside another struct. The semantic pass
-    # refuses recursive structs, so the nesting is finite.
+    # Test concrete layouts while keeping the original storage type for the
+    # join. References, boxed scalars and nil pass through unchanged.
     private def copy_value(type : Type) : Nil
       type = type.remove_alias.remove_typedef
-      if type.is_a?(UnionType)
+      if type.is_a?(UnionType) || (type.is_a?(VirtualType) && type.struct?) || type.module?
+        resolved = type.module? ? type.remove_indirection : type
+        members = resolved.is_a?(MultiType) ? resolved.concrete_types : [resolved]
         source = nil
-        type.union_types.each do |member|
+        members.each do |member|
           next unless @plan.copy_value?(member)
           unless source
             source = @frame.reserve(@plan.storage(type))
@@ -497,14 +504,14 @@ module Crystal::WasmGC
 
     private def dispatch(node : Call, targets : Array(Def), position : UInt32, receiver : UInt32, arguments : Array(UInt32), as_value : Bool) : Nil
       target = targets[position]
-      if position + 1 < targets.size
+      if position + 1_u32 < targets.size
         # The semantic pass orders the applicable definitions by specificity.
         tested = false
         if target.owner != @frame.types[receiver] && !target.owner.is_a?(Program) && !target.owner.metaclass?
           test_type(node, receiver, target.owner)
           tested = true
         end
-        arguments.each_with_index do |slot, index|
+        arguments.each_with_index(0_u32) do |slot, index|
           expected = target.args[index].type
           actual = @frame.types[slot]
           next if actual == expected || actual.implements?(expected)
@@ -535,7 +542,7 @@ module Crystal::WasmGC
         @frame.types[receiver] = target.owner
         code.store(receiver)
       end
-      arguments = arguments.map_with_index do |slot, index|
+      arguments = arguments.map_with_index(0_u32) do |slot, index|
         type = target.args[index].type
         next slot if type == @frame.types[slot]
         code.load(slot)
@@ -622,14 +629,14 @@ module Crystal::WasmGC
       assignments = definition.body
       writes = assignments.is_a?(Expressions) ? assignments.expressions : [assignments]
       return false unless writes.size == fields.size && writes.size == arguments.size
-      writes.each_with_index do |write, index|
+      writes.each_with_index(0_u32) do |write, index|
         return false unless write.is_a?(Assign)
         field = write.target
         value = write.value
         return false unless field.is_a?(InstanceVar) && value.is_a?(Var)
         return false unless @plan.field_index(target.type, field.name) == index && value.name == definition.args[index].name
       end
-      fields.values.each_with_index do |variable, index|
+      fields.values.each_with_index(0_u32) do |variable, index|
         slot = arguments[index]
         code.load(slot)
         coerce(@frame.types[slot], variable.type)
@@ -649,8 +656,8 @@ module Crystal::WasmGC
       frame.push_target(target, nil, target.type)
       frame.bindings["self"] = 0_u32
       frame.types[0_u32] = target.owner
-      target.args.each_with_index do |arg, position|
-        slot = position.to_u32 + 1_u32
+      target.args.each_with_index(0_u32) do |arg, position|
+        slot = position + 1_u32
         frame.bindings[arg.name] = slot
         frame.types[slot] = arg.type
       end
@@ -659,7 +666,7 @@ module Crystal::WasmGC
       @functions[target.object_id] = index
       caller = @frame
       @frame = frame
-      prepare_variables(target.vars, target)
+      prepare_method(target)
       # A generated new ends with its private allocation temporary.
       visit_as(target.body, target.type, as_value: !target.new?)
       code.emit_into(body)
@@ -743,8 +750,8 @@ module Crystal::WasmGC
         enter(4)
         code.load(exception).op(8).u(@exception_tag)
         leave
-        cleanup.list_of_exits.each_with_index do |pending, index|
-          code.load(reason).i(index + 1).op(0x46)
+        cleanup.list_of_exits.each_with_index(1_u32) do |pending, index|
+          code.load(reason).i(index.to_i32).op(0x46)
           enter(4)
           resume_exit(pending)
           leave

@@ -1,23 +1,29 @@
 # crystal: strict
 
+# :nodoc:
+# Checks normalized source for operations the managed target cannot lower.
 module Crystal::WasmGC
-  # Reports unsupported constructs at the source token while the normalized
-  # tree still contains the original syntax. Collect declarations first so a
-  # forward reference to a user library or class gets the same diagnostic.
+  # Reports unsupported operations at the original source token before
+  # semantic analysis expands the prelude.
   class Refusals < Visitor
+    # :nodoc:
+    # Collects declaration paths before checking uses, including forward references.
     class Declarations < Visitor
-      getter list_of_libraries = [] of Array(String)
-      getter list_of_classes = [] of Array(String)
+      # Returns the set of library paths, each split into namespace components.
+      getter set_of_libraries = Set(Array(String)).new
+      # Returns the set of class paths, each split into namespace components.
+      getter set_of_classes = Set(Array(String)).new
+      # Returns alias targets keyed by their namespace components.
       getter aliases = {} of Array(String) => ASTNode
 
-      # Records declaration paths independently of source order.
+      # Records declaration paths and returns whether to visit the children.
       def visit(node : ASTNode) : Bool
         case node
         when LibDef
-          @list_of_libraries << node.name.names
+          @set_of_libraries << node.name.names
           return false
         when ClassDef
-          @list_of_classes << node.name.names unless node.struct?
+          @set_of_classes << node.name.names unless node.struct?
         when Alias
           @aliases[node.name.names] = node.value
         when Def, Macro
@@ -27,7 +33,8 @@ module Crystal::WasmGC
       end
     end
 
-    # Checks a single normalized compilation unit before prelude expansion.
+    # Checks a normalized compilation unit. Raises `TypeException` at the
+    # first unsupported operation.
     def self.check(node : ASTNode) : Nil
       declarations = Declarations.new
       node.accept(declarations)
@@ -37,7 +44,8 @@ module Crystal::WasmGC
     private def initialize(@declarations : Declarations)
     end
 
-    # Preserves ordinary calls and declarations for semantic analysis.
+    # Returns whether to visit the children of *node*. Raises `TypeException`
+    # at unsupported calls, pointer types and address expressions.
     def visit(node : ASTNode) : Bool
       case node
       when PointerOf
@@ -56,8 +64,8 @@ module Crystal::WasmGC
           if receiver.single?("Fiber")
             node.raise "wasm32-gc does not support fibers (Fiber.#{node.name})"
           end
-          if @declarations.list_of_libraries.includes?(receiver.names) ||
-             (receiver.single?("LibC") && !@declarations.list_of_classes.includes?(receiver.names))
+          if @declarations.set_of_libraries.includes?(receiver.names) ||
+             (receiver.single?("LibC") && !@declarations.set_of_classes.includes?(receiver.names))
             node.raise "wasm32-gc does not support lib calls (#{receiver}.#{node.name})"
           end
         elsif !receiver && node.name == "spawn"
@@ -77,7 +85,7 @@ module Crystal::WasmGC
         if remaining > 0 && (target = @declarations.aliases[element.names]?)
           return managed?(target, remaining - 1_u32)
         end
-        return true if @declarations.list_of_classes.includes?(element.names)
+        return true if @declarations.set_of_classes.includes?(element.names)
         return false unless element.names.size == 1
         case element.names.first
         when "Object", "Reference", "String", "Array", "Hash", "Buffer", "Proc",

@@ -236,18 +236,20 @@ class Crystal::WasmGC::Lowering
 
   private def print_char(argument : UInt32) : Nil
     code.op(0x1a)
-    {0x80, 0x800, 0x10000, 0x110000}.each_with_index do |limit, extra|
-      code.load(argument).i(limit).op(0x49)
+    {0x80_u32, 0x800_u32, 0x10000_u32, 0x110000_u32}.each_with_index(0_u8) do |limit, extra|
+      code.load(argument).i(limit.to_i32).op(0x49)
       enter(4)
-      code.i(1).load(argument).i(extra * 6).op(0x76).i({0, 0xc0, 0xe0, 0xf0}[extra]).op(0x72)
+      prefix = {0_u8, 0xc0_u8, 0xe0_u8, 0xf0_u8}[extra]
+      code.i(1).load(argument).i((extra * 6_u8).to_i32).op(0x76).i(prefix.to_i32).op(0x72)
       output_byte
       extra.times do |index|
-        code.i(1).load(argument).i((extra - index - 1) * 6).op(0x76).i(63).op(0x71).i(128).op(0x72)
+        shift = (extra - index - 1_u8) * 6_u8
+        code.i(1).load(argument).i(shift.to_i32).op(0x76).i(63).op(0x71).i(128).op(0x72)
         output_byte
       end
       code.op(5)
     end
-    4.times { leave }
+    4_u8.times { leave }
   end
 
   private def output_byte : Nil
@@ -260,7 +262,7 @@ class Crystal::WasmGC::Lowering
     value = @frame.reserve(storage)
     bytes = @frame.reserve(HeapRef.new(BYTES))
     offset = @frame.reserve(I32)
-    length = wide ? 20 : 10
+    length = wide ? 20_u8 : 10_u8
     code.store(value)
     if signed
       wide ? code.load(value).wide(0).op(0x53) : code.load(value).i(0).op(0x48)
@@ -270,7 +272,7 @@ class Crystal::WasmGC::Lowering
       code.store(value)
       leave
     end
-    code.i(length).op(0x22).u(offset).gc(7).u(BYTES).store(bytes)
+    code.i(length.to_i32).op(0x22).u(offset).gc(7).u(BYTES).store(bytes)
     enter(3)
     code.load(bytes).load(offset).i(1).op(0x6b).op(0x22).u(offset)
     wide ? code.load(value).wide(10).op(0x82).op(0xa7) : code.load(value).i(10).op(0x70)
@@ -280,6 +282,6 @@ class Crystal::WasmGC::Lowering
     code.op(0x50).op(0x45) if wide
     code.op(0x0d).u(0)
     leave
-    code.i(1).load(bytes).op(0xd4).load(offset).i(length).load(offset).op(0x6b).op(0x10).u(@write)
+    code.i(1).load(bytes).op(0xd4).load(offset).i(length.to_i32).load(offset).op(0x6b).op(0x10).u(@write)
   end
 end

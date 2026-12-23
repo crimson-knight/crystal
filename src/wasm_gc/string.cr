@@ -43,6 +43,7 @@ class ::String
     @buffer : Buffer(UInt8)
     @size : UInt32
 
+    # Creates an empty builder with *capacity* bytes of initial storage.
     def initialize(capacity : UInt32 = 64_u32)
       @buffer = Buffer(UInt8).new(capacity)
       @size = 0_u32

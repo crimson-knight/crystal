@@ -1,11 +1,14 @@
 # crystal: strict
 require "./binary"
 
-# Assigns module indices in declaration order. Keeps each function open until
-# encoding so a recursive call can reference a function still being lowered.
+# :nodoc:
+# Assigns zero-based indices in declaration order and keeps function bodies
+# open until encoding so recursive calls can use their own indices.
 class Crystal::WasmGC::ModuleBuilder
-  private alias Vector = Array(UInt8) | Array(Storage)
+  private alias Vector = Array(Storage)
   private alias PendingFunction = Tuple(UInt32, Vector, Binary)
+  # :nodoc:
+  # Stores a parent type index, field storage types and one mutability flag per field.
   record Layout, parent : UInt32?, fields : Array(Storage), mutable : Array(Bool)
 
   @list_of_types = [] of Binary
@@ -16,14 +19,15 @@ class Crystal::WasmGC::ModuleBuilder
   @list_of_tags = [] of Binary
   @list_of_globals = [] of Binary
   @exports = {} of String => UInt32
-  @list_of_declarations = [] of UInt32
+  @set_of_declarations = Set(UInt32).new
   @list_of_segments = [] of Binary
   @list_of_names = [] of String
   @has_byte_array = false
   @start : UInt32?
 
-  # Declares a GC array with mutable elements. Index zero is reserved for
-  # the host byte array whenever a function uses the host reference type.
+  # Returns the type index of a mutable array of *element*. Reserves type
+  # zero for the host byte array when used. Raises `ArgumentError` for an
+  # invalid storage code or an unavailable host byte reference.
   def add_array(element : Storage) : UInt32
     entry = Binary.new
     entry.byte(0x5e)
@@ -32,28 +36,31 @@ class Crystal::WasmGC::ModuleBuilder
     register(entry)
   end
 
-  # Reserves a recursion-group member before resolving its field types.
+  # Reserves a recursion-group member and returns its type index.
   def reserve_type : UInt32
     register(Binary.new)
   end
 
-  # Declares an extensible struct, including a possibly empty parent prefix.
+  # Returns the type index of a struct in the reserved *slot* or a new one.
+  # Snapshots *fields*, including the parent prefix. Raises `ArgumentError`
+  # for an unknown parent or an incompatible prefix.
   def add_struct(parent : UInt32?, fields : Vector, mutable : Bool = true, slot : UInt32? = nil) : UInt32
     if parent
       prefix = @layouts[parent]? || raise ArgumentError.new("Unknown WasmGC parent")
-      prefix.fields.each_with_index do |field_type, index|
+      prefix.fields.each_with_index(0_u32) do |field_type, index|
         unless fields[index]? == field_type
           raise ArgumentError.new("WasmGC subtype changes inherited field #{index}")
         end
       end
     end
     index = slot || reserve_type
-    @layouts[index] = Layout.new(parent, Array(Storage).new(fields.size) { |i| fields[i] }, Array(Bool).new(fields.size, mutable))
+    @layouts[index] = Layout.new(parent, fields.dup, Array(Bool).new(fields.size, mutable))
     index
   end
 
-  # Inherited fields share their declaring type's mutability. Delay encoding
-  # until all reachable stores, including those in subclasses, are known.
+  # Marks the zero-based field *position* of type *index* mutable in its
+  # declaring layout. Raises `KeyError` for an unknown layout or
+  # `IndexError` for a missing field.
   def mark_mutable(index : UInt32, position : UInt32) : Nil
     declaring_layout(index, position).mutable[position] = true
   end
@@ -76,12 +83,14 @@ class Crystal::WasmGC::ModuleBuilder
     end
     entry.byte(0x5f)
     entry.unsigned(layout.fields.size.to_u32)
-    layout.fields.each_with_index do |storage, position|
-      field(entry, storage, declaring_layout(index, position.to_u32).mutable[position])
+    layout.fields.each_with_index(0_u32) do |storage, position|
+      field(entry, storage, declaring_layout(index, position).mutable[position])
     end
   end
 
-  # Declares a function type. The special 0x64 entry expands to (ref 0).
+  # Returns the type index for the parameter and result lists. Raises
+  # `ArgumentError` for invalid value types or a host reference (0x64)
+  # without a byte array at type index zero.
   def add_signature(params : Vector, results : Vector) : UInt32
     entry = Binary.new
     entry.byte(0x60)
@@ -92,7 +101,8 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Reserves an imported function before assigning any local function indices.
+  # Returns the function index of an import with the given signature index.
+  # Raises `ArgumentError` for an unknown signature or a late import.
   def add_import(module_name : String, field_name : String, signature : UInt32) : UInt32
     unless @list_of_functions.empty?
       raise ArgumentError.new("WasmGC imports must precede functions")
@@ -109,8 +119,8 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Reserves an index and retains the supplied locals and body until encode.
-  # The writer adds the local declarations and final function end.
+  # Returns the new function index and retains *locals* and *body* until
+  # encoding. Raises `ArgumentError` for an unknown signature index.
   def add_function(function_name : String, signature : UInt32, locals : Vector, body : Binary) : UInt32
     check_signature(signature)
     index = @list_of_names.size.to_u32
@@ -119,14 +129,16 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Exposes a previously registered function by its UTF-8 export name.
+  # Exports the function at *index* under a UTF-8 name. Raises
+  # `ArgumentError` for an unknown function or a duplicate export name.
   def add_export(export_name : String, index : UInt32) : Nil
     check_function(index)
     raise ArgumentError.new("Duplicate WasmGC export #{export_name}") if @exports.has_key?(export_name)
     @exports[export_name] = index
   end
 
-  # Declares a tag whose function signature describes its payload.
+  # Returns the tag index for a payload signature. Raises `ArgumentError`
+  # if the signature index is unknown or the signature has results.
   def add_tag(signature : UInt32) : UInt32
     check_signature(signature)
     raise ArgumentError.new("WasmGC tag must have no results") unless @void_signatures[signature]
@@ -138,13 +150,15 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Registers the literal initializer, executed once per instance.
+  # Registers the function at *index* to run once per instance. Raises
+  # `ArgumentError` for an unknown function index.
   def start=(index : UInt32) : Nil
     check_function(index)
     @start = index
   end
 
-  # Adds a global initialized by a constant expression, excluding its final end.
+  # Returns the global index for a constant initializer without its final end.
+  # Raises `ArgumentError` for an empty initializer or an invalid value type.
   def add_global(value_type : Storage, initializer : Binary, mutable : Bool = true) : UInt32
     raise ArgumentError.new("Missing WasmGC global initializer") if initializer.bytes.empty?
     entry = Binary.new
@@ -157,13 +171,14 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Makes a function addressable with ref.func using a declarative segment.
+  # Makes a function index available to `ref.func` in first-declaration
+  # order. Raises `ArgumentError` for an unknown function index.
   def declare_function(index : UInt32) : Nil
     check_function(index)
-    @list_of_declarations << index unless @list_of_declarations.includes?(index)
+    @set_of_declarations << index
   end
 
-  # Snapshots a passive data segment for array.new_data.
+  # Copies *payload* into a passive segment and returns its data segment index.
   def add_data(payload : Bytes) : UInt32
     entry = Binary.new
     entry.byte(1)
@@ -173,8 +188,8 @@ class Crystal::WasmGC::ModuleBuilder
     index
   end
 
-  # Writes sections in WebAssembly order. Tag and data count precede the
-  # sections that consume them, despite their larger numeric section IDs.
+  # Returns the module bytes in WebAssembly section order. Raises
+  # `ArgumentError` for an invalid field or local storage type.
   def encode : Bytes
     output = Binary.new
     output.raw(Bytes[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
@@ -183,9 +198,9 @@ class Crystal::WasmGC::ModuleBuilder
         group.byte(1)
         group.byte(0x4e)
         group.unsigned(@list_of_types.size.to_u32)
-        @list_of_types.each_with_index do |entry, index|
-          if layout = @layouts[index.to_u32]?
-            emit_struct(group, index.to_u32, layout)
+        @list_of_types.each_with_index(0_u32) do |entry, index|
+          if layout = @layouts[index]?
+            emit_struct(group, index, layout)
           else
             group.raw(entry.bytes)
           end
@@ -214,11 +229,11 @@ class Crystal::WasmGC::ModuleBuilder
     if start = @start
       output.section(8) { |section| section.unsigned(start) }
     end
-    unless @list_of_declarations.empty?
+    unless @set_of_declarations.empty?
       output.section(9) do |elements|
         elements.raw(Bytes[1, 3, 0]) # one declarative segment of function indices
-        elements.unsigned(@list_of_declarations.size.to_u32)
-        @list_of_declarations.each { |index| elements.unsigned(index) }
+        elements.unsigned(@set_of_declarations.size.to_u32)
+        @set_of_declarations.each { |index| elements.unsigned(index) }
       end
     end
     unless @list_of_segments.empty?
@@ -246,8 +261,8 @@ class Crystal::WasmGC::ModuleBuilder
         custom.vector("name".to_slice)
         custom.section(1) do |names|
           names.unsigned(@list_of_names.size.to_u32)
-          @list_of_names.each_with_index do |function_name, index|
-            names.unsigned(index.to_u32)
+          @list_of_names.each_with_index(0_u32) do |function_name, index|
+            names.unsigned(index)
             names.vector(function_name.to_slice)
           end
         end

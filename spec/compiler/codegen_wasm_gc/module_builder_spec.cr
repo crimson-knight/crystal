@@ -2,12 +2,14 @@ require "./spec_helper"
 require "../../../src/compiler/crystal/codegen_wasm_gc/module_builder"
 require "../../../src/compiler/crystal/codegen_wasm_gc/wat_printer"
 
+private alias Storage = Crystal::WasmGC::Storage
+
 private def empty_wasm_signature(builder : Crystal::WasmGC::ModuleBuilder) : UInt32
-  builder.add_signature([] of UInt8, [] of UInt8)
+  builder.add_signature([] of Storage, [] of Storage)
 end
 
 private def empty_wasm_function(builder : Crystal::WasmGC::ModuleBuilder) : UInt32
-  builder.add_function("empty", empty_wasm_signature(builder), [] of UInt8, Crystal::WasmGC::Binary.new)
+  builder.add_function("empty", empty_wasm_signature(builder), [] of Storage, Crystal::WasmGC::Binary.new)
 end
 
 private def check_missing_wasm_data : Nil
@@ -50,12 +52,12 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#add_struct" do
     it_with_wasm_gc "places the parent first and appends fields", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      parent = builder.add_struct(nil, [0x7f_u8])
-      child = builder.add_struct(parent, [0x7f_u8, 0x6d_u8])
+      parent = builder.add_struct(nil, [0x7f_u8] of Storage)
+      child = builder.add_struct(parent, [0x7f_u8, 0x6d_u8] of Storage)
       child.should eq(1_u32)
       # Allocate a child and read its first field through the parent. This also
       # keeps both types reachable when Binaryen prints the module.
-      signature = builder.add_signature([] of UInt8, [0x7f_u8])
+      signature = builder.add_signature([] of Storage, [0x7f_u8] of Storage)
       body = Crystal::WasmGC::Binary.new
       body.raw(Bytes[0x41, 1, 0xd0, 0x6d])
       body.gc(0)
@@ -63,7 +65,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       body.gc(2)
       body.unsigned(parent)
       body.unsigned(0)
-      index = builder.add_function("read", signature, [] of UInt8, body)
+      index = builder.add_function("read", signature, [] of Storage, body)
       builder.add_export("read", index)
       wat = Crystal::WasmGC::WatPrinter.print(builder.encode)
       wat.should contain("(struct")
@@ -76,25 +78,25 @@ describe Crystal::WasmGC::ModuleBuilder do
     context "at the boundary" do
       it "accepts a fieldless root without an artificial type id" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        builder.add_struct(nil, [] of UInt8).should eq(0_u32)
+        builder.add_struct(nil, [] of Storage).should eq(0_u32)
       end
 
       it "accepts an exact parent prefix and snapshots the definition" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        fields = [0x7f_u8]
+        fields = [0x7f_u8] of Storage
         parent = builder.add_struct(nil, fields)
         fields << 0x6d_u8
-        builder.add_struct(parent, [0x7f_u8]).should eq(1_u32)
+        builder.add_struct(parent, [0x7f_u8] of Storage).should eq(1_u32)
       end
     end
 
     context "just past the boundary" do
       it "rejects a missing parent and changed inherited field" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        expect_raises(ArgumentError, /Unknown WasmGC parent/) { builder.add_struct(0_u32, [0x7f_u8]) }
-        parent = builder.add_struct(nil, [0x7f_u8, 0x6d_u8])
-        expect_raises(ArgumentError, /inherited field 1/) { builder.add_struct(parent, [0x7f_u8, 0x7e_u8]) }
-        builder.add_struct(parent, [0x7f_u8, 0x6d_u8]).should eq(1_u32)
+        expect_raises(ArgumentError, /Unknown WasmGC parent/) { builder.add_struct(0_u32, [0x7f_u8] of Storage) }
+        parent = builder.add_struct(nil, [0x7f_u8, 0x6d_u8] of Storage)
+        expect_raises(ArgumentError, /inherited field 1/) { builder.add_struct(parent, [0x7f_u8, 0x7e_u8] of Storage) }
+        builder.add_struct(parent, [0x7f_u8, 0x6d_u8] of Storage).should eq(1_u32)
       end
     end
   end
@@ -103,7 +105,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     it "uses one type index space for functions and data types" do
       builder = Crystal::WasmGC::ModuleBuilder.new
       builder.add_array(0x78_u8)
-      builder.add_signature([0x64_u8, 0x7f_u8], [0x7f_u8]).should eq(1_u32)
+      builder.add_signature([0x64_u8, 0x7f_u8] of Storage, [0x7f_u8] of Storage).should eq(1_u32)
     end
 
     context "at the boundary" do
@@ -116,10 +118,10 @@ describe Crystal::WasmGC::ModuleBuilder do
       it "refuses a host reference until type zero is the packed byte array" do
         builder = Crystal::WasmGC::ModuleBuilder.new
         expect_raises(ArgumentError, /byte array at index zero/) do
-          builder.add_signature([0x64_u8], [] of UInt8)
+          builder.add_signature([0x64_u8] of Storage, [] of Storage)
         end
         builder.add_array(0x78_u8).should eq(0_u32)
-        builder.add_signature([0x64_u8], [] of UInt8).should eq(1_u32)
+        builder.add_signature([0x64_u8] of Storage, [] of Storage).should eq(1_u32)
       end
     end
   end
@@ -153,7 +155,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     it_with_wasm_gc "retains the body and locals across recursive index assignment", node: false do
       builder = Crystal::WasmGC::ModuleBuilder.new
       body = Crystal::WasmGC::Binary.new
-      locals = [] of UInt8
+      locals = [] of Storage
       index = builder.add_function("recursive", empty_wasm_signature(builder), locals, body)
       before = builder.encode
       locals << 0x7f_u8
@@ -176,7 +178,7 @@ describe Crystal::WasmGC::ModuleBuilder do
         builder = Crystal::WasmGC::ModuleBuilder.new
         signature = builder.add_array(0x78_u8)
         expect_raises(ArgumentError, /Unknown WasmGC signature 0/) do
-          builder.add_function("bad", signature, [] of UInt8, Crystal::WasmGC::Binary.new)
+          builder.add_function("bad", signature, [] of Storage, Crystal::WasmGC::Binary.new)
         end
         empty_wasm_function(builder).should eq(0_u32)
       end
@@ -215,7 +217,7 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#add_tag" do
     it "accepts a managed payload" do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      builder.add_tag(builder.add_signature([0x6d_u8], [] of UInt8)).should eq(0_u32)
+      builder.add_tag(builder.add_signature([0x6d_u8] of Storage, [] of Storage)).should eq(0_u32)
     end
 
     context "at the boundary" do
@@ -228,7 +230,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     context "just past the boundary" do
       it "rejects the first return type" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        signature = builder.add_signature([] of UInt8, [0x7f_u8])
+        signature = builder.add_signature([] of Storage, [0x7f_u8] of Storage)
         expect_raises(ArgumentError, /tag must have no results/) { builder.add_tag(signature) }
       end
     end
@@ -330,7 +332,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       body.raw(Bytes[0x41, 0, 0x41, 1, 0xfb, 9, 0])
       body.unsigned(builder.add_data(Bytes[42]))
       body.raw(Bytes[0x1a, 0x10, 0])
-      index = builder.add_function("dispatch", signature, [] of UInt8, body)
+      index = builder.add_function("dispatch", signature, [] of Storage, body)
       builder.declare_function(index)
       builder.add_export("run", index)
       binary = builder.encode
@@ -350,7 +352,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     context "just past the boundary" do
       it_with_wasm_gc "rejects a packed local and permits a corrected second encoding", node: false do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        locals = [0x78_u8]
+        locals = [0x78_u8] of Storage
         builder.add_function("bad", empty_wasm_signature(builder), locals, Crystal::WasmGC::Binary.new)
         expect_raises(ArgumentError, /Invalid WasmGC value type 120/) { builder.encode }
         locals[0] = 0x7f_u8
@@ -364,8 +366,8 @@ describe Crystal::WasmGC::ModuleBuilder do
   describe "#mark_mutable" do
     it "propagates a child store back to the declaring field only" do
       builder = Crystal::WasmGC::ModuleBuilder.new
-      parent = builder.add_struct(nil, [0x7f_u8], mutable: false)
-      child = builder.add_struct(parent, [0x7f_u8, 0x7e_u8], mutable: false)
+      parent = builder.add_struct(nil, [0x7f_u8] of Storage, mutable: false)
+      child = builder.add_struct(parent, [0x7f_u8, 0x7e_u8] of Storage, mutable: false)
       before = builder.encode
       before[-2, 2].should eq(Bytes[0x7e, 0])
       builder.mark_mutable(child, 0_u32)
@@ -380,7 +382,7 @@ describe Crystal::WasmGC::ModuleBuilder do
       it "changes the last declared field" do
         builder = Crystal::WasmGC::ModuleBuilder.new
         slot = builder.reserve_type
-        builder.add_struct(nil, [0x7f_u8], mutable: false, slot: slot)
+        builder.add_struct(nil, [0x7f_u8] of Storage, mutable: false, slot: slot)
         builder.encode.last.should eq(0)
         builder.mark_mutable(slot, 0_u32)
         builder.encode.last.should eq(1)
@@ -390,7 +392,7 @@ describe Crystal::WasmGC::ModuleBuilder do
     context "just past the boundary" do
       it "refuses a missing type and out-of-range position without changing the layout" do
         builder = Crystal::WasmGC::ModuleBuilder.new
-        slot = builder.add_struct(nil, [0x7f_u8], mutable: false)
+        slot = builder.add_struct(nil, [0x7f_u8] of Storage, mutable: false)
         before = builder.encode
         expect_raises(KeyError) { builder.mark_mutable(1_u32, 0_u32) }
         expect_raises(IndexError) { builder.mark_mutable(slot, 1_u32) }

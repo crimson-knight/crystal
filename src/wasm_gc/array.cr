@@ -7,11 +7,13 @@ class ::Array(T)
   @buffer : Buffer(T)
   @size : UInt32
 
+  # Creates an empty array with room for *capacity* elements.
   def initialize(capacity : UInt32 = 0_u32)
     @buffer = Buffer(T).new(capacity)
     @size = 0_u32
   end
 
+  # Creates an empty array with the given element capacity, from 0 through 255.
   def initialize(capacity : UInt8)
     initialize(capacity.to_u32)
   end
