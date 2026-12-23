@@ -35,6 +35,16 @@ the rest of the standard library are those of 1.22.3-incremental-11.
   and returns `UInt32` from the Compatibility AES-CBC/CTR size helpers. See
   the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
 
+- **LLVM.** Our own builds use LLVM 21. The whole test suite runs with
+  LLVM 21 on macOS and with LLVM 20 on Linux. A compiler built with LLVM 16
+  works, but optimizes a release build as one module instead of splitting it;
+  the macOS tests cover LLVM 16 without the 30 examples that need the split
+  (named in `spec/compiler/needs_llvm_17.txt`). LLVM 17 to 19 are not covered.
+
+- Test and workflow files only: the macOS tests run with LLVM 16 and with
+  LLVM 21, the compatibility test runs on macOS 26, and the front-end release
+  spec no longer depends on when the collector runs (#462).
+
 - A release tag is published only after the tag's own CI run passed on every
   platform, macOS included (`.github/workflows/release.yml`).
 
