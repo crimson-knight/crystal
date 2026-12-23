@@ -328,7 +328,6 @@ module Crystal
 
       # Built-in annotations
       types["AlwaysInline"] = @always_inline_annotation = AnnotationType.new self, self, "AlwaysInline"
-      types["Bounds"] = @bounds_annotation = AnnotationType.new self, self, "Bounds"
       types["CallConvention"] = @call_convention_annotation = AnnotationType.new self, self, "CallConvention"
       types["Extern"] = @extern_annotation = AnnotationType.new self, self, "Extern"
       types["Flags"] = @flags_annotation = AnnotationType.new self, self, "Flags"
@@ -346,6 +345,11 @@ module Crystal
       types["TypeOnce"] = @type_once_annotation = AnnotationType.new self, self, "TypeOnce"
       types["Override"] = @override_annotation = AnnotationType.new self, self, "Override"
       types["TypeBound"] = @type_bound_annotation = AnnotationType.new self, self, "TypeBound"
+
+      # `@[Bounds]` names this one wherever the program declares no annotation
+      # of that name (`SemanticVisitor#lookup_annotation`), so the top-level
+      # name stays free for the program's own types.
+      crystal.types["Bounds"] = @bounds_annotation = AnnotationType.new self, crystal, "Bounds"
 
       # definition in `macros/types.cr`
       define_macro_types

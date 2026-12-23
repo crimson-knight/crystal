@@ -29,12 +29,17 @@
   compiler checks every declaration, used or not. The annotation declares;
   the method keeps its own guard.
 
-  Upgrade notes: the top-level name `Bounds` is reserved for the annotation,
-  so an application's own top-level `Bounds` type moves into a namespace
-  (inside it, the bare name `Bounds` still means your type). A `@[Bounds]`
-  written anywhere else (above a type or a statement, inside a method body, a
-  constant's value or a `typeof`, at the end of a file) is an error. Every
-  other annotation behaves as before.
+  Upgrade notes: the annotation is `Crystal::Bounds`, and `@[Bounds]` names
+  it wherever a program has no annotation of its own called `Bounds`. No
+  top-level name is taken: your own `Bounds` type or annotation keeps
+  working. Macros can see the declarations on `Time.days_in_month`,
+  `Time.days_in_year` and `Time.leap_year?`.
+
+  A `@[Bounds]` above anything but a method is an error in `crystal build`
+  and `crystal docs`. One written inside a method, a `fun`, a constant's value
+  or a `typeof` is an error when the compiler types that code: in a method
+  nothing calls it goes unreported (#555), and `crystal docs` accepts it.
+  Every other annotation behaves as before.
 
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its

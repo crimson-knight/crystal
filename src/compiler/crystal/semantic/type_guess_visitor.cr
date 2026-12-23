@@ -1220,7 +1220,7 @@ module Crystal
     end
 
     def visit(node : Def)
-      take_out_bounds
+      take_out_bounds(node)
 
       # If this method was redefined and this new method doesn't
       # call `previous_def`, this method will never be called,
@@ -1269,10 +1269,9 @@ module Crystal
     # A def's annotations reach the first instance variable its body
     # assigns. `@[Bounds]` belongs to the method alone, so it stays here;
     # every other annotation goes on as it always has.
-    private def take_out_bounds : Nil
-      return unless annotations = @annotations
-      return unless annotations.any? { |ann| @program.names_bounds_annotation?(ann.path, current_type) }
-      @annotations = annotations.reject { |ann| @program.names_bounds_annotation?(ann.path, current_type) }
+    private def take_out_bounds(a_def : Def) : Nil
+      return unless list_of_bounds = a_def.annotations(@program.bounds_annotation)
+      @annotations = @annotations.try &.reject { |ann| list_of_bounds.any?(&.same?(ann)) }
     end
 
     def visit(node : FunDef)

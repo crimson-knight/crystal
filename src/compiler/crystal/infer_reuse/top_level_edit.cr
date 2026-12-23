@@ -59,10 +59,10 @@ module Crystal::InferReuse
       end
       visitor = TopLevelVisitor.new(program)
       node.accept visitor
-      # An annotation left at the end of the text has nothing to apply to,
-      # which a fresh build checks when its top-level pass ends.
-      visitor.check_unclaimed_annotations
-      visitor.check_annotations_inside_bodies
+      # A fresh build refuses a `@[Bounds]` no method takes, also one left at
+      # the end of the text.
+      visitor.record_unclaimed_annotations
+      visitor.check_dropped_annotations
       # Macros at the top level expanded now; their code may define things.
       if reason = DeclarationFinder.reason(node)
         refuse(reason)

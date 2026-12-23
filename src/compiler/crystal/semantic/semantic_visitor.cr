@@ -582,6 +582,8 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       type = @program.primitive_annotation
     elsif ann.path.single?("Flags")
       type = @program.flags_annotation
+    elsif @program.names_bounds_annotation?(ann.path, lookup_scope)
+      type = @program.bounds_annotation
     else
       type = lookup_scope.lookup_type(ann.path, allow_typeof: false)
     end

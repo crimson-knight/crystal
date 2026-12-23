@@ -1608,10 +1608,6 @@ module Crystal
     property? assigns_special_var = false
     flag_property? :abstract, 1
 
-    # Whether the parser read an annotation, or the start of one in macro
-    # text, in this method's parameters or body.
-    flag_property? holds_an_annotation, 2
-
     def initialize(@name, @args = [] of Arg, body = nil, receiver : ASTNode? = nil, @block_arg = nil, @return_type = nil, macro_def : Bool = false, @block_arity = nil, abstract is_abstract : Bool = false, splat_index : Int32? = nil, double_splat : Arg? = nil, free_vars : Array(String)? = nil)
       @body = Expressions.from body
       self.macro_def = true if macro_def
@@ -1678,7 +1674,6 @@ module Crystal
       a_def.calls_previous_def = calls_previous_def?
       a_def.uses_block_arg = uses_block_arg?
       a_def.assigns_special_var = assigns_special_var?
-      a_def.holds_an_annotation = holds_an_annotation?
       a_def.name_location = name_location
       a_def.visibility = visibility
       a_def
@@ -1725,10 +1720,6 @@ module Crystal
     property doc : String?
     property visibility = Visibility::Public
 
-    # Whether the parser read the start of an annotation in this macro's
-    # text.
-    flag_property? holds_an_annotation, 0
-
     def initialize(@name, @args = [] of Arg, @body = Nop.new, @block_arg = nil, @splat_index = nil, @double_splat = nil)
     end
 
@@ -1745,7 +1736,6 @@ module Crystal
 
     def clone_without_location
       m = Macro.new(@name, @args.clone, @body.clone, @block_arg.clone, @splat_index, @double_splat.clone)
-      m.holds_an_annotation = holds_an_annotation?
       m.name_location = name_location
       m
     end
@@ -3236,21 +3226,9 @@ module Crystal
     end
   end
 
-  # The start of an annotation written in macro text: `@[`, the annotation's
-  # path, then `(` or `]`. A start whose name a macro expression or a macro
-  # block builds is not one of these: the name exists only once the text
-  # expands.
-  record MacroAnnotationHead, path : Path, location : Location
-
   # Free text that is part of a macro
   class MacroLiteral < ASTNode
     property value : String
-
-    # The annotations that start in this text, as the parser read them with
-    # the lexer's knowledge of code, comments and strings. Nil when there is
-    # none. The parser fills it in while it reads the macro's text; after
-    # that the list stays as it is, because clones share this node.
-    property list_of_annotation_heads : Array(MacroAnnotationHead)?
 
     def initialize(@value : String)
     end

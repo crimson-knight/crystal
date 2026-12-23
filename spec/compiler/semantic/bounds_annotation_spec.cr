@@ -853,7 +853,6 @@ describe "placement" do
     "an enum member before a method" => "enum Color\n@[Bounds(x: 1..2)]\nRed\ndef read(x : Int32)\nend\nend",
     "a lib union"                    => "lib LibSample\n@[Bounds(x: 1..2)]\nunion Value\nx : Int32\nend\nend",
     "a top-level local variable"     => "@[Bounds(x: 1..2)]\nlimit = 1",
-    "a local variable in a method"   => "def read\n@[Bounds(x: 1..2)]\nlimit = 1\nend",
     "an include"                     => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\ninclude Mixin\nend",
     "an extend"                      => "module Mixin\nend\nclass Sample\n@[Bounds(x: 1..2)]\nextend Mixin\nend",
     "an enum member"                 => "enum Color\n@[Bounds(x: 1..2)]\nRed\nend",
@@ -865,48 +864,57 @@ describe "placement" do
     "a class variable"               => "class Sample\n@[Bounds(x: 1..2)]\n@@count = 0\nend",
     "a class variable declaration"   => "class Sample\n@[Bounds(x: 1..2)]\n@@count : Int32 = 0\nend",
     "the end of a class body"        => "class Sample\ndef read\nend\n@[Bounds(x: 1..2)]\nend",
-    "the end of a method body"       => "def read\n1\n@[Bounds(x: 1..2)]\nend",
     "the end of the file"            => "def read\nend\n@[Bounds(x: 1..2)]",
-    "a top-level constant's value"   => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
-    "a constant's value it reads"    => "LIMIT = begin\n@[Bounds(x: 1..2)]\n1\nend\np LIMIT",
-    "a class constant's value"       => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend",
-    "a declared constant's value"    => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend",
-    "a proc held in a constant"      => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend",
   }.each do |place, code|
     it "rejects Bounds on #{place} in the top-level pass" do
       expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic(code) }
     end
   end
 
-  # The top-level pass checks every body once all declarations are known,
-  # so the same error comes whether or not anything calls the body.
+  # Only the main pass reads code inside a method, a fun or a constant's
+  # value, so it refuses `@[Bounds]` there when it types that code.
   {
-    "a method body a redefinition replaces" => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend",
-    "a {% begin %} block in a method body"  => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "a {% if %} block in a method body"     => "def read\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend",
-    "a {% for %} block in a method body"    => "def read\n{% for i in [1] %}\n@[ Bounds ]\n1\n{% end %}\nend",
-    "a method body written by a macro"      => "macro make\ndef read\n@[Bounds(x: 1..2)]\n1\nend\nend\nmake",
-    "a global path in a method body"        => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
-    "a block in a method body"              => "def read\n[1].each do |i|\n@[Bounds(x: 1..2)]\ni\nend\nend",
-    "a fun body"                            => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
-    "a global path with a space in a macro" => "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "a global path across lines in a macro" => "def read\n{% if true %}\n@[::\n  Bounds]\n1\n{% end %}\nend",
-    "a continued line in a macro"           => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
-  }.each do |place, code|
-    it "rejects Bounds in #{place}, called or not" do
-      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic(code) }
-      expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { semantic("#{code}\nread") }
+    "a method body"                         => {"def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend", "read"},
+    "the end of a method body"              => {"def read\n1\n@[Bounds(x: 1..2)]\nend", "read"},
+    "a {% begin %} block in a method body"  => {"def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "a {% if %} block in a method body"     => {"def read\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend", "read"},
+    "a {% for %} block in a method body"    => {"def read\n{% for i in [1] %}\n@[ Bounds ]\n1\n{% end %}\nend", "read"},
+    "a method body written by a macro"      => {"macro make\ndef read\n@[Bounds(x: 1..2)]\n1\nend\nend\nmake", "read"},
+    "a global path in a method body"        => {"def read\n@[::Bounds(x: 1..2)]\n1\nend", "read"},
+    "the full name in a method body"        => {"def read\n@[Crystal::Bounds(x: 1..2)]\n1\nend", "read"},
+    "a block in a method body"              => {"def run(&)\nyield\nend\ndef read\nrun do\n@[Bounds(x: 1..2)]\n1\nend\nend", "read"},
+    "a global path with a space in a macro" => {"def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "a global path across lines in a macro" => {"def read\n{% if true %}\n@[::\n  Bounds]\n1\n{% end %}\nend", "read"},
+    "a continued line in a macro"           => {"def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "a top-level constant's value"          => {"LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend", "LIMIT"},
+    "a class constant's value"              => {"class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend", "Holder.new.size"},
+    "a declared constant's value"           => {"LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend", "LIMIT"},
+    "a proc held in a constant"             => {"F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend", "F"},
+  }.each do |place, (code, use)|
+    it "refuses Bounds in #{place} once the code is typed, and not before" do
+      case_outcomes(code).should eq(["compiles"] * 3)
+      case_outcomes("#{code}\n#{use}").should eq(["compiles", "compiles", CASE_PLACEMENT])
     end
   end
 
-  it "names the line of the annotation inside macro text" do
-    error = expect_raises(Crystal::TypeException) { top_level_semantic("def read\n{% begin %}\n1\n  @[Bounds(x: 1..2)]\n{% end %}\nend") }
-    {error.line_number, error.column_number}.should eq({4, 3})
+  # A build types every fun and every value a variable starts with.
+  {
+    "a fun body"                         => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
+    "a method body a redefinition calls" => "def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\ndef read\nprevious_def\nend\nread",
+  }.each do |place, code|
+    it "refuses Bounds in #{place} in build; docs, which types no code, accept it" do
+      case_outcomes(code).should eq(["compiles", "compiles", CASE_PLACEMENT])
+    end
   end
 
-  it "names the line of an annotation a comment and a line break split in macro text" do
-    error = expect_raises(Crystal::TypeException) { top_level_semantic("def read\n{% begin %}\n1\n  @[:: # limits\nBounds(x: 1..2)]\n{% end %}\nend") }
-    {error.line_number, error.column_number}.should eq({4, 3})
+  {
+    "an instance variable's value" => "class Row\n@x : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend\nend\nRow.new",
+    "a class variable's value"     => "class Row\n@@x : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend\nend",
+    "a parameter's default value"  => "def read(x = begin\n@[Bounds(x: 1..2)]\n1\nend)\nx\nend\nread",
+  }.each do |place, code|
+    it "refuses Bounds in #{place} in build" do
+      case_outcomes(code).last.should eq(CASE_PLACEMENT)
+    end
   end
 
   it "keeps the annotation's text in a string inside a method body" do
@@ -1184,7 +1192,7 @@ describe Crystal::SemanticVisitor do
       end
 
       it "refuses an alias of Bounds declared after the annotation" do
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("@[Later(x: 1..2)]\nlimit = 1\nalias Later = Bounds") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { top_level_semantic("@[Later(x: 1..2)]\nlimit = 1\nalias Later = Crystal::Bounds") }
       end
 
       it "leaves a namespace's own Bounds alone when it is declared after the annotation" do
@@ -1480,253 +1488,6 @@ describe Crystal::BoundsAnnotation::FloatLimit::Digits do
   end
 end
 
-# The annotation starts the parser read in the macro text of *code*: the
-# path of each as written.
-private class CollectAnnotationHeads < Crystal::Visitor
-  getter list_of_heads = [] of Crystal::MacroAnnotationHead
-
-  def visit(node : Crystal::MacroLiteral) : Bool
-    node.list_of_annotation_heads.try { |list_of_heads| @list_of_heads.concat(list_of_heads) }
-    false
-  end
-
-  def visit(node : Crystal::ASTNode) : Bool
-    true
-  end
-end
-
-private def annotation_heads(code : String) : Array(String)
-  collector = CollectAnnotationHeads.new
-  parse(code).accept(collector)
-  collector.list_of_heads.map(&.path.to_s)
-end
-
-# The `@[` starts the lexer lists for each macro literal token of *text*, as
-# {offset in the token, line, column}.
-private def macro_literal_tokens(text : String) : Array(Array({UInt32, Int32, Int32}))
-  lexer = Crystal::Lexer.new(text)
-  state = Crystal::Token::MacroState.default
-  list_of_tokens = [] of Array({UInt32, Int32, Int32})
-  loop do
-    token = lexer.next_macro_token(state, false)
-    break if token.type.eof? || token.type.macro_end?
-    state = token.macro_state
-    next unless token.type.macro_literal?
-    list_of_tokens << lexer.list_of_macro_annotation_starts.map { |start| {start.offset.to_u32, start.line_number, start.column_number} }
-  end
-  list_of_tokens
-end
-
-describe Crystal::Lexer do
-  describe "#next_macro_token" do
-    it "lists where @[ is code in macro text" do
-      macro_literal_tokens("y = 1\n  @[Bounds(x: 1..2)]\n").should eq([[{8, 2, 3}]])
-    end
-
-    context "at the boundary" do
-      it "X4: counts unsigned bytes from zero through the last possible @[ in a long token" do
-        # Four ASCII bytes followed by 32,766 two-byte characters put the
-        # last start one byte beyond UInt16::MAX.
-        prefix = "@[A]#{"é" * 32_766}"
-        text = "#{prefix}@["
-        lexer = Crystal::Lexer.new(text)
-        lexer.next_macro_token(Crystal::Token::MacroState.default, false)
-        starts = lexer.list_of_macro_annotation_starts
-        starts.first.offset.class.should eq(UInt32)
-        starts.map(&.offset).should eq([0_u32, 65_536_u32])
-        macro_literal_tokens("#{text}x").first.last.should eq({65_536_u32, 1, 32_771})
-        macro_literal_tokens("#{prefix}@").should eq([[{0_u32, 1, 1}]])
-      end
-
-      it "lists every @[ of one token, and one that ends the text" do
-        macro_literal_tokens("@[A] @[B]").should eq([[{0, 1, 1}, {5, 1, 6}]])
-        macro_literal_tokens("x @[").should eq([[{2, 1, 3}]])
-      end
-
-      it "lists none inside a string, a percent literal, a heredoc or a comment, and lists the code after a comment's line" do
-        macro_literal_tokens(%("@[Bounds]"\n)).flatten.should be_empty
-        macro_literal_tokens("%(@[Bounds])\n").flatten.should be_empty
-        macro_literal_tokens("<<-TEXT\n@[Bounds]\nTEXT\n").flatten.should be_empty
-        macro_literal_tokens("# @[Bounds]\n").flatten.should be_empty
-        macro_literal_tokens("y = 1 # @[Bounds]\n").flatten.should be_empty
-        macro_literal_tokens("# @[Bounds]\n@[Mark]\n").flatten.should eq([{0, 2, 1}])
-      end
-    end
-
-    context "just past the boundary" do
-      it "lists none for @ without [ and refuses text whose string never ends" do
-        macro_literal_tokens("@count = 1\n").flatten.should be_empty
-        expect_raises(Crystal::SyntaxException) { parse(%(macro make\n"@[Bounds]\nend)) }
-      end
-    end
-  end
-end
-
-describe Crystal::Parser do
-  describe "#parse_annotation" do
-    it "parses Bounds above a def" do
-      parse("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend").should be_a(Crystal::Expressions)
-    end
-
-    context "at the boundary" do
-      it "parses an annotation inside a method body, whatever it names" do
-        parse("def read\n@[Other]\n1\nend").should be_a(Crystal::Def)
-        parse("def read\n@[Bounds]\n1\nend").should be_a(Crystal::Def)
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses an annotation without a name" do
-        expect_raises(Crystal::SyntaxException) { parse("@[]\ndef read\nend") }
-      end
-    end
-  end
-
-  describe "#read_annotation_head" do
-    it "reads the path an annotation starts with" do
-      Crystal::Parser.new("@[Bounds(x: 1..2)]").read_annotation_head.to_s.should eq("Bounds")
-    end
-
-    context "at the boundary" do
-      it "reads a path across the spaces, comments and line breaks an annotation allows, up to ( or ]" do
-        Crystal::Parser.new("@[ :: # limits\n Mine::Bounds ]").read_annotation_head.to_s.should eq("::Mine::Bounds")
-        Crystal::Parser.new("@[ \\\n Bounds (x: 1)]").read_annotation_head.to_s.should eq("Bounds")
-      end
-
-      it "reads nothing from a start the text ends inside, and says the text ended" do
-        reader = Crystal::Parser.new("@[:: ")
-        reader.read_annotation_head.should be_nil
-        reader.text_ended?.should be_true
-      end
-    end
-
-    context "just past the boundary" do
-      it "reads nothing from text that is no annotation start, which a whole parse refuses" do
-        reader = Crystal::Parser.new("@[1]")
-        reader.read_annotation_head.should be_nil
-        reader.text_ended?.should be_false
-        Crystal::Parser.new("@count").read_annotation_head.should be_nil
-        expect_raises(Crystal::SyntaxException) { parse("@[1]\ndef read\nend") }
-      end
-    end
-  end
-
-  describe "#parse_def" do
-    it "marks a method whose body holds an annotation" do
-      parse("def read\n@[Other]\n1\nend").as(Crystal::Def).holds_an_annotation?.should be_true
-    end
-
-    context "at the boundary" do
-      it "marks a method for an annotation on a parameter or in its macro text" do
-        parse("def read(@[Other] x)\nend").as(Crystal::Def).holds_an_annotation?.should be_true
-        parse("def read\n{% begin %}\n@[Other]\n{% end %}\nend").as(Crystal::Def).holds_an_annotation?.should be_true
-      end
-
-      it "leaves a method unmarked for an annotation above it, or one written in a string" do
-        parse("@[Other]\ndef read\n1\nend").as(Crystal::Expressions).expressions.last.as(Crystal::Def).holds_an_annotation?.should be_false
-        parse(%(def read\n"@[Other]"\nend)).as(Crystal::Def).holds_an_annotation?.should be_false
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses a method whose body never ends" do
-        expect_raises(Crystal::SyntaxException) { parse("def read\n@[Other]\n1") }
-      end
-    end
-  end
-
-  describe "#parse_macro" do
-    it "marks a macro whose text starts an annotation" do
-      parse("macro make\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend").as(Crystal::Macro).holds_an_annotation?.should be_true
-    end
-
-    context "at the boundary" do
-      it "leaves a macro unmarked when its text starts none, or holds one in a comment only" do
-        parse("macro make\ndef read\nend\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
-        parse("macro make\n# @[Bounds(x: 1..2)]\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
-        parse("macro make\nend").as(Crystal::Macro).holds_an_annotation?.should be_false
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses a macro whose text never ends" do
-        expect_raises(Crystal::SyntaxException) { parse("macro make\n@[Bounds(x: 1..2)]") }
-      end
-    end
-  end
-
-  describe "#parse_macro_body" do
-    it "X4: keeps the heads on both sides of a nested macro control and at the final end" do
-      annotation_heads("macro mark\n{% if true %}\n@[A]\n{% else %}\n@[B]\n{% end %}\n@[C]\nend").should eq(["A", "B", "C"])
-    end
-
-    it "records the annotation a macro block in a method body starts" do
-      annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
-    end
-
-    context "at the boundary" do
-      it "records nothing for Bounds text that is no annotation: a bare name, a string, a comment" do
-        annotation_heads("def read\n{% begin %}\nBounds\n{% end %}\nend").should be_empty
-        annotation_heads(%(def read\n{% begin %}\n"@[Bounds(x: 1..2)]"\n{% end %}\nend)).should be_empty
-        annotation_heads("def read\n{% begin %}\n# @[Bounds(x: 1..2)]\n{% end %}\nend").should be_empty
-        annotation_heads("def read\n{% if false %}\n# see @[\nBounds(1)\n{% end %}\n1\nend").should be_empty
-      end
-
-      it "reads one annotation across a comment, a line break, and a macro block inside a comment" do
-        annotation_heads("def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\n{% end %}\nend").should eq(["::Bounds"])
-        annotation_heads("def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\n{% end %}\nend").should eq(["::Bounds"])
-        annotation_heads("def read\n{% begin %}\n@[:: # use Bounds(x: 1..2) on the method\nDeprecated]\n{% end %}\nend").should eq(["::Deprecated"])
-      end
-
-      it "records no start whose name a macro expression or a macro block builds" do
-        annotation_heads(%(def read\n{% begin %}\n@[{{ "Bounds".id }}(x: 1..2)]\n{% end %}\nend)).should be_empty
-        annotation_heads("def read\n{% begin %}\n@[{% if true %}Bounds{% end %}]\n{% end %}\nend").should be_empty
-        annotation_heads(%(def read\n{% begin %}\n@[Mine::{{ "Bounds".id }}]\n{% end %}\nend)).should be_empty
-      end
-
-      it "keeps the annotation read before a macro expression or a nested block that follows it" do
-        annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend").should eq(["Bounds"])
-        annotation_heads("def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend").should eq(["Bounds"])
-        annotation_heads("def read\n{% begin %}\n@[Bounds({{ 1 }}: 1..2)]\n{% end %}\nend").should eq(["Bounds"])
-      end
-
-      it "forgets an annotation start left open where a macro's text ends: the next macro's text does not finish it" do
-        # `@[::` goes on after a comment and a line break, so the start is
-        # still open where the first macro's text ends.
-        annotation_heads("macro one\n@[:: # limits\nBounds(x: 1..2)]\nend").should eq(["::Bounds"])
-        annotation_heads("macro first\n@[:: # limits\nend\nmacro second\nBounds(x: 1..2)]\nend").should be_empty
-        annotation_heads("macro first\n@[:: # limits\nend\nmacro second\n@[Bounds(x: 1..2)]\nend").should eq(["Bounds"])
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses a macro block that never ends" do
-        expect_raises(Crystal::SyntaxException) { parse("def read\n{% begin %}\n@[Bounds]\nend") }
-      end
-    end
-  end
-end
-
-describe Crystal::TopLevelVisitor do
-  describe "#type_assign" do
-    it "declares a constant whose value holds no annotation" do
-      top_level_semantic("LIMIT = begin\ny = 1\ny\nend").program.types["LIMIT"].should be_a(Crystal::Const)
-    end
-
-    context "at the boundary" do
-      it "keeps another annotation inside a constant's value legal" do
-        top_level_semantic("LIMIT = begin\n@[Deprecated]\ny = 1\ny\nend").program.types["LIMIT"].should be_a(Crystal::Const)
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses Bounds inside a constant's value" do
-        expect_raises(Crystal::CodeError, "@[Bounds] applies to methods") { top_level_semantic("LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend") }
-      end
-    end
-  end
-end
-
 # The #442 case book (CASES.md in the PR's evidence folder): one example per
 # case the compiler decides, named with the case id. Every case is an
 # ordinary example. A case the language's own rules put out of reach is a
@@ -1761,15 +1522,18 @@ private def case_outcomes(code : String, message : String = CASE_PLACEMENT) : Ar
 end
 
 # A macro whose text writes a bounded method, and one whose text builds an
-# annotation's name, each with what a call inside an uncalled body makes of
-# it. Both are legal to call outside a body.
+# annotation's name. Both are legal to call outside a body.
 private MARK_MACROS = {
-  "writes Bounds" => {"macro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\n", CASE_PLACEMENT},
-  "builds a name" => {"macro mark(name)\n@[{{ name }}]\ndef marked\nend\nend\nmark(Deprecated)\n", "compiles"},
+  "writes Bounds" => "macro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\n",
+  "builds a name" => "macro mark(name)\n@[{{ name }}]\ndef marked\nend\nend\nmark(Deprecated)\n",
 }
 
+# What build and docs answer for code only the main pass reads: nothing until
+# it is typed, then the placement error, in build alone.
+private WHERE_TYPED = ["compiles", "compiles", CASE_PLACEMENT]
+
 describe "a call without a receiver that shares a macro's name" do
-  MARK_MACROS.each do |kind, (mark_macro, outcome)|
+  MARK_MACROS.each do |kind, mark_macro|
     # Each program calls a method; the macro never runs inside a body.
     {
       "an instance method"                                 => "class Foo\ndef mark(name)\nname\nend\ndef go\nmark(1)\nend\nend\nFoo.new.go",
@@ -1795,19 +1559,12 @@ describe "a call without a receiver that shares a macro's name" do
       end
     end
 
-    it "PL37: is a call to the macro when only a class method hides the macro from an instance method (#{kind})" do
-      code = "#{mark_macro}class Foo\ndef self.mark(name)\nname\nend\ndef go\nmark(Deprecated)\nend\nend\n"
-      case_outcomes(code).should eq([outcome] * 3)
-    end
-
-    it "is a call to the macro when only an instance method hides the macro from a class method (#{kind})" do
-      code = "#{mark_macro}class Foo\ndef mark(name)\nname\nend\ndef self.go\nmark(Deprecated)\nend\nend\n"
-      case_outcomes(code).should eq([outcome] * 3)
-    end
-
-    it "is a call to the macro in a module's method when every type that includes it reaches the macro (#{kind})" do
-      code = "#{mark_macro}module Runs\ndef go\nmark(Deprecated)\nend\nend\nclass Foo\ninclude Runs\nend\n"
-      case_outcomes(code).should eq([outcome] * 3)
+    it "PL37: is a call to the macro when the method of that name is one the call cannot reach, and goes unread until it is typed (#{kind})" do
+      {
+        "class Foo\ndef self.mark(name)\nname\nend\ndef go\nmark(Deprecated)\nend\nend\n",
+        "class Foo\ndef mark(name)\nname\nend\ndef self.go\nmark(Deprecated)\nend\nend\n",
+        "module Runs\ndef go\nmark(Deprecated)\nend\nend\nclass Foo\ninclude Runs\nend\n",
+      }.each { |code| case_outcomes("#{mark_macro}#{code}").should eq(["compiles"] * 3) }
     end
 
     it "PL46: is left alone when it reaches a private method of the file (#{kind})" do
@@ -1821,7 +1578,7 @@ describe "a call without a receiver that shares a macro's name" do
   it "PL41: creates the types aliases name in the order the program declares them" do
     aliases = "alias First = Tuple(Int8, Int8)\nalias Second = Tuple(Int16, Int16)\n"
     call = "def read\nSecond.make(1) { 2 }\nend"
-    [aliases, "#{aliases}#{call}", "#{MARK_MACROS["builds a name"][0]}#{aliases}#{call}"].each do |code|
+    [aliases, "#{aliases}#{call}", "#{MARK_MACROS["builds a name"]}#{aliases}#{call}"].each do |code|
       list_of_names = top_level_semantic(code).program.tuple.generic_types.values.map(&.to_s)
       list_of_names.select(&.in?("Tuple(Int8, Int8)", "Tuple(Int16, Int16)")).should eq(["Tuple(Int8, Int8)", "Tuple(Int16, Int16)"])
     end
@@ -1837,11 +1594,13 @@ describe "a call without a receiver that shares a macro's name" do
   end
 
   it "PL41: finds a macro through an alias that resolves" do
-    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\nalias Named = Holder\ndef read\nNamed.limits\nend").should eq([CASE_PLACEMENT] * 3)
+    code = "class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\nalias Named = Holder\ndef read\nNamed.limits\nend"
+    case_outcomes(code).should eq(["compiles"] * 3)
+    case_outcomes("#{code}\nread").should eq(WHERE_TYPED)
   end
 
   it "PL38: a module's or parent's method may call a name only the including type or the subclass has" do
-    mark_macro = MARK_MACROS["writes Bounds"][0]
+    mark_macro = MARK_MACROS["writes Bounds"]
     case_outcomes("#{mark_macro}module Runs\ndef go\nmark(1)\nend\nend\nclass Foo\ninclude Runs\ndef mark(name)\nname\nend\nend\nFoo.new.go").should eq(["compiles"] * 3)
     case_outcomes("#{mark_macro}abstract class Base\ndef go\nmark(1)\nend\nend\nclass Foo < Base\ndef mark(name)\nname\nend\nend\nFoo.new.go").should eq(["compiles"] * 3)
   end
@@ -1854,8 +1613,7 @@ describe "a call without a receiver that shares a macro's name" do
   end
 end
 
-# Only the main pass knows the object a block runs `with`, so it checks every
-# macro call in a block. What is written out in a block is checked early.
+# Only the main pass knows the object a block runs `with`.
 describe "a call inside a block" do
   limits = "macro limits(x = 1)\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef run(x = 1, &)\nyield\nend\n"
   text_yield = "class Items\ndef each(&)\n{% if true %}\nyield 1\n{% end %}\nend\nend\n"
@@ -1878,21 +1636,30 @@ describe "a call inside a block" do
     case_outcomes(code.sub("NAME", "Bounds")).should eq(["compiles", "compiles", CASE_PLACEMENT])
   end
 
-  it "PL43: is checked early in the arguments and the receiver, which are outside the block" do
-    case_outcomes("#{limits}def go\nrun(limits(1)) { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("#{limits}#{text_yield}class Row\ndef limits(x)\nx\nend\nend\ndef with_row(x, &)\nwith Row.new yield\nend\ndef go\nwith_row(limits(1)) { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("#{limits}def go\nlimits.run { 1 }\nend").should eq([CASE_PLACEMENT] * 3)
-  end
-
-  it "is checked early again after the block ends" do
-    case_outcomes("#{limits}def go\nrun { 1 }\nlimits\n1\nend").should eq([CASE_PLACEMENT] * 3)
-  end
-
-  it "leaves an annotation written out in the block an error, called or not" do
-    written = "begin\n@[Bounds(x: 1..2)]\ny = 1\nend"
-    ["run { WRITTEN }", "run { run { WRITTEN } }", "run { run(WRITTEN) { 1 } }", "run { 1.limits(WRITTEN) }"].each do |body|
-      case_outcomes("#{limits}def go\n#{body.sub("WRITTEN", written)}\n1\nend").should eq([CASE_PLACEMENT] * 3)
+  it "PL43: is refused once typed in the arguments, in the receiver and after the block" do
+    ["run(limits(1)) { 1 }", "limits.run { 1 }", "run { 1 }\nlimits\n1"].each do |body|
+      code = "#{limits}def go\n#{body}\nend"
+      case_outcomes(code).should eq(["compiles"] * 3)
+      case_outcomes("#{code}\ngo").should eq(WHERE_TYPED)
     end
+  end
+
+  it "refuses an annotation written out in the block once it is typed" do
+    written = "begin\n@[Bounds(x: 1..2)]\ny = 1\nend"
+    ["run { WRITTEN }", "run { run { WRITTEN } }", "run { run(WRITTEN) { 1 } }"].each do |body|
+      code = "#{limits}def go\n#{body.sub("WRITTEN", written)}\n1\nend"
+      case_outcomes(code).should eq(["compiles"] * 3)
+      case_outcomes("#{code}\ngo").should eq(WHERE_TYPED)
+    end
+  end
+
+  # The top-level pass reads a block at the top level and expands the macros
+  # called there, so build and docs refuse alike.
+  it "is refused by build and docs in a block at the top level" do
+    case_outcomes("#{limits}run { limits }").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{limits}class Row\ndef other\n1\nend\nend\ndef with_row(&)\nwith Row.new yield\nend\nwith_row { limits }").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes(%(require "prelude"\n#{limits}[1].each { limits })).should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{limits}run do\n@[Bounds(x: 1..2)]\ny = 1\nend").should eq([CASE_PLACEMENT] * 3)
   end
 
   it "takes what is written in a call that a macro may answer as the macro's data, until the call is typed" do
@@ -1911,7 +1678,7 @@ describe "a call inside a block" do
       case_outcomes("#{code}def go\n#{body}\n1\nend").should eq(["compiles"] * 3)
       case_outcomes("#{code}def go\n#{body}\n1\nend\ngo").should eq(["compiles", "compiles", CASE_PLACEMENT])
     end
-    case_outcomes("#{code}class Row\ndef mark(x)\nx\nend\nend\ndef go\n[1].each { @[Bounds(x: 1..2)]\ny = 1 }\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{code}def go\n[1].each { @[Bounds(x: 1..2)]\ny = 1 }\nend\ngo").should eq(WHERE_TYPED)
   end
 end
 
@@ -1999,41 +1766,52 @@ describe "documented limits of @[Bounds]" do
 end
 
 describe "case book: placement" do
+  # Code only the main pass reads: refused where it is typed. The second text
+  # uses the code; an empty one means the program uses it already.
   {
-    "PL01: an unread top-level constant's value"         => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend",
-    "PL02: a top-level constant's value that is read"    => "LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\nLIMIT",
-    "PL03: a class constant's value a method reads"      => "class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend\nHolder.new.size",
-    "PL04: a declared-type constant's value"             => "LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend\nLIMIT",
-    "PL05: a proc literal held in a constant"            => "F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend\nF",
-    "PL06: @[:: Bounds( in {% begin %} text"             => "def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL07: @[:: and a line break in {% if false %} text" => "def read\n{% if false %}\n@[::\n  Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL09: a continued line in macro text"               => "def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL10: a tab and CRLF after :: in {% for %} text"    => "def read\n{% for i in [1] %}\n@[::\t\r\n Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL26: a body a later definition replaces"           => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\nread",
-    "PL27: {% if true %} text in a called body"          => "def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\nread",
-    "PL28: @[::Bounds] written in a body"                => "def read\n@[::Bounds(x: 1..2)]\n1\nend",
-    "PL29: a fun body"                                   => "fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend",
-    # The lexer reads the comment as a comment and the parser reads the
-    # annotation across it (#495).
-    "PL08: @[:: then a comment, then Bounds on the next line, in macro text" => "def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    "PL14: a macro block inside a comment that splits @[:: from Bounds("     => "def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend",
-    # The text of a macro the body calls by name is the body's text (#496).
-    "PL16: a macro call in a called body that writes @[Bounds]"    => "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nread",
-    "PL32: a macro call in an uncalled body that writes @[Bounds]" => "macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend",
-    # The name is looked up as any type name is, so an alias names Bounds
-    # too (#491).
-    "PL21: an alias of Bounds above a top-level local" => "alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]\ny = 1\ny",
-    "PL22: an alias of Bounds at the end of the file"  => "alias MyBounds = Bounds\n@[MyBounds(x: 1..2)]",
-    "PL23: an alias of Bounds inside a method body"    => "alias MyBounds = Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend\nread",
-    # A constant's value is read like a body, macro text included (#490,
-    # #488).
-    "PL24: Bounds in {% begin %} inside an unread constant's value"           => "LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend",
-    "PL25: Bounds in {% if true %} inside a constant's value that is read"    => "LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\nLIMIT",
-    "H02: Bounds in macro text before a {{ }} expression in an uncalled body" => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend",
-    "H02: Bounds in macro text before a nested {% if %} in an uncalled body"  => "def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend",
+    "PL01: an unread top-level constant's value"                              => {"LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend", "LIMIT"},
+    "PL02: a top-level constant's value that is read"                         => {"LIMIT = begin\n@[Bounds(x: 1..2)]\ny = 1\ny\nend\nLIMIT", ""},
+    "PL03: a class constant's value a method reads"                           => {"class Holder\nSIZE = begin\n@[Bounds(x: 1..2)]\n1\nend\ndef size\nSIZE\nend\nend\nHolder.new.size", ""},
+    "PL04: a declared-type constant's value"                                  => {"LIMIT : Int32 = begin\n@[Bounds(x: 1..2)]\n1\nend\nLIMIT", ""},
+    "PL05: a proc literal held in a constant"                                 => {"F = ->(x : Int32) do\n@[Bounds(x: 1..2)]\ny = x\ny\nend", "F"},
+    "PL06: @[:: Bounds( in {% begin %} text"                                  => {"def read\n{% begin %}\n@[:: Bounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "PL09: a continued line in macro text"                                    => {"def read\n{% begin %}\n@[ \\\n Bounds (x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "PL10: a tab and CRLF after :: in {% for %} text"                         => {"def read\n{% for i in [1] %}\n@[::\t\r\n Bounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "PL27: {% if true %} text in a called body"                               => {"def read : Int32\n{% if true %}\n@[Bounds(x: 1..2)]\n1\n{% end %}\nend\nread", ""},
+    "PL28: @[::Bounds] written in a body"                                     => {"def read\n@[::Bounds(x: 1..2)]\n1\nend", "read"},
+    "PL29: a fun body"                                                        => {"fun read : Int32\n@[Bounds(x: 1..2)]\n1\nend", ""},
+    "PL08: @[:: then a comment, then Bounds on the next line, in macro text"  => {"def read\n{% begin %}\n@[:: # limits\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "PL14: a macro block inside a comment that splits @[:: from Bounds("      => {"def read\n{% begin %}\n@[:: # test {% if false %}ok{% end %}\nBounds(x: 1..2)]\ny = 1\n{% end %}\nend", "read"},
+    "PL16: a macro call in a called body that writes @[Bounds]"               => {"macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nread", ""},
+    "PL32: a macro call in an uncalled body that writes @[Bounds]"            => {"macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend", "read"},
+    "PL23: an alias of Bounds inside a method body"                           => {"alias MyBounds = Crystal::Bounds\ndef read\n@[MyBounds(x: 1..2)]\ny = 1\ny\nend\nread", ""},
+    "PL24: Bounds in {% begin %} inside an unread constant's value"           => {"LIMIT = begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend", "LIMIT"},
+    "PL25: Bounds in {% if true %} inside a constant's value that is read"    => {"LIMIT = begin\n{% if true %}\n@[Bounds(x: 1..2)]\ny = 1\ny\n{% end %}\nend\nLIMIT", ""},
+    "H02: Bounds in macro text before a {{ }} expression in an uncalled body" => {"def read\n{% begin %}\n@[Bounds(x: 1..2)]\ny = {{ 1 }}\n{% end %}\nend", "read"},
+    "H02: Bounds in macro text before a nested {% if %} in an uncalled body"  => {"def read\n{% begin %}\n@[Bounds(x: 1..2)]\n{% if true %}\ny = 1\n{% end %}\n{% end %}\nend", "read"},
+  }.each do |place, (code, use)|
+    it "#{place}: is refused by build once it is typed, and by nothing before" do
+      case_outcomes(code).should eq(["compiles"] * 3) unless use.empty?
+      case_outcomes("#{code}\n#{use}").should eq(WHERE_TYPED)
+    end
+  end
+
+  {
+    "PL21: an alias of Bounds above a top-level local" => "alias MyBounds = Crystal::Bounds\n@[MyBounds(x: 1..2)]\ny = 1\ny",
+    "PL22: an alias of Bounds at the end of the file"  => "alias MyBounds = Crystal::Bounds\n@[MyBounds(x: 1..2)]",
   }.each do |place, code|
     it "#{place}: refused in build and docs" do
       case_outcomes(code).should eq([CASE_PLACEMENT] * 3)
+    end
+  end
+
+  # Code the compiler never types.
+  {
+    "PL07: @[:: and a line break in {% if false %} text" => "def read\n{% if false %}\n@[::\n  Bounds(x: 1..2)]\ny = 1\n{% end %}\nend",
+    "PL26: a body a later definition replaces"           => "def read\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\n2\nend\nread",
+  }.each do |place, code|
+    it "#{place}: goes unreported, a documented limit" do
+      case_outcomes("#{code}\nread").should eq(["compiles"] * 3)
     end
   end
 
@@ -2062,19 +1840,13 @@ describe "case book: placement" do
   end
 
   it "PL19: a namespace's own Bounds does not hide ::Bounds written with its global path" do
-    case_outcomes("module Mine\nannotation Bounds\nend\ndef self.read\n@[::Bounds(x: 1..2)]\nx = 1\nx\nend\nend").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("module Mine\nannotation Bounds\nend\ndef self.read\n@[::Bounds(x: 1..2)]\nx = 1\nx\nend\nend\nMine.read").should eq(WHERE_TYPED)
   end
 
-  it "PL16, PL32: the refusal names the macro, where its text writes @[Bounds], and the call" do
-    error = expect_raises(Crystal::TypeException) { top_level_semantic("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\n1\nend") }
-    error.message.to_s.should contain("#{CASE_PLACEMENT}. Macro 'limits' writes @[Bounds] at ")
-    error.message.to_s.should contain(":2:1, and this call puts it inside a method, fun, constant or typeof")
-    error.line_number.should eq(6)
-  end
-
-  it "PL16: a macro of a type, called by its path or from inside the type, is found as the compiler finds it" do
-    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef read\nlimits\nend\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\ndef read\nHolder.limits\nend").should eq([CASE_PLACEMENT] * 3)
+  it "PL16: a macro of a type, called by its path or from inside the type, is refused once the call is typed" do
+    holder = "class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\n"
+    case_outcomes("#{holder}def read\nlimits\nend\nend\nHolder.new.read").should eq(WHERE_TYPED)
+    case_outcomes("#{holder}end\ndef read\nHolder.limits\nend\nread").should eq(WHERE_TYPED)
   end
 
   it "PL16: a macro that writes a bounded method is legal where it is called outside a body, and a same-named method call is left alone" do
@@ -2082,14 +1854,8 @@ describe "case book: placement" do
     case_outcomes("macro limits\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nend\nclass Holder\ndef self.limits\n1\nend\nend\ndef use\nHolder.limits\nend\nuse").should eq(["compiles"] * 3)
   end
 
-  # PL17 (#496) is the documented limit of the placement check: Crystal runs
-  # a macro expression only where it types the body that holds it. What the
-  # expression computes is checked there (by build, for a body
-  # the program calls); `crystal docs` types no body, and no pass types a
-  # body nothing calls.
   # A typeof's expressions are typed where the type is used, never by the
-  # top-level pass, so that pass hands every typeof it passes by to the walk
-  # that reads method bodies: build and docs answer alike.
+  # top-level pass: build refuses, and docs accept.
   {
     "a typeof in a top-level expression"         => "x = TYPEOF",
     "a typeof at class level"                    => "class Holder\nx = TYPEOF\nend",
@@ -2103,8 +1869,8 @@ describe "case book: placement" do
     "a typeof in a block at the top level"       => "def run(&)\nyield\nend\nrun do\nx = TYPEOF\nend",
     "a typeof a top-level macro call expands to" => "macro make\nx = TYPEOF\nend\nmake",
   }.each do |place, code|
-    it "refuses Bounds written inside #{place} in build and docs" do
-      case_outcomes(code.gsub("TYPEOF", "typeof(begin\n@[Bounds(x: 1..2)]\ny = 1\n1\nend)")).should eq([CASE_PLACEMENT] * 3)
+    it "refuses Bounds written inside #{place} in build" do
+      case_outcomes(code.gsub("TYPEOF", "typeof(begin\n@[Bounds(x: 1..2)]\ny = 1\n1\nend)")).should eq(WHERE_TYPED)
     end
   end
 
@@ -2113,7 +1879,7 @@ describe "case book: placement" do
     case_outcomes(%(x = typeof(begin\ny = "@[Bounds(x: 1..2)]"\n1\nend))).should eq(["compiles"] * 3)
     case_outcomes("x = typeof(1)\nclass Crate(T)\nend\ny = Crate(typeof(1)).new").should eq(["compiles"] * 3)
     case_outcomes("x = typeof(begin\n@[NoSuchAnnotation]\ny = 1\n1\nend)", "undefined constant NoSuchAnnotation").should eq(["compiles", "compiles", "undefined constant NoSuchAnnotation"])
-    case_outcomes("x = typeof(begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend)").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("x = typeof(begin\n{% begin %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\n1\nend)").should eq(WHERE_TYPED)
   end
 
   it "leaves a macro's arguments and parameter defaults alone until the macro pastes them: they are data, not code" do
@@ -2125,8 +1891,8 @@ describe "case book: placement" do
   it "PL16, PL32: a macro inherited from a parent class or an included module is found as the compiler finds it" do
     {"class Base" => "class Child < Base", "module Base" => "class Child\ninclude Base"}.each do |owner, child|
       holder = "#{owner}\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\n#{child}\ndef read\nlimits\n1\nend\nend"
-      case_outcomes(holder).should eq([CASE_PLACEMENT] * 3)
-      case_outcomes("#{holder}\nChild.new.read").should eq([CASE_PLACEMENT] * 3)
+      case_outcomes(holder).should eq(["compiles"] * 3)
+      case_outcomes("#{holder}\nChild.new.read").should eq(WHERE_TYPED)
     end
   end
 
@@ -2140,10 +1906,11 @@ describe "case book: placement" do
     end
   end
 
-  it "PL35: checks ordinary arguments as written and pasted arguments only where the macro expands" do
+  it "PL35: checks ordinary arguments and pasted arguments once they are typed" do
     argument = "begin\n@[Bounds(x: 3..4)]\ny = 9\nend"
     body = "def preview\nuse_it(#{argument})\nend"
-    case_outcomes("def use_it(x)\nx\nend\n#{body}").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("def use_it(x)\nx\nend\n#{body}").should eq(["compiles"] * 3)
+    case_outcomes("def use_it(x)\nx\nend\n#{body}\npreview").should eq(WHERE_TYPED)
     paste = "macro use_it(x)\n{{ x }}\nend\n#{body}"
     case_outcomes("#{paste}\npreview").should eq(["compiles", "compiles", CASE_PLACEMENT])
     case_outcomes(paste).should eq(["compiles"] * 3)
@@ -2174,7 +1941,7 @@ describe "case book: placement" do
 
   it "PL17: an alias of Bounds or an unknown annotation a {{ }} expression writes is refused where the body is typed" do
     case_outcomes(%(def read\n{{ "@[NoSuchAnnotation]\\ny = 1".id }}\nend\nread), "undefined constant NoSuchAnnotation").should eq(["compiles", "compiles", "undefined constant NoSuchAnnotation"])
-    case_outcomes(%(alias MyBounds = Bounds\ndef read\n{{ "@[MyBounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).last.should eq(CASE_PLACEMENT)
+    case_outcomes(%(alias MyBounds = Crystal::Bounds\ndef read\n{{ "@[MyBounds(x: 1..2)]\\ny = 1".id }}\nend\nread)).last.should eq(CASE_PLACEMENT)
   end
 
   it "PL17: a macro call written inside macro text, and a macro another macro calls, write @[Bounds] only once expanded: the same limit" do
@@ -2216,14 +1983,12 @@ describe "case book: placement" do
     case_outcomes(%(def read\n{% begin %}\n# @[{{ "Bounds".id }}(x: 1..2)]\ny = 1\n{% end %}\n1\nend\nread)).should eq(["compiles"] * 3)
   end
 
-  # A documented limit of reading macro text as written: `/.../` and a
-  # command in backticks there are code to the macro lexer.
-  it "limit: @[Bounds] inside a /regex/ or a command in macro text is read as an annotation; %r(...) is read as a literal" do
-    case_outcomes("def read\n{% begin %}\n/@[Bounds]/\n{% end %}\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("macro match\n/@[Bounds]/\nend\ndef read\nmatch\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("def read\n{% begin %}\n`@[Bounds]`\n{% end %}\nend").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("def read\n{% begin %}\n`@[Other]`\n{% end %}\nend").should eq(["compiles"] * 3)
-    case_outcomes("def read\n{% begin %}\n%r(@[Bounds])\n{% end %}\nend").should eq(["compiles"] * 3)
+  it "leaves @[Bounds] in a regex, a command or a string of macro text alone: it is text" do
+    ["/@[Bounds]/", "`@[Bounds]`", "%r(@[Bounds])", "\"@[Bounds]\""].each do |text|
+      case_outcomes("def read\n{% begin %}\n#{text}\n{% end %}\nend").should eq(["compiles"] * 3)
+      case_outcomes("macro match\n#{text}\nend\ndef read\nmatch\nend").should eq(["compiles"] * 3)
+    end
+    case_outcomes(%(require "prelude"\ndef read\n{% begin %}\n/@[Bounds]/\n{% end %}\nend\nread)).should eq(["compiles"] * 3)
   end
 
   it "OTH08 (#475): keeps the compiler's own answer for an unknown annotation: refused where the code is typed" do
@@ -2271,7 +2036,7 @@ describe "an annotation that is not Bounds" do
   end
 
   it "PL47: Bounds stays on its method and never reaches the variable its body assigns" do
-    code = "class Row\n@[Bounds(y: 1..2)]\ndef initialize(y : Int32 = 1)\n@x = 1\nend\n#{read_back.sub("Mark", "Bounds")}end\n"
+    code = "class Row\n@[Bounds(y: 1..2)]\ndef initialize(y : Int32 = 1)\n@x = 1\nend\n#{read_back.sub("Mark", "Crystal::Bounds")}end\n"
     assert_type("#{code}Row.new.read") { string }
   end
 
@@ -2287,9 +2052,10 @@ describe "a typeof in a top-level block" do
     code = "class Row\ndef mark(x)\nx\nend\nend\nmacro mark(x)\n@[Bounds(x: 1..2)]\ny = 1\nend\ndef run(&)\nwith Row.new yield\nend\n"
     case_outcomes("#{code}run { typeof(mark(1)) }").should eq(["compiles"] * 3)
     case_outcomes("#{code}run { x = uninitialized typeof(mark(1)); 1 }").should eq(["compiles"] * 3)
-    case_outcomes("#{code}typeof(mark(1))").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("#{code}run { 1 }\ntypeof(mark(1))").should eq([CASE_PLACEMENT] * 3)
-    case_outcomes("#{code}run { typeof(begin; @[Bounds(x: 1..2)]; 1; end) }").should eq([CASE_PLACEMENT] * 3)
+    # Outside a block the compiler takes no macro call in a typeof there.
+    outside = "macro 'mark' must be defined before this point but is defined later"
+    case_outcomes("#{code}typeof(mark(1))", outside).should eq(["compiles", "compiles", outside])
+    case_outcomes("#{code}run { typeof(begin; @[Bounds(x: 1..2)]; 1; end) }").should eq(WHERE_TYPED)
   end
 end
 
@@ -2494,8 +2260,8 @@ describe "case book: float limit" do
 end
 
 describe "case book: other compile-time cases" do
-  it "refuses a limit whose constant is declared with typeof, which no declaration may use" do
-    message = "cannot evaluate constant LIMIT for 'x': its value does not match its declared type typeof(1)"
+  it "leaves a limit whose constant is declared with typeof to the compiler's own error for that declaration" do
+    message = "can't use 'typeof' here"
     {"5", "4 + 1"}.each do |value|
       case_outcomes("LIMIT : typeof(1) = #{value}\n@[Bounds(x: 1..LIMIT)]\ndef pick(x : Int32)\nend", message).should eq([message] * 3)
     end
@@ -2622,15 +2388,6 @@ private def annotation_named(name : String, global : Bool = false) : Crystal::An
   Crystal::Annotation.new(Crystal::Path.new(name.split("::"), global))
 end
 
-# Runs the body check on *body_code*, parsed on its own, in the program
-# *program_code* declares.
-private def check_body(program_code : String, body_code : String, scope_name : String? = nil) : Nil
-  program = top_level_semantic(program_code).program
-  scope = scope_name ? program.types[scope_name] : program
-  body = Crystal::UnreadBody.new(parse(body_code), scope, scope)
-  Crystal::CheckAnnotationsInsideBodies.new(program, [body], program.list_of_macros_holding_annotations, program.names_of_aliases).perform
-end
-
 describe Crystal::Program do
   describe "#refuse_misplaced_bounds" do
     it "accepts a declared annotation" do
@@ -2647,7 +2404,7 @@ describe Crystal::Program do
 
     context "just past the boundary" do
       it "refuses Bounds by any name that reaches it, and leaves a name that does not exist alone" do
-        program = top_level_semantic("alias MyBounds = Bounds\nmodule Mine\nannotation Bounds\nend\nend").program
+        program = top_level_semantic("alias MyBounds = Crystal::Bounds\nmodule Mine\nannotation Bounds\nend\nend").program
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.refuse_misplaced_bounds(annotation_named("Bounds"), program) }
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.refuse_misplaced_bounds(annotation_named("MyBounds"), program) }
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { program.refuse_misplaced_bounds(annotation_named("Bounds", global: true), program.types["Mine"]) }
@@ -2663,150 +2420,145 @@ describe Crystal::Program do
     end
 
     context "at the boundary" do
-      it "is true for the global path and for an alias, and false for a namespace's own Bounds" do
-        program = top_level_semantic("alias MyBounds = Bounds\nmodule Mine\nannotation Bounds\nend\nend").program
+      it "is true for ::Bounds and beside a struct of that name, and false for a namespace's own annotation" do
+        program = top_level_semantic("struct Bounds\nend\nmodule Mine\nannotation Bounds\nend\nend").program
+        program.names_bounds_annotation?(Crystal::Path.new("Bounds"), program).should be_true
         program.names_bounds_annotation?(Crystal::Path.global("Bounds"), program.types["Mine"]).should be_true
-        program.names_bounds_annotation?(Crystal::Path.new("MyBounds"), program.types["Mine"]).should be_true
         program.names_bounds_annotation?(Crystal::Path.new("Bounds"), program.types["Mine"]).should be_false
       end
     end
 
     context "just past the boundary" do
-      it "is false for a name that does not exist" do
+      it "is false for any other path, which the ordinary lookup answers" do
         program = top_level_semantic("module Mine\nend").program
         program.names_bounds_annotation?(Crystal::Path.new("NoSuchAnnotation"), program).should be_false
-      end
-    end
-  end
-
-  describe "#check_annotations_inside" do
-    it "accepts a body whose annotations are declared" do
-      program = top_level_semantic("annotation Mark\nend").program
-      program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Mark]\ny = 1\ny\nend"), program, program)]).should be_nil
-    end
-
-    context "at the boundary" do
-      it "accepts no bodies, and a body that holds no annotation" do
-        program = top_level_semantic("annotation Mark\nend").program
-        program.check_annotations_inside([] of Crystal::UnreadBody).should be_nil
-        program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n1\nend"), program, program)]).should be_nil
-      end
-    end
-
-    context "just past the boundary" do
-      it "refuses Bounds inside a body" do
-        program = top_level_semantic("annotation Mark\nend").program
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
-          program.check_annotations_inside([Crystal::UnreadBody.new(parse("def read\n@[Bounds(x: 1..2)]\ny = 1\ny\nend"), program, program)])
-        end
+        program.names_bounds_annotation?(Crystal::Path.new(["Mine", "Bounds"]), program).should be_false
+        program.names_bounds_annotation?(Crystal::Path.new(["Crystal", "Bounds"]), program).should be_false
       end
     end
   end
 end
 
-describe Crystal::CheckAnnotationsInsideBodies do
-  describe "#perform" do
-    it "accepts a declared annotation in a body, on a parameter and in macro text" do
-      check_body("annotation Mark\nend", "def read(@[Mark] x)\n@[Mark]\ny = 1\n{% begin %}\n@[Mark]\nz = 1\n{% end %}\nend").should be_nil
+# The programs the design panel of #529 named, in the order they matter.
+describe "a program that never writes @[Bounds]" do
+  tree = "alias Tree = Children\nalias Children = Array(Tree)\n"
+
+  {
+    "PL49: a method with another annotation names two aliases that refer to each other" => "#{tree}def spare(@[Deprecated] n : Int32) : Int32\nChildren.new(n).size\nend",
+    "PL49: the same with the annotation in the body"                                    => "#{tree}def spare(n : Int32) : Int32\n@[Deprecated]\ny = 1\nChildren.new(n).size\nend",
+    "PL49: the same without an annotation"                                              => "#{tree}def spare(n : Int32) : Int32\nChildren.new(n).size\nend",
+    "PL49: the same aliases, read"                                                      => "#{tree}def spare(@[Deprecated] n : Int32) : Int32\nChildren.new(n).size\nend\nTree\nChildren",
+    "PL51: a top-level include brings in a type called Bounds"                          => "module Geo\nstruct Bounds\nend\nend\ninclude Geo\nBounds.new",
+    "PL51: the same type by its path"                                                   => "module Geo\nstruct Bounds\nend\nend\ninclude Geo\nGeo::Bounds.new",
+    "PL51: a private top-level struct called Bounds"                                    => "private struct Bounds\nend\nBounds.new",
+    "PL51: a top-level struct called Bounds"                                            => "struct Bounds\nend\nBounds.new",
+    "PL51: a top-level class called Bounds"                                             => "class Bounds\nend\nBounds.new",
+    "PL51: a top-level annotation called Bounds"                                        => "annotation Bounds\nend\n@[Bounds]\nclass Row\nend\n@[Bounds]\ndef read\n@[Bounds]\ny = 1\ny\nend\nread",
+    "PL51: a top-level constant called Bounds"                                          => "Bounds = 1\nBounds",
+    "a namespace's own Bounds, declared below the variable that carries it"             => "class Row\n@[Bounds]\n@x : Int32 = 1\nannotation Bounds\nend\nend\nRow.new",
+    "a regex that spells an annotation in macro text"                                   => "def unused\n{% begin %}\n/@[Bounds]/\n{% end %}\nend",
+    "an annotation whose name an alias shares"                                          => "alias Second = Tuple(Int16, Int16)\nmodule Inner\nannotation Second\nend\n@[Second]\n1\nend",
+    "a private annotation named by its path above a statement, which docs do not check" => "module Mine\nprivate alias Hidden = Deprecated\n@[Hidden]\n1\nend",
+  }.each do |shape, code|
+    it "compiles as before: #{shape}" do
+      case_outcomes(code).should eq(["compiles"] * 3)
     end
+  end
 
-    context "at the boundary" do
-      it "accepts a call to a macro whose text writes another annotation, and a method call of a Bounds-writing macro's name" do
-        check_body("annotation Mark\nend\nmacro limits\n@[Mark]\ny = 1\nend", "def read\nlimits\nend").should be_nil
-        check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nmacro limits\n@[Deprecated]\ny = 1\nend", "def read\nlimits\nend").should be_nil
-        check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend\nclass Holder\ndef self.tag(name)\n1\nend\nend", "def read\nHolder.tag(1)\nend").should be_nil
-        check_body("macro limits\n@[Bounds(x: 1..2)]\ndef made(x : Int32)\nend\nend\nclass Holder\ndef self.limits\n1\nend\nend", "def read\nHolder.limits\nend").should be_nil
-      end
-
-      it "reads macro text only: the condition of {% if %}, the list of {% for %} and a {{ }} expression are macro code" do
-        check_body("", %(def read\n@[Deprecated]\ny = 1\n{% if "@[Bounds]" == "" %}\n1\n{% end %}\n{% for name in ["@[Bounds]"] %}\n2\n{% end %}\n{{ "@[Bounds]" }}\nend)).should be_nil
-        # A name or a call inside a macro expression is macro code, not a
-        # call the body makes.
-        check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\n{{ limits }}\nend").should be_nil
-        check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\n{{ limits() }}\nend").should be_nil
-      end
-
-      it "leaves an annotation name a macro expression builds to the pass that expands it" do
-        check_body("", %(def read\n{% begin %}\n@[{{ "Bounds".id }}]\ny = 1\n{% end %}\nend)).should be_nil
-        check_body("macro tag(name)\n@[{{ name.id }}]\ny = 1\nend", "def read\ntag Deprecated\nend").should be_nil
-      end
-
-      it "takes the arguments of another annotation as data" do
-        check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\n@[Deprecated(limits)]\ny = 1\nend").should be_nil
-      end
-
-      it "reads only the methods the parser marked when no macro's text writes Bounds" do
-        unmarked = parse("def read\n@[Bounds(x: 1..2)]\n1\nend").as(Crystal::Def)
-        unmarked.holds_an_annotation = false
-        program = top_level_semantic("").program
-        Crystal::CheckAnnotationsInsideBodies.new(program, [Crystal::UnreadBody.new(unmarked, program, program)], Array(Crystal::Macro).new, Set(String).new).perform.should be_nil
-      end
+  {
+    "PL49: two aliases in the other order refer to each other"  => {"alias Children = Array(Tree)\nalias Tree = Children\ndef spare(@[Deprecated] n : Int32) : Int32\nChildren.new(n).size\nend", "infinite recursive definition of alias Children", 3},
+    "PL49: of two missing names, the first alias's is reported" => {"alias Tree = MissingFirst\nalias Children = MissingSecond\ndef spare(@[Deprecated] n : Int32) : Int32\nChildren.new(n).size\nend", "undefined constant MissingFirst", 3},
+    "PL51: a misspelled name gets no suggestion"                => {"Bouns", "undefined constant Bouns", 1},
+    "another annotation above a class variable"                 => {"class Row\n@[Later]\n@@count : Int32 = 0\nend\nannotation Later\nend", "class variables can only be annotated with ThreadLocal", 1},
+    "a private annotation another type may not name"            => {"module Mine\nprivate alias Hidden = Deprecated\nend\n@[Mine::Hidden]\n1", "private constant Mine::Hidden referenced", 1},
+  }.each do |shape, (code, message, refusals)|
+    it "is refused as before: #{shape}" do
+      case_outcomes(code, message).should eq(["compiles"] * (3 - refusals) + [message] * refusals)
+      case_outcome { semantic(code) }.should_not contain("Did you mean")
     end
+  end
 
-    context "just past the boundary" do
-      it "refuses Bounds in a body, on a parameter, in macro text and through an alias" do
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n@[Bounds(x: 1..2)]\ny = 1\nend") }
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read(@[Bounds(x: 1..2)] x)\nend") }
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n{% for i in [1] %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("", "def read\n{% if false %}\n1\n{% else %}\n@[Bounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { check_body("alias MyBounds = Bounds", "def read\n{% begin %}\n@[MyBounds(x: 1..2)]\ny = 1\n{% end %}\nend") }
-      end
+  it "an annotation in the parameters of a proc literal is a syntax error, as before" do
+    expect_raises(Crystal::SyntaxException, "expecting token 'IDENT', not '@['") { parse("LIMIT = ->(@[Deprecated] n : Int32) { n }") }
+  end
 
-      it "refuses a call to a macro whose text writes Bounds, found from the body's own type" do
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend", "def read\nlimits\nend") }
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("macro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nclass Holder\nend", "def read\nlimits\nend", scope_name: "Holder") }
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\nlimits\nend", scope_name: "Holder") }
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("class Holder\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend", "def read\n::Holder.limits\nend") }
-        expect_raises(Crystal::TypeException, "Macro 'limits' writes @[Bounds] at ") { check_body("alias MyBounds = Bounds\nmacro limits\n@[MyBounds(x: 1..2)]\ny = 1\nend", "def read\nlimits\nend") }
-      end
+  it "PL50: creates types in the order the aliases have, whatever annotations its methods hold" do
+    aliases = "alias First = Tuple(Int8, Int8)\nalias Second = Tuple(Int16, Int16)\n"
+    ["def read(@[Deprecated] x)\nSecond.new(x, x)\nend", "def read(@[Deprecated] x)\nSecond == x\nend"].each do |method|
+      list_of_names = top_level_semantic("#{aliases}#{method}").program.tuple.generic_types.values.map(&.to_s)
+      list_of_names.select(&.in?("Tuple(Int8, Int8)", "Tuple(Int16, Int16)")).should eq(["Tuple(Int8, Int8)", "Tuple(Int16, Int16)"])
     end
+    program = top_level_semantic("class Bucket(T)\nend\nalias First = Bucket(Int8)\nalias Second = Bucket(Int16)\ndef spare(@[Deprecated] x)\nSecond == x\nend").program
+    program.types["Bucket"].as(Crystal::GenericType).generic_types.values.map(&.to_s).should eq(["Bucket(Int8)", "Bucket(Int16)"])
+  end
+
+  it "PL51: sees no new top-level name, and finds the annotation at Crystal::Bounds" do
+    assert_type(%({% if @top_level.has_constant?("Bounds") %} 1 {% else %} "none" {% end %})) { string }
+    assert_type("@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\n{% if @top_level.methods.find(&.name.==(\"read\")).annotation(Crystal::Bounds) %} 1 {% else %} \"none\" {% end %}") { int32 }
+  end
+
+  it "sees one declaration on Time.leap_year? through a macro: the standard library's own" do
+    code = %(require "prelude"\n{% if Time.class.methods.find(&.name.==("leap_year?")).annotations.size == 1 %} 1 {% else %} "none" {% end %})
+    assert_type(code) { int32 }
+  end
+
+  it "that reopens Time with a type called Int is refused: Time's own methods then take that type" do
+    message = "'year' is Time::Int"
+    case_outcomes(%(require "prelude"\nstruct Time\nmodule Int\nend\nend), message).should eq([message] * 3)
+  end
+
+  it "reads an annotation through an alias declared below the getter" do
+    code = %(require "prelude"\nrequire "json"\nclass Row\ninclude JSON::Serializable\n@[Wire(key: "y")]\ngetter x : Int32 = 1\ndef initialize\nend\nend\nalias Wire = JSON::Field\nRow.new.to_json)
+    case_outcomes(code).should eq(["compiles"] * 3)
   end
 end
 
-describe Crystal::Call do
-  describe "#lookup_macro" do
-    it "finds a macro of the type whose body holds the call" do
-      program = top_level_semantic("class Holder\nmacro limits\nend\nend").program
-      Crystal::Call.new(nil, "limits").lookup_macro(program.types["Holder"].metaclass).should be_a(Crystal::Macro)
-    end
+describe "a call that reaches a method, where a macro of the same name writes @[Bounds]" do
+  mark = "macro mark(name)\n@[Bounds(x: 1..2)]\ndef marked(x : Int32)\nend\nend\nmark(1)\n"
+  holder = "class T\nmacro limits\n@[Bounds(x: 1..2)]\ny = 1\nend\nend\nclass Row\ndef self.limits\n7\nend\nend\n"
+  runs_with = "class Foo\ndef mark(name)\nname\nend\nend\ndef configure(&)\nwith Foo.new yield\nend\n"
 
-    context "at the boundary" do
-      it "finds a top-level macro from inside a type, and nothing for a name no macro has" do
-        program = top_level_semantic("macro limits\nend\nclass Holder\nend").program
-        Crystal::Call.new(nil, "limits").lookup_macro(program.types["Holder"].metaclass).should be_a(Crystal::Macro)
-        Crystal::Call.new(nil, "other").lookup_macro(program.types["Holder"].metaclass).should be_nil
-      end
-    end
-
-    context "just past the boundary" do
-      it "needs a scope: a call the main pass has not reached has none of its own" do
-        expect_raises(NilAssertionError) { Crystal::Call.new(nil, "limits").lookup_macro }
-      end
+  {
+    "PL52: a private constant's value, a private method"            => "#{mark}private def mark(name)\nname\nend\nprivate LIMIT = mark(1)\nLIMIT",
+    "PL52: a constant set by its path, a class method of that type" => "#{mark}class Foo\ndef self.mark(name)\nname\nend\nend\nFoo::LIMIT = mark(1)\nFoo::LIMIT",
+    "PL53: a free variable with the name of the macro's class"      => "#{holder}def read(x : T) forall T\nT.limits\nend\nread(Row.new)",
+    "PL53: a type parameter with the name of the macro's class"     => "#{holder}class Box(T)\ndef read\nT.limits\nend\nend\nBox(Row).new.read",
+    "PL48: the element type of an array in a top-level block"       => "#{mark}#{runs_with}configure do\nx = uninitialized StaticArray(typeof(mark(1)), 1)\nend",
+  }.each do |shape, code|
+    it "is left alone: #{shape}" do
+      case_outcomes(code).should eq(["compiles"] * 3)
     end
   end
 
-  describe "#in_macro_target" do
-    it "yields the scope given first" do
-      program = top_level_semantic("class Holder\nend").program
-      list_of_targets = [] of Crystal::Type
-      Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| list_of_targets << target; nil }
-      list_of_targets.first.should eq(program.types["Holder"].metaclass)
-    end
+  it "PL54: is the macro in a top-level block, where build and docs refuse what it writes" do
+    paste = "macro mark(x)\n@[Bounds(x: 1..2)]\ny = {{x}}\nend\n"
+    case_outcomes("#{paste}def run(&)\nyield\nend\nrun { mark(1) }").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{paste}#{runs_with}configure { mark(1) }").should eq([CASE_PLACEMENT] * 3)
+    case_outcomes(%(require "prelude"\n#{paste}[1].each { mark(1) })).should eq([CASE_PLACEMENT] * 3)
+    case_outcomes("#{mark}#{runs_with}configure { mark(1) }", "can't declare def dynamically").should eq(["can't declare def dynamically"] * 3)
+    case_outcomes("#{paste}def run(&)\nyield\nend\nrun { typeof(mark(1)) }").should eq(WHERE_TYPED)
+  end
 
-    context "at the boundary" do
-      it "ends with the program, and stops at the first target that answers" do
-        program = top_level_semantic("class Holder\nend").program
-        list_of_targets = [] of Crystal::Type
-        Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| list_of_targets << target; nil }
-        list_of_targets.last.should eq(program)
-        Crystal::Call.new(nil, "limits").in_macro_target(program.types["Holder"].metaclass) { |target| target.to_s }.should eq("Holder.class")
-      end
-    end
+  it "refuses an alias of the annotation declared below the variable it is written on" do
+    case_outcomes("class Row\n@[Limit(x: 1..2)]\n@x : Int32 = 1\nend\nalias Limit = Crystal::Bounds").should eq([CASE_PLACEMENT] * 3)
+  end
+end
 
-    context "just past the boundary" do
-      it "needs a scope: a call the main pass has not reached has none of its own" do
-        expect_raises(NilAssertionError) { Crystal::Call.new(nil, "limits").in_macro_target { |target| target.to_s } }
-      end
+describe "the name of the annotation" do
+  it "is Bounds beside the program's own type of that name" do
+    ["struct Bounds\nend\n", "module Geo\nstruct Bounds\nend\nend\ninclude Geo\n", "Bounds = 1\n"].each do |own|
+      case_outcomes("#{own}@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend\nread(1)").should eq(["compiles"] * 3)
+      message = "empty range for 'x'"
+      case_outcomes("#{own}@[Bounds(x: 2..1)]\ndef read(x : Int32)\nend", message).should eq([message] * 3)
+      case_outcomes("#{own}@[Bounds(x: 1..2)]\nlimit = 1").should eq([CASE_PLACEMENT] * 3)
     end
+  end
+
+  it "is always Crystal::Bounds, also beside the program's own annotation of the short name" do
+    own = "annotation Bounds\nend\n"
+    message = "empty range for 'x'"
+    case_outcomes("#{own}@[Crystal::Bounds(x: 2..1)]\ndef read(x : Int32)\nend", message).should eq([message] * 3)
+    case_outcomes("#{own}@[Bounds(x: 2..1)]\ndef read(x : Int32)\nend\nread(1)").should eq(["compiles"] * 3)
+    case_outcomes("#{own}@[Crystal::Bounds(x: 1..2)]\nlimit = 1").should eq([CASE_PLACEMENT] * 3)
   end
 end

@@ -59,10 +59,10 @@ describe Crystal::InferReuse::NewFile do
     end
 
     context "just past the boundary" do
-      it "refuses Bounds inside a method body of the new file, as a fresh build does" do
-        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
-          declare_new_file("class Added\n  def read : Int32\n    @[Bounds(x: 1..2)]\n    value = 1\n    value\n  end\nend\n")
-        end
+      it "accepts Bounds inside a method body nothing calls, as a fresh build does" do
+        body = "class Added\n  def read : Int32\n    @[Bounds(x: 1..2)]\n    value = 1\n    value\n  end\nend\n"
+        declare_new_file(body).should eq(["Added"])
+        semantic(body)
       end
 
       it "leaves a new file with a bounded method to a fresh type check, which reads its declaration" do
@@ -85,19 +85,17 @@ describe Crystal::InferReuse::TopLevelEdit do
         retype_top_level("kept_call\n@[Deprecated]\n").should be_a(Crystal::FileNode)
       end
 
-      it "answers for a typeof as a fresh build does: a macro called in a block is left to the main pass, one outside it is not" do
+      it "answers for a typeof as a fresh build does: a branch that never expands writes nothing" do
         in_a_block = "run_it { typeof(begin\nskipped\n1\nend) }\n"
-        outside = "typeof(begin\nskipped\n1\nend)\n"
         retype_top_level(in_a_block).should be_a(Crystal::FileNode)
         semantic("#{KEPT_CODE}\n#{in_a_block}")
-        expect_raises(Crystal::TypeException, "Macro 'skipped' writes @[Bounds] at ") { retype_top_level(outside) }
-        expect_raises(Crystal::TypeException, "Macro 'skipped' writes @[Bounds] at ") { semantic("#{KEPT_CODE}\n#{outside}") }
       end
     end
 
     context "just past the boundary" do
       it "refuses Bounds left at the end of the text or inside a typeof, as a fresh build does" do
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { retype_top_level("kept_call\n@[Bounds(x: 1..2)]\n") }
+        expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { retype_top_level("x = [] of typeof(begin\n@[Bounds(x: 1..2)]\n1\nend)\nkept_call\n") }
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") { retype_top_level("typeof(begin\n@[Bounds(x: 1..2)]\n1\nend)\nkept_call\n") }
       end
 

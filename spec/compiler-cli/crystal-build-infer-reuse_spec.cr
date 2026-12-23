@@ -469,34 +469,22 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
-  it "types the whole program again, and refuses, when an edited body nobody calls holds @[Bounds]" do
+  it "accepts a @[Bounds] in an edited body nobody calls, and refuses it in one the program calls, as a fresh build does" do
     with_project("infer-reuse-bounds-in-body") do |project|
       with_spare = MAIN.sub("  def total : Int32\n", "  def spare : Int32\n    2\n  end\n\n  def total : Int32\n")
       project.write("main.cr", with_spare)
       expect_build(project, "Hello world\n11\n0\n", reused: false)
 
-      # A fresh build checks the annotations inside every body, called or
-      # not; the kept program gives an edited body the same check, and that
-      # check's refusal is what sends this build to a fresh type check.
       project.write("main.cr", with_spare.sub("    2\n", "    @[Bounds(x: 1..2)]\n    y = 2\n    y\n"))
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+
+      project.write("main.cr", with_spare.sub("    Helper.value + 10\n", "    @[Bounds(x: 1..2)]\n    y = Helper.value + 10\n    y\n"))
       result, printed, report = project.build
       result.status.success?.should be_false
       printed.should be_nil
       result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
       report["reused"].as_bool.should be_false
       report["reason"].as_s.should contain("@[Bounds] applies to methods")
-
-      # A body with macro code is never re-typed alone, so the fresh type
-      # check reads its macro text as written.
-      project.write("main.cr", with_spare.sub("    2\n", "    {% if false %}\n    @[Bounds(x: 1..2)]\n    y = 2\n    {% end %}\n    2\n"))
-      result, printed, report = project.build
-      result.status.success?.should be_false
-      printed.should be_nil
-      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
-      report["reason"].as_s.should contain("has macro code in its body")
-
-      project.write("main.cr", with_spare.sub("    2\n", "    3\n"))
-      expect_build(project, "Hello world\n11\n0\n", reused: true)
     end
   end
 
@@ -522,22 +510,22 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
-  it "types the whole program again when a removed method hid a macro that writes @[Bounds]" do
+  it "refuses, as a fresh build does, when a removed method hid a macro that writes @[Bounds] from a call the program makes" do
     with_project("infer-reuse-hidden-macro") do |project|
       total = "  def total : Int32\n"
-      macro_text = "macro limits\n  @[Bounds(x: 1..2)]\n  def limited(x : Int32) : Int32\n    x\n  end\nend\n\n"
+      macro_text = "macro limits\n  @[Bounds(x: 1..2)]\n  y = 1\n  y\nend\n\n"
       caller = "  def spare : Int32\n    limits\n  end\n\n"
       hiding = "  def limits : Int32\n    2\n  end\n\n"
-      project.write("main.cr", macro_text + MAIN.sub(total, "#{hiding}#{caller}#{total}"))
-      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      with_hiding = macro_text + MAIN.sub(total, "#{hiding}#{caller}#{total}") + "puts counter.spare\n"
+      project.write("main.cr", with_hiding)
+      expect_build(project, "Hello world\n11\n0\n2\n", reused: false)
 
-      project.write("main.cr", macro_text + MAIN.sub(total, "#{caller}#{total}"))
+      project.write("main.cr", with_hiding.sub(hiding, ""))
       result, printed, report = project.build
       result.status.success?.should be_false
       printed.should be_nil
-      result.error.should contain("Macro 'limits' writes @[Bounds] at ")
+      result.error.should contain("@[Bounds] applies to methods")
       report["reused"].as_bool.should be_false
-      report["reason"].as_s.should contain("the added or removed method 'limits' has the name of a macro")
     end
   end
 
@@ -548,39 +536,18 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   runs_with = "  def configure(&)\n    with Holder.new yield\n  end\n\n"
   runner = "class Runner\n#{runs_with}  def other : Int32\n    1\n  end\nend\n\n"
   caller = "def configure(&)\n  yield\nend\n\ndef spare\n  configure { limits(1) }\nend\n\n"
-  taker = "macro take(x)\n  1\nend\n\nclass Taker\n  def spare\n    take(begin\n      @[Bounds(x: 1..2)]\n      y = 1\n      y\n    end)\n  end\n\n  def other : Int32\n    1\n  end\nend\n\n"
 
   it "PL44: answers as a fresh build when a method that runs a block with an object comes, changes and goes" do
     with_project("infer-reuse-block-object") do |project|
       code = "#{bounds_macro}#{holder}#{runner}#{caller}" + MAIN
-      ["", runs_with, runs_with.sub("with Holder.new yield", "yield"), runs_with].each do |method|
+      # The comparison with a fresh type check fails for any method removed
+      # from a first build (#537), so it is off here.
+      ["", runs_with, runs_with.sub("with Holder.new yield", "yield"), runs_with, ""].each do |method|
         project.write("main.cr", code.sub(runs_with, method))
-        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        result, printed, _ = project.build(verify: false)
+        result.should be_success
+        printed.should eq("Hello world\n11\n0\n")
       end
-
-      # The kept program answers for this one. Its comparison with a fresh
-      # type check fails for any method removed from a first build (#537).
-      project.write("main.cr", code.sub(runs_with, ""))
-      result, printed, report = project.build(verify: false)
-      result.should be_success
-      printed.should eq("Hello world\n11\n0\n")
-      report["reused"].as_bool.should be_true
-      report["reason"].as_s.should contain("1 methods removed")
-    end
-  end
-
-  it "PL44: refuses, as a fresh build does, code that was a macro's data until a method took the macro's name" do
-    with_project("infer-reuse-hiding-method") do |project|
-      project.write("main.cr", taker + MAIN)
-      expect_build(project, "Hello world\n11\n0\n", reused: false)
-
-      project.write("main.cr", taker.sub("  def other : Int32\n", "  def take(x)\n    x\n  end\n\n  def other : Int32\n") + MAIN)
-      result, printed, report = project.build
-      result.status.success?.should be_false
-      printed.should be_nil
-      result.error.should contain("@[Bounds] applies to methods")
-      report["reused"].as_bool.should be_false
-      report["reason"].as_s.should contain("the added or removed method 'take' has the name of a macro")
     end
   end
 
@@ -603,6 +570,55 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       end
       project.write("main.cr", bounded)
       expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
+  # The edits the design panel of #529 named, each compared with a fresh build
+  # of the same text: the same exit status, output and error.
+  bounded_text = "@[Bounds(x: 1..2)]"
+  tree = "alias Tree = Children\nalias Children = Array(Tree)\n\ndef spare(PARAMETER) : Int32\n  BODY\nend\nputs 1\n"
+  wire = "require \"json\"\n\nclass Row\n  include JSON::Serializable\n  @[Wire(key: \"z\")]\n  getter x : Int32 = 1\n\n  def initialize\n  end\nend\n\nalias Wire = JSON::Field\nputs Row.new.to_json\n"
+  block_files = "macro mark(x)\n  #{bounded_text}\n  y = {{x}}\nend\n\ndef run(&)\n  yield\nend\n"
+  method_of_foo = "macro mark(name)\n  #{bounded_text}\n  def marked(x : Int32)\n  end\nend\nmark(1)\n\nclass Foo\n  def mark(name)\n    name + 100\n  end\nend\n\ndef configure(&)\n  with Foo.new yield\nend\n"
+  free_variable = "class T\n  macro limits\n    #{bounded_text}\n    y = 1\n  end\nend\n\nclass Row\n  def self.limits\n    7\n  end\nend\n\ndef read(x : T) forall T\n  BODY\nend\n\nputs read(Row.new)\n"
+  constant = "macro mark(name)\n  #{bounded_text}\n  def marked(x : Int32)\n  end\nend\nmark(1)\n\nprivate def mark(name)\n  name + 100\nend\nprivate LIMIT = VALUE\nputs LIMIT\n"
+  other_file = "macro mark(x)\n  #{bounded_text}\n  y = {{x}}\nend\n\nprivate def mark(x)\n  x + 1\nend\n"
+  sample = "class Sample\n  def original : Int32\n    1\n  end\nend\nputs Sample.new.original\n"
+  requires = "require \"./helper\"\nrequire \"./routes\"\n"
+  {
+    "a body that names an alias of an alias, beside another annotation"  => {"main.cr", tree.sub("PARAMETER", "@[Deprecated] n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
+    "the same body without an annotation"                                => {"main.cr", tree.sub("PARAMETER", "n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
+    "an annotation reached by an alias declared below it"                => {"main.cr", wire, "\"z\"", "\"y\"", HELPER, "{\"y\":1}\n"},
+    "a top-level block that calls a macro that writes @[Bounds]"         => {"routes.cr", "puts 5\n", "puts 5\n", "run { mark(1) }\n", block_files, nil},
+    "a typeof of that call in a top-level block"                         => {"routes.cr", "puts 5\n", "puts 5\n", "run { typeof(mark(1)) }\n", block_files, nil},
+    "a typeof of a call that reaches the method the block runs with"     => {"routes.cr", "puts 5\n", "puts 5\n", "configure do\n  list = [] of typeof(mark(1))\n  list << 3\n  puts list\nend\n", method_of_foo, "[3]\n"},
+    "a call through a free variable that has the name of a class"        => {"main.cr", free_variable.sub("BODY", "7"), "forall T\n  7", "forall T\n  T.limits", HELPER, "7\n"},
+    "a private constant whose value calls a private method"              => {"main.cr", constant.sub("VALUE", "101"), "LIMIT = 101", "LIMIT = mark(1)", HELPER, "101\n"},
+    "a method inserted under @[TypeOnce]"                                => {"main.cr", sample.sub("  def original", "  @[TypeOnce]\n  def original"), "  @[TypeOnce]\n", "  @[TypeOnce]\n  def spare\n    2\n  end\n\n", HELPER, nil},
+    "a method with the name of a macro"                                  => {"main.cr", "macro spare\nend\n\n#{sample}", "class Sample\n", "class Sample\n  def spare : Int32\n    2\n  end\n\n", HELPER, "1\n"},
+    "that call, in a method the program calls"                           => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\ngo\n", "  1\n", "  mark(1)\n", other_file, nil},
+    "a call to a macro of a file whose private method has the same name" => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\n", "  1\n", "  mark(1)\n", other_file, ""},
+  }.each do |edit, (name, text, before, after, helper, printed_after)|
+    it "answers as a fresh build after an edit: #{edit}" do
+      with_project("infer-reuse-panel") do |project|
+        project.write("helper.cr", helper)
+        project.write("main.cr", requires)
+        project.write(name, text)
+        # The fresh build below is the comparison. The server's own fails for
+        # any method added to or removed from a first build (#537).
+        project.build(verify: false)[0].should be_success
+
+        edited = text.sub(before, after)
+        edited.should_not eq(text)
+        project.write(name, edited)
+        result, printed, _ = project.build(verify: false)
+        printed.should eq(printed_after)
+        fresh_env = {"CRYSTAL_CACHE_DIR" => File.join(project.directory, "fresh-cache")}
+        fresh = capture_result_within([crystal, "build", "main.cr", "-o", "fresh"], env: fresh_env, chdir: project.directory)
+        result.status.success?.should eq(fresh.status.success?)
+        result.error.should eq(fresh.error)
+        Process.capture_result(File.join(project.directory, "fresh")).output.should eq(printed) if printed
+      end
     end
   end
 

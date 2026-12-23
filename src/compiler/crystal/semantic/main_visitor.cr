@@ -232,11 +232,13 @@ module Crystal
     # written. Lowering reorders, wraps or drops the statement that follows, so
     # no check tied to that statement sees them all. The top-level visitor has
     # already resolved the ones on declarations, before later types could hide
-    # their names. It has also refused every `@[Bounds]` written in a body; one
-    # that a macro produces there is refused here.
+    # their names. It also answers for each `@[Bounds]` it read, so one that is
+    # still unresolved sits in code only this pass reads, where no method is
+    # declared.
     def visit(node : Annotation) : Bool
-      lookup_annotation(node, annotation_scope) unless node.resolved?
-      @program.refuse_misplaced_bounds(node, annotation_scope.instance_type) if @typed_def || @exp_nest > 1
+      if !node.resolved? && lookup_annotation(node, annotation_scope) == @program.bounds_annotation
+        node.raise Program::BOUNDS_PLACEMENT_ERROR
+      end
       @annotated_class_var = nil
       super
     end

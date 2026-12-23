@@ -375,10 +375,8 @@ module Crystal::InferReuse
       end
       list_of_removals = @list_of_file_edits.flat_map(&.list_of_removed_defs).map do |removed|
         program_def = find_program_def(def_by_location, removed.old_def.name, removed.filename, removed.old_line, removed.old_column)
-        check_shares_no_macro_name(program_def)
         {program_def, removed}
       end
-      @list_of_file_edits.each &.list_of_added_defs.each { |added| check_shares_no_macro_name(added.new_def) }
       list_of_removed_instances = list_of_removals.flat_map { |(program_def, removed)| removable_instances(program_def, removed) }
       list_of_candidate_calls = candidate_calls(@list_of_file_edits.flat_map(&.list_of_added_defs).map(&.new_def.name).to_set)
 
@@ -401,15 +399,6 @@ module Crystal::InferReuse
       @added_def_count = list_of_added.size
       check_calls_keep_their_targets(list_of_candidate_calls, list_of_added)
       check_method_listings(list_of_added, list_of_removals.map { |(program_def, _)| program_def })
-
-      # A fresh build checks the annotations inside every body once its
-      # top-level pass ends, called or not; the added and edited bodies get
-      # the same check here.
-      list_of_new_bodies = list_of_added.map { |a_def| UnreadBody.new(a_def, a_def.owner.instance_type, a_def.owner) }
-      list_of_retypes.each do |(program_def, changed)|
-        list_of_new_bodies << UnreadBody.new(changed.new_def, program_def.owner.instance_type, program_def.owner)
-      end
-      program.check_annotations_inside(list_of_new_bodies)
 
       list_of_retypes.each do |(program_def, changed)|
         new_body = program.normalize(changed.new_def.clone).as(Def).body
@@ -567,14 +556,6 @@ module Crystal::InferReuse
         read_instance = read_type.metaclass? ? read_type.instance_type : read_type
         refuse.call("belongs to #{owner_instance}, which a macro asked overrides? about (#{read_type})") if related?(read_instance, owner_instance)
       end
-    end
-
-    # A call can reach a method in one program and a macro of that name in
-    # another. That decides what the call writes and whether its arguments
-    # are code, in every body, and only a fresh build reads every body.
-    private def check_shares_no_macro_name(a_def : Def) : Nil
-      return unless program.names_of_macros.includes?(a_def.name)
-      raise Refusal.new("the added or removed method '#{a_def.name}' has the name of a macro")
     end
 
     # Runs again every macro expansion that listed methods of a type whose

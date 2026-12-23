@@ -1165,13 +1165,8 @@ class Crystal::Call
     recalculate
   end
 
-  # The macro this call names, looked up from *node_scope* as the compiler
-  # looks up any macro call: the scope given to `with ... yield`, the
-  # scope itself, `Object` for a module, the program, then the call's file.
-  # *node_scope* defaults to the scope the main pass gave this call; a
-  # caller that reads a body before that pass gives the body's own scope.
-  def lookup_macro(node_scope : Type = scope) : Macro?
-    in_macro_target(node_scope) do |target|
+  def lookup_macro
+    in_macro_target do |target|
       result = target.lookup_macro(name, args, named_args)
       case result
       when Macro
@@ -1184,18 +1179,14 @@ class Crystal::Call
     end
   end
 
-  # Yields each place a macro call written in *node_scope* is looked up
-  # from, in order, until the block returns something, and returns that.
-  def in_macro_target(node_scope : Type = scope, & : Type -> T) : T forall T
+  def in_macro_target(&)
     if with_scope = self.with_scope
       macros = yield with_scope
       return macros if macros
     end
 
+    node_scope = scope
     node_scope = node_scope.base_type if node_scope.is_a?(VirtualType)
-    # Read from the scope given, so a call the main pass has not reached
-    # (it has no scope of its own yet) is looked up the same way.
-    program = node_scope.program
 
     macros = yield node_scope
 
