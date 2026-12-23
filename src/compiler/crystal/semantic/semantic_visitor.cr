@@ -234,6 +234,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
   def visit(node : Def)
     check_outside_exp node, "declare def"
+    take_out_bounds(node)
     node.hook_expansions.try &.each &.accept self
     node.set_type(@program.nil)
     false
@@ -322,6 +323,14 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   # reads every declaration, records them first to refuse a `@[Bounds]`.
   def drop_annotations : Nil
     @annotations = nil
+  end
+
+  # A def's annotations reach the first variable that its `method_added` hook
+  # declares or its body assigns. `@[Bounds]` belongs to the method alone, so
+  # it stays here; every other annotation goes on as it always has.
+  private def take_out_bounds(a_def : Def) : Nil
+    return unless list_of_bounds = a_def.annotations(@program.bounds_annotation)
+    @annotations = @annotations.try &.reject { |ann| list_of_bounds.any?(&.same?(ann)) }
   end
 
   # Returns free variables

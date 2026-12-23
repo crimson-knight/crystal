@@ -11,7 +11,7 @@ module Crystal
     # program declares them.
     def refuse_misplaced_bounds(ann : Annotation, scope : Type) : Nil
       name = ann.path.names.last
-      return unless name == "Bounds" || names_of_aliases.includes?(name)
+      return unless name.in?("Bounds", "MethodBounds") || names_of_aliases.includes?(name)
       ann.raise BOUNDS_PLACEMENT_ERROR if names_bounds_annotation?(ann.path, scope) || annotation_at?(ann.path, scope) == bounds_annotation
     end
 

@@ -114,25 +114,6 @@ describe Crystal::InferReuse::FileEdit do
     refusal_of(OLD_TEXT.sub("class Greeter\n", "class Greeter\n  @[AlwaysInline]\n  def other\n  end\n")).should contain("outside a method body")
   end
 
-  it "refuses a method added or removed right after an annotation, which would change the method it applies to" do
-    annotated = OLD_TEXT.sub("  def greet", "  @[AlwaysInline]\n  def greet")
-    between = OLD_TEXT.sub("  def greet", "  @[AlwaysInline]\n  def other\n  end\n\n  def greet")
-    message = "an annotation applies to the added or removed method"
-    refusal_of(between, annotated).should contain("greeter.cr:4: #{message} 'other'")
-    refusal_of(annotated, between).should contain("greeter.cr:4: #{message} 'other'")
-    refusal_of(annotated.sub("(name : String) : String", "(name : String) : String?"), annotated).should contain("#{message} 'greet'")
-    private_between = annotated.sub("  def greet", "  private def other\n  end\n\n  def greet")
-    refusal_of(private_between, annotated).should contain("#{message} 'other'")
-  end
-
-  it "takes a method added before an annotation, or after the method it applies to" do
-    annotated = OLD_TEXT.sub("  def greet", "  @[AlwaysInline]\n  def greet")
-    before = annotated.sub("  @[AlwaysInline]", "  def other\n  end\n\n  @[AlwaysInline]")
-    compare(before, annotated).list_of_added_defs.map(&.new_def.name).should eq(["other"])
-    after = annotated.sub("  private def shout", "  def other\n  end\n\n  private def shout")
-    compare(after, annotated).list_of_added_defs.map(&.new_def.name).should eq(["other"])
-  end
-
   it "refuses moving a line that uses __LINE__" do
     with_line = OLD_TEXT.sub(%(puts Greeter.new.greet("x")), %(puts __LINE__))
     refusal_of(with_line.sub("    \"Hello", "    1\n    \"Hello"), with_line).should contain("uses __LINE__")

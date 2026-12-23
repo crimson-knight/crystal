@@ -51,6 +51,10 @@ module Crystal
       # Takes the parameter name the error messages report.
       def initialize(@field : String)
         @list_of_open_constants = [] of Const
+        # Every constant's number, so one that many others use is computed
+        # once.
+        @value_by_constant = {} of Const => Number::Primitive
+        @value_by_constant.compare_by_identity
       end
 
       # Returns the number *limit* names: a constant path, or one a minus
@@ -75,6 +79,9 @@ module Crystal
         when Type
           path.raise "expected a number or a constant for '#{@field}', got type #{target}"
         when Nil
+          if private_constant = scope.lookup_path(path, include_private: true)
+            path.raise "private constant #{private_constant} referenced for '#{@field}'"
+          end
           path.raise "undefined constant #{path} for '#{@field}'"
         else
           path.raise "expected a number or a constant for '#{@field}', got #{target}"
@@ -82,6 +89,10 @@ module Crystal
       end
 
       private def value_of(constant : Const) : Number::Primitive
+        @value_by_constant[constant] ||= compute(constant)
+      end
+
+      private def compute(constant : Const) : Number::Primitive
         if @list_of_open_constants.includes?(constant)
           raise Refusal.new(constant == @list_of_open_constants.first ? "it depends on itself" : "#{constant} depends on itself")
         end

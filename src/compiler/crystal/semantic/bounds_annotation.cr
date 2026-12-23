@@ -59,11 +59,40 @@ module Crystal
           if waits_for_a_call?(restriction, method, scope)
             pair.raise "@[Bounds] needs a concrete type for '#{key}', not #{restriction}"
           end
+          if free_variable = free_variable_in(pair.value, method)
+            free_variable.raise "'#{free_variable}' is a free variable of '#{method.name}', not a constant, in the bound for '#{key}'"
+          end
           type = scope.lookup_type(restriction, allow_typeof: false)
           by_field[key] = new(key, type.remove_alias, pair.value, scope)
         end
       end
       by_field
+    end
+
+    # The first path in *rule* whose name the method body would read as one
+    # of the method's `forall` variables, not as a constant or a class.
+    private def self.free_variable_in(rule : ASTNode, method : Def) : Path?
+      list_of_names = method.free_vars || return
+      finder = FreeVariableFinder.new(list_of_names)
+      rule.accept(finder)
+      finder.found
+    end
+
+    # Finds the first path that starts with one of the given names.
+    private class FreeVariableFinder < Visitor
+      getter found : Path?
+
+      def initialize(@list_of_names : Array(String))
+      end
+
+      def visit(node : Path) : Bool
+        @found ||= node if !node.global? && @list_of_names.includes?(node.names.first)
+        false
+      end
+
+      def visit(node : ASTNode) : Bool
+        @found.nil?
+      end
     end
 
     # Returns the ordinary parameter *pair* names. Raises TypeException for a
@@ -106,6 +135,7 @@ module Crystal
     # Reads a type restriction for what only a call can settle:
     #
     # - `typeof(...)`, which is typed where it is used;
+    # - `_`, which takes the type of the argument;
     # - `self` in a generic type, which is the type before its parameters
     #   are known;
     # - a path that starts with a `forall` variable or a type parameter of
@@ -130,6 +160,11 @@ module Crystal
       end
 
       def visit(node : TypeOf) : Bool
+        @found = true
+        false
+      end
+
+      def visit(node : Underscore) : Bool
         @found = true
         false
       end
@@ -234,8 +269,9 @@ module Crystal
         @minimum = first
         @maximum = last
       when ArrayLiteral
-        if rule.elements.empty? || rule.of || rule.name || @element_type
-          rule.raise "@[Bounds] expects a nonempty list of scalar literals for '#{@field}'"
+        rule.raise "@[Bounds] expects a nonempty list of scalar literals for '#{@field}'" if rule.elements.empty?
+        if rule.of || rule.name
+          rule.raise "write the allowed values for '#{@field}' as a plain list, such as [1, 2], without a type or a percent literal"
         end
         unless @value_type == @value_type.program.string || @value_type.bool_type? || integer? || @value_type.is_a?(FloatType)
           rule.raise "allowed-value lists take String, Bool, integer or float values; '#{@field}' is #{@value_type}"
@@ -427,6 +463,12 @@ module Crystal
       if @value_type == @value_type.program.float
         node.raise "@[Bounds] needs Float32 or Float64 for '#{@field}', not the abstract Float"
       end
+      if @value_type == @value_type.program.number
+        node.raise "@[Bounds] needs one number type for '#{@field}', not the abstract Number"
+      end
+      if @value_type.is_a?(GenericType)
+        node.raise "@[Bounds] needs the arguments of the generic type for '#{@field}', not #{@value_type} alone"
+      end
       node.raise "a range applies to numbers, String characters, Array items or Bytes; '#{@field}' is #{@value_type}"
     end
 
@@ -453,6 +495,9 @@ module Crystal
       second = parts[1]?
       class_name = second if parts.size == 3 || second.is_a?(Path)
       message = parts.size == 3 ? parts[2] : (second unless class_name)
+      if message.is_a?(StringInterpolation)
+        message.raise "the rejection message for '#{@field}' must be one string in quotes, written without a heredoc or an interpolation"
+      end
       unless parts.size.in?(2, 3) && (limit.is_a?(RangeLiteral) || limit.is_a?(ArrayLiteral)) &&
              (class_name.nil? || class_name.is_a?(Path)) &&
              (message.nil? || (message.is_a?(StringLiteral) && !message.value.blank?))

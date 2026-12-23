@@ -29,7 +29,7 @@
   compiler checks every declaration, used or not. The annotation declares;
   the method keeps its own guard.
 
-  Upgrade notes: the annotation is `Crystal::Bounds`, and `@[Bounds]` names
+  Upgrade notes: the annotation is `Crystal::MethodBounds`, and `@[Bounds]` names
   it wherever a program has no annotation of its own called `Bounds`. No
   top-level name is taken: your own `Bounds` type or annotation keeps
   working. Macros can see the declarations on `Time.days_in_month`,

@@ -13,9 +13,6 @@ module Crystal::InferReuse
   #   the blank lines around it);
   # * a whole such method removed, the same way.
   #
-  # An added or removed method has no annotation right before it: the
-  # annotation would move to that method, or from it to the next one.
-  #
   # Every other line must read the same, in the same order, so that each node
   # outside those methods keeps its place up to a whole-line move, which
   # `#line_shift` gives. Anything else raises `Refusal`.
@@ -72,10 +69,9 @@ module Crystal::InferReuse
   end
 
   # A method as `FileEditComparison` sees it: where its header and body are,
-  # the classes and modules around it, and whether an annotation is written
-  # right before it.
+  # and the classes and modules around it.
   record DefSpan, a_def : Def, list_of_scopes : Array(ASTNode), key : String,
-    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32, annotated : Bool do
+    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32 do
     # The lines strictly inside the body (possibly none).
     def body_range : Range(Int32, Int32)
       (header_last_line + 1)..(end_line - 1)
@@ -129,8 +125,6 @@ module Crystal::InferReuse
       end
 
       list_of_line_pairs = paired_outside_lines(old_skipped, new_skipped, old_absorbable, new_absorbable)
-      list_of_old_spans.each_with_index { |span, index| check_not_annotated(span) unless old_matched.includes?(index) }
-      list_of_new_spans.each_with_index { |span, index| check_not_annotated(span) unless new_matched.includes?(index) }
 
       edit_changes = [] of FileEdit::ChangedDef
       list_of_pairs.each do |(old_index, new_index)|
@@ -177,31 +171,26 @@ module Crystal::InferReuse
 
       list_of_lines = text.split('\n')
       result = [] of DefSpan
-      collect_defs(node, [] of ASTNode, annotated: false) do |a_def, list_of_scopes, annotated|
-        result << span_of(a_def, list_of_scopes, list_of_lines, annotated)
+      collect_defs(node, [] of ASTNode) do |a_def, list_of_scopes|
+        result << span_of(a_def, list_of_scopes, list_of_lines)
       end
       result
     end
 
-    # *annotated* says whether an annotation is written right before *node*.
-    private def collect_defs(node : ASTNode, list_of_scopes : Array(ASTNode), annotated : Bool, &block : Def, Array(ASTNode), Bool ->) : Nil
+    private def collect_defs(node : ASTNode, list_of_scopes : Array(ASTNode), &block : Def, Array(ASTNode) ->) : Nil
       case node
       when Expressions
-        after_annotation = annotated
-        node.expressions.each do |expression|
-          collect_defs(expression, list_of_scopes, after_annotation, &block)
-          after_annotation = expression.is_a?(Annotation)
-        end
+        node.expressions.each { |expression| collect_defs(expression, list_of_scopes, &block) }
       when ClassDef, ModuleDef
-        collect_defs(node.body, list_of_scopes + [node.as(ASTNode)], annotated: false, &block)
+        collect_defs(node.body, list_of_scopes + [node.as(ASTNode)], &block)
       when VisibilityModifier
-        collect_defs(node.exp, list_of_scopes, annotated, &block)
+        collect_defs(node.exp, list_of_scopes, &block)
       when Def
-        block.call(node, list_of_scopes, annotated)
+        block.call(node, list_of_scopes)
       end
     end
 
-    private def span_of(a_def : Def, list_of_scopes : Array(ASTNode), list_of_lines : Array(String), annotated : Bool) : DefSpan
+    private def span_of(a_def : Def, list_of_scopes : Array(ASTNode), list_of_lines : Array(String)) : DefSpan
       location = a_def.location || raise Refusal.new("#{@filename}: method '#{a_def.name}' has no location")
       end_location = a_def.end_location || raise Refusal.new("#{@filename}: method '#{a_def.name}' has no end location")
       first_line = location.line_number
@@ -228,14 +217,7 @@ module Crystal::InferReuse
         end
         (first_line..header_last_line).each { |line| io << list_of_lines[line - 1]?.try(&.strip) << '\n' }
       end
-      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line, annotated)
-    end
-
-    # Refuses an added or removed method with an annotation right before it:
-    # the kept program holds that annotation on another method.
-    private def check_not_annotated(span : DefSpan) : Nil
-      return unless span.annotated
-      raise Refusal.new("#{@filename}:#{span.first_line}: an annotation applies to the added or removed method '#{span.a_def.name}'")
+      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line)
     end
 
     # Pairs old and new methods with the same scopes and header text, in

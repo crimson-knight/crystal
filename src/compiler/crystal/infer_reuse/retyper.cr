@@ -360,6 +360,7 @@ module Crystal::InferReuse
     private def retype_changed_defs : Nil
       return if @list_of_file_edits.empty? && @list_of_new_files.empty? && @list_of_top_level_edits.empty?
 
+      check_moves_no_bounds
       def_by_location = program_defs_by_location(@list_of_file_edits.map(&.filename).to_set)
       types_before = program.after_inference_types.size
       generic_instances_before = program.generic_instance_count
@@ -730,6 +731,20 @@ module Crystal::InferReuse
       raise Refusal.new("looking up the call to '#{call.name}' again raised #{ex.class}: #{ex.message}")
     end
 
+    # Refuses when an edit adds or removes a method in a file that has a
+    # method with `@[Bounds]`: the annotation, or a macro that writes it, may
+    # now stand above another method.
+    private def check_moves_no_bounds : Nil
+      return if program.list_of_bounded_methods.empty?
+      edited_filenames = @list_of_file_edits.compact_map { |edit| edit.filename unless edit.bodies_only? }.to_set
+      return if edited_filenames.empty?
+      program.list_of_bounded_methods.each do |method|
+        filename = method.location.try(&.expanded_location).try(&.original_filename)
+        next unless filename && edited_filenames.includes?(filename)
+        raise Refusal.new("#{filename} has a method with @[Bounds], and a method was added or removed there")
+      end
+    end
+
     # Adds a method the new text defines to the type its classes and modules
     # name, as the top-level pass would have.
     private def add_def(added : FileEdit::AddedDef) : Def
@@ -780,6 +795,10 @@ module Crystal::InferReuse
         refuse.call(reason)
       end
       check_name_not_queried(a_def.name, target, refuse)
+      # A fresh build reports a `@[Bounds]` on a parameter.
+      (a_def.args + [a_def.double_splat, a_def.block_arg].compact).each do |parameter|
+        parameter.parsed_annotations.try &.each { |ann| program.refuse_misplaced_bounds(ann, target) }
+      end
 
       normalized = program.normalize(a_def).as?(Def) || refuse.call("does not normalize to a method")
       replaced = target.add_def(normalized)

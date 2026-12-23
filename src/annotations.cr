@@ -234,11 +234,11 @@ module Crystal
   # override without its own `@[Bounds]` has no bound, and documentation
   # inherited with `:inherit:` does not carry it.
   #
-  # The annotation is `Crystal::Bounds`; `@[Bounds]` names it wherever your
+  # The annotation is `Crystal::MethodBounds`; `@[Bounds]` names it wherever your
   # program has no annotation of its own called `Bounds`. Your own type of that
   # name stays yours. To give the annotation another name or to read it in a
-  # macro, write the full name: `alias Limits = Crystal::Bounds`,
-  # `method.annotation(Crystal::Bounds)`.
+  # macro, write the full name: `alias Limits = Crystal::MethodBounds`,
+  # `method.annotation(Crystal::MethodBounds)`.
   #
   # Each named argument refers to an ordinary parameter, by its internal name,
   # or to the result (`returns`). Splat (`*args`), double splat and block
@@ -319,6 +319,6 @@ module Crystal
   # In a message, `%{value}` stands for the refused value as `#{value}`
   # renders it, and `%%` is a percent sign, so `%%{value}` is the literal text
   # `%{value}`. Any other `%` sequence is an error.
-  annotation Bounds
+  annotation MethodBounds
   end
 end

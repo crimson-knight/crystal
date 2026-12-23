@@ -488,25 +488,33 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
-  it "types the whole program again when a method comes between an annotation and its method, or leaves from there" do
+  it "types the whole program again when a method is added or removed in a file with a @[Bounds], and only then" do
     with_project("infer-reuse-moved-annotation") do |project|
       total = "  def total : Int32\n"
       bonus = "  def bonus : Int32\n    5\n  end\n\n"
-      annotated = MAIN.sub(total, "  @[AlwaysInline]\n#{total}")
-      between = MAIN.sub(total, "  @[AlwaysInline]\n#{bonus}#{total}")
-      project.write("main.cr", annotated)
-      expect_build(project, "Hello world\n11\n0\n", reused: false)
-      project.write("main.cr", between)
-      report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("an annotation applies to the added or removed method 'bonus'")
-      project.write("main.cr", annotated)
-      report = expect_build(project, "Hello world\n11\n0\n", reused: false)
-      report["reason"].as_s.should contain("an annotation applies to the added or removed method 'bonus'")
+      # Another annotation, also right above the added method, changes nothing.
+      ["@[AlwaysInline]", "@[NoInline]"].each_with_index do |other, index|
+        annotated = MAIN.sub(total, "  #{other}\n#{total}")
+        project.write("main.cr", annotated)
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        project.write("main.cr", index == 0 ? annotated.sub(total, "#{bonus}#{total}") : annotated.sub("  #{other}\n", "#{bonus}  #{other}\n"))
+        project.build(verify: false)[2]["reused"].as_bool.should be_true
+      end
 
-      # With the blank line and the method after it, the edit is an ordinary
-      # added method.
-      project.write("main.cr", annotated.sub("  @[AlwaysInline]\n", "#{bonus}  @[AlwaysInline]\n"))
-      expect_build(project, "Hello world\n11\n0\n", reused: true)
+      greet = "  def greet(name : String) : String\n"
+      bounded = MAIN.sub(greet, "  @[Bounds(name: 1..9)]\n#{greet}")
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      # A changed body adds and removes no method.
+      project.write("main.cr", bounded.sub("Hello", "Howdy"))
+      expect_build(project, "Howdy world\n11\n0\n", reused: true)
+      project.write("main.cr", bounded.sub("Hello", "Howdy").sub(total, "#{bonus}#{total}"))
+      report = expect_build(project, "Howdy world\n11\n0\n", reused: false)
+      report["reason"].as_s.should contain("has a method with @[Bounds], and a method was added or removed there")
+
+      # A method added to another file keeps the program.
+      project.write("helper.cr", HELPER.sub("  def self.value", "  def self.spare : Int32\n    2\n  end\n\n  def self.value"))
+      project.build(verify: false)[2]["reused"].as_bool.should be_true
     end
   end
 
@@ -584,6 +592,8 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   constant = "macro mark(name)\n  #{bounded_text}\n  def marked(x : Int32)\n  end\nend\nmark(1)\n\nprivate def mark(name)\n  name + 100\nend\nprivate LIMIT = VALUE\nputs LIMIT\n"
   other_file = "macro mark(x)\n  #{bounded_text}\n  y = {{x}}\nend\n\nprivate def mark(x)\n  x + 1\nend\n"
   sample = "class Sample\n  def original : Int32\n    1\n  end\nend\nputs Sample.new.original\n"
+  bounded_sample = "class Sample\n  BEFORE\n  def original(x : Int32) : Int32\n    x\n  end\nend\nputs Sample.new.original(1)\n"
+  spare = "  def spare(z : Int32) : Int32\n    z\n  end\n\n  def original"
   requires = "require \"./helper\"\nrequire \"./routes\"\n"
   {
     "a body that names an alias of an alias, beside another annotation"  => {"main.cr", tree.sub("PARAMETER", "@[Deprecated] n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
@@ -594,8 +604,12 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     "a typeof of a call that reaches the method the block runs with"     => {"routes.cr", "puts 5\n", "puts 5\n", "configure do\n  list = [] of typeof(mark(1))\n  list << 3\n  puts list\nend\n", method_of_foo, "[3]\n"},
     "a call through a free variable that has the name of a class"        => {"main.cr", free_variable.sub("BODY", "7"), "forall T\n  7", "forall T\n  T.limits", HELPER, "7\n"},
     "a private constant whose value calls a private method"              => {"main.cr", constant.sub("VALUE", "101"), "LIMIT = 101", "LIMIT = mark(1)", HELPER, "101\n"},
-    "a method inserted under @[TypeOnce]"                                => {"main.cr", sample.sub("  def original", "  @[TypeOnce]\n  def original"), "  @[TypeOnce]\n", "  @[TypeOnce]\n  def spare\n    2\n  end\n\n", HELPER, nil},
     "a method with the name of a macro"                                  => {"main.cr", "macro spare\nend\n\n#{sample}", "class Sample\n", "class Sample\n  def spare : Int32\n    2\n  end\n\n", HELPER, "1\n"},
+    "a method added with @[Bounds] on its parameter"                     => {"main.cr", sample, "class Sample\n", "class Sample\n  def spare(#{bounded_text} x : Int32) : Int32\n    x\n  end\n\n", HELPER, nil},
+    "a class method added with @[Bounds] on its parameter"               => {"main.cr", sample, "class Sample\n", "class Sample\n  def self.spare(#{bounded_text} x : Int32) : Int32\n    x\n  end\n\n", HELPER, nil},
+    "a method added below @[Bounds] and macro code that writes nothing"  => {"main.cr", bounded_sample.sub("BEFORE", "#{bounded_text}\n  {% if flag?(:never) %}\n    puts 1\n  {% end %}"), "  def original", spare, HELPER, nil},
+    "a method added below a macro call that writes @[Bounds]"            => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits")}", "  def original", spare, HELPER, nil},
+    "a method removed below a macro call that writes @[Bounds]"          => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits").sub("  def original", "  def spare(x : Int32) : Int32\n    x\n  end\n\n  def original").sub("original(x : Int32)", "original(y : Int32)").sub("    x\n  end\nend", "    y\n  end\nend")}", "  def spare(x : Int32) : Int32\n    x\n  end\n\n", "", HELPER, nil},
     "that call, in a method the program calls"                           => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\ngo\n", "  1\n", "  mark(1)\n", other_file, nil},
     "a call to a macro of a file whose private method has the same name" => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\n", "  1\n", "  mark(1)\n", other_file, ""},
   }.each do |edit, (name, text, before, after, helper, printed_after)|
@@ -618,6 +632,29 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         result.status.success?.should eq(fresh.status.success?)
         result.error.should eq(fresh.error)
         Process.capture_result(File.join(project.directory, "fresh")).output.should eq(printed) if printed
+      end
+    end
+  end
+
+  # A required file reaches the compiler the same way with and without
+  # `--incremental`, so both commands are checked.
+  it "refuses a @[Bounds] above a require or at the end of a required file, whatever the next file declares" do
+    with_project("bounds-end-of-file") do |project|
+      message = "@[Bounds] applies to methods"
+      method = "def read(x : Int32) : Int32\n  x\nend\n"
+      {
+        "at the end of the first file" => {"require \"./first\"\nrequire \"./second\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
+        "above a require"              => {"@[Bounds(x: 1..2)]\nrequire \"./second\"\nputs read(1)\n", "", method, false},
+        "on the method"                => {"require \"./first\"\nrequire \"./second\"\nputs read(1)\n", "", "@[Bounds(x: 1..2)]\n#{method}", true},
+      }.each_value do |(main, first, second, accepted)|
+        project.write("main.cr", main)
+        project.write("first.cr", first)
+        project.write("second.cr", second)
+        [["build", "main.cr", "-o", "app"], ["build", "--incremental", "main.cr", "-o", "app"], ["docs", "main.cr", "-o", "docs", "--project-name=P", "--project-version=1"]].each do |arguments|
+          result = capture_result_within([crystal, *arguments], env: {"CRYSTAL_CACHE_DIR" => File.join(project.directory, "cache")}, chdir: project.directory)
+          result.status.success?.should eq(accepted)
+          (result.output + result.error).should contain(message) unless accepted
+        end
       end
     end
   end

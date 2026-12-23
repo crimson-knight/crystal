@@ -1021,6 +1021,19 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     super
   end
 
+  # An annotation above a `require` belongs to nothing.
+  def visit(node : Require) : Bool
+    record_unclaimed_annotations
+    super
+  end
+
+  # An annotation left at the end of a file belongs to nothing.
+  private def require_file(node : Require, filename : String) : FileNode
+    file_node = super
+    record_unclaimed_annotations
+    file_node
+  end
+
   # An annotation left at the end of a type's body belongs to nothing, and
   # its name is one the body can see.
   def pushing_type(type : ModuleType, &)
@@ -1485,6 +1498,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       expansion = expand_macro(hook.macro, hook.macro, visibility: :public) do
         @program.expand_macro hook.macro.body, hook.scope
       end
+      # The next hook's code belongs to another place.
+      record_unclaimed_annotations
       program.add_finished_hook(hook.scope, hook.macro, expansion)
     end
   end

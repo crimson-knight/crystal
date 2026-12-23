@@ -347,9 +347,10 @@ module Crystal
       types["TypeBound"] = @type_bound_annotation = AnnotationType.new self, self, "TypeBound"
 
       # `@[Bounds]` names this one wherever the program declares no annotation
-      # of that name (`SemanticVisitor#lookup_annotation`), so the top-level
-      # name stays free for the program's own types.
-      crystal.types["Bounds"] = @bounds_annotation = AnnotationType.new self, crystal, "Bounds"
+      # of that name (`SemanticVisitor#lookup_annotation`), so the name
+      # `Bounds` stays free for the program's own types, also in code that
+      # reopens or includes `Crystal`.
+      crystal.types["MethodBounds"] = @bounds_annotation = AnnotationType.new self, crystal, "MethodBounds"
 
       # definition in `macros/types.cr`
       define_macro_types
