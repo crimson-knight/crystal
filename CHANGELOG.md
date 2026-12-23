@@ -37,10 +37,11 @@ alias named below.
   the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
 
 - **LLVM.** Our own builds use LLVM 21. The whole test suite runs with
-  LLVM 21 on macOS and with LLVM 20 on Linux. A compiler built with LLVM 16
-  works, but optimizes a release build as one module instead of splitting it;
-  the macOS tests cover LLVM 16 without the 30 examples that need the split
-  (named in `spec/compiler/needs_llvm_17.txt`). LLVM 17 to 19 are not covered.
+  LLVM 21 on macOS and on Linux, and with LLVM 20 on Linux in every pull
+  request. A compiler built with LLVM 16 works, but optimizes a release build
+  as one module instead of splitting it; the macOS tests cover LLVM 16 without
+  the 30 examples that need the split (named in
+  `spec/compiler/needs_llvm_17.txt`). LLVM 17 to 19 are not covered.
 
 - A program that loads the compiler's own syntax (`compiler/crystal/syntax`)
   can read a certificate directory with
