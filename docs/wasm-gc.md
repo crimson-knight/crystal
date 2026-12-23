@@ -57,28 +57,28 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 
 ## Ladder
 
-The compiler and prelude sources at `b33dfcbf2` produced all 16 modules on the Studio. Binaryen 126 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `0453168b6` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+The compiler and prelude at `2fb179a82` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
 
 | Rung | Behavior | Evidence | Bytes |
 | --- | --- | --- | ---: |
-| 01 | Literal line | Pass | 626 |
-| 02 | Checked arithmetic and overflow rescue | Pass | 1,636 |
-| 03 | While, conditionals and recursion | Pass | 1,157 |
-| 04 | Mutable class instances | Pass | 1,266 |
-| 05 | Virtual dispatch | Pass | 907 |
-| 06 | Nilable and reference unions | Pass | 1,251 |
-| 07 | Mixed unions | Pass | 1,163 |
-| 08 | Generic specializations | Pass | 1,120 |
-| 09 | Struct assignment | Pass | 1,307 |
-| 10 | Yield, break and next | Pass | 1,225 |
-| 11 | Independent captured state | Pass | 1,320 |
-| 12 | Raise, rescue and ensure | Pass | 1,192 |
-| 13 | String building and UTF-8 indexing | Pass | 3,798 |
-| 14 | Array growth and bounds | Pass | 3,958 |
-| 15 | Hash update and missing lookup | Pass | 6,602 |
-| 16 | Retained linked graph under allocation | Pass | 2,282 |
+| 01 | Literal line | Pass | 749 |
+| 02 | Checked arithmetic and overflow rescue | Pass | 1,620 |
+| 03 | While, conditionals and recursion | Pass | 1,014 |
+| 04 | Mutable class instances | Pass | 1,160 |
+| 05 | Virtual dispatch | Pass | 1,053 |
+| 06 | Nilable and reference unions | Pass | 1,390 |
+| 07 | Mixed unions | Pass | 1,275 |
+| 08 | Generic specializations | Pass | 964 |
+| 09 | Struct assignment | Pass | 1,184 |
+| 10 | Yield, break and next | Pass | 1,206 |
+| 11 | Independent captured state | Pass | 1,307 |
+| 12 | Raise, rescue and ensure | Pass | 1,248 |
+| 13 | String building and UTF-8 indexing | Pass | 3,471 |
+| 14 | Array growth and bounds | Pass | 3,248 |
+| 15 | Hash update and missing lookup | Pass | 4,777 |
+| 16 | Retained linked graph under allocation | Pass | 1,531 |
 
-A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module measured 247 bytes after optimization and wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
+A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
 
 The graph fixture constructed 32,768 chains of 128 links and retained two other links. Both engines printed `255`, `266338304` and `0` on separate lines.
 
