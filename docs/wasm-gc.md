@@ -4,16 +4,19 @@ The experimental `wasm32-gc` target emits a command module for hosts with WebAss
 
 ## Build and run
 
-Use the compiler built from this checkout. The tool bootstrap verifies release archives against SHA-256. The host bootstrap installs Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 on arm64 macOS.
+Use the compiler built from this checkout. On Linux x86_64, Linux aarch64 and macOS arm64, `--gc-spec` installs Binaryen 126 and Node 25.2.1 after verifying the SHA-256 of each archive.
 
 ```sh
-scripts/wasm32-tools.sh --gc
-scripts/wasm32-tools.sh --gc-host
+scripts/wasm32-tools.sh --gc-spec
 eval "$(scripts/wasm32-tools.sh --env)"
+bin/crystal spec spec/compiler/codegen_wasm_gc
 printf 'puts "hello"\n' > hello.cr
 bin/crystal build --target wasm32-gc --prelude wasm_gc/prelude hello.cr -o hello.wasm
-bin/crystal spec spec/compiler/codegen_wasm_gc
 ```
+
+If an example needs `wasm-opt` or `node` and the tool is missing from `PATH`, the example is pending with an install hint. The fork's compiler slices set `CRYSTAL_SPEC_REQUIRE_WASM_GC=1` so a missing tool fails the example. In-memory checks run either way.
+
+For validation alone, use `scripts/wasm32-tools.sh --gc`. On macOS arm64, `scripts/wasm32-tools.sh --gc-host` installs Node and Chrome Headless Shell 137.0.7151.119 for the host checks.
 
 The modules use `try_table` for exception handling. Older versions such as Node 23.6.0 require `--experimental-wasm-exnref`.
 
