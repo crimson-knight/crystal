@@ -228,9 +228,6 @@ class Crystal::WasmGC::Lowering
       return
     elsif type == @program.char
       print_char(argument)
-    elsif type.is_a?(FloatType)
-      code.op(0xbb) if type.bytes == 4
-      print_decimal
     elsif type.is_a?(IntegerType)
       print_integer(type.signed?, type.bytes == 8)
     end
@@ -284,27 +281,5 @@ class Crystal::WasmGC::Lowering
     code.op(0x0d).u(0)
     leave
     code.i(1).load(bytes).op(0xd4).load(offset).i(length).load(offset).op(0x6b).op(0x10).u(@write)
-  end
-
-  # Fixed notation for the finite, small decimal values in the M1 prelude.
-  private def print_decimal : Nil
-    magnitude = @frame.reserve(F64)
-    digit = @frame.reserve(I32)
-    remaining = @frame.reserve(I32)
-    code.store(magnitude).load(magnitude).double(0.0).op(0x63)
-    enter(4)
-    write_byte(1, 45)
-    leave
-    code.load(magnitude).op(0x99).op(0x22).u(magnitude).op(0xab)
-    print_integer(false)
-    write_byte(1, 46)
-    code.i(15).store(remaining)
-    enter(3)
-    code.load(magnitude).load(magnitude).op(0x9d).op(0xa1).double(10.0).op(0xa2)
-    code.op(0x22).u(magnitude).op(0xab).store(digit)
-    code.i(1).load(digit).i(48).op(0x6a).i(1).gc(6).u(BYTES).i(0).i(1).op(0x10).u(@write)
-    code.load(remaining).i(1).op(0x6b).op(0x22).u(remaining).i(0).op(0x4b)
-    code.load(magnitude).load(digit).op(0xb8).op(0x62).op(0x71).op(0x0d).u(0)
-    leave
   end
 end
