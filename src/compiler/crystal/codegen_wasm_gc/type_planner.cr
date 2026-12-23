@@ -4,6 +4,10 @@ module Crystal::WasmGC
   # All layouts belong to the same recursion group. Type tests use the
   # engine's runtime types, so the first Crystal field lives at offset zero.
   class TypePlanner
+    # Raised during layout so the visitor can attach the triggering source token.
+    class UnsupportedNumber < Exception
+    end
+
     private I32   = 0x7f_u8
     private EQREF = 0x6d_u8
 
@@ -19,7 +23,7 @@ module Crystal::WasmGC
       concrete = type.remove_alias.remove_typedef
       case concrete
       when IntegerType
-        raise CompilerError.new("wasm32-gc: unsupported number #{type}") if concrete.bytes > 8
+        raise UnsupportedNumber.new("#{type} (unsupported number)") if concrete.bytes > 8
         return 0x78_u8 if packed && concrete.bytes == 1
         return 0x77_u8 if packed && concrete.bytes == 2
         concrete.bytes == 8 ? 0x7e_u8 : I32

@@ -12,13 +12,31 @@ class Crystal::WasmGC::Lowering
     elsif type.is_a?(IntegerType) && type.bytes == 8
       code.wide(node.integer_value.to_i64!)
     else
-      node.raise "wasm32-gc unsupported number #{type}"
+      node.raise "wasm32-gc does not support #{type} (unsupported number)"
     end
   end
 
   private def arithmetic(node : Call, target : Def, receiver : UInt32, argument : UInt32) : Nil
     type = target.owner
+    other = target.args.first.type
     operation = target.name
+    if type != other
+      # Only the widening integer path handles differing operand types.
+      unless type.is_a?(IntegerType) && other.is_a?(IntegerType) && type.bytes <= 4 && other.bytes <= 4
+        node.raise "wasm32-gc does not support #{type} #{operation} #{other}"
+      end
+      case operation
+      when "==", "!=", "<", "<=", ">", ">="
+        extend_integer(receiver, type)
+        extend_integer(argument, other)
+        comparison(node, 0x51_u8, true, true)
+        return
+      when "+", "-", "*"
+        # Both operands are extended before the range check below.
+      else
+        node.raise "wasm32-gc does not support #{type} #{operation} #{other}"
+      end
+    end
     if type.is_a?(FloatType)
       code.load(receiver).load(argument)
       offset = type.bytes == 4 ? 0_u8 : 6_u8
@@ -69,7 +87,7 @@ class Crystal::WasmGC::Lowering
       code.load(receiver).load(argument)
       comparison(node, 0x46_u8, true, false)
     else
-      node.raise "wasm32-gc unsupported #{type} operator #{operation}"
+      node.raise "wasm32-gc does not support #{type} operator #{operation}"
     end
   end
 
@@ -92,7 +110,7 @@ class Crystal::WasmGC::Lowering
     when ">"  then code.op(less + step)
     when "<=" then code.op(less + 2_u8 * step)
     when ">=" then code.op(less + 3_u8 * step)
-    else           node.raise "wasm32-gc unsupported comparison #{node.name}"
+    else           node.raise "wasm32-gc does not support operator #{node.name}"
     end
   end
 
@@ -102,7 +120,7 @@ class Crystal::WasmGC::Lowering
     code.op(type.is_a?(IntegerType) && type.signed? ? 0xac_u8 : 0xad_u8)
   end
 
-  private def convert(source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
+  private def convert(node : Call, source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
     if source.is_a?(IntegerType) && destination.is_a?(IntegerType)
       if destination.bytes == 8
         extend_integer(receiver, source)
@@ -126,8 +144,21 @@ class Crystal::WasmGC::Lowering
           end
         end
       end
-    else
+    elsif source.is_a?(IntegerType) && destination.is_a?(FloatType)
+      opcode = destination.bytes == 4 ? 0xb2_u8 : 0xb7_u8
+      opcode += 2_u8 if source.bytes == 8
+      opcode += 1_u8 if source.unsigned?
+      code.load(receiver).op(opcode)
+    elsif source.is_a?(FloatType) && destination.is_a?(FloatType)
       code.load(receiver)
+      code.op(destination.bytes == 4 ? 0xb6_u8 : 0xbb_u8) if source != destination
+    elsif source == @program.char && destination == @program.int32
+      code.load(receiver)
+    elsif source.is_a?(IntegerType) && destination == @program.char
+      code.load(receiver)
+      code.op(0xa7) if source.bytes == 8
+    else
+      node.raise "wasm32-gc does not support conversion from #{source} to #{destination}"
     end
   end
 

@@ -24,6 +24,18 @@ end
 
 describe Crystal::WasmGC::Instructions do
   describe "#depth" do
+    it "distinguishes active blocks with identical labels and forgets closed targets" do
+      outer = Crystal::WasmGC::Instructions.new.open(2, label: :done)
+      inner = outer.open(2, label: :done)
+      inner.depth(inner).should eq(0_u32)
+      inner.depth(outer).should eq(1_u32)
+      branch = inner.open(4)
+      branch.depth(outer).should eq(2_u32)
+      parent = branch.close.close
+      parent.depth(outer).should eq(0_u32)
+      expect_raises(ArgumentError, "wasm32-gc branch outside function") { parent.depth(inner) }
+    end
+
     it "resolves a branch after entering and leaving a conditional" do
       outer = Crystal::WasmGC::Instructions.new.open(2, label: :done)
       branch = outer.open(4)

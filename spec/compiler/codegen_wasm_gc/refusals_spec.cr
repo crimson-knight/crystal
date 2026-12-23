@@ -67,6 +67,34 @@ describe "wasm32-gc refusals" do
   end
 
   describe "#visit" do
+    it "locates the read of a nonliteral constant" do
+      error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
+        compile_refusal("VALUE = 1 + 2\nputs VALUE")
+      end
+      (error.message || "").should contain("wasm32-gc does not support nonliteral constants")
+    end
+
+    it "locates executable code inside a type declaration" do
+      error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
+        compile_refusal("class Example\n  puts 1\nend")
+      end
+      (error.message || "").should contain("wasm32-gc does not support executable type bodies")
+    end
+
+    it "rejects an unsupported conversion at the call" do
+      error = expect_raises(ManagedCompilationError, /refusal\.cr:1:/) do
+        compile_refusal("puts 1.5.to_i32")
+      end
+      (error.message || "").should contain("wasm32-gc does not support conversion from Float64 to Int32")
+    end
+
+    it "locates a field initializer moved out of the class body by cleanup" do
+      error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
+        compile_refusal("class Example\n  @count = 23\n  def count : Int32\n    @count\n  end\nend\nputs Example.new.count")
+      end
+      (error.message || "").should contain("wasm32-gc does not support field initializers in type bodies")
+    end
+
     it_with_wasm_gc "leaves ordinary calls intact", node: true do
       run_managed_source(%(puts "ready")).should eq("ready\n")
     end

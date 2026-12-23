@@ -3,6 +3,43 @@ require "./spec_helper"
 describe "WasmGC language basics" do
   before_each { require_wasm_gc_tools }
 
+  it "reads literal constants, initializes a declared local and evaluates discarded assignments" do
+    source = <<-'CRYSTAL'
+      LABEL = "body"
+      ENABLED = true
+      LETTER = 'X'
+      label : String = LABEL
+      _ = puts label if ENABLED
+      puts LETTER
+      CRYSTAL
+    run_managed_source(source).should eq("body\nX\n")
+  end
+
+  it "evaluates the receiver once and tests the live member of a union" do
+    source = <<-'CRYSTAL'
+      def value(text : Bool) : Int32 | String
+        puts "receiver"
+        text ? "word" : 7
+      end
+
+      puts value(true).responds_to?(:bytesize)
+      puts value(false).responds_to?(:bytesize)
+      puts value(true)
+      puts value(false)
+      CRYSTAL
+    run_managed_source(source).should eq("receiver\ntrue\nreceiver\nfalse\nreceiver\nword\nreceiver\n7\n")
+  end
+
+  it "widens mixed integer comparisons and converts integer and float representations" do
+    source = <<-'CRYSTAL'
+      puts 1 < 4294967295_u32
+      puts 1_u32 < -1
+      puts 7.to_f64.to_f32
+      puts 2.5_f32.to_f64
+      CRYSTAL
+    run_managed_source(source).should eq("true\nfalse\n7.0\n2.5\n")
+  end
+
   describe "#!" do
     it "negates only false and nil and evaluates its operand once" do
       source = <<-'CRYSTAL'

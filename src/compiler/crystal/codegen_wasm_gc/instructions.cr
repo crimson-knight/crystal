@@ -116,6 +116,13 @@ module Crystal::WasmGC
       parent.depth(target) + 1_u32
     end
 
+    # A nonlocal exit can cross another block with the same symbolic label.
+    def depth(target : Instructions) : UInt32
+      return 0_u32 if same?(target)
+      parent = @parent || raise ArgumentError.new("wasm32-gc branch outside function")
+      parent.depth(target) + 1_u32
+    end
+
     # Appends all nested sequences in execution order.
     def emit_into(binary : Binary) : Nil
       @parts.each do |part|

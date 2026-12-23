@@ -29,56 +29,76 @@ class Crystal::WasmGC::Lowering
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
     else
-      node.raise "wasm32-gc unsupported buffer operation #{operation}"
+      node.raise "wasm32-gc does not support buffer operation #{operation}"
     end
   end
 
-  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, result : Type
-  @yield_sites = [] of YieldSite
-
-  private def inline_block(target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32), result : Type) : Nil
-    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables, result)
-    @yield_sites << site
-    @frame.bindings = {"self" => receiver}
+  private def inline_block(node : Call, target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32)) : Nil
+    bindings = {"self" => receiver}
+    if target.uses_block_arg? && (literal = block.fun_literal)
+      # Build the closure in the caller's lexical environment. The semantic
+      # pass has rewritten any yield in the callee as a call on this binding.
+      parameter = target.block_arg || node.raise "wasm32-gc does not support an unnamed captured block"
+      visit(literal)
+      slot = @frame.reserve(@plan.storage(literal.type))
+      @frame.types[slot] = literal.type
+      code.store(slot)
+      bindings[parameter.name] = slot
+    end
+    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables)
+    @frame.list_of_yield_sites << site
+    @frame.bindings = bindings
     @frame.owner = target.owner
-    @frame.variables = target.vars
     target.args.each_with_index { |arg, index| @frame.bindings[arg.name] = arguments[index] }
-    enter(2, @plan.storage(result), :yield_break)
+    prepare_captures(target.vars)
+    enter(2, @plan.storage(node.type), :yield_break)
+    @frame.push_target(node, code, node.type)
+    @frame.push_target(target, code, node.type)
     visit_as(target.body, target.type)
-    coerce(target.type, result)
+    coerce(target.type, node.type)
+    @frame.list_of_targets.pop
+    @frame.list_of_targets.pop
     leave
+    code.op(0) if node.type.no_return?
     @frame.bindings = site.bindings
     @frame.owner = site.owner
     @frame.variables = site.variables
-    @yield_sites.pop
+    @frame.list_of_yield_sites.pop
   end
 
   private def yield_block(node : Yield) : Nil
-    site = @yield_sites.last? || node.raise "wasm32-gc yield requires an attached block"
+    site = @frame.list_of_yield_sites.last? || node.raise "wasm32-gc does not support yield without an attached block"
+    node.raise "wasm32-gc does not support scoped yield" if node.scope
+    node.raise "wasm32-gc does not support splat block parameters" if site.block.splat_index
     caller = @frame.bindings
     owner = @frame.owner
     variables = @frame.variables
     bindings = site.bindings.dup
     node.exps.each_with_index do |expression, index|
-      visit(expression)
-      if parameter = site.block.args[index]?
-        slot = @frame.reserve(@plan.storage(expression.type))
-        @frame.types[slot] = expression.type
+      if (parameter = site.block.args[index]?) && parameter.name != "_"
+        type = parameter.type? || expression.type
+        visit_as(expression, type)
+        slot = @frame.reserve(@plan.storage(type))
+        @frame.types[slot] = type
         bindings[parameter.name] = slot
         code.store(slot)
       else
+        visit(expression)
         code.op(0x1a)
       end
     end
     @frame.bindings = bindings
     @frame.owner = site.owner
     @frame.variables = site.variables
-    outer = @frame.block_results
-    @frame.block_results = {site.result, node.type}
+    # A yield inside the block refers to the block of its lexical caller.
+    @frame.list_of_yield_sites.pop
     enter(2, @plan.storage(node.type), :yield_next)
+    @frame.push_target(site.block, code, node.type)
     visit_as(site.block.body, node.type)
+    @frame.list_of_targets.pop
     leave
-    @frame.block_results = outer
+    code.op(0) if node.type.no_return?
+    @frame.list_of_yield_sites << site
     @frame.bindings = caller
     @frame.owner = owner
     @frame.variables = variables
@@ -131,7 +151,8 @@ class Crystal::WasmGC::Lowering
       end
     end
     environment = @builder.add_struct(@plan.root_index, fields, mutable: false)
-    callee = Frame.new(outer.owner, definition.args.size.to_u32 + 1_u32, definition.type)
+    callee = Frame.new(outer.owner, definition.args.size.to_u32 + 1_u32)
+    callee.push_target(definition, nil, node.return_type)
     definition.args.each_with_index do |arg, index|
       slot = index.to_u32 + 1_u32
       callee.bindings[arg.name] = slot
@@ -152,7 +173,7 @@ class Crystal::WasmGC::Lowering
       code.load(0).cast(environment).gc(2).u(environment).u(position.to_u32).store(slot)
     end
     prepare_captures(definition.vars)
-    visit_as(definition.body, definition.type)
+    visit_as(definition.body, node.return_type)
     code.emit_into(body)
     @frame = outer
     code.op(0xd2).u(function_index)

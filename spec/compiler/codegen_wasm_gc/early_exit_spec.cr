@@ -1,0 +1,564 @@
+require "./spec_helper"
+
+describe "wasm32-gc early exits and exception handlers" do
+  before_each { require_wasm_gc_tools }
+
+  it "runs ensure once per iteration including break" do
+    source = <<-'CRYSTAL'
+      position = 0
+      while position < 3
+        begin
+          position += 1
+          break if position == 2
+        ensure
+          puts "cleanup"
+        end
+      end
+      puts position
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\ncleanup\n2\n")
+  end
+
+  it "clears a pending next before the next iteration" do
+    source = <<-'CRYSTAL'
+      position = 0
+      while position < 3
+        begin
+          position += 1
+          next if position == 2
+          puts position
+        ensure
+          puts "cleanup"
+        end
+      end
+      CRYSTAL
+    expected = "1\ncleanup\ncleanup\n3\ncleanup\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "runs cleanup when a rescue raises" do
+    source = <<-'CRYSTAL'
+      begin
+        begin
+          raise "first"
+        rescue
+          raise "caught"
+        ensure
+          puts "cleanup"
+        end
+      rescue error
+        puts error.message
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\ncaught\n")
+  end
+
+  it "keeps else outside the body's rescues" do
+    source = <<-'CRYSTAL'
+      begin
+        begin
+          puts "body"
+        rescue
+          puts "wrong handler"
+        else
+          raise "outer"
+        ensure
+          puts "cleanup"
+        end
+      rescue error
+        puts error.message
+      end
+      CRYSTAL
+    expected = "body\ncleanup\nouter\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "runs the yielding method's ensure on block break" do
+    source = <<-'CRYSTAL'
+      def around(&)
+        yield
+        puts "continued"
+      ensure
+        puts "cleanup"
+      end
+
+      around { break }
+      puts "after"
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\nafter\n")
+  end
+
+  it "returns an Int32 through ensure" do
+    source = <<-'CRYSTAL'
+      def answer : Int32
+        begin
+          return 1
+        ensure
+          puts "cleanup"
+        end
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n1\n")
+  end
+
+  it "returns from a rescue through ensure" do
+    source = <<-'CRYSTAL'
+      def answer : Int32
+        raise "first"
+      rescue
+        return 4
+      ensure
+        puts "cleanup"
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n4\n")
+  end
+
+  it "returns from the enclosing method through a yielding method's ensure" do
+    source = <<-'CRYSTAL'
+      def around(&)
+        yield
+      ensure
+        puts "cleanup"
+      end
+
+      def answer : Int32
+        around { return 5 }
+        0
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n5\n")
+  end
+
+  it "forwards an Int32 return through two cleanups in order" do
+    source = <<-'CRYSTAL'
+      def answer : Int32
+        begin
+          return 1
+        ensure
+          puts "inner"
+        end
+      ensure
+        puts "outer"
+      end
+
+      puts answer
+      CRYSTAL
+    expected = "inner\nouter\n1\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "propagates a raising ensure after normal completion" do
+    source = <<-'CRYSTAL'
+      begin
+        begin
+          puts "body"
+        rescue
+          puts "wrong handler"
+        ensure
+          puts "cleanup"
+          raise "replacement"
+        end
+      rescue error
+        puts error.message
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("body\ncleanup\nreplacement\n")
+  end
+
+  it "abandons a pending return if cleanup raises" do
+    source = <<-'CRYSTAL'
+      def answer : Int32
+        begin
+          return 2
+        rescue
+          puts "wrong handler"
+          0
+        ensure
+          puts "cleanup"
+          raise "replacement"
+        end
+      rescue error
+        puts error.message
+        3
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\nreplacement\n3\n")
+  end
+
+  it "abandons a pending break if cleanup raises" do
+    source = <<-'CRYSTAL'
+      begin
+        while true
+          begin
+            break
+          rescue
+            puts "wrong handler"
+          ensure
+            puts "cleanup"
+            raise "replacement"
+          end
+        end
+        puts "continued"
+      rescue error
+        puts error.message
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\nreplacement\n")
+  end
+
+  it "replaces a propagating exception when cleanup raises" do
+    source = <<-'CRYSTAL'
+      begin
+        begin
+          raise "original"
+        rescue IndexError
+          puts "wrong handler"
+        ensure
+          puts "cleanup"
+          raise IndexError.new("replacement")
+        end
+      rescue error : IndexError
+        puts error.message
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\nreplacement\n")
+  end
+
+  it "returns from an inline method before yield and resumes its caller" do
+    source = <<-'CRYSTAL'
+      def choose(skip : Bool, &) : Int32
+        return 3 if skip
+        yield
+        4
+      ensure
+        puts "cleanup"
+      end
+
+      def caller : Int32
+        puts choose(true) { puts "yielded" }
+        5
+      end
+
+      puts caller
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n3\n5\n")
+  end
+
+  it "returns from an inline method after yield and resumes its caller" do
+    source = <<-'CRYSTAL'
+      def choose(&) : Int32
+        yield
+        return 6
+      ensure
+        puts "cleanup"
+      end
+
+      def caller : Int32
+        puts choose { puts "yielded" }
+        7
+      end
+
+      puts caller
+      CRYSTAL
+    run_managed_source(source).should eq("yielded\ncleanup\n6\n7\n")
+  end
+
+  it "delivers next to the yield expression before leaving the method" do
+    source = <<-'CRYSTAL'
+      def twice(& : Int32 -> Int32) : Int32
+        puts yield 1
+        yield 2
+      ensure
+        puts "method"
+      end
+
+      answer = twice do |position|
+        begin
+          next position + 10
+        ensure
+          puts "block"
+        end
+      end
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("block\n11\nblock\nmethod\n12\n")
+  end
+
+  it "delivers break to the yielding call after both ensures" do
+    source = <<-'CRYSTAL'
+      def visit_one(&) : Int32
+        yield
+        0
+      ensure
+        puts "method"
+      end
+
+      answer = visit_one do
+        begin
+          break 42
+        ensure
+          puts "block"
+        end
+      end
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("block\nmethod\n42\n")
+  end
+
+  it "keeps the native diagnostic for next in a proc literal" do
+    expect_raises(Exception, /invalid next/) do
+      run_managed_source("callback = -> { next 1 }\nputs callback.call")
+    end
+  end
+
+  it "returns next from a captured block and resumes the capturing method" do
+    source = <<-'CRYSTAL'
+      def evaluate(&callback : Int32 -> Int32) : Int32
+        callback.call(4) + 1
+      ensure
+        puts "method"
+      end
+
+      answer = evaluate do |position|
+        begin
+          next position + 1
+        ensure
+          puts "block"
+        end
+      end
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("block\nmethod\n6\n")
+  end
+
+  it "returns from the outer method inside two nested blocks" do
+    source = <<-'CRYSTAL'
+      def around(label : String, &)
+        yield
+      ensure
+        puts label
+      end
+
+      def answer : Int32
+        around("outer") do
+          around("inner") do
+            return 9
+          end
+        end
+        0
+      ensure
+        puts "caller"
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("inner\nouter\ncaller\n9\n")
+  end
+
+  it "keeps the enclosing ensure active across loop and block exits" do
+    source = <<-'CRYSTAL'
+      def around(&)
+        yield
+        puts "after yield"
+      end
+
+      begin
+        around do
+          position = 0
+          while position < 3
+            position += 1
+            next if position == 1
+            break if position == 2
+            puts "continued"
+          end
+          puts position
+          next
+        end
+        puts "after call"
+      ensure
+        puts "outer"
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("2\nafter yield\nafter call\nouter\n")
+  end
+
+  it "evaluates a break value once before the ensure changes its source" do
+    source = <<-'CRYSTAL'
+      def trace(position : Int32) : Int32
+        puts "value"
+        position
+      end
+
+      position = 8
+      answer = while true
+        begin
+          break trace(position)
+        ensure
+          position = 9
+          puts "cleanup"
+        end
+      end
+      puts answer
+      puts position
+      CRYSTAL
+    run_managed_source(source).should eq("value\ncleanup\n8\n9\n")
+  end
+
+  it "produces nil on loop exhaustion and a boxed scalar on break" do
+    source = <<-'CRYSTAL'
+      def search(stop : Bool) : Nil
+        position = 0
+        answer = while position < 2
+          position += 1
+          break position if stop
+        end
+        if answer
+          puts answer
+        else
+          puts "nil"
+        end
+      end
+
+      search(false)
+      search(true)
+      CRYSTAL
+    run_managed_source(source).should eq("nil\n1\n")
+  end
+
+  it "isolates a nested handler inside cleanup from the suspended return" do
+    source = <<-'CRYSTAL'
+      def answer : Int32
+        return 7
+      ensure
+        begin
+          raise "inner"
+        rescue error
+          puts error.message
+        ensure
+          puts "nested"
+        end
+        puts "outer"
+      end
+
+      puts answer
+      CRYSTAL
+    run_managed_source(source).should eq("inner\nnested\nouter\n7\n")
+  end
+
+  it "propagates an unmatched exception after exactly one cleanup" do
+    source = <<-'CRYSTAL'
+      begin
+        begin
+          raise IndexError.new("index")
+        rescue KeyError
+          puts "wrong handler"
+        ensure
+          puts "cleanup"
+        end
+      rescue error : IndexError
+        puts error.message
+      end
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\nindex\n")
+  end
+
+  it "preserves class, message and object identity through rethrow" do
+    source = <<-'CRYSTAL'
+      class Failure < Exception
+        def mark : Nil
+          @message = "marked"
+        end
+      end
+
+      original = Failure.new("original")
+      begin
+        begin
+          raise original
+        rescue error : Failure
+          puts error.message
+          raise error
+        ensure
+          puts "cleanup"
+        end
+      rescue caught : Failure
+        puts caught.message
+        caught.mark
+      end
+      puts original.message
+      CRYSTAL
+    run_managed_source(source).should eq("original\ncleanup\noriginal\nmarked\n")
+  end
+
+  it "gives a handler with no returning arms the surrounding scalar type" do
+    source = <<-'CRYSTAL'
+      def choose(first : Bool) : Int32
+        if first
+          begin
+            raise "error"
+          rescue
+            return 7
+          ensure
+            puts "cleanup"
+          end
+        else
+          8
+        end
+      end
+
+      puts choose(true)
+      puts choose(false)
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n7\n8\n")
+  end
+
+  it "uses the value of else or rescue and discards the body's unrelated type" do
+    source = <<-'CRYSTAL'
+      def choose(first : Bool) : Int32
+        begin
+          raise "error" if first
+          "ignored"
+        rescue
+          3
+        else
+          4
+        ensure
+          puts "cleanup"
+        end
+      end
+
+      puts choose(false)
+      puts choose(true)
+      CRYSTAL
+    run_managed_source(source).should eq("cleanup\n4\ncleanup\n3\n")
+  end
+
+  it "selects next, break and normal completion through the same handler" do
+    source = <<-'CRYSTAL'
+      position = 0
+      while position < 4
+        begin
+          position += 1
+          next if position == 1
+          break if position == 3
+          puts "body"
+        ensure
+          puts position
+        end
+      end
+      puts "done"
+      CRYSTAL
+    run_managed_source(source).should eq("1\nbody\n2\n3\ndone\n")
+  end
+end
