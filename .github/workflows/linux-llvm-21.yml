@@ -28,6 +28,7 @@ jobs:
           - arch: x86_64
             runs-on: ubuntu-24.04
             crystal_sha256: 08b5779df8cf280c4a799599862bbe4d42103ba082aa73429562713c8a9f3b43
+            mold_sha256: 977e6a123f9c7a45c73f84cd47fc7d4113fb39471d0de7a751ee39350888ac93
             # name, version_revision, bottle sha256; dependencies first
             bottles: |-
               lz4 1.11.1_0 f89740f8da822dda3870cefc3993db46d721944f4c8eb10755aee79ec5b0706e
@@ -41,6 +42,7 @@ jobs:
           - arch: aarch64
             runs-on: ubuntu-24.04-arm
             crystal_sha256: a37365b79f58d4cd32b6113bbb9983e21eb41d233667e003c019520e3c245e49
+            mold_sha256: 258aaf2b7808ea22fca625480efdf7a13830e9ee311716db0ba9c62af1770c07
             bottles: |-
               lz4 1.11.1_0 14205882471527eb17656af9519512f70b76e9f944f6b68f3395253a175e15f4
               xz 5.8.5_0 261e036ddd1634931d5fb0bc3a4a14b761c0e65e34afae711940f9fa58277cfe
@@ -120,6 +122,26 @@ jobs:
           sudo ldconfig
           ldconfig -p | grep -F "$llvm/lib/libLLVM"
 
+      - name: Install mold, verified by sha256
+        # release_units_spec.cr links one example with mold and skips it when
+        # no `mold` is on PATH. Only the compiler suite gets it on PATH: the
+        # compiler prefers mold to lld, and the other steps link with lld.
+        env:
+          ARCH: ${{ matrix.arch }}
+          MOLD_VERSION: 2.30.0
+          MOLD_SHA256: ${{ matrix.mold_sha256 }}
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/downloads/mold.tar.gz"; mold="$RUNNER_TEMP/mold"; mkdir -p "$mold"
+          curl -fsSL -o "$tarball" "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/mold-${MOLD_VERSION}-${ARCH}-linux.tar.gz"
+          echo "${MOLD_SHA256}  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$mold" --strip-components=1
+          # `cc -fuse-ld=mold` finds it through PATH, as in the suite.
+          echo 'int main(void) { return 0; }' | PATH="$mold/bin:$PATH" cc -x c - -o "$mold/trial" -fuse-ld=mold -Wl,-z,keep-text-section-prefix
+          "$mold/trial"
+          readelf -p .comment "$mold/trial" | grep -F "mold ${MOLD_VERSION}"
+          echo "MOLD_BIN=$mold/bin" >> "$GITHUB_ENV"
+
       - name: Build the compiler from this branch, then with itself in release mode
         run: |
           crystal --version
@@ -133,19 +155,21 @@ jobs:
       - name: Standard library specs
         run: make std_spec threads=1 junit_output=.junit/std_spec.xml
 
-      # A failure in one suite does not hide the result of the next.
+      # A failure in one suite does not hide the result of the next. A failed
+      # install, which leaves MOLD_BIN unset, stops them all.
       - name: Primitives specs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.MOLD_BIN != '' }}
         run: make primitives_spec threads=1 junit_output=.junit/primitives_spec.xml
 
       - name: Whole compiler spec suite
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.MOLD_BIN != '' }}
         run: |
-          export CRYSTAL_PATH="lib:$PWD/src"
+          export CRYSTAL_PATH="lib:$PWD/src" PATH="${MOLD_BIN:?}:$PATH"
+          command -v mold
           make compiler_spec junit_output=.junit/compiler_spec.xml < /dev/null
 
       - name: Check the examples that need LLVM 17 or later
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.MOLD_BIN != '' }}
         run: scripts/check_llvm_17_examples.rb 21 spec/compiler/needs_llvm_17.txt .junit/compiler_spec.xml
 
       - name: Keep the list of examples that ran
