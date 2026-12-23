@@ -111,6 +111,7 @@ describe "Compiler#release_module_bitcode?" do
   end
 
   it "keeps only partition records at two release units, the fewest that split, and keeps both on an unchanged rebuild" do
+    needs_module_splitting
     with_tempfile("release_partition_records_two_units") do |directory|
       Dir.mkdir_p(directory)
       two_units = ->(compiler : Crystal::Compiler) { compiler.release_units = 2; nil }
@@ -148,6 +149,7 @@ describe "Compiler#release_module_bitcode?" do
   end
 
   it "keeps every partition and skips the link on the first --incremental rebuild after a clean build, matching clean objects and executable" do
+    needs_module_splitting
     with_tempfile("release_partition_records_incremental_link") do |directory|
       Dir.mkdir_p(directory)
       # A comment reworded on its own line moves no line and changes no code.
@@ -179,6 +181,7 @@ describe "Compiler#release_module_bitcode?" do
   end
 
   it "keeps only the partition records of a partitioned release unit, and every partition of an unchanged program" do
+    needs_module_splitting
     with_tempfile("release_partition_records_only") do |directory|
       Dir.mkdir_p(directory)
       FileUtils.rm_rf(program_cache_directory(directory))
@@ -197,6 +200,7 @@ describe "Compiler#release_module_bitcode?" do
   end
 
   it "builds the objects of the whole-module cache, which keeps the unit of an unchanged program" do
+    needs_module_splitting
     with_tempfile("release_partition_records_module_bitcode") do |directory|
       Dir.mkdir_p(directory)
       FileUtils.rm_rf(program_cache_directory(directory))
@@ -222,6 +226,7 @@ describe "Compiler#release_module_bitcode?" do
   end
 
   it "keeps only partition records in an --incremental build too, and after a body edit rebuilds the changed partitions into the objects of a clean build" do
+    needs_module_splitting
     with_tempfile("release_partition_records_incremental") do |directory|
       Dir.mkdir_p(directory)
       # Editing Counter.bump (marked NoInline) changes only its partition,
@@ -256,6 +261,7 @@ describe "Compiler#release_module_bitcode?" do
 
   LIST_OF_EDITS.each do |edit_name, edit|
     it "builds the objects of a clean build after an edit of #{edit_name}" do
+      needs_module_splitting
       with_tempfile("release_partition_records_edit_#{edit_name.gsub(/\W+/, "_")}") do |directory|
         Dir.mkdir_p(directory)
         edited_source = edit.call(PARTITION_RECORDS_PROGRAM)

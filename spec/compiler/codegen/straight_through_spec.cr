@@ -104,6 +104,7 @@ end
 
 describe "Compiler#straight_through?" do
   it "builds the executable of a clean build, and reads and writes no file of the cache directory" do
+    needs_module_splitting
     with_tempfile("straight_through_same_executable") do |directory|
       Dir.mkdir_p(directory)
       FileUtils.rm_rf(program_cache_directory(directory))

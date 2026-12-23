@@ -55,6 +55,14 @@ jobs:
       - name: Test
         run: bin/ci build
 
+      - name: Test the check of the examples that need LLVM 17 or later
+        if: ${{ !cancelled() }}
+        run: scripts/test/check_llvm_17_examples_test.sh
+
+      - name: Check the examples that need LLVM 17 or later
+        if: ${{ !cancelled() }}
+        run: scripts/check_llvm_17_examples.rb 16 spec/compiler/needs_llvm_17.txt .junit/spec.xml
+
       - name: Keep the list of examples that ran
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -191,6 +199,14 @@ jobs:
         run: |
           export CRYSTAL_PATH="lib:$PWD/src"
           make compiler_spec junit_output=.junit/compiler_spec.xml < /dev/null
+
+      - name: Test the check of the examples that need LLVM 17 or later
+        if: ${{ !cancelled() }}
+        run: scripts/test/check_llvm_17_examples_test.sh
+
+      - name: Check the examples that need LLVM 17 or later
+        if: ${{ !cancelled() }}
+        run: scripts/check_llvm_17_examples.rb 21 spec/compiler/needs_llvm_17.txt .junit/compiler_spec.xml
 
       - name: Keep the list of examples that ran
         if: always()
