@@ -274,7 +274,7 @@ module Crystal
 
     alias LLVMVars = Hash(String, LLVMVar)
 
-    record Handler, node : ExceptionHandler, context : Context
+    record Handler, node : ExceptionHandler, context : Context, outer_rescue_block : LLVM::BasicBlock?
 
     @abi : ABI
     @main_ret_type : Type
@@ -2155,9 +2155,6 @@ module Crystal
     def in_module(module_info : ModuleInfo, &)
       old_builder = self.builder
       old_position = old_builder.insert_block
-      # Positioning the builder at *old_position* again clears its end flag;
-      # a block that had ended must stay ended (see `codegen_fun`).
-      caller_block_ended = old_builder.end
       old_llvm_mod = @llvm_mod
       old_module_info = @module_info
       old_llvm_context = @llvm_context
@@ -2193,7 +2190,6 @@ module Crystal
 
       @builder = old_builder
       position_at_end old_position
-      @builder.end = caller_block_ended
 
       @llvm_mod = old_llvm_mod
       @module_info = old_module_info

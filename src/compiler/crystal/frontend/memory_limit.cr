@@ -11,6 +11,20 @@ module Crystal
       fun set_oom_fn = GC_set_oom_fn(handler : LibC::SizeT -> Void*)
     end
 
+    # The limit *text* names (the value of `--memory-limit`).
+    #
+    # Raises `Crystal::Error` naming the flag and the value when *text* is not
+    # a whole number of bytes from 1 to `LibC::SizeT::MAX`: on wasm32 the
+    # collector holds sizes below 4 GiB, and a larger limit would overflow
+    # when it is applied instead of being refused here.
+    def self.bytes(text : String) : UInt64
+      limit_bytes = text.to_u64?
+      unless limit_bytes && 0 < limit_bytes <= LibC::SizeT::MAX
+        raise Error.new("Invalid --memory-limit: #{text.inspect} (a whole number of bytes from 1 to #{LibC::SizeT::MAX})")
+      end
+      limit_bytes
+    end
+
     def self.apply(bytes : UInt64) : Nil
       LibGC.set_max_heap_size(LibGC::Word.new(bytes))
       LibGCLimit.set_oom_fn(->(size : LibC::SizeT) do
