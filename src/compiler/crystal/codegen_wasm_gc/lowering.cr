@@ -542,7 +542,7 @@ module Crystal::WasmGC
         @frame.types[receiver] = target.owner
         code.store(receiver)
       end
-      arguments = arguments.map_with_index(0_u32) do |slot, index|
+      arguments = arguments.map_with_index do |slot, index|
         type = target.args[index].type
         next slot if type == @frame.types[slot]
         code.load(slot)

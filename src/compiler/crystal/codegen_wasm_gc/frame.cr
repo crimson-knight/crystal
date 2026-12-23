@@ -14,7 +14,7 @@ module Crystal::WasmGC
   # Groups exits that resume after the same ensure body.
   record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
   # :nodoc:
-  # Preserves the caller’s bindings and receiver type while inlining a yielding call.
+  # Preserves the caller's bindings and receiver type while inlining a yielding call.
   record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?
 
   # :nodoc:
