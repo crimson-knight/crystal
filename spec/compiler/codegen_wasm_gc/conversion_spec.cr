@@ -20,6 +20,21 @@ private def classes_source : String
     CRYSTAL
 end
 
+# `pick` returns a union of three proc types. Only one of them is `Proc(Nil)`.
+private def procs_source : String
+  <<-'CRYSTAL'
+    def pick(number : Int32)
+      if number == 0
+        -> { puts "number"; 1 }
+      elsif number == 1
+        -> { puts "nothing"; nil }
+      else
+        -> { puts "text"; "text" }
+      end
+    end
+    CRYSTAL
+end
+
 # Each program must print what a native build prints or end in a source error.
 describe "wasm32-gc conversions" do
   before_each { require_wasm_gc_tools }
@@ -138,6 +153,166 @@ describe "wasm32-gc conversions" do
         end
         CRYSTAL
       run_managed_source(source).should eq("stopped\n")
+    end
+
+    it "wraps each member of a union in a local and a closured variable" do
+      source = <<-'CRYSTAL'
+        index = 0
+        job : Proc(Nil) = pick(index)
+        while index < 3
+          job = pick(index)
+          job.call
+          index += 1
+        end
+        shared : Proc(Nil) = pick(0)
+        again = -> { shared.call; 5 }
+        puts again.call
+        change = -> { shared = pick(2); nil }
+        change.call
+        puts again.call
+        shared.call
+        CRYSTAL
+      run_managed_source("#{procs_source}\n#{source}").should eq("number\nnothing\ntext\nnumber\n5\ntext\n5\ntext\n")
+    end
+
+    it "wraps each member of a union in a return and an early return" do
+      source = <<-'CRYSTAL'
+        def give(number : Int32) : Proc(Nil)
+          pick(number)
+        end
+        def give_early(number : Int32) : Proc(Nil)
+          return pick(number) if number < 2
+          -> { puts "late"; nil }
+        end
+        index = 0
+        while index < 3
+          give(index).call
+          give_early(index).call
+          index += 1
+        end
+        CRYSTAL
+      difference = "The native compiler stops with an invalid LLVM module"
+      output = run_managed_source("#{procs_source}\n#{source}", native_difference: difference)
+      output.should eq("number\nnumber\nnothing\nnothing\ntext\nlate\n")
+    end
+
+    it "wraps each member of a union in a nilable result, a yield and a block result" do
+      source = <<-'CRYSTAL'
+        def find(number : Int32) : Proc(Nil)?
+          return nil if number == 1
+          pick(number)
+        end
+        def twice(& : Proc(Nil) ->) : Nil
+          yield pick(0)
+          yield pick(2)
+        end
+        def make(& : -> Proc(Nil)) : Nil
+          job = yield
+          job.call
+        end
+        index = 0
+        while index < 3
+          if job = find(index)
+            job.call
+          else
+            puts "none"
+          end
+          index += 1
+        end
+        twice { |job| job.call }
+        make { pick(1) }
+        CRYSTAL
+      run_managed_source("#{procs_source}\n#{source}").should eq("number\nnone\ntext\nnumber\ntext\nnothing\n")
+    end
+
+    it "wraps each member of a union in an instance variable" do
+      source = <<-'CRYSTAL'
+        class Button
+          @on_click : Proc(Nil)
+          @on_hold : Proc(Nil)?
+          def initialize(number : Int32)
+            @on_click = pick(number)
+            @on_hold = nil
+          end
+          def replace(number : Int32) : Nil
+            @on_click = pick(number)
+            @on_hold = pick(number)
+          end
+          def click : Nil
+            @on_click.call
+            if job = @on_hold
+              job.call
+            end
+          end
+        end
+        button = Button.new(0)
+        button.click
+        button.replace(1)
+        button.click
+        button.replace(2)
+        button.click
+        CRYSTAL
+      run_managed_source("#{procs_source}\n#{source}").should eq("number\nnothing\nnothing\ntext\ntext\n")
+    end
+
+    it "wraps a proc in an array element, a hash value and a struct field" do
+      source = <<-'CRYSTAL'
+        struct Task
+          def initialize(@job : Proc(Nil), @count : Int32)
+          end
+          def run : Nil
+            @job.call
+            puts @count
+          end
+        end
+        list_of_jobs = [-> { puts "first"; 1 }] of Proc(Nil)
+        list_of_jobs << -> { puts "second"; "text" }
+        list_of_jobs[0] = -> { puts "third"; 2.5 }
+        list_of_jobs.each { |job| job.call }
+        table = {} of String => Proc(Nil)
+        table["a"] = -> { puts "fourth"; 'x' }
+        table["a"].call
+        task = Task.new(-> { puts "fifth"; true }, 3)
+        copy = task
+        task = Task.new(-> { puts "sixth"; nil }, 4)
+        copy.run
+        task.run
+        mixed = [-> { puts "seventh"; 1 }, -> { puts "eighth"; nil }]
+        job : Proc(Nil) = mixed[1]
+        job.call
+        job = mixed[0]
+        job.call
+        CRYSTAL
+      run_managed_source(source).should eq("third\nsecond\nfourth\nfifth\n3\nsixth\n4\neighth\nseventh\n")
+    end
+
+    it "calls each member of a union passed as an argument" do
+      source = <<-'CRYSTAL'
+        def run(job) : Nil
+          job.call
+        end
+        run(pick(2))
+        run(pick(1))
+        run(pick(0))
+        flag = "a" == "a"
+        result = (flag ? -> { nil } : -> { 1 }).call
+        puts result.nil?
+        result = (flag ? -> { 1 } : -> { nil }).call
+        puts result.nil?
+        def attempt(job : Proc(Int32)) : Nil
+          puts job.call
+        rescue error
+          puts error.message
+        end
+        attempt(flag ? -> { raise "stopped" } : -> { 7 })
+        attempt(flag ? -> { 7 } : -> { raise "stopped" })
+        CRYSTAL
+      run_managed_source("#{procs_source}\n#{source}").should eq("text\nnothing\nnumber\ntrue\nfalse\nstopped\n7\n")
+    end
+
+    it "refuses a type test that a wrapped proc would answer differently" do
+      source = "job = \"a\" == \"a\" ? -> { 1 } : -> { nil }\nputs job.is_a?(Proc(Nil))"
+      expect_refusal(2, "runtime type tests for Proc(Nil)", source)
     end
   end
 

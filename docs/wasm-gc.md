@@ -100,7 +100,7 @@ An accepted program prints what a native build prints, and anything else ends in
 
 - The backend names each pair of types that it can convert. Using a value as any other type is an error.
 - A class value works when the compiler knows the class, as in `Cat.new` or `x = Cat; x.new`. A value that can be one of several classes, or a class or nil, is an error where it arises. This covers unions, families such as `Animal.class`, arrays and fields.
-- A proc with a result can be used as `Proc(..., Nil)`, and a proc that never returns can be used with any result type. The backend wraps it in a proc of the expected type.
+- A proc with a result can be used as `Proc(..., Nil)`, and a proc that never returns can be used with any result type. The backend wraps it in a proc of the expected type. A union of proc types is wrapped member by member. A type test that a wrapped proc would answer differently, such as `is_a?(Proc(Nil))` on a union that also holds a `Proc(Int32)`, is an error.
 - A method with a block is inlined at its call. A call that reaches a method inside its own inlined body is an error, also through other methods with blocks. Pass a proc as an ordinary argument to recurse.
 
 Three differences from the native library remain. A `KeyError` message does not show the key. `String::Builder#to_s` can be called more than once. An uncaught exception writes its message without a class name or backtrace.

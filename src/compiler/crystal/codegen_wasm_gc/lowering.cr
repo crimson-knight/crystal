@@ -440,20 +440,42 @@ module Crystal::WasmGC
       elsif scalar?(destination)
         code.cast(@plan.index(destination))
         field(destination, "@value")
+      elsif !(list_of_procs = proc_types(source).select { |type| adapted_proc_type(type, destination) }).empty?
+        adapt_members(source, destination, list_of_procs)
       elsif (storage = @plan.storage(destination)).is_a?(HeapRef) && storage != @plan.storage(source)
         code.cast(storage.index, destination.nilable?)
       end
     end
 
+    # Wraps the value on the stack if it is one of *list_of_procs*. Every other
+    # member of *source* fits *destination* as it is.
+    private def adapt_members(source : Type, destination : Type, list_of_procs : Array(ProcInstanceType)) : Nil
+      result = @plan.storage(destination)
+      value = @frame.reserve(@plan.storage(source))
+      code.store(value)
+      list_of_procs.each do |type|
+        index = @plan.index(type)
+        code.load(value).test(index)
+        enter(4, result)
+        code.load(value).cast(index)
+        coerce(type, destination)
+        code.op(5)
+      end
+      code.load(value)
+      code.cast(result.index, destination.nilable?) if result.is_a?(HeapRef)
+      list_of_procs.each { leave }
+    end
+
     # A heap value keeps its concrete type, so one side must contain the other.
-    # Procs only match exactly: their types differ in the function signature.
+    # A proc type differs in its function signature, so each one needs an equal
+    # type or a wrapper on the other side.
     private def convertible?(source : Type, destination : Type) : Bool
       return false if source.metaclass? || destination.metaclass?
       return false unless source.implements?(destination) || destination.implements?(source)
       available = proc_types(source)
       expected = proc_types(destination)
       available.empty? || expected.empty? ||
-        available.all? { |type| expected.includes?(type) } ||
+        available.all? { |type| expected.includes?(type) || adapted_proc_type(type, destination) } ||
         expected.all? { |type| available.includes?(type) }
     end
 
@@ -716,7 +738,12 @@ module Crystal::WasmGC
         # The semantic pass orders the applicable definitions by specificity.
         tested = false
         unless static_receiver?(node, target, receiver)
-          test_type(receiver, @frame.types[receiver], target.owner)
+          if proc_call?(target)
+            # Each proc type of the receiver has a target of its own.
+            code.load(receiver).test(@plan.index(target.owner))
+          else
+            test_type(receiver, @frame.types[receiver], target.owner)
+          end
           tested = true
         end
         arguments.each_with_index(0_u32) do |slot, index|
