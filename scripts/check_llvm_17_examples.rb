@@ -9,8 +9,9 @@
 # On LLVM 16 and earlier the examples skipped in the listed files must be
 # exactly the listed ones. On LLVM 17 and later none of the listed files may
 # skip an example, every listed example must have run, and so must examples of
-# each file in FILES_THAT_MUST_RUN. Prints the counts file by file. Exits 1 and
-# names each difference.
+# each file in FILES_THAT_MUST_RUN. The last REPORT that names an example
+# decides its state. Prints the counts file by file. Exits 1 and names each
+# difference.
 
 require "cgi"
 
