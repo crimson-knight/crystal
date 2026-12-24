@@ -1,0 +1,34 @@
+# The examples that are pending on LLVM 16 and earlier, because the compiler
+# splits a module only on LLVM 17 and later. Each calls `needs_module_splitting`
+# (spec/compiler/spec_helper.cr). scripts/check_llvm_17_examples.rb compares this
+# list with a run. One example on each line: file, a tab, the full name.
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? keeps only partition records at two release units, the fewest that split, and keeps both on an unchanged rebuild
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? keeps every partition and skips the link on the first --incremental rebuild after a clean build, matching clean objects and executable
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? keeps only the partition records of a partitioned release unit, and every partition of an unchanged program
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? builds the objects of the whole-module cache, which keeps the unit of an unchanged program
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? keeps only partition records in an --incremental build too, and after a body edit rebuilds the changed partitions into the objects of a clean build
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? builds the objects of a clean build after an edit of a body
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? builds the objects of a clean build after an edit of a signature
+spec/compiler/codegen/release_partition_records_spec.cr	Compiler#release_module_bitcode? builds the objects of a clean build after an edit of an added method
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_units builds a release program from parts that behaves like the single-object build
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_units uses at most --threads parts
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_units rebuilds an unchanged program and a program whose part count changed
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_units never links the parts of an older program after an interrupted change of part count
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_islands? builds a program that uses Regex, YAML and BigInt that behaves the same with and without the island
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_islands? shares class variables, constants, literals, thread locals, blocks and exceptions across the island boundary
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_islands? reuses the island object of an unchanged program
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_islands? links and runs a program without island functions
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds programs that behave the same partitioned and optimized as one module
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? keeps one class variable, constant, literal, symbol and exception class across the partitions
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? keeps the objects of the partitions an edit did not change
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? rebuilds a partition whose exports changed even when its bitcode did not
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? rebuilds every partition after a build in another mode
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? fails when a partition's object cannot be written, and keeps the other partitions for the next build
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? optimizes one partition at a time with one worker
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds the same objects one partition at a time as all at once
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? runs at most --threads partitions at a time, and builds the same objects with the limit as without
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds a default release in 16 partitions on 16 fast cores, and in 8 under a thread limit below 16
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds the same objects from a given count whatever cores the machine has
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds programs that behave the same whatever the number of partitions
+spec/compiler/codegen/release_units_spec.cr	Compiler#release_partitions? builds the same objects from the same program
+spec/compiler/codegen/straight_through_spec.cr	Compiler#straight_through? builds the executable of a clean build, and reads and writes no file of the cache directory

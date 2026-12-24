@@ -2,37 +2,129 @@ name: Release
 
 # Cutting a release of the fork:
 #   git tag v<upstream-version>-incremental-<n> && git push fork <tag>
-# This workflow then creates the GitHub release with the source tarball.
+# The tag push starts Fork CI (fork-ci.yml), which runs every platform on the
+# tagged commit, the whole macOS suite included. macOS CI is a pre-release
+# step, so this workflow does not run on the tag push. It runs when that Fork
+# CI run completes, and publishes only when the run passed:
+#
+#   macos-gate  scripts/check_release_macos_gate.sh reads the run and its jobs
+#               again and refuses unless it is a completed, successful push
+#               run of fork-ci.yml in this repository on a release tag that
+#               still points at the run's commit, with every macOS job
+#               succeeded and none missing
+#   release     after the gate: the source tarball of that commit and the
+#               GitHub release, once per tag
+#
+# Recovery, by what went wrong:
+#   - the gate refused (a red, cancelled, skipped, unfinished or missing
+#     macOS job, or a red run): this run publishes nothing and turns red. Fix
+#     the cause and rerun Fork CI's failed jobs on the tag
+#     (`gh run rerun RUN --failed -R crimson-knight/crystal`); its completion
+#     starts this workflow again.
+#   - the gate passed and the release job failed: rerun this workflow's run
+#     whole (`gh run rerun RELEASE_RUN -R crimson-knight/crystal`), so the
+#     gate checks the same Fork CI run again before the release job.
+#   - the tag's Fork CI run never started: nothing is published, and a
+#     manually started Fork CI run does not count (the gate accepts only the
+#     tag push's run). Delete the tag and push it again.
+#
 # The homebrew-agent-crystal tap's autobump workflow picks the release up
 # (daily cron, or immediately via:
 #   gh workflow run autobump.yml -R crimson-knight/homebrew-agent-crystal).
 
 on:
-  push:
-    tags:
+  workflow_run:
+    workflows: [Fork CI]
+    types: [completed]
+    # The run's head branch: the tag name for a tag push. A pull request
+    # branch can carry the same name, so the gate also checks the event, the
+    # head repository and the tag's commit.
+    branches:
       - "v*-incremental-*"
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  # One release run per tag push at a time: a second completion of the same
+  # tag's Fork CI run waits for the running one and never cancels it (GitHub
+  # keeps one waiting run per group, the newest). The event and the head
+  # repository are part of the key, so a pull request whose branch is named
+  # like the tag queues in its own group and cannot displace the tag's run.
+  group: release-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  macos-gate:
+    name: Fork CI passed on the tag, every macOS job included
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      sha: ${{ steps.gate.outputs.sha }}
     steps:
-      - name: Check out tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The gate script of the default branch, which this workflow runs from,
+      # not of the tag.
+      - name: Download the gate script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/workflows
+
+      - name: Test the gate on fixture runs
+        run: scripts/test/check_release_macos_gate_test.sh
+
+      - name: Check the tag's Fork CI run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/check_release_macos_gate.sh >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: macos-gate
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.macos-gate.outputs.tag }}
+      SHA: ${{ needs.macos-gate.outputs.sha }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.macos-gate.outputs.sha }}
 
       - name: Build source tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          test "$(git rev-parse HEAD)" = "$SHA"
+          VERSION="${TAG#v}"
           git archive --format=tar.gz --prefix="crystal-alpha-${VERSION}/" \
-            -o "crystal-alpha-${VERSION}.tar.gz" "$GITHUB_REF_NAME"
+            -o "crystal-alpha-${VERSION}.tar.gz" "$SHA"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          # A rerun of an already green Fork CI run completes again; the tag
+          # is released once.
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; nothing to publish."
+            exit 0
+          fi
           UPSTREAM="${VERSION%%-incremental-*}"
           cat > notes.md <<EOF
           ## Crystal Alpha with Incremental Compilation — ${VERSION}
@@ -48,15 +140,17 @@ jobs:
 
           Or build from source:
           \`\`\`bash
-          git clone --branch ${GITHUB_REF_NAME} https://github.com/crimson-knight/crystal
+          git clone --branch ${TAG} https://github.com/crimson-knight/crystal
           cd crystal
           LLVM_CONFIG=\$(brew --prefix llvm)/bin/llvm-config make crystal release=1
           \`\`\`
 
-          _This release was created automatically from tag ${GITHUB_REF_NAME}.
-          Edit these notes to add highlights._
+          _This release was created automatically from tag ${TAG} after its
+          Fork CI run passed on every platform, macOS included. Edit these
+          notes to add highlights._
           EOF
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --verify-tag \
             --title "Crystal Alpha ${VERSION}" \
             --notes-file notes.md \
             "crystal-alpha-${VERSION}.tar.gz"

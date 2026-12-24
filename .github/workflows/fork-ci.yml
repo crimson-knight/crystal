@@ -74,13 +74,17 @@ on:
   push:
     branches:
       - incremental-compilation
+    # Release tags: the whole macOS suite runs on the tagged commit, and
+    # release.yml publishes the tag only when this run passes.
+    tags:
+      - "v*-incremental-*"
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   SPEC_SPLIT_DOTS: 160

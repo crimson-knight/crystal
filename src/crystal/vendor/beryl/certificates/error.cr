@@ -36,7 +36,8 @@ module Crystal::Beryl::Certificates
     # check; `VerificationFailed#message` names the last check that failed.
     NoTrustedPath
     # Path building stopped at its budget (candidates tried, signatures
-    # checked, name comparisons, processor time).
+    # checked, name comparisons, work units, or elapsed time when a limit is
+    # set). It says nothing about whether the chain is good.
     BudgetExceeded
     # A CRL handed in revokes a certificate of the path, or a CRL that
     # covers the path cannot be used.

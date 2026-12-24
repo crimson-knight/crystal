@@ -25,6 +25,41 @@ and speaks TLS on Beryl, in `HTTP::Client`, `HTTP::WebSocket` and
 `HTTP::Server#bind_tls` alike. TLS is 1.3 only; a peer that speaks only
 TLS 1.2 needs to upgrade.
 
+## Beryl 0.2.14 in the fork
+
+The fork vendors Beryl 0.2.14. A certificate check has a budget of
+50,000,000 work units and, by default, no time limit. A TLS peer whose
+certificates spend the budget is refused with the same alert as before, and
+the message begins "the certificate check ran out of its budget before it
+reached a verdict" ("the client certificate check ..." on a server). A
+program that calls `Crystal::Beryl::Certificates::ChainVerification` itself
+sets `largest_work_unit_count`, and keeps a time limit with
+`largest_elapsed_time: 50.milliseconds`.
+
+`DistinguishedName` and `GeneralName` print on one line: a separator gets a
+backslash, a character that shows nothing is written in hexadecimal, and a
+name is cut after 512 bytes. Compare names with `==`.
+
+`TrustStore.from_directory` reads a directory of OpenSSL-style hashed
+certificate files. PEM text with padding inside a group raises
+`MalformedEncoding`. The
+[Beryl 0.2.14 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.14/CHANGELOG.md#0214-2026-12-23)
+list every change.
+
+## Beryl 0.2.13 in the fork
+
+A wiped key raises
+`Crystal::Beryl::Crypto::KeyWiped` when used. AES-GCM with a 4-byte tag
+takes at most 1,024 bytes of message and associated data and allows 2,048
+decryptions per cipher; with an 8-byte tag the limits are 32,768 bytes and
+2^32 decryptions (NIST SP 800-38D Appendix C). Past a limit it raises
+`MessageTooLong` or `InvocationLimitReached`. A TLS server refuses a
+ClientHello carrying `oid_filters` with `illegal_parameter`.
+`TLS::Limits.new` refuses a handshake timeout that is not positive, and the
+Compatibility AES-CBC/CTR size helpers return `UInt32`. The
+[Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18)
+list every change.
+
 ## Beryl 0.2.12 in the fork
 
 The default TLS group list ends with `secp384r1`. The client sends its

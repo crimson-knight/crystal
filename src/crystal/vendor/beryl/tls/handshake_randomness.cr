@@ -98,7 +98,7 @@ module Crystal::Beryl::TLS
     # `illegal_parameter` for a share of another length or form, and for
     # one the block refuses: off the curve, a coordinate not below p, or
     # the point at infinity.
-    def self.decode_uncompressed_point(peer_key_exchange : Bytes, group_name : String, bytesize : Int32, & : Bytes -> K) : K forall K
+    def self.decode_uncompressed_point(peer_key_exchange : Bytes, group_name : String, bytesize : UInt8, & : Bytes -> K) : K forall K
       unless peer_key_exchange.size == bytesize && peer_key_exchange.first? == 4
         raise Error.new("a #{group_name} share that is not an uncompressed point of #{bytesize} bytes", AlertDescription::IllegalParameter)
       end
@@ -117,10 +117,17 @@ module Crystal::Beryl::TLS
     # order (§4.2.8.2, RFC 7748 §6.1).
     abstract def shared_secret(peer_key_exchange : Bytes) : Bytes
 
+    # True once any private key held by this exchange has been wiped.
+    abstract def wiped? : Bool
+
     # Overwrites the private keys with zeros. Calling it again does
-    # nothing more; the exchange then holds only values anyone can compute,
-    # so it is dropped after wiping.
+    # nothing more; `public_key_bytes` and `shared_secret` raise
+    # `Crystal::Beryl::Crypto::KeyWiped` afterward.
     abstract def wipe : Nil
+
+    protected def refuse_if_wiped : Nil
+      raise Crypto::KeyWiped.new("this #{@group} key exchange was wiped") if wiped?
+    end
   end
 
   # X25519 (RFC 7748).
@@ -130,15 +137,22 @@ module Crystal::Beryl::TLS
     end
 
     def public_key_bytes : Bytes
+      refuse_if_wiped
       @private_key.public_key.to_slice
     end
 
     def shared_secret(peer_key_exchange : Bytes) : Bytes
+      refuse_if_wiped
       unless peer_key_exchange.size == Crypto::V1::X25519::KEY_BYTESIZE
         raise Error.new("an X25519 share of #{peer_key_exchange.size} bytes", AlertDescription::IllegalParameter)
       end
       @private_key.shared_secret(Crypto::V1::X25519::PublicKey.new(peer_key_exchange)) ||
         raise Error.new("an X25519 share of small order", AlertDescription::IllegalParameter)
+    end
+
+    # True once the X25519 private key has been wiped.
+    def wiped? : Bool
+      @private_key.wiped?
     end
 
     def wipe : Nil
@@ -168,10 +182,12 @@ module Crystal::Beryl::TLS
     end
 
     def public_key_bytes : Bytes
+      refuse_if_wiped
       Parts.join(@decapsulation_key.encapsulation_key.to_slice, @x25519_key.public_key.to_slice)
     end
 
     def shared_secret(peer_key_exchange : Bytes) : Bytes
+      refuse_if_wiped
       unless peer_key_exchange.size == SERVER_KEY_EXCHANGE_BYTESIZE
         raise Error.new("an X25519MLKEM768 server share of #{peer_key_exchange.size} bytes", AlertDescription::IllegalParameter)
       end
@@ -179,6 +195,11 @@ module Crystal::Beryl::TLS
         parts.x25519_secret = Parts.agree_on_x25519_secret(@x25519_key, peer_key_exchange[MLKEM768::CIPHERTEXT_SIZE, X25519_KEY_BYTESIZE])
         parts.mlkem_secret = @decapsulation_key.decapsulate(peer_key_exchange[0, MLKEM768::CIPHERTEXT_SIZE])
       end
+    end
+
+    # True once either the ML-KEM-768 decapsulation key or the X25519 private key has been wiped.
+    def wiped? : Bool
+      @decapsulation_key.wiped? || @x25519_key.wiped?
     end
 
     def wipe : Nil
@@ -266,6 +287,7 @@ module Crystal::Beryl::TLS
     end
 
     def public_key_bytes : Bytes
+      refuse_if_wiped
       @decapsulation_key.encapsulation_key.to_slice
     end
 
@@ -276,10 +298,16 @@ module Crystal::Beryl::TLS
     # hold (implicit rejection), so the client cannot open the server's
     # first encrypted record and the handshake ends with `bad_record_mac`.
     def shared_secret(peer_key_exchange : Bytes) : Bytes
+      refuse_if_wiped
       unless peer_key_exchange.size == SERVER_KEY_EXCHANGE_BYTESIZE
         raise Error.new("an MLKEM1024 server share of #{peer_key_exchange.size} bytes", AlertDescription::IllegalParameter)
       end
       @decapsulation_key.decapsulate(peer_key_exchange)
+    end
+
+    # True once the ML-KEM-1024 decapsulation key has been wiped.
+    def wiped? : Bool
+      @decapsulation_key.wiped?
     end
 
     def wipe : Nil
@@ -310,14 +338,21 @@ module Crystal::Beryl::TLS
     end
 
     def public_key_bytes : Bytes
+      refuse_if_wiped
       @private_key.public_key.to_uncompressed
     end
 
     def shared_secret(peer_key_exchange : Bytes) : Bytes
-      peer = KeyExchange.decode_uncompressed_point(peer_key_exchange, "secp256r1", 65) do |encoded|
+      refuse_if_wiped
+      peer = KeyExchange.decode_uncompressed_point(peer_key_exchange, "secp256r1", 65_u8) do |encoded|
         Crypto::V1::P256::PublicKey.new(encoded)
       end
       @private_key.shared_secret(peer)
+    end
+
+    # True once the P-256 private key has been wiped.
+    def wiped? : Bool
+      @private_key.wiped?
     end
 
     def wipe : Nil
@@ -332,7 +367,7 @@ module Crystal::Beryl::TLS
   # HelloRetryRequest.
   class Secp384r1Exchange < KeyExchange
     # The size of an uncompressed P-384 point.
-    SHARE_BYTESIZE = 1 + 2 * Crypto::V1::P384::Arithmetic::BYTESIZE
+    SHARE_BYTESIZE = (1 + 2 * Crypto::V1::P384::Arithmetic::BYTESIZE).to_u8
 
     # Creates a secp384r1 exchange holding *private_key*.
     def initialize(@private_key : Crypto::V1::P384::PrivateKey)
@@ -341,6 +376,7 @@ module Crystal::Beryl::TLS
 
     # Returns the 97-byte uncompressed P-384 public key for a key_share entry.
     def public_key_bytes : Bytes
+      refuse_if_wiped
       @private_key.public_key.to_uncompressed
     end
 
@@ -348,10 +384,16 @@ module Crystal::Beryl::TLS
     # raises `Error` with `illegal_parameter` when the peer share is not a
     # 97-byte uncompressed point on P-384.
     def shared_secret(peer_key_exchange : Bytes) : Bytes
+      refuse_if_wiped
       peer = KeyExchange.decode_uncompressed_point(peer_key_exchange, "secp384r1", SHARE_BYTESIZE) do |encoded|
         Crypto::V1::P384::PublicKey.new(encoded)
       end
       @private_key.shared_secret(peer)
+    end
+
+    # True once the P-384 private key has been wiped.
+    def wiped? : Bool
+      @private_key.wiped?
     end
 
     # Overwrites the P-384 private scalar with zeros.
