@@ -103,7 +103,7 @@ An accepted program prints what a native build prints, and anything else ends in
 - A proc with a result can be used as `Proc(..., Nil)`, and a proc that never returns can be used with any result type. The backend wraps it in a proc of the expected type. A union of proc types is wrapped member by member. A type test that a wrapped proc would answer differently, such as `is_a?(Proc(Nil))` on a union that also holds a `Proc(Int32)`, is an error.
 - A method with a block is inlined at its call. A call that reaches a method inside its own inlined body is an error, also through other methods with blocks. Pass a proc as an ordinary argument to recurse.
 
-Three differences from the native library remain. A `KeyError` message does not show the key. `String::Builder#to_s` can be called more than once. An uncaught exception writes its message without a class name or backtrace.
+Four differences from the native library remain. A `KeyError` message does not show the key. `String::Builder#to_s` can be called more than once. An uncaught exception writes its message without a class name or backtrace. The managed prelude declares fewer names, so a program can declare a type that conflicts with the native library, such as `struct Fiber`. A native build refuses it, because `Fiber` is a class there.
 
 1. Compare randomized Float32 and Float64 bit patterns with the native printer.
 2. Extend checked arithmetic to additional mixed-width operations and conversions.

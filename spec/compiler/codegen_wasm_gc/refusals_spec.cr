@@ -192,9 +192,9 @@ describe "wasm32-gc refusals" do
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "runs the program's own spawn method and Fiber struct", node: true do
+      it_with_wasm_gc "runs the program's own spawn method and Fiber class", node: true do
         source = <<-'CRYSTAL'
-          struct Fiber
+          class Fiber
             def self.label(count : Int32) : Int32
               count + 1
             end
@@ -210,7 +210,12 @@ describe "wasm32-gc refusals" do
           puts Fiber.label(1)
           Nest.new.fill
           CRYSTAL
-        run_managed_source(source, native_difference: "The native standard library declares Fiber as a class").should eq("2\n3\n")
+        run_managed_source(source).should eq("2\n3\n")
+      end
+
+      it_with_wasm_gc "runs a type whose name only the native library declares otherwise", node: true do
+        source = "struct Fiber\n  def self.label : String\n    \"own\"\n  end\nend\nputs Fiber.label"
+        run_managed_source(source, native_difference: "The native standard library declares Fiber as a class").should eq("own\n")
       end
 
       it_with_wasm_gc "runs a top-level spawn method like a native build", node: true do
