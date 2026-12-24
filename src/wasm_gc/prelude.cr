@@ -144,6 +144,7 @@ class ::String
   end
 end
 
+require "./unsupported"
 require "./integer"
 require "./float"
 require "./array_iteration"

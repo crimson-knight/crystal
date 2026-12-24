@@ -98,6 +98,37 @@ describe "wasm32-gc refusals" do
     end
 
     context "at the boundary" do
+      it_with_wasm_gc "runs the program's own spawn method and Fiber struct", node: true do
+        source = <<-'CRYSTAL'
+          struct Fiber
+            def self.label(count : Int32) : Int32
+              count + 1
+            end
+          end
+          class Nest
+            def spawn(count : Int32) : Nil
+              puts count
+            end
+            def fill : Nil
+              spawn(3)
+            end
+          end
+          puts Fiber.label(1)
+          Nest.new.fill
+          CRYSTAL
+        run_managed_source(source, native_difference: "The native standard library declares Fiber as a class").should eq("2\n3\n")
+      end
+
+      it_with_wasm_gc "runs a top-level spawn method like a native build", node: true do
+        source = "def spawn(count : Int32, step : Int32) : Nil\n  puts count + step\nend\nspawn(2, 3)"
+        run_managed_source(source).should eq("5\n")
+      end
+
+      it_with_wasm_gc "gives the native size of a scalar", node: true do
+        source = "puts sizeof(Bool)\nputs sizeof(Char)\nputs sizeof(Int64)\nputs alignof(UInt16)"
+        run_managed_source(source).should eq("1\n4\n8\n2\n")
+      end
+
       it_with_wasm_gc "distinguishes a method named spawn from bare spawn", node: true do
         source = "class Factory\n  def spawn : Nil\n  end\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
@@ -112,6 +143,15 @@ describe "wasm32-gc refusals" do
         (error.message || "").should contain("wasm32-gc does not support fibers (spawn)")
       end
 
+      it "refuses calls that the native library's macros take from a method of the program" do
+        {"spawn" => "fibers (spawn)", "record" => "the record macro", "p!" => "the p! macro"}.each do |identifier, construct|
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:4:1/) do
+            compile_refusal("def #{identifier}(count : Int32) : Nil\n  puts count\nend\n#{identifier}(2)")
+          end
+          (error.message || "").should contain("wasm32-gc does not support #{construct}")
+        end
+      end
+
       it "recognizes a managed class declared after its use" do
         error = expect_raises(ManagedCompilationError, /refusal\.cr:1:1/) do
           compile_refusal("Pointer(View).null\nclass View\nend")
@@ -124,6 +164,13 @@ describe "wasm32-gc refusals" do
           compile_refusal("alias Label = String\nPointer(Label).null")
         end
         (error.message || "").should contain("wasm32-gc does not support Pointer(Label) to a managed object")
+      end
+
+      it "refuses the size of an object, which differs from a 64-bit native build" do
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:2:6/) do
+          compile_refusal("puts sizeof(Int64)\nputs sizeof(String)")
+        end
+        (error.message || "").should contain("wasm32-gc does not support the memory layout of String")
       end
 
       it "leaves a missing opening parenthesis to the parser" do
