@@ -3,16 +3,15 @@
 class Crystal::WasmGC::Lowering
   private def number(node : NumberLiteral) : Nil
     type = node.type
+    @plan.storage(type) # Refuses an enum or a 128-bit number by name.
     if type == @program.float64
       code.double(node.value.to_f64)
     elsif type == @program.float32
       code.single(node.value.to_f32)
-    elsif type.is_a?(IntegerType) && type.bytes <= 4
-      code.i(node.integer_value.to_i32!)
     elsif type.is_a?(IntegerType) && type.bytes == 8
       code.wide(node.integer_value.to_i64!)
     else
-      node.raise "wasm32-gc does not support #{type} (unsupported number)"
+      code.i(node.integer_value.to_i32!)
     end
   end
 

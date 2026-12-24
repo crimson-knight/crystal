@@ -60,6 +60,14 @@ def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
   end
 end
 
+# Writes *source_text* where the program of the block can require it by name.
+def with_required_file(name : String, source_text : String, & : -> Nil) : Nil
+  with_tempfile("#{name}.cr") do |path|
+    File.write(path, source_text)
+    yield
+  end
+end
+
 # Expects a source error on *line* that says the target does not support *construct*.
 def expect_refusal(line : UInt8, construct : String, source_text : String) : Nil
   error = expect_raises(ManagedCompilationError, /refusal\.cr:#{line}:/) { compile_refusal(source_text) }

@@ -66,6 +66,27 @@ describe "wasm32-gc conversions" do
       expect_refusal(6, "class values that vary at runtime: (Cat.class | Nil)", "#{source}kind = flag ? Cat : nil\nputs \"none\" unless kind")
     end
 
+    it "refuses a type test for a module" do
+      expect_refusal(16, "runtime type tests for Loud", <<-CRYSTAL)
+        module Loud
+        end
+        class Cat
+          include Loud
+        end
+        class Dog
+          include Loud
+        end
+        class Holder
+          def initialize(@pet : Loud | String)
+          end
+          def pet : Loud | String
+            @pet
+          end
+        end
+        puts Holder.new(Cat.new).pet.is_a?(Loud)
+        CRYSTAL
+    end
+
     it "refuses an array of classes, a class argument and a class field" do
       expect_refusal(16, "class values that vary at runtime", "#{classes_source}\nputs [Cat, Dog][1].new.speak")
       expect_refusal(20, "class values that vary at runtime", <<-CRYSTAL)

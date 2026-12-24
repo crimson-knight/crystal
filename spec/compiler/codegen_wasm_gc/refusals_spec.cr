@@ -86,6 +86,100 @@ describe "wasm32-gc refusals" do
       (error.message || "").should contain("wasm32-gc does not support conversion from Float64 to Int32")
     end
 
+    it "refuses a value of each type without a layout" do
+      {"StaticArray(Int32, 4)", "Pointer(UInt8)", "Tuple(Int32, String)", "NamedTuple(left: Int32)"}.each do |type|
+        expect_refusal(4, "values of type #{type}", "class Holder\n  @value : #{type}?\nend\nHolder.new")
+      end
+      expect_refusal(5, "values of type Color", <<-CRYSTAL)
+        class Holder
+          def initialize(@color : Color)
+          end
+        end
+        Holder.new(Color::Red)
+        enum Color
+          Red
+        end
+        CRYSTAL
+    end
+
+    it "refuses each expression without a lowering by name" do
+      {
+        "enum Color\n  Red\nend"          => "EnumDef",
+        "{1, \"a\"}"                      => "TupleLiteral",
+        "{left: 1}"                       => "NamedTupleLiteral",
+        "puts :left == :right"            => "SymbolLiteral",
+        "value = typeof(1)"               => "TypeOf",
+        "value = uninitialized Int32"     => "UninitializedVar",
+        "puts (1 || \"a\").as(Int32) + 1" => "Cast",
+      }.each do |source, construct|
+        expect_refusal(1, "Crystal::#{construct}", source)
+      end
+    end
+
+    it "refuses a class used as a module that it extends" do
+      expect_refusal(10, "using Cat.class as Loud", <<-CRYSTAL)
+        module Loud
+        end
+        class Cat
+          extend Loud
+        end
+        class Holder
+          def initialize(@pet : Loud)
+          end
+        end
+        Holder.new(Cat)
+        CRYSTAL
+    end
+
+    it "refuses an address and a library behind a macro or an alias" do
+      expect_refusal(5, "pointerof", "macro address(name)\n  pointerof({{name}})\nend\ncount = 1\naddress(count)")
+      library = "lib Native\n  fun ping : Int32\nend\n"
+      expect_refusal(7, "Native as a value", "#{library}macro ping\n  Native.ping\nend\nping")
+      expect_refusal(5, "Other as a value", "#{library}alias Other = Native\nOther.ping")
+    end
+
+    it "refuses statements in type bodies and class variables" do
+      expect_refusal(2, "assignments in type bodies", "class Counter\n  count = 3\nend")
+      expect_refusal(2, "assignments in type bodies", "class Counter\n  @@count = 0\nend")
+      expect_refusal(2, "field initializers in type bodies", "class Counter\n  @count : Int32 = 3\nend\nCounter.new")
+      expect_refusal(4, "assignment to Crystal::ClassVar", <<-CRYSTAL)
+        class Counter
+          @@count : Int32?
+          def self.fill : Nil
+            @@count = 3
+          end
+        end
+        Counter.fill
+        CRYSTAL
+    end
+
+    it "refuses a scoped yield and splat block parameters at the yield" do
+      expect_refusal(2, "scoped yield", "def build(&) : Nil\n  with \"text\" yield\nend\nbuild { puts \"x\" }")
+      expect_refusal(2, "splat block parameters", "def build(&) : Nil\n  yield 1, 2\nend\nbuild { |*list| puts \"x\" }")
+    end
+
+    it "refuses primitives, operators and functions without a lowering" do
+      expect_refusal(4, "lib call twice", "fun twice(count : Int32) : Int32\n  count * 2\nend\nputs twice(2)")
+      {
+        "puts \"a\".object_id"    => "primitive object_id",
+        "puts 7 & 2"              => "operator &",
+        "puts 7 + 2_i64"          => "Int32 + Int64",
+        "puts 7.unsafe_div(2_u8)" => "Int32 unsafe_div UInt8",
+      }.each do |source, construct|
+        expect_refusal(1, construct, source)
+      end
+      expect_refusal(5, "Symbol operator ==", <<-CRYSTAL)
+        class Holder
+          @name : Symbol?
+          def left? : Bool
+            name = @name
+            name ? name == name : false
+          end
+        end
+        puts Holder.new.left?
+        CRYSTAL
+    end
+
     it "locates a field initializer moved out of the class body by cleanup" do
       error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
         compile_refusal("class Example\n  @count = 23\n  def count : Int32\n    @count\n  end\nend\nputs Example.new.count")
@@ -124,6 +218,22 @@ describe "wasm32-gc refusals" do
         run_managed_source(source).should eq("5\n")
       end
 
+      it_with_wasm_gc "runs names that a required file declares", node: true do
+        own_names = <<-'CRYSTAL'
+          class Fiber
+            def self.label(count : Int32) : Int32
+              count + 1
+            end
+          end
+          def spawn(count : Int32, step : Int32) : Nil
+            puts count + step
+          end
+          CRYSTAL
+        with_required_file("own_names", own_names) do
+          run_managed_source("require \"./own_names\"\nputs Fiber.label(1)\nspawn(2, 3)").should eq("2\n5\n")
+        end
+      end
+
       it_with_wasm_gc "gives the native size of a scalar", node: true do
         source = "puts sizeof(Bool)\nputs sizeof(Char)\nputs sizeof(Int64)\nputs alignof(UInt16)"
         run_managed_source(source).should eq("1\n4\n8\n2\n")
@@ -144,11 +254,30 @@ describe "wasm32-gc refusals" do
       end
 
       it "refuses calls that the native library's macros take from a method of the program" do
-        {"spawn" => "fibers (spawn)", "record" => "the record macro", "p!" => "the p! macro"}.each do |identifier, construct|
+        {
+          "spawn"  => "fibers (spawn)",
+          "record" => "the record macro",
+          "p!"     => "the p! macro",
+          "pp!"    => "the pp! macro",
+        }.each do |identifier, construct|
           error = expect_raises(ManagedCompilationError, /refusal\.cr:4:1/) do
             compile_refusal("def #{identifier}(count : Int32) : Nil\n  puts count\nend\n#{identifier}(2)")
           end
           (error.message || "").should contain("wasm32-gc does not support #{construct}")
+        end
+      end
+
+      it "refuses the debugger macro" do
+        expect_refusal(1, "the debugger macro", "debugger")
+      end
+
+      it "names the fiber of a program that requires another file" do
+        with_required_file("own_empty", "") do
+          expect_refusal(2, "fibers (spawn)", "require \"./own_empty\"\nspawn { puts 1 }")
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:2:1/) do
+            compile_refusal("require \"./own_empty\"\nFiber.yield")
+          end
+          (error.message || "").should contain("undefined constant Fiber")
         end
       end
 
@@ -171,6 +300,13 @@ describe "wasm32-gc refusals" do
           compile_refusal("puts sizeof(Int64)\nputs sizeof(String)")
         end
         (error.message || "").should contain("wasm32-gc does not support the memory layout of String")
+      end
+
+      it "refuses the size, the alignment and a field offset of an object" do
+        source = "class Holder\n  @count : Int32?\nend\n"
+        {"instance_sizeof(Holder)", "instance_alignof(Holder)", "offsetof(Holder, @count)"}.each do |expression|
+          expect_refusal(4, "the memory layout of objects", "#{source}puts #{expression}")
+        end
       end
 
       it "leaves a missing opening parenthesis to the parser" do
