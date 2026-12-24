@@ -13,14 +13,14 @@ class ::Hash(K, V)
   end
 
   # Returns the number of distinct keys.
-  def size : UInt32
+  def size : Int32
     @list_of_keys.size
   end
 
   # Adds a pair or replaces only the existing value.
   def []=(key : K, value : V) : V
     position = key_index(key)
-    if position == size
+    if position == @list_of_keys.wasm_size
       @list_of_keys << key
       @list_of_values << value
     else
@@ -32,7 +32,7 @@ class ::Hash(K, V)
   # Returns the stored value, raising for a missing key.
   def [](key : K) : V
     position = key_index(key)
-    raise KeyError.new("Missing hash key") if position == size
+    raise KeyError.new("Missing hash key") if position == @list_of_keys.wasm_size
     @list_of_values[position]
   end
 
@@ -43,7 +43,7 @@ class ::Hash(K, V)
 
   private def key_index(key : K) : UInt32
     position = 0_u32
-    while position < size
+    while position < @list_of_keys.wasm_size
       return position if @list_of_keys[position] == key
       position += 1_u32
     end

@@ -34,8 +34,8 @@ describe "WasmGC prelude" do
     end
 
     context "just past the boundary" do
-      it "rejects a negative signed index in the managed prelude" do
-        expect_raises(Exception, /UInt8|UInt32/) { run_managed_source("Array(UInt8).new[-1]?", native_difference: "Native []? accepts negative indices and returns nil here") }
+      it "returns nil for a negative index into an empty array" do
+        run_managed_source(%(puts "missing" unless Array(UInt8).new[-1]?)).should eq("missing\n")
       end
     end
   end
@@ -289,6 +289,43 @@ describe "WasmGC prelude" do
         end
       end
     end
+  end
+end
+
+describe "WasmGC sizes and indexes" do
+  before_each { require_wasm_gc_tools }
+
+  it "subtracts past zero from the size of an array, a hash and a string" do
+    source = <<-'CRYSTAL'
+      puts [1, 2].size - 3
+      puts Hash(String, Int32).new.size - 1
+      puts "é".bytesize - 4
+      size = 0
+      size = [1].size
+      puts size
+      CRYSTAL
+    run_managed_source(source).should eq("-1\n-1\n-2\n1\n")
+  end
+
+  it "counts a negative index from the end and refuses one before the first element" do
+    source = <<-'CRYSTAL'
+      def show(values : Array(Int32), index : Int32) : Nil
+        puts "missing" unless values[index]?
+        puts values[index]
+      rescue error : IndexError
+        puts error.message
+      end
+      values = [10, 20, 30]
+      show(values, -1)
+      show(values, -3)
+      show(values, -4)
+      show(values, Int32::MIN)
+      show(values, 2)
+      show(values, 3)
+      show([] of Int32, -1)
+      CRYSTAL
+    failure = "missing\nIndex out of bounds\n"
+    run_managed_source(source).should eq("30\n10\n#{failure * 2}30\n#{failure * 2}")
   end
 end
 
