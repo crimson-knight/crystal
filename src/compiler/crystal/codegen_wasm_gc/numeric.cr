@@ -150,6 +150,7 @@ class Crystal::WasmGC::Lowering
       opcode += 1_u8 if source.unsigned?
       code.load(receiver).op(opcode)
     elsif source.is_a?(FloatType) && destination.is_a?(FloatType)
+      check_float32_range(receiver) if checked && source.bytes > destination.bytes
       code.load(receiver)
       code.op(destination.bytes == 4 ? 0xb6_u8 : 0xbb_u8) if source != destination
     elsif source == @program.char && destination == @program.int32
@@ -160,6 +161,15 @@ class Crystal::WasmGC::Lowering
     else
       raise Unsupported.new("conversion from #{source} to #{destination}")
     end
+  end
+
+  # Raises past either end of Float32. Infinity equals its double and NaN
+  # fails both comparisons, so native code converts them without an error.
+  private def check_float32_range(value : UInt32) : Nil
+    code.load(value).double(Float32::MIN.to_f64).op(0x63)
+    code.load(value).double(Float32::MAX.to_f64).op(0x64).op(0x72)
+    code.load(value).load(value).double(2.0).op(0xa2).op(0x62).op(0x71)
+    overflow
   end
 
   # Signed addition overflows when both operands differ in sign from the

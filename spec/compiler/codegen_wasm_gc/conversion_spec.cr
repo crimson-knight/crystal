@@ -188,6 +188,33 @@ describe "wasm32-gc conversions" do
   end
 
   describe "numbers" do
+    it "raises one step past Float32 and passes infinity and NaN" do
+      source = <<-'CRYSTAL'
+        def show(value : Float64) : Nil
+          puts value.to_f32!
+          puts value.to_f32
+        rescue error : OverflowError
+          puts error.message
+        end
+        show(3.4028234663852886e38)
+        show(-3.4028234663852886e38)
+        show(3.402823466385289e38)
+        show(-3.402823466385289e38)
+        show(1e308)
+        show(1.0 / 0.0)
+        show(-1.0 / 0.0)
+        show(0.0 / 0.0)
+        show(1e-60)
+        puts 1.5_f32.to_f64
+        CRYSTAL
+      largest = "3.4028235e+38"
+      expected = "#{largest}\n#{largest}\n-#{largest}\n-#{largest}\n" \
+                 "#{largest}\nArithmetic overflow\n-#{largest}\nArithmetic overflow\nInfinity\nArithmetic overflow\n" \
+                 "Infinity\nInfinity\n-Infinity\n-Infinity\nNaN\nNaN\n0.0\n0.0\n1.5\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
     it "widens a number to the type of a parameter" do
       source = <<-'CRYSTAL'
         def show(value : Int64) : Nil
