@@ -141,6 +141,52 @@ describe "wasm32-gc conversions" do
     end
   end
 
+  describe "blocks" do
+    it "inlines a method inside its own block but refuses it inside its own body" do
+      nested = <<-'CRYSTAL'
+        def visit(depth : Int32, &block : Int32 -> Nil) : Nil
+          block.call(depth)
+        end
+        def twice(&) : Nil
+          yield 1
+          yield 2
+        end
+        twice { |left| twice { |right| visit(left * 10 + right) { |value| puts value } } }
+        CRYSTAL
+      run_managed_source(nested).should eq("11\n12\n21\n22\n")
+      expect_refusal(4, "a method with a block that calls itself (visit)", <<-'CRYSTAL')
+        def visit(depth : Int32, &block : Int32 -> Nil) : Nil
+          block.call(depth)
+          if depth > 0
+            visit(depth - 1) { |inner| block.call(inner * 10) }
+          end
+        end
+        visit(2) { |value| puts value }
+        CRYSTAL
+    end
+
+    it "refuses the call that closes a cycle of two methods or passes the block on" do
+      expect_refusal(7, "a method with a block that calls itself (outer)", <<-'CRYSTAL')
+        def outer(depth : Int32, &block : Int32 -> Nil) : Nil
+          block.call(depth)
+          inner(depth) { |value| block.call(value + 100) } if depth > 0
+        end
+        def inner(depth : Int32, &block : Int32 -> Nil) : Nil
+          block.call(depth)
+          outer(depth - 1) { |value| block.call(value * 2) }
+        end
+        outer(2) { |value| puts value }
+        CRYSTAL
+      expect_refusal(3, "a method with a block that calls itself (visit)", <<-'CRYSTAL')
+        def visit(depth : Int32, &block : Int32 -> Nil) : Nil
+          block.call(depth)
+          visit(depth - 1, &block) if depth > 0
+        end
+        visit(2) { |value| puts value }
+        CRYSTAL
+    end
+  end
+
   describe "numbers" do
     it "widens a number to the type of a parameter" do
       source = <<-'CRYSTAL'

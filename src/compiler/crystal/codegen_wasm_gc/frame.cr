@@ -15,7 +15,7 @@ module Crystal::WasmGC
   record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
   # :nodoc:
   # Preserves the caller's bindings and receiver type while inlining a yielding call.
-  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?
+  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, list_of_inlined_methods : Array(Def)
 
   # :nodoc:
   # Tracks local slots, lexical scopes and active branches for one function.
@@ -38,6 +38,9 @@ module Crystal::WasmGC
     getter list_of_cleanups = [] of Cleanup
     # Returns the lexical block sites of active inlined calls.
     getter list_of_yield_sites = [] of YieldSite
+    # Holds the methods whose bodies enclose the current expression because a
+    # block made their call inline. Entering one of them again never ends.
+    property list_of_inlined_methods = [] of Def
 
     # Holds the Crystal type of the current receiver.
     property owner : Type

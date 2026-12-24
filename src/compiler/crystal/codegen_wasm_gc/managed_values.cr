@@ -35,6 +35,9 @@ class Crystal::WasmGC::Lowering
   end
 
   private def inline_block(node : Call, target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32)) : Nil
+    if @frame.list_of_inlined_methods.any?(&.same?(target))
+      node.raise "wasm32-gc does not support a method with a block that calls itself (#{node.name})"
+    end
     bindings = {"self" => receiver}
     if target.uses_block_arg? && (literal = block.fun_literal)
       # Build the closure in the caller's lexical environment. The semantic
@@ -46,8 +49,9 @@ class Crystal::WasmGC::Lowering
       code.store(slot)
       bindings[parameter.name] = slot
     end
-    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables)
+    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables, @frame.list_of_inlined_methods)
     @frame.list_of_yield_sites << site
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods + [target]
     @frame.bindings = bindings
     @frame.owner = target.owner
     target.args.each_with_index(0_u32) { |arg, index| @frame.bindings[arg.name] = arguments[index] }
@@ -67,6 +71,7 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = site.bindings
     @frame.owner = site.owner
     @frame.variables = site.variables
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods
     @frame.list_of_yield_sites.pop
   end
 
@@ -77,6 +82,7 @@ class Crystal::WasmGC::Lowering
     caller = @frame.bindings
     owner = @frame.owner
     variables = @frame.variables
+    list_of_inlined_methods = @frame.list_of_inlined_methods
     bindings = site.bindings.dup
     block_vars = site.block.vars
     block_vars.try &.each_value do |variable|
@@ -107,6 +113,7 @@ class Crystal::WasmGC::Lowering
     end
     @frame.bindings = bindings
     @frame.owner = site.owner
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods
     prepare_variables(block_vars, site.block, inline: true)
     # A yield inside the block refers to the block of its lexical caller.
     @frame.list_of_yield_sites.pop
@@ -120,6 +127,7 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = caller
     @frame.owner = owner
     @frame.variables = variables
+    @frame.list_of_inlined_methods = list_of_inlined_methods
   end
 
   @proc_signatures = {} of Type => UInt32
@@ -257,6 +265,7 @@ class Crystal::WasmGC::Lowering
     environment = @builder.add_struct(@plan.root_index, fields, mutable: false)
     callee = Frame.new(outer.owner, definition.args.size.to_u32 + 1_u32)
     callee.push_target(definition, nil, node.return_type)
+    callee.list_of_inlined_methods = outer.list_of_inlined_methods
     definition.args.each_with_index(0_u32) do |arg, index|
       slot = index + 1_u32
       callee.bindings[arg.name] = slot
