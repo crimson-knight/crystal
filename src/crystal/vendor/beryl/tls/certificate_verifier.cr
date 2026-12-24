@@ -45,6 +45,18 @@ module Crystal::Beryl::TLS
       end
     end
 
+    # :nodoc:
+    #
+    # What a failed verification of the *chain_kind* chain tells the
+    # application. A check that ran out of its budget reached no verdict.
+    def self.rejection_message_for(failure : Certificates::VerificationFailed, chain_kind : String) : String
+      if failure.reason.budget_exceeded?
+        "the #{chain_kind} check ran out of its budget before it reached a verdict: #{failure.message}"
+      else
+        "the #{chain_kind} chain did not verify: #{failure.message}"
+      end
+    end
+
     # Returns whether *scheme* signs with keys of *leaf*'s type (and, for
     # ECDSA, its curve: TLS 1.3 binds each ECDSA scheme to one curve).
     def self.scheme_fits_key?(leaf : Certificates::Certificate, scheme : SignatureScheme) : Bool
@@ -135,7 +147,7 @@ module Crystal::Beryl::TLS
         required_key_usage: Certificates::KeyUsage::DigitalSignature,
       )
     rescue failure : Certificates::VerificationFailed
-      raise CertificateRejected.new("the certificate chain did not verify: #{failure.message}", CertificateVerifier.alert_for(failure))
+      raise CertificateRejected.new(CertificateVerifier.rejection_message_for(failure, "certificate"), CertificateVerifier.alert_for(failure))
     end
   end
 
@@ -169,7 +181,7 @@ module Crystal::Beryl::TLS
         required_key_usage: Certificates::KeyUsage::DigitalSignature,
       )
     rescue failure : Certificates::VerificationFailed
-      raise CertificateRejected.new("the client certificate chain did not verify: #{failure.message}", CertificateVerifier.alert_for(failure))
+      raise CertificateRejected.new(CertificateVerifier.rejection_message_for(failure, "client certificate"), CertificateVerifier.alert_for(failure))
     end
   end
 

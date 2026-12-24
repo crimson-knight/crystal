@@ -6,6 +6,31 @@
   other separators before parsing. `UUID.parse?` returns `nil` for a bad
   separator and `UUID.new` reports its position in the full URN.
 
+- **Beryl 0.2.14** is a security release for certificate verification. A
+  certificate check now counts its work instead of its time, so a slow or
+  busy machine gives the same answer, and a peer's certificate chain cannot
+  make one check cost more than its budget
+  ([GHSA-7w3q-w36p-rx82](https://github.com/amberframework/beryl/security/advisories/GHSA-7w3q-w36p-rx82),
+  [GHSA-h667-pq85-8f78](https://github.com/amberframework/beryl/security/advisories/GHSA-h667-pq85-8f78)).
+  Names from a peer's certificate are printed on one line, escaped and cut
+  at 512 bytes, in error messages and logs
+  ([GHSA-wfpq-vx2q-gg5f](https://github.com/amberframework/beryl/security/advisories/GHSA-wfpq-vx2q-gg5f)).
+  `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` use it
+  without a change in your program. A program that compares the printed form
+  of a `Crystal::Beryl::Certificates::DistinguishedName` or
+  `GeneralName` compares the names with `==` instead. See the
+  [fork integration guide](doc/http_tls_opt_in.md#beryl-0214-in-the-fork) and the
+  [Beryl 0.2.14 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.14/CHANGELOG.md#0214-2026-12-23).
+  `src/crystal/vendor/` is regenerated from the tag by
+  `scripts/vendor_beryl.rb --tag v0.2.14`.
+
+- A program that loads the compiler's own syntax (`compiler/crystal/syntax`)
+  can read a certificate directory with
+  `Crystal::Beryl::Certificates::TrustStore.from_directory`, which is new in
+  this copy: `Path` inside the copy is the file path, not the compiler's node
+  of that name. This is one alias in `src/compiler/crystal/syntax/ast.cr`; no
+  compiler behavior changes.
+
 - **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
   place and reads them through a pointer, so the `-O3` startup
   `:const_init` no longer copies 2,560-byte `StaticArray` values; the
