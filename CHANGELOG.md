@@ -1,6 +1,6 @@
 # Changelog
 
-## crystal-alpha 1.22.3-incremental-12 (2026-12-23)
+## crystal-alpha 1.22.3-incremental-12 (2026-12-24)
 
 1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12. The compiler and
 the rest of the standard library are those of 1.22.3-incremental-11, but for one
