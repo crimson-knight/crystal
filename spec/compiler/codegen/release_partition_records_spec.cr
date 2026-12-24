@@ -1,4 +1,4 @@
-require "../../spec_helper"
+require "../spec_helper"
 require "../../support/env"
 
 # Release builds are split on macOS and Linux hosts only.

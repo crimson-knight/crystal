@@ -1,4 +1,4 @@
-require "../../spec_helper"
+require "../spec_helper"
 
 # Release builds are split on macOS and Linux hosts only.
 {% skip_file unless flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
