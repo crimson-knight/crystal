@@ -217,6 +217,105 @@ private POINTER_WRITE_TYPES = <<-'CRYSTAL'
 
   CRYSTAL
 
+# Types for the examples that store values which are no classes themselves but
+# name one. `Slot` is a mixed union: `Pointer`, `Int32`, `Proc`, a generic
+# struct and the classes `Member`, `Guest` and `Holder(T)` include it. `First`,
+# `Second` and `Crate(T)` do not, so a store of a pointer to one of them is
+# only seen when the walk notes the pointer type itself.
+# `Printed` is included in `Value`. `types_of` prints the type of each element.
+private VALUE_KIND_TYPES = <<-'CRYSTAL'
+  require "prelude"
+
+  module Slot
+  end
+
+  module Printed
+  end
+
+  module Ported(T)
+  end
+
+  struct Value
+    include Printed
+  end
+
+  struct Pointer(T)
+    include Slot
+    include Ported(Int32)
+  end
+
+  struct Int32
+    include Slot
+    include Ported(Int32)
+  end
+
+  struct Proc
+    include Slot
+  end
+
+  class First
+  end
+
+  class Second
+  end
+
+  class Crate(T)
+  end
+
+  class Member
+    include Slot
+  end
+
+  class Guest
+    include Slot
+  end
+
+  class Holder(T)
+    include Slot
+  end
+
+  class SmallHolder(T) < Holder(T)
+  end
+
+  struct Wrapped(T)
+    include Slot
+
+    def initialize(@content : T)
+    end
+  end
+
+  class Keeper
+    property slot : Slot
+
+    def initialize(@slot : Slot)
+    end
+  end
+
+  struct KeeperStruct
+    getter slot : Slot
+
+    def initialize(@slot : Slot)
+    end
+  end
+
+  class ClassSide
+    class_property slot : Slot = 0
+  end
+
+  def types_of(list) : String
+    list.map { |value| value.class.to_s }.join(" ")
+  end
+
+  first = Pointer(First).new(8_u64)
+  second = Pointer(Second).new(8_u64)
+
+  CRYSTAL
+
+# Runs *body* after `VALUE_KIND_TYPES` and returns what it evaluates to.
+private def run_value_kind_program(body : String) : String
+  run(VALUE_KIND_TYPES + body).to_string
+end
+
 # Runs *body* after `POINTER_WRITE_TYPES` and returns what it evaluates to.
 private def run_pointer_write_program(body : String) : String
   run(POINTER_WRITE_TYPES + body).to_string
@@ -851,6 +950,10 @@ describe "Code gen: owner shape sharing" do
       "describe([Left.new, Right.new, 7] of Base | Int32)",
       "21:Left 22:Right 7:Int32",
     },
+    "an array of a module or a number" => {
+      "describe([First.new, Second.new, Third.new, 7] of Sound | Int32)",
+      "1:First 2:Second 3:Third 7:Int32",
+    },
     "an array of a nilable module" => {
       "describe([First.new, Second.new, Third.new, nil] of Sound?)",
       "1:First 2:Second 3:Third 0:Nil",
@@ -869,6 +972,18 @@ describe "Code gen: owner shape sharing" do
     },
     "Array#<<" => {
       "list = [] of Sound; list << First.new; list << Second.new; list << Third.new; describe(list)",
+      "1:First 2:Second 3:Third",
+    },
+    "Array#push" => {
+      "list = [] of Sound; list.push First.new; list.push Second.new; list.push Third.new; describe(list)",
+      "1:First 2:Second 3:Third",
+    },
+    "Array#+" => {
+      "describe(([First.new] of Sound) + ([Second.new] of Sound) + ([Third.new] of Sound))",
+      "1:First 2:Second 3:Third",
+    },
+    "a block that receives the array and stores into it" => {
+      "list = [] of Sound; list.tap { |l| l << First.new }; list.tap { |l| l << Second.new }; list.tap { |l| l << Third.new }; describe(list)",
       "1:First 2:Second 3:Third",
     },
     "Array#[]=" => {
@@ -907,6 +1022,14 @@ describe "Code gen: owner shape sharing" do
       "list = StaticArray(Sound, 3).new { Third.new.as(Sound) }; list[0] = First.new; list[1] = Second.new; describe(list)",
       "1:First 2:Second 3:Third",
     },
+    "StaticArray.new(value)" => {
+      "describe(StaticArray(Sound, 1).new(First.new).to_a + StaticArray(Sound, 1).new(Second.new).to_a + StaticArray(Sound, 1).new(Third.new).to_a)",
+      "1:First 2:Second 3:Third",
+    },
+    "Slice.new(size, value)" => {
+      "describe(Slice(Sound).new(1, First.new).to_a + Slice(Sound).new(1, Second.new).to_a + Slice(Sound).new(1, Third.new).to_a)",
+      "1:First 2:Second 3:Third",
+    },
     "a Slice" => {
       "slice = Slice(Sound).new(3) { Third.new.as(Sound) }; slice[0] = First.new; slice[1] = Second.new; describe(slice)",
       "1:First 2:Second 3:Third",
@@ -927,6 +1050,10 @@ describe "Code gen: owner shape sharing" do
       "describe([Pointer(Sound).malloc(1, First.new).value, Pointer(Sound).malloc(1, Second.new).value, Pointer(Sound).malloc(1, Third.new).value])",
       "1:First 2:Second 3:Third",
     },
+    "a write after Pointer#realloc" => {
+      "place = Pointer(Sound).malloc(1).realloc(3); place[0] = First.new; place[1] = Second.new; place[2] = Third.new; describe(Slice.new(place, 3))",
+      "1:First 2:Second 3:Third",
+    },
     "a pointer to an instance variable" => {
       "keeper = Keeper.new(Third.new); place = pointerof(keeper.@sound); put(place, First.new); first = keeper.sound; put(place, Second.new); describe([first, keeper.sound])",
       "1:First 2:Second",
@@ -937,7 +1064,7 @@ describe "Code gen: owner shape sharing" do
     end
   end
 
-  # Neighbors of issue #580 that store without a pointer write of their own:
+  # Neighbors of issue #580 that store a class without a pointer write:
   # the mixed union is the type of a node there (an instance variable, an
   # argument, a tuple element), so these were right before the repair too.
   {
@@ -991,6 +1118,153 @@ describe "Code gen: owner shape sharing" do
     copies_and_shared(sharing, "Pointer(Voice)", "[]=", %w[Loud Quiet]).should eq({2, 1})
     copies_and_shared(sharing, "Array(Voice)", "<<", %w[Loud Quiet]).should eq({2, 1})
     run(code).to_string.should eq("1:First 2:Second 3:Third21:Left 22:Right31:Loud 32:Quiet")
+  end
+
+  # The value side of issue #580: the value is a pointer to an interchangeable
+  # class, and the slot is a module that `Pointer` or `Value` includes. The
+  # store writes the type id of the pointer type, which the walk did not note
+  # as a source. Before that repair the second pointer came back with the type
+  # of the first one, also from instance variables and `Hash` values.
+  {
+    "an array literal" => {
+      %q(types_of([first, second, 1] of Slot)),
+      "Pointer(First) Pointer(Second) Int32",
+    },
+    "Array#<<" => {
+      %q(list = [] of Slot; list << first; list << second; types_of(list) + " #{list[1].is_a?(Pointer(Second))}"),
+      "Pointer(First) Pointer(Second) true",
+    },
+    "Pointer#[]=" => {
+      %q(place = Pointer(Slot).malloc(2); place[0] = first; place[1] = second; types_of([place[0], place[1]])),
+      "Pointer(First) Pointer(Second)",
+    },
+    "a field setter" => {
+      %q(keeper = Keeper.new(1); keeper.slot = first; held = keeper.slot; keeper.slot = second; types_of([held, keeper.slot])),
+      "Pointer(First) Pointer(Second)",
+    },
+    "a constructor of a class" => {
+      %q(types_of([Keeper.new(first).slot, Keeper.new(second).slot])),
+      "Pointer(First) Pointer(Second)",
+    },
+    "a constructor of a struct" => {
+      %q(types_of([KeeperStruct.new(first).slot, KeeperStruct.new(second).slot])),
+      "Pointer(First) Pointer(Second)",
+    },
+    "a class variable setter" => {
+      %q(ClassSide.slot = first; held = ClassSide.slot; ClassSide.slot = second; types_of([held, ClassSide.slot])),
+      "Pointer(First) Pointer(Second)",
+    },
+    "Hash values" => {
+      %q(hash = {} of String => Slot; hash["a"] = first; hash["b"] = second; types_of(hash.values)),
+      "Pointer(First) Pointer(Second)",
+    },
+    "a nilable slot" => {
+      %q(list = [] of Slot?; list << first; list << second; list << nil; types_of(list)),
+      "Pointer(First) Pointer(Second) Nil",
+    },
+    "a module that Value includes" => {
+      %q(list = [] of Printed; list << first; list << second; list << 1; types_of(list)),
+      "Pointer(First) Pointer(Second) Int32",
+    },
+    "an instance of a generic module" => {
+      %q(list = [] of Ported(Int32); list << first; list << second; list << 1; types_of(list)),
+      "Pointer(First) Pointer(Second) Int32",
+    },
+    "pointers to pointers" => {
+      %q(list = [] of Slot; list << Pointer(Pointer(First)).new(8_u64); list << Pointer(Pointer(Second)).new(8_u64); types_of(list)),
+      "Pointer(Pointer(First)) Pointer(Pointer(Second))",
+    },
+    "pointers to instances of a generic class" => {
+      %q(list = [] of Slot; list << Pointer(Crate(First)).new(8_u64); list << Pointer(Crate(Second)).new(8_u64); types_of(list)),
+      "Pointer(Crate(First)) Pointer(Crate(Second))",
+    },
+  }.each do |label, (body, expected)|
+    it "stores each pointer type with its own type id: #{label}" do
+      run_value_kind_program(body).should eq(expected)
+    end
+  end
+
+  # The other kinds of value whose type names an interchangeable class, each
+  # stored through `Array#<<` into a mixed union. The value side needed no
+  # repair for these: the class or the generic class instance is noted as a
+  # source, or the type pins the def.
+  {
+    "classes" => {
+      %q(list = [] of Slot; list << Member.new; list << Guest.new; types_of(list)),
+      "Member Guest",
+    },
+    "nilable classes" => {
+      %q(list = [] of Slot?; list << (ARGV.size > 9 ? nil : Member.new); list << (ARGV.size > 9 ? nil : Guest.new); types_of(list)),
+      "Member Guest",
+    },
+    "instances of a generic class" => {
+      %q(list = [] of Slot; list << Holder(First).new; list << Holder(Second).new; types_of(list)),
+      "Holder(First) Holder(Second)",
+    },
+    "instances of a generic class with a subclass" => {
+      %q(list = [] of Slot; list << SmallHolder(First).new.as(Holder(First)); list << SmallHolder(Second).new.as(Holder(Second)); types_of(list)),
+      "SmallHolder(First) SmallHolder(Second)",
+    },
+    "nilable pointers" => {
+      %q(list = [] of Slot?; list << (ARGV.size > 9 ? nil : first); list << (ARGV.size > 9 ? nil : second); types_of(list)),
+      "Pointer(First) Pointer(Second)",
+    },
+    "tuples" => {
+      %q(list = [] of {First} | {Second} | Int32; list << {First.new}; list << {Second.new}; list.map { |value| value.is_a?(Tuple) ? value[0].class.to_s : "none" }.join(" ")),
+      "First Second",
+    },
+    "named tuples" => {
+      %q(list = [] of {a: First} | {a: Second} | Int32; list << {a: First.new}; list << {a: Second.new}; list.map { |value| value.is_a?(NamedTuple) ? value[:a].class.to_s : "none" }.join(" ")),
+      "First Second",
+    },
+    "procs" => {
+      %q(list = [] of Slot; list << ->(x : First) { 1 }; list << ->(x : Second) { 1 }; types_of(list)),
+      "Proc(First, Int32) Proc(Second, Int32)",
+    },
+    "static arrays" => {
+      %q(list = [] of StaticArray(First, 1) | StaticArray(Second, 1) | Int32; list << StaticArray(First, 1).new(First.new); list << StaticArray(Second, 1).new(Second.new); types_of(list)),
+      "StaticArray(First, 1) StaticArray(Second, 1)",
+    },
+    "slices" => {
+      %q(list = [] of Slice(First) | Slice(Second) | Int32; list << Slice.new(1, First.new); list << Slice.new(1, Second.new); types_of(list)),
+      "Slice(First) Slice(Second)",
+    },
+    "instances of a generic struct" => {
+      %q(list = [] of Slot; list << Wrapped.new(First.new); list << Wrapped.new(Second.new); types_of(list)),
+      "Wrapped(First) Wrapped(Second)",
+    },
+    "metaclasses" => {
+      %q(list = [] of First.class | Second.class | Int32; list << First; list << Second; list << 1; list.map(&.to_s).join(" ")),
+      "First Second 1",
+    },
+  }.each do |label, (body, expected)|
+    it "stores each kind of value with its own type id: #{label}" do
+      run_value_kind_program(body).should eq(expected)
+    end
+  end
+
+  it "keeps apart the defs that store pointers to different classes, and shares those whose slot holds no pointer" do
+    code = VALUE_KIND_TYPES + %(
+      def pass(place, other : Int32 | String) : Int32
+        place.null? ? 0 : other.is_a?(Int32) ? other : 2
+      end
+
+      list = [] of Slot
+      list << first
+      list << second
+      other = ARGV.size > 9 ? "two" : 1
+      pass(first, other)
+      pass(second, other)
+      types_of(list)
+      )
+    sharing = analyze_shapes(code)
+    list_of_pointers = ["Pointer(First)", "Pointer(Second)"]
+    copies_and_shared(sharing, "Array(Slot)", "<<", list_of_pointers).should eq({2, 0})
+    copies_and_shared(sharing, "Pointer(Slot)", "[]=", list_of_pointers).should eq({2, 0})
+    list_of_passes = sharing.shapes.select { |shape| shape.typed_def.name == "pass" }
+    list_of_passes.size.should eq(2)
+    list_of_passes.count { |shape| sharing.representative?(shape.typed_def) }.should eq(1)
+    run(code).to_string.should eq("Pointer(First) Pointer(Second)")
   end
 
   it "generates one function less for the writes through a pointer to a base class, and none less for a mixed union" do

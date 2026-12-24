@@ -507,8 +507,9 @@ module Crystal
         end
       end
 
-      # Whether a value of the class *source* can be stored in a slot of the
-      # mixed union *slot*; storing it writes the type id of *source*.
+      # Whether a value of the type *source* (a class or a pointer) can be
+      # stored in a slot of the mixed union *slot*; storing it writes the type
+      # id of *source*.
       def receives?(slot : Type, source : Type) : Bool
         key = {slot.object_id, source.object_id}
         cached = @receives[key]?
@@ -586,7 +587,7 @@ module Crystal
         if shape.shareable? && !shape.pinned?
           @mixed_slots.each do |slot|
             if @sources.any? { |source| @types.receives?(slot, source) }
-              pin("a mixed union slot can receive an interchangeable class")
+              pin("a mixed union slot can receive a value whose type names an interchangeable class")
               break
             end
           end
@@ -697,6 +698,10 @@ module Crystal
         elsif type.is_a?(PointerInstanceType)
           mix(TOKEN_POINTER)
           mix_component(type.element_type)
+          # The pointer is a value of its own: a module that `Pointer` or
+          # `Value` includes can hold it, and the store writes the type id of
+          # `Pointer(C)`, not of `C`.
+          note_source(type)
         elsif @types.generic_reference?(type)
           instance = type.as(GenericClassInstanceType)
           mix(TOKEN_GENERIC)
@@ -731,6 +736,12 @@ module Crystal
         end
       end
 
+      # Notes *type* as the type of a value the def can store. Every type that
+      # `#mix_mentioning` lets two defs differ in is noted when its own type id
+      # can be written into a mixed union: a class, a generic class instance
+      # and a pointer. A nilable or virtual reference is stored with the type
+      # id of the object, whose class is noted. Every other type that names an
+      # interchangeable class pins the def.
       private def note_source(type : Type) : Nil
         @sources << type unless @sources.any?(&.same?(type))
       end
