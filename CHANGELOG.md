@@ -2,9 +2,30 @@
 
 ## crystal-alpha 1.22.3-incremental-12 (2026-12-24)
 
-1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12. The compiler and
-the rest of the standard library are those of 1.22.3-incremental-11, but for one
-alias named below.
+1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12 and one repair to
+the compiler. The rest of the compiler and of the standard library are those
+of 1.22.3-incremental-11, but for one alias named below.
+
+- **Fixed: values of different classes in one collection could answer as the
+  same class** (#580). The compiler gives one function to methods that differ
+  only in a class they pass around. A method that stores such a class through
+  a pointer into a slot that also holds a struct, a number or `nil` writes the
+  class's type id, and it shared its function all the same. So with
+  `module S`, classes `C` and `D` and a struct `B` that include it,
+  `[C.new, D.new, B.new] of S` held `C, C, B`: the second element ran `C`'s
+  methods and `is_a?(D)` was false. No message at compile time or at run time.
+  Affected: a program that puts instances of two or more classes without
+  subclasses into an `Array`, `Deque`, `Slice`, `StaticArray`, `Channel` or
+  through a `Pointer` whose element type is a module that a struct also
+  includes, a union of a class with a struct or a primitive
+  (`Base | Int32`), or such a module with `nil` (`S?`).
+  `Hash` values, `Set`, tuples and instance variables were stored right, and
+  so were collections of a plain class hierarchy (`Array(Base)`). The fault
+  is in the code since 1.21.0-incremental-5 and was measured on
+  1.22.3-incremental-11. Workaround for older builds: set
+  `CRYSTAL_SHARE_OWNER_SHAPES=0` in the environment of the build. From this
+  release on, a method that writes through a pointer into such a slot keeps
+  its own function; the rest is shared as before.
 
 - **Beryl 0.2.14** is a security release for certificate verification. A
   certificate check now counts its work instead of its time, so a slow or

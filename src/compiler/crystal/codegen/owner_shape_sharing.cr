@@ -527,6 +527,8 @@ module Crystal
     # Hashes one typed def and lists the defs it calls.
     class ShapeWalker < Visitor
       # Primitives whose code depends only on how their operands are stored.
+      # `pointer_set` is the one that converts a value: the walk notes its
+      # element type as a slot (`#note_pointed_slot`).
       STORAGE_PRIMITIVES = Set{"pointer_malloc", "pointer_set", "pointer_get", "pointer_address", "pointer_new",
                                "pointer_realloc", "pointer_add", "pointer_diff", "object_id"}
 
@@ -1101,6 +1103,7 @@ module Crystal
         elsif body.is_a?(Primitive)
           if STORAGE_PRIMITIVES.includes?(body.name)
             mix(body.name)
+            note_pointed_slot(target_def.owner?) if body.name == "pointer_set"
           else
             mix(target_def.object_id)
             pin_if_mentions(target_def.owner?, "the primitive #{body.name} on an interchangeable class")
@@ -1114,6 +1117,20 @@ module Crystal
           mix(TOKEN_EDGE)
           @shape.callees << target_def
         end
+      end
+
+      # Notes the element type of the pointer a `pointer_set` writes through
+      # as a slot of the def. The write converts the value to the element
+      # type, and no node of the body has that type (`Pointer(S)#value=` is
+      # called with a `C`, see issue #580): when the element type is a mixed
+      # union (a module that classes and a struct include, `Base | Int32`,
+      # `S?`), the write stores the type id of the value's class. A lib `type`
+      # that names a pointer only holds lib types, which are never a slot.
+      private def note_pointed_slot(pointer : Type?) : Nil
+        return unless pointer.is_a?(PointerInstanceType)
+        element = pointer.element_type
+        return unless slot_or_unknown?(element)
+        @mixed_slots << element unless @mixed_slots.any?(&.same?(element))
       end
 
       private def mixed_block?(block : Block) : Bool
