@@ -125,11 +125,51 @@ class Crystal::WasmGC::Lowering
   @proc_signatures = {} of Type => UInt32
 
   private def proc_signature(type : Type) : UInt32
-    raise CompilerError.new("wasm32-gc: invalid closure #{type}") unless type.is_a?(ProcInstanceType)
+    raise Unsupported.new("a proc call on #{type}") unless type.is_a?(ProcInstanceType)
     @proc_signatures[type] ||= begin
       params = [EQ] of Storage
       type.arg_types.each { |argument| params << @plan.storage(argument) }
       @builder.add_signature(params, [@plan.storage(type.return_type)] of Storage)
+    end
+  end
+
+  @proc_adapters = {} of {Type, Type} => UInt32
+
+  # Each proc type has its own signature. Wrap the proc on the stack in one
+  # that calls it and converts the result: a discarded result becomes nil.
+  private def adapt_proc(source : ProcInstanceType, destination : ProcInstanceType) : Nil
+    adapter = proc_adapter(source, destination)
+    original = @frame.reserve(@plan.storage(source))
+    code.store(original).op(0xd2).u(adapter).load(original)
+    construct(destination)
+  end
+
+  # Returns the function that takes the original proc as its environment.
+  private def proc_adapter(source : ProcInstanceType, destination : ProcInstanceType) : UInt32
+    @proc_adapters[{source, destination}] ||= begin
+      count = source.arg_types.size.to_u32
+      caller = @frame
+      @frame = Frame.new(@program, count + 1_u32)
+      body = Binary.new
+      function_index = @builder.add_function("adapt_proc", proc_signature(destination), @frame.list_of_locals, body)
+      @builder.declare_function(function_index)
+      original = @frame.reserve(@plan.storage(source))
+      code.load(0).cast(@plan.index(source)).store(original)
+      signature = proc_signature(source)
+      code.load(original)
+      field(source, "@environment")
+      count.times { |position| code.load(position + 1_u32) }
+      code.load(original)
+      field(source, "@function")
+      code.cast(signature).op(0x14).u(signature)
+      if source.return_type.no_return?
+        code.op(0)
+      else
+        coerce(source.return_type, destination.return_type)
+      end
+      code.emit_into(body)
+      @frame = caller
+      function_index
     end
   end
 
@@ -156,6 +196,7 @@ class Crystal::WasmGC::Lowering
       next if scope && !variable.belongs_to?(scope)
       next unless type = variable.type?
       next if type.no_return? || variable.name == "self"
+      check_variable(variable, type)
       initial = @frame.bindings[variable.name]?
       unless variable.closured?
         if initial && @frame.types[initial] != type
@@ -188,6 +229,17 @@ class Crystal::WasmGC::Lowering
       end
       code.store(slot)
     end
+  end
+
+  # Reports a variable at one of its assignments, because the scope that
+  # prepares it can start on another line.
+  private def check_variable(variable : MetaVar, type : Type) : Nil
+    return unless variable.closured?
+    @plan.storage(type)
+  rescue error : Unsupported
+    origin = variable.dependencies.find(&.location)
+    raise error unless origin
+    origin.raise "wasm32-gc does not support #{error.message}"
   end
 
   private def closure(node : ProcLiteral) : Nil

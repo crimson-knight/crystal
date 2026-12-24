@@ -41,6 +41,31 @@ end
 
 include WasmGCSpecHelpers
 
+# Keeps a failed compiler run distinct from a host failure or missing output.
+class ManagedCompilationError < Exception
+end
+
+# Expects the compiler to reject *source_text* without writing a module.
+# Raises `ManagedCompilationError` with its diagnostics.
+def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
+  with_tempfile("refusal.cr", "refusal.wasm") do |input, output|
+    File.write(input, source_text)
+    diagnostics = IO::Memory.new
+    flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
+    flags << "--emit" << emit if emit
+    status = Process.run("bin/crystal", flags, error: diagnostics)
+    status.exit_code.should eq(1)
+    File.exists?(output).should be_false
+    raise ManagedCompilationError.new(diagnostics.to_s)
+  end
+end
+
+# Expects a source error on *line* that says the target does not support *construct*.
+def expect_refusal(line : UInt8, construct : String, source_text : String) : Nil
+  error = expect_raises(ManagedCompilationError, /refusal\.cr:#{line}:/) { compile_refusal(source_text) }
+  (error.message || "").should contain("wasm32-gc does not support #{construct}")
+end
+
 # Uses the driver and the host ABI so an invalid module or wrong bytes fail here.
 # Set *native_difference* to the reason a managed-only program lacks a native oracle.
 def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false, native_difference : String? = nil) : String

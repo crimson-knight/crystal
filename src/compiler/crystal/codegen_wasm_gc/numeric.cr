@@ -120,7 +120,7 @@ class Crystal::WasmGC::Lowering
     code.op(type.is_a?(IntegerType) && type.signed? ? 0xac_u8 : 0xad_u8)
   end
 
-  private def convert(node : Call, source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
+  private def convert(source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
     if source.is_a?(IntegerType) && destination.is_a?(IntegerType)
       if destination.bytes == 8
         extend_integer(receiver, source)
@@ -158,7 +158,7 @@ class Crystal::WasmGC::Lowering
       code.load(receiver)
       code.op(0xa7) if source.bytes == 8
     else
-      node.raise "wasm32-gc does not support conversion from #{source} to #{destination}"
+      raise Unsupported.new("conversion from #{source} to #{destination}")
     end
   end
 

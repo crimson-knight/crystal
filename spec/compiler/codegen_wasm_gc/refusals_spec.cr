@@ -1,22 +1,5 @@
 require "./spec_helper"
 
-# Keeps a failed compiler run distinct from a host failure or missing output.
-private class ManagedCompilationError < Exception
-end
-
-private def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
-  with_tempfile("refusal.cr", "refusal.wasm") do |input, output|
-    File.write(input, source_text)
-    diagnostics = IO::Memory.new
-    flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
-    flags << "--emit" << emit if emit
-    status = Process.run("bin/crystal", flags, error: diagnostics)
-    status.exit_code.should eq(1)
-    File.exists?(output).should be_false
-    raise ManagedCompilationError.new(diagnostics.to_s)
-  end
-end
-
 describe "wasm32-gc refusals" do
   describe "--emit" do
     it "rejects each emit kind before writing a module" do

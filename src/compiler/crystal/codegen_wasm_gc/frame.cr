@@ -71,10 +71,10 @@ module Crystal::WasmGC
       index
     end
 
-    # Returns the zero-based local index for *identifier*. Raises `CompilerError`
+    # Returns the zero-based local index for *identifier*. Raises `Unsupported`
     # if the active scope has no such binding.
     def slot(identifier : String) : UInt32
-      @bindings[identifier]? || raise CompilerError.new("wasm32-gc: missing binding #{identifier}")
+      @bindings[identifier]? || raise Unsupported.new("variable #{identifier} outside its scope")
     end
   end
 end

@@ -65,6 +65,8 @@ module Crystal::WasmGC
         @builder.start = @builder.add_function("initialize_literals", signature, [] of Storage, initializer)
       end
       @builder.encode
+    rescue error : Unsupported
+      node.raise "wasm32-gc does not support #{error.message}"
     end
 
     private def code : Instructions
@@ -94,8 +96,10 @@ module Crystal::WasmGC
         visit(node.node, discarded: discarded)
       when VisibilityModifier
         visit(node.exp, discarded: discarded)
-      when Nop, NilLiteral, Annotation, AnnotationDef, Macro, LibDef, FunDef, Alias, Generic
+      when Nop, NilLiteral, Annotation, AnnotationDef, Macro, LibDef, FunDef, Alias
         code.null
+      when Generic
+        class_value(node)
       when Def, ClassDef, ModuleDef, Include, Extend
         check_declaration(node)
         code.null
@@ -107,7 +111,7 @@ module Crystal::WasmGC
         elsif replacement = node.syntax_replacement
           visit(replacement, discarded: discarded)
         else
-          code.null # Class and generic receivers are resolved statically.
+          class_value(node)
         end
       when Not
         condition(node.exp)
@@ -189,9 +193,9 @@ module Crystal::WasmGC
         elsif filtered.is_a?(UnionType)
           slot = @frame.reserve
           code.store(slot)
-          test_type(node, slot, filtered)
+          test_type(slot, source, filtered)
         else
-          test_reference(node, filtered)
+          test_reference(source, filtered)
         end
       when ExceptionHandler
         handle(node)
@@ -202,8 +206,19 @@ module Crystal::WasmGC
       else
         node.raise "wasm32-gc does not support #{node.class}"
       end
-    rescue error : TypePlanner::UnsupportedNumber
+    rescue error : Unsupported
+      # Generated nodes have no position. An enclosing expression has one.
+      raise error unless node.location
       node.raise "wasm32-gc does not support #{error.message}"
+    end
+
+    # The type of a class name says which class it is, so the value itself is
+    # an unused null. The planner refuses a type that leaves the class open.
+    private def class_value(node : ASTNode) : Nil
+      type = node.type?
+      raise Unsupported.new("#{node} as a value") unless type && type.metaclass?
+      @plan.storage(type)
+      code.null
     end
 
     # Keep declaration-only files instruction-free. Executable class bodies
@@ -236,24 +251,28 @@ module Crystal::WasmGC
       end
     end
 
-    private def test_type(node : ASTNode, slot : UInt32, type : Type) : Nil
+    private def test_type(slot : UInt32, source : Type, type : Type) : Nil
       if type.is_a?(UnionType)
         code.i(0)
         type.union_types.each do |member|
-          test_type(node, slot, member)
+          test_type(slot, source, member)
           code.op(0x72)
         end
       else
         code.load(slot)
-        test_reference(node, type)
+        test_reference(source, type)
       end
     end
 
-    private def test_reference(node : ASTNode, type : Type) : Nil
-      if type.nil_type?
+    # Leaves whether the reference on the stack, of static type *source*,
+    # belongs to *type*. An unboxed scalar has no heap type to test, and a
+    # proc that only fits after a conversion has the wrong one.
+    private def test_reference(source : Type, type : Type) : Nil
+      if scalar?(source) || type.module? || type.metaclass? ||
+         proc_types(source).any? { |member| member != type && member.implements?(type) }
+        raise Unsupported.new("runtime type tests for #{type}")
+      elsif type.nil_type?
         code.op(0xd1)
-      elsif type.module? || type.metaclass?
-        node.raise "wasm32-gc does not support runtime type tests for #{type}"
       else
         code.test(@plan.index(type))
       end
@@ -395,20 +414,71 @@ module Crystal::WasmGC
       (body.is_a?(InstanceVar) || body.is_a?(Var)) && CodeGenVisitor.inlines_body_at_call?(target, body) && body.type == target.type
     end
 
+    # Converts the value on the stack between two static types. The branches
+    # name every pair that has a conversion. All other pairs are an error,
+    # because the value would keep the wrong representation.
     private def coerce(source : Type, destination : Type) : Nil
+      source = source.remove_alias.remove_typedef
+      destination = destination.remove_alias.remove_typedef
       return if source == destination || source.no_return?
-      if destination.nil_type?
+      if destination.no_return?
+        code.op(0)
+      elsif destination.nil_type?
         code.op(0x1a).null
+      elsif scalar?(source) && scalar?(destination)
+        cast_number(source, destination)
+      elsif source.is_a?(ProcInstanceType) && (target = adapted_proc_type(source, destination))
+        adapt_proc(source, target)
+        coerce(target, destination)
+      elsif !convertible?(source, destination)
+        @plan.storage(destination) # Names a class value that varies.
+        raise Unsupported.new("using #{source} as #{destination}")
       elsif source.nil_type?
         code.op(0x1a).op(0xd0).op(0x71) # none is the bottom of the internal heap hierarchy
       elsif scalar?(source)
-        construct(source) unless scalar?(destination)
+        construct(source)
       elsif scalar?(destination)
         code.cast(@plan.index(destination))
         field(destination, "@value")
       elsif (storage = @plan.storage(destination)).is_a?(HeapRef) && storage != @plan.storage(source)
         code.cast(storage.index, destination.nilable?)
       end
+    end
+
+    # A heap value keeps its concrete type, so one side must contain the other.
+    # Procs only match exactly: their types differ in the function signature.
+    private def convertible?(source : Type, destination : Type) : Bool
+      return false if source.metaclass? || destination.metaclass?
+      return false unless source.implements?(destination) || destination.implements?(source)
+      available = proc_types(source)
+      expected = proc_types(destination)
+      available.empty? || expected.empty? ||
+        available.all? { |type| expected.includes?(type) } ||
+        expected.all? { |type| available.includes?(type) }
+    end
+
+    private def proc_types(type : Type) : Array(ProcInstanceType)
+      members = type.is_a?(UnionType) ? type.union_types : [type]
+      members.select(ProcInstanceType)
+    end
+
+    # Returns the proc type that *source* must be wrapped as to fit into
+    # *destination*, or nil if it needs no wrapper or has none.
+    private def adapted_proc_type(source : ProcInstanceType, destination : Type) : ProcInstanceType?
+      expected = proc_types(destination)
+      return if expected.includes?(source)
+      expected.find { |type| source.implements?(type) }
+    end
+
+    # The frontend lets a number fit a wider parameter type and has already
+    # checked that a literal fits.
+    private def cast_number(source : Type, destination : Type) : Nil
+      unless source.is_a?(IntegerType | FloatType) && destination.is_a?(IntegerType | FloatType)
+        raise Unsupported.new("using #{source} as #{destination}")
+      end
+      number = @frame.reserve(@plan.storage(source))
+      code.store(number)
+      convert(source, destination, number, checked: false)
     end
 
     private def binding(identifier : String, fallback : Type) : UInt32
@@ -576,9 +646,11 @@ module Crystal::WasmGC
       visit(node)
       type = node.type
       return if type == @program.bool
+      members = type.remove_indirection
       if scalar?(type) || type.metaclass?
+        @plan.storage(type)
         code.op(0x1a).i(1)
-      elsif type.is_a?(UnionType) && type.union_types.includes?(@program.bool)
+      elsif members == @program.bool || (members.is_a?(UnionType) && members.union_types.includes?(@program.bool))
         value = @frame.reserve
         code.store(value).load(value).test(@plan.index(@program.bool))
         enter(4, I32)
@@ -601,8 +673,10 @@ module Crystal::WasmGC
         visit(object)
       elsif current = @frame.bindings["self"]?
         code.load(current)
-      else
+      elsif receiver_type.is_a?(Program) || receiver_type.metaclass?
         code.null
+      else
+        raise Unsupported.new("a call to #{node.name} without a receiver")
       end
       code.store(receiver)
       # Methods take a snapshot at each argument. A proc receives the
@@ -641,19 +715,24 @@ module Crystal::WasmGC
       if position + 1_u32 < targets.size
         # The semantic pass orders the applicable definitions by specificity.
         tested = false
-        if target.owner != @frame.types[receiver] && !target.owner.is_a?(Program) && !target.owner.metaclass?
-          test_type(node, receiver, target.owner)
+        unless static_receiver?(node, target, receiver)
+          test_type(receiver, @frame.types[receiver], target.owner)
           tested = true
         end
         arguments.each_with_index(0_u32) do |slot, index|
           expected = target.args[index].type
           actual = @frame.types[slot]
-          next if actual == expected || actual.implements?(expected)
-          test_type(node, slot, expected)
+          next if actual == expected
+          # A value of one static type fits every definition that the frontend
+          # chose. invoke_target converts a number or a proc where they differ.
+          next if scalar?(actual) || actual.is_a?(ProcInstanceType)
+          next if actual.implements?(expected) && convertible?(actual, expected)
+          test_type(slot, actual, expected)
           code.op(0x71) if tested
           tested = true
         end
-        code.i(1) unless tested
+        # Every value fits this definition, so no later one can run.
+        return invoke_target(node, target, receiver, slots) unless tested
         enter(4, @plan.storage(node.type))
         invoke_target(node, target, receiver, slots)
         code.op(5)
@@ -664,12 +743,24 @@ module Crystal::WasmGC
       end
     end
 
+    # Returns whether *target* accepts the receiver without a runtime test.
+    # A class method qualifies because the planner admits only known classes.
+    private def static_receiver?(node : Call, target : Def, receiver : UInt32) : Bool
+      actual = @frame.types[receiver]
+      return true if target.owner == actual || target.owner.is_a?(Program)
+      return false unless target.owner.metaclass?
+      unless actual.metaclass? || !node.obj
+        raise Unsupported.new("calling #{target.owner}.#{target.name} on #{actual}")
+      end
+      true
+    end
+
     private def invoke_target(node : Call, target : Def, receiver : UInt32, arguments : Array(UInt32)) : Nil
       if target.is_a?(External)
         node.raise "wasm32-gc does not support lib call #{target.name}"
       end
       check_field_initializers(target.type) if target.new?
-      if target.owner != @frame.types[receiver] && !target.owner.is_a?(Program) && !target.owner.metaclass?
+      unless static_receiver?(node, target, receiver)
         code.load(receiver)
         coerce(@frame.types[receiver], target.owner)
         receiver = @frame.reserve(@plan.storage(target.owner))
@@ -712,7 +803,7 @@ module Crystal::WasmGC
              "wasm_gc_buffer_size", "wasm_gc_buffer_copy", "wasm_gc_string_bytes", "wasm_gc_string_new", "wasm_gc_string_size"
           buffer_operation(node, target, primitive.name, receiver, arguments)
         when "convert", "unchecked_convert"
-          convert(node, target.owner, target.type, receiver, primitive.name == "convert")
+          convert(target.owner, target.type, receiver, primitive.name == "convert")
         else
           node.raise "wasm32-gc does not support primitive #{primitive.name}"
         end
@@ -918,7 +1009,7 @@ module Crystal::WasmGC
         if types = handler.types
           code.i(0)
           types.each do |type|
-            test_type(type, exception, type.type.instance_type)
+            test_type(exception, @program.object, type.type.instance_type)
             code.op(0x72)
           end
         else

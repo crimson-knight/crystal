@@ -4,14 +4,15 @@
 # Plans WebAssembly GC storage for Crystal types.
 module Crystal::WasmGC
   # :nodoc:
+  # Signals a value or conversion that the managed target cannot represent.
+  # Lowering reports it at the source expression that needs it.
+  class Unsupported < Exception
+  end
+
+  # :nodoc:
   # Assigns heap layouts in a single recursion group. Uses engine type tests
   # so the first payload field has index zero.
   class TypePlanner
-    # :nodoc:
-    # Signals an unsupported numeric width so lowering can report the source token.
-    class UnsupportedNumber < Exception
-    end
-
     private I32   = 0x7f_u8
     private EQREF = 0x6d_u8
 
@@ -26,12 +27,12 @@ module Crystal::WasmGC
     end
 
     # Returns the stack representation or, when *packed*, the field or array
-    # element representation. Raises `UnsupportedNumber` for integers wider than 64 bits.
+    # element representation. Raises `Unsupported` for a type without one.
     def storage(type : Type, packed : Bool = false) : Storage
       concrete = type.remove_alias.remove_typedef
+      check(concrete)
       case concrete
       when IntegerType
-        raise UnsupportedNumber.new("#{type} (unsupported number)") if concrete.bytes > 8
         return 0x78_u8 if packed && concrete.bytes == 1
         return 0x77_u8 if packed && concrete.bytes == 2
         concrete.bytes == 8 ? 0x7e_u8 : I32
@@ -50,13 +51,14 @@ module Crystal::WasmGC
     end
 
     # Returns the zero-based heap type index, reserving the layout before
-    # resolving recursive fields. Raises `UnsupportedNumber` for unsupported
-    # field widths and `ArgumentError` for incompatible inherited fields.
+    # resolving recursive fields. Raises `Unsupported` for a type or field
+    # without a layout and `ArgumentError` for incompatible inherited fields.
     def index(type : Type) : UInt32
       concrete = type.remove_alias.remove_typedef.devirtualize
       if cached = @type_indices[concrete]?
         return cached
       end
+      check(concrete)
       if element = buffer_element(concrete)
         slot = element == @program.uint8 ? 0_u32 : @builder.add_array(storage(element, packed: true))
       else
@@ -69,7 +71,7 @@ module Crystal::WasmGC
     end
 
     # Returns the zero-based field index for *key*, including the inherited
-    # prefix. Raises `CompilerError` for an unknown field.
+    # prefix. Raises `Unsupported` for an unknown field.
     def field_index(type : Type, key : String) : UInt32
       concrete = type.remove_alias.remove_typedef.devirtualize
       case concrete
@@ -86,7 +88,28 @@ module Crystal::WasmGC
           return position.to_u32
         end
       end
-      raise CompilerError.new("wasm32-gc: unknown field #{key} on #{type}")
+      raise Unsupported.new("field #{key} on #{type}")
+    end
+
+    # Lists the types without a layout. A class value has no representation, so
+    # only one that is known at compile time is safe to accept.
+    private def check(type : Type) : Nil
+      case type
+      when VirtualMetaclassType
+        refuse_class_value(type)
+      when UnionType
+        refuse_class_value(type) if type.union_types.any?(&.metaclass?)
+        type.union_types.each { |member| check(member) }
+      when IntegerType
+        raise Unsupported.new("#{type} (unsupported number)") if type.bytes > 8
+      when VoidType, EnumType, SimdVectorType, PointerInstanceType, StaticArrayInstanceType,
+           TupleInstanceType, NamedTupleInstanceType, ReferenceStorageType
+        raise Unsupported.new("values of type #{type}")
+      end
+    end
+
+    private def refuse_class_value(type : Type) : NoReturn
+      raise Unsupported.new("class values that vary at runtime: #{type}")
     end
 
     # Returns whether a concrete value needs its own struct when transferred.
