@@ -124,8 +124,9 @@ jobs:
 
       - name: Install mold, verified by sha256
         # release_units_spec.cr links one example with mold and skips it when
-        # no `mold` is on PATH. Only the compiler suite gets it on PATH: the
-        # compiler prefers mold to lld, and the other steps link with lld.
+        # no `mold` is on PATH. Only the compiler suite gets it on PATH, on
+        # aarch64 only that example (#575): the compiler prefers mold to lld,
+        # and the other steps link with lld.
         env:
           ARCH: ${{ matrix.arch }}
           MOLD_VERSION: 2.30.0
@@ -162,15 +163,34 @@ jobs:
         run: make primitives_spec threads=1 junit_output=.junit/primitives_spec.xml
 
       - name: Whole compiler spec suite
-        if: ${{ !cancelled() && env.MOLD_BIN != '' }}
+        if: ${{ !cancelled() && env.MOLD_BIN != '' && matrix.arch != 'aarch64' }}
         run: |
           export CRYSTAL_PATH="lib:$PWD/src" PATH="${MOLD_BIN:?}:$PATH"
           command -v mold
           make compiler_spec junit_output=.junit/compiler_spec.xml < /dev/null
 
+      # On aarch64 two examples of release_units_spec.cr fail when mold links
+      # them (#575). There the suite links with lld, and the one example that
+      # asks for mold runs in a second call. Its report comes second in the
+      # check below, so its result replaces the skip in the first report.
+      - name: Whole compiler spec suite, linked with lld
+        if: ${{ !cancelled() && env.MOLD_BIN != '' && matrix.arch == 'aarch64' }}
+        run: |
+          export CRYSTAL_PATH="lib:$PWD/src"
+          command -v ld.lld
+          if command -v mold; then echo "::error::mold is on PATH"; exit 1; fi
+          make compiler_spec junit_output=.junit/compiler_spec.xml < /dev/null
+
+      - name: The compiler example that links with mold
+        if: ${{ !cancelled() && env.MOLD_BIN != '' && matrix.arch == 'aarch64' }}
+        run: |
+          export CRYSTAL_PATH="lib:$PWD/src" PATH="${MOLD_BIN:?}:$PATH"
+          command -v mold
+          make compiler_spec SPEC_FLAGS='-e "when mold links"' junit_output=.junit/compiler_spec_mold.xml < /dev/null
+
       - name: Check the examples that need LLVM 17 or later
         if: ${{ !cancelled() && env.MOLD_BIN != '' }}
-        run: scripts/check_llvm_17_examples.rb 21 spec/compiler/needs_llvm_17.txt .junit/compiler_spec.xml
+        run: scripts/check_llvm_17_examples.rb 21 spec/compiler/needs_llvm_17.txt .junit/compiler_spec.xml ${{ matrix.arch == 'aarch64' && '.junit/compiler_spec_mold.xml' || '' }}
 
       - name: Keep the list of examples that ran
         if: always()
