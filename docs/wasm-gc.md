@@ -94,7 +94,16 @@ The [block storage](../spec/compiler/codegen_wasm_gc/block_storage_spec.cr) and 
 
 [Float output](../spec/compiler/codegen_wasm_gc/float_spec.cr) follows `Float::Printer`. Decimal point positions from −3 through 15 use fixed notation. Other finite nonzero values use a signed exponent. Both widths preserve `-0.0` and print `Infinity`, `-Infinity` and `NaN`.
 
-Pointer access to managed data, address-taking, C calls and fiber scheduling are outside this milestone. The backend reports unsupported operations at their source location before writing a module. These include nonliteral constants, executable type bodies, scoped yields, splat block parameters, runtime module and metaclass tests, 128-bit integers and float-to-integer conversions. Allocation pressure alone does not measure collections or prove a memory bound.
+Pointer access to managed data, address-taking, C calls and fiber scheduling are outside this milestone. The backend reports unsupported operations at their source location before writing a module. These include nonliteral constants, executable type bodies, scoped yields, splat block parameters, runtime module and metaclass tests, 128-bit integers, float-to-integer conversions, and values of enum, tuple, static array and pointer types. The memory layout expressions accept only the scalar types in `sizeof` and `alignof`, because the size of an object differs from a 64-bit native build. Allocation pressure alone does not measure collections or prove a memory bound.
+
+An accepted program prints what a native build prints, and anything else ends in a source error. The [conversion examples](../spec/compiler/codegen_wasm_gc/conversion_spec.cr) hold the following rules:
+
+- The backend names each pair of types that it can convert. Using a value as any other type is an error.
+- A class value works when the compiler knows the class, as in `Cat.new` or `x = Cat; x.new`. A value that can be one of several classes, or a class or nil, is an error where it arises. This covers unions, families such as `Animal.class`, arrays and fields.
+- A proc with a result can be used as `Proc(..., Nil)`, and a proc that never returns can be used with any result type. The backend wraps it in a proc of the expected type.
+- A method with a block is inlined at its call. A call that reaches a method inside its own inlined body is an error, also through other methods with blocks. Pass a proc as an ordinary argument to recurse.
+
+Three differences from the native library remain. A `KeyError` message does not show the key. `String::Builder#to_s` can be called more than once. An uncaught exception writes its message without a class name or backtrace.
 
 1. Compare randomized Float32 and Float64 bit patterns with the native printer.
 2. Extend checked arithmetic to additional mixed-width operations and conversions.
@@ -105,7 +114,7 @@ Pointer access to managed data, address-taking, C calls and fiber scheduling are
 
 Logical negation treats only nil and false as falsey. For equal-width integer operands of the same signedness, `//` rounds down and `%` follows the divisor's sign. Both raise `DivisionByZeroError` on zero. Signed `MIN // -1` raises `ArgumentError`, and `MIN % -1` returns zero.
 
-The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. Negative indexes remain unsupported.
+The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. A negative Int32 index reads from the end. Assignment takes a UInt32 index, so a negative one is a source error.
 
 ## Reproduce the render counter
 
