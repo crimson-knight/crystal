@@ -34,11 +34,12 @@ LINES
 }
 
 failed=0
+list=list # the list file the next calls of expect use
 # expect DESCRIPTION EXIT TEXT LLVM_MAJOR REPORT...
 expect() {
   local code=0 reports=("${@:5}")
   reports=("${reports[@]/#/${work}/}")
-  "${root}/scripts/check_llvm_17_examples.rb" "$4" "${work}/list" "${reports[@]/%/.xml}" > "${work}/out" 2>&1 || code=$?
+  "${root}/scripts/check_llvm_17_examples.rb" "$4" "${work}/${list}" "${reports[@]/%/.xml}" > "${work}/out" 2>&1 || code=$?
   if [ "${code}" = "$2" ] && grep -qF -- "$3" "${work}/out"; then
     echo "ok: $1"
   else
@@ -66,4 +67,16 @@ expect "LLVM 21 has no such example" 1 "did not run: ${codegen}/release_units_sp
 expect "LLVM 21 runs no example of a file" 1 "no example of ${codegen}/straight_through_spec.cr ran" 21 file_gone
 expect "LLVM 21 skips an example in the suite" 1 "skipped on LLVM 21: ${codegen}/release_units_spec.cr: units is on" 21 suite
 expect "LLVM 21 runs it in a second call" 0 "${codegen}/release_units_spec.cr: 2 ran, 0 failed, 0 skipped" 21 suite second_call
+
+refusal="the list is empty or a line has no tab"
+: > "${work}/empty"
+printf '# list\n\n' > "${work}/comments_only"
+printf '%s\t%s\n%s %s\n' "${codegen}/release_units_spec.cr" 'units builds "a" & b' "${codegen}/straight_through_spec.cr" "through builds" > "${work}/no_tab"
+list=empty
+expect "an empty list is refused on LLVM 16" 1 "${refusal}" 16 listed
+expect "an empty list is refused on LLVM 21" 1 "${refusal}" 21 all_ran
+list=comments_only
+expect "a list of comments and blank lines is refused" 1 "${refusal}" 21 all_ran
+list=no_tab
+expect "a list with a line without a tab is refused" 1 "${refusal}" 21 all_ran
 exit "${failed}"
