@@ -20,6 +20,59 @@
   other separators before parsing. `UUID.parse?` returns `nil` for a bad
   separator and `UUID.new` reports its position in the full URN.
 
+## crystal-alpha 1.22.3-incremental-12 (2026-12-24)
+
+1.22.3-incremental-11 with Beryl 0.2.14 in place of 0.2.12 and one repair to
+the compiler. The rest of the compiler and of the standard library are those
+of 1.22.3-incremental-11, but for one alias named below.
+
+- **Fixed: values of different classes in one collection could answer as the
+  same class** (#580). The compiler gives one function to methods that differ
+  only in a class they pass around. A method that stores a value into a slot
+  of a mixed type (one that can hold a class instance or a pointer and also a
+  struct, a number or `nil`) writes the type id of the value, so it must keep
+  its own function. Two kinds of method shared one all the same.
+  The first stores a class instance through a pointer into such a slot. With
+  `module S`, classes `C` and `D` and a struct `B` that include it,
+  `[C.new, D.new, B.new] of S` held `C, C, B`: the second element ran `C`'s
+  methods and `is_a?(D)` was false. No message at compile time or at run time.
+  Affected: a program that puts instances of two or more classes without
+  subclasses into an `Array`, `Deque`, `Slice`, `StaticArray`, `Channel` or
+  through a `Pointer` whose element type is a module that a struct also
+  includes, a union of a class with a struct or a primitive
+  (`Base | Int32`), or such a module with `nil` (`S?`). Class instances in
+  `Hash` values, a `Set`, tuples and instance variables were stored right, and
+  so were collections of a plain class hierarchy (`Array(Base)`).
+  The second kind stores a pointer to a class (`Pointer(C)`, `Pointer(D)`)
+  into a slot whose type is a module that `Pointer` or `Value` includes. There
+  the second pointer came back as a `Pointer(C)`, from a collection and also
+  from a `Hash` value, a `Set`, an instance variable or a class variable.
+  Affected: a program that includes a module in `Pointer` or `Value` and
+  stores pointers to two or more such classes in a slot of that module.
+  Both faults are in the code since 1.21.0-incremental-5 and were measured on
+  1.22.3-incremental-11. Workaround for older builds: set
+  `CRYSTAL_SHARE_OWNER_SHAPES=0` in the environment of the build. From this
+  release on, both kinds of method keep their own function; the rest is shared
+  as before.
+
+- **Beryl 0.2.14** is a security release for certificate verification. A
+  certificate check now counts its work instead of its time, so a slow or
+  busy machine gives the same answer, and a peer's certificate chain cannot
+  make one check cost more than its budget
+  ([GHSA-7w3q-w36p-rx82](https://github.com/amberframework/beryl/security/advisories/GHSA-7w3q-w36p-rx82),
+  [GHSA-h667-pq85-8f78](https://github.com/amberframework/beryl/security/advisories/GHSA-h667-pq85-8f78)).
+  Names from a peer's certificate are printed on one line, escaped and cut
+  at 512 bytes, in error messages and logs
+  ([GHSA-wfpq-vx2q-gg5f](https://github.com/amberframework/beryl/security/advisories/GHSA-wfpq-vx2q-gg5f)).
+  `HTTP::Client`, `HTTP::WebSocket` and `HTTP::Server#bind_tls` use it
+  without a change in your program. A program that compares the printed form
+  of a `Crystal::Beryl::Certificates::DistinguishedName` or
+  `GeneralName` compares the names with `==` instead. See the
+  [fork integration guide](doc/http_tls_opt_in.md#beryl-0214-in-the-fork) and the
+  [Beryl 0.2.14 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.14/CHANGELOG.md#0214-2026-12-23).
+  `src/crystal/vendor/` is regenerated from the tag by
+  `scripts/vendor_beryl.rb --tag v0.2.14`.
+
 - **Beryl 0.2.13** builds the 64 Edwards25519 base-point window tables in
   place and reads them through a pointer, so the `-O3` startup
   `:const_init` no longer copies 2,560-byte `StaticArray` values; the
@@ -31,8 +84,29 @@
   and for `TLS::KeySchedule.expand_label` lengths outside 0 through 65,535,
   and returns `UInt32` from the Compatibility AES-CBC/CTR size helpers. See
   the [Beryl 0.2.13 upgrade notes](https://github.com/amberframework/beryl/blob/v0.2.13/CHANGELOG.md#0213-2026-12-18).
-  `src/crystal/vendor/` is regenerated from the tag by
-  `scripts/vendor_beryl.rb --tag v0.2.13`.
+
+- **LLVM.** Our own builds use LLVM 21. The whole test suite runs with
+  LLVM 21 on macOS and on Linux, and with LLVM 20 on Linux in every pull
+  request. A compiler built with LLVM 16 works, but optimizes a release build
+  as one module instead of splitting it; the macOS tests cover LLVM 16 without
+  the 30 examples that need the split (named in
+  `spec/compiler/needs_llvm_17.txt`). LLVM 17 to 19 are not covered.
+
+- A program that loads the compiler's own syntax (`compiler/crystal/syntax`)
+  can read a certificate directory with
+  `Crystal::Beryl::Certificates::TrustStore.from_directory`, which is new in
+  this copy: `Path` inside the copy is the file path, not the compiler's node
+  of that name. This is one alias in `src/compiler/crystal/syntax/ast.cr`; no
+  compiler behavior changes.
+
+- Test and workflow files only: the macOS tests run with LLVM 16 and with
+  LLVM 21, the compatibility test runs on macOS 26, and the front-end release
+  spec no longer depends on when the collector runs (#462).
+
+- A release tag is published only after the tag's own CI run passed on every
+  platform, macOS included (`.github/workflows/release.yml`).
+
+## crystal-alpha (crimson-knight fork), through 1.22.3-incremental-11
 
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its

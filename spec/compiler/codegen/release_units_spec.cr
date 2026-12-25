@@ -1,4 +1,4 @@
-require "../../spec_helper"
+require "../spec_helper"
 
 # Release builds are split on macOS and Linux hosts only.
 {% skip_file unless flag?(:darwin) || (flag?(:linux) && !flag?(:android)) %}
@@ -351,6 +351,7 @@ describe "Compiler#release_units" do
   end
 
   it "builds a release program from parts that behaves like the single-object build" do
+    needs_module_splitting
     with_tempfile("release_units") do |directory|
       Dir.mkdir_p(directory)
       single_executable, _ = compile_release_units_program(directory, 1, "single")
@@ -364,6 +365,7 @@ describe "Compiler#release_units" do
   end
 
   it "uses at most --threads parts" do
+    needs_module_splitting
     with_tempfile("release_units_threads") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -381,6 +383,7 @@ describe "Compiler#release_units" do
   end
 
   it "rebuilds an unchanged program and a program whose part count changed" do
+    needs_module_splitting
     with_tempfile("release_units_rebuild") do |directory|
       Dir.mkdir_p(directory)
       compile_release_units_program(directory, 3, "first")
@@ -394,6 +397,7 @@ describe "Compiler#release_units" do
   end
 
   it "never links the parts of an older program after an interrupted change of part count" do
+    needs_module_splitting
     with_tempfile("release_units_interrupted") do |directory|
       Dir.mkdir_p(directory)
       compile_release_units_program(directory, 4, "old_program", beta: 2)
@@ -476,6 +480,7 @@ describe "Compiler#release_islands?" do
   end
 
   it "builds a program that uses Regex, YAML and BigInt that behaves the same with and without the island" do
+    needs_module_splitting
     with_tempfile("release_islands") do |directory|
       Dir.mkdir_p(directory)
       islands_executable = compile_island_program(directory, "islands", release_islands: true)
@@ -490,6 +495,7 @@ describe "Compiler#release_islands?" do
   end
 
   it "shares class variables, constants, literals, thread locals, blocks and exceptions across the island boundary" do
+    needs_module_splitting
     with_tempfile("release_islands_boundary") do |directory|
       Dir.mkdir_p(directory)
       source = "require \"yaml\"\n#{ISLAND_BOUNDARY_PROGRAM}"
@@ -507,6 +513,7 @@ describe "Compiler#release_islands?" do
   end
 
   it "reuses the island object of an unchanged program" do
+    needs_module_splitting
     with_tempfile("release_islands_rebuild") do |directory|
       Dir.mkdir_p(directory)
       compile_island_program(directory, "first", release_islands: true)
@@ -519,6 +526,7 @@ describe "Compiler#release_islands?" do
   end
 
   it "links and runs a program without island functions" do
+    needs_module_splitting
     with_tempfile("release_islands_none") do |directory|
       Dir.mkdir_p(directory)
       # Every program of the standard prelude calls some Mica code, so this
@@ -730,6 +738,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds programs that behave the same partitioned and optimized as one module" do
+    needs_module_splitting
     with_tempfile("release_partitions") do |directory|
       Dir.mkdir_p(directory)
       {
@@ -749,6 +758,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "keeps one class variable, constant, literal, symbol and exception class across the partitions" do
+    needs_module_splitting
     with_tempfile("release_partitions_identity") do |directory|
       Dir.mkdir_p(directory)
       partitioned_executable = compile_partition_program(directory, "partitioned", IDENTITY_PROGRAM)
@@ -766,6 +776,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "keeps the objects of the partitions an edit did not change" do
+    needs_module_splitting
     with_tempfile("release_partitions_edit") do |directory|
       Dir.mkdir_p(directory)
       compile_partition_program(directory, "first", "BETA = 2\n#{RELEASE_UNITS_PROGRAM}")
@@ -784,6 +795,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "rebuilds a partition whose exports changed even when its bitcode did not" do
+    needs_module_splitting
     with_tempfile("release_partitions_exports") do |directory|
       Dir.mkdir_p(directory)
       compile_partition_program(directory, "first", "BETA = 2\n#{RELEASE_UNITS_PROGRAM}")
@@ -806,6 +818,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "rebuilds every partition after a build in another mode" do
+    needs_module_splitting
     with_tempfile("release_partitions_modes") do |directory|
       Dir.mkdir_p(directory)
       source = "BETA = 2\n#{RELEASE_UNITS_PROGRAM}"
@@ -873,6 +886,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "fails when a partition's object cannot be written, and keeps the other partitions for the next build" do
+    needs_module_splitting
     with_tempfile("release_partitions_failure") do |directory|
       Dir.mkdir_p(directory)
       source = "BETA = 2\n#{RELEASE_UNITS_PROGRAM}"
@@ -901,6 +915,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "optimizes one partition at a time with one worker" do
+    needs_module_splitting
     with_tempfile("release_partitions_one_worker") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -926,6 +941,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds the same objects one partition at a time as all at once" do
+    needs_module_splitting
     with_tempfile("release_partitions_one_at_a_time") do |directory|
       Dir.mkdir_p(directory)
       list_of_builds = {8, 1}.map do |workers|
@@ -939,6 +955,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "runs at most --threads partitions at a time, and builds the same objects with the limit as without" do
+    needs_module_splitting
     with_tempfile("release_partitions_thread_limit") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -965,6 +982,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds a default release in 16 partitions on 16 fast cores, and in 8 under a thread limit below 16" do
+    needs_module_splitting
     with_tempfile("release_partitions_follow_machine") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -988,6 +1006,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds the same objects from a given count whatever cores the machine has" do
+    needs_module_splitting
     with_tempfile("release_partitions_given_count") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -1018,6 +1037,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds programs that behave the same whatever the number of partitions" do
+    needs_module_splitting
     with_tempfile("release_partitions_counts") do |directory|
       Dir.mkdir_p(directory)
       program = File.join(directory, "program.cr")
@@ -1040,6 +1060,7 @@ describe "Compiler#release_partitions?" do
   end
 
   it "builds the same objects from the same program" do
+    needs_module_splitting
     with_tempfile("release_partitions_determinism") do |directory|
       Dir.mkdir_p(directory)
       list_of_builds = {"first", "second"}.map do |name|
