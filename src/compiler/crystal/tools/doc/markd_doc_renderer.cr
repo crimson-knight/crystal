@@ -213,10 +213,7 @@ class Crystal::Doc::MarkdDocRenderer < Markd::HTMLRenderer
       type.program.lookup_macro(name, args_count)
   end
 
-  def text(node : Markd::Node, entering : Bool) : Nil
-    output(sanitize(node))
-  end
-
+  # Only raw HTML is sanitized. Text nodes are plain text, which `Markd::HTMLRenderer#text` escapes.
   def html_block(node : Markd::Node, entering : Bool) : Nil
     newline
     content = @options.safe? ? "<!-- raw HTML omitted -->" : sanitize(node)

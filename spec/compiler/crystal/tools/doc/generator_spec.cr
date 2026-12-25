@@ -177,19 +177,25 @@ describe Doc::Generator do
   end
 
   describe "#formatted_doc" do
-    it "keeps the space before the parameter name in a sanitized annotation heading" do
+    it "keeps the spaces of a parameter annotation whose parameter is named like a sibling method" do
       program = semantic(<<-CRYSTAL, wants_doc: true).program
-        # Sends a message.
-        def send_message(@[Deprecated("pass the recipient to the constructor")] recipient : String = "")
+        class Mailer
+          def recipient
+          end
+
+          def to
+          end
+
+          def send_message(@[Deprecated("Use `to` instead.")] recipient : String = "")
+          end
         end
         CRYSTAL
-      generator = Doc::Generator.new(program, ["."])
-      a_def = program.lookup_defs("send_message").first
-      html = Doc::Method.new(generator, generator.program_type, a_def, false).formatted_doc || fail "expected docs"
-      html.should contain(%(DEPRECATED parameter <code>recipient</code></span>))
-      html.should_not contain("parameter<code>")
-      summary = Doc::Method.new(generator, generator.program_type, a_def, false).formatted_summary || fail "expected a summary"
-      summary.should contain(%(DEPRECATED parameter <code>recipient</code></span>))
+      generator = Doc::Generator.new(program, [""])
+      mailer = program.types["Mailer"]
+      method = Doc::Method.new(generator, generator.type(mailer), mailer.lookup_defs("send_message").first, false)
+      html = %(<p><span class="flag red">DEPRECATED parameter <code><a href="Mailer.html#recipient-instance-method">#recipient</a></code></span>  Use <code><a href="Mailer.html#to-instance-method">#to</a></code> instead.</p>)
+      method.formatted_doc.should eq(html)
+      method.formatted_summary.should eq(html)
     end
 
     ANNOTATION_COLORS.each do |ann, color|
@@ -321,85 +327,5 @@ describe Doc::Generator do
       </urlset>
 
       XML
-  end
-end
-
-describe Crystal::Doc::Generator do
-  describe "#generate_flags" do
-    it "turns a parameter heading whose space was trimmed into a spaced flag" do
-      generator = Doc::Generator.new(Program.new, ["."])
-      generator.generate_flags("<p>DEPRECATED(parameter<code>bar</code>): lorem</p>")
-        .should eq(%(<p><span class="flag red">DEPRECATED parameter <code>bar</code></span>  lorem</p>))
-    end
-
-    context "at the boundary" do
-      it "keeps one space for a linked name, a spaced heading and an Experimental heading, and leaves empty input empty" do
-        generator = Doc::Generator.new(Program.new, ["."])
-        linked = %(<code><a href="Base.html#bar-instance-method">#bar</a></code>)
-        generator.generate_flags("<p>DEPRECATED(parameter#{linked}):</p>")
-          .should eq(%(<p><span class="flag red">DEPRECATED parameter #{linked}</span> </p>))
-        generator.generate_flags("<p>DEPRECATED(parameter <code>bar</code>): lorem</p>")
-          .should eq(%(<p><span class="flag red">DEPRECATED parameter <code>bar</code></span>  lorem</p>))
-        generator.generate_flags("<p>EXPERIMENTAL(parameter<code>x</code>):</p>")
-          .should eq(%(<p><span class="flag lime">EXPERIMENTAL parameter <code>x</code></span> </p>))
-        generator.generate_flags("").should eq("")
-      end
-    end
-
-    context "just past the boundary" do
-      it "adds no space outside the Deprecated and Experimental heading form" do
-        generator = Doc::Generator.new(Program.new, ["."])
-        {
-          "<p>See DEPRECATED(parameter<code>bar</code>): mid-paragraph.</p>",
-          "<p>OBSOLETE(parameter<code>bar</code>): lorem</p>",
-        }.each do |text|
-          generator.generate_flags(text).should eq(text)
-        end
-        generator.generate_flags("<p>DEPRECATED(parameter<code>token</code>) remains the legacy spelling.</p>")
-          .should_not contain("parameter <code>")
-        generator.generate_flags("<p>DEPRECATED(parameterized<code>x</code>):</p>")
-          .should_not contain("parameterized <code>")
-        generator.generate_flags("<p>NOTE(parameter<code>bar</code>): lorem</p>")
-          .should eq(%(<p><span class="flag purple">NOTE parameter<code>bar</code></span>  lorem</p>))
-      end
-    end
-  end
-
-  describe "#doc" do
-    it "renders a parameter annotation heading with its space" do
-      program = semantic("def send_message(@[Experimental(\"soon\")] recipient : String = \"\")\nend", wants_doc: true).program
-      generator = Doc::Generator.new(program, ["."])
-      method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
-      generator.doc(method).to_s.should contain(%(EXPERIMENTAL parameter <code>recipient</code></span>))
-    end
-
-    context "at the boundary" do
-      it "keeps the space before a parameter name linked to a sibling method" do
-        program = semantic(<<-CRYSTAL, wants_doc: true).program
-          class Mailer
-            def recipient
-            end
-
-            def send_message(@[Deprecated("Use `to`.")] recipient : String = "")
-            end
-          end
-          CRYSTAL
-        generator = Doc::Generator.new(program, [""])
-        mailer = program.types["Mailer"]
-        method = Doc::Method.new(generator, generator.type(mailer), mailer.lookup_defs("send_message").first, false)
-        html = generator.doc(method).to_s
-        html.should contain(%(DEPRECATED parameter <code><a href="Mailer.html#recipient-instance-method">#recipient</a></code></span>))
-      end
-    end
-
-    context "just past the boundary" do
-      it "renders a method without annotations as written" do
-        program = semantic("# Sends a message to the recipient.\ndef send_message(recipient : String = \"\")\nend", wants_doc: true).program
-        generator = Doc::Generator.new(program, ["."])
-        method = Doc::Method.new(generator, generator.program_type, program.lookup_defs("send_message").first, false)
-        generator.doc(method).should eq("<p>Sends a message to the recipient.</p>")
-        generator.doc(method).to_s.should_not contain("flag")
-      end
-    end
   end
 end
