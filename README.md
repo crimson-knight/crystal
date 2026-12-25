@@ -35,17 +35,25 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 
 ## The numbers
 
-One [Amber web app](https://github.com/crimson-knight/compiler_benchmark), built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs.
+One Amber web app, built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs. "70% faster" means the build takes 70% less time.
 
-| Build | Crystal 1.22.3 | crystal-alpha | Difference |
+| Build | Crystal 1.22.3 | crystal-alpha | Result |
 |---|---|---|---|
-| Release, repeated with no change | 23.8 s | 7.2 s | **70% less time** |
-| Release, after a small edit | 24.0 s | 13.8 s | 43% less time |
-| Release, clean | 29.9 s | 18.1 s | **39% less time** |
-| Debug, clean | 10.7 s | 7.9 s | 26% less time |
-| Debug, clean, peak memory | 2,218 MB | 881 MB | **60% less memory** |
-| Debug, repeated with no change | 4.4 s | 5.0 s | 14% more time |
-| Debug, after a small edit | 4.0 s | 5.1 s | 28% more time |
+| Release, no change | 23.8 s | 7.2 s | **70% faster** |
+| Release, small edit | 24.0 s | 13.8 s | 43% faster |
+| Release, clean | 29.9 s | 18.1 s | **39% faster** |
+| Release, clean, memory | 1,812 MB | 1,407 MB | 22% less |
+| Debug, clean | 10.7 s | 7.9 s | 26% faster |
+| Debug, clean, memory | 2,218 MB | 881 MB | **60% less** |
+| Debug, no change | 4.4 s | 5.0 s | 14% slower |
+| Debug, small edit | 4.0 s | 5.1 s | 28% slower |
+
+<details>
+<summary>How it was measured</summary>
+
+Both compilers ran the same command, `build src/reference_app.cr -o out`, with `--release` for the release rows. A clean build starts with an empty `CRYSTAL_CACHE_DIR`. "No change" repeats that build with its cache. "Small edit" adds two lines to one controller first. Memory is the peak resident memory of the compiler and its child processes, sampled every 50 ms.
+
+</details>
 
 Small debug rebuilds are the next thing to make faster.
 
