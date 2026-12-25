@@ -4,11 +4,16 @@
 
 - **LLVM bitcode emission** works with `--no-cache` and
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
-  unoptimized module as a cached native build.
+  unoptimized module as a cached native build. A bitcode file that cannot be
+  written now ends every build, cached, uncached or `--cross-compile`, with
+  status 1, "Could not write output file" and the system's reason. A cross
+  build used to exit 0 without the file, and a cached build with a directory
+  at the path used to copy into the directory and exit 0.
 
 - **BigInt modulo** now gives the floored remainder for negative primitive
   divisors in both builds (#99). For example, `BigInt.new(-5) % -3` and
-  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`. Crystal 1.22
+  `BigInt.new(-5).unsafe_floored_mod(-3)` now return `-2`, and so does
+  `BigInt.new(-5).modulo(-3)`. Crystal 1.22
   returns `-1`; upstream master has the same fix (crystal-lang/crystal#18132).
   Remove any workaround that adjusted the former result.
 

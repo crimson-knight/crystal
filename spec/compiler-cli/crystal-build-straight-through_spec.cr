@@ -121,17 +121,43 @@ describe "`crystal build --straight-through`" do
     end
 
     context "just past the boundary" do
-      it "reports a bitcode output path occupied by a directory" do
-        with_tempfile("bitcode-directory") do |directory|
-          executable = File.join(directory, "hello")
-          Dir.mkdir_p("#{executable}.bc")
-          Process.capture_result(crystal, "build", "--straight-through", "--prelude=empty", "--emit", "llvm-bc",
-            "-o", executable, fixture_path("empty-hello-world.cr"), env: environment_in(directory))
-            .should(be_failure(1))
-            .error.should(contain("Could not write output file '#{executable}.bc': LLVM failed to write bitcode"))
-          throwaway_directories_left_in(directory).should be_empty
+      {[] of String, ["--no-cache"], ["--straight-through"], ["--cross-compile"]}.each do |options|
+        name = options.first? || "a cached build"
+        it "fails with the system's reason when a directory is at the bitcode path, with #{name}" do
+          with_tempfile("bitcode-directory") do |directory|
+            executable = File.join(directory, "hello")
+            Dir.mkdir_p("#{executable}.bc")
+            environment = environment_in(directory, CRYSTAL_NO_CACHE: "0", CRYSTAL_STRAIGHT_THROUGH: "0")
+            arguments = ["build"] + options + ["--prelude=empty", "--emit", "llvm-bc", "-o", executable, fixture_path("empty-hello-world.cr")]
+            error = Process.capture_result([crystal] + arguments, env: environment)
+              .should(be_failure(1))
+              .error
+            error.should contain("Could not write output file '#{executable}.bc': ")
+            error.should contain("#{executable}.bc': Is a directory") unless {{ flag?(:win32) }}
+            Dir.children("#{executable}.bc").should be_empty
+            throwaway_directories_left_in(directory).should be_empty
+          end
         end
       end
+
+      {% unless flag?(:win32) %}
+        {"--no-cache", "--straight-through"}.each do |mode|
+          it "fails with the system's reason when the bitcode cannot be written whole, with #{mode}" do
+            with_tempfile("bitcode-too-large") do |directory|
+              executable = File.join(directory, "hello")
+              # A file size limit of one block stands in for a full drive: with
+              # SIGXFSZ ignored, the write fails with EFBIG.
+              arguments = ["build", mode, "--prelude=empty", "--emit", "llvm-bc", "-o", executable, fixture_path("empty-hello-world.cr")]
+              result = Process.capture_result(["/bin/sh", "-c", %(trap "" XFSZ; ulimit -f 1; exec "$0" "$@"), crystal] + arguments,
+                env: environment_in(directory))
+              result.should be_failure(1)
+              result.error.should contain("Could not write output file '#{executable}.bc': ")
+              result.error.should contain("File too large")
+              throwaway_directories_left_in(directory).should be_empty
+            end
+          end
+        end
+      {% end %}
     end
   end
 

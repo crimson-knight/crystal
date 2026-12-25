@@ -4690,10 +4690,17 @@ module Crystal
 
         if emit_targets.llvm_bc?
           filename = "#{output_filename}.bc"
+          # Both branches write through `File`, so a failure carries the
+          # system's reason, and a directory at *filename* is one.
           if from_cache
-            FileUtils.cp(bc_name, filename)
-          elsif llvm_mod.write_bitcode_to_file(filename) != 0
-            raise IO::Error.new("LLVM failed to write bitcode")
+            File.copy(bc_name, filename)
+          else
+            bitcode = llvm_mod.write_bitcode_to_memory_buffer
+            begin
+              File.write(filename, bitcode.to_slice)
+            ensure
+              bitcode.dispose
+            end
           end
         end
 
