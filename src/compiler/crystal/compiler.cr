@@ -657,7 +657,7 @@ module Crystal
     # Whether this is a straight-through build (`--straight-through`, or
     # `CRYSTAL_STRAIGHT_THROUGH=1`): a clean build that does none of the work
     # that serves only a later build. It reads no cache file, hashes no
-    # bitcode, writes no bitcode file and no cache record, and keeps its
+    # bitcode, writes no cached bitcode or cache record, and keeps its
     # object files in a throwaway directory that is deleted once the
     # executable is linked (see `CacheDir#with_throwaway_directory`), so the
     # cache directory is left as it was. It still splits a release build into
@@ -1936,6 +1936,14 @@ module Crystal
         stage_started_at = Time.utc
         @progress_tracker.stage_progress_total = units.size
 
+        # Emission forces a single module. Capture its unoptimized bitcode
+        # before codegen changes it when there is no cache file to copy.
+        remaining_targets = @emit_targets
+        if no_cache? && remaining_targets.llvm_bc?
+          units.first.emit(EmitTarget::LLVM_BC, emit_base_filename || output_filename, from_cache: false)
+          remaining_targets &= ~EmitTarget::LLVM_BC
+        end
+
         n_threads = @n_threads.clamp(1..units.size)
 
         if n_threads == 1
@@ -1974,7 +1982,7 @@ module Crystal
         verify_line_patches(@list_of_line_patch_checks)
 
         if units.size == 1
-          units.first.emit(@emit_targets, emit_base_filename || output_filename)
+          units.first.emit(remaining_targets, emit_base_filename || output_filename)
         end
       end
 
@@ -4682,10 +4690,17 @@ module Crystal
 
         if emit_targets.llvm_bc?
           filename = "#{output_filename}.bc"
+          # Both branches write through `File`, so a failure carries the
+          # system's reason, and a directory at *filename* is one.
           if from_cache
-            FileUtils.cp(bc_name, filename)
+            File.copy(bc_name, filename)
           else
-            llvm_mod.write_bitcode_to_file(filename)
+            bitcode = llvm_mod.write_bitcode_to_memory_buffer
+            begin
+              File.write(filename, bitcode.to_slice)
+            ensure
+              bitcode.dispose
+            end
           end
         end
 
