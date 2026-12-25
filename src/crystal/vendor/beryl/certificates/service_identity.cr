@@ -204,7 +204,7 @@ module Crystal::Beryl::Certificates
     # more zero groups shortened to "::", the first such run on a tie).
     def self.format_ip_address(bytes : Bytes) : String
       return bytes.join('.') if bytes.size == 4
-      return bytes.hexstring unless bytes.size == 16
+      return PeerText.hexadecimal(bytes) unless bytes.size == 16
 
       groups = Array(UInt16).new(8) { |index| (bytes[2 * index].to_u16 << 8) | bytes[2 * index + 1] }
       best_start, best_length = -1, 0

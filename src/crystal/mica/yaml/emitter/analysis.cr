@@ -84,19 +84,25 @@ class Crystal::Mica::YAML::Emitter
   private SCALAR_RUN = 0x04_u8
 
   # One entry per byte value; non-ASCII bytes have no class bits.
-  private SCALAR_CLASSES = begin
-    table = StaticArray(UInt8, 256).new(0_u8)
-    128.times do |octet|
-      classes = 0_u8
-      classes |= SCALAR_PRINTABLE if octet == 0x0A || 0x20 <= octet <= 0x7E
-      classes |= SCALAR_WHITESPACE if {0x00, 0x09, 0x0A, 0x0D, 0x20}.includes?(octet)
-      if 0x20 <= octet <= 0x7E && !",?[]{}:#".includes?(octet.chr)
-        classes |= SCALAR_RUN
-      end
-      table[octet] = classes
-    end
-    table
-  end
+  # Bit 0: `SCALAR_PRINTABLE`, bit 1: `SCALAR_WHITESPACE`, bit 2: `SCALAR_RUN`.
+  private SCALAR_CLASSES = Slice(UInt8).literal(
+    2_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 2_u8, 3_u8, 0_u8, 0_u8, 2_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    7_u8, 5_u8, 5_u8, 1_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 1_u8, 5_u8, 5_u8, 5_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 1_u8, 5_u8, 5_u8, 5_u8, 5_u8, 1_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 1_u8, 5_u8, 1_u8, 5_u8, 5_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 1_u8, 5_u8, 1_u8, 5_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8
+  )
 
   # Returns true for an ASCII letter, a digit, `_` or `-`.
   private def alphanumerical?(bytes : Bytes, index : Int32) : Bool

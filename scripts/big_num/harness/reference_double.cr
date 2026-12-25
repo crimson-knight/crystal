@@ -122,8 +122,7 @@ module G2Harness
       end
 
       def {{op.id}}(other : ::Int::Primitive) : self
-        # BigInt#%(Int) negates a for a negative primitive; GMP's fdiv_r
-        # through a BigInt divisor is the contract (see operations.cr).
+        # Match the independent GMP oracle in operations.cr for modulo.
         {% if op == "%" %}
           wrap(@value % BigInt.new(other))
         {% else %}
@@ -286,7 +285,7 @@ module G2Harness
           {{ pair[1] }}.new(0)
         end
       end
-    
+
       def to_{{ pair[0].id }}! : {{ pair[1] }}
         plant(@value.to_{{ pair[0].id }}!)
       end

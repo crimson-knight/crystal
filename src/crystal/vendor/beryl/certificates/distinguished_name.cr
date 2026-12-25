@@ -1,5 +1,6 @@
 require "./object_identifiers"
 require "./error"
+require "./peer_text"
 
 module Crystal::Beryl::Certificates
   # An X.501 distinguished name (RFC 5280 §4.1.2.4): a sequence of
@@ -164,21 +165,58 @@ module Crystal::Beryl::Certificates
       io.to_slice
     end
 
-    # A readable form such as "CN=example.com, O=Example", for messages.
+    # A readable form such as "CN=example.com, O=Example", for messages and
+    # logs. To compare names, use `#==`.
+    #
+    # Values are escaped as RFC 4514 §2.4 writes them: a separator inside a
+    # value gets a backslash (`O=Example\, Inc.`), and a control character,
+    # an invisible one or a byte that is not UTF-8 is written as a backslash
+    # and two hexadecimal digits (a line break is `\0A`). A name that needs
+    # more than 512 bytes is cut and ends with its encoded size.
     def to_s(io : IO) : Nil
+      line = PeerText::Line.new
       is_first = true
       @list_of_relative_names.each do |relative_name|
         relative_name.each do |attribute|
-          io << ", " unless is_first
+          line.add(", ") unless is_first
           is_first = false
-          io << (attribute.type == ObjectIdentifiers::COMMON_NAME ? "CN" : attribute.type.to_s) << '='
-          if string = attribute.string_value
-            io << String.new(string).scrub
+          line.add(attribute.type == ObjectIdentifiers::COMMON_NAME ? "CN" : attribute.type.to_s)
+          line.add("=")
+          if string = printed_value(attribute)
+            PeerText.add_attribute_value(line, string)
           else
-            io << "#" << attribute.value.content.hexstring
+            line.add("#")
+            attribute.value.content.each do |byte|
+              line.add(byte.to_s(16, precision: 2))
+              break if line.is_cut?
+            end
           end
+          return io << line.finish(@encoded.size.to_u32) if line.is_cut?
         end
       end
+      io << line.finish(@encoded.size.to_u32)
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<Crystal::Beryl::Certificates::DistinguishedName " << self << '>'
+    end
+
+    # The bytes to print of a string value, as UTF-8 for the two types that
+    # hold wider code units. One character more than fits on a line is enough.
+    private def printed_value(attribute : Attribute) : Bytes?
+      content = attribute.string_value
+      return nil unless content
+
+      unit_bytesize = case attribute.value.tag.number
+                      when 28 then 4
+                      when 30 then 2
+                      else         return content
+                      end
+      String.build do |text|
+        content.each_slice(unit_bytesize).first(PeerText::LARGEST_PRINTED_BYTESIZE.to_i32 + 1).each do |unit|
+          text << unit.reduce(0_u32) { |code_point, byte| (code_point << 8) | byte }.unsafe_chr
+        end
+      end.to_slice
     end
   end
 end

@@ -331,9 +331,7 @@ module G2Harness
         check({a, d}, a % d)
       when "floor_mod_primitive"
         a, p = source.operand, primitive_divisor(source)
-        # BigInt#%(Int) with a negative primitive returns -(a mod |p|)
-        # (upstream: `BigInt.new(-5) % -3` is -1, `-5 % -3` is -2); GMP's
-        # fdiv_r on the same value is the oracle, through a BigInt divisor.
+        # Use a BigInt divisor for an independent GMP floor remainder.
         check({a, p}, a % BigInt.new(p), a % p)
       when "divmod"
         a = source.operand
@@ -380,9 +378,7 @@ module G2Harness
         check({a, d}, d.zero? ? a % d : a.unsafe_floored_mod(d), a.unsafe_floored_mod(d))
       when "unsafe_floored_mod_primitive"
         a, d = source.operand, primitive_divisor(source)
-        # BigInt#unsafe_floored_mod(Int) with a negative primitive returns -(a mod |p|)
-        # (upstream: `BigInt.new(-5) % -3` is -1, `-5 % -3` is -2); GMP's
-        # fdiv_r on the same value is the oracle, through a BigInt divisor.
+        # Use a BigInt divisor for an independent GMP floor remainder.
         check({a, d}, d.zero? ? a % d : a.unsafe_floored_mod(BigInt.new(d)), a.unsafe_floored_mod(d))
       when "unsafe_floored_divmod"
         # GMP's unsafe_* takes a zero divisor to a hardware fault; the

@@ -657,7 +657,7 @@ module Crystal
     # Whether this is a straight-through build (`--straight-through`, or
     # `CRYSTAL_STRAIGHT_THROUGH=1`): a clean build that does none of the work
     # that serves only a later build. It reads no cache file, hashes no
-    # bitcode, writes no bitcode file and no cache record, and keeps its
+    # bitcode, writes no cached bitcode or cache record, and keeps its
     # object files in a throwaway directory that is deleted once the
     # executable is linked (see `CacheDir#with_throwaway_directory`), so the
     # cache directory is left as it was. It still splits a release build into
@@ -1936,6 +1936,14 @@ module Crystal
         stage_started_at = Time.utc
         @progress_tracker.stage_progress_total = units.size
 
+        # Emission forces a single module. Capture its unoptimized bitcode
+        # before codegen changes it when there is no cache file to copy.
+        remaining_targets = @emit_targets
+        if no_cache? && remaining_targets.llvm_bc?
+          units.first.emit(EmitTarget::LLVM_BC, emit_base_filename || output_filename, from_cache: false)
+          remaining_targets &= ~EmitTarget::LLVM_BC
+        end
+
         n_threads = @n_threads.clamp(1..units.size)
 
         if n_threads == 1
@@ -1974,7 +1982,7 @@ module Crystal
         verify_line_patches(@list_of_line_patch_checks)
 
         if units.size == 1
-          units.first.emit(@emit_targets, emit_base_filename || output_filename)
+          units.first.emit(remaining_targets, emit_base_filename || output_filename)
         end
       end
 
@@ -2788,7 +2796,8 @@ module Crystal
         puts "   #{release_units_explanation(unit.partition_count)}"
         puts "   simplified in #{unit.partition_simplification_seconds.round(2)} s, split in #{unit.partition_split_seconds.round(2)} s, " \
              "#{unit.partition_worker_count} at a time (#{unit.partition_bitcode_bytesize // (1024 * 1024)} MB of bitcode, " \
-             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)"
+             "#{unit.partition_footprint_bytes // (1024 * 1024)} MB held before)\n" \
+             "   read times start at the split and include bitcode serialization and BLAKE3 hashing unless the build is straight-through"
         unit.list_of_partition_timings.each_with_index do |timing, index|
           puts "   partition #{index}: read at #{timing.read_seconds.round(2)} s, optimized in #{timing.optimize_seconds.round(2)} s, " \
                "emitted in #{timing.emit_seconds.round(2)} s, done at #{timing.finished_seconds.round(2)} s"
@@ -3979,7 +3988,7 @@ module Crystal
           partition_split_seconds: @partition_split_seconds,
           partition_simplification_seconds: @partition_simplification_seconds,
           partition_worker_count: @partition_worker_count,
-          partition_bitcode_bytesize: @partition_bitcode_bytesize,
+          partition_bitcode_bytesize: @partition_bitcode_bytesize.to_i64,
           partition_footprint_bytes: @partition_footprint_bytes,
         )
       end
@@ -4273,7 +4282,8 @@ module Crystal
       private def compile_partitions_to_objects : Nil
         list_of_part_object_names = object_names
         list_of_partitions = Array.new(@part_count) do |index|
-          ReleasePartition.new(index, list_of_part_object_names[index], partition_record_name(index))
+          part_index = index.to_u32
+          ReleasePartition.new(part_index, list_of_part_object_names[part_index], partition_record_name(part_index))
         end
 
         simplification_started_at = Time.instant
@@ -4286,47 +4296,42 @@ module Crystal
         @partition_simplification_seconds = (Time.instant - simplification_started_at).total_seconds
         split_started_at = Time.instant
         list_of_partitions.each(&.started_at = split_started_at)
-        plan = llvm_mod.plan_partitions(@part_count,
-          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
-          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
-          import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
-          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
-          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
-          import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY)
-        raise_unsplittable_module unless plan
+        plan = create_partition_plan
         begin
           @partition_split_seconds = (Time.instant - split_started_at).total_seconds
           @partition_bitcode_bytesize = plan.bitcode_bytesize
           @partition_footprint_bytes, _ = GCTuning.footprint_bytes
-          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize, @partition_footprint_bytes)
+          @partition_worker_count = compiler.release_partition_worker_count(@part_count, @partition_bitcode_bytesize.to_i64, @partition_footprint_bytes)
           release_partitioned_module
           {% if flag?(:without_mt) %}
-            list_of_partitions.each { |partition| partition.load(plan.part_bitcode(partition.index), hashes: !compiler.straight_through?) }
+            list_of_partitions.each { |partition| partition.load(plan, hashes: !compiler.straight_through?) }
             plan.dispose
             list_of_partitions.each { |partition| prepare_partition(partition) }
-            list_of_partitions.each { |partition| finish_partition(partition, list_of_partitions) }
+            list_of_partitions.each do |partition|
+              finish_partition(partition, list_of_partitions)
+              partition.finished_seconds = (Time.instant - partition.started_at).total_seconds
+            end
           {% else %}
             # At most `@partition_worker_count` partitions are read and
             # optimized, or emitted, at the same time: each holds a slot of
-            # *slots* while it does. Once the last partition has copied its
-            # bitcode out of *plan*, the plan and its whole-module bitcode are
-            # freed before the partitions hit peak memory during optimization.
+            # *slots* while it does. Once the last partition has materialized
+            # its module, free the plan and its whole-module bitcode before
+            # the partitions hit peak memory during optimization.
             slots = Channel(Nil).new(@partition_worker_count)
             @partition_worker_count.times { slots.send(nil) }
             everyone_prepared = WaitGroup.new(@part_count)
-            remaining_to_load = Atomic(Int32).new(@part_count)
+            remaining_to_load = Atomic(UInt32).new(@part_count.to_u32)
             workers = WaitGroup.new
             list_of_partitions.each do |partition|
               workers.spawn do
                 prepared = false
                 slots.receive
                 begin
-                  bitcode = begin
-                    plan.part_bitcode(partition.index)
+                  begin
+                    partition.load(plan, hashes: !compiler.straight_through?)
                   ensure
-                    plan.dispose if remaining_to_load.sub(1) == 1
+                    plan.dispose if remaining_to_load.sub(1_u32) == 1_u32
                   end
-                  partition.load(bitcode, hashes: !compiler.straight_through?)
                   prepare_partition(partition)
                   prepared = true
                 rescue ex
@@ -4366,6 +4371,16 @@ module Crystal
         end
       end
 
+      private def create_partition_plan : LLVM::PartitionPlan
+        llvm_mod.plan_partitions(@part_count,
+          cluster_share: Compiler::RELEASE_PARTITION_CLUSTER_SHARE,
+          import_instruction_limit: Compiler::RELEASE_PARTITION_IMPORT_INSTRUCTION_LIMIT,
+          import_depth: Compiler::RELEASE_PARTITION_IMPORT_DEPTH,
+          local_import_instruction_limit: Compiler::RELEASE_PARTITION_LOCAL_IMPORT_INSTRUCTION_LIMIT,
+          wider_import_instruction_limit: Compiler::RELEASE_PARTITION_WIDER_IMPORT_INSTRUCTION_LIMIT,
+          import_limit_decay: Compiler::RELEASE_PARTITION_IMPORT_LIMIT_DECAY) || raise_unsplittable_module
+      end
+
       # Frees the unit's module once it is split into partitions, which hold
       # the whole program from then on, unless `--ll` prints it afterwards.
       private def release_partitioned_module : Nil
@@ -4390,7 +4405,7 @@ module Crystal
       @partition_split_seconds = 0.0
       @partition_simplification_seconds = 0.0
       @partition_worker_count = 0
-      @partition_bitcode_bytesize = 0_i64
+      @partition_bitcode_bytesize = 0_u64
       @partition_footprint_bytes = 0_i64
 
       # Optimizes *partition*, unless its record says its object was built
@@ -4453,11 +4468,11 @@ module Crystal
       end
 
       # One partition of a unit split by `#compile_partitions_to_objects`:
-      # its bitcode, parsed into an LLVM context of its own so that it can be
+      # its module, materialized in its own LLVM context so that it can be
       # optimized and emitted on any thread, and what the exchange of names
       # with the other partitions needs.
       private class ReleasePartition
-        getter index : Int32
+        getter index : UInt32
         getter object_name : String
         getter record_name : String
         # The hash of the partition's unoptimized bitcode (`BitcodeHash.of_part`).
@@ -4470,8 +4485,9 @@ module Crystal
         property? optimized = false
         property? reused = false
         # The seconds the partition's optimization and emission took, and
-        # when (counted from the start of the split) its bitcode was read and
-        # its object was done.
+        # when its load and object emission finished, measured from the
+        # start of the split. Loading includes the optional bitcode write
+        # and BLAKE3 hash for the partition record.
         property optimize_seconds = 0.0
         property emit_seconds = 0.0
         property read_seconds = 0.0
@@ -4481,17 +4497,16 @@ module Crystal
         @context : LLVM::Context?
         @llvm_mod : LLVM::Module?
 
-        def initialize(@index : Int32, @object_name : String, @record_name : String)
+        def initialize(@index : UInt32, @object_name : String, @record_name : String)
         end
 
-        # Parses the partition's *bitcode*, which it disposes of, after
-        # taking its hash when the build *hashes* (a straight-through build
-        # keeps no record, so it needs no hash).
-        def load(bitcode : LLVM::MemoryBuffer, *, hashes : Bool) : Nil
+        # Materializes this partition directly from *plan* into a context of
+        # its own, recording the hash of its unoptimized bitcode when *hashes*
+        # is true (a straight-through build keeps no record, so it needs no
+        # hash).
+        def load(plan : LLVM::PartitionPlan, *, hashes : Bool) : Nil
+          @context, @llvm_mod, @bitcode_hash = plan.load_part(@index, hashes: hashes)
           @read_seconds = (Time.instant - @started_at).total_seconds
-          @bitcode_hash = BitcodeHash.of_part(bitcode.to_slice) if hashes
-          context = @context = LLVM::Context.new
-          @llvm_mod = IslandModule.parse(bitcode, context)
         end
 
         def llvm_mod : LLVM::Module
@@ -4675,10 +4690,17 @@ module Crystal
 
         if emit_targets.llvm_bc?
           filename = "#{output_filename}.bc"
+          # Both branches write through `File`, so a failure carries the
+          # system's reason, and a directory at *filename* is one.
           if from_cache
-            FileUtils.cp(bc_name, filename)
+            File.copy(bc_name, filename)
           else
-            llvm_mod.write_bitcode_to_file(filename)
+            bitcode = llvm_mod.write_bitcode_to_memory_buffer
+            begin
+              File.write(filename, bitcode.to_slice)
+            ensure
+              bitcode.dispose
+            end
           end
         end
 
@@ -4756,7 +4778,7 @@ module Crystal
 
       # The record of what the object of partition *index* was built from
       # (see `PartitionObjectRecord`).
-      private def partition_record_name(index : Int32) : String
+      private def partition_record_name(index : UInt32) : String
         Crystal.relative_filename("#{@output_dir}/#{@name}.p#{index}of#{@part_count}#{PartitionObjectRecord::FILE_EXTENSION}")
       end
 
