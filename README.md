@@ -35,7 +35,7 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 
 ## The numbers
 
-One Amber web app, built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs. "70% faster" means the build takes 70% less time.
+One Amber web app, built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs. "70% faster" means the build takes 70% less time. In the picture, "release rebuilds" are release builds repeated with no change, and the memory figure is a clean debug build.
 
 | Build | Crystal 1.22.3 | crystal-alpha | Result |
 |---|---|---|---|
