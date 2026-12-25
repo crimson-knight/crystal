@@ -52,6 +52,8 @@ Both engines keep these GMP readings, for parity:
 - `BigFloat` precision is a minimum in bits, held in whole 64-bit limbs
   plus one (`ceil(max(n, 53) / 64) + 1`), and results are truncated.
 - `BigFloat` and `BigRational` comparisons return GMP's raw signed values.
-- `BigInt#%(Int)` with a negative primitive returns `-(a mod |p|)`
-  (`BigInt.new(-5) % -3 == -1`).
 - Base-62 `BigInt#to_s` swaps letter case, and `BigInt.new(s, 62)` does not.
+
+Both builds use floored division for `BigInt#%` and `#unsafe_floored_mod`.
+For example, `BigInt.new(-5) % -3` is `-2`, the same remainder as
+`BigInt.new(-5).divmod(-3)` returns.

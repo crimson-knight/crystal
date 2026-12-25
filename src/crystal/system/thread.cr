@@ -72,7 +72,9 @@ class Thread
   # keeps the count it was created under: its finalizer can then tell that
   # the threads counted as its waiters may exist only in the parent. A
   # `Thread::Mutex` does the same for the thread that holds it.
-  class_getter fork_generation : Int32 = 0
+  # The generation is a tag compared for equality. It wraps from
+  # `UInt32::MAX` to zero after 2^32 forks along one line of descent.
+  class_getter fork_generation : UInt32 = 0_u32
 
   protected def self.threads : Thread::LinkedList(Thread)
     @@threads

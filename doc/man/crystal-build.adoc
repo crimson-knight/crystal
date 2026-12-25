@@ -60,6 +60,8 @@ crystal-build - Compile a Crystal program
 *--emit* [asm|llvm-bc|llvm-ir|obj]::
   Comma separated list of types of output for the compiler to emit.  You can use
   this to see the generated LLVM IR, LLVM bitcode, assembly, and object files.
+  Native builds emit *llvm-bc* before optimization, including when using
+  *--no-cache* or *--straight-through*.
 *--x86-asm-syntax* [att|intel]::
   Select the assembly dialect for *--emit=asm*. The default is `att`, which
   stands for the AT&T syntax supported by tools like the GNU Assembler. `intel`
