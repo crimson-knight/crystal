@@ -85,8 +85,11 @@ module Crystal::Beryl::Crypto::V1
     # Whether `compress` runs the x86-64 assembly with the vector message
     # schedule (`X8664HashInstructions.compress_sha512_blocks`): on a
     # processor with AVX2, BMI1 and BMI2, unless the program was compiled
-    # with `-Dberyl_portable_hashes`.
-    {% if flag?(:x86_64) && !flag?(:beryl_portable_hashes) %}
+    # with `-Dberyl_portable_hashes`, or for macOS. Intel Macs are not
+    # supported since 0.2.13, and the assembly crashed there
+    # (amberframework/beryl#286); a build for one gets the portable code
+    # rather than that crash. Linux and Windows x86-64 keep the assembly.
+    {% if flag?(:x86_64) && !flag?(:darwin) && !flag?(:beryl_portable_hashes) %}
       HAS_VECTOR_MESSAGE_SCHEDULE = ProcessorFeatures::HAS_AVX2 && ProcessorFeatures::HAS_BIT_MANIPULATION_INSTRUCTIONS
     {% else %}
       HAS_VECTOR_MESSAGE_SCHEDULE = false

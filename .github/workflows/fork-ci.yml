@@ -51,20 +51,35 @@ name: Fork CI
 # macOS runs last, and only after Linux passes: every macOS job needs the
 # Linux jobs (linux, wasm32-simd, llvm15-simd), so a pull request that fails
 # on Linux spends no Apple hardware; its macOS jobs show as skipped and the
-# run is red from the Linux failure. The macOS compiler slices
-# (macos-compiler) also run on a pull request only when it changes native
-# bindings: the macos-compiler-slices job decides from NATIVE_BINDING_PATHS
-# below and from the changed files' C library declarations and operating
-# system branches, and spec-slice-coverage requires macOS slices exactly when the
-# decision is run and Linux passed. Every push to incremental-compilation
-# and every workflow_dispatch runs the slices, so each merged change gets the
-# full macOS run as it lands.
+# run is red from the Linux failure. Every macOS job (macos-build, macos and
+# macos-compiler) also runs on a pull request only when it changes a
+# macOS-specific path: the macos-decision job decides with
+# scripts/choose_macos_jobs.sh from NATIVE_BINDING_PATHS below and from the
+# changed files' C library declarations and operating system branches. A pull
+# request that changes none shows its macOS jobs as skipped, and a skipped job
+# passes. spec-slice-coverage requires the macOS slices exactly when the
+# decision is run, Linux passed, and no macOS job of the pull request was
+# cancelled (a cancelled job is rerun after the merge by
+# `agent-merge --macos-follow-up`). Every push to incremental-compilation,
+# every release tag (v*-incremental-*) and every workflow_dispatch runs the
+# whole macOS suite, so each merged change gets the full macOS run as it lands
+# and each tagged commit runs it again. release.yml publishes a tag only after
+# the tag's run here completes green with every macOS job succeeded
+# (scripts/check_release_macos_gate.sh); macos-decision tests that gate on
+# fixture runs, so a pull request that changes it proves it first.
+#
+# A macOS job waiting for the Mac Studio runner is never cancelled on its
+# own, so it holds spec-slice-coverage pending. To merge without it, cancel
+# the run (`gh run cancel RUN -R crimson-knight/crystal`): spec-slice-coverage
+# then runs with MACOS_JOBS=cancelled and passes on Linux, `agent-merge
+# --macos-follow-up` merges past the cancelled macOS jobs, and macos-follow-up
+# reruns them after the merge.
 #
 # One more job, no-upstream-merge, keeps the separation from upstream Crystal
 # (SEPARATION.md): it fails a pull request that carries a commit of an
 # upstream Crystal branch or tag.
 #
-# Upstream's platform matrices (Windows, wasm32, FreeBSD, Intel macOS, musl,
+# Upstream's platform matrices (Windows, wasm32, FreeBSD, musl,
 # other LLVM versions, cross-compilation smoke tests) and upstream's lint
 # suite run by schedule or by hand instead; each of those workflow files says
 # why at its `on:` block.
@@ -74,13 +89,17 @@ on:
   push:
     branches:
       - incremental-compilation
+    # Release tags: the whole macOS suite runs on the tagged commit, and
+    # release.yml publishes the tag only when this run passes.
+    tags:
+      - "v*-incremental-*"
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   SPEC_SPLIT_DOTS: 160
@@ -94,11 +113,15 @@ env:
   # these patterns joins the run on its own; a pattern with no file is left out.
   RELEASE_SPEC_GROUP: >-
     spec/compiler/codegen/release_units_spec.cr
+    spec/compiler/codegen/partition_materialization_spec.cr
+    spec/compiler/codegen/partition_timing_spec.cr
     spec/compiler/codegen/main_parts_spec.cr
     spec/compiler/machine_cores_spec.cr
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-tool-type-worklist_spec.cr
+    spec/compiler-cli/crystal-tool-strict_spec.cr
     spec/compiler/incremental_rebuild_spec.cr
     spec/compiler/incremental/*_spec.cr
     spec/compiler/infer_reuse/*_spec.cr
@@ -135,31 +158,40 @@ env:
   # must still run.
   RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX: |-
     spec/compiler/codegen/release_units_spec.cr: Compiler#release_units lays out the functions in the order of the single-object build when mold links
-  # The native bindings: code that differs by platform or talks to C or the
-  # operating system, where macOS can break while Linux passes. A pull
-  # request runs the macOS compiler slices only when it changes one of these
-  # files, or a src/ Crystal file macOS arm64 compiles that declares a C
+  # The macOS-specific paths (native bindings): code that differs by platform
+  # or talks to C or the operating system, where macOS can break while Linux
+  # passes. A pull request runs the macOS jobs only when it changes one of
+  # these files, or a src/ Crystal file macOS arm64 compiles that declares a C
   # library or a C-ABI entry point (`lib`, `@[Link`, `@[CallConvention`,
   # `fun`, `asm(`) or branches on any operating system (`flag?(:darwin)`,
-  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`);
-  # scripts/choose_macos_compiler_slices.sh finds those itself.
+  # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
+  # Crystal file that branches on any operating system;
+  # scripts/choose_macos_jobs.sh finds those itself.
   # Pure standard library and compiler semantic changes skip them; Linux
-  # runs every slice on every pull request, and the push runs macOS.
+  # runs every job on every pull request, and the push and release tags run
+  # macOS.
   # `*` matches within one path segment, `/**` everything under a directory.
   #   - C and OS bindings: LibC for every target, the system layer shared by
   #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
   #     and C++ extension, the event loops (kqueue on macOS), fiber context
   #     switching, stack unwinding and Mach-O/DWARF reading, the collector,
-  #     and the OS calls in vendored Beryl (TLS fiber stack pages)
+  #     the OS calls in vendored Beryl (TLS fiber stack pages), and the
+  #     aarch64 big number assembly
   #   - the compiler's native side: targets and the target triple
   #     (config.cr, with its spec), the platform flags (semantic/flags.cr), the
-  #     C ABI, linking (link.cr, the linker command in compiler.cr, and
-  #     dsymutil in object_stage.cr), the dynamic library loader, and
+  #     C ABI (aarch64-darwin included), linking (link.cr, the linker command
+  #     in compiler.cr, dsymutil in object_stage.cr, temp_executable.cr and
+  #     command/spec.cr, with the dsymutil and compiler specs), the Mach-O and
+  #     ELF object patcher
+  #     (line_patch_object.cr, with its spec), the dynamic library loader, and
   #     the files that call the OS (allocator, memory limits and census, GC
   #     tuning, machine cores, codegen workers, the build server's fork,
   #     client and socket, persisted inference's off-heap memory, the file
   #     watchers), with their specs
-  #   - the build and CI: Makefile, bin/, this workflow and its scripts
+  #   - Objective-C interop: the cross-platform samples (the Objective-C
+  #     bridge and the macOS app)
+  #   - the build and CI: Makefile, bin/, this workflow, the nightly macOS
+  #     workflow (macos.yml) and the scripts
   NATIVE_BINDING_PATHS: >-
     src/lib_c.cr src/lib_c/**
     src/crystal/system.cr src/crystal/system/*.cr src/crystal/system/unix/**
@@ -170,11 +202,17 @@ env:
     src/crystal/dwarf.cr src/crystal/dwarf/**
     src/gc.cr src/gc/**
     src/crystal/vendor/beryl/tls/fiber_stack_pages.cr
+    src/crystal/big_num/limbs_aarch64.cr
+    spec/std/exception/call_stack_spec.cr
 
     src/compiler/crystal/codegen/target*.cr
     src/compiler/crystal/codegen/abi.cr src/compiler/crystal/codegen/abi/**
     src/compiler/crystal/codegen/link.cr src/compiler/crystal/codegen/link_record.cr
     src/compiler/crystal/compiler.cr src/compiler/crystal/object_stage.cr
+    src/compiler/crystal/temp_executable.cr
+    src/compiler/crystal/codegen/line_patch_object.cr spec/compiler/codegen/line_patch_spec.cr
+    spec/compiler-cli/crystal-build-dsymutil_spec.cr
+    src/compiler/crystal/command/spec.cr spec/compiler/compiler_spec.cr
     src/compiler/crystal/config.cr src/compiler/crystal/semantic/flags.cr
     src/compiler/crystal/loader.cr src/compiler/crystal/loader/unix.cr
     src/compiler/crystal/c_allocator.cr src/compiler/crystal/gc_tuning.cr
@@ -195,8 +233,10 @@ env:
     spec/compiler/c_allocator_spec.cr spec/compiler/machine_cores_spec.cr
     spec/compiler/memory_budget_spec.cr spec/compiler/config_spec.cr
 
-    Makefile bin/** .github/workflows/fork-ci.yml
-    scripts/choose_macos_compiler_slices.sh scripts/choose_macos_runner.sh
+    samples/cross_platform/**
+
+    Makefile bin/** .github/workflows/fork-ci.yml .github/workflows/macos.yml
+    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh
@@ -426,6 +466,16 @@ jobs:
           SPEC_EXAMPLES_ALLOWED_PENDING: ${{ startsWith(matrix.part, 'release-') && env.RELEASE_SPEC_EXAMPLES_ALLOWED_PENDING_ON_LINUX || '' }}
         run: scripts/run_fork_spec_group.sh
 
+      - name: Single-threaded partition materialization
+        if: matrix.part == 'release-0of2' && matrix.arch == 'x86_64'
+        timeout-minutes: 15
+        run: |
+          file=spec/compiler/codegen/partition_materialization_spec.cr
+          "$RUNNER_TEMP/in-image" "bin/crystal build $FORK_SPEC_FLAGS -Dwithout_mt -o .build/partition_spec $file"
+          "$RUNNER_TEMP/in-image" '.build/partition_spec --dry-run --junit_output .build/partition_listed.xml > /dev/null'
+          "$RUNNER_TEMP/in-image" '.build/partition_spec --verbose --junit_output .build/partition_run.xml < /dev/null'
+          SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/partition_listed.xml .build/partition_run.xml "$file"
+
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
         timeout-minutes: 80
@@ -651,6 +701,11 @@ jobs:
           "$RUNNER_TEMP/in-image" 'bin/crystal build -D strict_multi_assign -D preview_overload_order -Dwithout_libxml2 -Dwithout_openssl -Dwithout_zlib -Dwithout_interpreter -o .build/simd_codegen_spec spec/compiler/codegen/simd_spec.cr'
           "$RUNNER_TEMP/in-image" '.build/simd_codegen_spec --verbose < /dev/null'
 
+      - name: Check the pre-17 partition fallback
+        run: |
+          "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/llvm_module_spec spec/std/llvm/module_spec.cr'
+          "$RUNNER_TEMP/in-image" '.build/llvm_module_spec --verbose < /dev/null'
+
       - name: Run the Float32x4 and Int32x4 standard library specs
         run: |
           "$RUNNER_TEMP/in-image" 'bin/crystal build -o .build/simd_std_spec spec/std/float32x4_spec.cr spec/std/int32x4_spec.cr'
@@ -688,8 +743,11 @@ jobs:
 
   macos-build:
     name: "macOS arm64 (build)"
-    # Linux first: no Apple hardware for a change that fails on Linux.
-    needs: [linux, wasm32-simd, llvm15-simd, macos-runner]
+    # Linux first: no Apple hardware for a change that fails on Linux. On a
+    # pull request, only when it changes a macOS-specific path (macos-decision).
+    # With no status function in `if`, a failed or cancelled Linux job skips it.
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner]
+    if: needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -857,8 +915,9 @@ jobs:
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
-    # Linux first: no Apple hardware for a change that fails on Linux.
-    needs: [linux, wasm32-simd, llvm15-simd, macos-runner, macos-build]
+    # Linux first, and only when macos-decision says run (see macos-build).
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
+    if: needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -973,8 +1032,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  macos-compiler-slices:
-    name: Choose whether the macOS compiler slices run
+  macos-decision:
+    name: Choose whether the macOS jobs run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -992,7 +1051,10 @@ jobs:
           filter: blob:none
 
       - name: Test the decision on fixture histories
-        run: scripts/test/choose_macos_compiler_slices_test.sh
+        run: scripts/test/choose_macos_jobs_test.sh
+
+      - name: Test release.yml's macOS gate on fixture runs
+        run: scripts/test/check_release_macos_gate_test.sh
 
       - name: Decide for this event
         id: choose
@@ -1001,17 +1063,17 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(scripts/choose_macos_compiler_slices.sh)"
+          decision="$(scripts/choose_macos_jobs.sh)"
           echo "decision=${decision}" >> "$GITHUB_OUTPUT"
 
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
     # parts. They run after Linux passes, and on a pull request only when it
-    # changes native bindings; macos-compiler-slices decides. With no status
+    # changes a macOS-specific path; macos-decision decides. With no status
     # function in `if`, a failed or cancelled Linux job skips them.
     name: macOS arm64 compiler slices
-    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos-runner, macos-build]
-    if: needs.macos-compiler-slices.outputs.decision == 'run'
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
+    if: needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -1027,10 +1089,12 @@ jobs:
     steps: *macos-steps
 
   spec-slice-coverage:
-    # Check both suites even when a slice fails. The macOS decision only
-    # applies to compiler slices. Release always runs after Linux passes.
+    # Check both suites even when a slice fails. The macOS decision applies to
+    # both: macOS slices are required when it is run and Linux passed, except
+    # on a pull request whose macOS jobs were cancelled (no runner, or a
+    # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
-    needs: [linux, wasm32-simd, llvm15-simd, macos-compiler-slices, macos, macos-compiler]
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1056,11 +1120,15 @@ jobs:
 
       - name: Check each platform's compiler and release slices
         env:
-          MACOS_COMPILER_SLICES: ${{ needs.macos-compiler-slices.outputs.decision }}
+          MACOS_DECISION: ${{ needs.macos-decision.outputs.decision }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
+          # `cancelled` only on a pull request, and only when a macOS job was
+          # cancelled and none failed; pushes, tags and workflow_dispatch
+          # always require every macOS slice.
+          MACOS_JOBS: ${{ (github.event_name == 'pull_request' && needs.macos-build.result != 'failure' && needs.macos.result != 'failure' && needs.macos-compiler.result != 'failure' && (needs.macos-build.result == 'cancelled' || needs.macos.result == 'cancelled' || needs.macos-compiler.result == 'cancelled')) && 'cancelled' || 'finished' }}
         run: |
           status=0
           for suite in compiler release; do
-            scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_COMPILER_SLICES" "$LINUX_JOBS" "$suite" || status=1
+            scripts/check_spec_shard_platforms.sh spec-coverage "$MACOS_DECISION" "$LINUX_JOBS" "$suite" || status=1
           done
           exit "$status"

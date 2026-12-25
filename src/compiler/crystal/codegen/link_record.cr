@@ -1,6 +1,7 @@
 require "json"
 require "./cached_object_record"
 require "./cache_dir"
+require "../temp_executable"
 require "crystal/digest/md5"
 
 module Crystal
@@ -94,7 +95,8 @@ module Crystal
     end
 
     # An existing final symlink designates the target for both locking
-    # and linking. A dangling link cannot safely identify its destination.
+    # and linking. The linker may otherwise replace the symlink itself. A
+    # dangling link cannot safely identify its destination.
     def self.destination(filename : String) : String
       {% if flag?(:unix) %}
         path = MacroProgramInputs.input_path(filename, Dir.current)
@@ -109,17 +111,23 @@ module Crystal
       File.expand_path(filename)
     end
 
-    # A writer with another cache root still opens the same physical
-    # directory. Take this lock last. Uncached writers participate too.
-    def self.with_output_lock(output_filename : String, &)
+    # Each reserved executable has its own name. Its link can share the
+    # parent lock with other reservations, even on a cache stripe collision.
+    # Public writers take the parent exclusively across cache roots, from
+    # the link decision through publication of the record.
+    def self.with_output_lock(output_filename : String, reservation : TempExecutable::Reservation? = nil, & : -> T) : T forall T
+      {% if flag?(:unix) %}
+        return reservation.with_output_lock(output_filename) { yield } if reservation
+      {% end %}
+
       path = destination(output_filename)
       File.open(output_lock_filename(path), "w") do |lock_file|
         lock_file.flock_exclusive do
           {% if flag?(:unix) %}
             File.open(File.dirname(path)) do |parent|
               parent.flock_exclusive do
-                if info = File.info?(path, follow_symlinks: false)
-                  if info.symlink? || (info.file? && info.@stat.st_nlink > 1)
+                if target = File.info?(path, follow_symlinks: false)
+                  if target.symlink? || (target.file? && target.@stat.st_nlink > 1)
                     raise CompilerError.new("ambiguous output destination: #{path}", :USAGE_ERROR)
                   end
                 end

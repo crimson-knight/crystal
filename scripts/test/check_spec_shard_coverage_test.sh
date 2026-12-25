@@ -33,10 +33,21 @@
 #   decision run, Linux failed, a Linux slice missing                 fail
 #   decision skip, Linux failed, Linux complete                       pass
 #   Linux result empty, or `Passed` (one character off in case)       fail
+#   release, decision run, macOS missing one or both slices           fail
+#   release, decision skip, no macOS lists                            pass
+#   MACOS_JOBS=cancelled, decision run, no macOS lists                pass (compiler and release)
+#   MACOS_JOBS=finished, decision run, no macOS lists                 fail
+#   MACOS_JOBS=cancelled, 3 of 4 macOS slices left lists              pass
+#   MACOS_JOBS=cancelled, one Linux slice missing                     fail
+#   MACOS_JOBS empty, or `Cancelled` (one character off in case)      fail
 #
 # Run it from anywhere: scripts/test/check_spec_shard_coverage_test.sh
 
 set -euo pipefail
+
+# Each case sets MACOS_JOBS itself; one from the caller's environment would
+# change the cases that leave it unset.
+unset MACOS_JOBS
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -312,11 +323,11 @@ expect_platforms "decision skip, macOS slices present and short of the suite" 1 
   "${fixture_directory}/platforms-skip-macos-present" skip passed
 
 write_linux_slices "${fixture_directory}/platforms-no-decision"
-expect_platforms "no decision (the decision job failed), Linux complete" 1 "the macOS compiler slice decision is '', not run or skip" \
+expect_platforms "no decision (the decision job failed), Linux complete" 1 "the macOS decision is '', not run or skip" \
   "${fixture_directory}/platforms-no-decision" "" passed
 
 write_linux_slices "${fixture_directory}/platforms-skip-case"
-expect_platforms "decision Skip, one character off in case" 1 "the macOS compiler slice decision is 'Skip', not run or skip" \
+expect_platforms "decision Skip, one character off in case" 1 "the macOS decision is 'Skip', not run or skip" \
   "${fixture_directory}/platforms-skip-case" Skip passed
 
 # Linux first: the macOS jobs wait for Linux, so a Linux failure skips them.
@@ -341,7 +352,7 @@ write_linux_slices "${fixture_directory}/platforms-linux-case"
 expect_platforms "Linux result Passed, one character off in case" 1 "the Linux jobs' result is 'Passed', not passed or failed" \
   "${fixture_directory}/platforms-linux-case" run Passed
 
-# Release runs on macOS even when only the compiler slices are skipped.
+# Release follows the same macOS decision as compiler.
 release="${fixture_directory}/release"
 for platform in linux-x86_64 linux-aarch64 macos-arm64; do
   for index in 0 1; do
@@ -350,16 +361,18 @@ for platform in linux-x86_64 linux-aarch64 macos-arm64; do
     write_report "${slice}/examples-run.xml" "${list_of_suite_examples[index]}" "${list_of_suite_examples[index+2]}"
   done
 done
-expect_platforms "release runs with compiler slices skipped" 0 "release specs, macos-arm64: every example ran exactly once" \
-  "$release" skip passed release
-expect_platforms "release runs with compiler slices enabled" 0 "release specs, linux-aarch64: every example ran exactly once" \
+expect_platforms "release, decision run, every platform complete" 0 "release specs, macos-arm64: every example ran exactly once" \
   "$release" run passed release
+expect_platforms "release, decision skip, macOS lists present are still checked" 0 "release specs, macos-arm64: every example ran exactly once" \
+  "$release" skip passed release
 mac="${release}/spec-coverage-macos-arm64-release"
 mv "${mac}-1of2" "${fixture_directory}/held"
 expect_platforms "one macOS release slice missing" 1 "release-1of2/all-examples.xml is missing" \
-  "$release" skip passed release
+  "$release" run passed release
 mv "${mac}-0of2" "${fixture_directory}/held-too"
 expect_platforms "all macOS release slices missing" 1 "release specs, macos-arm64: no slice" \
+  "$release" run passed release
+expect_platforms "release, decision skip, no macOS lists" 0 "macos-arm64: release slices skipped on purpose" \
   "$release" skip passed release
 expect_platforms "Linux failed before macOS release" 0 "release specs, linux-x86_64: every example ran exactly once" \
   "$release" run failed release
@@ -371,6 +384,37 @@ write_report "$first/examples-run.xml" "${list_of_suite_examples[0]}" "${list_of
 expect_platforms "one duplicate hides a missing release example by count" 1 "1 examples run in no slice, 1 extra runs" \
   "$release" run failed release
 expect_platforms "unknown suite" 1 "unknown suite" "$release" run failed releases
+
+# MACOS_JOBS=cancelled: a pull request whose macOS jobs were cancelled (no
+# runner, or a timeout) does not require macOS lists; any value other than
+# finished or cancelled is refused.
+write_linux_slices "${fixture_directory}/platforms-macos-cancelled"
+MACOS_JOBS=cancelled expect_platforms "decision run, macOS jobs cancelled, no macOS lists" 0 "a macOS job of this pull request was cancelled" \
+  "${fixture_directory}/platforms-macos-cancelled" run passed
+MACOS_JOBS=finished expect_platforms "decision run, macOS jobs finished, no macOS lists" 1 "compiler specs, macos-arm64: no slice left its example lists" \
+  "${fixture_directory}/platforms-macos-cancelled" run passed
+release_linux="${fixture_directory}/release-linux-only"
+for platform in linux-x86_64 linux-aarch64; do
+  for index in 0 1; do
+    slice="${release_linux}/spec-coverage-${platform}-release-${index}of2"
+    write_report "${slice}/all-examples.xml" "${list_of_suite_examples[@]}"
+    write_report "${slice}/examples-run.xml" "${list_of_suite_examples[index]}" "${list_of_suite_examples[index+2]}"
+  done
+done
+MACOS_JOBS=cancelled expect_platforms "release, decision run, macOS jobs cancelled, no macOS lists" 0 "release slices not required" \
+  "${release_linux}" run passed release
+write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-x86_64 0 1 2 3
+write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-aarch64 0 1 2
+MACOS_JOBS=cancelled expect_platforms "macOS jobs cancelled, one Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-3of4/all-examples.xml is missing or empty" \
+  "${fixture_directory}/platforms-macos-cancelled-short" run passed
+write_linux_slices "${fixture_directory}/platforms-macos-cancelled-partial"
+write_platform_slices "${fixture_directory}/platforms-macos-cancelled-partial" macos-arm64 0 1 3
+MACOS_JOBS=cancelled expect_platforms "macOS jobs cancelled after 3 of 4 slices left lists" 0 "before a macOS job was cancelled" \
+  "${fixture_directory}/platforms-macos-cancelled-partial" run passed
+MACOS_JOBS="" expect_platforms "MACOS_JOBS empty" 1 "MACOS_JOBS is '', not finished or cancelled" \
+  "${fixture_directory}/platforms-macos-cancelled" run passed
+MACOS_JOBS=Cancelled expect_platforms "MACOS_JOBS Cancelled, one character off in case" 1 "MACOS_JOBS is 'Cancelled', not finished or cancelled" \
+  "${fixture_directory}/platforms-macos-cancelled" run passed
 
 echo "${case_count} cases, ${failure_count} failures"
 [ "${failure_count}" = 0 ]

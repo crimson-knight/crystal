@@ -31,6 +31,18 @@ private class TestClient < HTTP::Client
   end
 end
 
+# Reads as an endless run of `a` bytes.
+private class EndlessIO < IO
+  def read(slice : Bytes) : Int32
+    slice.fill('a'.ord.to_u8)
+    slice.size
+  end
+
+  def write(slice : Bytes) : NoReturn
+    raise IO::Error.new("Not writable")
+  end
+end
+
 private def close_connection(context, bypass_shutdown = false)
   io = context.response.@io.as(Socket)
   io.linger = 0 # with linger 0 the socket will be RST on close
@@ -548,17 +560,14 @@ module HTTP
     end
 
     it "tests write_timeout" do
-      # Here we don't want to write a response on the server side because
-      # it doesn't make sense to try to write because the client will already
-      # timeout on read. Writing a response could lead on an exception in
-      # the server if the socket is closed.
-      test_server("localhost", 0, 0.seconds, write_response: false) do |server|
+      # The server never accepts, so nothing reads what the client sends, and the
+      # pending connection stays open until the block ends. The body has no end,
+      # so it outgrows any socket buffers and the client has to wait on a write.
+      TCPServer.open("localhost", 0) do |server|
         client = Client.new("localhost", server.local_address.port)
         expect_raises(IO::TimeoutError, {% if flag?(:win32) %} "WSASend timed out" {% else %} "Write timed out" {% end %}) do
           client.write_timeout = 1.millisecond
-          # Wrapping in `IO::Sized` avoids optimizations for `IO::Memory` that
-          # could bypass the write timeout
-          client.post("/", body: IO::Sized.new(IO::Memory.new("a" * 5_000_000), 5_000_000))
+          client.post("/", body: EndlessIO.new)
         end
       end
     end

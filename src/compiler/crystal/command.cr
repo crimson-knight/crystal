@@ -65,6 +65,7 @@ class Crystal::Command
         implementations          show implementations for given call in location
         macro_code_coverage      generate a macro code coverage report
         strict                   convert files to strict files from inferred types
+        type-worklist            rank argument specializations and instance variable narrowings
         types                    show type of main variables
         unreachable              show methods that are never called
         --help, -h               show this help
@@ -312,6 +313,9 @@ class Crystal::Command
     when "strict" == tool
       options.shift
       strict
+    when "type-worklist" == tool
+      options.shift
+      type_worklist
     when "--help" == tool, "-h" == tool
       puts COMMANDS_USAGE
       exit
@@ -377,15 +381,15 @@ class Crystal::Command
 
     # Keep directory components for explicit outputs. A temporary name
     # goes directly in the cache, even when the default path starts with "./".
-    output_filename = reserve_temp_executable(File.basename(config.output_filename))
-
-    config.build output_filename
+    reservation = reserve_temp_executable(File.basename(config.output_filename))
+    config.compiler.emit_base_filename = config.emit_base_filename
+    config.compiler.build config.sources, reservation
 
     unless config.compiler.no_codegen?
       report_warnings
       exit 1 if warnings_fail_on_exit?
 
-      execute output_filename, config.arguments
+      execute reservation.path, config.arguments
     end
   end
 
@@ -411,13 +415,13 @@ class Crystal::Command
   # when the compiler exits, also when it exits early with an error or a
   # signal stops it while it compiles, links or runs `dsymutil` (see
   # `SignalCleanup`); `#execute` deletes them as soon as the program ends.
-  private def reserve_temp_executable(basename : String) : String
+  private def reserve_temp_executable(basename : String) : TempExecutable::Reservation
     cache_directory = CacheDir.instance.dir
     TempExecutable.delete_stale(cache_directory)
-    output_filename = TempExecutable.reserve(basename, cache_directory)
-    at_exit { TempExecutable.delete(output_filename) }
-    SignalCleanup.register { TempExecutable.delete(output_filename) }
-    output_filename
+    reservation = TempExecutable::Reservation.new(basename, cache_directory)
+    at_exit { reservation.cleanup }
+    SignalCleanup.register { reservation.cleanup }
+    reservation
   end
 
   private def execute(output_filename, run_args, *, error_on_exit = false)
@@ -902,9 +906,6 @@ class Crystal::Command
 
     if compiler.straight_through? && compiler.incremental?
       raise CompilerError.new("--straight-through and --incremental are mutually exclusive", :USAGE_ERROR)
-    end
-    if compiler.straight_through? && compiler.emit_targets.llvm_bc?
-      raise CompilerError.new("--emit llvm-bc and --straight-through are mutually exclusive: the bitcode is copied from the cache, which a straight-through build does not write", :USAGE_ERROR)
     end
   end
 

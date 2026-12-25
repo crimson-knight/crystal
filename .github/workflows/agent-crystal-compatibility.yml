@@ -33,8 +33,8 @@ jobs:
             arch: x86_64
             arch_cmd: linux64
             ci_nix_shell: ""
-          - name: macos-14
-            runs_on: macos-14
+          - name: macos-26
+            runs_on: macos-26
             travis_os_name: ""
             arch: ""
             arch_cmd: ""
@@ -78,6 +78,24 @@ jobs:
       - name: Install the Boehm GC library on the Linux runner
         if: ${{ matrix.travis_os_name == 'linux' }}
         run: sudo apt-get install -y libgc-dev
+
+      # On macOS from Homebrew's bottle, by version and sha256. The gate links
+      # with plain `-lgc`, so the linker gets the folder in LIBRARY_PATH.
+      - name: Install the Boehm GC library on the macOS runner
+        if: ${{ matrix.ci_nix_shell == 'true' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          BDW_GC_VERSION: 8.2.12
+          BDW_GC_SHA256: 31d372ffb4bcce22e9871a81aeba2864f2233a9050b4f326deafdfbb31d21a58
+        run: |
+          bottle="$RUNNER_TEMP/bdw-gc--${BDW_GC_VERSION}.arm64_tahoe.bottle.tar.gz"
+          curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle" "https://ghcr.io/v2/homebrew/core/bdw-gc/blobs/sha256:${BDW_GC_SHA256}"
+          echo "${BDW_GC_SHA256}  ${bottle}" | shasum -a 256 -c -
+          if brew list --versions bdw-gc > /dev/null 2>&1; then brew uninstall --force --ignore-dependencies bdw-gc; fi
+          brew install --ignore-dependencies "$bottle"
+          test "$(brew list --versions bdw-gc)" = "bdw-gc ${BDW_GC_VERSION}"
+          echo "LIBRARY_PATH=$(brew --prefix bdw-gc)/lib" >> "$GITHUB_ENV"
 
       - name: Run compatibility release gate
         env:

@@ -38,7 +38,7 @@ let
       name = "crystal-binary";
       src = builtins.fetchTarball { inherit url sha256; };
 
-      # Extract only the compiler binary
+      # Take the compiler and its standard library, without the bundled libraries
       installPhase = ''
         mkdir -p $out/bin
 
@@ -52,6 +52,26 @@ let
           # Linux packages use bin/crystal
           cp ${src}/bin/crystal $out/bin/
         fi
+
+        # A complete installation: the compiler finds its standard library in
+        # ../share/crystal/src, and on macOS it finds the collector and iconv
+        # without the environment of this shell, as the released package does
+        # with its own copies.
+        mkdir -p $out/share/crystal
+        if [ -d "${src}/share/crystal/src" ]; then
+          cp -R ${src}/share/crystal/src $out/share/crystal/src
+        else
+          cp -R ${src}/src $out/share/crystal/src
+        fi
+      '' + pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
+        mkdir -p $out/libexec
+        mv $out/bin/crystal $out/libexec/crystal
+        cat > $out/bin/crystal <<'WRAPPER'
+        #!/bin/sh
+        export CRYSTAL_LIBRARY_PATH="''${CRYSTAL_LIBRARY_PATH:-${pkgs.lib.makeLibraryPath [ boehmgc pkgs.libiconv pkgs.pcre2 ]}}"
+        exec "$(dirname "$0")/../libexec/crystal" "$@"
+        WRAPPER
+        chmod +x $out/bin/crystal
       '';
     };
 
@@ -87,18 +107,32 @@ let
     ] ++ lib.optionals stdenv.isDarwin [ libiconv ];
 
   tools = [ pkgs.hostname pkgs.git llvmPackages.bintools ] ++ pkgs.lib.optional (!llvmPackages.lldb.meta.broken) llvmPackages.lldb;
+
+  # `nm` of the same LLVM. The one of the macOS toolchain in this nixpkgs does
+  # not know --defined-only.
+  llvmNm = pkgs.runCommand "llvm-nm" { } ''
+    mkdir -p $out/bin
+    ln -s ${llvmPackages.libllvm}/bin/llvm-nm $out/bin/nm
+  '';
 in
 
 pkgs.stdenv.mkDerivation rec {
   name = "crystal-dev";
 
+  # Tools that run here. As a build input pkg-config would read
+  # PKG_CONFIG_PATH_FOR_TARGET and ignore PKG_CONFIG_PATH.
+  nativeBuildInputs = [ pkgs.pkg-config ] ++ pkgs.lib.optional pkgs.stdenv.isDarwin llvmNm;
+
   buildInputs = tools ++ stdLibDeps ++ [
     latestCrystalBinary
-    pkgs.pkg-config
     llvmPackages.libllvm
   ];
 
   LLVM_CONFIG = "${llvmPackages.libllvm.dev}/bin/llvm-config";
+
+  # The compiler specs compare line tables with it. It is in the package's main
+  # output, not beside llvm-config, and the pure shell has no other one.
+  CRYSTAL_LLVM_DWARFDUMP = "${llvmPackages.libllvm}/bin/llvm-dwarfdump";
 
   MACOSX_DEPLOYMENT_TARGET = "10.11";
 }

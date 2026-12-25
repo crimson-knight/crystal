@@ -53,6 +53,13 @@ module Crystal::Beryl::Crypto
   class TagSizeNotSupported < Error
   end
 
+  # Raised when a cipher reaches the maximum number of invocations its
+  # standard allows under one key, such as 2^32 AES-GCM encryptions with a
+  # non-12-byte nonce (SP 800-38D §8.3) or the decryption limit for a 32-bit
+  # or 64-bit GCM tag (SP 800-38D Appendix C).
+  class InvocationLimitReached < Error
+  end
+
   # Raised when a block cipher mode without padding is handed a message
   # that is not a whole number of blocks (16 bytes for AES-CBC).
   class MessageNotWholeBlocks < Error

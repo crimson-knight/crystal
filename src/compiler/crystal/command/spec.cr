@@ -100,7 +100,7 @@ class Crystal::Command
     end
     sources = [Compiler::Source.new(source_filename, source)]
 
-    output_filename = reserve_temp_executable "spec"
+    reservation = reserve_temp_executable "spec"
 
     ENV["CRYSTAL_SPEC_COMPILER_BIN"] ||= if crystal_exec_path = ENV["CRYSTAL_EXEC_PATH"]?
                                            File.join(crystal_exec_path, "crystal")
@@ -108,8 +108,8 @@ class Crystal::Command
                                            Process.executable_path
                                          end
 
-    compiler.build sources, output_filename
+    compiler.build sources, reservation
     report_warnings
-    execute output_filename, options, error_on_exit: warnings_fail_on_exit?
+    execute reservation.path, options, error_on_exit: warnings_fail_on_exit?
   end
 end

@@ -16,6 +16,14 @@ require "./core"
 # Mica::Gzip.decode(body, limits: limits, timeout: 2.seconds)
 # ```
 module Crystal::Mica::Deflate
+  # The most output a one-shot decode (`Mica::Deflate.decode`,
+  # `Mica::Zlib.decode`, `Mica::Gzip.decode`) returns: the largest `Bytes`
+  # the decoder can build, less one decoding run and one window. A stream
+  # whose output would pass it raises `DecodeLimitError` (limit
+  # `"one_shot_output_bytes"`) whatever `max_output_bytes` allows; decode
+  # such a stream with a streaming reader.
+  ONE_SHOT_MAX_OUTPUT_BYTES = Int32::MAX - Inflater::RUN_BYTES - Inflater::SLACK - Inflater::WINDOW
+
   # Decodes the raw DEFLATE stream *input* in one call. The stream must
   # end with its final block and nothing may follow it.
   def self.decode(input : Bytes, *, limits : DecodeLimits, timeout : Time::Span?) : Bytes

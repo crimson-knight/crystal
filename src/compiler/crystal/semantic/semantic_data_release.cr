@@ -453,8 +453,13 @@ module Crystal
     # handling `SIGCHLD` from a macro run) pointing into any `Type`, `Def`, or
     # `Program` would otherwise keep the entire front-end graph alive. Clearing
     # top-level tables and per-type edges turns any conservative false hit into
-    # an isolated object so the collector can reclaim and unmap the front-end
-    # heap deterministically before LLVM optimizes and emits object files.
+    # a few isolated objects, so the collector reclaims and unmaps the rest of
+    # the front-end heap before LLVM optimizes and emits object files.
+    #
+    # The `Program` object itself often stays reachable after this: every type
+    # keeps `@program`, and top-level defs and calls keep it as owner and
+    # scope, so a false hit on any of them reaches it. What stays is this
+    # emptied object and the few objects on the path to it (issue #462).
     #
     # Must only be called when nothing will read this `Program` again.
     def release_after_codegen : Nil

@@ -51,6 +51,8 @@ module Crystal::Mica::Regex
         if lower_sets
           if node.is_a?(Ast::CharClass)
             node.lowered_set = ClassLowering.lower(node, dialect, limits, ledger, meter)
+          elsif node.is_a?(Ast::ExtendedClass)
+            node.lowered_set = ClassLowering.lower_extended(node, dialect, limits, ledger, meter)
           elsif node.is_a?(Ast::Literal)
             node.folded_set = ClassLowering.fold_literal(node, dialect, limits, ledger, meter)
           end
@@ -152,7 +154,7 @@ module Crystal::Mica::Regex
         else
           Utf8Sequences.encoded_length(node.code_point).to_i64
         end
-      when Ast::CharClass
+      when Ast::CharClass, Ast::ExtendedClass
         set = node.lowered_set || raise SyntaxError.new("internal error: class not lowered before the preflight",
           Core::Position.new(node.offset.to_i64))
         offset = node.offset
@@ -209,7 +211,7 @@ module Crystal::Mica::Regex
     private def self.node_nullable?(node : Ast::Node, list_of_nullable : OffHeapList(Bool), child_count : Int32) : Bool
       first_child = list_of_nullable.size - child_count
       case node
-      when Ast::Literal, Ast::CharClass, Ast::AnyCharacter, Ast::LineBreak
+      when Ast::Literal, Ast::CharClass, Ast::ExtendedClass, Ast::AnyCharacter, Ast::LineBreak
         false
       when Ast::Concatenation
         (first_child...list_of_nullable.size).all? { |index| list_of_nullable[index] }

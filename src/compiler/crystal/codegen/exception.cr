@@ -10,14 +10,14 @@ class Crystal::CodeGenVisitor
     # ```
     # begin
     #   body
-    # else
-    #   else_body
     # rescue ex : Ex1
     #   rescue_1_body
     # rescue ex : Ex2
     #   rescue_2_body
     # rescue ex
     #   rescue_3_body
+    # else
+    #   else_body
     # ensure
     #   ensure_body
     # end
@@ -52,7 +52,12 @@ class Crystal::CodeGenVisitor
     #   end
     # end
     #
-    # else_body
+    # begin
+    #   else_body
+    # rescue ex2
+    #   ensure_body
+    #   raise ex2
+    # end
     #
     # exit:
     # ensure_body
@@ -76,7 +81,6 @@ class Crystal::CodeGenVisitor
     node_rescues = node.rescues
     node_ensure = node.ensure
     node_else = node.else
-    rescue_ensure_block = nil
 
     Phi.open(self, node, @needs_value) do |phi|
       # If there's an ensure block, even if the body/else
@@ -87,7 +91,7 @@ class Crystal::CodeGenVisitor
       # Keep track of the stack of ensure blocks inside the current function
       # This is used in codegenning returns to run the ensure blocks before returning
       ensure_exception_handlers = (@ensure_exception_handlers ||= [] of Handler)
-      ensure_exception_handlers.push Handler.new(node, context)
+      ensure_exception_handlers.push Handler.new(node, context, @rescue_block)
 
       # Codegen the body of the exception handler
       # All exceptions raised in here will enter rescue_block. We tell the codegen to make this happen
@@ -97,11 +101,17 @@ class Crystal::CodeGenVisitor
       accept node.body
       @rescue_block = old_rescue_block
 
-      # Codegen the `else` block directly after the body of the rescue, except without
-      # the rescue block set.
+      # Only the body can enter this handler's rescues. Exceptions from
+      # `else` and `rescue` share the cleanup path to the outer handler.
+      if node_ensure && (node_else || node_rescues)
+        rescue_ensure_block = new_block "rescue_ensure"
+      end
+
       # If there's an else, we take the value from it. Otherwise, the value is taken from the body.
       if node_else
+        @rescue_block = rescue_ensure_block || old_rescue_block
         accept node_else
+        @rescue_block = old_rescue_block
         phi.add @last, node_else.type?
       else
         phi.add @last, node.body.type?
@@ -114,6 +124,7 @@ class Crystal::CodeGenVisitor
       position_at_end rescue_block
 
       old_catch_pad = @catch_pad
+      foreign_cleanup = nil
 
       if use_funclet_eh
         # Both MSVC and WASM use funclet-based EH (catchswitch/catchpad)
@@ -160,6 +171,12 @@ class Crystal::CodeGenVisitor
         unwind_ex_obj = extract_value lp, 0
         exception_type_id = extract_value lp, 1
 
+        # Crystal type IDs start at one. Selector zero carries only an
+        # unwind header, so branch before reading the Crystal payload.
+        foreign_cleanup, crystal_rescue = new_blocks "foreign_cleanup", "crystal_rescue"
+        cond equal?(exception_type_id, int32(0)), foreign_cleanup, crystal_rescue
+        position_at_end crystal_rescue
+
         get_exception_fun = main_fun(GET_EXCEPTION_NAME)
         get_exception_arg_type = get_exception_fun.type.params_types.first # Void* or LibUnwind::Exception*
         get_exception_arg = pointer_cast(unwind_ex_obj, get_exception_arg_type)
@@ -170,16 +187,6 @@ class Crystal::CodeGenVisitor
       end
 
       if node_rescues
-        old_rescue_block = @rescue_block
-
-        # Exceptions raised in a `rescue` block must be caught so that the `ensure` block can be ran.
-        # Here we set up the rescue block for that purpose.
-        if node_ensure
-          rescue_ensure_block = new_block "rescue_ensure"
-        else
-          rescue_ensure_block = @rescue_block
-        end
-
         node_rescues.each do |a_rescue|
           # For every rescue block, we generate a type ID check which branches to
           # `this_rescue_block` if the exception type is covered by the type restriction, or
@@ -213,7 +220,7 @@ class Crystal::CodeGenVisitor
           @catch_pad = old_catch_pad
 
           # We are generating code for rescues, so set up the rescue block.
-          @rescue_block = rescue_ensure_block
+          @rescue_block = rescue_ensure_block || old_rescue_block
 
           with_cloned_context do
             if a_rescue_name = a_rescue.name
@@ -240,6 +247,10 @@ class Crystal::CodeGenVisitor
 
       # Codegen the ensure block. We are currently inside the last `next_rescue_block`,
       # and none of the `rescue` blocks have matched.
+      if foreign_cleanup
+        br foreign_cleanup
+        position_at_end foreign_cleanup
+      end
 
       # We are generating the ensure block, so returns should no longer go via the ensure block,
       # or it would execute twice (and segfault).
@@ -253,8 +264,7 @@ class Crystal::CodeGenVisitor
       # ensure finished, re-raise the current exception.
       codegen_re_raise(node, unwind_ex_obj)
 
-      # This is the block in which all exceptions raised in any `rescue` block end up.
-      # We want to run the ensure and re-raise.
+      # Exceptions from `else` or `rescue` run the ensure and propagate outward.
       if node_ensure && rescue_ensure_block
         position_at_end rescue_ensure_block
 
@@ -326,9 +336,14 @@ class Crystal::CodeGenVisitor
       target_ensure = exception_handler.node.ensure
       next unless target_ensure
 
+      # This handler has finished once its ensure starts, so an exception
+      # raised by the ensure goes to the handler around it.
+      old_rescue_block = @rescue_block
+      @rescue_block = exception_handler.outer_rescue_block
       with_context(exception_handler.context) do
         accept target_ensure
       end
+      @rescue_block = old_rescue_block
     end
   end
 

@@ -69,6 +69,9 @@ jobs:
         run: make -B deps
 
       - name: Test compiler_spec
+        # apt installs the tool with the version in its name.
+        env:
+          CRYSTAL_LLVM_DWARFDUMP: /usr/bin/llvm-dwarfdump-${{ matrix.llvm_version }}
         run: |
           # patch for ubuntu-22.04 whose PCRE2 doesn't support binary Unicode properties
           sed -i 's/\\p{Emoji_Presentation}//g' lib/markd/src/markd/rule.cr

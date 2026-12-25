@@ -57,9 +57,23 @@ module Crystal
       end
     end
 
-    def position_at_end(block)
+    # One builder emits every block of its module. Remember only nonempty
+    # blocks we left unfinished, so storage follows nesting depth instead
+    # of the total number of blocks in the module.
+    @suspended_blocks = Set(LLVM::BasicBlock).new
+
+    # Resumes emission only if the destination can accept instructions.
+    def position_at_end(block : LLVM::BasicBlock) : Bool
+      unless @end
+        previous = insert_block
+        @suspended_blocks.add(previous) unless previous.to_unsafe.null? || previous.instructions.empty?
+      end
+
       @builder.position_at_end block
-      @end = false
+      # The first type-table function restores an unset insertion point.
+      # An empty block is always open, including a new block allocated at
+      # the address of a deleted one.
+      @end = !block.to_unsafe.null? && !block.instructions.empty? && !@suspended_blocks.delete(block)
     end
 
     def insert_block
@@ -90,10 +104,17 @@ module Crystal
                      set_current_debug_location sext shl shuffle_vector si2fp srem store store_volatile sub switch
                      trunc udiv ui2fp urem va_arg xor zext) %}
       def {{name.id}}(*args, **kwargs)
-        return llvm_nil if @end
+        # Adding a handler updates the catchswitch we just emitted.
+        {% unless name == "add_handler" %}
+          return llvm_nil if @end
+        {% end %}
 
         @instruction_count += 1
-        @builder.{{name.id}}(*args, **kwargs)
+        result = @builder.{{name.id}}(*args, **kwargs)
+        {% if %w(build_catch_ret catch_switch cond invoke switch).includes?(name) %}
+          @end = true
+        {% end %}
+        result
       end
     {% end %}
   end

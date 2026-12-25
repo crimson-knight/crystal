@@ -358,22 +358,53 @@ describe "BigInt" do
     (-6.to_big_i % -2).should eq(0.to_big_i)
   end
 
-  # The GMP-backed `BigInt` has always computed `%` and `unsafe_floored_mod`
-  # with a negative primitive divisor as `-(self mod |divisor|)` (GMP is
-  # called with the magnitude, then the result is negated). Both builds keep
-  # it; a `BigInt` divisor and `divmod` give the floored modulo.
-  it "keeps the modulo by a negative primitive as -(self mod |divisor|)" do
-    (-5.to_big_i % -3).should eq(-1.to_big_i)
-    (5.to_big_i % -3).should eq(-2.to_big_i)
-    (-5.to_big_i % -3_i128).should eq(-1.to_big_i)
-    (-5.to_big_i % Int64::MIN).should eq(-(-5.to_big_i % (2.to_big_i ** 63)))
-    -5.to_big_i.unsafe_floored_mod(-3).should eq(-1.to_big_i)
-    5.to_big_i.unsafe_floored_mod(-3).should eq(-2.to_big_i)
+  describe "#unsafe_floored_mod" do
+    it "uses the divisor's sign for both signs of dividend" do
+      (-5.to_big_i % -3).should eq(-2)
+      (5.to_big_i % -3).should eq(-1)
+      -5.to_big_i.unsafe_floored_mod(-3).should eq(-2)
+      5.to_big_i.unsafe_floored_mod(-3).should eq(-1)
+      -5.to_big_i.divmod(-3).should eq({1.to_big_i, -2.to_big_i})
+      5.to_big_i.divmod(-3).should eq({-2.to_big_i, -1.to_big_i})
+    end
 
-    (-5.to_big_i % -3.to_big_i).should eq(-2.to_big_i)
-    (5.to_big_i % -3.to_big_i).should eq(-1.to_big_i)
-    -5.to_big_i.divmod(-3).should eq({1.to_big_i, -2.to_big_i})
-    5.to_big_i.divmod(-3).should eq({-2.to_big_i, -1.to_big_i})
+    it "gives #modulo the same result as %" do
+      -5.to_big_i.modulo(-3).should eq(-2)
+      5.to_big_i.modulo(-3).should eq(-1)
+    end
+
+    context "at the boundary" do
+      it "agrees with BigInt divisors at each signed width and at exact multiples" do
+        {Int8::MIN, Int16::MIN, Int32::MIN, Int64::MIN, Int128::MIN,
+         -3_i8, -3_i16, -3, -3_i64, -3_i128, -7, -1}.each do |divisor|
+          {-5.to_big_i, 5.to_big_i, divisor.to_big_i * 2, BigInt.zero}.each do |dividend|
+            expected = dividend % divisor.to_big_i
+            (dividend % divisor).should eq(expected)
+            dividend.unsafe_floored_mod(divisor).should eq(expected)
+          end
+        end
+      end
+
+      it "reconstructs the dividend from the floor quotient and remainder" do
+        random = Random.new(99_u64)
+        128_u8.times do
+          dividend = random.rand(Int128).to_big_i
+          divisor = random.rand(Int64::MIN..-1_i64)
+          remainder = dividend % divisor
+          remainder.should be > divisor
+          remainder.should be <= 0
+          dividend.unsafe_floored_mod(divisor).should eq(remainder)
+          ((dividend // divisor) * divisor + remainder).should eq(dividend)
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects zero before calling the unsafe operation" do
+        error = expect_raises(DivisionByZeroError) { 5.to_big_i % 0 }
+        error.message.should eq("Division by 0")
+      end
+    end
   end
 
   it "does remainder with negative numbers" do

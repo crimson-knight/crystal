@@ -531,7 +531,7 @@ module Crystal::Beryl::TLS
       end
     end
 
-    # Logs one warning (source `beryl.tls`) for a handshake whose key
+    # Logs one warning (source `Crystal::Beryl::TLS::Log`) for a handshake whose key
     # exchange is not post-quantum: X25519, secp256r1 or secp384r1 alone,
     # with no ML-KEM. A peer that offers nothing better still gets its
     # connection; the line tells the operator that its traffic, if

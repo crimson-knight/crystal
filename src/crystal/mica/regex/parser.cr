@@ -527,7 +527,8 @@ module Crystal::Mica::Regex
       when '\''.ord
         parse_named_group(start, '\''.ord)
       when '['.ord
-        unsupported("an extended character class (?[...])", start)
+        @pos += 1
+        parse_extended_class(start)
       else
         parse_option_group(start)
       end
@@ -914,3 +915,4 @@ end
 
 require "./parser/escapes"
 require "./parser/classes"
+require "./parser/extended_classes"

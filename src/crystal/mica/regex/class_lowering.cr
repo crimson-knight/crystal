@@ -279,6 +279,105 @@ module Crystal::Mica::Regex
       union(list_of_streams, context)
     end
 
+    # Lowers *extended_class* (`(?[...])`) for *dialect*: each operand is
+    # lowered as its own class (folded by its own options, as PCRE2 folds
+    # it), then the operators combine the sets in postfix order. Each
+    # operand, each intermediate set and the result is held to
+    # `max_class_ranges`, refused with `CompileLimitError` at the class's
+    # offset.
+    def self.lower_extended(extended_class : Ast::ExtendedClass, dialect : Dialect, limits : CompileLimits,
+                            ledger : AllocationLedger, meter : Core::WorkMeter) : CodePointSet
+      offset = extended_class.offset
+      ledger.charge_object(instance_sizeof(Context), "an extended class lowering", offset)
+      context = Mica::Regex.stack_object(Context, offset, limits, ledger, meter)
+      list_of_steps = extended_class.list_of_steps
+      context.charge_array(list_of_steps.size, sizeof(Pointer(Void)))
+      list_of_sets = Array(CodePointSet).new(list_of_steps.size)
+      list_of_steps.each do |step|
+        context.charge_work(1)
+        if step.is_a?(Ast::SetOperand)
+          list_of_sets << lower(step.char_class, dialect, limits, ledger, meter)
+          next
+        end
+        operation = step.set_operation
+        right = list_of_sets.pop? || raise_unbalanced(offset)
+        set = if operation.complement?
+                complement(right, context)
+              else
+                left = list_of_sets.pop? || raise_unbalanced(offset)
+                combine(left, right, operation, context)
+              end
+        context.check_final(set.range_count)
+        list_of_sets << set
+      end
+      result = list_of_sets.pop? || raise_unbalanced(offset)
+      raise_unbalanced(offset) unless list_of_sets.empty?
+      context.check_final(result.range_count)
+      result
+    end
+
+    private def self.raise_unbalanced(offset : Int32) : NoReturn
+      raise SyntaxError.new("internal error: unbalanced extended class steps", Core::Position.new(offset.to_i64))
+    end
+
+    # Returns the intersection, union, difference or symmetric difference
+    # (*operation*) of *left* and *right*, in one pass over both sets'
+    # bounds: membership changes at each range's first code point and just
+    # after its last, and the result's ranges start and end where the
+    # operation's answer changes.
+    private def self.combine(left : CodePointSet, right : CodePointSet, operation : Ast::SetOperation,
+                             context : Context) : CodePointSet
+      left_bounds = left.list_of_bounds
+      right_bounds = right.list_of_bounds
+      context.charge_work(left_bounds.size + right_bounds.size + 1)
+      context.charge_array(0, sizeof(Int32))
+      bounds = [] of Int32
+      left_index = 0
+      right_index = 0
+      inside_left = false
+      inside_right = false
+      inside = false
+      first = 0
+      while left_index < left_bounds.size || right_index < right_bounds.size
+        left_change = change_at(left_bounds, left_index)
+        right_change = change_at(right_bounds, right_index)
+        position = Math.min(left_change, right_change)
+        if left_change == position
+          inside_left = !inside_left
+          left_index += 1
+        end
+        if right_change == position
+          inside_right = !inside_right
+          right_index += 1
+        end
+        member = case operation
+                 when .intersection? then inside_left && inside_right
+                 when .union?        then inside_left || inside_right
+                 when .difference?   then inside_left && !inside_right
+                 else                     inside_left != inside_right
+                 end
+        next if member == inside
+        inside = member
+        if member
+          first = position
+        else
+          context.check_growth(bounds.size // 2 + 1)
+          context.charge_range
+          bounds << first << position - 1
+        end
+      end
+      context.charge_set
+      CodePointSet.from_bounds(bounds)
+    end
+
+    # Where membership in the set of *bounds* changes for the *index*-th
+    # time: a range's first code point (even *index*) or the one after its
+    # last (odd), or `Int32::MAX` past the end.
+    private def self.change_at(bounds : Slice(Int32), index : Int32) : Int32
+      return Int32::MAX if index >= bounds.size
+      index.even? ? bounds[index] : bounds[index] + 1
+    end
+
     # Returns `.` (*matches_newline* false: everything but LF) or `\N`.
     # The two sets are shared by the process (sets are never changed after
     # they are made), so every `.` is the same set and finds its automaton

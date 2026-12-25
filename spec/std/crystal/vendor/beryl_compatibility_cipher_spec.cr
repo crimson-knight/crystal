@@ -18,18 +18,22 @@ describe Crystal::Beryl::Crypto::Compatibility do
 
   describe Crystal::Beryl::Crypto::Compatibility::AESCTR do
     describe ".block_count_for" do
+      it "returns a UInt32 block count" do
+        typeof(Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(17)).should eq UInt32
+      end
+
       it "counts a partial last block" do
-        Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(17).should eq 2_u64
+        Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(17).should eq 2_u32
       end
 
       context "at the boundary: 0, Int32::MAX - 15, and Int32::MAX" do
         it "returns 0 for an empty input and widens before adding up to Int32::MAX" do
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(0).should eq 0_u64
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(0).should eq 0_u32
           # Largest input where (remaining + 15) still fits in Int32: 134_217_727 blocks.
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX - 15).should eq 134_217_727_u64
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX - 15).should eq 134_217_727_u32
           # One byte past that (and up to Int32::MAX) needs 134_217_728 blocks and must not overflow Int32.
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX - 14).should eq 134_217_728_u64
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX).should eq 134_217_728_u64
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX - 14).should eq 134_217_728_u32
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.block_count_for(Int32::MAX).should eq 134_217_728_u32
         end
       end
 
@@ -44,25 +48,29 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe ".step_for" do
+      it "returns a UInt32 block count and a UInt32 byte step" do
+        typeof(Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, 0_u64)).should eq Tuple(UInt32, UInt32)
+      end
+
       it "returns the exact byte count of a partial last block" do
-        Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, 0_u64).should eq({2_u64, 17_u32})
+        Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, 0_u64).should eq({2_u32, 17_u32})
       end
 
       context "at the boundary of the low 64-bit word" do
         it "leaves byte 17 for the next counter after UInt64::MAX" do
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, UInt64::MAX).should eq({1_u64, 16_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(17, UInt64::MAX).should eq({1_u32, 16_u32})
         end
       end
 
       context "at the boundary: Int32::MAX and 32-bit counter wrap" do
         it "computes non-wrapping block counts and byte steps without Int32 overflow" do
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(0, 0_u64).should eq({0_u64, 0_u32})
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(Int32::MAX, 0_u64).should eq({134_217_728_u64, 2_147_483_647_u32})
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(Int32::MAX, 0xffff_fffe_u64).should eq({2_u64, 32_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(0, 0_u64).should eq({0_u32, 0_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(Int32::MAX, 0_u64).should eq({134_217_728_u32, 2_147_483_647_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(Int32::MAX, 0xffff_fffe_u64).should eq({2_u32, 32_u32})
           # Largest input whose block count fits before the 32-bit wrap (2 blocks = 32 bytes).
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(32, 0xffff_fffe_u64).should eq({2_u64, 32_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(32, 0xffff_fffe_u64).should eq({2_u32, 32_u32})
           # One block past the 32-bit wrap boundary (3 blocks = 48 bytes) splits at 2 blocks.
-          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(48, 0xffff_fffe_u64).should eq({2_u64, 32_u32})
+          Crystal::Beryl::Crypto::Compatibility::AESCTR.step_for(48, 0xffff_fffe_u64).should eq({2_u32, 32_u32})
         end
       end
 
@@ -584,6 +592,10 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe "Encryption.output_bytesize_for" do
+      it "returns a UInt32" do
+        typeof(Crystal::Beryl::Crypto::Compatibility::AESCBC::Encryption.output_bytesize_for(0, 16)).should eq UInt32
+      end
+
       context "at the boundary of the input size" do
         it "accepts Int32::MAX input bytes with an empty pending buffer" do
           Crystal::Beryl::Crypto::Compatibility::AESCBC::Encryption.output_bytesize_for(0, Int32::MAX).should eq 2_147_483_632_u32
@@ -624,6 +636,10 @@ describe Crystal::Beryl::Crypto::Compatibility do
     end
 
     describe "Decryption.output_bytesize_for" do
+      it "returns a UInt32" do
+        typeof(Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(0, 16, :pkcs7)).should eq UInt32
+      end
+
       context "at the boundary of the input size" do
         it "accepts Int32::MAX input bytes with an empty pending buffer" do
           Crystal::Beryl::Crypto::Compatibility::AESCBC::Decryption.output_bytesize_for(0, Int32::MAX, :pkcs7).should eq 2_147_483_632_u32

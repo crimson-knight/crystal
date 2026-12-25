@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Remove libyaml
-        run: apk del yaml-dev
+        run: apk del yaml-static
       - name: Assert defaulting to Mica
         run: bin/crystal eval 'require "yaml"; abort unless YAML::MicaEngine::LIBYAML_VERSION == {0, 2, 5}'
       - name: Assert -Duse_mica selects the default

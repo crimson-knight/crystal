@@ -157,14 +157,21 @@ module Crystal::Beryl::Encoding
         @encoded.hash(hasher)
       end
 
-      # The dotted form, for messages and logs.
+      # The most arcs `#to_s` prints.
+      LARGEST_PRINTED_ARC_COUNT = 32_u8
+
+      # The dotted form, for messages and logs. After
+      # `LARGEST_PRINTED_ARC_COUNT` arcs it ends with "...".
       def to_s(io : IO) : Nil
         value = 0_u64
         is_first = true
+        printed_arc_count = 0_u8
         @encoded.each do |byte|
           value = (value << 7) | (byte & 0x7f)
           next unless byte & 0x80 == 0
 
+          return io << "..." if printed_arc_count >= LARGEST_PRINTED_ARC_COUNT
+          printed_arc_count += is_first ? 2_u8 : 1_u8
           if is_first
             first_arc = value < 80 ? value // 40 : 2_u64
             io << first_arc << '.' << (value - first_arc * 40)

@@ -5,7 +5,7 @@ class Thread
   # :nodoc:
   class ConditionVariable
     # The value of `Thread.fork_generation` when this variable was made.
-    @fork_generation : Int32
+    @fork_generation : UInt32
 
     def initialize
       @fork_generation = Thread.fork_generation

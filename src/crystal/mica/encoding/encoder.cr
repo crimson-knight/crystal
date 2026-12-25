@@ -34,7 +34,7 @@ module Crystal::Mica::Encoding
     # Raises `ConversionError` for a problem in `ErrorMode::Fatal`.
     def encode(input : Bytes, last : Bool = true) : Bytes
       # The bound plus room for the last step, so one call always suffices.
-      capacity = @codec.max_encoded_size(input.size, @error_mode) + MIN_OUTPUT_BYTES
+      capacity = @codec.max_encoded_size(input.size.to_u32, @error_mode) + MIN_OUTPUT_BYTES
       raise ArgumentError.new("Input too large to encode in one call") if capacity > Int32::MAX
       output = Bytes.new(capacity.to_i32)
       result = convert(input, output, last)

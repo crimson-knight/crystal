@@ -31,6 +31,7 @@ describe "`crystal build --straight-through`" do
         env: environment_in(directory)).should(be_success)
 
       Process.capture(executable).should eq("hello world\n")
+      File.exists?("#{executable}.bc").should be_false
       cache_entries_in(directory).should be_empty
       throwaway_directories_left_in(directory).should be_empty
     end
@@ -80,12 +81,83 @@ describe "`crystal build --straight-through`" do
     end
   end
 
-  it "refuses --emit llvm-bc, which copies the bitcode from the cache" do
-    with_tempfile("straight-through-emit") do |directory|
-      Process.capture_result(crystal, "build", "--straight-through", "--emit", "llvm-bc", "-o", File.join(directory, "hello"), fixture_path("hello-world.cr"),
-        env: environment_in(directory))
-        .should(be_failure(1))
-        .error.should(contain("--emit llvm-bc and --straight-through are mutually exclusive"))
+  describe "#emit" do
+    it "emits bitcode alone without a cache" do
+      with_tempfile("bitcode-only") do |directory|
+        executable = File.join(directory, "hello")
+        Process.capture_result(crystal, "build", "--no-cache", "--prelude=empty", "--emit", "llvm-bc",
+          "-o", executable, fixture_path("empty-hello-world.cr"), env: environment_in(directory)).should(be_success)
+        File.size("#{executable}.bc").should be > 0
+        File.exists?("#{executable}.ll").should be_false
+      end
+    end
+
+    context "at the boundary" do
+      {"--no-cache", "--straight-through"}.each do |mode|
+        it "emits the cached build's unoptimized bitcode with #{mode}" do
+          with_tempfile("emit-bitcode") do |directory|
+            fixture = fixture_path("empty-hello-world.cr")
+            cached = File.join(directory, "cached")
+            uncached = File.join(directory, "uncached")
+            environment = environment_in(directory, CRYSTAL_NO_CACHE: "0", CRYSTAL_STRAIGHT_THROUGH: "0")
+            Process.capture_result(crystal, "build", "--prelude=empty", "--release", "--no-debug",
+              "--emit", "llvm-bc", "-o", cached, fixture, env: environment).should(be_success)
+            bitcode = File.read("#{cached}.bc")
+            bitcode.should_not be_empty
+
+            clean = File.join(directory, "clean")
+            Process.capture_result(crystal, "build", "--prelude=empty", "--release", "--no-debug", mode,
+              "--emit", "llvm-bc,llvm-ir", "-o", uncached, fixture, env: environment_in(clean)).should(be_success)
+            File.read("#{uncached}.bc").should eq(bitcode)
+            File.read("#{uncached}.ll").should contain("define")
+            Process.capture(uncached).should eq("hello world\n")
+            if mode == "--straight-through"
+              cache_entries_in(clean).should be_empty
+              throwaway_directories_left_in(clean).should be_empty
+            end
+          end
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      {[] of String, ["--no-cache"], ["--straight-through"], ["--cross-compile"]}.each do |options|
+        name = options.first? || "a cached build"
+        it "fails with the system's reason when a directory is at the bitcode path, with #{name}" do
+          with_tempfile("bitcode-directory") do |directory|
+            executable = File.join(directory, "hello")
+            Dir.mkdir_p("#{executable}.bc")
+            environment = environment_in(directory, CRYSTAL_NO_CACHE: "0", CRYSTAL_STRAIGHT_THROUGH: "0")
+            arguments = ["build"] + options + ["--prelude=empty", "--emit", "llvm-bc", "-o", executable, fixture_path("empty-hello-world.cr")]
+            error = Process.capture_result([crystal] + arguments, env: environment)
+              .should(be_failure(1))
+              .error
+            error.should contain("Could not write output file '#{executable}.bc': ")
+            error.should contain("#{executable}.bc': Is a directory") unless {{ flag?(:win32) }}
+            Dir.children("#{executable}.bc").should be_empty
+            throwaway_directories_left_in(directory).should be_empty
+          end
+        end
+      end
+
+      {% unless flag?(:win32) %}
+        {"--no-cache", "--straight-through"}.each do |mode|
+          it "fails with the system's reason when the bitcode cannot be written whole, with #{mode}" do
+            with_tempfile("bitcode-too-large") do |directory|
+              executable = File.join(directory, "hello")
+              # A file size limit of one block stands in for a full drive: with
+              # SIGXFSZ ignored, the write fails with EFBIG.
+              arguments = ["build", mode, "--prelude=empty", "--emit", "llvm-bc", "-o", executable, fixture_path("empty-hello-world.cr")]
+              result = Process.capture_result(["/bin/sh", "-c", %(trap "" XFSZ; ulimit -f 1; exec "$0" "$@"), crystal] + arguments,
+                env: environment_in(directory))
+              result.should be_failure(1)
+              result.error.should contain("Could not write output file '#{executable}.bc': ")
+              result.error.should contain("File too large")
+              throwaway_directories_left_in(directory).should be_empty
+            end
+          end
+        end
+      {% end %}
     end
   end
 

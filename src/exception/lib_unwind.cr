@@ -111,7 +111,11 @@ lib LibUnwind
     fun __gnu_unwind_frame(ucb : ControlBlock*, context : Context) : ReasonCode
   {% else %}
     struct Exception
-      exception_class : LibC::SizeT
+      {% if flag?(:wasm32) %}
+        exception_class : LibC::SizeT
+      {% else %}
+        exception_class : UInt64 # The native unwind header uses eight bytes even on 32-bit targets.
+      {% end %}
       exception_cleanup : LibC::SizeT
       {% if flag?(:win32) && flag?(:gnu) %}
         private_ : UInt64[6]
@@ -131,6 +135,7 @@ lib LibUnwind
       fun set_ip = _Unwind_SetIP(context : Context, ip : LibC::SizeT) : LibC::SizeT
       fun set_gr = _Unwind_SetGR(context : Context, index : Int32, value : LibC::SizeT)
       fun raise_exception = _Unwind_RaiseException(ex : Exception*) : ReasonCode
+      fun resume = _Unwind_Resume(ex : Exception*) : NoReturn
     {% else %}
       # On WASM, these bind to Crystal fun implementations defined below
       # that operate on __wasm_lpad_context instead of real unwind state.

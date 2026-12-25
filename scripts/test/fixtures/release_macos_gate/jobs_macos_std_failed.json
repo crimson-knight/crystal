@@ -1,0 +1,170 @@
+{
+  "total_count": 33,
+  "jobs": [
+    {
+      "name": "wasm32 SIMD specs (simd128 and scalar fallback)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Choose the macOS runner",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (build)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "LLVM 15 SIMD specs (lowering before LLVM 19)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Choose whether the macOS compiler slices run",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (build)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "no-upstream-merge",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "Linux x86_64 (release-0of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (compiler-0of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (std)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (compiler-1of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (compiler-3of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (compiler-1of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (compiler-3of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (release-1of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (release-1of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (std)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (incremental)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (incremental)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (release-0of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux x86_64 (compiler-2of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (compiler-0of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Linux aarch64 (compiler-2of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 (build)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 (incremental)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 compiler slices (compiler-1of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 (release-0of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 compiler slices (compiler-3of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 compiler slices (compiler-0of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 compiler slices (compiler-2of4)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "macOS arm64 (std)",
+      "status": "completed",
+      "conclusion": "failure"
+    },
+    {
+      "name": "macOS arm64 (release-1of2)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Compiler spec slices cover the suite",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  ]
+}

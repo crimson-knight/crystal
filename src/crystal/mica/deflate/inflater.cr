@@ -29,7 +29,7 @@ module Crystal::Mica::Deflate
   #   inflater's own buffer. A stream that ends there is returned as an
   #   exact-size copy; a longer one moves to a result buffer sized from the
   #   compression ratio it has shown so far (`grow_result`), never past
-  #   `max_output_bytes`.
+  #   `max_output_bytes` or `ONE_SHOT_MAX_OUTPUT_BYTES`.
   #
   # Every run of the decoding loop stops at `RUN_BYTES` (the fast loop may
   # pass it by one symbol) and the decoder then settles the work meter, the
@@ -164,6 +164,9 @@ module Crystal::Mica::Deflate
     @out_start : Int32 = 0
     @out_checked : Int32 = 0
     @result_start : Int32 = 0
+    # True while the one-shot result size, not `max_output_bytes`, bounds
+    # the current run (`prepare_output`).
+    @one_shot_cap_binds : Bool = false
     @lowest_reference : Int32 = 0
     # While a run writes straight into a reader's slice (`produce_into`):
     # the end of the history in the inflater's own buffer and how many
@@ -231,6 +234,7 @@ module Crystal::Mica::Deflate
       @meter.restart(@limits.work_budget(timeout))
       @window_limit = @limits.max_window_bytes
       @produced = 0_i64
+      @one_shot_cap_binds = false
       @in_pos = 0
       @in_base = 0_i64
       @bit_buffer = 0_u64
@@ -653,10 +657,19 @@ module Crystal::Mica::Deflate
       end
       # The run aims to stop RUN_BYTES from here (the fast loop may pass
       # that by one symbol); the room in the buffer and `max_output_bytes`
-      # are hard limits.
+      # are hard limits, and so is `ONE_SHOT_MAX_OUTPUT_BYTES` for a
+      # one-shot decode (which keeps `@out_pos + RUN_BYTES` inside Int32).
       @run_stop = @out_pos + RUN_BYTES
       space = @out_capacity - @out_pos
       allowed = @limits.max_output_bytes - @produced
+      @one_shot_cap_binds = false
+      if @one_shot
+        result_room = ONE_SHOT_MAX_OUTPUT_BYTES.to_i64 - (@out_pos - @result_start)
+        if result_room < allowed
+          allowed = result_room
+          @one_shot_cap_binds = true
+        end
+      end
       if allowed <= space
         {@out_pos + allowed.to_i32, true}
       else
@@ -691,7 +704,8 @@ module Crystal::Mica::Deflate
       wanted = capacity + capacity // 4 if wanted < capacity + capacity // 4
       wanted = capacity * 8 if wanted > capacity * 8
       wanted = ceiling if wanted > ceiling
-      wanted = Int32::MAX.to_i64 - SLACK if wanted > Int32::MAX - SLACK
+      result_ceiling = ONE_SHOT_MAX_OUTPUT_BYTES.to_i64 + @result_start
+      wanted = result_ceiling if wanted > result_ceiling
       return if wanted <= @out_capacity
       grown = GC.malloc_atomic((wanted + SLACK).to_u64).as(UInt8*)
       grown.copy_from(@out, @out_pos)
@@ -738,9 +752,17 @@ module Crystal::Mica::Deflate
         @meter.add_units(delta)
         @meter.enforce("while decoding") { position } if @meter.charge(delta)
       end
-      if @produced > DecodeLimits::RATIO_GRACE_BYTES && @produced > @limits.max_ratio &* Math.max(consumed, 1_i64)
+      if @produced > DecodeLimits::RATIO_GRACE_BYTES && ratio_exceeded?(consumed)
         limit_exceeded("max_ratio", "Output grew past max_ratio (#{@limits.max_ratio}:1): #{@produced} bytes from #{consumed}")
       end
+    end
+
+    # Whether the output outgrows `max_ratio` times the *consumed* input.
+    # A product past Int64::MAX is past any output, so the check stays
+    # clear of the wrapped product at the largest `max_ratio`.
+    private def ratio_exceeded?(consumed : Int64) : Bool
+      consumed = 1_i64 if consumed < 1
+      consumed <= Int64::MAX // @limits.max_ratio && @produced > @limits.max_ratio * consumed
     end
 
     private def charge_work(count : Int32) : Nil
@@ -1191,6 +1213,10 @@ module Crystal::Mica::Deflate
     end
 
     private def output_limit_reached : NoReturn
+      if @one_shot_cap_binds
+        limit_exceeded("one_shot_output_bytes",
+          "One-shot output would pass #{ONE_SHOT_MAX_OUTPUT_BYTES} bytes, the most one decode returns; use a streaming reader")
+      end
       limit_exceeded("max_output_bytes", "Output would pass max_output_bytes (#{@limits.max_output_bytes})")
     end
 

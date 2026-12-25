@@ -162,8 +162,9 @@ class LLVM::Module
 
   # Plans the split of this unoptimized module into *parts* modules that can
   # each be optimized and compiled on a thread of their own, and returns the
-  # plan, which holds this module's bitcode: `PartitionPlan#part_bitcode`
-  # then reads each part from it, on any thread, all at the same time.
+  # plan, which holds this module's bitcode: `PartitionPlan#load_part` or
+  # `PartitionPlan#part_bitcode` then reads each part from it, on any
+  # thread, all at the same time.
   #
   # A function stays in the part of its callers when they are all in one
   # part (as long as that cluster of functions stays within *cluster_share*
@@ -187,8 +188,11 @@ class LLVM::Module
   #
   # This module is changed by the promotion and the plan does not refer to
   # it: the caller may dispose of it at once. Returns `nil`, leaving the
-  # module unchanged, when *parts* is less than 2 or `#can_be_split?` is
-  # false.
+  # module unchanged, when *parts* is less than 2, `#can_be_split?` is
+  # false, there are no function definitions, or a module containing
+  # aliases or ifuncs fails LLVM verification.
+  # Part zero keeps each ifunc with its resolver definition. A declaration
+  # or an `available_externally` body cannot serve as that definition.
   def plan_partitions(parts : Int32, *, cluster_share : Float64, import_instruction_limit : Int32,
                       import_depth : Int32, local_import_instruction_limit : Int32,
                       wider_import_instruction_limit : Int32, import_limit_decay : Float64) : PartitionPlan?

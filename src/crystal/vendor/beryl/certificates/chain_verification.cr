@@ -3,6 +3,7 @@ require "./certificate_revocation_list"
 require "./trust_store"
 require "./service_identity"
 require "./name_constraint_check"
+require "./work_budget"
 require "./public_suffix_list"
 
 module Crystal::Beryl::Certificates
@@ -83,7 +84,14 @@ module Crystal::Beryl::Certificates
       getter largest_path_depth : Int32
       # Signatures checked while building paths, the bound on candidates tried.
       getter largest_signature_check_count : Int32
-      # Elapsed time for one verification.
+      # Work for one verification, in units of about one nanosecond of a
+      # release build on an Apple M4. It counts search steps, signature
+      # checks by key type and size, and name comparisons by length, so the
+      # outcome does not depend on how busy the machine is.
+      getter largest_work_unit_count : UInt64
+      # Elapsed time for one verification; `Time::Span::MAX`, the default,
+      # is no limit. A limit here also counts the time the process waits for
+      # a processor.
       getter largest_elapsed_time : Time::Span
       # Certificates presented: the leaf and the intermediates.
       getter largest_presented_certificate_count : Int32
@@ -96,7 +104,8 @@ module Crystal::Beryl::Certificates
         *,
         @largest_path_depth : Int32 = 8,
         @largest_signature_check_count : Int32 = 100,
-        @largest_elapsed_time : Time::Span = 50.milliseconds,
+        @largest_work_unit_count : UInt64 = 50_000_000_u64,
+        @largest_elapsed_time : Time::Span = Time::Span::MAX,
         @largest_presented_certificate_count : Int32 = 64,
         @largest_presented_bytesize : Int32 = 65_536,
         @largest_name_constraint_comparison_count : Int64 = 250_000_i64,
@@ -146,10 +155,15 @@ module Crystal::Beryl::Certificates
           "#{presented_count} certificates of #{presented_bytesize} bytes were presented; the limits are #{@limits.largest_presented_certificate_count} and #{@limits.largest_presented_bytesize}")
       end
 
+      # Counted from here on: the checks of the leaf come before any
+      # signature, so whoever answers a connection can reach them.
+      work_budget = WorkBudget.new(@limits.largest_work_unit_count)
+      work_budget.charge_presented_bytes(presented_bytesize.to_u32)
+
       if reason = ChainVerification.refused_signature_algorithm_violation(leaf)
         raise VerificationFailed.new(FailureReason::SignatureAlgorithmRefused, reason)
       end
-      if reason = ChainVerification.leaf_profile_violation(leaf, purpose, required_key_usage)
+      if reason = ChainVerification.leaf_profile_violation(leaf, purpose, required_key_usage, work_budget)
         raise VerificationFailed.new(FailureReason::LeafProfileViolation, "the leaf #{leaf.subject}: #{reason}")
       end
       unless leaf.valid_at?(time)
@@ -162,7 +176,7 @@ module Crystal::Beryl::Certificates
         raise VerificationFailed.new(FailureReason::NameMismatch, "no subject alternative name of the leaf matches #{identity}")
       end
 
-      search = PathSearch.new(self, list_of_intermediates, purpose, time, list_of_revocation_lists, largest_intermediate_count)
+      search = PathSearch.new(self, work_budget, list_of_intermediates, purpose, time, list_of_revocation_lists, largest_intermediate_count)
       path = search.find([leaf])
       return path if path
 
@@ -174,7 +188,7 @@ module Crystal::Beryl::Certificates
       end
       raise VerificationFailed.new(FailureReason::NoTrustedPath,
         "no path from #{leaf.subject} to a trust anchor passed every check#{search.last_failure.try { |failure| ": #{failure}" }}")
-    rescue exhausted : NameConstraintCheck::BudgetExhausted | BudgetSpent
+    rescue exhausted : NameConstraintCheck::BudgetExhausted | WorkBudget::Spent | BudgetSpent
       raise VerificationFailed.new(FailureReason::BudgetExceeded, "path building stopped at its budget: #{exhausted.message || "name constraint comparisons"}")
     end
 
@@ -308,7 +322,8 @@ module Crystal::Beryl::Certificates
     end
 
     # :nodoc:
-    def self.leaf_profile_violation(certificate : Certificate, purpose : Purpose, required_key_usage : KeyUsage) : String?
+    def self.leaf_profile_violation(certificate : Certificate, purpose : Purpose, required_key_usage : KeyUsage,
+                                    work_budget : WorkBudget = WorkBudget.new(UInt64::MAX)) : String?
       if reason = common_profile_violation(certificate)
         return reason
       end
@@ -333,7 +348,7 @@ module Crystal::Beryl::Certificates
         elsif san.is_critical
           return "a critical subject alternative name under a non-empty subject"
         end
-        if reason = common_name_violation(certificate)
+        if reason = common_name_violation(certificate, work_budget)
           return reason
         end
       end
@@ -349,23 +364,32 @@ module Crystal::Beryl::Certificates
     # that holds an A-label (`xn--`), or that equals a dNSName entry apart
     # from letter case, must be a character-for-character copy of a dNSName
     # entry.
-    private def self.common_name_violation(certificate : Certificate) : String?
-      list_of_dns_names = certificate.list_of_dns_names
+    private def self.common_name_violation(certificate : Certificate, work_budget : WorkBudget) : String?
+      # Sets, so that many common names are checked against many dNSName
+      # entries in time that grows with the certificate, not with its square.
+      dns_names = Set(String).new
+      lowercase_dns_names = Set(String).new
+      certificate.list_of_dns_names.each do |dns_name|
+        work_budget.charge_name_lookup(dns_name.bytesize.to_u32)
+        dns_names << dns_name
+        lowercase_dns_names << dns_name.downcase
+      end
       certificate.subject.list_of_common_names.each do |common_name_bytes|
+        work_budget.charge_name_lookup(common_name_bytes.size.to_u32)
         common_name = String.new(common_name_bytes)
-        next if list_of_dns_names.includes?(common_name)
+        next if dns_names.includes?(common_name)
 
         if looks_like_ip_address?(common_name)
           address = ServiceIdentity.parse_ip_address(common_name)
           unless address && ServiceIdentity.format_ip_address(address) == common_name
-            return "the common name #{common_name.inspect} is an IP address not in canonical form"
+            return "the common name #{PeerText.quoted(common_name_bytes)} is an IP address not in canonical form"
           end
         elsif !common_name.ascii_only?
-          return "the common name #{common_name.inspect} is not ASCII"
+          return "the common name #{PeerText.quoted(common_name_bytes)} is not ASCII"
         elsif common_name.split('.').any?(&.downcase.starts_with?("xn--"))
-          return "the common name #{common_name.inspect} holds an A-label that is not a copy of a dNSName entry"
-        elsif list_of_dns_names.any?(&.compare(common_name, case_insensitive: true).zero?)
-          return "the common name #{common_name.inspect} differs from its dNSName entry in letter case"
+          return "the common name #{PeerText.quoted(common_name_bytes)} holds an A-label that is not a copy of a dNSName entry"
+        elsif lowercase_dns_names.includes?(common_name.downcase)
+          return "the common name #{PeerText.quoted(common_name_bytes)} differs from its dNSName entry in letter case"
         end
       end
       nil
@@ -400,27 +424,43 @@ module Crystal::Beryl::Certificates
     # The depth-first search for one verification, with its budget and
     # caches.
     private class PathSearch
-      getter last_failure : String? = nil
       getter? revocation_failure = false
       # Set when an intermediate was passed over for a SHA-1 or MD5
       # signature; a search that finds no path reports it.
-      getter refused_signature_failure : String? = nil
+      @certificate_with_refused_signature : Certificate? = nil
+      # Writes why the last path or candidate was refused. A search refuses
+      # many and reports one, so only that one is put into words.
+      @last_failure : Proc(String)? = nil
 
       @signature_check_count = 0
       @started_at : Time::Instant
       @verdict_by_signature = Hash({Certificate, Bytes}, Bool).new
       @issuer_violation : Hash(Certificate, String?) = Hash(Certificate, String?).new
+      # Why a CRL cannot be used, by the CRL and what decides it: the
+      # issuer's key and whether that issuer may sign CRLs.
+      @unusable_reason_by_issuer : Hash({UInt64, Bytes, Bool?}, String?) = Hash({UInt64, Bytes, Bool?}, String?).new
+      @revoked_by_serial_number : Hash({UInt64, Bytes}, Bool) = Hash({UInt64, Bytes}, Bool).new
+      @checked_revocation_lists : Set(UInt64) = Set(UInt64).new
       @name_constraint_check : NameConstraintCheck
       @intermediates_by_subject : Hash(Bytes, Array(Certificate))
 
-      def initialize(@verification : ChainVerification, list_of_intermediates : Array(Certificate), @purpose : Purpose,
+      def initialize(@verification : ChainVerification, @work_budget : WorkBudget, list_of_intermediates : Array(Certificate), @purpose : Purpose,
                      @time : Time, @list_of_revocation_lists : Array(CertificateRevocationList), @largest_intermediate_count : Int32?)
         @started_at = @verification.instant_source.call
-        @name_constraint_check = NameConstraintCheck.new(@verification.limits.largest_name_constraint_comparison_count)
+        @name_constraint_check = NameConstraintCheck.new(@verification.limits.largest_name_constraint_comparison_count, @work_budget)
         @intermediates_by_subject = Hash(Bytes, Array(Certificate)).new
         list_of_intermediates.uniq.each do |intermediate|
           (@intermediates_by_subject[intermediate.subject.encoded] ||= [] of Certificate) << intermediate
         end
+      end
+
+      # Why the last path or candidate was refused.
+      def last_failure : String?
+        @last_failure.try(&.call)
+      end
+
+      def refused_signature_failure : String?
+        @certificate_with_refused_signature.try { |certificate| ChainVerification.refused_signature_algorithm_violation(certificate) }
       end
 
       # Extends *path* (leaf first) to an anchor; returns the full path or
@@ -428,34 +468,32 @@ module Crystal::Beryl::Certificates
       def find(path : Array(Certificate)) : Array(Certificate)?
         check_time
         current = path.last
+        @work_budget.charge_search_step(current.issuer.encoded.size.to_u32)
         ordered(@verification.trust_store.list_of_anchors_named(current.issuer), current).each do |anchor|
+          charge_candidate(current, anchor)
           if reason = issuer_violation(anchor, is_anchor: true)
-            note("the anchor #{anchor.subject}: #{reason}")
+            note { "the anchor #{anchor.subject}: #{reason}" }
             next
           end
           next unless signature_verifies?(current, anchor)
 
           full_path = path + [anchor]
-          if reason = path_violation(full_path)
-            note(reason)
-            next
-          end
-          return full_path
+          return full_path if allowed?(full_path)
         end
 
         return nil if path.size - 1 >= @verification.limits.largest_path_depth
 
         ordered(@intermediates_by_subject[current.issuer.encoded]? || [] of Certificate, current).each do |intermediate|
+          charge_candidate(current, intermediate)
           if path.any? { |seen| seen == intermediate || (seen.subject == intermediate.subject && seen.subject_public_key_info.encoded == intermediate.subject_public_key_info.encoded) }
             next
           end
           if reason = issuer_violation(intermediate, is_anchor: false)
-            note("the intermediate #{intermediate.subject}: #{reason}")
+            note { "the intermediate #{intermediate.subject}: #{reason}" }
             next
           end
-          if reason = ChainVerification.refused_signature_algorithm_violation(intermediate)
-            note(reason)
-            @refused_signature_failure = reason
+          if intermediate.signature_algorithm.refused_hash_function_name
+            @certificate_with_refused_signature = intermediate
             next
           end
           next unless signature_verifies?(current, intermediate)
@@ -467,8 +505,14 @@ module Crystal::Beryl::Certificates
         nil
       end
 
-      private def note(failure : String) : Nil
+      private def note(&failure : -> String) : Nil
         @last_failure = failure
+      end
+
+      # Looking at a candidate hashes the child and the candidate, for the
+      # results kept from earlier paths, and compares both.
+      private def charge_candidate(child : Certificate, candidate : Certificate) : Nil
+        @work_budget.charge_search_step(2_u32 * (child.encoded.size + candidate.encoded.size))
       end
 
       private def check_time : Nil
@@ -507,26 +551,52 @@ module Crystal::Beryl::Certificates
             raise BudgetSpent.new("#{@signature_check_count - 1} signatures checked")
           end
           check_time
+          @work_budget.charge_signature_check(key, child.to_be_signed.size.to_u32)
           verdict = child.signed_by?(key)
-          note("the signature of #{child.subject} does not verify under the key of #{issuer.subject}") unless verdict
+          note { "the signature of #{child.subject} does not verify under the key of #{issuer.subject}" } unless verdict
           @verdict_by_signature[{child, issuer.subject_public_key_info.encoded}] = verdict
         end
       end
 
+      # The caller hands in the CRLs, so the first check of each one is not
+      # charged, whatever its size. A check of the same CRL under another key
+      # is the chain's doing and is charged.
+      private def unusable_reason(revocation_list : CertificateRevocationList, issuer : Certificate) : String?
+        public_key_info = issuer.subject_public_key_info
+        @unusable_reason_by_issuer.fetch({revocation_list.object_id, public_key_info.encoded, issuer.key_usage.try(&.crl_sign?)}) do |check|
+          unless @checked_revocation_lists.add?(revocation_list.object_id)
+            if key = public_key_info.verification_key
+              @work_budget.charge_signature_check(key, revocation_list.to_be_signed.size.to_u32)
+            end
+            @work_budget.charge(revocation_list.list_of_entries.size.to_u64 * WorkBudget::REVOCATION_ENTRY_COST)
+          end
+          @unusable_reason_by_issuer[check] = revocation_list.unusable_reason(issuer, @time)
+        end
+      end
+
+      private def revoked?(revocation_list : CertificateRevocationList, certificate : Certificate) : Bool
+        @revoked_by_serial_number.fetch({revocation_list.object_id, certificate.serial_number}) do |check|
+          @work_budget.charge(revocation_list.list_of_entries.size.to_u64 * WorkBudget::REVOCATION_LOOKUP_COST)
+          @revoked_by_serial_number[check] = revocation_list.revokes?(certificate.serial_number)
+        end
+      end
+
       # Checks that need the whole path: path length constraints, the
-      # caller's intermediate bound, name constraints and revocation.
-      private def path_violation(path : Array(Certificate)) : String?
+      # caller's intermediate bound, name constraints and revocation. Notes
+      # why when the path is not allowed.
+      private def allowed?(path : Array(Certificate)) : Bool
+        @work_budget.charge_search_step(path.sum(&.encoded.size).to_u32)
         (1...path.size).each do |issuer_index|
           issuer = path[issuer_index]
           if limit = issuer.basic_constraints.try(&.path_length_constraint)
             below = (1...issuer_index).count { |index| !path[index].self_issued? }
-            return "#{issuer.subject} allows #{limit} intermediates below it, the path has #{below}" if below > limit
+            return refuse { "#{issuer.subject} allows #{limit} intermediates below it, the path has #{below}" } if below > limit
           end
         end
 
         if largest = @largest_intermediate_count
           intermediate_count = (1...path.size - 1).count { |index| !path[index].self_issued? }
-          return "the path has #{intermediate_count} intermediates; at most #{largest} were allowed" if intermediate_count > largest
+          return refuse { "the path has #{intermediate_count} intermediates; at most #{largest} were allowed" } if intermediate_count > largest
         end
 
         (1...path.size).each do |issuer_index|
@@ -537,7 +607,7 @@ module Crystal::Beryl::Certificates
             subject = path[index]
             next if index > 0 && subject.self_issued?
             if reason = @name_constraint_check.violation(constraints, subject)
-              return "#{subject.subject}: #{reason} of #{path[issuer_index].subject}"
+              return refuse { "#{subject.subject}: #{reason} of #{path[issuer_index].subject}" }
             end
           end
         end
@@ -547,20 +617,27 @@ module Crystal::Beryl::Certificates
             certificate = path[index]
             issuer = path[index + 1]
             @list_of_revocation_lists.each do |revocation_list|
+              @work_budget.charge(WorkBudget::REVOCATION_LIST_STEP_COST)
               next unless revocation_list.issuer == certificate.issuer
 
-              if reason = revocation_list.unusable_reason(issuer, @time)
+              @work_budget.charge_search_step(issuer.subject_public_key_info.encoded.size.to_u32)
+              if reason = unusable_reason(revocation_list, issuer)
                 @revocation_failure = true
-                return "a CRL from #{certificate.issuer} cannot be used: #{reason}"
+                return refuse { "a CRL from #{certificate.issuer} cannot be used: #{reason}" }
               end
-              if revocation_list.revokes?(certificate.serial_number)
+              if revoked?(revocation_list, certificate)
                 @revocation_failure = true
-                return "#{certificate.subject} is revoked by a CRL from #{certificate.issuer}"
+                return refuse { "#{certificate.subject} is revoked by a CRL from #{certificate.issuer}" }
               end
             end
           end
         end
-        nil
+        true
+      end
+
+      private def refuse(&failure : -> String) : Bool
+        @last_failure = failure
+        false
       end
     end
   end

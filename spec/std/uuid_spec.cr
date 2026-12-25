@@ -106,7 +106,53 @@ describe "UUID" do
     end
   end
 
-  describe "parsing strings" do
+  describe ".parse?" do
+    context "at the boundary" do
+      it "accepts each supported length" do
+        uuid = UUID.new("550e8400-e29b-41d4-a716-446655440000")
+        {uuid.hexstring, uuid.to_s, uuid.urn}.each do |text|
+          UUID.parse?(text).should eq(uuid)
+          UUID.new(text).should eq(uuid)
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects empty and adjacent lengths" do
+        {0_u8, 31_u8, 33_u8, 35_u8, 37_u8, 44_u8, 46_u8}.each do |size|
+          text = "0" * size
+          UUID.parse?(text).should be_nil
+          error = expect_raises(ArgumentError) { UUID.new(text) }
+          error.message.should eq("Invalid string length #{size} for UUID, expected 32 (hexstring), 36 (hyphenated) or 45 (urn)")
+        end
+      end
+
+      {"550e8400-e29b-41d4-a716-446655440000", "urn:uuid:550e8400-e29b-41d4-a716-446655440000"}.each do |text|
+        {8_u8, 13_u8, 18_u8, 23_u8}.each do |offset|
+          index = text.starts_with?("urn:uuid:") ? offset + 9_u8 : offset
+          malformed = text.sub(index, '_')
+
+          it "returns nil for a misplaced separator in #{malformed}" do
+            UUID.parse?(malformed).should be_nil
+            UUID.parse?(text).should eq(UUID.new("550e8400-e29b-41d4-a716-446655440000"))
+          end
+
+          it "reports the separator position in #{malformed}" do
+            error = expect_raises(ArgumentError) { UUID.new(malformed) }
+            error.message.should eq("Invalid UUID string format, expected hyphen at char #{index}")
+            UUID.new(text).should eq(UUID.new("550e8400-e29b-41d4-a716-446655440000"))
+          end
+        end
+      end
+
+      it "checks the URN prefix before the separators" do
+        text = "xrn:uuid:550e8400_e29b-41d4-a716-446655440000"
+        UUID.parse?(text).should be_nil
+        error = expect_raises(ArgumentError) { UUID.new(text) }
+        error.message.should eq("Invalid URN UUID format, expected string starting with \"urn:uuid:\"")
+      end
+    end
+
     it "returns a properly parsed UUID" do
       UUID.parse?("c20335c3-7f46-4126-aae9-f665434ad12b").to_s.should eq("c20335c3-7f46-4126-aae9-f665434ad12b")
     end

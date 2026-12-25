@@ -251,16 +251,7 @@ struct BigInt < Int
   end
 
   def unsafe_floored_mod(other : Int) : BigInt
-    # A negative primitive divisor whose magnitude fits in 64 bits gives
-    # `-(self mod |other|)`, as the GMP-backed `BigInt` always has (it calls
-    # `mpz_fdiv_r_ui` with the magnitude, then negates). This differs from
-    # the floored modulo when the remainder is not zero, for example
-    # `BigInt.new(-5) % -3 == -1`. Kept so both builds agree.
-    if other.is_a?(Int::Primitive) && other < 0 && other.abs_unsigned <= UInt64::MAX
-      BigInt.new(-(@value % other.abs_unsigned))
-    else
-      BigInt.new(@value % operand(other))
-    end
+    BigInt.new(@value % operand(other))
   end
 
   def unsafe_truncated_mod(other : BigInt) : BigInt

@@ -1,7 +1,7 @@
 <a href="#install">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="doc/brand/hero-dark.svg">
-  <img src="doc/brand/hero-light.svg" width="100%" alt="crystal-alpha: Crystal that rebuilds only what changed. A faceted gold gem assembles facet by facet beside three labels: incremental builds, wasm32, pure-Crystal TLS. Install with brew install crimson-knight/agent-crystal/agent-crystal.">
+  <img src="doc/brand/hero-light.svg" width="100%" alt="crystal-alpha: Crystal for agents. Against Crystal 1.22.3 on one Amber web app: 70% faster repeat release builds, 39% faster clean release builds, 60% less memory in a clean debug build. Targets iOS, watchOS, Android, WebAssembly, macOS and Linux.">
 </picture>
 </a>
 
@@ -32,6 +32,30 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
   <source media="(prefers-color-scheme: dark)" srcset="doc/brand/crystal-terminal-dark.svg">
   <img src="doc/brand/crystal-terminal-light.svg" width="100%" alt="A terminal: crystal-alpha run hello.cr prints hello from crystal-alpha, then crystal-alpha help lists the commands init, build, clear_cache, docs, env, eval, play, run, spec, tool, watch and version.">
 </picture>
+
+## The numbers
+
+One Amber web app, built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs. "70% faster" means the build takes 70% less time. In the picture, "release rebuilds" are release builds repeated with no change, and the memory figure is a clean debug build.
+
+| Build | Crystal 1.22.3 | crystal-alpha | Result |
+|---|---|---|---|
+| Release, no change | 23.8 s | 7.2 s | **70% faster** |
+| Release, small edit | 24.0 s | 13.8 s | 43% faster |
+| Release, clean | 29.9 s | 18.1 s | **39% faster** |
+| Release, clean, memory | 1,812 MB | 1,407 MB | 22% less |
+| Debug, clean | 10.7 s | 7.9 s | 26% faster |
+| Debug, clean, memory | 2,218 MB | 881 MB | **60% less** |
+| Debug, no change | 4.4 s | 5.0 s | 14% slower |
+| Debug, small edit | 4.0 s | 5.1 s | 28% slower |
+
+<details>
+<summary>How it was measured</summary>
+
+Both compilers ran the same command, `build src/reference_app.cr -o out`, with `--release` for the release rows. A clean build starts with an empty `CRYSTAL_CACHE_DIR`. "No change" repeats that build with its cache. "Small edit" adds two lines to one controller first. Memory is the peak resident memory of the compiler and its child processes, sampled every 50 ms.
+
+</details>
+
+Small debug rebuilds are the next thing to make faster.
 
 ## What is in it
 

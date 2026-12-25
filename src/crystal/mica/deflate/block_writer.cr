@@ -42,19 +42,24 @@ module Crystal::Mica::Deflate
 
     # The length symbol (0 to 28, for 257 to 285) of each match length
     # minus 3.
-    LENGTH_SYMBOLS = begin
-      symbols = StaticArray(UInt8, 256).new(0_u8)
-      length = 0
-      28.times do |symbol|
-        (1 << LENGTH_EXTRA[symbol]).times do
-          symbols[length] = symbol.to_u8
-          length += 1
-        end
-      end
-      # Length 258 has its own symbol with no extra bits.
-      symbols[255] = 28_u8
-      symbols
-    end
+    LENGTH_SYMBOLS = Slice(UInt8).literal(
+      0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8, 8_u8, 9_u8, 9_u8, 10_u8, 10_u8, 11_u8, 11_u8,
+      12_u8, 12_u8, 12_u8, 12_u8, 13_u8, 13_u8, 13_u8, 13_u8, 14_u8, 14_u8, 14_u8, 14_u8, 15_u8, 15_u8, 15_u8, 15_u8,
+      16_u8, 16_u8, 16_u8, 16_u8, 16_u8, 16_u8, 16_u8, 16_u8, 17_u8, 17_u8, 17_u8, 17_u8, 17_u8, 17_u8, 17_u8, 17_u8,
+      18_u8, 18_u8, 18_u8, 18_u8, 18_u8, 18_u8, 18_u8, 18_u8, 19_u8, 19_u8, 19_u8, 19_u8, 19_u8, 19_u8, 19_u8, 19_u8,
+      20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8, 20_u8,
+      21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8, 21_u8,
+      22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8,
+      23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8,
+      24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8,
+      24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8,
+      25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8,
+      25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8,
+      26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8,
+      26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8,
+      27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8,
+      27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 28_u8
+    )
 
     # The first match length minus 3 of each length symbol.
     LENGTH_BASES = begin
@@ -65,21 +70,40 @@ module Crystal::Mica::Deflate
 
     # The distance symbol of each distance minus 1: entries 0 to 255
     # directly, larger values through entry `256 + (value >> 7)`.
-    DISTANCE_SYMBOLS = begin
-      symbols = StaticArray(UInt8, 512).new(0_u8)
-      30.times do |symbol|
-        first = HuffmanTable::DISTANCE_BASES[symbol].to_i32 - 1
-        last = first + (1 << DISTANCE_EXTRA[symbol]) - 1
-        (first..last).each do |value|
-          if value < 256
-            symbols[value] = symbol.to_u8
-          elsif value & 0x7F == 0
-            symbols[256 + (value >> 7)] = symbol.to_u8
-          end
-        end
-      end
-      symbols
-    end
+    DISTANCE_SYMBOLS = Slice(UInt8).literal(
+      0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 4_u8, 5_u8, 5_u8, 6_u8, 6_u8, 6_u8, 6_u8, 7_u8, 7_u8, 7_u8, 7_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8, 10_u8,
+      11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8, 11_u8,
+      12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8,
+      12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8, 12_u8,
+      13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8,
+      13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8, 13_u8,
+      14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8,
+      14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8,
+      14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8,
+      14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8, 14_u8,
+      15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8,
+      15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8,
+      15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8,
+      15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8, 15_u8,
+      0_u8, 0_u8, 16_u8, 17_u8, 18_u8, 18_u8, 19_u8, 19_u8, 20_u8, 20_u8, 20_u8, 20_u8, 21_u8, 21_u8, 21_u8, 21_u8,
+      22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 22_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8, 23_u8,
+      24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8, 24_u8,
+      25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8, 25_u8,
+      26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8,
+      26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8, 26_u8,
+      27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8,
+      27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8, 27_u8,
+      28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8,
+      28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8,
+      28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8,
+      28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8, 28_u8,
+      29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8,
+      29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8,
+      29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8,
+      29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8, 29_u8
+    )
 
     # The first distance minus 1 of each distance symbol.
     DISTANCE_BASES = begin
@@ -90,21 +114,39 @@ module Crystal::Mica::Deflate
 
     # Code lengths of the fixed literal/length code (RFC 1951, section
     # 3.2.6), with the two symbols that never occur.
-    FIXED_LITERAL_LENGTHS = begin
-      lengths = StaticArray(UInt8, 288).new(8_u8)
-      (144..255).each { |symbol| lengths[symbol] = 9_u8 }
-      (256..279).each { |symbol| lengths[symbol] = 7_u8 }
-      lengths
-    end
+    FIXED_LITERAL_LENGTHS = Slice(UInt8).literal(
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8, 9_u8,
+      7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8,
+      7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 7_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8, 8_u8
+    )
 
     # Code lengths of the fixed distance code.
-    FIXED_DISTANCE_LENGTHS = StaticArray(UInt8, 30).new(5_u8)
+    FIXED_DISTANCE_LENGTHS = Slice(UInt8).literal(
+      5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8,
+      5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8, 5_u8
+    )
 
     @@fixed_storage = uninitialized SymbolTables
 
-    # The symbol tables of the fixed codes, built once, in static storage.
-    # A `SymbolTables` constant (2,168 bytes) was copied into place one
-    # element at a time at startup, and into a local for every fixed block
+    # The symbol tables of the fixed codes, built once, in static storage,
+    # and read through a read-only `Slice` of one. A `SymbolTables` constant
+    # (2,172 bytes) was copied into place one element at a time at startup,
+    # and into a local for every fixed block
     # (scripts/check_static_array_constants.cr).
     FIXED_TABLES = begin
       literal_codes = StaticArray(UInt16, 288).new(0_u16)
@@ -113,7 +155,7 @@ module Crystal::Mica::Deflate
       HuffmanCodeBuilder.assign_canonical_codes(FIXED_DISTANCE_LENGTHS.to_unsafe, distance_codes.to_unsafe, 30)
       @@fixed_storage.fill(FIXED_LITERAL_LENGTHS.to_unsafe, literal_codes.to_unsafe, 288, FIXED_DISTANCE_LENGTHS.to_unsafe,
         distance_codes.to_unsafe, DISTANCE_CODES)
-      pointerof(@@fixed_storage)
+      Slice.new(pointerof(@@fixed_storage), 1, read_only: true)
     end
 
     # What the symbol loop reads for one block: for each literal byte and
@@ -283,7 +325,7 @@ module Crystal::Mica::Deflate
       elsif fixed_bytes == smallest_bytes
         reserve(@sink ? 1 : fixed_bytes + 1)
         put_bits((1_u32 << 1) | (is_final ? 1_u32 : 0_u32), 3)
-        write_symbols(symbols, symbol_count, FIXED_TABLES)
+        write_symbols(symbols, symbol_count, FIXED_TABLES.to_unsafe)
       else
         reserve(@sink ? MAX_DYNAMIC_HEADER_BYTES : dynamic_bytes + 1)
         put_bits((2_u32 << 1) | (is_final ? 1_u32 : 0_u32), 3)
@@ -346,9 +388,10 @@ module Crystal::Mica::Deflate
     end
 
     # The bytes written so far, for a writer without a sink. The slice
-    # shares the output buffer unless less than half of it is used.
+    # shares the output buffer unless less than half of it is used. The
+    # doubling is in Int64, so an output past 1 GiB does not overflow.
     def result : Bytes
-      return @buffer[0, @position] if @position * 2 >= @buffer.size
+      return @buffer[0, @position] if @position.to_i64 * 2 >= @buffer.size
       exact = Bytes.new(GC.malloc_atomic(@position).as(UInt8*), @position)
       exact.copy_from(@buffer.to_unsafe, @position)
       exact

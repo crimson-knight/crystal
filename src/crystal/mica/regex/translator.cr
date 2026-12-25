@@ -42,7 +42,7 @@ module Crystal::Mica::Regex
         return ascii_literal(code_point) if code_point < ASCII_LITERAL_COUNT
         ledger.charge_object(instance_sizeof(Hir::Literal), "a Hir literal", offset)
         Hir::Literal.new(code_point)
-      when Ast::CharClass
+      when Ast::CharClass, Ast::ExtendedClass
         set = node.lowered_set || raise SyntaxError.new("internal error: class not lowered before translation",
           Core::Position.new(offset.to_i64))
         ledger.charge_object(instance_sizeof(Hir::Class), "a Hir class", offset)

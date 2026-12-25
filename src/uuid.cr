@@ -124,10 +124,8 @@ struct UUID
 
     case value.size
     when 36 # Hyphenated
-      {8, 13, 18, 23}.each do |offset|
-        if value[offset] != '-'
-          raise ArgumentError.new "Invalid UUID string format, expected hyphen at char #{offset}"
-        end
+      if offset = missing_hyphen(value, 0_u8)
+        raise ArgumentError.new "Invalid UUID string format, expected hyphen at char #{offset}"
       end
       {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34}.each_with_index do |offset, i|
         bytes[i] = hex_pair_at value, offset
@@ -138,6 +136,9 @@ struct UUID
       end
     when 45 # URN
       raise ArgumentError.new "Invalid URN UUID format, expected string starting with \"urn:uuid:\"" unless value.starts_with? "urn:uuid:"
+      if offset = missing_hyphen(value, 9_u8)
+        raise ArgumentError.new "Invalid UUID string format, expected hyphen at char #{offset}"
+      end
       {9, 11, 13, 15, 18, 20, 23, 25, 28, 30, 33, 35, 37, 39, 41, 43}.each_with_index do |offset, i|
         bytes[i] = hex_pair_at value, offset
       end
@@ -156,9 +157,7 @@ struct UUID
 
     case value.size
     when 36 # Hyphenated
-      {8, 13, 18, 23}.each do |offset|
-        return if value[offset] != '-'
-      end
+      return if missing_hyphen(value, 0_u8)
       {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34}.each_with_index do |offset, i|
         if hex = hex_pair_at? value, offset
           bytes[i] = hex
@@ -176,6 +175,7 @@ struct UUID
       end
     when 45 # URN
       return unless value.starts_with? "urn:uuid:"
+      return if missing_hyphen(value, 9_u8)
       {9, 11, 13, 15, 18, 20, 23, 25, 28, 30, 33, 35, 37, 39, 41, 43}.each_with_index do |offset, i|
         if hex = hex_pair_at? value, offset
           bytes[i] = hex
@@ -188,6 +188,15 @@ struct UUID
     end
 
     new(bytes, variant, version)
+  end
+
+  # Reports the position in the original string, including any URN prefix.
+  private def self.missing_hyphen(value : String, prefix_size : UInt8) : UInt8?
+    {8_u8, 13_u8, 18_u8, 23_u8}.each do |offset|
+      index = prefix_size + offset
+      return index unless value[index] == '-'
+    end
+    nil
   end
 
   # Raises `ArgumentError` if string `value` at index `i` doesn't contain hex

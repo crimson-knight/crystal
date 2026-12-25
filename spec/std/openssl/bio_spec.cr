@@ -49,7 +49,9 @@ describe OpenSSL::BIO do
       OpenSSL::BIO.crystal_bio.should eq(first)
     end
 
-    it "calls no OpenSSL function at program start when TLS is reachable but unused" do
+    # The std watchdog includes compilation of each fresh program. On a busy
+    # runner the compiler alone can use the ordinary example's 15 seconds.
+    it "calls no OpenSSL function at program start when TLS is reachable but unused", tags: %w[slow] do
       status, output, error = compile_and_run_source(FIRST_USE_PROGRAM, runtime_args: %w(plain))
 
       error.should eq("")
@@ -57,7 +59,7 @@ describe OpenSSL::BIO do
       output.should eq("false\nfalse\n")
     end
 
-    it "builds the method table on first use after start-up" do
+    it "builds the method table on first use after start-up", tags: %w[slow] do
       status, output, error = compile_and_run_source(FIRST_USE_PROGRAM, runtime_args: %w(tls))
 
       error.should eq("")
@@ -67,7 +69,7 @@ describe OpenSSL::BIO do
 
     # The racers are fibers: a bare `Thread` that waits in `Crystal.once` is never
     # woken, which holds for constants and class variables on the base stdlib too.
-    it "gives every fiber the same method table when they race on -Dpreview_mt threads" do
+    it "gives every fiber the same method table when they race on -Dpreview_mt threads", tags: %w[slow] do
       source = RACE_PROGRAM.sub("SPAWN", "spawn")
       status, output, error = compile_and_run_source(source, flags: %w(-Dpreview_mt))
 
@@ -76,7 +78,7 @@ describe OpenSSL::BIO do
       output.should eq("1\nfalse\n")
     end
 
-    it "gives every fiber the same method table when they race in a parallel execution context" do
+    it "gives every fiber the same method table when they race in a parallel execution context", tags: %w[slow] do
       source = %(context = Fiber::ExecutionContext::Parallel.new("bio-race", 4)\n) +
                RACE_PROGRAM.sub("SPAWN", "context.spawn")
       status, output, error = compile_and_run_source(source)

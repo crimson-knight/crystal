@@ -40,7 +40,7 @@ module Crystal::Mica::Encoding
     # Raises `ConversionError` for a problem in `ErrorMode::Fatal`.
     def decode(input : Bytes, last : Bool = true) : String
       # The bound plus room for the last step, so one call always suffices.
-      capacity = @codec.max_decoded_size(input.size) + MIN_OUTPUT_BYTES
+      capacity = @codec.max_decoded_size(input.size.to_u32) + MIN_OUTPUT_BYTES
       raise ArgumentError.new("Input too large to decode into one String") if capacity > Int32::MAX - 1
       capacity = capacity.to_i32
       String.new(capacity) do |buffer|
