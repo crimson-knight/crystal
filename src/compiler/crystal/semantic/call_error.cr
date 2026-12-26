@@ -123,8 +123,8 @@ class Crystal::Call
     check_extra_named_arguments(call_errors, owner, defs, arg_types, inner_exception)
     check_arguments_already_specified(call_errors, owner, defs, arg_types, inner_exception)
     check_wrong_number_of_arguments(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
-    check_extra_types_arguments_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
     check_arguments_type_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
+    check_extra_types_arguments_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
 
     if args.size == 1 && args.first.type.includes_type?(program.nil)
       owner_trace = args.first.find_owner_trace(program, program.nil)
@@ -299,19 +299,22 @@ class Crystal::Call
     return if call_errors.empty?
 
     call_errors = call_errors.map &.as(ArgumentsTypeMismatch)
-    argument_type_mismatches = call_errors.flat_map(&.errors)
-
-    all_indexes_or_names = argument_type_mismatches.map(&.index_or_name).uniq!
-    indexes_or_names_in_all_overloads = all_indexes_or_names.select do |index_or_name|
-      call_errors.all? &.errors.any? &.index_or_name.==(index_or_name)
+    # A numeric literal may match one signature exactly and need a
+    # conversion for another. First report the operand rejected outright
+    # by every signature. Leave partial matches to the coverage check.
+    rejected = call_errors.first.errors.find do |candidate|
+      next false if candidate.extra_types
+      call_errors.all? do |failure|
+        failure.errors.any? do |entry|
+          entry.index_or_name == candidate.index_or_name && entry.extra_types.nil?
+        end
+      end
     end
-
-    return if indexes_or_names_in_all_overloads.empty?
+    return unless rejected
 
     # Only show the first error. We'll still list all overloads.
-    index_or_name = indexes_or_names_in_all_overloads.first
-
-    mismatches = argument_type_mismatches.select(&.index_or_name.==(index_or_name))
+    index_or_name = rejected.index_or_name
+    mismatches = call_errors.flat_map(&.errors).select(&.index_or_name.==(index_or_name))
     expected_types = mismatches.map(&.expected_type).uniq!.sort_by!(&.to_s)
     actual_type = mismatches.first.actual_type
 

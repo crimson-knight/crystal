@@ -525,3 +525,85 @@ private def named_tuple_new
     end
     CRYSTAL
 end
+
+private COORDINATE_OVERLOADS = <<-'CRYSTAL'
+  module HeadingProbe
+    extend self
+
+    def direction(vertical : Float32, horizontal : Float32) : Nil
+    end
+
+    def direction(vertical : Float64, horizontal : Float64) : Nil
+    end
+
+    def direction(vertical : Float32, horizontal : Float64) : Nil
+    end
+
+    def direction(vertical : Float64, horizontal : Float32) : Nil
+    end
+  end
+  CRYSTAL
+
+describe "Call errors for numeric overloads" do
+  it "accepts each pair and a reversed named pair" do
+    {"1.0_f32, 2.0_f32", "1.0_f32, 2.0", "1.0, 2.0_f32", "1.0, 2.0", "horizontal: 1.0_f32, vertical: 2.0"}.each do |operands|
+      assert_type(COORDINATE_OVERLOADS + "\nHeadingProbe.direction(#{operands})") { nil_type }
+    end
+  end
+
+  it "selects the first argument even when the second literal can convert" do
+    {"true, 1.0_f32", "true, 1.0", "true, false"}.each do |operands|
+      source = COORDINATE_OVERLOADS + "\nHeadingProbe.direction(#{operands})"
+      error = assert_error(source, "expected argument #1 to 'HeadingProbe.direction' to be Float32 or Float64, not Bool")
+      error.line_number.should eq(16)
+      error.column_number.should eq(24)
+      (error.message || "").should contain("Overloads are:")
+    end
+  end
+
+  it "selects the second argument at the end of either literal" do
+    { {"1.0_f32", 33_u8}, {"1.0", 29_u8} }.each do |literal, column|
+      source = COORDINATE_OVERLOADS + "\nHeadingProbe.direction(#{literal}, true)"
+      error = assert_error(source, "expected argument #2 to 'HeadingProbe.direction' to be Float32 or Float64, not Bool")
+      error.line_number.should eq(16)
+      error.column_number.should eq(column)
+    end
+  end
+
+  it "selects the rejected keyword in either order and after a positional argument" do
+    {
+      {"vertical: true, horizontal: 1.0", "vertical", 24_u8},
+      {"horizontal: true, vertical: 1.0_f32", "horizontal", 24_u8},
+      {"horizontal: 1.0, vertical: true", "vertical", 41_u8},
+      {"vertical: 1.0_f32, horizontal: true", "horizontal", 43_u8},
+      {"1.0_f32, horizontal: true", "horizontal", 33_u8},
+    }.each do |operands, keyword, column|
+      source = COORDINATE_OVERLOADS + "\nHeadingProbe.direction(#{operands})"
+      error = assert_error(source, "expected argument '#{keyword}' to 'HeadingProbe.direction' to be Float32 or Float64, not Bool")
+      error.line_number.should eq(16)
+      error.column_number.should eq(column)
+    end
+  end
+
+  it "reports arity at the method before judging individual operands" do
+    { {"", 0_u8}, {"1.0", 1_u8}, {"1.0, 1.0, 1.0", 3_u8} }.each do |operands, count|
+      source = COORDINATE_OVERLOADS + "\nHeadingProbe.direction(#{operands})"
+      error = assert_error(source, "wrong number of arguments for 'HeadingProbe.direction' (given #{count}, expected 2)")
+      error.line_number.should eq(16)
+      error.column_number.should eq(14)
+    end
+  end
+
+  it "keeps the union coverage error when no argument fails every overload outright" do
+    error = assert_error <<-CRYSTAL, "expected argument #2 to 'locate' to be Int32, not (Int32 | Nil)"
+      def locate(label : String, row : Int32, column : Int32)
+      end
+      def locate(label : String, row : Nil, column : Char)
+      end
+      locate("a", 1 || nil, 1)
+      CRYSTAL
+    error.line_number.should eq(5)
+    (error.message || "").should contain("locate(label : String, row : Int32, column : Int32)")
+    (error.message || "").should contain("locate(label : String, row : Nil, column : Char)")
+  end
+end
