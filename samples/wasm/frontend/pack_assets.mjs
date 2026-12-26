@@ -24,7 +24,8 @@ function pinned(path, digest) {
 // Existing compressed siblings can belong to an older compiler generation.
 const wasm = pinned(wasmPath, wasmHash);
 const bundle = pinned(bundlePath, bundleHash);
-mkdirSync(output, { recursive: true });
+// A caller can supply an existing server root with its own access policy.
+if (mkdirSync(output, { recursive: true })) chmodSync(output, 0o755);
 const stage = mkdtempSync(join(output, ".staging-"));
 const assets = {};
 

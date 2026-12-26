@@ -170,6 +170,7 @@ test("published assets are readable by a static server under a private build uma
     "process.umask(0o077); await import(process.argv[1])", script, ...args], { cwd: root, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   const release = join(root, "release", result.stdout.trim());
+  assert.equal(statSync(join(root, "release")).mode & 0o777, 0o755);
   assert.equal(statSync(release).mode & 0o777, 0o755);
   for (const name of readdirSync(release)) assert.equal(statSync(join(release, name)).mode & 0o777, 0o644, name);
 });
