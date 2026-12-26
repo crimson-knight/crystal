@@ -1228,3 +1228,94 @@ describe "WasmGC deferred struct arguments" do
     run_managed_source(source, release: true).should eq(expected)
   end
 end
+
+describe "WasmGC abstract sibling storage" do
+  before_each { require_wasm_gc_tools }
+
+  it "writes the current field with the earlier method when a getter changes members twice" do
+    source = <<-'CRYSTAL'
+      abstract struct Reading
+        abstract def value : Int32
+        abstract def bump(step : Int32) : Int32
+      end
+      struct Units < Reading
+        def initialize(@units : Int32)
+        end
+        def value : Int32
+          @units
+        end
+        def bump(step : Int32) : Int32
+          @units += step
+          @units + 100
+        end
+      end
+      struct Tens < Reading
+        def initialize(@tens : Int32)
+        end
+        def value : Int32
+          @tens
+        end
+        def bump(step : Int32) : Int32
+          @tens += step * 10
+          @tens + 200
+        end
+      end
+      class Gauge
+        def initialize(@reading : Reading)
+        end
+        def reading : Reading
+          @reading
+        end
+        def replace(@reading : Reading) : Int32
+          1
+        end
+      end
+      gauge = Gauge.new(Units.new(1))
+      original = gauge.reading
+      puts original.value
+      puts gauge.reading.bump(gauge.replace(Tens.new(8)))
+      puts gauge.reading.is_a?(Tens)
+      puts gauge.reading.value
+      saved = gauge.reading
+      puts gauge.reading.bump(gauge.replace(Units.new(7)))
+      puts gauge.reading.is_a?(Units)
+      puts gauge.reading.value
+      puts original.value
+      puts saved.value
+      CRYSTAL
+    expected = "1\n109\ntrue\n9\n217\ntrue\n17\n1\n9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "refuses a write if a fieldless parent has children with different scalar types" do
+    source = <<-'CRYSTAL'
+      abstract struct Reading
+        abstract def bump(step : Int32) : Nil
+      end
+      struct Signed < Reading
+        def initialize(@units : Int32)
+        end
+        def bump(step : Int32) : Nil
+          @units += step
+        end
+      end
+      struct Unsigned < Reading
+        def initialize(@units : UInt32)
+        end
+        def bump(step : Int32) : Nil
+          @units += 1_u32
+        end
+      end
+      def check(flag : Bool) : Nil
+        current : Reading = flag ? Signed.new(1) : Unsigned.new(2_u32)
+        current.bump((current = Unsigned.new(8_u32); 1))
+      end
+      check(true)
+      CRYSTAL
+    {false, true}.each do |release|
+      error = expect_raises(ManagedCompilationError, /refusal\.cr:20:3/) { compile_refusal(source, release: release) }
+      (error.message || "").should contain("wasm32-gc does not support a delayed read")
+    end
+  end
+end

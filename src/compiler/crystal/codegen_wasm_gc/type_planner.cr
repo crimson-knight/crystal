@@ -162,12 +162,17 @@ module Crystal::WasmGC
       @payload_indices[type.remove_alias.remove_typedef.devirtualize]?
     end
 
-    # Only plain sibling records can share a payload. Their distinct outer
-    # layouts still decide type tests. Keep inherited field prefixes intact.
+    # The outer type keeps the dispatch tag. A fieldless abstract parent
+    # permits its concrete children to hold the same mutable scalar layout.
     private def shared_payload?(type : Type, members : Array(Storage)) : Bool
       return false if members.empty? || !copy_value?(type)
-      return false unless type.superclass == @program.struct
+      return false unless parent = type.superclass
       return false unless type.all_instance_vars.values.all? { |field| field.type.is_a?(PrimitiveType) && !field.type.nil_type? }
+      # An abstract family can appear as a virtual type without an explicit
+      # union. A nonempty inherited field prefix must remain inline.
+      if parent != @program.struct
+        return parent.abstract? && parent.struct? && parent.all_instance_vars.empty?
+      end
       @program.unions.each_value do |union|
         next unless union.is_a?(MixedUnionType) && union.union_types.includes?(type)
         return true if union.union_types.any? { |other| other != type && copy_value?(other) }
