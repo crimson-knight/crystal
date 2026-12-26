@@ -427,6 +427,14 @@ correct output that all modern runtimes support.
 
 See [Lean release builds](#lean-release-builds) for when to use the last five.
 
+For the browser compiler, a `--release` build with `-Dwithout_llvm` and
+`-Dfrontend_no_fibers` can request two or more release units explicitly.
+With `--release-units 2 --release-partition-workers 1`, LLVM optimizes the
+parts one at a time. The first part owns the WASI exception tag. The other
+part can still throw and catch exceptions. This requires an eligible module
+and LLVM 17 or later. Omitting the unit count, requesting one unit or passing
+`--no-release-partitions` keeps a single object on wasm32-wasi.
+
 ### Binary Size
 
 A hello-world program compiles to roughly **1-6 MB** depending on optimization:

@@ -1499,18 +1499,22 @@ module Crystal
       CacheDir.instance.cleanup if @cleanup
     end
 
-    # The number of parts the single optimized module is emitted as: more than
-    # one only for an optimized single-module build of an executable or shared
-    # library for this host on macOS or Linux, where every part's object goes
-    # straight to the linker, and only when LLVM can split the module and
-    # compile the parts on several threads; at most `n_threads` unless the
-    # build is partitioned (see `#release_partitions?`).
-    private def release_parts_for(program, is_single_module, llvm_modules) : Int32
+    # Returns the number of objects to emit. A native single module can
+    # use either split strategy. Only explicit release partitions can
+    # assign the WASI frontend's exception tag to exactly one object.
+    private def release_parts_for(program : Program, is_single_module : Bool, llvm_modules : Hash(String, CodeGenVisitor::ModuleInfo)) : Int32
       return 1 unless is_single_module && llvm_modules.size == 1
       return 1 if @optimization_mode.o0? || @cross_compile || !@emit_targets.none?
 
       target = program.codegen_target
-      return 1 unless target.macos? || (target.linux? && !target.android?)
+      unless target.macos? || (target.linux? && !target.android?)
+        return 1 unless target.wasi? && target.architecture == "wasm32" &&
+                        program.has_flag?("frontend_no_fibers") && program.has_flag?("without_llvm") &&
+                        !release_units_follow_machine? && release_partitions_for?(release_units)
+        # Unit setup normally sets this later. LLVM needs the target here
+        # to distinguish the WASI tag from arbitrary module assembly.
+        llvm_modules.first_value.mod.target = target_machine.triple
+      end
       return 1 unless llvm_modules.first_value.mod.can_be_split?
       {% unless flag?(:without_mt) %}
         return 1 unless LLVM.multithreaded?
@@ -2034,6 +2038,11 @@ module Crystal
         end
 
         if link_context.has_flag?("wasm32")
+          # Return the disposed partitions' pages before Binaryen builds its IR.
+          if units.any? { |unit| unit.part_count > 1 }
+            return_free_memory_to_os
+            return_free_malloc_memory_to_os
+          end
           @progress_tracker.stage("Codegen (wasm-opt)") do
             # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
             # asyncify layer, so skip the --asyncify pass and the asyncify_helper
