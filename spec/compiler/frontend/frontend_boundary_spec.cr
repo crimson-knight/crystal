@@ -783,6 +783,68 @@ describe Crystal::FrontendMemoryLimit do
       end
     end
 
+    it "validates the session request before applying a one-byte cap" do
+      if scenario = ENV["CRYSTAL_SPEC_SESSION_ADMISSION"]?
+        with_tempfile("entry.cr", "profile.json") do |entry, profile|
+          File.write(entry, "true\n")
+          session = Crystal::FrontendIncrementalSession.new
+          valid = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          handler = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+          previous = Fiber.current.frontend_location_table
+          if scenario.in?("warm-bad", "forced-bad", "warm", "forced")
+            session.check(valid).mode.should eq("cold_full")
+            session.retained_location_count.should be > 0_u32
+          end
+
+          File.delete(entry) if scenario == "missing"
+          File.write(entry, "\xff") if scenario.in?("bad", "warm-bad", "forced-bad")
+          File.write(profile, "{") if scenario == "profile"
+          request = Crystal::FrontendCheckRequest.new(
+            entry_filename: scenario == "absent" ? "" : entry,
+            prelude: "empty",
+            target: scenario == "target" ? "riscv64-unknown-linux-gnu" : "",
+            target_profile_path: scenario == "profile" ? profile : "",
+            list_of_excluded_warning_paths: scenario == "warning" ? ["src", ""] : [] of String,
+            forces_full_recheck: scenario.in?("forced", "forced-bad"),
+            memory_limit_bytes: 1_i64,
+          )
+          response = session.check(request)
+          response.exit_code.should eq(1_u8)
+          response.status.should eq("error")
+          response.list_of_diagnostics.empty?.should be_false
+          session.retained_location_count.should eq(0_u32)
+          Fiber.current.frontend_location_table.should eq(previous)
+          Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(handler.pointer)
+
+          fresh = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(
+            entry_filename: request.entry_filename, prelude: request.prelude, target: request.target,
+            target_profile_path: request.target_profile_path,
+            list_of_excluded_warning_paths: request.list_of_excluded_warning_paths))
+          response.list_of_diagnostics.should eq(fresh.list_of_diagnostics)
+          File.write(entry, "true\n")
+          session.check(valid).mode.should eq("cold_full")
+          session.check(valid).mode.should eq("unchanged")
+          STDOUT.puts "admission recovered"
+        end
+      else
+        executable = Process.executable_path || PROGRAM_NAME
+        list_of_failures = [] of String
+        %w[absent missing target profile warning bad warm-bad forced-bad cold warm forced].each do |scenario|
+          output = IO::Memory.new
+          errors = IO::Memory.new
+          status = Process.run(executable, ["--example", "validates the session request before applying"],
+            env: {"CRYSTAL_SPEC_SESSION_ADMISSION" => scenario}, output: output, error: errors)
+          expected = if scenario.in?("cold", "warm", "forced")
+                       status.exit_code == 3 && errors.to_s.includes?("the type check needs more than the memory limit")
+                     else
+                       status.success? && output.to_s.includes?("admission recovered")
+                     end
+          list_of_failures << "#{scenario} exited #{status.exit_code}: #{errors} #{output}" unless expected
+        end
+        list_of_failures.should be_empty
+      end
+    end
+
     context "at the boundary of a cold handoff" do
       it "releases the cap before returning a decision to the host" do
         with_tempfile("capped-pause.cr") do |entry|
