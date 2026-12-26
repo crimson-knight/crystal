@@ -1,5 +1,186 @@
 require "../../spec_helper"
 
+# The program prints each attempted initialization. A read before the
+# declaration follows the same generated reader for values and addresses.
+private READ_ATTEMPTS = <<-'CRYSTAL'
+  require "prelude"
+  class Attempts
+    def initialize(@fail_at : UInt8)
+      @count = 0_u8
+    end
+    def evaluate : UInt8
+      @count += 1_u8
+      puts @count
+      raise "retry" if @count == @fail_at
+      42_u8
+    end
+  end
+  CRYSTAL
+
+private def run_constant_access(body : String) : Process::Result
+  with_temp_executable("constant-access") do |executable|
+    compiler = create_spec_compiler
+    ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+    compiler.compile Crystal::Compiler::Source.new("constant.cr", READ_ATTEMPTS + "\n" + body), executable
+    Process.capture_result([executable])
+  end
+end
+
+describe Crystal::CodeGenVisitor do
+  describe "#read_const_pointer" do
+    it "lets a protected first read fail, then retries and reuses the successful result" do
+      result = run_constant_access(<<-'CRYSTAL')
+        ATTEMPTS = Attempts.new(1_u8)
+        begin
+          puts ANSWER
+        rescue error
+          puts error.message
+        end
+        puts ANSWER
+        ANSWER = ATTEMPTS.evaluate
+        puts ANSWER
+        CRYSTAL
+      result.status.exit_code.should eq(0)
+      result.output.should eq("1\nretry\n2\n42\n42\n")
+      result.error.should eq("")
+    end
+
+    context "at the boundary" do
+      it "protects the address computation before the first dereference" do
+        result = run_constant_access(<<-'CRYSTAL')
+          ATTEMPTS = Attempts.new(1_u8)
+          begin
+            puts pointerof(ANSWER).value
+          rescue error
+            puts error.message
+          end
+          puts pointerof(ANSWER).value
+          ANSWER = ATTEMPTS.evaluate
+          puts ANSWER
+          CRYSTAL
+        result.status.exit_code.should eq(0)
+        result.output.should eq("1\nretry\n2\n42\n42\n")
+        result.error.should eq("")
+      end
+
+      it "runs both cleanups in order around the selected rescue" do
+        result = run_constant_access(<<-'CRYSTAL')
+          ATTEMPTS = Attempts.new(1_u8)
+          begin
+            begin
+              puts ANSWER
+            ensure
+              puts "inner"
+            end
+          rescue error
+            puts error.message
+          ensure
+            puts "outer"
+          end
+          ANSWER = ATTEMPTS.evaluate
+          puts ANSWER
+          CRYSTAL
+        result.status.exit_code.should eq(0)
+        result.output.should eq("1\ninner\nretry\nouter\n2\n42\n")
+        result.error.should eq("")
+      end
+
+      it "preserves propagation to a caller when the accessor itself has no handler" do
+        result = run_constant_access(<<-'CRYSTAL')
+          ATTEMPTS = Attempts.new(1_u8)
+          def first : UInt8
+            ANSWER
+          end
+          begin
+            puts first
+          rescue error
+            puts error.message
+          end
+          puts ANSWER
+          ANSWER = ATTEMPTS.evaluate
+          puts ANSWER
+          CRYSTAL
+        result.status.exit_code.should eq(0)
+        result.output.should eq("1\nretry\n2\n42\n42\n")
+        result.error.should eq("")
+      end
+
+      it "adds an exception edge only to the protected call" do
+        source = READ_ATTEMPTS + "\n" + <<-'CRYSTAL'
+          ATTEMPTS = Attempts.new(1_u8)
+          begin
+            puts ANSWER
+          rescue error
+            puts error.message
+          end
+          puts ANSWER
+          ANSWER = ATTEMPTS.evaluate
+          CRYSTAL
+        ir = codegen(source, single_module: true).to_s
+        ir.should match(/invoke (?:ptr|i8\*) @"~ANSWER:const_read"\(\)/)
+        ir.should match(/call (?:ptr|i8\*) @"~ANSWER:const_read"\(\)/)
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps an initializer failure unhandled outside a protected region" do
+        result = run_constant_access(<<-'CRYSTAL')
+          ATTEMPTS = Attempts.new(1_u8)
+          puts ANSWER
+          ANSWER = ATTEMPTS.evaluate
+          CRYSTAL
+        result.status.exit_code.should eq(1)
+        result.output.should eq("1\n")
+        result.error.should contain("Unhandled exception: retry (Exception)")
+      end
+    end
+  end
+
+  describe "#initialize_const" do
+    it "marks a declaration ready for a later address read" do
+      result = run_constant_access(<<-'CRYSTAL')
+        ATTEMPTS = Attempts.new(2_u8)
+        ANSWER = ATTEMPTS.evaluate
+        begin
+          puts ANSWER
+          puts pointerof(ANSWER).value
+        ensure
+          puts "cleanup"
+        end
+        CRYSTAL
+      result.status.exit_code.should eq(0)
+      result.output.should eq("1\n42\n42\ncleanup\n")
+      result.error.should eq("")
+    end
+
+    context "at the boundary" do
+      it "publishes the value handled inside the initializer exactly once" do
+        result = run_constant_access(<<-'CRYSTAL')
+          ATTEMPTS = Attempts.new(1_u8)
+          def choose : UInt8
+            ATTEMPTS.evaluate
+          rescue error
+            puts error.message
+            ATTEMPTS.evaluate
+          end
+          puts ANSWER
+          ANSWER = choose
+          puts ANSWER
+          CRYSTAL
+        result.status.exit_code.should eq(0)
+        result.output.should eq("1\nretry\n2\n42\n42\n")
+        result.error.should eq("")
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the source error for declaring a constant inside a handler" do
+        assert_error("begin\n  ANSWER = 42\nrescue\n  0\nend\nANSWER", "can't declare constant dynamically")
+      end
+    end
+  end
+end
+
 describe "Codegen: const" do
   it "define a constant" do
     run("CONST = 1; CONST").to_i.should eq(1)
