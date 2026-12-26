@@ -4718,7 +4718,7 @@ module Crystal
         if emit_targets.obj?
           filename = "#{output_filename}#{@object_extension}"
           if from_cache
-            FileUtils.cp(object_name, filename)
+            File.copy(object_name, filename)
           else
             compile_to_object(filename, optimize: false)
           end
