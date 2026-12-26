@@ -582,7 +582,7 @@ module Crystal::WasmGC
 
     # Test concrete layouts while keeping the original storage type for the
     # join. References, boxed scalars and nil pass through unchanged.
-    private def each_struct(type : Type, &block : Type ->) : Nil
+    private def each_struct(type : Type, &block : Type -> Nil) : Nil
       type = type.remove_alias.remove_typedef
       if members = struct_members(type)
         return if members.empty?
@@ -616,7 +616,7 @@ module Crystal::WasmGC
       end
     end
 
-    private def write_value(type : Type, &load_home_and_move_flag : ->) : Nil
+    private def write_value(type : Type, &load_home_and_move_flag : -> Instructions) : Nil
       each_struct(type) do |member|
         load_home_and_move_flag.call
         code.op(0x10).u(struct_writer(member))
