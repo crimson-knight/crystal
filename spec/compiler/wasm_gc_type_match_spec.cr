@@ -3,6 +3,84 @@ require "./spec_helper"
 # These checks need the compiler's actual type graph. Keep the standalone
 # guest suite independent of a second copy of the compiler and LLVM.
 describe Crystal::WasmGC::TypePlanner do
+  describe "#payload_index" do
+    it "reserves one payload but distinct tags for scalar structs in a mixed slot" do
+      program = semantic(<<-'CRYSTAL').program
+        struct Present
+          def initialize(@first : Int32)
+          end
+        end
+        struct Replacement
+          def initialize(@last : Int32)
+          end
+        end
+        Present.new(1)
+        Replacement.new(8)
+        CRYSTAL
+      first = program.types["Present"]
+      last = program.types["Replacement"]
+      program.union_of(first, last)
+      builder = Crystal::WasmGC::ModuleBuilder.new
+      plan = Crystal::WasmGC::TypePlanner.new(program, builder)
+      before = builder.encode
+      plan.payload_index(first).should be_nil
+      plan.payload_index(last).should be_nil
+      builder.encode.should eq(before)
+      initial_tag = plan.index(first)
+      payload = plan.payload_index(first)
+      payload.should_not be_nil
+      plan.payload_index(last).should be_nil
+      plan.index(last).should_not eq(initial_tag)
+      plan.payload_index(last).should eq(payload)
+      after = builder.encode
+      plan.index(first).should eq(initial_tag)
+      plan.payload_index(first).should eq(payload)
+      builder.encode.should eq(after)
+    end
+
+    context "at the boundary" do
+      it "keeps a scalar struct inline when the other member is a reference" do
+        program = semantic(<<-'CRYSTAL').program
+          struct Reading
+            def initialize(@value : UInt8)
+            end
+          end
+          Reading.new(1_u8)
+          CRYSTAL
+        value = program.types["Reading"]
+        program.union_of(value, program.string)
+        plan = Crystal::WasmGC::TypePlanner.new(program, Crystal::WasmGC::ModuleBuilder.new)
+        plan.index(value)
+        plan.payload_index(value).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves non-scalar fields inline in both alternatives" do
+        program = semantic(<<-'CRYSTAL').program
+          struct Title
+            def initialize(@word : String)
+            end
+          end
+          struct Author
+            def initialize(@first_name : String)
+            end
+          end
+          Title.new("hello")
+          Author.new("Seth")
+          CRYSTAL
+        first = program.types["Title"]
+        last = program.types["Author"]
+        program.union_of(first, last)
+        plan = Crystal::WasmGC::TypePlanner.new(program, Crystal::WasmGC::ModuleBuilder.new)
+        plan.index(first)
+        plan.index(last)
+        plan.payload_index(first).should be_nil
+        plan.payload_index(last).should be_nil
+      end
+    end
+  end
+
   describe "#match" do
     it "distinguishes an exact match, an impossible signature and a partial union" do
       program = Crystal::Program.new
