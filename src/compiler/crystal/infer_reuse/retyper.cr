@@ -780,6 +780,7 @@ module Crystal::InferReuse
         refuse.call(reason)
       end
       check_name_not_queried(a_def.name, target, refuse)
+      refuse.call("may shadow a macro expansion") if @kept.record.may_shadow_macro?(a_def.name, target)
 
       normalized = program.normalize(a_def).as?(Def) || refuse.call("does not normalize to a method")
       replaced = target.add_def(normalized)

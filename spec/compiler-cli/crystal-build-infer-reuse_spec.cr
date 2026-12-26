@@ -81,6 +81,26 @@ private MAIN = <<-CRYSTAL
 
   CRYSTAL
 
+private SHADOW_CALL = <<-CRYSTAL
+  macro take(x)
+    1
+  end
+
+  class Taker
+    def spare : Int32
+      take(5)
+    end
+
+    def other : Int32
+      1
+    end
+  end
+
+  puts Taker.new.spare
+  CRYSTAL
+
+private TAKE_METHOD = "  def take(x : Int32) : Int32\n    x\n  end\n\n"
+
 private def with_project(name, &)
   with_tempfile(name) do |directory|
     project = InferReuseProject.new(directory)
@@ -209,6 +229,79 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", MAIN)
       report = expect_build(project, "Hello world\n11\n0\n", reused: true)
       report["removed_methods"].as_i.should eq(2)
+    end
+  end
+
+  it "rechecks a macro call shadowed by an added method, and restores it on removal" do
+    with_project("infer-reuse-macro-shadow") do |project|
+      project.write("main.cr", SHADOW_CALL)
+      expect_build(project, "1\n", reused: false)
+      project.write("main.cr", SHADOW_CALL.sub("  def other", TAKE_METHOD + "  def other"))
+      expect_build(project, "5\n", reused: false)
+      expect_build(project, "5\n", reused: true)
+      project.write("main.cr", SHADOW_CALL)
+      expect_build(project, "1\n", reused: false)
+    end
+  end
+
+  it "rechecks a macro call shadowed by a method added to a parent" do
+    with_project("infer-reuse-parent-shadow") do |project|
+      main = SHADOW_CALL.sub("class Taker", "class Parent\n  def anchor; end\nend\n\nclass Taker < Parent")
+      project.write("main.cr", main)
+      expect_build(project, "1\n", reused: false)
+      project.write("main.cr", main.sub("  def anchor", TAKE_METHOD + "  def anchor"))
+      expect_build(project, "5\n", reused: false)
+    end
+  end
+
+  it "keeps an expanded macro call on an unrelated type and a method with another name" do
+    with_project("infer-reuse-unrelated-macro") do |project|
+      main = SHADOW_CALL + "\nclass Other\n  def first; end\n  def last; end\nend\n"
+      project.write("main.cr", main)
+      expect_build(project, "1\n", reused: false)
+      added = main.sub("  def first", TAKE_METHOD + "  def first")
+      project.write("main.cr", added)
+      expect_build(project, "1\n", reused: true)
+      project.write("main.cr", added.sub("  def other", "  def another; end\n  def other"))
+      expect_build(project, "1\n", reused: true)
+    end
+  end
+
+  it "reports a wrong argument count when an added method hides a macro call" do
+    with_project("infer-reuse-macro-arity") do |project|
+      project.write("main.cr", SHADOW_CALL)
+      expect_build(project, "1\n", reused: false)
+      two_args = TAKE_METHOD.sub("x : Int32)", "x : Int32, y : Int32)")
+      project.write("main.cr", SHADOW_CALL.sub("  def other", two_args + "  def other"))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      printed.should be_nil
+      result.error.should contain("wrong number of arguments for 'Taker#take' (given 1, expected 2)")
+
+      project.write("main.cr", SHADOW_CALL)
+      expect_build(project, "1\n", reused: true)
+    end
+  end
+
+  it "rechecks a qualified macro call when a class method hides an inherited macro" do
+    with_project("infer-reuse-qualified-shadow") do |project|
+      main = <<-CRYSTAL
+        class Parent
+          macro take(x)
+            1
+          end
+        end
+        class Taker < Parent
+          def anchor; end
+          def other; end
+        end
+        puts Taker.take(5)
+        CRYSTAL
+      project.write("main.cr", main)
+      expect_build(project, "1\n", reused: false)
+      class_method = TAKE_METHOD.sub("def take", "def self.take")
+      project.write("main.cr", main.sub("  def anchor", class_method + "  def anchor"))
+      expect_build(project, "5\n", reused: false)
     end
   end
 

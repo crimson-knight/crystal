@@ -142,6 +142,30 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "rechecks a macro call shadowed after the program was saved" do
+    with_project("infer-persist-macro-shadow") do |project|
+      main = <<-CRYSTAL
+        macro take(x)
+          1
+        end
+        class Taker
+          def spare : Int32
+            take(5)
+          end
+          def other; end
+        end
+        puts Taker.new.spare
+        CRYSTAL
+      project.write("main.cr", main)
+      expect_build(project, "1\n", reused: false)
+      added = main.sub("  def other", "  def take(x : Int32) : Int32\n    x\n  end\n  def other")
+      project.write("main.cr", added)
+      expect_build(project, "5\n", reused: false)
+      project.write("main.cr", added.sub("    take(5)", "    take(6)"))
+      expect_build(project, "6\n", reused: true)
+    end
+  end
+
   it "adds a method an edited body calls, and types a new class fresh" do
     with_project("infer-persist-new-method") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
