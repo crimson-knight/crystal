@@ -36,8 +36,8 @@ describe Crystal::MetaVar do
   end
 end
 
-describe "Code gen: closure" do
-  describe "closures created in field initializers" do
+describe Crystal::CodeGenVisitor do
+  describe "#closured_vars" do
     it "keeps a getter's captured local per instance (#634)" do
       run(<<-'CRYSTAL').to_b.should be_true
         require "prelude"
@@ -156,7 +156,7 @@ describe "Code gen: closure" do
 
     context "just past the boundary" do
       it "keeps a captured initializer local out of the method scope" do
-        assert_error <<-'CRYSTAL', "undefined local variable or method 'current' for Counter", inject_primitives: true
+        source = <<-'CRYSTAL'
           class Counter
             @tick : Proc(UInt8) = begin
               current = 0_u8
@@ -170,10 +170,76 @@ describe "Code gen: closure" do
 
           Counter.new.read
           CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'current' for Counter/) do
+          semantic(source, inject_primitives: true)
+        end
       end
     end
   end
 
+  describe "#alloca_non_closured_vars" do
+    it "allocates only the uncaptured initializer local on the stack" do
+      ir = codegen(<<-'CRYSTAL', single_module: true).to_s
+        class Sample
+          @read : Proc(UInt8) = begin
+            local_step = 2_u8
+            saved_count = local_step
+            -> { saved_count }
+          end
+
+          def read : UInt8
+            @read.call
+          end
+        end
+
+        Sample.new.read
+        CRYSTAL
+      ir.should contain("%local_step = alloca i8")
+      ir.should_not contain("%saved_count = alloca i8")
+    end
+
+    context "at the boundary" do
+      it "keeps the local of a plain default separate from the caller's captured local" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          class Sample
+            @step : UInt8 = begin
+              current = 7_u8
+              current
+            end
+
+            def step : UInt8
+              @step
+            end
+          end
+
+          current = 0_u8
+          increment = -> { current = current &+ 1_u8 }
+          increment.call == 1_u8 && Sample.new.step == 7_u8 && increment.call == 2_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps an ordinary local out of the next field initializer" do
+        source = <<-'CRYSTAL'
+          class Sample
+            @first : UInt8 = begin
+              local_step = 7_u8
+              local_step
+            end
+            @second : UInt8 = local_step
+          end
+          Sample.new
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'local_step'/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+end
+
+describe "Code gen: closure" do
   it "only captures a value when the factory returns (#147)" do
     run(<<-CRYSTAL).to_b.should be_true
       require "prelude"
