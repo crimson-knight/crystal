@@ -59,6 +59,46 @@ describe Crystal::Program do
       end
     end
 
+    it "keeps disk reuse available for ordinary compiler runs" do
+      with_tempfile("occupied_cache.cr") do |helper|
+        File.write(helper, "puts 10\n")
+        ordinary = Crystal::Program.new
+        ordinary.macro_compile(helper).reused.should be_false
+        ordinary.macro_compile(helper).reused.should be_true
+
+        # An existing executable belongs to the native build. The editor
+        # must still run the current bytes and report a later missing file.
+        stamp = File.info(helper).modification_time
+        File.write(helper, "puts 11\n")
+        File.utime(stamp, stamp, helper)
+        editor = native_helper_program
+        editor.macro_run(helper, [] of String).stdout.should eq("11\n")
+        assert_frontend_helper_released(editor)
+        File.delete(helper)
+        expect_raises(File::NotFoundError) { editor.macro_run(helper, [] of String) }
+        assert_frontend_helper_released(editor)
+      end
+    end
+
+    it "checks the native helper root and releases it at either side of the syntax limit" do
+      with_tempfile("root.cr") do |helper|
+        program = native_helper_program
+        args = [] of String
+        File.write(helper, "true && " * 127 + "true\n")
+        program.macro_run(helper, args).status.exit_code.should eq(0)
+        assert_frontend_helper_released(program)
+        File.write(helper, "true && " * 128 + "true\n")
+        error = expect_raises(Crystal::SyntaxException, "syntax nesting too deep (exceeds 128)") do
+          program.macro_run(helper, args)
+        end
+        error.filename.should eq(helper)
+        assert_frontend_helper_released(program)
+        File.write(helper, "puts 6\n")
+        program.macro_run(helper, args).stdout.should eq("6\n")
+        assert_frontend_helper_released(program)
+      end
+    end
+
     context "at the boundary of an executed helper" do
       it "reports exit status and retires the private executable before returning" do
         with_tempfile("status.cr") do |helper|
@@ -126,6 +166,26 @@ describe Crystal::MacroInterpreter do
         fail "missing helper resolution" unless lookup
         lookup.relative_to.should eq(entry)
         lookup.list_of_found_files.should eq([helper])
+        assert_frontend_helper_released(program)
+      end
+    end
+
+    it "locates a deep helper root under the original run call and checks its repair" do
+      with_tempfile("caller.cr", "deep_helper.cr") do |entry, helper|
+        File.write(entry, %(\n{{ run("./deep_helper") }}\n))
+        File.write(helper, "true && " * 128 + "true\n")
+        frames = helper_diagnostics(entry)
+        frames.size.should eq(2)
+        frames.first.file.should eq(entry)
+        frames.first.line.should eq(2)
+        frames.first.message.should eq("error executing macro 'run' for #{helper}")
+        frames.last.file.should eq(helper)
+        frames.last.line.should eq(1)
+        frames.last.message.should eq("syntax nesting too deep (exceeds 128)")
+        File.write(helper, "true && " * 127 + "true\n")
+        program = native_helper_program
+        root = parse(File.read(entry), filename: entry)
+        program.semantic(program.normalize(root))
         assert_frontend_helper_released(program)
       end
     end
@@ -232,52 +292,6 @@ describe Crystal::SemanticVisitor do
             program.semantic(program.normalize(node))
           end
           error.true_filename.should eq(entry)
-        end
-      end
-    end
-  end
-end
-
-describe Crystal::Program do
-  describe "#macro_compile" do
-    it "keeps disk reuse available for ordinary compiler runs" do
-      with_tempfile("ordinary_tool.cr") do |helper|
-        File.write(helper, "puts 10\n")
-        program = Crystal::Program.new
-        program.frontend_check?.should be_false
-        program.macro_compile(helper).reused.should be_false
-        program.macro_compile(helper).reused.should be_true
-      end
-    end
-
-    context "at the boundary of a native frontend check" do
-      it "rebuilds a cached helper even when its length and mtime are preserved" do
-        with_tempfile("fresh_tool.cr") do |helper|
-          File.write(helper, "puts 10\n")
-          program = native_helper_program
-          initial = program.macro_compile(helper)
-          assert_frontend_helper_released(program)
-          Process.capture(initial.filename).should eq("10\n")
-          stamp = File.info(helper).modification_time
-          File.write(helper, "puts 11\n")
-          File.utime(stamp, stamp, helper)
-          fresh = program.macro_compile(helper)
-          assert_frontend_helper_released(program)
-          fresh.reused.should be_false
-          Process.capture(fresh.filename).should eq("11\n")
-        end
-      end
-    end
-
-    context "just past the boundary of a readable helper" do
-      it "reports a missing source before executing a cached binary" do
-        with_tempfile("removed_tool.cr") do |helper|
-          program = native_helper_program
-          File.write(helper, "puts 10\n")
-          program.macro_compile(helper).reused.should be_false
-          File.delete(helper)
-          expect_raises(File::NotFoundError) { program.macro_compile(helper) }
-          assert_frontend_helper_released(program)
         end
       end
     end

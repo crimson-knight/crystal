@@ -76,25 +76,37 @@ class Crystal::Program
     parse_macro_source generated_source, macro_expansion_pragmas, the_macro, node, vars, current_def, inside_type, inside_exp, visibility, &.parse(mode)
   end
 
-  def parse_macro_source(generated_source, macro_expansion_pragmas, the_macro, node, vars, current_def = nil, inside_type = false, inside_exp = false, visibility : Visibility = :public, &)
-    parser = new_macro_parser(generated_source, vars)
+  def parse_macro_source(
+    generated_source : String,
+    macro_expansion_pragmas : Hash(Int32, Array(Lexer::LocPragma))?,
+    the_macro : Macro,
+    node : ASTNode,
+    vars : Set(String) | MetaVars,
+    current_def : Def? = nil,
+    inside_type : Bool = false,
+    inside_exp : Bool = false,
+    visibility : Visibility = :public,
+    &parse_expansion : Parser -> ASTNode
+  ) : ASTNode
     virtual_file = VirtualFile.new(the_macro, generated_source, node.location, @program.macro_source_store)
     # The bodies of the defs this expansion declares can be parsed again
     # from its text once they are let go (see `lazy_def_bodies.cr`).
     lazy_recorder = @program.lazy_def_bodies? && current_def.nil? ? ReparsableDefBodies.new(@program, virtual_file, nil, macro_expansion_pragmas, ->(parsed : ASTNode) { normalize(parsed, inside_exp: inside_exp, current_def: nil) }) : nil
-    parser.def_body_recorder = lazy_recorder
     @program.virtual_files << virtual_file
     infer_reuse_record.try &.method_list_frames.attach(generated_source, virtual_file)
     VirtualFile.current_program_files = @program.virtual_files
-    parser.filename = virtual_file
-    parser.macro_expansion_pragmas = macro_expansion_pragmas
-    parser.visibility = visibility
-    parser.def_nest = 1 if current_def && !current_def.is_a?(External)
-    parser.fun_nest = 1 if current_def && current_def.is_a?(External)
-    parser.type_nest = 1 if inside_type
-    parser.wants_doc = @program.wants_doc?
-    generated_node = yield parser
-    FrontendAstDepth.check(generated_node, virtual_file) if @program.enforce_frontend_input_limits?
+    generated_node = FrontendAstDepth.parse(generated_source, virtual_file, enforces_limits: @program.enforce_frontend_input_limits?) do
+      parser = new_macro_parser(generated_source, vars)
+      parser.def_body_recorder = lazy_recorder
+      parser.filename = virtual_file
+      parser.macro_expansion_pragmas = macro_expansion_pragmas
+      parser.visibility = visibility
+      parser.def_nest = 1 if current_def && !current_def.is_a?(External)
+      parser.fun_nest = 1 if current_def && current_def.is_a?(External)
+      parser.type_nest = 1 if inside_type
+      parser.wants_doc = @program.wants_doc?
+      parse_expansion.call(parser)
+    end
     normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
     lazy_recorder.try &.attach_sources
     normalized_node
@@ -201,19 +213,8 @@ class Crystal::Program
       execute_macro_helper(compiled.filename, args)
     end
 
-    # A process-backed check can survive a failed helper. The ordinary
-    # compiler's parser exits the process on invalid bytes, so check the
-    # source first, including on a replay after an earlier success.
-    private def read_macro_source(filename : String) : String
-      content = File.read(filename)
-      if frontend_check? && !content.valid_encoding?
-        raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
-      end
-      content
-    end
-
     private def run_frontend_helper(filename : String, args : Array(String)) : MacroRunResult
-      source = Compiler::Source.new(filename, read_macro_source(filename))
+      source = Compiler::Source.new(filename, File.read(filename))
       output = TempExecutable.reserve("frontend-helper", Dir.tempdir)
       compile_frontend_helper(source, output)
       execute_macro_helper(output, args)
@@ -246,12 +247,10 @@ class Crystal::Program
   end
 
   {% unless flag?(:without_llvm) %}
-  # Compiles *filename* for the host. Only ordinary builds may select an
-  # existing executable using a timestamp or a compiler seed.
-  def macro_compile(filename : String) : CompiledMacroRun
+  def macro_compile(filename)
     time = Time.instant
 
-    source = read_macro_source(filename)
+    source = File.read(filename)
 
     # We store the executable relative to the cache directory for 'filename',
     # that way if it's already there from a previous compilation, and no file
@@ -273,22 +272,15 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    unless frontend_check?
-      if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-        return CompiledMacroRun.new(executable_path, time.elapsed, true)
-      end
-
-      if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
-      end
+    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+      return CompiledMacroRun.new(executable_path, time.elapsed, true)
     end
 
-    input = Compiler::Source.new(filename, source)
-    result = if frontend_check?
-               compile_frontend_helper(input, executable_path)
-             else
-               host_compiler.compile(input, executable_path)
-             end
+    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
+      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+    end
+
+    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use

@@ -562,13 +562,21 @@ accept a number too large for a wasm32 word. Callers that parse native
 limits directly with `FrontendMemoryLimit.bytes` retain that method's
 positive host-size range.
 
-A positive cap includes the heap already allocated at the start of the
-check. A cap smaller than that heap exits with status 3 even for a tiny
-source. Leave room for other linear memory, stack space and the host. A collector-off ceiling must be lower
-than the cap. The frontend rejects an invalid setting with exit 1 and
-reports actual heap exhaustion with exit 3. In an embedding process,
-call `FrontendMemoryLimit.reset` when a check ends to release the cap
-and restore the prior allocation-failure callback.
+The command checks the memory settings, target, profile, warning paths
+and entry encoding before installing a limit. An invalid setting exits
+with status 1, even with a one-byte cap. An unreadable entry reports
+`Error: cannot read file 'PATH'` and exits with status 1.
+
+A positive cap includes the heap already allocated, including the input.
+If the starting heap is larger than the cap or a later allocation needs
+more space than the cap allows, the process exits with status 3. Leave
+room for other linear memory, stack space and the host. A collector-off
+ceiling must be lower than the cap.
+
+The collector has one cap per process. Run one capped check at a time.
+Call `FrontendMemoryLimit.reset` when the check ends to release the cap
+and restore the host's allocation-failure callback before the next check.
+Use separate processes or Wasm instances for simultaneous capped checks.
 
 ## Checking a project with templates
 
@@ -595,12 +603,13 @@ already answers this command. The live version takes precedence. Other
 commands still use the profile, and ordinary native builds retain their
 existing macro execution and caching behavior.
 
-When embedding the native compiler in an editor, enable
-`program.frontend_check = true` for checks that use native macro helpers.
-Each invocation builds a private helper from the current source. If the
-helper fails to compile, the first diagnostic identifies the calling
-`run` and the nested diagnostics identify the helper. The LLVM-free
-browser frontend continues to support the built-in ECR helper only.
+When embedding the native compiler in an editor, set both switches on
+the program. Set `program.frontend_check = true` for a fresh private
+helper on every `run`. Set `program.enforce_frontend_input_limits = true`
+to check the encoding and syntax depth of each entry, required file and
+macro expansion. A failed helper compilation reports the calling `run`
+first, followed by the helper's diagnostic frames. The LLVM-free browser
+frontend supports the built-in ECR helper only.
 
 ### Target profiles and warnings
 
@@ -622,7 +631,8 @@ warnings the command actually reports.
 ### Source limits
 
 Each entry, required file, prelude and macro expansion can have up to
-128 nested syntax nodes. The root counts as one. The frontend reports
+128 nested syntax nodes. The root counts as one. Parameter annotations
+and declaration names count as children. The frontend reports
 `syntax nesting too deep (exceeds 128)` at the first node over the limit
 before normalization. A non-UTF-8 source reports `malformed UTF-8 source`
 at the start of that file. Both errors exit with status 1. Correct the

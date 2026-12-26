@@ -153,16 +153,17 @@ module Crystal
         ceiling = if ceiling_text = collector_off_ceiling_text
                     GCTuning.collector_off_ceiling_bytes(ceiling_text, limit)
                   end
-        # A collector-off fallback must chain to the limit's exit handler.
-        # Validate both settings before either one changes global GC state.
-        FrontendMemoryLimit.apply(bytes.to_u64)
-        GCTuning.turn_off_collector_until(ceiling) if ceiling
       rescue ex : Crystal::Error
         STDERR.puts "Error: #{ex.message}"
         exit 1
       end
 
-      source_code = File.read(filename)
+      source_code = begin
+        File.read(filename)
+      rescue IO::Error
+        STDERR.puts "Error: cannot read file '#{filenames.first}'"
+        exit 1
+      end
       profile = if path = profile_path
                   begin
                     FrontendTargetProfile.load(path)
@@ -177,7 +178,8 @@ module Crystal
       target ||= profile.try(&.target)
 
       begin
-        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path, list_of_excluded_warning_paths)
+        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path,
+          list_of_excluded_warning_paths, bytes, ceiling)
       rescue ex : Crystal::CodeError
         ex.color = color
         if error_format == "json"
@@ -211,11 +213,9 @@ module Crystal
       profile : FrontendTargetProfile? = nil,
       record_profile_path : String? = nil,
       list_of_excluded_warning_paths : Array(String) = [] of String,
+      memory_limit_bytes : UInt32 = 0_u32,
+      collector_off_ceiling : UInt64? = nil,
     ) : Nil
-      unless source_code.valid_encoding?
-        raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
-      end
-
       progress_tracker = ProgressTracker.new
       progress_tracker.stats = stats
 
@@ -228,18 +228,21 @@ module Crystal
       program.flags.concat(defines)
       profile.try &.apply(program)
       FrontendTargetProfile.configure_warnings(program, list_of_excluded_warning_paths)
-      # Crystal::VERSION and its peers (Crystal 1.22 defines them once the
-      # target and the flags are known, not when the program is made).
-      program.define_crystal_constants
-      program.recorded_macro_shell_output_by_command = {} of String => String if record_profile_path
 
       node = progress_tracker.stage("Parse") do
-        program.requires.add filename
-        parser2 = program.new_parser(source_code)
-        parser2.filename = filename
-        parsed = parser2.parse.as(ASTNode)
+        parsed = FrontendAstDepth.parse(source_code, filename, enforces_limits: true) do
+          # Validate the entire request before changing the collector. Its
+          # fallback must chain to the limit's allocation failure handler.
+          FrontendMemoryLimit.apply(memory_limit_bytes.to_u64)
+          GCTuning.turn_off_collector_until(collector_off_ceiling) if collector_off_ceiling
 
-        check_ast_depth(parsed, filename)
+          program.define_crystal_constants
+          program.recorded_macro_shell_output_by_command = {} of String => String if record_profile_path
+          program.requires.add filename
+          parser = program.new_parser(source_code)
+          parser.filename = filename
+          parser.parse
+        end
 
         location = Location.new(program.filename, 1, 1)
         nodes = Expressions.new([Require.new(prelude).at(location), parsed] of ASTNode)

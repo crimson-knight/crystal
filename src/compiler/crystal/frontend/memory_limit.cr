@@ -84,6 +84,8 @@ module Crystal
 
     # Restores the host callback and removes a limit owned by the frontend.
     # A second reset leaves the host's current settings untouched.
+    # The cap belongs to the process. Run one capped check at a time
+    # and finish its reset before the next check starts.
     def self.reset : Nil
       CALLBACK_LOCK.synchronize do
         if previous = @@previous_handler

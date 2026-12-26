@@ -168,6 +168,46 @@ describe Crystal::FrontendMemoryLimit do
       Crystal::FrontendMemoryLimit.reset
     end
 
+    it "permits heap growth past a released cap only after reset or zero" do
+      if action = ENV["CRYSTAL_SPEC_FRONTEND_LIMIT_TRANSITION"]?
+        # Run each transition in a fresh process. The active cap deliberately
+        # terminates this child from the collector's allocation handler.
+        before = Crystal::GCTuning.full_heap_bytes
+        limit = before + 4_194_304_u64
+        Crystal::FrontendMemoryLimit.apply(limit)
+        Crystal::GCTuning.full_heap_bytes.should be <= limit
+        STDOUT.puts "installed frontend limit"
+        STDOUT.flush
+        case action
+        when "reset" then Crystal::FrontendMemoryLimit.reset
+        when "zero"  then Crystal::FrontendMemoryLimit.apply(0_u64)
+        when "hold"  then nil
+        else              fail "unexpected frontend heap transition"
+        end
+        block = Bytes.new((limit + 1_u64).to_u32, 0x2a_u8)
+        Crystal::GCTuning.full_heap_bytes.should be > limit
+        block.last.should eq(0x2a_u8)
+        STDOUT.puts "grew past frontend limit"
+      else
+        executable = Process.executable_path || PROGRAM_NAME
+        {"hold", "reset", "zero"}.each do |transition|
+          output = IO::Memory.new
+          errors = IO::Memory.new
+          status = Process.run(executable, ["--example", "permits heap growth past a released cap"],
+            env: {"CRYSTAL_SPEC_FRONTEND_LIMIT_TRANSITION" => transition}, output: output, error: errors)
+          output.to_s.should contain("installed frontend limit")
+          if transition == "hold"
+            status.exit_code.should eq(3)
+            errors.to_s.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+            output.to_s.should_not contain("grew past frontend limit")
+          else
+            status.exit_code.should eq(0)
+            output.to_s.should contain("grew past frontend limit")
+          end
+        end
+      end
+    end
+
     context "at the boundary of an absent limit" do
       it "keeps the current callback through repeated resets" do
         original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn

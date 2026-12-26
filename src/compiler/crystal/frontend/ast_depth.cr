@@ -38,8 +38,28 @@ module Crystal
           end
           @child_depth = depth + 1_u8
           node.accept_children(self)
+          # The generic visitor skips annotation arguments on parameters
+          # and treats declaration names as bindings. Both count as syntax.
+          case node
+          when Arg
+            node.parsed_annotations.try &.each &.accept self
+          when ClassDef, ModuleDef, AnnotationDef, LibDef, EnumDef, Alias
+            node.name.accept self
+          end
         end
       end
+    end
+
+    # Check bytes before constructing a lexer. Every frontend file and
+    # expansion has its own root, checked before normalization or cloning.
+    # The native compiler enables this explicitly for an embedded check.
+    def self.parse(source : String, filename : String | VirtualFile, *, enforces_limits : Bool, &parse_root : -> ASTNode) : ASTNode
+      if enforces_limits && !source.valid_encoding?
+        raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
+      root = parse_root.call
+      check(root, filename) if enforces_limits
+      root
     end
 
     # Checks *root* without recursing through its full depth. Uses *filename*

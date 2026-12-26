@@ -27,7 +27,7 @@ module Crystal
       a_macro.is_a?(Macro) ? a_macro : nil
     end
 
-    def define_method_from_method_missing(method_missing, signature, original_call)
+    def define_method_from_method_missing(method_missing : Macro, signature : CallSignature, original_call : Call) : Bool
       args_nodes = [] of ASTNode
       named_args_nodes = nil
       args_nodes_names = [] of {String?, String} # external <-> internal name
@@ -73,9 +73,11 @@ module Crystal
       # token is `def`
       macro_vars = Set(String).new
       args_nodes_names.each { |_, name| macro_vars << name }
-      expands_to_def = starts_with_def?(expanded_macro)
+      expands_to_def = false
       generated_nodes =
         program.parse_macro_source(expanded_macro, macro_expansion_pragmas, method_missing, method_missing, macro_vars) do |parser|
+          # Lex only after the frontend has validated the expansion's bytes.
+          expands_to_def = starts_with_def?(expanded_macro)
           if expands_to_def
             parser.parse
           else

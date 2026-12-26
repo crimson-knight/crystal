@@ -1115,7 +1115,7 @@ module Crystal
         # Discover require graph and parse files in parallel if enabled.
         # Only runs in incremental mode — this double-parses the entire program
         # to pre-populate the parse cache, which is wasteful for one-shot builds.
-        if @incremental && parallel_parse?
+        if @incremental && !program.enforce_frontend_input_limits? && parallel_parse?
           begin
             discoverer = RequireGraphDiscoverer.new(program)
             discovered_files = discoverer.discover(nodes, prelude)
@@ -1141,12 +1141,14 @@ module Crystal
       end
     end
 
-    private def parse(program, source : Source)
-      program.infer_reuse_record.try &.add_source(source.filename, source.code)
-      parser = program.new_parser(source.code)
-      parser.filename = source.filename
-      parser.wants_doc = wants_doc?
-      parser.parse
+    private def parse(program : Program, source : Source) : ASTNode
+      FrontendAstDepth.parse(source.code, source.filename, enforces_limits: program.enforce_frontend_input_limits?) do
+        program.infer_reuse_record.try &.add_source(source.filename, source.code)
+        parser = program.new_parser(source.code)
+        parser.filename = source.filename
+        parser.wants_doc = wants_doc?
+        parser.parse
+      end
     rescue ex : InvalidByteSequenceError
       stderr.print colorize("Error: ").red.bold
       stderr.print colorize("file '#{Crystal.relative_filename(source.filename)}' is not a valid Crystal source file: ").bold
