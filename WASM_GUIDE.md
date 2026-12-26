@@ -553,6 +553,27 @@ absolute source paths:
 `__FILE__` and `__DIR__` in your own code still expand to absolute paths.
 Check a build with `strings app.wasm | grep -c "$HOME"`, which should print 0.
 
+## Checking a project with templates
+
+The LLVM-free frontend expands `ECR.render` in process. Mount the standard
+library (including `prelude.cr` and `ecr/process.cr`) and each template at
+the path used by the application. The built-in helper takes the template path
+and the output buffer name. Other macro programs produce a diagnostic at
+the `run` call. A missing or unreadable template reports its path, and a
+template syntax error includes the template line and column.
+
+A macro can ask for `shards version` in the current directory or supply a
+single directory argument. Quote a path containing spaces. The frontend
+looks for the nearest `shard.yml` starting from that directory and reads
+the top-level `version` scalar. Include that manifest in the mounted project.
+A missing directory, a missing or null version, a duplicate key or malformed
+YAML fails the check. Quoted text such as `"null"` is a string.
+
+When upgrading, mount the current manifest even if a saved target profile
+already answers this command. The live version takes precedence. Other
+commands still use the profile, and ordinary native builds retain their
+existing macro execution and caching behavior.
+
 ## Troubleshooting
 
 ### "exceptions feature required"
