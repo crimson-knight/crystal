@@ -1670,6 +1670,37 @@ describe Crystal::MainVisitor do
         end
       end
 
+      [
+        "begin; value = 1; @@flag = value; end",
+        "(value = 1; @@flag = value)",
+        "(begin; value = 1; @@flag = value; end)",
+        "begin; (value = 1; value); @@flag = value; end",
+        "begin; @@flag = 1; @@flag = 2; end",
+        "begin; value = 1; setflag; end",
+        "begin; value = 1; @@flag = value; rescue; value = 2; end",
+        "begin; value = 1; ensure; @@flag = 2; end",
+      ].each do |group|
+        it "takes `#{group}` as one statement" do
+          expect_only_flag_thread_local("@[ThreadLocal]; #{group}")
+        end
+
+        ["()", "nothing", "(nothing)", "{% if false %} @@other = 1 {% end %}", "(); nothing; {% value = 1 %}"].each do |nothing|
+          it "takes `#{group}` as one statement past `#{nothing}`" do
+            expect_only_flag_thread_local("@[ThreadLocal]; #{nothing}; #{group}")
+          end
+        end
+
+        it "takes `#{group}` as one statement after a macro that expands to the annotation" do
+          ["{% begin %} @[ThreadLocal] {% end %}", "mark_next", "Example.mark_next"].each do |annotated|
+            expect_only_flag_thread_local("#{annotated}; #{group}", "macro mark_next; @[ThreadLocal]; end")
+          end
+        end
+      end
+
+      it "takes a write in the value of an assignment to a property as one statement" do
+        expect_only_flag_thread_local("@[ThreadLocal]; new.count ||= (@@flag = 1)", "def count; nil; end; def count=(value); end")
+      end
+
       it "takes a ThreadLocal that a macro expands to" do
         expect_only_flag_thread_local("{% begin %} @[ThreadLocal] {% end %}; @@flag = 1")
       end
@@ -1706,6 +1737,8 @@ describe Crystal::MainVisitor do
         "->{ @@flag = 1 }",
         "value = run { @@flag = 1 } if @@ready",
         "writeflag",
+        "begin; value = 1; @@flag; end",
+        "(value = 1; run { @@flag = 1 })",
       ].each do |statement|
         it "refuses ThreadLocal before `#{statement}`, which writes no class variable" do
           expect_thread_local_error("@[ThreadLocal]; #{statement}; @@flag = 2", THREAD_LOCAL_WITHOUT_WRITE)
@@ -1740,10 +1773,45 @@ describe Crystal::MainVisitor do
         "@@flag = @@other = 1"                                                  => {"@@other", "@@flag"},
         "if @@ready; @[ThreadLocal]; @@flag = 1; @@other = 2; end"              => {"@@flag", "@@other"},
         "{% begin %} @@flag = 1; {% if true %} @@other = 2 {% end %} {% end %}" => {"@@flag", "@@other"},
+        "begin; @@flag = 1; @@other = 2; end"                                   => {"@@flag", "@@other"},
+        "(@@flag = 1; @@other = 2)"                                             => {"@@flag", "@@other"},
+        "(begin; @@flag = 1; @@other = 2; end)"                                 => {"@@flag", "@@other"},
+        "begin; (@@flag = 1; @@other = 2); end"                                 => {"@@flag", "@@other"},
+        "begin; @@flag = 1; @@other = 2; rescue; end"                           => {"@@flag", "@@other"},
+        "begin; @@flag = 1; rescue; @@other = 2; end"                           => {"@@flag", "@@other"},
+        "begin; @@flag = 1; ensure; @@other = 2; end"                           => {"@@flag", "@@other"},
+        "nothing; begin; @@flag = 1; @@other = 2; end"                          => {"@@flag", "@@other"},
+        "(); (@@flag = 1; @@other = 2)"                                         => {"@@flag", "@@other"},
+        "{% if false %} 1 {% end %}; (@@flag = 1; @@other = 2)"                 => {"@@flag", "@@other"},
       }.each do |statement, (first, second)|
         it "refuses one ThreadLocal for the two class variables of `#{statement}`" do
           expect_thread_local_error("@[ThreadLocal]; #{statement}",
             "@[ThreadLocal] applies to one class variable, but the next statement writes #{first} and #{second}: put one annotation directly on each class variable write")
+        end
+      end
+
+      it "refuses one ThreadLocal of a macro for the two class variables of a group" do
+        ["{% begin %} @[ThreadLocal] {% end %}", "mark_next"].each do |annotated|
+          assert_error thread_local_example("#{annotated}; (@@flag = 1; @@other = 2)", "macro mark_next; @[ThreadLocal]; end"),
+            "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other"
+        end
+      end
+
+      it "takes a group as one statement in every kind of running code" do
+        {
+          "a block"              => "def self.mark; run { %s }; end; Example.mark",
+          "a proc"               => "def self.mark; ->{ %s }; end; Example.mark",
+          "a proc of a class"    => "->{ %s }",
+          "a constant's value"   => "MARK = begin; 1; %s; end; MARK",
+          "a proc in a constant" => "MARK = ->{ %s }; MARK",
+        }.each_value do |code|
+          source = "class Example; @@flag = 0; @@other = 0; def self.run(&); yield; end; #{code}; end"
+          program = semantic(source % "@[ThreadLocal]; (@@other; @@flag = 1)").program
+          vars = program.types["Example"].as(Crystal::ClassVarContainer).class_vars
+          vars.select { |_, var| var.thread_local? }.keys.should eq(["@@flag"])
+
+          expect_error_at_thread_local(source % "@[ThreadLocal]; (@@flag = 1; @@other = 2)",
+            "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other: put one annotation directly on each class variable write")
         end
       end
 

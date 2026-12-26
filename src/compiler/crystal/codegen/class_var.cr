@@ -177,6 +177,7 @@ class Crystal::CodeGenVisitor
 
   def read_class_var(node : ClassVar)
     set_current_debug_location node if @debug.line_numbers?
+    refuse_thread_local_picked_by_type(node)
     read_class_var(node.var)
   end
 
@@ -186,8 +187,42 @@ class Crystal::CodeGenVisitor
   end
 
   def read_class_var_ptr(node : ClassVar)
-    class_var = node.var
-    read_class_var_ptr(class_var)
+    refuse_thread_local_picked_by_type(node)
+    read_class_var_ptr(node.var)
+  end
+
+  private def refuse_thread_local_picked_by_type(node : ClassVar) : Nil
+    return unless picks_thread_local_by_type?(node.var)
+
+    node.raise "thread local class variable #{node.name} can't be reached by one call on #{node.var.owner.instance_type.devirtualize} and its subclasses yet: call each class on its own"
+  end
+
+  # Whether the function that picks *class_var* by the type of `self` would have
+  # to take the address of a thread local variable, which it can't do yet
+  # (https://github.com/crimson-knight/crystal/issues/543). A variable whose
+  # first value needs code is read through a function of its own instead.
+  private def picks_thread_local_by_type?(class_var : MetaTypeVar) : Bool
+    owner = class_var.owner
+    return false unless owner.is_a?(VirtualType) || owner.is_a?(VirtualMetaclassType)
+    return false if typed_fun?(@main_mod, "~#{class_var_global_name(class_var)}:read")
+
+    base_type = owner.base_type.instance_type
+    return true if reads_thread_local_directly?(base_type.lookup_class_var(class_var.name))
+
+    base_type.all_subclasses.any? do |subclass|
+      subclass.is_a?(ClassVarContainer) && reads_thread_local_directly?(subclass.lookup_class_var(class_var.name))
+    end
+  end
+
+  private def reads_thread_local_directly?(class_var : MetaTypeVar) : Bool
+    class_var.thread_local? && !reads_through_function?(class_var)
+  end
+
+  private def reads_through_function?(class_var : MetaTypeVar) : Bool
+    initializer = class_var.initializer
+    return false if !initializer || class_var.uninitialized? || class_var.no_init_flag?
+
+    !create_read_class_var_function(class_var, initializer).nil?
   end
 
   def read_class_var_ptr(class_var : MetaTypeVar)
@@ -237,10 +272,7 @@ class Crystal::CodeGenVisitor
       return
     end
 
-    initializer = class_var.initializer
-    reads_through_function = initializer && !class_var.uninitialized? && !class_var.no_init_flag? &&
-                             create_read_class_var_function(class_var, initializer)
-    define_class_var_global_in_main(class_var) unless reads_through_function
+    define_class_var_global_in_main(class_var) unless reads_through_function?(class_var)
   end
 
   # The main module's side of `get_global_var` for a class variable that is
