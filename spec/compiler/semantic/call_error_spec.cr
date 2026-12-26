@@ -613,5 +613,37 @@ describe "Call errors for numeric overloads" do
         end
       end
     end
+
+    it "reports the rejected Bool for every ordered subset of the overloads" do
+      signatures = COORDINATE_OVERLOADS.lines.select(&.includes?("def direction("))
+      signatures.size.should eq(4)
+      orders = 0_u8
+      (1_u8..4_u8).each do |size|
+        signatures.each_permutation(size.to_i32) do |order|
+          declarations = String.build do |source|
+            source << "module HeadingProbe\n  extend self\n"
+            order.each { |signature| source << signature << "\n  end\n" }
+            source << "end\n"
+          end
+
+          # One declaration accepts this pair exactly. Replacing either
+          # coordinate with Bool leaves that as the only common rejection.
+          vertical = order.first.includes?("vertical : Float32") ? "1.0_f32" : "1.0"
+          horizontal = order.first.includes?("horizontal : Float32") ? "2.0_f32" : "2.0"
+          assert_type(declarations + "HeadingProbe.direction(#{vertical}, #{horizontal})") { nil_type }
+          {
+            {"true, #{horizontal}", "#1"},
+            {"#{vertical}, true", "#2"},
+            {"horizontal: #{horizontal}, vertical: true", "'vertical'"},
+            {"vertical: #{vertical}, horizontal: true", "'horizontal'"},
+          }.each do |operands, rejected|
+            error = assert_error(declarations + "HeadingProbe.direction(#{operands})", "expected argument #{rejected} to 'HeadingProbe.direction'")
+            (error.message || "").should contain("not Bool")
+          end
+          orders += 1_u8
+        end
+      end
+      orders.should eq(64)
+    end
   end
 end
