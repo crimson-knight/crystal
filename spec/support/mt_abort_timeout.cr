@@ -1,6 +1,7 @@
 {% skip_file if flag?(:without_mt) %}
 
-private SPEC_TIMEOUT = 15.seconds
+require "spec"
+require "./example_timeout"
 
 Spec.around_each do |example|
   done = Channel(Exception?).new
@@ -15,10 +16,7 @@ Spec.around_each do |example|
   end
   {% end %}
 
-  timeout = SPEC_TIMEOUT
-  if example.example.all_tags.includes?("slow")
-    timeout *= 4
-  end
+  timeout = Spec::ExampleTimeout.for_tags(example.example.all_tags)
 
   select
   when res = done.receive

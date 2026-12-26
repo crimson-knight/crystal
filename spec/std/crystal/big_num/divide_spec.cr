@@ -24,29 +24,48 @@ private def random_limbs(random, count) : Array(Limb)
   limbs
 end
 
+private def division_checksum(a : Integer, b : Integer) : UInt64
+  q, r = a.divmod(b)
+  sum = q.to_u64! &+ r.to_u64!
+  q, r = a.tdivmod(b)
+  sum &+= q.to_u64! &+ r.to_u64! &+ (a % 7).to_u64! &+ a.tdiv(-5).to_u64!
+  sum &+= 1_u8 if a.divisible_by?(b)
+  sum
+end
+
+private def check_division_allocations(bytes : UInt64) : Nil
+  # Each operation runs on 5 × 4 × 1,000 pairs. One 16-byte allocation
+  # per pair costs at least 320,000 bytes. Allow less than one byte per
+  # pair for unrelated process-wide GC traffic (up to 4,080 on CI, #410).
+  bytes.should be < 20_000_u16
+end
+
 describe Crystal::BigNum::Integer do
   it "divides values of up to 128 bits with no heap allocation" do
     values = [Integer.new(UInt128::MAX), Integer.new(-(Int128::MAX // 3)), Integer.new(UInt64::MAX), Integer.new(-7), Integer.new((1_u128 << 64) + 5)]
     divisors = [Integer.new(3), Integer.new(-(1_i128 << 70) - 1), Integer.new(UInt64::MAX - 2), Integer.new(UInt128::MAX >> 1)]
+    # Warm every operation before reading the process-wide counter.
+    warm = 0_u64
+    values.each { |a| divisors.each { |b| warm &+= division_checksum(a, b) } }
+    # One pass, summed modulo 2^64 including the four divisible pairs.
+    warm.should eq(10_517_206_169_802_459_664_u64)
     sink = 0_u64
-    # Warm up first, so nothing lazily set up is counted.
-    values.each { |a| divisors.each { |b| sink &+= a.divmod(b)[1].to_u64! } }
     before = GC.stats.total_bytes
-    1_000.times do
+    1_000_u16.times do
       values.each do |a|
         divisors.each do |b|
-          q, r = a.divmod(b)
-          sink &+= q.to_u64! &+ r.to_u64!
-          q, r = a.tdivmod(b)
-          sink &+= q.to_u64! &+ r.to_u64! &+ (a % 7).to_u64! &+ a.tdiv(-5).to_u64!
-          sink &+= 1 if a.divisible_by?(b)
+          sink &+= division_checksum(a, b)
         end
       end
     end
-    # 28,000 calls; one allocation per call would be 16 bytes or more
-    # each. The runner itself may take a few bytes meanwhile.
-    (GC.stats.total_bytes - before).should be < 1_000
-    sink.should_not eq(0)
+    check_division_allocations(GC.stats.total_bytes - before)
+    sink.should eq(warm &* 1_000_u16)
+  end
+
+  it "refuses one byte of overhead per measured input pair" do
+    check_division_allocations(0_u64)
+    check_division_allocations(19_999_u64)
+    expect_raises(Spec::AssertionFailed) { check_division_allocations(20_000_u64) }
   end
 
   it "raises DivisionByZeroError for a zero divisor in every variant" do
