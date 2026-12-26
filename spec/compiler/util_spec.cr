@@ -35,6 +35,15 @@ describe Crystal do
           Crystal.relative_filename(other).should eq(other)
         end
       end
+
+      it "names the missing sibling in a file error" do
+        with_tempdir("app") do
+          source = File.expand_path("../application.cr")
+          expect_raises(File::NotFoundError, "application.cr") do
+            File.read(Crystal.relative_filename(source))
+          end
+        end
+      end
     end
 
     it "passes through empty and missing filenames" do
