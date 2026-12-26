@@ -39,12 +39,13 @@ end
 
 # Expects the compiler to reject *source_text* without writing a module.
 # Raises `ManagedCompilationError` with its diagnostics.
-def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
+def compile_refusal(source_text : String, *, emit : String? = nil, release : Bool = false) : Nil
   with_tempfile("refusal.cr", "refusal.wasm") do |input, output|
     File.write(input, source_text)
     diagnostics = IO::Memory.new
     flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
     flags << "--emit" << emit if emit
+    flags << "--release" if release
     status = Process.run("bin/crystal", flags, error: diagnostics)
     status.exit_code.should eq(1)
     File.exists?(output).should be_false

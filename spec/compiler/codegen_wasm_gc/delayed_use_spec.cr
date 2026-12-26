@@ -1,0 +1,400 @@
+require "./spec_helper"
+
+# A refusal must identify the input expression before producing an output
+# module. Both command modes must point to the same line and column.
+private def delayed_error(source : String) : String
+  plain = expect_raises(ManagedCompilationError, /refusal\.cr:\d+:\d+/) { compile_refusal(source) }
+  optimized = expect_raises(ManagedCompilationError, /refusal\.cr:\d+:\d+/) { compile_refusal(source, release: true) }
+  message = plain.message || ""
+  message[/refusal\.cr:\d+:\d+/].should eq((optimized.message || "")[/refusal\.cr:\d+:\d+/])
+  reason = "wasm32-gc does not support a delayed read of "
+  message.should contain(reason)
+  (optimized.message || "").should contain(reason)
+  message
+end
+
+describe "WasmGC delayed transfers" do
+  before_each { require_wasm_gc_tools }
+
+  describe "#read_choice" do
+    it "uses a snapshot through a second construct when only another local changes" do
+      source = <<-'CRYSTAL'
+        def relay(&)
+          yield
+        end
+        def read(flag : Bool) : Int32?
+          number = flag ? 7 : nil
+          other = 0
+          begin
+            relay { number }
+          ensure
+            other = 2
+            puts other
+          end
+        end
+        puts (read(true) || 0)
+        puts (read(false) || 0)
+        CRYSTAL
+      expected = "2\n7\n2\n0\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "retains the saved overload for unread arguments whose tags become nil or a reference" do
+        source = <<-'CRYSTAL'
+          def show(value : Int32, later : Int32) : Nil
+            puts "int"
+          end
+          def show(value : String, later : Int32) : Nil
+            puts "string"
+          end
+          def show(value : Bool, later : Int32) : Nil
+            puts "bool"
+          end
+          def show(value : Nil, later : Int32) : Nil
+            puts "nil"
+          end
+          def check(flag : Bool) : Nil
+            optional = flag ? 1 : nil
+            integer = flag ? 2 : "before"
+            answer = flag ? true : "before"
+            show(optional, (optional = nil; 0))
+            show(integer, (integer = "after"; 0))
+            show(answer, (answer = "after"; 0))
+          end
+          check(true)
+          check(false)
+          CRYSTAL
+        expected = "int\nint\nbool\nnil\nstring\nstring\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
+      it "preserves an unused narrowed receiver and unused proc and block arguments" do
+        source = <<-'CRYSTAL'
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def tick(order : Int32) : Int32
+              5
+            end
+          end
+          def issue(flag : Bool, &) : Nil
+            value = flag ? Tag.new(1) : nil
+            if value
+              yield value, (value = nil; 3)
+            end
+          end
+          def report(flag : Bool) : Nil
+            receiver = flag ? Tag.new(1) : 2
+            if receiver.is_a?(Tag)
+              puts receiver.tick((receiver = 8; 0))
+            end
+            call = ->(tag : Tag, order : Int32) { puts order; nil }
+            value = flag ? Tag.new(4) : nil
+            if value
+              call.call(value, (value = nil; 3))
+            end
+          end
+          report(true)
+          issue(true) { |tag, order| puts order }
+          CRYSTAL
+        expected = "5\n3\n3\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
+      it "keeps a receiver with a block and a widened yield when the location stays unchanged" do
+        source = <<-'CRYSTAL'
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def run(&) : Int32
+              yield
+              @number
+            end
+          end
+          def test(flag : Bool, &) : Nil
+            value = flag ? 1 : "s"
+            yield value, 2
+            yield nil, 3
+          end
+          def check(flag : Bool) : Nil
+            receiver = flag ? Tag.new(7) : 1
+            if receiver.is_a?(Tag)
+              puts receiver.run { puts 6 }
+            end
+          end
+          check(true)
+          test(true) do |item, order|
+            puts item if item.is_a?(Int32)
+            puts order
+          end
+          CRYSTAL
+        expected = "6\n7\n1\n2\n3\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a changed local delivered by an inner handler, loop or block call" do
+        {
+          "(begin; value; rescue; value; end)",
+          "(begin; value; ensure; puts 1; end)",
+          "(while true; break value; end)",
+          "relay { value }",
+        }.each do |expression|
+          source = <<-CRYSTAL
+            def relay(&)
+              yield
+            end
+            def read(flag : Bool) : Int32?
+              value = flag ? 7 : nil
+              begin
+                return #{expression}
+              ensure
+                value = nil
+              end
+            end
+            puts read(true).nil?
+            CRYSTAL
+          delayed_error(source).should contain("across a possible replacement")
+        end
+      end
+
+      it "refuses a proc call that can change a captured cell through a second handler" do
+        source = <<-'CRYSTAL'
+          def read(flag : Bool) : Int32?
+            value = flag ? 7 : nil
+            clear = -> { value = nil }
+            begin
+              begin
+                value
+              rescue
+                value
+              end
+            ensure
+              clear.call
+            end
+          end
+          puts read(true).nil?
+          CRYSTAL
+        delayed_error(source).should contain("(Int32 | Nil)")
+      end
+
+      it "refuses an observed scalar replacement and a narrowed optional struct at exit" do
+        source = <<-'CRYSTAL'
+          def show(value : Int32, order : Int32) : Nil
+            puts value
+          end
+          def show(value : Nil, order : Int32) : Nil
+            puts "nil"
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? 1 : nil
+            show(value, (value = nil; 0))
+          end
+          check(true)
+          CRYSTAL
+        delayed_error(source).should contain("(Int32 | Nil)")
+        delayed_error(<<-'CRYSTAL').should contain("Tag")
+          struct Tag
+            def initialize(@value : Int32)
+            end
+            def value : Int32
+              @value
+            end
+          end
+          def read(flag : Bool) : Tag
+            value = flag ? Tag.new(4) : nil
+            begin
+              return value if value
+            ensure
+              value = nil
+            end
+            Tag.new(0)
+          end
+          puts read(true).value
+          CRYSTAL
+      end
+
+      it "refuses a multi-target getter when a call from ensure can change the field" do
+        source = <<-'CRYSTAL'
+          class Cup
+            def initialize(@value : Int32 | String)
+            end
+            def value : Int32 | String
+              @value
+            end
+            def clear(@value : Int32 | String) : Nil
+            end
+          end
+          class Mug < Cup
+            def value : Int32 | String
+              @value
+            end
+          end
+          def read(cup : Cup) : Int32 | String
+            return cup.value
+          ensure
+            cup.clear("gone")
+          end
+          def check(flag : Bool) : Nil
+            puts read(flag ? Cup.new(1) : Mug.new(3)).is_a?(String)
+          end
+          check(true)
+          CRYSTAL
+        delayed_error(source).should contain("(Int32 | String)")
+      end
+
+      it "refuses a change across a widened yield or inside a receiver's block" do
+        delayed_error(<<-'CRYSTAL').should contain("(Int32 | String)")
+          def hand(flag : Bool, &) : Nil
+            value = flag ? 1 : "s"
+            yield value, (value = 8)
+            yield nil, 0
+          end
+          hand(true) { |value, order| puts value if value.is_a?(Int32) }
+          CRYSTAL
+        delayed_error(<<-'CRYSTAL').should contain("Tag")
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def run(&) : Int32
+              yield
+              @number
+            end
+          end
+          def test(flag : Bool) : Nil
+            value = flag ? Tag.new(1) : 2
+            if value.is_a?(Tag)
+              puts value.run { value = 8; value = Tag.new(9) }
+            end
+          end
+          test(true)
+          CRYSTAL
+      end
+    end
+  end
+
+  describe "#read_payload" do
+    it "selects on the earlier tag and copies matching scalar fields to a delayed argument" do
+      source = <<-'CRYSTAL'
+        struct Red
+          def initialize(@number : Int32)
+          end
+          def number : Int32
+            @number
+          end
+        end
+        struct Blue
+          def initialize(@number : Int32)
+          end
+          def number : Int32
+            @number
+          end
+        end
+        def show(value : Red, order : Int32) : Nil
+          puts "red"
+          puts value.number
+        end
+        def show(value : Blue, order : Int32) : Nil
+          puts "blue"
+          puts value.number
+        end
+        def check(flag : Bool) : Nil
+          value = flag ? Red.new(1) : Blue.new(2)
+          show(value, (value = Blue.new(8); 0))
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "red\n8\nblue\n8\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "uses a compatible reference field on a read-only receiver" do
+        source = <<-'CRYSTAL'
+          struct Red
+            def initialize(@label : String)
+            end
+            def read(order : Int32) : String
+              @label
+            end
+          end
+          struct Blue
+            def initialize(@label : String)
+            end
+            def read(order : Int32) : String
+              @label
+            end
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? Red.new("old") : Blue.new("other")
+            puts value.read((value = Blue.new("new"); 0))
+          end
+          check(true)
+          CRYSTAL
+        run_managed_source(source).should eq("new\n")
+        run_managed_source(source, release: true).should eq("new\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses dissimilar fields and a write that would target a rebuilt copy" do
+        delayed_error(<<-'CRYSTAL').should contain("across a possible replacement")
+          struct Small
+            def initialize(@value : Int32)
+            end
+            def read(order : Int32) : Int32
+              @value
+            end
+          end
+          struct Large
+            def initialize(@value : Int64)
+            end
+            def read(order : Int32) : Int32
+              5
+            end
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? Small.new(1) : Large.new(2_i64)
+            puts value.read((value = Large.new(8_i64); 0))
+          end
+          check(true)
+          CRYSTAL
+        delayed_error(<<-'CRYSTAL').should contain("Color")
+          abstract struct Color
+            def initialize(@number : Int32)
+            end
+            def number : Int32
+              @number
+            end
+          end
+          struct Red < Color
+            def bump(order : Int32) : Int32
+              @number += 1
+              @number
+            end
+          end
+          struct Blue < Color
+            def bump(order : Int32) : Int32
+              @number += 10
+              @number
+            end
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? Red.new(1) : Blue.new(2)
+            puts value.bump((value = Blue.new(8); 0))
+            puts value.number
+          end
+          check(true)
+          CRYSTAL
+      end
+    end
+  end
+end
