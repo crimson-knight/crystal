@@ -1733,6 +1733,10 @@ describe Crystal::MainVisitor do
         expect_only_flag_thread_local("{% begin %} @[ThreadLocal] {% end %}; @@flag = 1")
       end
 
+      it "keeps ThreadLocal from verbatim for the following write" do
+        expect_only_flag_thread_local("{% verbatim do %}@[ThreadLocal]{% end %}; @@flag = 1")
+      end
+
       it "checks every annotation on a guarded write" do
         assert_error <<-CRYSTAL, "class variables can only be annotated with ThreadLocal"
           annotation Tag; end
@@ -1776,6 +1780,8 @@ describe Crystal::MainVisitor do
       [
         "@[ThreadLocal]",
         "@@flag = 1; @[ThreadLocal]",
+        "(1; @[ThreadLocal]); @@flag = 1",
+        "begin; 1; @[ThreadLocal]; end; @@flag = 1",
         "@[ThreadLocal]; {% if false %} @@flag = 1 {% end %}",
         "@[ThreadLocal]; nothing",
         "run { @[ThreadLocal] }; @@flag = 1",

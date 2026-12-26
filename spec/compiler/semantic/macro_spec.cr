@@ -1477,7 +1477,38 @@ describe "Semantic: macro" do
       CRYSTAL
   end
 
+  it "exposes a flat block body to a macro after a call (#534)" do
+    assert_type(<<-CRYSTAL) { int32 }
+      macro last_statement(&block)
+        {{ block.body.expressions[2] }}
+      end
+
+      last_statement do
+        one
+        begin
+          false
+          3
+        end
+      end
+      CRYSTAL
+  end
+
   describe "skip_file macro directive" do
+    it "keeps the last value before a nested skip after a call (#534)" do
+      assert_type(<<-CRYSTAL) { int32 }
+        def one
+          1
+        end
+
+        x = begin
+          one
+          begin
+            {% skip_file %}
+          end
+        end
+        CRYSTAL
+    end
+
     it "skips expanding the rest of the current file" do
       res = semantic(<<-CRYSTAL)
         class A
