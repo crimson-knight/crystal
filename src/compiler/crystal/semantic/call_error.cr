@@ -362,13 +362,14 @@ class Crystal::Call
   record BlockMismatch
   record ExtraNamedArguments, names : Array(String), similar_names : Array(String?)
   record ArgumentsAlreadySpecified, names : Array(String)
+  record ArgumentsTypeMismatch, errors : Array(ArgumentTypeMismatch)
   record ArgumentTypeMismatch,
     index_or_name : (Int32 | String),
     expected_type : Type | ASTNode,
     actual_type : Type,
     extra_types : Array(Type)?
 
-  record ArgumentsTypeMismatch, errors : Array(ArgumentTypeMismatch) do
+  struct ArgumentsTypeMismatch
     # Report the first argument every candidate rejects outright. An
     # absent entry is a match and extra types indicate partial coverage.
     # With no common rejection, prefer the earliest partial match, if any.
