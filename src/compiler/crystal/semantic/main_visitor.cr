@@ -870,15 +870,8 @@ module Crystal
     end
 
     def visit(node : Expressions)
-      exp_count = node.expressions.size
-      node.expressions.each_with_index do |exp, i|
-        if i == exp_count - 1
-          visit_statement(exp)
-          node.bind_to exp
-        else
-          ignoring_type_filters { visit_statement(exp) }
-        end
-      end
+      visit_statements(node, 0_u32, node.expressions.size.to_u32)
+      refuse_pending_thread_local unless node.keyword.none?
 
       if node.empty?
         node.set_type(@program.nil)
@@ -910,21 +903,71 @@ module Crystal
 
     @thread_local_selection : ThreadLocalSelection?
 
-    private def visit_statement(statement : ASTNode) : Nil
-      thread_local = pending_thread_local unless statement.is_a?(Annotation) || statement.is_a?(Nop)
+    # Visit each flat element exactly once. Only a waiting ThreadLocal needs
+    # to know which elements came from a single statement.
+    private def visit_statements(node : Expressions, index : UInt32, limit : UInt32) : Nil
+      scope = nil
+      while index < limit
+        statement = node[index]
+        thread_local = pending_thread_local
+        if thread_local
+          group = node.statement_group(statement)
+          refuse_thread_local(thread_local) if scope && !scope.includes?(group)
+
+          # Select the outermost group inside the annotation's own group.
+          if group && !group.same?(scope)
+            while (parent = group.parent) && !parent.same?(scope)
+              group = parent
+            end
+            stop = index + 1
+            while stop < limit && group.includes?(node.statement_group(node[stop]))
+              stop += 1
+            end
+            visit_statement(node, index, stop, thread_local) do
+              visit_statements(node, index, stop)
+              refuse_pending_thread_local
+            end
+            index = stop
+            next
+          end
+        end
+
+        if statement.is_a?(Annotation) || statement.is_a?(Nop)
+          thread_local = nil
+        end
+        visit_statement(node, index, index + 1, thread_local) do
+          if index == node.expressions.size - 1
+            statement.accept self
+            node.bind_to statement
+          else
+            ignoring_type_filters { statement.accept self }
+          end
+        end
+        if (pending = pending_thread_local) && !pending.same?(thread_local)
+          scope = node.statement_group(statement)
+        end
+        index += 1
+      end
+      refuse_pending_thread_local if scope
+    end
+
+    private def visit_statement(node : Expressions, index : UInt32, stop : UInt32, thread_local : Annotation?, &) : Nil
       unless thread_local && (annotations = read_annotations)
-        statement.accept self
+        yield
         return
       end
 
       enclosing = @thread_local_selection
       selection = ThreadLocalSelection.new(annotations, thread_local, enclosing)
       @thread_local_selection = selection
-      statement.accept self
+      yield
       @thread_local_selection = enclosing
       return if selection.class_var
 
-      refuse_thread_local(thread_local) unless expands_to_no_statement?(statement)
+      while index < stop
+        refuse_thread_local(thread_local) unless expands_to_no_statement?(node[index])
+        index += 1
+      end
 
       # The next statement takes these, and any that this one expanded to.
       if inner_annotations = @annotations

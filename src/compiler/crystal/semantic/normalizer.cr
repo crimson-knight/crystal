@@ -41,12 +41,10 @@ module Crystal
     def transform(node : Expressions)
       exps = [] of ASTNode
       node.expressions.each do |exp|
-        # A list without `begin ... end` or `( ... )`, such as a source given to
-        # the compiler, is no statement: its own statements belong here.
-        plain_list = exp.is_a?(Expressions) && exp.keyword.none?
         new_exp = exp.transform(self)
         if new_exp
-          if new_exp.is_a?(Expressions) && (plain_list || !may_have_annotation?(exps))
+          if new_exp.is_a?(Expressions)
+            merge_statement_groups(node, exp, new_exp)
             exps.concat new_exp.expressions
           else
             exps << new_exp
@@ -63,23 +61,20 @@ module Crystal
       end
     end
 
-    # Whether the statement after *exps* can have an annotation before it.
-    # `begin ... end`, `( ... )` or a statement lowered to several is then one
-    # statement, and the annotation is about all of it, so its list stays whole.
-    # A macro may expand to an annotation, or to nothing after one.
-    #
-    # The answer depends on this list alone. What the list belongs to is not known
-    # here: a macro's output is normalized by itself, and a block can turn into a
-    # proc later.
-    private def may_have_annotation?(exps : Array(ASTNode)) : Bool
-      case previous = exps.reverse_each.find { |exp| !exp.is_a?(Nop) }
-      when Annotation, Expressions, MacroExpression, MacroIf, MacroFor, MacroVerbatim
-        true
-      when Call
-        receiver = previous.obj
-        receiver.nil? || receiver.is_a?(Path)
-      else
-        false
+    # A source file is a plain list. Preserve just its inner groups. A written
+    # group or one statement lowered to several also has a boundary of its own.
+    private def merge_statement_groups(list : Expressions, original : ASTNode, merged : Expressions) : Nil
+      outer = Expressions::StatementGroup.new unless original.is_a?(Expressions) && original.keyword.none?
+      copies = nil
+      merged.expressions.each do |statement|
+        group = merged.statement_group(statement)
+        if group && outer
+          copies ||= {} of Expressions::StatementGroup => Expressions::StatementGroup
+          group = group.inside(outer, copies)
+        end
+        if mark = group || outer
+          list.mark_statement(statement, mark)
+        end
       end
     end
 

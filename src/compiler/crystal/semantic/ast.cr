@@ -1386,7 +1386,7 @@ module Crystal
     # b.cr`). A `skip_file` in one of those sources ends that source alone
     # (see `TopLevelVisitor#visit(Expressions)`); in any other `Expressions`
     # it ends the rest of the list.
-    property? holds_the_sources_given_to_the_compiler = false
+    flag_property? holds_the_sources_given_to_the_compiler, 2
   end
 
   # Fictitious node that means "all these nodes come from this file"
