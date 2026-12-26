@@ -2,6 +2,26 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **`@[Bounds]` states a method's accepted inputs once.** The new built-in
+  annotation goes directly above a `def` and names ordinary typed parameters
+  (and `returns`): a range for a number, a String's characters, an Array's
+  items or the bytes of a `Bytes`; a list of allowed values; `:non_nil` or
+  `:nilable`. A limit may name a constant (`1..MAX_PORT`, `-LIMIT..LIMIT`),
+  and a rule may name the exception class and message the method raises. The
+  compiler checks every declaration, used or not. The annotation declares;
+  the method keeps its own guard.
+
+  Upgrade notes: the annotation is `Crystal::MethodBounds`, and `@[Bounds]` names
+  it wherever a program has no annotation of its own called `Bounds`. No
+  top-level name is taken: your own `Bounds` type or annotation keeps
+  working. The standard library's own methods carry no `@[Bounds]` yet.
+
+  A `@[Bounds]` above anything but a method is an error in `crystal build`
+  and `crystal docs`. One written inside a method, a `fun`, a constant's value
+  or a `typeof` is an error when the compiler types that code: in a method
+  nothing calls it goes unreported (#555), and `crystal docs` accepts it.
+  Every other annotation behaves as before.
+
 - **LLVM bitcode emission** works with `--no-cache` and
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
   unoptimized module as a cached native build. A bitcode file that cannot be
@@ -112,26 +132,6 @@ of 1.22.3-incremental-11, but for one alias named below.
   platform, macOS included (`.github/workflows/release.yml`).
 
 ## crystal-alpha (crimson-knight fork), through 1.22.3-incremental-11
-
-- **`@[Bounds]` states a method's accepted inputs once.** The new built-in
-  annotation goes directly above a `def` and names ordinary typed parameters
-  (and `returns`): a range for a number, a String's characters, an Array's
-  items or the bytes of a `Bytes`; a list of allowed values; `:non_nil` or
-  `:nilable`. A limit may name a constant (`1..MAX_PORT`, `-LIMIT..LIMIT`),
-  and a rule may name the exception class and message the method raises. The
-  compiler checks every declaration, used or not. The annotation declares;
-  the method keeps its own guard.
-
-  Upgrade notes: the annotation is `Crystal::MethodBounds`, and `@[Bounds]` names
-  it wherever a program has no annotation of its own called `Bounds`. No
-  top-level name is taken: your own `Bounds` type or annotation keeps
-  working. The standard library's own methods carry no `@[Bounds]` yet.
-
-  A `@[Bounds]` above anything but a method is an error in `crystal build`
-  and `crystal docs`. One written inside a method, a `fun`, a constant's value
-  or a `typeof` is an error when the compiler types that code: in a method
-  nothing calls it goes unreported (#555), and `crystal docs` accepts it.
-  Every other annotation behaves as before.
 
 - **One Mica and one Beryl in the standard library, each from a tagged
   release.** The standard library carried three copies of Mica, each with its

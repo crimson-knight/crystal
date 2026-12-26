@@ -642,14 +642,17 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     with_project("bounds-end-of-file") do |project|
       message = "@[Bounds] applies to methods"
       method = "def read(x : Int32) : Int32\n  x\nend\n"
+      Dir.mkdir(File.join(project.directory, "parts"))
       {
-        "at the end of the first file" => {"require \"./first\"\nrequire \"./second\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
-        "above a require"              => {"@[Bounds(x: 1..2)]\nrequire \"./second\"\nputs read(1)\n", "", method, false},
-        "on the method"                => {"require \"./first\"\nrequire \"./second\"\nputs read(1)\n", "", "@[Bounds(x: 1..2)]\n#{method}", true},
+        "at the end of the first file"       => {"require \"./parts/first\"\nrequire \"./parts/second\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
+        "there, with one require for both"   => {"require \"./parts/*\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
+        "there, with the method in the main" => {"require \"./parts/first\"\n#{method}puts read(1)\n", "@[Bounds(x: 1..2)]\n", "", false},
+        "above a require"                    => {"@[Bounds(x: 1..2)]\nrequire \"./parts/second\"\nputs read(1)\n", "", method, false},
+        "on the method"                      => {"require \"./parts/*\"\nputs read(1)\n", "", "@[Bounds(x: 1..2)]\n#{method}", true},
       }.each_value do |(main, first, second, accepted)|
         project.write("main.cr", main)
-        project.write("first.cr", first)
-        project.write("second.cr", second)
+        project.write("parts/first.cr", first)
+        project.write("parts/second.cr", second)
         [["build", "main.cr", "-o", "app"], ["build", "--incremental", "main.cr", "-o", "app"], ["docs", "main.cr", "-o", "docs", "--project-name=P", "--project-version=1"]].each do |arguments|
           result = capture_result_within([crystal, *arguments], env: {"CRYSTAL_CACHE_DIR" => File.join(project.directory, "cache")}, chdir: project.directory)
           result.status.success?.should eq(accepted)

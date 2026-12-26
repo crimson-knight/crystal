@@ -619,6 +619,10 @@ describe "named limits" do
     bound_in("LIMIT : UInt8 = 255\n@[Bounds(x: 0..LIMIT)]\ndef read(x : UInt8)\nend").maximum.should eq(255)
     bound_in("LIMIT : Float32 = 1\n@[Bounds(x: 0.0..LIMIT)]\ndef read(x : Float64)\nend").maximum.should eq(1.0)
     bound_in("LIMIT : Int32? = 5\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend").maximum.should eq(5)
+    # Every constant's declaration is read before a limit is, and refuses this.
+    {"LIMIT : typeof(1) = 5", "LIMIT : typeof(1) = 2 + 3"}.each do |declaration|
+      expect_raises(Crystal::TypeException, "can't use 'typeof' here") { bound_in("#{declaration}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int32)\nend") }
+    end
     {"LIMIT : UInt8 = 256", "OTHER = 1\nLIMIT : UInt8 = OTHER", "LIMIT : Int32 = 0.5"}.each do |declaration|
       expect_raises(Crystal::TypeException, "cannot evaluate constant LIMIT for 'x': its value does not match its declared type") do
         bound_in("#{declaration}\n@[Bounds(x: 0..LIMIT)]\ndef read(x : Int64)\nend")
@@ -1222,6 +1226,16 @@ describe Crystal::SemanticVisitor do
       it "refuses Bounds above a lib type" do
         expect_raises(Crystal::TypeException, "@[Bounds] applies to methods") do
           top_level_semantic("lib LibSample\n@[Bounds(x: 1..2)]\ntype Handle = Int32\nend")
+        end
+      end
+
+      it "reports what is wrong with the program's own alias called Bounds" do
+        {
+          "alias Bounds = Missing"                       => "undefined constant Missing",
+          "annotation Later\nend\nalias Bounds = Latter" => "undefined constant Latter",
+          "alias Bounds = Bounds"                        => "infinite recursive definition of alias Bounds",
+        }.each do |declaration, message|
+          expect_raises(Crystal::TypeException, message) { top_level_semantic("#{declaration}\n@[Bounds(x: 1..2)]\ndef read(x : Int32)\nend") }
         end
       end
 

@@ -60,7 +60,8 @@ module Crystal::InferReuse
       visitor = TopLevelVisitor.new(program)
       node.accept visitor
       # A fresh build refuses a `@[Bounds]` no method takes, also one left at
-      # the end of the text.
+      # the end of the text. Only this pass reads a block whose method never
+      # runs it.
       visitor.record_unclaimed_annotations
       visitor.check_dropped_annotations
       # Macros at the top level expanded now; their code may define things.

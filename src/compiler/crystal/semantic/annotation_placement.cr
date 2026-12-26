@@ -27,11 +27,10 @@ module Crystal
 
     # The annotation *path* names when looked up from *scope*. A name that does
     # not exist there, or that *scope* may not use, gives nil: the pass that
-    # needs the annotation reports it.
+    # needs the annotation reports it. An alias that names nothing raises its
+    # own error here, since the alias is not resolved a second time.
     private def annotation_at?(path : Path, scope : Type) : AnnotationType?
       scope.lookup_type?(path, allow_typeof: false).as?(AnnotationType)
-    rescue CodeError
-      nil
     end
   end
 end

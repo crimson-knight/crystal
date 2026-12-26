@@ -217,7 +217,7 @@ module Crystal
       # does: a value that already has a type of T stays as it is.
       private def declared_value(constant : Const, declared : ASTNode, value : Number::Primitive) : Number::Primitive
         program = constant.program
-        type = constant.namespace.lookup_type?(declared, allow_typeof: false).try(&.remove_alias)
+        type = constant.namespace.lookup_type?(declared).try(&.remove_alias)
         actual = program.type_from_literal_kind(NumberKind.from_number(value))
         return value if type && actual.implements?(type)
 
@@ -231,7 +231,7 @@ module Crystal
       # 255).
       private def declared_literal_value(constant : Const, declared : ASTNode, literal : NumberLiteral) : Number::Primitive
         program = constant.program
-        type = constant.namespace.lookup_type?(declared, allow_typeof: false).try(&.remove_alias)
+        type = constant.namespace.lookup_type?(declared).try(&.remove_alias)
         own_type = program.type_from_literal_kind(literal.kind)
         return literal_value(literal, literal.kind) if type && own_type.implements?(type)
 
