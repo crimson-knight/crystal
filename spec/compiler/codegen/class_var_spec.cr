@@ -753,11 +753,11 @@ describe "Codegen: class var" do
         Holder.pair.x
         CRYSTAL
 
-      ir.should contain(%(@"Holder::unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
-      ir.should contain(%(@"Holder::pair" = internal global %Vec2 { float 3.000000e+00, float 4.000000e+00 }))
-      ir.should_not contain(%(Holder::unit:init))
-      ir.should_not contain(%(Holder::pair:init))
-      ir.should_not contain(%(Holder::unit:read))
+      ir.should contain(%(@"Holder..unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+      ir.should contain(%(@"Holder..pair" = internal global %Vec2 { float 3.000000e+00, float 4.000000e+00 }))
+      ir.should_not contain(%(Holder..unit:init))
+      ir.should_not contain(%(Holder..pair:init))
+      ir.should_not contain(%(Holder..unit:read))
     end
 
     it "is static data for a nested struct with instance var initializers, and for the argless new" do
@@ -779,10 +779,10 @@ describe "Codegen: class var" do
         Holder.state.flags &+ Holder.blank.flags
         CRYSTAL
 
-      ir.should_not contain(%(Holder::state:init))
-      ir.should_not contain(%(Holder::blank:init))
-      ir.should match(/@"Holder::state" = internal global %State \{ .*i32 7.*\}/)
-      ir.should match(/@"Holder::blank" = internal global %State \{ .*i32 3.*\}/)
+      ir.should_not contain(%(Holder..state:init))
+      ir.should_not contain(%(Holder..blank:init))
+      ir.should match(/@"Holder\.\.state" = internal global %State \{ .*i32 7.*\}/)
+      ir.should match(/@"Holder\.\.blank" = internal global %State \{ .*i32 3.*\}/)
     end
 
     it "keeps the init function when initialize runs other code" do
@@ -808,7 +808,7 @@ describe "Codegen: class var" do
         Holder.counted.y
         CRYSTAL
 
-      ir.should contain(%(define internal void @"~Holder::counted:init"))
+      ir.should contain(%(define internal void @"~Holder..counted:init"))
     end
 
     it "is static data for a struct whose initialize a macro wrote, which is parsed again after its body is let go" do
@@ -847,8 +847,8 @@ describe "Codegen: class var" do
         compiler.compile(source, File.join(directory, "program"))
 
         ir = Dir.glob(File.join(directory, "*.ll")).join { |path| File.read(path) }
-        ir.should contain(%(@"Holder::unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
-        ir.should_not contain(%(Holder::unit:init))
+        ir.should contain(%(@"Holder..unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+        ir.should_not contain(%(Holder..unit:init))
       end
     end
 
@@ -964,7 +964,7 @@ describe "Codegen: class var" do
           Holder.refused
           CRYSTAL
 
-        ir.should contain(%(define internal void @"~Holder::refused:init"))
+        ir.should contain(%(define internal void @"~Holder..refused:init"))
       end
     end
 

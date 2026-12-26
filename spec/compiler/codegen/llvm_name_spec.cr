@@ -173,4 +173,29 @@ describe "Codegen: LLVM names of types" do
       "puts label_from_a, label_from_b",
     ).should eq("a\nb\n")
   end
+
+  # An uppercase class variable is deprecated, and still compiles.
+  {"class" => "Holder", "generic class" => "Holder(T)"}.each do |kind, declared_name|
+    it "keeps a class variable of a #{kind} apart from the constant of the same name" do
+      holder = kind == "class" ? "Holder" : "Holder(Int32)"
+      output_of_files(<<-CRYSTAL).should eq("[1, 2, 0] class var 0\n[1, 2, 0] changed\n")
+        class #{declared_name}
+          X = [1, 2, ARGV.size]
+          @@X : String = "class var \#{ARGV.size}"
+
+          def self.both : String
+            "\#{X} \#{@@X}"
+          end
+
+          def self.change : Nil
+            @@X = "changed"
+          end
+        end
+
+        puts #{holder}.both
+        #{holder}.change
+        puts #{holder}.both
+        CRYSTAL
+    end
+  end
 end
