@@ -1632,3 +1632,52 @@ describe Crystal::FrontendIncrementalSession do
     end
   end
 end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "#retained_location_count" do
+    it "counts the verified generation without adding entries on an unchanged query" do
+      with_retained_session do |session, request, _path|
+        first = session.@kept_state || fail "expected a current program"
+        count = session.retained_location_count
+        count.should eq(first.locations.entry_count)
+        count.should be > 0_u32
+        session.check(request).mode.should eq("unchanged")
+        session.retained_location_count.should eq(count)
+        current = session.@kept_state || fail "unchanged check dropped its program"
+        current.locations.should be(first.locations)
+      end
+    end
+
+    context "at the boundary of ending a generation" do
+      it "starts at zero after reset and counts only the new program" do
+        with_retained_session do |session, request, _path|
+          first = session.@kept_state || fail "missing first generation"
+          initial = session.retained_location_count
+          session.reset
+          session.retained_location_count.should eq(0_u32)
+          session.check(request).mode.should eq("cold_full")
+          current = session.@kept_state || fail "missing replacement"
+          current.locations.same?(first.locations).should be_false
+          session.retained_location_count.should eq(initial)
+        end
+      end
+    end
+
+    context "just past the boundary of complete evidence" do
+      it "reports zero on refusal and a fresh count when the input returns" do
+        with_retained_session do |session, request, path|
+          original = session.retained_location_count
+          current = session.@kept_state || fail "missing source evidence"
+          current.file_stamp_by_filename.delete(path)
+          refused = session.check(request)
+          refused.ok?.should be_false
+          refused.exit_code.should eq(2_u8)
+          refused.refusal_reason.should eq("incomplete frontend evidence")
+          session.retained_location_count.should eq(0_u32)
+          session.check(request).mode.should eq("cold_full")
+          session.retained_location_count.should eq(original)
+        end
+      end
+    end
+  end
+end
