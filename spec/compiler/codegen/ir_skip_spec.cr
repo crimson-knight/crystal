@@ -297,6 +297,43 @@ describe "Code gen: skipping IR generation for unchanged modules" do
     end
   end
 
+  it "generates a method again when a class variable it picks by type became thread local (#543)" do
+    with_tempfile("ir_skip_thread_local_picked_by_type") do |directory|
+      skip_program = SkipProgram.new(directory)
+      File.write(skip_program.program, <<-CRYSTAL)
+        class Parent
+          @@flag = 0
+
+          def flag
+            @@flag
+          end
+
+          def self.mark
+            # shared
+            @@flag = 1
+          end
+        end
+
+        class Child < Parent
+        end
+
+        Child.mark
+        puts [Parent.new, Child.new].sum(&.flag)
+        CRYSTAL
+      skip_program.build
+      skip_program.output.should eq("1\n")
+
+      skip_program.edit("program.cr", "# shared", "@[ThreadLocal]")
+      error = expect_raises(Crystal::TypeException) { skip_program.build }
+      error.message.should eq("thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own")
+      {error.line_number, error.column_number}.should eq({5, 5})
+
+      skip_program.edit("program.cr", "@[ThreadLocal]", "# shared")
+      skip_program.build.skipped_units.should be > 10
+      skip_program.output.should eq("1\n")
+    end
+  end
+
   it "generates a module again when it is asked for another function" do
     with_skip_program("ir_skip_new_function") do |skip_program|
       skip_program.edit("bystander.cr", "class Bystander\n", "class Bystander\n  def other\n    ARGV.size &+ 1\n  end\n\n")

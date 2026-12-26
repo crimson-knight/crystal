@@ -41,9 +41,12 @@ module Crystal
     def transform(node : Expressions)
       exps = [] of ASTNode
       node.expressions.each do |exp|
+        # A list without `begin ... end` or `( ... )`, such as a source given to
+        # the compiler, is no statement: its own statements belong here.
+        plain_list = exp.is_a?(Expressions) && exp.keyword.none?
         new_exp = exp.transform(self)
         if new_exp
-          if new_exp.is_a?(Expressions)
+          if new_exp.is_a?(Expressions) && (plain_list || !may_have_annotation?(exps))
             exps.concat new_exp.expressions
           else
             exps << new_exp
@@ -57,6 +60,26 @@ module Crystal
       else
         node.expressions = exps
         node
+      end
+    end
+
+    # Whether the statement after *exps* can have an annotation before it.
+    # `begin ... end`, `( ... )` or a statement lowered to several is then one
+    # statement, and the annotation is about all of it, so its list stays whole.
+    # A macro may expand to an annotation, or to nothing after one.
+    #
+    # The answer depends on this list alone. What the list belongs to is not known
+    # here: a macro's output is normalized by itself, and a block can turn into a
+    # proc later.
+    private def may_have_annotation?(exps : Array(ASTNode)) : Bool
+      case previous = exps.reverse_each.find { |exp| !exp.is_a?(Nop) }
+      when Annotation, Expressions, MacroExpression, MacroIf, MacroFor, MacroVerbatim
+        true
+      when Call
+        receiver = previous.obj
+        receiver.nil? || receiver.is_a?(Path)
+      else
+        false
       end
     end
 

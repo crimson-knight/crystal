@@ -900,25 +900,45 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def visit(node : Expressions)
+    visit_until_skip_file(node)
+    false
+  end
+
+  # Visits the expressions of *node* and drops the ones after a `skip_file`.
+  # Returns whether there was one.
+  private def visit_until_skip_file(node : Expressions) : Bool
     list_of_expressions = node.expressions
+    skipped = false
     index = 0
     while index < list_of_expressions.size
+      expression = list_of_expressions[index]
+      location = expression.location
       begin
-        list_of_expressions[index].accept self
+        if expression.is_a?(Expressions)
+          # A group that the normalizer kept whole after an annotation. A
+          # `skip_file` in it ends this list too, after what is left of it.
+          group_skipped = visit_until_skip_file(expression)
+        else
+          expression.accept self
+          group_skipped = false
+        end
         index += 1
+        next unless group_skipped
       rescue ex : SkipMacroException
         @program.macro_expansion_error_hook.try &.call(ex.cause) if ex.is_a? SkipMacroCodeCoverageException
-        end_index =
-          if node.holds_the_sources_given_to_the_compiler?
-            # The sources given after the skipping one are visited next.
-            end_of_skipped_source(list_of_expressions, index)
-          else
-            list_of_expressions.size
-          end
-        list_of_expressions.delete_at(index...end_index)
       end
+
+      skipped = true
+      end_index =
+        if node.holds_the_sources_given_to_the_compiler?
+          # The sources given after the skipping one are visited next.
+          end_of_skipped_source(list_of_expressions, index, location)
+        else
+          list_of_expressions.size
+        end
+      list_of_expressions.delete_at(index...end_index)
     end
-    false
+    skipped
   end
 
   # Returns the index just past the last expression, from *skip_index* on,
@@ -927,12 +947,11 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   # compiler, flattened into one list by the normalizer). An expression with
   # no location goes with the source before it; a skipping expression with no
   # location ends the whole list, as a `skip_file` does anywhere else.
-  private def end_of_skipped_source(list_of_expressions : Array(ASTNode), skip_index : Int32) : Int32
-    skipped_location = list_of_expressions[skip_index].location
+  private def end_of_skipped_source(list_of_expressions : Array(ASTNode), skip_index : Int32, skipped_location : Location?) : Int32
     return list_of_expressions.size unless skipped_location
 
     skipped_filename = skipped_location.filename
-    end_index = skip_index + 1
+    end_index = skip_index
     while end_index < list_of_expressions.size
       location = list_of_expressions[end_index].location
       break if location && location.filename != skipped_filename

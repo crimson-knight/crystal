@@ -418,6 +418,11 @@ module Crystal::InferReuse
         raise Refusal.new("re-typing a method of a generic type made new generic instances")
       end
 
+      # The kept class variables stay thread local when the method that made them
+      # so no longer does, and its new body can reach the change through a macro.
+      if program.method_sets_thread_local?
+        raise Refusal.new("a method makes a class variable thread local")
+      end
       unless program.class_var_initializers.size == class_var_initializers_before
         raise Refusal.new("re-typing added class variable initializers")
       end
@@ -944,7 +949,7 @@ module Crystal::InferReuse
       visitor.call = caller
       visitor.scope = lookup_self_type
       visitor.path_lookup = context.defining_type
-      typed_def.body.accept visitor
+      visitor.visit_body(typed_def.body)
       visitor.release_inference_state if program.release_inference_state?
 
       program.cleanup_transformer.transform_typed_def(typed_def)

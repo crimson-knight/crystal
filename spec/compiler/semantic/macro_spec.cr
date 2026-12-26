@@ -1514,6 +1514,25 @@ describe "Semantic: macro" do
       res.program.types.has_key?("D").should be_false
     end
 
+    # The normalizer keeps a group after an annotation or a macro whole.
+    it "skips the rest of the file from a group of statements" do
+      ["", "@[Tag]", "nothing", "{% if false %} 1 {% end %}", "()"].each do |before|
+        [
+          "%s; begin; class B; end; {% skip_file %}; class C; end; end; class D; end",
+          "%s; (1; (nothing; (2; {% skip_file %}; class C; end); class C; end)); class D; end; class B; end",
+          "class B; end; %s; begin; {% skip_file %}; class C; end; end; class D; end",
+          "class B; %s; begin; 1; {% skip_file %}; C = 1; end; D = 1; end",
+        ].each do |code|
+          types = semantic("annotation Tag; end; macro nothing; end; class A; end\n#{code.sub("%s", before)}").program.types
+          types.has_key?("A").should be_true
+          types.has_key?("B").should eq(!code.ends_with?("class B; end"))
+          {types, types["B"]?.try(&.types)}.each do |declared|
+            declared.try(&.keys.select(&.in?("C", "D"))).should eq([] of String) if declared
+          end
+        end
+      end
+    end
+
     # The sources of `crystal build a.cr b.cr c.cr` share one list of
     # expressions; a skip in one of them ends that source alone.
     describe "with several sources given to the compiler" do
@@ -1557,6 +1576,20 @@ describe "Semantic: macro" do
         )
 
         program.types.keys.select(&.in?("A", "AAfterSkip", "B", "BInsideSkip", "BAfterSkip", "C")).should eq(["A", "B", "C"])
+      end
+
+      it "skips the rest of the source from a group of statements after an annotation or a macro" do
+        ["@[Tag]", "nothing"].each do |before|
+          program = semantic_of_sources(
+            {"a.cr", "annotation Tag; end; macro nothing; end; class A; end\n#{before}\n"},
+            {"b.cr", "class B; end\n#{before}\nbegin\n  class BInGroup; end\n  {% skip_file %}\n  class BInsideSkip; end\nend\nclass BAfterSkip; end\n"},
+            {"c.cr", "#{before}\nbegin\n  {% skip_file %}\n  class CInsideSkip; end\nend\nclass CAfterSkip; end\n"},
+            {"d.cr", "class D; end\n"},
+          )
+
+          names = {"A", "B", "BInGroup", "BInsideSkip", "BAfterSkip", "CInsideSkip", "CAfterSkip", "D"}
+          program.types.keys.select(&.in?(names)).should eq(["A", "B", "BInGroup", "D"])
+        end
       end
 
       it "keeps every source when no skip is reached" do
