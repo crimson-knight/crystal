@@ -153,10 +153,10 @@ class Crystal::CodeGenVisitor
     global
   end
 
-  def initialize_const(const)
-    # If the constant wasn't read yet, we can initialize it right now and
-    # avoid checking an "initialized" flag every time we read it.
-    const.no_init_flag = true unless const.read?
+  # Returns the storage for a declared constant. An address read always
+  # uses the guarded reader, so the declaration must set the same flag.
+  def initialize_const(const : Const) : LLVM::Value
+    const.no_init_flag = true unless const.read? || const.pointer_read?
 
     # Maybe the constant was simple and doesn't need a real initialization
     global, initialized_flag = declare_const_and_initialized_flag(const)
@@ -242,7 +242,9 @@ class Crystal::CodeGenVisitor
       end
   end
 
-  def read_const_pointer(const)
+  # Returns the address used by both a value read and pointerof. A first
+  # read can run an initializer before its declaration and raise.
+  def read_const_pointer(const : Const) : LLVM::Value
     record_ir_const_pointer(const)
     const.read = true
 
@@ -260,7 +262,14 @@ class Crystal::CodeGenVisitor
 
     func = read_const_function_in_main(const)
     func = check_main_fun func.func.name, func
-    call func
+    if rescue_block = @rescue_block
+      continuation = new_block "const_read"
+      address = invoke func, [] of LLVM::Value, continuation, rescue_block
+      position_at_end continuation
+      address
+    else
+      call func
+    end
   end
 
   # The function that initializes *const* if need be and returns a pointer
