@@ -119,6 +119,8 @@ describe Crystal::CodeGenVisitor do
         ir = codegen(source, single_module: true).to_s
         ir.should match(/invoke (?:ptr|i8\*) @"~ANSWER:const_read"\(\)/)
         ir.should match(/call (?:ptr|i8\*) @"~ANSWER:const_read"\(\)/)
+        ir.should match(/load [^\n]+ @ATTEMPTS\b/)
+        ir.should_not contain("~ATTEMPTS:const_read")
       end
     end
 
