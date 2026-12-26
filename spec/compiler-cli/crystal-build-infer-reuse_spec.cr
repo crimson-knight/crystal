@@ -420,6 +420,21 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "reselects a nested macro helper when a preferred sibling appears" do
+    with_project("infer-reuse-helper-selection") do |project|
+      Dir.mkdir_p(File.join(project.directory, "select_number"))
+      project.write("select_number/select_number.cr", "puts 7\n")
+      project.write("main.cr", MAIN + "puts {{ run(\"./select_number\") }}\n")
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+      project.write("select_number.cr", "puts 8\n")
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\n8\n", reused: false)
+      File.delete(File.join(project.directory, "select_number.cr"))
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+    end
+  end
+
   it "keeps the macro programs' output when only sources of the program changed" do
     with_project("infer-reuse-macro-run-kept") do |project|
       Dir.mkdir_p(File.join(project.directory, "tools"))

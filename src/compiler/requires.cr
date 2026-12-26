@@ -1,6 +1,7 @@
 require "./crystal/annotatable"
 require "./crystal/program"
 require "./crystal/*"
+require "./crystal/frontend/ast_depth"
 require "./crystal/semantic/*"
 require "./crystal/macros/*"
 require "./crystal/codegen/*"

@@ -316,3 +316,506 @@ describe "Crystal::MacroInterpreter" do
     end
   end
 end
+
+private struct FrontendSourceDiagnostic
+  include JSON::Serializable
+
+  getter file : String
+  getter line : UInt32?
+  getter column : UInt32
+  getter message : String
+end
+
+private def check_frontend_source(entry : String, prelude : String = "empty") : Process::Result
+  capture_result_within([native_frontend, "--no-color", "--error-format=json", "--prelude=#{prelude}", entry],
+    env: {"CRYSTAL_PATH" => "#{File.dirname(entry)}:#{File.expand_path("src")}"})
+end
+
+private def frontend_source_errors(response : Process::Result) : Array(FrontendSourceDiagnostic)
+  response.status.success?.should be_false
+  response.status.exit_code.should eq(1)
+  Array(FrontendSourceDiagnostic).from_json(response.error)
+end
+
+private FRONTEND_NESTING_ERROR = "syntax nesting too deep (exceeds 128)"
+
+describe "Crystal::FrontendMain" do
+  describe ".analyze" do
+    it "accepts an empty file" do
+      with_tempfile("empty-entry.cr") do |entry|
+        File.write(entry, "")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of a valid UTF-8 source" do
+      it "accepts a four-byte code point inside a comment" do
+        with_tempfile("unicode.cr") do |entry|
+          File.write(entry, "# \u{10ffff}\ntrue\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of readable entry bytes" do
+      it "locates malformed source and accepts the repaired file" do
+        with_tempfile("damaged-entry.cr") do |entry|
+          absent = check_frontend_source(entry)
+          absent.status.success?.should be_false
+          absent.status.exit_code.should eq(1)
+          absent.error.should eq("Error: file '#{entry}' does not exist\n")
+          File.write(entry, "# \xff\n")
+          error = frontend_source_errors(check_frontend_source(entry)).last
+          error.message.should eq("malformed UTF-8 source")
+          error.file.should eq(entry)
+          error.line.should eq(1)
+          error.column.should eq(1)
+          File.write(entry, "true\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+  end
+
+  describe ".check_ast_depth" do
+    it "checks an expression in the entry file" do
+      with_tempfile("plain.cr") do |entry|
+        File.write(entry, "true && true\n")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of 128 entry nodes" do
+      it "accepts the deepest expression" do
+        with_tempfile("edge.cr") do |entry|
+          File.write(entry, "true && " * 127 + "true\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of entry syntax" do
+      it "reports the first excessive node before a recursive walk" do
+        with_tempfile("over.cr") do |entry|
+          File.write(entry, "true && " * 128 + "true\n")
+          refused = check_frontend_source(entry)
+          refused.status.success?.should be_false
+          error = frontend_source_errors(refused).last
+          error.message.should eq(FRONTEND_NESTING_ERROR)
+          error.file.should eq(entry)
+          error.line.should eq(1)
+          error.column.should be > 0
+        end
+      end
+    end
+  end
+end
+
+describe "Frontend required sources" do
+  it "checks a required file and a prelude at the limit and diagnoses their first invalid inputs" do
+    with_tempfile("entry.cr", "frontend_dep.cr") do |entry, dep|
+      {"empty", "frontend_dep"}.each do |prelude|
+        File.write(entry, prelude == "empty" ? %(require "./frontend_dep"\n) : "true\n")
+        File.delete?(dep)
+        missing = frontend_source_errors(check_frontend_source(entry, prelude))
+        missing.last.message.should contain("can't find file")
+        missing.last.file.should eq(entry)
+
+        File.write(dep, "true && " * 127 + "true\n")
+        check_frontend_source(entry, prelude).should be_success
+
+        File.write(dep, "true && " * 128 + "true\n")
+        excessive = frontend_source_errors(check_frontend_source(entry, prelude))
+        excessive.first.file.should eq(entry)
+        excessive.last.message.should eq(FRONTEND_NESTING_ERROR)
+        excessive.last.file.should eq(dep)
+        excessive.last.line.should eq(1)
+        excessive.last.column.should be > 0
+
+        File.write(dep, "# \xff\n")
+        malformed = frontend_source_errors(check_frontend_source(entry, prelude))
+        malformed.first.file.should eq(entry)
+        malformed.last.file.should eq(dep)
+        malformed.last.line.should eq(1)
+        malformed.last.column.should eq(1)
+        malformed.last.message.should eq("malformed UTF-8 source")
+
+        File.write(dep, "true\n")
+        check_frontend_source(entry, prelude).should be_success
+      end
+      File.write(entry, %(require "./frontend_dep"\n))
+      File.write(dep, "true && " * 128 + "true\n")
+      capture_result_within([crystal, "build", "--no-codegen", "--prelude=empty", entry]).should be_success
+    end
+  end
+end
+
+private def emitted_chain(operators : UInt8) : String
+  <<-CRYSTAL
+    macro emit_chain
+      {% for term in 0...#{operators} %}true && {% end %}true
+    end
+    emit_chain
+    CRYSTAL
+end
+
+describe "Crystal::Program" do
+  describe "#parse_macro_source" do
+    it "accepts an empty expansion" do
+      with_tempfile("empty-macro.cr") do |entry|
+        File.write(entry, "macro emit_nothing\nend\nemit_nothing\n")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of generated syntax" do
+      it "accepts depth 128 after expansion" do
+        with_tempfile("edge-macro.cr") do |entry|
+          File.write(entry, emitted_chain(127_u8))
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of generated syntax" do
+      it "identifies the invocation file and recovers after the expansion shrinks" do
+        with_tempfile("deep-macro.cr") do |entry|
+          File.write(entry, emitted_chain(128_u8))
+          refused = check_frontend_source(entry)
+          refused.status.success?.should be_false
+          error = frontend_source_errors(refused).last
+          error.file.should eq(entry)
+          error.message.should eq(FRONTEND_NESTING_ERROR)
+          capture_result_within([crystal, "build", "--no-codegen", "--prelude=empty", entry]).should be_success
+          File.write(entry, emitted_chain(1_u8))
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+  end
+end
+
+private def frontend_with_limit(entry : String, flags : Array(String)) : Process::Result
+  capture_result_within([native_frontend, "--no-color", "--prelude=empty", *flags, entry],
+    env: {"CRYSTAL_PATH" => File.expand_path("src")})
+end
+
+describe "Crystal::FrontendMain" do
+  describe ".run" do
+    it "checks an entry without a cap and with a zero cap" do
+      with_tempfile("uncapped.cr") do |entry|
+        File.write(entry, "")
+        frontend_with_limit(entry, [] of String).should be_success
+        frontend_with_limit(entry, %w[--memory-limit 0]).should be_success
+        frontend_with_limit(entry, %w[--memory-limit 0 --collector-off]).should be_success
+        frontend_with_limit(entry, %w[--collector-off --memory-limit 0]).should be_success
+      end
+    end
+
+    context "at the boundary of the guest heap" do
+      it "accepts the largest word with a ceiling one byte below it" do
+        with_tempfile("max-limit.cr") do |entry|
+          File.write(entry, "true\n")
+          frontend_with_limit(entry, %w[--memory-limit 4294967295]).should be_success
+          frontend_with_limit(entry, %w[--memory-limit 4294967295 --collector-off-below 4294967294]).should be_success
+        end
+      end
+
+      it "checks the startup heap before loading a valid or missing prelude" do
+        with_tempfile("startup-cap.cr") do |entry|
+          File.write(entry, "1\n")
+          {"empty", "absent_startup_prelude"}.each do |prelude|
+            flags = ["--prelude=#{prelude}", "--memory-limit", "1"]
+            result = frontend_with_limit(entry, flags)
+            result.status.exit_code.should eq(3)
+            result.error.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+          end
+          frontend_with_limit(entry, %w[--memory-limit 0]).should be_success
+          missing = frontend_with_limit(entry, %w[--memory-limit 0 --prelude=absent_startup_prelude])
+          missing.status.exit_code.should eq(1)
+          missing.error.should contain("can't find file 'absent_startup_prelude'")
+          invalid = frontend_with_limit(entry, %w[--memory-limit 1 --collector-off-below 1])
+          invalid.status.exit_code.should eq(1)
+          invalid.error.should contain("below")
+        end
+      end
+
+      it "exits with status three on a real exhausted heap" do
+        with_tempfile("tiny-limit.cr") do |entry|
+          File.write(entry, "true\n" * 20_000)
+          response = frontend_with_limit(entry, %w[--memory-limit 1])
+          response.status.exit_code.should eq(3)
+          response.error.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+        end
+      end
+    end
+
+    context "just past the boundary of the guest heap" do
+      it "names the original missing, negative, oversized or malformed input" do
+        missing = capture_result_within([native_frontend, "--memory-limit"])
+        missing.status.success?.should be_false
+        missing.status.exit_code.should eq(1)
+        missing.error.should eq("Error: Missing option: --memory-limit\n")
+        with_tempfile("rejected.cr") do |entry|
+          File.write(entry, "true\n")
+          {"-1", "4294967296", "", "NaN", "1G", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809"}.each do |text|
+            rejected = frontend_with_limit(entry, ["--memory-limit", text])
+            rejected.status.exit_code.should eq(1)
+            rejected.error.should eq("Error: memory_limit_bytes must be between 0 and 4294967295, got #{text}\n")
+          end
+        end
+      end
+
+      it "validates both options before installing a one-byte limit in either order" do
+        with_tempfile("bad-ceiling.cr") do |entry|
+          File.write(entry, "true\n")
+          { %w[--memory-limit 1 --collector-off-below 1], %w[--collector-off-below 1 --memory-limit 1] }.each do |options|
+            refused = frontend_with_limit(entry, options)
+            refused.status.success?.should be_false
+            refused.status.exit_code.should eq(1)
+            refused.error.should eq("Error: Invalid --collector-off-below: 1 must be below --memory-limit 1, or the check runs out of memory before it collects\n")
+          end
+        end
+      end
+    end
+  end
+end
+
+private struct FrontendProjectReport
+  include JSON::Serializable
+
+  @[JSON::Field(key: "status")]
+  getter check_status : String
+  getter target : String
+  @[JSON::Field(key: "warnings")]
+  getter warning_count : UInt32
+end
+
+private def project_report(response : Process::Result) : FrontendProjectReport
+  response.should be_success
+  report = FrontendProjectReport.from_json(response.output)
+  report.check_status.should eq("ok")
+  report
+end
+
+private def project_check(entry : String, list_of_options : Array(String), directory : String, crystal_path : String = File.expand_path("src")) : Process::Result
+  capture_result_within([native_frontend, "--prelude=empty", "--no-color", "--error-format=json", *list_of_options, entry],
+    chdir: directory, env: {"CRYSTAL_PATH" => crystal_path})
+end
+
+private def write_deprecated_call(path : String, module_name : String) : Nil
+  Dir.mkdir_p(File.dirname(path))
+  File.write(path, <<-CRYSTAL)
+    module #{module_name}
+      @[Deprecated("use current")]
+      def self.legacy : Int32
+        1
+      end
+
+      def self.value : Int32
+        legacy
+      end
+    end
+    CRYSTAL
+end
+
+describe "Crystal::FrontendMain project options" do
+  describe ".run" do
+    it "selects explicit, profile and host targets while preserving the recorded inputs" do
+      with_tempfile("frontend-selected-target") do |directory|
+        Dir.mkdir_p(directory)
+        entry = File.join(directory, "entry.cr")
+        File.write(entry, "true\n")
+        host, _ = host_compiler_info
+        project_report(project_check(entry, [] of String, directory)).target.should eq(host)
+
+        profile_path = File.join(directory, "target.json")
+        profile = Crystal::FrontendTargetProfile.new("amd64-unknown-linux-gnu", ["profile_flag"], {"printf probe" => "recorded\n"})
+        File.write(profile_path, profile.to_json)
+        File.write(entry, <<-'CRYSTAL')
+          {% raise "missing flag" unless flag?(:profile_flag) %}
+          {% raise "missing answer" unless `printf probe`.strip == "recorded" %}
+          true
+          CRYSTAL
+        options = ["--target-profile", profile_path]
+        project_report(project_check(entry, options, directory)).target.should eq("x86_64-unknown-linux-gnu")
+        project_report(project_check(entry, [*options, "--target", "wasm32-wasip1"], directory)).target.should eq("wasm32-unknown-wasi")
+      end
+    end
+
+    context "at the boundary of dependency warnings" do
+      it "replaces both implicit roots, combines explicit exclusions and starts fresh again" do
+        with_tempfile("frontend-warning-paths") do |raw_root|
+          Dir.mkdir_p(raw_root)
+          root = File.realpath(raw_root)
+          directory = File.join(root, "app")
+          external_lib = File.join(root, "vendor", "lib")
+          write_deprecated_call(File.join(directory, "lib", "local.cr"), "LocalDep")
+          write_deprecated_call(File.join(external_lib, "external.cr"), "ExternalDep")
+          write_deprecated_call(File.join(directory, "src", "custom.cr"), "ProjectAPI")
+          crystal_path = "#{File.expand_path("src")}:#{external_lib}"
+          entry = File.join(directory, "entry.cr")
+          libraries = <<-'CRYSTAL'
+            require "./lib/local"
+            require "external"
+            LocalDep.value
+            ExternalDep.value
+            CRYSTAL
+          File.write(entry, libraries)
+          quiet = project_check(entry, [] of String, directory, crystal_path)
+          project_report(quiet).warning_count.should eq(0_u32)
+          quiet.error.should eq("")
+
+          File.write(entry, "#{libraries}\nrequire \"./src/custom\"\nProjectAPI.value\n")
+          defaults = project_check(entry, [] of String, directory, crystal_path)
+          project_report(defaults).warning_count.should eq(1_u32)
+          defaults.error.should contain("ProjectAPI.legacy")
+          defaults.error.should_not contain("LocalDep.legacy")
+          defaults.error.should_not contain("ExternalDep.legacy")
+
+          explicit = project_check(entry, %w[--exclude-warnings src], directory, crystal_path)
+          project_report(explicit).warning_count.should eq(2_u32)
+          explicit.error.should contain("LocalDep.legacy")
+          explicit.error.should contain("ExternalDep.legacy")
+          explicit.error.should_not contain("ProjectAPI.legacy")
+
+          both = project_check(entry, %w[--exclude-warnings src --exclude-warnings lib], directory, crystal_path)
+          project_report(both).warning_count.should eq(1_u32)
+          both.error.should contain("ExternalDep.legacy")
+          both.error.should_not contain("LocalDep.legacy")
+          both.error.should_not contain("ProjectAPI.legacy")
+          fresh = project_check(entry, [] of String, directory, crystal_path)
+          project_report(fresh).warning_count.should eq(1_u32)
+          fresh.error.should eq(defaults.error)
+        end
+      end
+    end
+
+    context "just past the boundary of valid project options" do
+      it "names absent flags and rejects an empty warning path or an incomplete target" do
+        %w[--target --target-profile --exclude-warnings].each do |option|
+          missing = capture_result_within([native_frontend, option])
+          missing.status.success?.should be_false
+          missing.status.exit_code.should eq(1)
+          missing.error.should eq("Error: Missing option: #{option}\n")
+        end
+        with_tempfile("frontend-bad-option") do |directory|
+          Dir.mkdir_p(directory)
+          entry = File.join(directory, "entry.cr")
+          File.write(entry, "true\n")
+          empty = project_check(entry, ["--exclude-warnings", ""], directory)
+          empty.status.success?.should be_false
+          empty.status.exit_code.should eq(1)
+          empty.error.should eq("Error: warning exclusion path must not be empty\n")
+          incomplete = project_check(entry, %w[--target wasm32], directory)
+          incomplete.status.success?.should be_false
+          incomplete.status.exit_code.should eq(1)
+          incomplete.error.should eq("Error: Invalid target triple: wasm32\n")
+        end
+      end
+
+      it "reports unreadable and malformed profiles and recovers with a supported target" do
+        with_tempfile("frontend-bad-profile") do |directory|
+          Dir.mkdir_p(directory)
+          entry = File.join(directory, "entry.cr")
+          path = File.join(directory, "target.json")
+          File.write(entry, "true\n")
+          options = ["--target-profile", path]
+          {path, directory}.each do |source|
+            unreadable = project_check(entry, ["--target-profile", source], directory)
+            unreadable.status.success?.should be_false
+            unreadable.status.exit_code.should eq(1)
+            unreadable.error.should eq("Error: cannot read target profile: #{source}\n")
+          end
+          {"{}", "{", "\xff"}.each do |bytes|
+            File.write(path, bytes)
+            invalid = project_check(entry, options, directory)
+            invalid.status.success?.should be_false
+            invalid.status.exit_code.should eq(1)
+            invalid.error.should eq("Error: invalid target profile: #{path}\n")
+          end
+          File.write(path, Crystal::FrontendTargetProfile.new("riscv64-unknown-linux-gnu").to_json)
+          unsupported = project_check(entry, options, directory)
+          unsupported.status.success?.should be_false
+          unsupported.status.exit_code.should eq(1)
+          unsupported.error.should eq("Error: unsupported target architecture: riscv64\n")
+          override = project_check(entry, [*options, "--target", "arm64-apple-darwin"], directory)
+          project_report(override).target.should eq("aarch64-apple-darwin")
+          File.write(path, Crystal::FrontendTargetProfile.new("wasm32-wasi").to_json)
+          project_report(project_check(entry, options, directory)).target.should eq("wasm32-unknown-wasi")
+        end
+      end
+    end
+  end
+end
+
+private def compare_ecr_helper_diagnostics(entry : String) : Array(FrontendSourceDiagnostic)
+  env = {"CRYSTAL_PATH" => File.expand_path("src")}
+  directory = File.dirname(entry)
+  # Native run compiles ecr/process.cr with the caller's prelude.
+  # Its lexer uses the property macro from the standard prelude.
+  flags = ["--no-color", entry]
+  native = capture_result_within([crystal, "build", "--no-codegen", "--format=json", *flags], env: env, chdir: directory)
+  native.error.should start_with("[")
+  expected = frontend_source_errors(native)
+  embedded = capture_result_within([native_frontend, "--error-format=json", *flags], env: env, chdir: directory)
+  embedded.error.should start_with("[")
+  actual = frontend_source_errors(embedded)
+  actual.should eq(expected)
+  actual
+end
+
+describe "Crystal::MacroInterpreter" do
+  describe "#interpret_run" do
+    it "returns the native ECR text for ordinary and newline-terminated templates" do
+      with_tempfile("expose-ecr.cr", "visible.ecr") do |entry, template|
+        File.write(entry, %q({% raise run("ecr/process", "visible.ecr", "buffer").stringify %}))
+        {"hello", "hello\n"}.each do |content|
+          File.write(template, content)
+          diagnostic = compare_ecr_helper_diagnostics(entry).last
+          diagnostic.file.should eq(entry)
+          diagnostic.line.should eq(1_u32)
+          diagnostic.message.should contain("hello")
+        end
+      end
+    end
+
+    context "at the boundary of an empty ECR input" do
+      it "prints exactly the native helper's final newline" do
+        with_tempfile("empty-ecr.cr", "blank.ecr") do |entry, template|
+          File.write(template, "")
+          File.write(entry, %q({% raise run("ecr/process", "blank.ecr", "buffer").stringify %}))
+          diagnostic = compare_ecr_helper_diagnostics(entry).last
+          diagnostic.file.should eq(entry)
+          diagnostic.line.should eq(1_u32)
+        end
+      end
+    end
+
+    context "just past the boundary of a readable ECR input" do
+      it "matches the native missing-file error for direct and nested calls and recovers" do
+        with_tempfile("missing-ecr.cr", "unavailable.ecr") do |entry, template|
+          call = %q({{ run("ecr/process", "unavailable.ecr", "buffer") }})
+          {call, "macro render_example\n  #{call}\nend\nrender_example\n"}.each do |source|
+            File.write(entry, source)
+            frames = compare_ecr_helper_diagnostics(entry)
+            frames.first.file.should eq(entry)
+            frames.last.message.should contain("unavailable.ecr")
+            frames.last.message.includes?("unavailable.ecr: Error opening").should be_false
+          end
+          File.write(entry, call)
+          Dir.mkdir(template)
+          env = {"CRYSTAL_PATH" => File.expand_path("src")}
+          directory = File.dirname(entry)
+          args = [native_frontend, "--prelude=empty", "--no-color", "--error-format=json", entry]
+          failure = frontend_source_errors(capture_result_within(args, env: env, chdir: directory)).last
+          failure.file.should eq(entry)
+          failure.message.should contain("unavailable.ecr")
+          Dir.delete(template)
+          File.write(template, "")
+          capture_result_within(args, env: env, chdir: directory).should be_success
+        end
+      end
+    end
+  end
+end

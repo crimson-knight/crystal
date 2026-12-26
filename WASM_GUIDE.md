@@ -553,7 +553,28 @@ absolute source paths:
 `__FILE__` and `__DIR__` in your own code still expand to absolute paths.
 Check a build with `strings app.wasm | grep -c "$HOME"`, which should print 0.
 
+## Limiting the frontend heap
+
+The frontend command accepts `--memory-limit` in bytes from 0 through
+4,294,967,295 on both native and wasm32 builds. Zero or omission selects
+an uncapped check. Previously, zero failed and a native command could
+accept a number too large for a wasm32 word. Callers that parse native
+limits directly with `FrontendMemoryLimit.bytes` retain that method's
+positive host-size range.
+
+A positive cap includes the heap already allocated at the start of the
+check. A cap smaller than that heap exits with status 3 even for a tiny
+source. Leave room for other linear memory, stack space and the host. A collector-off ceiling must be lower
+than the cap. The frontend rejects an invalid setting with exit 1 and
+reports actual heap exhaustion with exit 3. In an embedding process,
+call `FrontendMemoryLimit.reset` when a check ends to release the cap
+and restore the prior allocation-failure callback.
+
 ## Checking a project with templates
+
+Save browser templates as UTF-8. The frontend reports malformed bytes at
+the template path. For valid input the in-process ECR helper produces the
+same text as the native helper, including its final newline.
 
 The LLVM-free frontend expands `ECR.render` in process. Mount the standard
 library (including `prelude.cr` and `ecr/process.cr`) and each template at
@@ -573,6 +594,40 @@ When upgrading, mount the current manifest even if a saved target profile
 already answers this command. The live version takes precedence. Other
 commands still use the profile, and ordinary native builds retain their
 existing macro execution and caching behavior.
+
+When embedding the native compiler in an editor, enable
+`program.frontend_check = true` for checks that use native macro helpers.
+Each invocation builds a private helper from the current source. If the
+helper fails to compile, the first diagnostic identifies the calling
+`run` and the nested diagnostics identify the helper. The LLVM-free
+browser frontend continues to support the built-in ECR helper only.
+
+### Target profiles and warnings
+
+The frontend checks the target named by `--target`, then falls back to the
+target in `--target-profile` or the host target when both are omitted.
+The profile still supplies its flags and recorded shell answers when you
+override the target. The frontend normalizes aliases such as `amd64` and
+`arm64` and accepts architectures with known pointer and size widths
+(`avr`, `arm`, `i386`, `wasm32`, `aarch64` and `x86_64`).
+
+When upgrading, expect fewer warnings from dependencies. A fresh check
+excludes the project's `lib` path and each `CRYSTAL_PATH` root named `lib`
+by default. One or more `--exclude-warnings PATH` options replace all these
+defaults with the listed paths. To keep a library excluded alongside a
+custom path, list both. The compiler matches expanded path prefixes.
+An empty exclusion is an error. The JSON success report counts only
+warnings the command actually reports.
+
+### Source limits
+
+Each entry, required file, prelude and macro expansion can have up to
+128 nested syntax nodes. The root counts as one. The frontend reports
+`syntax nesting too deep (exceeds 128)` at the first node over the limit
+before normalization. A non-UTF-8 source reports `malformed UTF-8 source`
+at the start of that file. Both errors exit with status 1. Correct the
+source and submit the check again. Ordinary native compilation keeps its
+existing parser policy.
 
 ## Troubleshooting
 

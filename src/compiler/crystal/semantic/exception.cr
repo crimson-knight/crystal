@@ -380,4 +380,10 @@ module Crystal
       MSG
     end
   end
+
+  # A native frontend has already attached the run site to the helper's
+  # diagnostic. Retain that location when evaluating the inline expression.
+  # :nodoc:
+  class FrontendMacroRunError < TypeException
+  end
 end

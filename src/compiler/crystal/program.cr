@@ -81,6 +81,14 @@ module Crystal
     # files loaded by `require` nodes are only processed once.
     getter requires = Set(String).new
 
+    # Checks current input bytes and bounds syntax before normalization.
+    # An embedded native frontend can select the same limits as the CLI.
+    property? enforce_frontend_input_limits : Bool = {{ flag?(:without_llvm) }}
+
+    # Gives native editor checks fresh macro helpers and located errors.
+    # The LLVM-free compiler always runs in frontend mode.
+    property? frontend_check : Bool = {{ flag?(:without_llvm) || flag?(:wasm32) }}
+
     # Pre-parsed ASTs from parallel file parsing (Phase 3).
     # Maps absolute filename to parsed (but not yet normalized) AST.
     # Used by require_file in semantic_visitor.cr to skip re-parsing
