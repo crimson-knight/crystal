@@ -336,6 +336,19 @@ describe Doc::MarkdDocRenderer do
     it_renders nil, "`<style>`", %(<p><code>&lt;style&gt;</code></p>)
   end
 
+  # With libxml2 and without it alike.
+  describe "renders text as it is written" do
+    it_renders nil, "Sends `recipient` a message.", "<p>Sends <code>recipient</code> a message.</p>"
+    it_renders nil, "Sends it to *recipient*.", "<p>Sends it to <em>recipient</em>.</p>"
+    it_renders nil, "Sends it to **recipient**.", "<p>Sends it to <strong>recipient</strong>.</p>"
+    it_renders nil, "`a` `b`", "<p><code>a</code> <code>b</code></p>"
+    it_renders nil, "See [x](https://example.com).", %(<p>See <a href="https://example.com">x</a>.</p>)
+    it_renders nil, "a < b and c > d", "<p>a &lt; b and c &gt; d</p>"
+    it_renders nil, %(Tom & "Jerry"), "<p>Tom &amp; &quot;Jerry&quot;</p>"
+    it_renders nil, "\\<script>x\\</script>", "<p>&lt;script&gt;x&lt;/script&gt;</p>"
+    it_renders nil, %(![a " <b](x.png)), %(<p><img src="x.png" alt="a &quot; &lt;b" /></p>)
+  end
+
   describe "renders links" do
     it_renders nil, "[foo](http://example.com/foo)", %(<p><a href="http://example.com/foo">foo</a></p>)
 
@@ -379,6 +392,9 @@ describe Doc::MarkdDocRenderer do
       it_renders nil, %(<h1 align="center">Foo</h1>), %(<h1>Foo</h1>)
       it_renders nil, %(<script>alert("hello world")</script>), %()
       it_renders nil, %(<p style="font-size: 100px">example text</p></div>), %(<p>example text</p>)
+
+      it_renders nil, %(foo <span style="color: red">bar</span>), %(<p>foo bar</p>)
+      it_renders nil, %(foo <script>alert(1)</script> bar), %(<p>foo alert(1) bar</p>)
 
       it_renders nil, %(```crystal\n# <script>alert("hello world")</script>\n```),
         %(<pre><code class="language-crystal"><span class="c"># &lt;script&gt;alert(&quot;hello world&quot;)&lt;/script&gt;</span></code></pre>)

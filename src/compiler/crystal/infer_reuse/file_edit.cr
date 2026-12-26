@@ -71,7 +71,8 @@ module Crystal::InferReuse
   # A method as `FileEditComparison` sees it: where its header and body are,
   # and the classes and modules around it.
   record DefSpan, a_def : Def, list_of_scopes : Array(ASTNode), key : String,
-    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32 do
+    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32,
+    leading_comment_count : UInt32 do
     # The lines strictly inside the body (possibly none).
     def body_range : Range(Int32, Int32)
       (header_last_line + 1)..(end_line - 1)
@@ -117,11 +118,11 @@ module Crystal::InferReuse
       list_of_removed_ranges = [] of Range(Int32, Int32)
       list_of_old_spans.each_with_index do |span, index|
         next if old_matched.includes?(index)
-        list_of_removed_ranges << mark_whole_def(span, @list_of_old_lines, old_skipped, old_absorbable)
+        list_of_removed_ranges << mark_whole_def(span, @list_of_old_lines, old_skipped, old_absorbable, removing: true)
       end
       list_of_new_spans.each_with_index do |span, index|
         next if new_matched.includes?(index)
-        mark_whole_def(span, @list_of_new_lines, new_skipped, new_absorbable)
+        mark_whole_def(span, @list_of_new_lines, new_skipped, new_absorbable, removing: false)
       end
 
       list_of_line_pairs = paired_outside_lines(old_skipped, new_skipped, old_absorbable, new_absorbable)
@@ -162,7 +163,8 @@ module Crystal::InferReuse
     private def spans_of(text : String) : Array(DefSpan)
       parser = @program.new_parser(text)
       parser.filename = @filename
-      parser.wants_doc = @program.wants_doc?
+      # The lexer knows whether a leading '#' is in a comment or a literal.
+      parser.wants_doc = true
       node = begin
         parser.parse
       rescue ex : CodeError
@@ -217,7 +219,15 @@ module Crystal::InferReuse
         end
         (first_line..header_last_line).each { |line| io << list_of_lines[line - 1]?.try(&.strip) << '\n' }
       end
-      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line)
+      # Each comment contributes one line, including a bare '#'. Keep the
+      # method's documentation only if the program requested it.
+      leading_comment_count = if doc = a_def.doc
+                                a_def.doc = nil unless @program.wants_doc?
+                                doc.count('\n').to_u32 + 1_u32
+                              else
+                                0_u32
+                              end
+      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line, leading_comment_count)
     end
 
     # Pairs old and new methods with the same scopes and header text, in
@@ -277,9 +287,30 @@ module Crystal::InferReuse
     # its first line, or the comment lines right above it, to its `end`; and
     # the blank lines right around that as absorbable. Returns the method's
     # own lines.
-    private def mark_whole_def(span : DefSpan, list_of_lines : Array(String), skipped : Array(Bool), absorbable : Array(Bool)) : Range(Int32, Int32)
+    private def mark_whole_def(span : DefSpan, list_of_lines : Array(String), skipped : Array(Bool), absorbable : Array(Bool), *, removing : Bool) : Range(Int32, Int32)
+      # We skip whole lines, so a statement on either side of the method
+      # would escape comparison. Locations are one-based character positions
+      # and the last column includes the final character of the method.
+      prefix = list_of_lines[span.first_line - 1][0, span.column - 1].strip
+      # An existing method already has its visibility. A new modifier needs
+      # the top-level visitor, since collect_defs keeps just the inner Def.
+      unless prefix.empty? || (removing && prefix.in?("private", "protected"))
+        raise Refusal.new("#{@filename}:#{span.first_line} has code before method '#{span.a_def.name}'")
+      end
+
+      ending = span.a_def.end_location || raise Refusal.new("#{@filename}: method '#{span.a_def.name}' has no end location")
+      suffix = list_of_lines[span.end_line - 1][ending.column_number..].lstrip
+      unless suffix.empty? || (suffix.starts_with?('#') && !suffix.starts_with?("#<"))
+        raise Refusal.new("#{@filename}:#{span.end_line} has code after method '#{span.a_def.name}'")
+      end
+
       first_line = span.first_line
-      while first_line > 1 && list_of_lines[first_line - 2].lstrip.starts_with?('#') && !list_of_lines[first_line - 2].lstrip.starts_with?("#<")
+      # A multiline string can end on a hash-prefixed line immediately
+      # above the documentation. Stop at the first comment the lexer saw.
+      span.leading_comment_count.times do
+        break if first_line == 1
+        previous = list_of_lines[first_line - 2].lstrip
+        break unless previous.starts_with?('#') && !previous.starts_with?("#<")
         first_line -= 1
       end
       (first_line..span.end_line).each { |line| skipped[line] = true }

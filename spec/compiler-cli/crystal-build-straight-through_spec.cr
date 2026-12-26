@@ -82,6 +82,34 @@ describe "`crystal build --straight-through`" do
   end
 
   describe "#emit" do
+    it "writes a cached object to the exact file and refuses a directory there" do
+      with_tempfile("cached-object") do |directory|
+        executable = File.join(directory, "hello")
+        object_path = executable + {{ flag?(:win32) ? ".obj" : ".o" }}
+        environment = environment_in(directory, CRYSTAL_NO_CACHE: "0", CRYSTAL_STRAIGHT_THROUGH: "0")
+        list_of_arguments = [crystal, "build", "--prelude=empty", "--emit", "obj", "-o", executable, fixture_path("empty-hello-world.cr")]
+
+        Process.capture_result(list_of_arguments, env: environment).should(be_success)
+        object_bytes = File.read(object_path)
+        object_bytes.should_not be_empty
+        cache_entries_in(directory).should_not be_empty
+
+        File.write(object_path, "stale")
+        Process.capture_result(list_of_arguments, env: environment).should(be_success)
+        File.read(object_path).should eq(object_bytes)
+
+        File.delete(object_path)
+        Dir.mkdir_p(object_path)
+        Dir.children(object_path).should be_empty
+        error = Process.capture_result(list_of_arguments, env: environment)
+          .should(be_failure(1))
+          .error
+        error.should contain("Could not write output file '#{object_path}': ")
+        error.should contain("#{object_path}': Is a directory") unless {{ flag?(:win32) }}
+        Dir.children(object_path).should be_empty
+      end
+    end
+
     it "emits bitcode alone without a cache" do
       with_tempfile("bitcode-only") do |directory|
         executable = File.join(directory, "hello")

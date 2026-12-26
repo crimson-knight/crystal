@@ -48,7 +48,8 @@ describe Crystal::InferReuse::FileEdit do
 
   it "finds private and top-level methods" do
     edit = compare(OLD_TEXT.sub(".upcase", ".downcase").sub("  1\nend", "  2\nend"))
-    edit.list_of_changed_defs.map(&.new_def.name).sort.should eq(["shout", "top_level"])
+    edit.list_of_changed_defs.map(&.new_def.name).sort!.should eq(["shout", "top_level"])
+    edit.bodies_only?.should be_true
   end
 
   it "finds nothing in an unchanged text" do
@@ -91,6 +92,100 @@ describe Crystal::InferReuse::FileEdit do
     edit.list_of_removed_defs.first.old_first_line.should eq(7)
     edit.replaced_line?(8).should be_true
     edit.line_shift.apply(12).should eq(8)
+  end
+
+  it "refuses statements before an added or removed method" do
+    plain = "class Sample\nend\n"
+    shared = "class Sample\n  puts 7; def spare\n  end\nend\n"
+    message = "greeter.cr:2 has code before method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "refuses a statement after the end of an empty method in either direction" do
+    plain = "class Sample\nend\n"
+    shared = "class Sample\n  def spare\n  end; puts 7\nend\n"
+    message = "greeter.cr:3 has code after method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "checks both ends of a one-line method in character columns" do
+    plain = "class Sample\nend\n"
+    method = "class Sample\n  def spare; \"🌲\"; end\nend\n"
+    compare(method, plain).list_of_added_defs.first.new_def.name.should eq("spare")
+    compare(plain, method).list_of_removed_defs.first.old_def.name.should eq("spare")
+    shared = method.sub("; end", "; end; puts 7")
+    message = "greeter.cr:2 has code after method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "allows whitespace and a trailing comment but checks code before the comment" do
+    plain = "class Sample\nend\n"
+    commented = "class Sample\n\tdef spare\n\t  1\n\tend  # note\nend\n"
+    added = compare(commented, plain)
+    added.list_of_added_defs.first.new_def.name.should eq("spare")
+    added.line_shift.apply(2).should eq(5)
+    removed = compare(plain, commented)
+    removed.list_of_removed_defs.first.old_def.name.should eq("spare")
+    removed.line_shift.apply(5).should eq(2)
+    shared = commented.sub("end  #", "end; puts 7 #")
+    refusal_of(shared, plain).should eq("greeter.cr:4 has code after method 'spare'")
+    refusal_of(plain, shared).should eq("greeter.cr:4 has code after method 'spare'")
+    directive = commented.sub("# note", "#<loc:push>")
+    refusal_of(directive, plain).should eq("greeter.cr:4 has code after method 'spare'")
+    refusal_of(plain, directive).should eq("greeter.cr:4 has code after method 'spare'")
+  end
+
+  it "leaves new visibility modifiers to the top-level visitor" do
+    plain = "class Sample\nend\n"
+    {"private", "protected"}.each do |visibility|
+      method = "class Sample\n  #{visibility} def spare\n  end\nend\n"
+      refusal_of(method, plain).should eq("greeter.cr:2 has code before method 'spare'")
+      compare(plain, method).list_of_removed_defs.first.old_def.name.should eq("spare")
+    end
+  end
+
+  {
+    {"statement after a literal", "# one\"; puts 7", "# one\"; puts 8"},
+    {"literal content", "# one\"", "# two\""},
+    {"literal below indentation", "  # one\" # tail\n  # Docs\n  #", "  # two\" # tail\n  # Docs\n  #"},
+  }.each do |description, original, edited|
+    it "checks #{description} above a changed method header in both directions" do
+      before = "class Sample\n  puts \"a\n#{original}\n  def spare(x : Int32); end\nend\n"
+      header = before.sub("Int32", "Int64")
+      compare(header, before).list_of_added_defs.first.new_def.name.should eq("spare")
+      after = header.sub(original, edited)
+      message = "greeter.cr:3 changed outside a method body"
+      refusal_of(after, before).should eq(message)
+      refusal_of(before, after).should eq(message)
+    end
+  end
+
+  it "moves only the documentation belonging to the method" do
+    plain = "class Sample\n  def other; end\nend\n"
+    documented = plain.sub("  def other", "  # First\n  #\n  # Last\n  def spare; end\n  def other")
+    edit = compare(documented, plain)
+    edit.list_of_added_defs.first.new_def.doc.should be_nil
+    edit.line_shift.apply(2).should eq(6)
+    removed = compare(plain, documented)
+    removed.list_of_removed_defs.first.old_def.doc.should be_nil
+    removed.line_shift.apply(6).should eq(2)
+    program = Crystal::Program.new
+    program.wants_doc = true
+    requested = Crystal::InferReuse::FileEdit.compare(program, "greeter.cr", plain, documented)
+    requested.list_of_added_defs.first.new_def.doc.should eq("First\n\nLast")
+    code = documented.sub("# First", "puts 7")
+    refusal_of(code, plain).should eq("greeter.cr:2 changed outside a method body")
+    refusal_of(plain, code).should eq("greeter.cr:2 changed outside a method body")
+  end
+
+  it "recognizes a single bare comment even at the start of the file" do
+    added = "#\ndef spare; end\n"
+    compare(added, "").list_of_added_defs.first.new_def.name.should eq("spare")
+    compare("", added).list_of_removed_defs.first.old_def.name.should eq("spare")
+    compare(added.gsub("\n", "\r\n"), "").list_of_added_defs.first.new_def.name.should eq("spare")
   end
 
   it "reads a changed method header as a method removed and one added" do
