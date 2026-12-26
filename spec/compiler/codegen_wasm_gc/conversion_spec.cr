@@ -101,6 +101,28 @@ describe "wasm32-gc conversions" do
   end
 
   describe "procs" do
+    it "adapts each side of a two-member union in either order in plain and release" do
+      source = <<-'CRYSTAL'
+        def pick(number : Int32)
+          number == 0 ? -> { puts "a"; 1 } : -> { puts "b"; nil }
+        end
+        def reversed(number : Int32)
+          number == 0 ? -> { puts "b"; nil } : -> { puts "a"; 1 }
+        end
+        job : Proc(Nil) = pick(0)
+        job.call
+        job = pick(-1)
+        job.call
+        job = reversed(0)
+        job.call
+        job = reversed(1)
+        job.call
+        CRYSTAL
+      expected = "a\nb\nb\na\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
     it "discards a scalar and a reference result in a local, a field and an argument" do
       source = <<-'CRYSTAL'
         class Button

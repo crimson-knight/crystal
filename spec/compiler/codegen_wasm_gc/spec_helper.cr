@@ -29,14 +29,6 @@ private module WasmGCSpecHelpers
       pending!(message)
     end
   end
-
-  # Mixed groups also contain examples that can run without these tools.
-  private def it_with_wasm_gc(description : String, *, node : Bool, file : String = __FILE__, line : Int32 = __LINE__, end_line : Int32 = __END_LINE__, &block : ->) : Nil
-    it(description, file, line, end_line) do
-      require_wasm_gc_tools(node: node)
-      block.call
-    end
-  end
 end
 
 include WasmGCSpecHelpers

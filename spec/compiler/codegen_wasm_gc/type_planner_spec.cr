@@ -87,7 +87,8 @@ describe "Crystal::WasmGC::TypePlanner" do
       run_managed_source(source).should eq("255\n0\n")
     end
 
-    it_with_wasm_gc "emits one immutable string layout and packed storage for repeated literals", node: false do
+    it "emits one immutable string layout and packed storage for repeated literals" do
+      require_wasm_gc_tools(node: false)
       wat = managed_layout(%(puts "hello"\nputs "again"))
       wat.should contain("(array (mut i8))")
       wat.should contain("(struct.new ")
@@ -96,7 +97,8 @@ describe "Crystal::WasmGC::TypePlanner" do
       wat.scan(/\(array \(mut i8\)\)/).size.should eq(1)
     end
 
-    it_with_wasm_gc "keeps the payload types of two concrete generic instances distinct", node: true do
+    it "keeps the payload types of two concrete generic instances distinct" do
+      require_wasm_gc_tools
       output = run_managed_source(<<-CRYSTAL)
         class Boxed(T)
           def initialize(@content : T)
@@ -114,7 +116,8 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "plans a nil-terminated recursive object graph in one recursion group", node: true do
+      it "plans a nil-terminated recursive object graph in one recursion group" do
+        require_wasm_gc_tools
         wat = managed_layout(recursive_layout_source)
         wat.should contain("(rec")
         run_managed_source(recursive_layout_source).should eq("last\nfirst\n")
@@ -135,7 +138,8 @@ describe "Crystal::WasmGC::TypePlanner" do
         expect_raises(ArgumentError, /recursive struct RecursiveSlot/) { managed_layout(source) }
       end
 
-      it_with_wasm_gc "rejects a missing type before publishing a module", node: false do
+      it "rejects a missing type before publishing a module" do
+        require_wasm_gc_tools(node: false)
         expect_raises(ArgumentError, /undefined constant MissingType/) do
           managed_layout("MissingType.new")
         end
@@ -144,7 +148,8 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#field_index" do
-    it_with_wasm_gc "keeps inherited fields ahead of newly declared fields", node: true do
+    it "keeps inherited fields ahead of newly declared fields" do
+      require_wasm_gc_tools
       output = run_managed_source(<<-CRYSTAL)
         class Entry
           def initialize(@prefix : String)
@@ -173,7 +178,8 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "reads both payload slots starting at zero", node: false do
+      it "reads both payload slots starting at zero" do
+        require_wasm_gc_tools(node: false)
         wat = managed_layout(recursive_layout_source)
         wat.should match(/\(struct\.get \S+ 1\s/)
         wat.should match(/\(struct\.get \S+ 0\s/)
@@ -181,7 +187,8 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
-      it_with_wasm_gc "refuses a read beyond the last declared property", node: false do
+      it "refuses a read beyond the last declared property" do
+        require_wasm_gc_tools(node: false)
         expect_raises(ArgumentError, /undefined method 'extra'/) do
           managed_layout("#{recursive_layout_source}\nputs head.extra")
         end
@@ -190,13 +197,15 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#field_count" do
-    it_with_wasm_gc "allocates all declared fields on a recursive class", node: false do
+    it "allocates all declared fields on a recursive class" do
+      require_wasm_gc_tools(node: false)
       wat = managed_layout(recursive_layout_source)
       wat.should match(/\(struct\.new \S+\s/)
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "allocates a fieldless class", node: true do
+      it "allocates a fieldless class" do
+        require_wasm_gc_tools
         output = run_managed_source(<<-CRYSTAL)
           class Empty
             def label : String
@@ -210,7 +219,8 @@ describe "Crystal::WasmGC::TypePlanner" do
     end
 
     context "just past the boundary" do
-      it_with_wasm_gc "rejects an extra initializer argument", node: false do
+      it "rejects an extra initializer argument" do
+        require_wasm_gc_tools(node: false)
         expect_raises(ArgumentError, /wrong number of arguments/) do
           managed_layout(%(#{recursive_layout_source}\nChainLink.new("extra", nil, nil)))
         end
@@ -219,18 +229,21 @@ describe "Crystal::WasmGC::TypePlanner" do
   end
 
   describe "#copy_value?" do
-    it_with_wasm_gc "copies a mutable struct before assigning it", node: true do
+    it "copies a mutable struct before assigning it" do
+      require_wasm_gc_tools
       run_managed_source(assigned_layout_source("struct")).should eq("before\nafter\n")
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "preserves a class reference across the same assignment", node: true do
+      it "preserves a class reference across the same assignment" do
+        require_wasm_gc_tools
         run_managed_source(assigned_layout_source("class")).should eq("after\nafter\n")
       end
     end
 
     context "just past the boundary" do
-      it_with_wasm_gc "rejects a missing assignment source", node: false do
+      it "rejects a missing assignment source" do
+        require_wasm_gc_tools(node: false)
         expect_raises(ArgumentError, /undefined local variable or method 'missing_position'/) do
           managed_layout("copy = missing_position")
         end

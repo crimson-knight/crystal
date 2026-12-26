@@ -10,24 +10,28 @@ describe "wasm32-gc refusals" do
       end
     end
 
-    it_with_wasm_gc "builds a runnable module without --emit", node: true do
+    it "builds a runnable module without --emit" do
+      require_wasm_gc_tools
       run_managed_source(%(puts "ok")).should eq("ok\n")
     end
   end
 
   describe ".check" do
-    it_with_wasm_gc "preserves source text that names unsupported constructs", node: true do
+    it "preserves source text that names unsupported constructs" do
+      require_wasm_gc_tools
       line = "pointerof Pointer(String) Fiber.yield spawn LibC.puts"
       run_managed_source(%(puts "#{line}")).should eq("#{line}\n")
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "permits a pointer to a scalar in an unused declaration", node: true do
+      it "permits a pointer to a scalar in an unused declaration" do
+        require_wasm_gc_tools
         source = "def read_byte(value : Pointer(UInt8)) : Nil\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end
 
-      it_with_wasm_gc "permits an unused library declaration", node: true do
+      it "permits an unused library declaration" do
+        require_wasm_gc_tools
         source = "lib Native\n  fun ping : Int32\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end
@@ -187,12 +191,14 @@ describe "wasm32-gc refusals" do
       (error.message || "").should contain("wasm32-gc does not support field initializers in type bodies")
     end
 
-    it_with_wasm_gc "leaves ordinary calls intact", node: true do
+    it "leaves ordinary calls intact" do
+      require_wasm_gc_tools
       run_managed_source(%(puts "ready")).should eq("ready\n")
     end
 
     context "at the boundary" do
-      it_with_wasm_gc "runs the program's own spawn method and Fiber class", node: true do
+      it "runs the program's own spawn method and Fiber class" do
+        require_wasm_gc_tools
         source = <<-'CRYSTAL'
           class Fiber
             def self.label(count : Int32) : Int32
@@ -213,17 +219,20 @@ describe "wasm32-gc refusals" do
         run_managed_source(source).should eq("2\n3\n")
       end
 
-      it_with_wasm_gc "runs a type whose name only the native library declares otherwise", node: true do
+      it "runs a type whose name only the native library declares otherwise" do
+        require_wasm_gc_tools
         source = "struct Fiber\n  def self.label : String\n    \"own\"\n  end\nend\nputs Fiber.label"
         run_managed_source(source, native_difference: "The native standard library declares Fiber as a class").should eq("own\n")
       end
 
-      it_with_wasm_gc "runs a top-level spawn method like a native build", node: true do
+      it "runs a top-level spawn method like a native build" do
+        require_wasm_gc_tools
         source = "def spawn(count : Int32, step : Int32) : Nil\n  puts count + step\nend\nspawn(2, 3)"
         run_managed_source(source).should eq("5\n")
       end
 
-      it_with_wasm_gc "runs names that a required file declares", node: true do
+      it "runs names that a required file declares" do
+        require_wasm_gc_tools
         own_names = <<-'CRYSTAL'
           class Fiber
             def self.label(count : Int32) : Int32
@@ -239,12 +248,14 @@ describe "wasm32-gc refusals" do
         end
       end
 
-      it_with_wasm_gc "gives the native size of a scalar", node: true do
+      it "gives the native size of a scalar" do
+        require_wasm_gc_tools
         source = "puts sizeof(Bool)\nputs sizeof(Char)\nputs sizeof(Int64)\nputs alignof(UInt16)"
         run_managed_source(source).should eq("1\n4\n8\n2\n")
       end
 
-      it_with_wasm_gc "distinguishes a method named spawn from bare spawn", node: true do
+      it "distinguishes a method named spawn from bare spawn" do
+        require_wasm_gc_tools
         source = "class Factory\n  def spawn : Nil\n  end\nend\nputs \"ok\""
         run_managed_source(source).should eq("ok\n")
       end

@@ -37,6 +37,13 @@ describe "WasmGC prelude" do
       it "returns nil for a negative index into an empty array" do
         run_managed_source(%(puts "missing" unless Array(UInt8).new[-1]?)).should eq("missing\n")
       end
+
+      it "rejects a missing optional index at the call" do
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:1:/) do
+          compile_refusal("Array(UInt8).new.[]?()")
+        end
+        (error.message || "").should contain("wrong number of arguments for 'Array(UInt8)#[]?' (given 0, expected 1)")
+      end
     end
   end
 
