@@ -41,6 +41,59 @@ describe "WasmGC delayed transfers" do
     end
 
     context "at the boundary" do
+      it "keeps a field snapshot across an unrelated assignment in an outer cleanup" do
+        source = <<-'CRYSTAL'
+          class Reading
+            def initialize(@number : Int32?)
+              @marker = 0_u8
+            end
+            def read : Int32?
+              begin
+                begin
+                  @number
+                rescue
+                  @number
+                end
+              ensure
+                @marker = 3_u8
+              end
+            end
+            def marker : UInt8
+              @marker
+            end
+          end
+          sample = Reading.new(7)
+          puts sample.marker
+          puts (sample.read || 0)
+          puts sample.marker
+          CRYSTAL
+        expected = "0\n7\n3\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
+      it "observes the last write in an evaluated nested argument of an ordinary call" do
+        source = <<-'CRYSTAL'
+          def report(value : Int32, later : Int32) : Int32
+            puts value
+            value + later
+          end
+          def report(value : String, later : Int32) : Int32
+            puts "string"
+            later
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? 1 : "s"
+            puts report(value, report(value, (value = 8; 4)))
+          end
+          check(true)
+          check(false)
+          CRYSTAL
+        expected = "8\n8\n20\nstring\nstring\n4\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
       it "retains the saved overload for unread arguments whose tags become nil or a reference" do
         source = <<-'CRYSTAL'
           def show(value : Int32, later : Int32) : Nil

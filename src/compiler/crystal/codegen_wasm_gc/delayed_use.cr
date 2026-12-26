@@ -19,9 +19,9 @@ class Crystal::WasmGC::Lowering
   private class Accesses < Visitor
     getter variables = Set(String).new
     getter writes = {} of String => Type?
+    getter fields = Set(String).new
+    getter written_fields = Set(String).new
     getter? has_call = false
-    getter? has_field = false
-    getter? writes_field = false
     getter? uses_self = false
     getter? calls_self = false
 
@@ -33,14 +33,16 @@ class Crystal::WasmGC::Lowering
         if destination.is_a?(Var)
           @writes[destination.name] = nil
         elsif destination.is_a?(InstanceVar)
-          @writes_field = true
+          @written_fields << destination.name
         end
       when Var
         @variables << node.name
         @uses_self = true if node.name == "self"
       when InstanceVar
-        @has_field = true
+        @fields << node.name
         @uses_self = true
+      when Yield
+        @has_call = true
       when Call
         @has_call = true
         receiver = node.obj
@@ -49,7 +51,10 @@ class Crystal::WasmGC::Lowering
           @uses_self = true
         end
         if targets = node.target_defs
-          @has_field = true if targets.any? { |target| target.body.is_a?(InstanceVar) }
+          targets.each do |target|
+            field = target.body
+            @fields << field.name if field.is_a?(InstanceVar)
+          end
         end
       end
       true
@@ -59,6 +64,12 @@ class Crystal::WasmGC::Lowering
     def append(node : ASTNode) : Nil
       if node.is_a?(Expressions)
         node.expressions.each { |expression| append(expression) }
+      elsif node.is_a?(Call) && !node.block && !node.block_arg && !node.named_args
+        # A completed ordinary call evaluated its receiver and each
+        # argument. Only an uncaptured local can rely on this order.
+        visit(node)
+        node.obj.try { |object| append(object) }
+        node.args.each { |argument| append(argument) }
       else
         node.accept(self)
         if node.is_a?(Assign) && (destination = node.target).is_a?(Var)
@@ -90,7 +101,7 @@ class Crystal::WasmGC::Lowering
   # is closed. Other expressions can proceed only with a proven snapshot.
   private def read_choice(value : ASTNode, later : Accesses, consumers : Array(Consumer), *, restricted : Bool = false) : ReadChoice
     return ReadChoice::Snapshot unless value.type?.try(&.passed_by_value?)
-    return ReadChoice::Snapshot unless later.has_call? || later.writes_field? || !later.writes.empty?
+    return ReadChoice::Snapshot if !later.has_call? && later.written_fields.empty? && later.writes.empty?
     case value
     when Expressions
       last = value.expressions.last?
@@ -106,19 +117,19 @@ class Crystal::WasmGC::Lowering
       return result
     when Var
       name = value.name
-      storage = local_type(name)
-      return ReadChoice::Snapshot unless storage && mixed_home?(storage)
+      storage = local_type(name) || value.type
+      return ReadChoice::Snapshot unless mixed_home?(storage)
       indirect = captured_home?(name) && later.has_call?
       return ReadChoice::Snapshot unless indirect || later.writes.has_key?(name)
       written = later.writes[name]? unless indirect
     when InstanceVar
       storage = @frame.owner.lookup_instance_var(value.name).type
-      return ReadChoice::Snapshot unless mixed_home?(storage) && (later.writes_field? || later.has_call?)
+      return ReadChoice::Snapshot unless mixed_home?(storage) && (later.written_fields.includes?(value.name) || later.has_call?)
     when Call
       targets = value.target_defs
       if targets && targets.size == 1 && inline_place?(target = targets.first) && (field = target.body).is_a?(InstanceVar)
         storage = target.owner.lookup_instance_var(field.name).type
-        return ReadChoice::Snapshot unless mixed_home?(storage) && (later.writes_field? || later.has_call?)
+        return ReadChoice::Snapshot unless mixed_home?(storage) && (later.written_fields.includes?(field.name) || later.has_call?)
       elsif value.block || targets.try(&.any? { |target_def| inline_place?(target_def) })
         return composite_choice(value, later)
       else
@@ -143,8 +154,8 @@ class Crystal::WasmGC::Lowering
   private def composite_choice(value : ASTNode, later : Accesses) : ReadChoice
     accesses = Accesses.new
     value.accept(accesses)
-    if accesses.has_field? && (later.has_call? || later.writes_field?)
-      return ReadChoice::Unproven
+    accesses.fields.each do |name|
+      return ReadChoice::Unproven if later.has_call? || later.written_fields.includes?(name)
     end
     accesses.variables.each do |name|
       next unless mixed_home?(local_type(name)) || mixed_home?(value.type?)
@@ -194,7 +205,7 @@ class Crystal::WasmGC::Lowering
       access = Accesses.new
       target.body.accept(access)
       observes = access.uses_self? || target.body.is_a?(Primitive)
-      Consumer.new(target.owner, observes, access.writes_field? || access.calls_self?)
+      Consumer.new(target.owner, observes, !access.written_fields.empty? || access.calls_self?)
     end
     delayed_home?(value, later, consumers, restricted: !!call.block)
   end
