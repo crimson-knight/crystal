@@ -36,7 +36,7 @@ function fixture(t) {
       else assert.equal(existsSync(output), false);
     }
   }
-  return { app, generate, refuse };
+  return { app, generate, refuse, output };
 }
 
 test("directory mounts publish source, ECR and manifests alongside explicit public assets", t => {
@@ -141,4 +141,55 @@ test("missing output or mounts give the usage line", t => {
   assert.equal(result.stderr, usage + "\n");
   refuse(usage);
   refuse(usage, "--crystal-path=/stdlib");
+});
+
+test("support directories are pruned at project and shard roots while required sources survive", t => {
+  const { app, generate, output } = fixture(t);
+  const included = [
+    "src/docs/page.cr", "src/samples/page.ecr", "src/benchmarks/report.cr", "src/tmp/current.cr",
+    "lib/ui/src/examples/page.cr", "lib/ui/src/components/examples/button.cr",
+    "lib/ui/lib/colors/src/docs/palette.cr", "lib/ui/components/examples/card.cr",
+  ];
+  const skipped = ["docs", "examples", "samples", "tmp", "benchmarks", "lib/ui/examples", "lib/ui/docs",
+    "lib/ui/lib/colors/samples"];
+  for (const name of [...included, ...skipped.map(dir => dir + "/extra.cr")]) {
+    const path = join(app, name);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, name);
+  }
+  const result = run(output, "/work=" + app);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stderr.trim().split("\n").sort(), skipped.map(dir => "skipped directory: /work/" + dir).sort());
+  const bundle = JSON.parse(readFileSync(output, "utf8"));
+  assert.deepEqual(bundle.files, Object.fromEntries(included.map(file => ["/work/" + file, file])));
+  for (const dir of skipped) assert.equal(bundle.dirs.includes("/work/" + dir), false);
+  const fromSrc = generate("/work/src=" + join(app, "src"));
+  assert.equal(fromSrc.files["/work/src/docs/page.cr"], "src/docs/page.cr");
+  const fromShard = generate("/work/lib/ui=" + join(app, "lib/ui"));
+  assert.equal(fromShard.files["/work/lib/ui/src/examples/page.cr"], "lib/ui/src/examples/page.cr");
+  assert.equal(fromShard.files["/work/lib/ui/examples/extra.cr"], undefined);
+});
+
+test("mount conflicts include implicit parent directories in either declaration order", t => {
+  const { app, generate, refuse } = fixture(t);
+  const source = join(app, "good.cr");
+  const directory = join(app, "a.cr");
+  mkdirSync(directory);
+  writeFileSync(source, "1");
+  const file = "/work/a.cr=" + source;
+  for (const other of ["/work=" + app, "/work/a.cr=" + directory,
+    "/work/a.cr/lib/file.cr=" + source, "/work/a.cr/lib=" + directory]) {
+    refuse("mount conflict: /work/a.cr", other, file);
+    refuse("mount conflict: /work/a.cr", file, other);
+  }
+  const merged = generate("/work=" + app, "/work/a.cr=" + directory, "/work/good.cr=" + source);
+  assert.deepEqual(merged, { dirs: ["/work", "/work/a.cr"], files: { "/work/good.cr": "1" } });
+});
+
+test("invalid UTF-8 names the source and preserves any earlier output", t => {
+  const { app, refuse } = fixture(t);
+  const source = join(app, "invalid.cr");
+  writeFileSync(source, Uint8Array.of(0xff));
+  refuse("invalid UTF-8 source: " + source, "/work=" + app);
+  refuse("invalid UTF-8 source: " + source, "/work/input=" + source);
 });
