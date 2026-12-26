@@ -272,3 +272,130 @@ describe "Codegen: thread local" do
     CRYSTAL
   end
 end
+
+# The annotation reaches the write only if the entire group is selected.
+private def grouped_access(read : String, calls : String, tag : String = "@[ThreadLocal]") : String
+  <<-CRYSTAL
+    require "prelude"
+
+    class Parent
+      @@flag = 0
+
+      def flag
+        #{read}
+      end
+
+      def self.mark(value : Int32)
+        #{tag}
+        (saved = value; @@flag = saved)
+      end
+    end
+
+    class Child < Parent
+    end
+
+    Parent.mark(123)
+    Child.mark(456)
+    #{calls}
+    CRYSTAL
+end
+
+private VIRTUAL_READ  = "[Parent.new, Child.new].sum(&.flag)"
+private VIRTUAL_ERROR = "thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own"
+
+private def deferred_grouped_access(calls : String, tag : String = "@[ThreadLocal]") : String
+  code = grouped_access("@@flag", <<-CRYSTAL, tag)
+    def step0
+      #{calls}
+    end
+    {% for index in 1..10 %}
+      def step{{index}}
+        step{{index - 1}}
+      end
+    {% end %}
+    puts step10
+    CRYSTAL
+  with_temp_executable("deferred_grouped_access") do |path|
+    compiler = create_spec_compiler
+    compiler.resident_ir_megabytes = 1
+    compiler.compile(Crystal::Compiler::Source.new("grouped.cr", code), path)
+    compiler.last_module_spill.should_not(be_nil).deferred_fun_count.should be > 0
+    Process.capture(path)
+  end
+end
+
+describe Crystal::CodeGenVisitor do
+  describe "#read_class_var" do
+    it "reads the value selected by a group" do
+      run(grouped_access("@@flag", "Parent.new.flag")).to_i.should eq(123)
+    end
+
+    context "at the boundary with two concrete receivers" do
+      it "keeps their values separate" do
+        run(grouped_access("@@flag", "Parent.new.flag &+ Child.new.flag")).to_i.should eq(579)
+      end
+    end
+
+    context "just past the boundary with one virtual read" do
+      it "locates the read of the grouped target" do
+        error = expect_raises(Crystal::TypeException, VIRTUAL_ERROR) { codegen(grouped_access("@@flag", VIRTUAL_READ)) }
+        {error.line_number, error.column_number}.should eq({7, 5})
+      end
+    end
+  end
+
+  describe "#read_class_var_ptr" do
+    it "takes the address of the selected variable" do
+      run(grouped_access("pointerof(@@flag).value", "Child.new.flag")).to_i.should eq(456)
+    end
+
+    context "at the boundary with a shared virtual target" do
+      it "takes the address for either concrete type" do
+        run(grouped_access("pointerof(@@flag).value", VIRTUAL_READ, "")).to_i.should eq(579)
+      end
+    end
+
+    context "just past the boundary with a thread local target" do
+      it "locates the address expression" do
+        error = expect_raises(Crystal::TypeException, VIRTUAL_ERROR) { codegen(grouped_access("pointerof(@@flag).value", VIRTUAL_READ)) }
+        {error.line_number, error.column_number}.should eq({7, 15})
+      end
+    end
+  end
+
+  describe "#target_def_fun" do
+    it "calls the method in each thread with its own grouped target" do
+      run(grouped_access("@@flag", "Thread.new { Parent.mark(7) }.join; Parent.new.flag")).to_i.should eq(123)
+    end
+
+    context "at the boundary with a shared write through the receiver" do
+      it "generates the setter for both types" do
+        run(grouped_access("@@flag = 1", VIRTUAL_READ, "")).to_i.should eq(2)
+      end
+    end
+
+    context "just past the boundary when the group selected the variable" do
+      it "reports the write while generating the method" do
+        expect_raises(Crystal::TypeException, VIRTUAL_ERROR) { codegen(grouped_access("@@flag = 1", VIRTUAL_READ)) }
+      end
+    end
+  end
+
+  describe "#generate_deferred_funs" do
+    it "generates a deferred read of the marked variable" do
+      deferred_grouped_access("Parent.new.flag").should eq("123\n")
+    end
+
+    context "at the boundary before the group is annotated" do
+      it "generates a deferred virtual read" do
+        deferred_grouped_access(VIRTUAL_READ, "").should eq("579\n")
+      end
+    end
+
+    context "just past the boundary after the group is annotated" do
+      it "refuses the deferred virtual read" do
+        expect_raises(Crystal::TypeException, VIRTUAL_ERROR) { deferred_grouped_access(VIRTUAL_READ) }
+      end
+    end
+  end
+end
