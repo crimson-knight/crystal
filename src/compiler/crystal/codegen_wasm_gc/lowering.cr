@@ -321,7 +321,7 @@ module Crystal::WasmGC
       if result = target.result
         if @frame.list_of_cleanups.size > target.cleanup_depth
           slot = @frame.reserve(@plan.storage(result))
-          read = defer_read(slot, result) if value && value.type.passed_by_value?
+          read = defer_read(slot, result) if value && exit_home?(value, target, result)
         end
         if value
           visit(value, discarded: result.nil_type?, read: read)
@@ -565,6 +565,10 @@ module Crystal::WasmGC
       when Var
         slot = binding(target.name, type)
         stored = @frame.types[slot]
+        if stored.is_a?(ProcInstanceType)
+          literals = @frame.proc_literals
+          literals[slot] = literals.has_key?(slot) ? nil : expression.as?(ProcLiteral)
+        end
         if cell = @frame.captured_slots[slot]?
           assign_field(slot, cell, 0_u32, type, stored, move)
         elsif stored == type && !has_struct?(type)
@@ -723,7 +727,7 @@ module Crystal::WasmGC
       receiver = @frame.reserve(@plan.storage(receiver_type))
       @frame.types[receiver] = receiver_type
       if object = node.obj
-        receiver_read = defer_read(receiver, receiver_type) unless node.args.empty?
+        receiver_read = defer_read(receiver, receiver_type) if receiver_home?(node, targets, object)
         visit(object, read: receiver_read)
       elsif current = @frame.bindings["self"]?
         code.load(current)
@@ -739,12 +743,13 @@ module Crystal::WasmGC
       # Direct methods copy at argument evaluation. Dispatch and proc
       # calls retain the locations until every argument has run.
       deferred = targets.size > 1 || proc_call?(targets.first)
-      arguments = node.args.map do |argument|
+      arguments = node.args.map_with_index(0_u32) do |argument, position|
         visit(argument) unless deferred
         index = @frame.reserve(@plan.storage(argument.type))
         @frame.types[index] = argument.type
         if deferred
-          visit(argument, read: defer_read(index, argument.type))
+          delayed = argument_home?(node, targets, argument, position) ? defer_read(index, argument.type) : nil
+          visit(argument, read: delayed)
         else
           transfer(argument)
         end
@@ -839,7 +844,7 @@ module Crystal::WasmGC
       end
       check_field_initializers(target.type) if target.new?
       if live_read?(receiver) || !static_receiver?(node, target, receiver)
-        load_current(receiver, target.owner, saved_type: @frame.types[receiver], receiver: true)
+        load_current(receiver, target.owner, saved_type: @frame.types[receiver])
         receiver = @frame.reserve(@plan.storage(target.owner))
         @frame.types[receiver] = target.owner
         code.store(receiver)
@@ -848,9 +853,14 @@ module Crystal::WasmGC
         type = target.args[index].type
         copy = dispatched && !proc_call?(target) && has_struct?(@frame.types[slot]) && place?(node.args[index])
         next slot if type == @frame.types[slot] && !copy && !live_read?(slot)
-        load_current(slot, @frame.types[slot])
-        copy_value(@frame.types[slot]) if copy
-        coerce(@frame.types[slot], type)
+        if live_read?(slot)
+          load_current(slot, type, saved_type: @frame.types[slot])
+          copy_value(type) if copy
+        else
+          code.load(slot)
+          copy_value(@frame.types[slot]) if copy
+          coerce(@frame.types[slot], type)
+        end
         converted = @frame.reserve(@plan.storage(type))
         @frame.types[converted] = type
         code.store(converted)
@@ -1039,7 +1049,7 @@ module Crystal::WasmGC
         exception = @frame.reserve
         reason = @frame.reserve(I32)
         enter(2, I32)
-        cleanup = Cleanup.new(code, [] of PendingExit)
+        cleanup = Cleanup.new(code, [] of PendingExit, cleanup_body)
         @frame.list_of_cleanups << cleanup
         begin_catch
         handle_rescues(node, result)
@@ -1116,7 +1126,12 @@ module Crystal::WasmGC
 
     private def handler_value(expression : ASTNode, type : Type, result : UInt32?) : Nil
       if result
-        visit_as(expression, type, read: @frame.deferred_reads[result]?)
+        read = @frame.deferred_reads[result]?
+        if read && !handler_home?(expression, type)
+          code.i(0).store(read.selector)
+          read = nil
+        end
+        visit_as(expression, type, read: read)
         code.store(result)
       else
         visit(expression, discarded: true)

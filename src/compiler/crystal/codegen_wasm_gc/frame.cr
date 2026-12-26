@@ -17,7 +17,7 @@ module Crystal::WasmGC
   record DeferredRead, selector : UInt32, list_of_homes : Array(ValueHome)
   # :nodoc:
   # Groups exits that resume after the same ensure body.
-  record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
+  record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit), body : ASTNode
   # :nodoc:
   # Preserves the caller's bindings and receiver type while inlining a yielding call.
   record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, list_of_inlined_methods : Array(Def)
@@ -34,6 +34,9 @@ module Crystal::WasmGC
     getter captured_slots = {} of UInt32 => UInt32
     # Records late payload reads by the slot that keeps the original tag.
     getter deferred_reads = {} of UInt32 => DeferredRead
+    # A local with exactly one literal assignment has a known proc body.
+    # A second write, or any other source, leaves the body unknown.
+    getter proc_literals = {} of UInt32 => ProcLiteral?
     # Maps each lexical receiver slot to the copy its procs share.
     getter self_copies = {} of UInt32 => UInt32
     # Returns the joined Crystal type of all writes to each bound slot.

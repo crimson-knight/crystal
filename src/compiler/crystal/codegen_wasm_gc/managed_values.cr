@@ -98,7 +98,7 @@ class Crystal::WasmGC::Lowering
     node.exps.each_with_index(0_u32) do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
-        if expression.type == type && type.passed_by_value?
+        if yield_home?(node, site.block, expression, index, type)
           slot = @frame.reserve(@plan.storage(type))
           visit(expression, read: defer_read(slot, type))
         else

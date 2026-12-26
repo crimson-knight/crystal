@@ -83,7 +83,7 @@ class Crystal::WasmGC::Lowering
 
   # Evaluate each expression only once. A saved receiver remains the
   # owner of its field even if its original binding is assigned again.
-  private def load_current(slot : UInt32, type : Type, *, saved_type : Type = type, receiver : Bool = false) : Nil
+  private def load_current(slot : UInt32, type : Type, *, saved_type : Type = type) : Nil
     read = @frame.deferred_reads[slot]?
     unless read && !read.list_of_homes.empty?
       code.load(slot)
@@ -99,11 +99,7 @@ class Crystal::WasmGC::Lowering
       elsif cell = @frame.captured_slots[home.slot]?
         code.gc(2).u(cell).u(0)
       end
-      if receiver && @plan.copy_value?(type)
-        read_struct_payload(home.type, type)
-      else
-        coerce(home.type, type)
-      end
+      read_payload(home.type, type, slot, saved_type)
       code.op(5)
     end
     code.load(slot)
@@ -111,19 +107,20 @@ class Crystal::WasmGC::Lowering
     read.list_of_homes.each { leave }
   end
 
-  # The old tag selects the method. The current payload supplies its fields.
-  # A view of the replacement shares its scalar fields with the original
-  # home, including writes made before an exception or nested call.
-  private def read_struct_payload(source : Type, target : Type) : Nil
-    members = @plan.runtime_members(source).select do |member|
-      member != target && @plan.copy_value?(member) && same_scalar_fields?(member, target)
-    end
-    if members.empty?
+  # Test the current tag before narrowing. An overload selected by the
+  # original tag may ignore its argument. In that case the saved value
+  # remains valid even if another member has replaced the payload.
+  private def read_payload(source : Type, target : Type, slot : UInt32, saved_type : Type) : Nil
+    decision = @plan.match(source, target)
+    if decision.is_a?(TypePlanner::ConstantMatch) && decision.always?
       coerce(source, target)
       return
     end
     value = @frame.reserve(@plan.storage(source))
     code.store(value)
+    members = @plan.runtime_members(source).select do |member|
+      member != target && @plan.copy_value?(target) && @plan.copy_value?(member) && same_payload_fields?(member, target)
+    end
     members.each do |member|
       index = @plan.index(member)
       code.load(value).test(index)
@@ -140,13 +137,24 @@ class Crystal::WasmGC::Lowering
       end
       code.op(5)
     end
-    code.load(value)
-    coerce(source, target)
+    if decision.is_a?(Array(Type))
+      test_layouts(value, decision)
+      enter(4, @plan.storage(target))
+      code.load(value)
+      coerce(source, target)
+      code.op(5)
+    end
+    code.load(slot)
+    coerce(saved_type, target)
+    leave if decision.is_a?(Array(Type))
     members.each { leave }
   end
 
-  private def same_scalar_fields?(source : Type, target : Type) : Bool
+  # A read-only view may also copy a reference field of exactly the same
+  # type. Writes need a shared payload, checked before emitting the access.
+  private def same_payload_fields?(source : Type, target : Type) : Bool
     fields = source.all_instance_vars.values.map(&.type)
-    fields.all? { |type| scalar?(type) } && fields == target.all_instance_vars.values.map(&.type)
+    fields.all? { |type| scalar?(type) || (type.class? && !type.struct?) } &&
+      fields == target.all_instance_vars.values.map(&.type)
   end
 end
