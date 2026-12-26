@@ -71,7 +71,8 @@ module Crystal::InferReuse
   # A method as `FileEditComparison` sees it: where its header and body are,
   # and the classes and modules around it.
   record DefSpan, a_def : Def, list_of_scopes : Array(ASTNode), key : String,
-    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32 do
+    first_line : Int32, column : Int32, header_last_line : Int32, end_line : Int32,
+    leading_comment_count : UInt32 do
     # The lines strictly inside the body (possibly none).
     def body_range : Range(Int32, Int32)
       (header_last_line + 1)..(end_line - 1)
@@ -162,7 +163,8 @@ module Crystal::InferReuse
     private def spans_of(text : String) : Array(DefSpan)
       parser = @program.new_parser(text)
       parser.filename = @filename
-      parser.wants_doc = @program.wants_doc?
+      # The lexer knows whether a leading '#' is in a comment or a literal.
+      parser.wants_doc = true
       node = begin
         parser.parse
       rescue ex : CodeError
@@ -217,7 +219,15 @@ module Crystal::InferReuse
         end
         (first_line..header_last_line).each { |line| io << list_of_lines[line - 1]?.try(&.strip) << '\n' }
       end
-      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line)
+      # Each comment contributes one line, including a bare '#'. Keep the
+      # method's documentation only if the program requested it.
+      leading_comment_count = if doc = a_def.doc
+                                a_def.doc = nil unless @program.wants_doc?
+                                doc.count('\n').to_u32 + 1_u32
+                              else
+                                0_u32
+                              end
+      DefSpan.new(a_def, list_of_scopes, key, first_line, location.column_number, header_last_line, end_line, leading_comment_count)
     end
 
     # Pairs old and new methods with the same scopes and header text, in
@@ -295,7 +305,12 @@ module Crystal::InferReuse
       end
 
       first_line = span.first_line
-      while first_line > 1 && list_of_lines[first_line - 2].lstrip.starts_with?('#') && !list_of_lines[first_line - 2].lstrip.starts_with?("#<")
+      # A multiline string can end on a hash-prefixed line immediately
+      # above the documentation. Stop at the first comment the lexer saw.
+      span.leading_comment_count.times do
+        break if first_line == 1
+        previous = list_of_lines[first_line - 2].lstrip
+        break unless previous.starts_with?('#') && !previous.starts_with?("#<")
         first_line -= 1
       end
       (first_line..span.end_line).each { |line| skipped[line] = true }

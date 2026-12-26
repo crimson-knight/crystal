@@ -94,6 +94,19 @@ private def with_project(name, &)
   end
 end
 
+# Compile the same path with a new cache and a separate output, so even
+# a failing control leaves the server's last successful executable intact.
+private def cold_literal_build(project : InferReuseProject) : {Process::Result, String?}
+  with_tempfile("infer-reuse-literal-control") do |directory|
+    Dir.mkdir_p(directory)
+    executable = File.join(directory, "cold")
+    env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
+    result = capture_result_within([crystal, "build", "main.cr", "-o", executable], env: env, chdir: project.directory)
+    printed = result.status.exit_code == 0 ? Process.capture(executable) : nil
+    {result, printed}
+  end
+end
+
 private def expect_build(project, expected_output, reused : Bool, list_of_extra_args = [] of String)
   result, printed, report = project.build(list_of_extra_args)
   result.should be_success
@@ -206,6 +219,48 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", main)
       expect_build(project, "11\n", reused: false)
       expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  {
+    {"statement", "# one\"; puts 7", "# one\"; puts 8", "a\n# one\n7\n1\n", "a\n# one\n8\n1\n"},
+    {"text", "# one\"", "# two\"", "a\n# one\n1\n", "a\n# two\n1\n"},
+  }.each do |change, original, edited, before_output, after_output|
+    it "matches a clean build for a multiline literal #{change} edit and its reversal" do
+      with_project("infer-reuse-literal-#{change}") do |project|
+        before = "class Runner\n  puts \"a\n#{original}\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("Int32", "Int64")
+        project.write("main.cr", before)
+        expect_build(project, before_output, reused: false)
+        { {after, after_output}, {before, before_output} }.each do |source, expected|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0)
+          printed.should eq(expected)
+          expect_build(project, printed, reused: false)
+        end
+      end
+    end
+  end
+
+  it "keeps the last program when a multiline literal loses its closing quote" do
+    with_project("infer-reuse-literal-missing") do |project|
+      source = "class Runner\n  puts \"a\n# one\"\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: false)
+      project.write("main.cr", source.sub("# one\"", "# one").sub("Int32", "Int64"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1)
+      cold.error.should contain("Error: Unterminated string literal")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\n# one\n1\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: true)
     end
   end
 

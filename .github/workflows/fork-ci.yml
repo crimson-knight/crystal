@@ -456,6 +456,11 @@ jobs:
         # amber-lsp builds src/docs_main.cr for its standard library lookup.
         run: '"$RUNNER_TEMP/in-image" "make docs"'
 
+      - name: Docs tool specs with the HTML sanitizer
+        if: matrix.part == 'std' && matrix.arch == 'x86_64'
+        # FORK_SPEC_FLAGS builds the compiler specs without libxml2, and so without the sanitizer.
+        run: '"$RUNNER_TEMP/in-image" "bin/crystal spec -D strict_multi_assign -D preview_overload_order spec/compiler/crystal/tools/doc"'
+
       - name: Test the spec group check on fixture reports
         if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
         run: scripts/test/check_spec_group_files_ran_test.sh
