@@ -59,6 +59,32 @@ private def expect_only_flag_thread_local(body : String, extra_method : String =
   vars.select { |_, var| var.thread_local? }.keys.should eq(["@@flag"])
 end
 
+# A class with *place* in its body, and *statements* where that has `%s`.
+private def in_place(place : String, statements : String) : String
+  <<-CRYSTAL
+    class Example
+      @@ready = true
+      @@flag : Int32? = nil
+      @@other : Int32? = 0
+
+      def self.run(&)
+        yield
+      end
+
+      def self.capture(&block : -> Int32)
+        block
+      end
+
+      #{place.sub("%s", statements)}
+    end
+    CRYSTAL
+end
+
+private def thread_local_class_vars(code : String) : Array(String)
+  vars = semantic(code).program.types["Example"].as(Crystal::ClassVarContainer).class_vars
+  vars.select { |_, var| var.thread_local? }.keys
+end
+
 # Expects the error at the first `@[ThreadLocal]` of *code*, whatever calls
 # lead to it.
 private def expect_error_at_thread_local(code : String, message : String) : Nil
@@ -67,6 +93,8 @@ private def expect_error_at_thread_local(code : String, message : String) : Nil
     error = inner
   end
   error.message.should eq(message)
+  # A macro's output has lines and columns of its own.
+  return if error.@filename.is_a?(VirtualFile)
 
   before = code[0, code.index!("@[ThreadLocal]")]
   {error.line_number, error.column_number}.should eq({before.count('\n') + 1, before.size - (before.rindex('\n') || -1)})
@@ -1797,21 +1825,83 @@ describe Crystal::MainVisitor do
         end
       end
 
-      it "takes a group as one statement in every kind of running code" do
-        {
-          "a block"              => "def self.mark; run { %s }; end; Example.mark",
-          "a proc"               => "def self.mark; ->{ %s }; end; Example.mark",
-          "a proc of a class"    => "->{ %s }",
-          "a constant's value"   => "MARK = begin; 1; %s; end; MARK",
-          "a proc in a constant" => "MARK = ->{ %s }; MARK",
-        }.each_value do |code|
-          source = "class Example; @@flag = 0; @@other = 0; def self.run(&); yield; end; #{code}; end"
-          program = semantic(source % "@[ThreadLocal]; (@@other; @@flag = 1)").program
-          vars = program.types["Example"].as(Crystal::ClassVarContainer).class_vars
-          vars.select { |_, var| var.thread_local? }.keys.should eq(["@@flag"])
+      # Each place that holds a list of statements, with the list at `%s`.
+      {
+        "a method"                                   => "def self.mark; %s; end; Example.mark",
+        "a branch in a method"                       => "def self.mark; if @@ready; %s; end; end; Example.mark",
+        "the first value of a parameter"             => "def self.mark(value = begin; %s; end); end; Example.mark",
+        "a block in a method"                        => "def self.mark; run { %s }; end; Example.mark",
+        "a captured block in a method"               => "def self.mark; capture { %s }; end; Example.mark",
+        "a proc in a method"                         => "def self.mark; ->{ %s }; end; Example.mark",
+        "a captured block of a class"                => "capture { %s }",
+        "a block in a captured block of a class"     => "capture { run { %s } }",
+        "a proc of a class"                          => "->{ %s }",
+        "a constant"                                 => "MARK = begin; 1; %s; end; MARK",
+        "a constant with a type"                     => "MARK : Int32 = begin; 1; %s; 1; end; MARK",
+        "a proc in a constant"                       => "MARK = ->{ %s }; MARK",
+        "a captured block in a constant with a type" => "MARK : Int32 = begin; capture { %s }; 1; end; MARK",
+        "a proc in a class variable's first value"   => "@@call : Proc(Int32) = ->{ %s; 1 }",
+        "a macro's output in a method"               => "macro emit; %s; end; def self.mark; emit; end; Example.mark",
+        "a macro's output in a block of a class"     => "macro emit; %s; end; capture { emit }",
+        "a macro's output in a constant with a type" => "macro emit; %s; 1; end; MARK : Int32 = begin; 1; emit; end; MARK",
+        "a macro if in a method"                     => "def self.mark; {% if true %} %s {% end %}; end; Example.mark",
+        "a macro for in a proc of a class"           => "->{ {% for name in [1] %} %s {% end %} }",
+      }.each do |place, code|
+        context "with a group of statements in #{place}" do
+          it "marks the one class variable that the group writes" do
+            ["begin; @@other; @@flag = 1; end", "(@@other; @@flag = 1)", "begin; 1; @@flag = 1; end", "(1; @@flag = 1)"].each do |group|
+              thread_local_class_vars(in_place(code, "@[ThreadLocal]; #{group}")).should eq(["@@flag"])
+            end
+          end
 
-          expect_error_at_thread_local(source % "@[ThreadLocal]; (@@flag = 1; @@other = 2)",
-            "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other: put one annotation directly on each class variable write")
+          it "refuses a group that writes two class variables" do
+            ["begin; @@flag = 1; @@other = 2; end", "(@@flag = 1; @@other = 2)"].each do |group|
+              expect_error_at_thread_local(in_place(code, "@[ThreadLocal]; #{group}"),
+                "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other: put one annotation directly on each class variable write")
+            end
+          end
+
+          it "refuses a group that writes no class variable" do
+            ["begin; 1; @@other; end", "(1; @@other)"].each do |group|
+              expect_error_at_thread_local(in_place(code, "@[ThreadLocal]; #{group}"), THREAD_LOCAL_WITHOUT_WRITE)
+            end
+          end
+        end
+      end
+
+      it "refuses a group without a write where the language has no class variables" do
+        {
+          "fun mark : Int32; %s; end",
+          "def capture(&block : -> Int32); block; end; capture { %s }",
+          "->{ %s }",
+          "MARK : Int32 = begin; 1; %s; end; MARK",
+        }.each do |code|
+          expect_error_at_thread_local(code.sub("%s", "@[ThreadLocal]; (1; 2)"), THREAD_LOCAL_WITHOUT_WRITE)
+          assert_error code.sub("%s", "@[ThreadLocal]; (1; @@flag = 2)"), "can't use class variables at the top level"
+        end
+      end
+
+      # The rule is about running code of a method, a proc or a constant. In
+      # these places an annotation keeps its earlier meaning, group or not: it is
+      # about the first statement of the group.
+      {
+        "a class body"                                => "%s",
+        "a branch in a class body"                    => "if true; %s; end",
+        "a block in a class body"                     => "run { %s }",
+        "a class variable's first value"              => "@@value = begin; 1; %s; 1; end",
+        "a class variable's first value, with a type" => "@@value : Int32 = begin; 1; %s; 1; end",
+        "an instance variable's first value"          => "@value : Int32 = begin; 1; %s; 1; end; new",
+        "a macro's output in a class body"            => "macro emit; %s; end; emit",
+      }.each do |place, code|
+        it "keeps what ThreadLocal means before a group in #{place}" do
+          {
+            "(@@flag = 1; @@other = 2)" => ["@@flag"],
+            "(@@other; @@flag = 1)"     => [] of String,
+            "(@@flag = 1; 1)"           => ["@@flag"],
+            "(1; 2)"                    => [] of String,
+          }.each do |group, expected|
+            thread_local_class_vars(in_place(code, "@[ThreadLocal]; #{group}")).should eq(expected)
+          end
         end
       end
 

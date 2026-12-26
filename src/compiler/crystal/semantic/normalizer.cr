@@ -20,10 +20,6 @@ module Crystal
 
     @dead_code = false
 
-    # Whether this is code that runs, as the body of a method, a `fun` or a proc
-    # or the value of a constant, and not a list of definitions.
-    @in_running_code = false
-
     def initialize(@program)
     end
 
@@ -45,9 +41,12 @@ module Crystal
     def transform(node : Expressions)
       exps = [] of ASTNode
       node.expressions.each do |exp|
+        # A list without `begin ... end` or `( ... )`, such as a source given to
+        # the compiler, is no statement: its own statements belong here.
+        plain_list = exp.is_a?(Expressions) && exp.keyword.none?
         new_exp = exp.transform(self)
         if new_exp
-          if new_exp.is_a?(Expressions) && !may_take_annotations?(exps)
+          if new_exp.is_a?(Expressions) && (plain_list || !may_have_annotation?(exps))
             exps.concat new_exp.expressions
           else
             exps << new_exp
@@ -64,13 +63,15 @@ module Crystal
       end
     end
 
-    # Whether the statement after *exps*, in running code, can have an annotation
-    # before it. `begin ... end` or `( ... )` is then one statement, and the
-    # annotation is about all of it, so its list stays whole. A macro may expand
-    # to an annotation, or to nothing after one.
-    private def may_take_annotations?(exps : Array(ASTNode)) : Bool
-      return false unless @in_running_code || @current_def
-
+    # Whether the statement after *exps* can have an annotation before it.
+    # `begin ... end`, `( ... )` or a statement lowered to several is then one
+    # statement, and the annotation is about all of it, so its list stays whole.
+    # A macro may expand to an annotation, or to nothing after one.
+    #
+    # The answer depends on this list alone. What the list belongs to is not known
+    # here: a macro's output is normalized by itself, and a block can turn into a
+    # proc later.
+    private def may_have_annotation?(exps : Array(ASTNode)) : Bool
       case previous = exps.reverse_each.find { |exp| !exp.is_a?(Nop) }
       when Annotation, Expressions, MacroExpression, MacroIf, MacroFor, MacroVerbatim
         true
@@ -151,7 +152,7 @@ module Crystal
 
     def transform(node : Def)
       @current_def = node
-      node = in_running_code { super }
+      node = super
       @current_def = nil
 
       # If the def has a block argument without a specification
@@ -168,22 +169,6 @@ module Crystal
       end
 
       node
-    end
-
-    def transform(node : FunDef)
-      in_running_code { super }
-    end
-
-    def transform(node : ProcLiteral)
-      in_running_code { super }
-    end
-
-    private def in_running_code(&)
-      outer = @in_running_code
-      @in_running_code = true
-      result = yield
-      @in_running_code = outer
-      result
     end
 
     def transform(node : Macro)
@@ -245,11 +230,7 @@ module Crystal
 
     # Checks if the right hand side is dead code
     def transform(node : Assign)
-      if node.target.is_a?(Path)
-        in_running_code { super }
-      else
-        super
-      end
+      super
 
       if @dead_code
         node.value

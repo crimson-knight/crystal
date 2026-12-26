@@ -1,5 +1,19 @@
 require "../../spec_helper"
 
+# Finds the list that starts with an annotation.
+private class AnnotatedListFinder < Visitor
+  getter list_of_classes = [] of ASTNode.class
+
+  def visit(node : Expressions) : Bool
+    @list_of_classes = node.expressions.map { |exp| exp.class.as(ASTNode.class) } if node.expressions.first?.is_a?(Annotation)
+    true
+  end
+
+  def visit(node : ASTNode) : Bool
+    true
+  end
+end
+
 describe "Normalize: expressions" do
   it "normalizes an empty expression with begin/end" do
     assert_normalize "begin\nend", "begin\nend"
@@ -29,21 +43,33 @@ describe "Normalize: expressions" do
     end
   end
 
-  it "keeps the list whole in a fun, a proc and a constant's value" do
-    ["fun foo\n%s\nend", "->{\n%s\n}", "FOO = begin\n%s\nend"].each do |code|
-      list = "  @[Tag]\n  begin\n    2\n    3\n  end"
-      normalized = Program.new.normalize(Parser.parse(code % list))
-      body = case normalized
-             when FunDef      then normalized.body
-             when ProcLiteral then normalized.def.body
-             when Assign      then normalized.value
-             end
-      body.as(Expressions).expressions.map(&.class).should eq([Annotation, Expressions])
+  # A list outside of a method can belong to a block that turns into a proc, or
+  # be the output of a macro, so what it belongs to makes no difference.
+  it "keeps a list whole after an annotation wherever it stands" do
+    {
+      "%s",
+      "class Foo\n%s\nend",
+      "fun foo\n%s\nend",
+      "->{\n%s\n}",
+      "foo do\n%s\nend",
+      "FOO = begin\n%s\nend",
+      "FOO : Int32 = begin\n%s\nend",
+      "@@foo : Int32 = begin\n%s\nend",
+    }.each do |code|
+      {"begin\n  2\n  3\nend", "(2; 3)", "foo[0] += 1"}.each do |group|
+        finder = AnnotatedListFinder.new
+        Program.new.normalize(Parser.parse(code.sub("%s", "@[Tag]\n#{group}"))).accept finder
+        finder.list_of_classes.should eq([Annotation, Expressions])
+      end
     end
   end
 
-  it "makes a list outside of a method part of the list around it, after an annotation too" do
-    normalized = Program.new.normalize(Parser.parse("@[Tag]\nbegin\n  1\n  2\nend")).as(Expressions)
-    normalized.expressions.map(&.class).should eq([Annotation, NumberLiteral, NumberLiteral])
+  it "merges a source given to the compiler after one that ends with an annotation or a macro call" do
+    {"@[Tag]", "foo"}.each do |last_statement|
+      sources = ["1\n#{last_statement}", "2\n3"].map { |source| Parser.parse(source).as(ASTNode) }
+      normalized = Program.new.normalize(Expressions.new(sources)).as(Expressions)
+      normalized.expressions.size.should eq(4)
+      normalized.expressions.any?(Expressions).should be_false
+    end
   end
 end
