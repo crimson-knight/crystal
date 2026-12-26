@@ -28,8 +28,12 @@ module Crystal::InferReuse
 
     def initialize(program : Program, node : ASTNode)
       @digests_by_def_name = {} of String => Array(String)
-      digest_root(node)
-      program.class_var_initializers.each { |initializer| digest_root(initializer.node) }
+      # Finished hooks are kept separately from the main syntax tree.
+      # Visit them in execution order with the rest of the program.
+      digest_root { |digester| program.visit_with_finished_hooks(node, digester) }
+      program.class_var_initializers.each do |initializer|
+        digest_root { |digester| initializer.node.accept digester }
+      end
       visited = Set(UInt64).new
       each_type(program, visited) { |type| digest_type(type) }
       program.file_modules.each_value { |file_module| each_type(file_module, visited) { |type| digest_type(type) } }
@@ -91,9 +95,9 @@ module Crystal::InferReuse
       end
     end
 
-    private def digest_root(node : ASTNode) : Nil
+    private def digest_root(&block : BodyDigester -> Nil) : Nil
       @text.try { |io| io << "== <root>\n" }
-      (@digests_by_def_name["<root>"] ||= [] of String) << digest_of(node)
+      (@digests_by_def_name["<root>"] ||= [] of String) << digest_of(&block)
     end
 
     private def digest_type(type : Type) : Nil
@@ -119,8 +123,12 @@ module Crystal::InferReuse
     end
 
     private def digest_of(node : ASTNode) : String
+      digest_of { |digester| node.accept digester }
+    end
+
+    private def digest_of(& : BodyDigester -> Nil) : String
       digester = BodyDigester.new(@text)
-      node.accept digester
+      yield digester
       digester.list_of_target_defs.each do |target_def|
         @pending << target_def if @seen.add?(target_def)
       end
@@ -184,16 +192,36 @@ module Crystal::InferReuse
           return false
         when Include, Extend
           digest_hooks(node)
-        when Call
-          node.each_target_def do |target_def|
-            @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
-            @list_of_target_defs << target_def
+        when ProcLiteral
+          # The literal owns its function. Visiting the Def as a declaration
+          # would skip its parameters and body, even when the proc runs.
+          node.def.accept_children self
+          append("end proc literal\n")
+          return false
+        when ProcPointer
+          # The resolved call is separate from the pointer's syntax children.
+          node.call?.try { |call| digest_targets(call) } unless node.expanded
+        when Block
+          # A captured block can have its own lowered body (e.g. unpacking).
+          # The shared body already appears among the block's children.
+          literal = node.fun_literal
+          if literal.is_a?(ProcLiteral) && !literal.def.body.same?(node.body)
+            literal.accept self
           end
+        when Call
+          digest_targets(node)
         end
         if node.responds_to?(:expanded) && (expanded = node.expanded)
           expanded.accept self if expanded.is_a?(ASTNode)
         end
         true
+      end
+
+      private def digest_targets(call : Call) : Nil
+        call.each_target_def do |target_def|
+          @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
+          @list_of_target_defs << target_def
+        end
       end
 
       # Code generation runs these expansions at the declaration, before
