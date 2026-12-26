@@ -192,6 +192,23 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "types a statement after the end of an added or removed method afresh" do
+    with_project("infer-reuse-shared-line") do |project|
+      main = "class Runner\n  def other\n    1\n  end\nend\nputs 11\n"
+      added = main.sub("  def other", "  def spare : Int32\n    1\n  end; puts 7\n\n  def other")
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+
+      project.write("main.cr", added)
+      expect_build(project, "7\n11\n", reused: false)
+      expect_build(project, "7\n11\n", reused: true)
+
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
   it "adds a method an edited body calls, and removes it again" do
     with_project("infer-reuse-new-method") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)

@@ -142,6 +142,21 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "types a statement after the end of an added or removed method afresh" do
+    with_project("infer-persist-shared-line") do |project|
+      main = "class Runner\n  def other\n    1\n  end\nend\nputs 11\n"
+      added = main.sub("  def other", "  def spare : Int32\n    1\n  end; puts 7\n\n  def other")
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+
+      project.write("main.cr", added)
+      expect_build(project, "7\n11\n", reused: false)
+
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+    end
+  end
+
   it "adds a method an edited body calls, and types a new class fresh" do
     with_project("infer-persist-new-method") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
