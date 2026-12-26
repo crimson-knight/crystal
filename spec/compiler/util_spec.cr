@@ -5,26 +5,35 @@ require "../support/tempfile"
 
 describe Crystal do
   describe ".relative_filename" do
-    it "shortens only paths inside the current directory" do
-      with_tempdir("app") do
-        current = Dir.current
-        Crystal.relative_filename(current).should eq(current)
-        Crystal.relative_filename(File.join(current, "a.cr")).should eq("a.cr")
-        Crystal.relative_filename(File.join(current, "lib", "a.cr")).should eq(File.join("lib", "a.cr"))
+    context "at the boundary" do
+      it "keeps the directory itself and shortens paths inside it" do
+        with_tempdir("app") do
+          current = Dir.current
+          Crystal.relative_filename(current).should eq(current)
+          Crystal.relative_filename(File.join(current, "a.cr")).should eq("a.cr")
+          Crystal.relative_filename(File.join(current, "lib", "a.cr")).should eq(File.join("lib", "a.cr"))
+        end
+      end
 
-        sibling = File.join("#{current}-cache", "a.bc")
-        Crystal.relative_filename(sibling).should eq(sibling)
-        Crystal.relative_filename("#{current}lication.cr").should eq("#{current}lication.cr")
-        other = File.expand_path("../ap/a.cr")
-        Crystal.relative_filename(other).should eq(other)
+      it "keeps the root itself and shortens its children" do
+        Dir.cd(File.expand_path("/")) do
+          root = Dir.current
+          Crystal.relative_filename(root).should eq(root)
+          Crystal.relative_filename(File.join(root, "a.cr")).should eq("a.cr")
+        end
       end
     end
 
-    it "keeps the root itself and shortens its children" do
-      Dir.cd(File.expand_path("/")) do
-        root = Dir.current
-        Crystal.relative_filename(root).should eq(root)
-        Crystal.relative_filename(File.join(root, "a.cr")).should eq("a.cr")
+    context "just past the boundary" do
+      it "preserves sibling paths even when they share a prefix" do
+        with_tempdir("app") do
+          sibling = File.join("#{Dir.current}-cache", "a.bc")
+          Crystal.relative_filename(sibling).should eq(sibling)
+          source = File.expand_path("../application.cr")
+          Crystal.relative_filename(source).should eq(source)
+          other = File.expand_path("../ap/a.cr")
+          Crystal.relative_filename(other).should eq(other)
+        end
       end
     end
 
