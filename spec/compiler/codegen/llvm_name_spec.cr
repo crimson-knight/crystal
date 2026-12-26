@@ -1,4 +1,6 @@
 require "../../spec_helper"
+require "../../support/env"
+require "json"
 
 # Compiles *codes* as the files of one program, runs it, and returns what it
 # prints. Each code is a file of its own, so it has its own private types.
@@ -172,6 +174,32 @@ describe "Codegen: LLVM names of types" do
       outer_file.call("b"),
       "puts label_from_a, label_from_b",
     ).should eq("a\nb\n")
+  end
+
+  it "writes the names to the file of CRYSTAL_DUMP_TYPE_INFO" do
+    box_file = <<-CRYSTAL
+      private class Box(T)
+        def initialize(@value : T)
+        end
+      end
+      CRYSTAL
+    with_tempfile("llvm-name-types.json") do |path|
+      with_env({"CRYSTAL_DUMP_TYPE_INFO" => path}) do
+        output_of_files(
+          "#{box_file}\nclass BoxHolder\n  @box = Box(Int32).new(1)\nend\nBoxHolder.new",
+          "#{box_file}\nBox(Int32).new(2)",
+          "class Model; end\nclass Builder(Model); end\nputs Builder.name, Builder(Model).name",
+        ).should eq("Builder(Model)\nBuilder(Model)\n")
+      end
+
+      types = JSON.parse(File.read(path))["types"].as_a
+      names = types.map(&.["name"].as_s)
+      names.select(&.ends_with?("Box(Int32)")).sort!.should eq(["llvm_name_file0.cr::Box(Int32)", "llvm_name_file1.cr::Box(Int32)"])
+      names.select(&.starts_with?("Builder")).sort!.should eq(["Builder", "Builder(Model)", "Builder(Model).class", "Builder.class"])
+
+      holder = types.find! { |type| type["name"] == "BoxHolder" }
+      holder["instance_vars"].as_a.map(&.["type_name"].as_s).should eq(["llvm_name_file0.cr::Box(Int32)"])
+    end
   end
 
   # An uppercase class variable is deprecated, and still compiles.

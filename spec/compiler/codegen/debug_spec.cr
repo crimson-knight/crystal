@@ -468,6 +468,18 @@ describe "Code gen: debug" do
       -> { }.partial.call
       CRYSTAL
   end
+
+  {% unless flag?(:win32) %}
+    it "finds the active member of a union of private types in the LLDB formatter (#573)" do
+      python = Process.find_executable("python3")
+      pending! "python3 is not installed" unless python
+
+      output = IO::Memory.new
+      test_file = File.expand_path("../../debug/crystal_formatters_test.py", __DIR__)
+      status = Process.run(python, ["-B", test_file], output: output, error: output)
+      fail output.to_s unless status.success?
+    end
+  {% end %}
 end
 
 # Returns the line number of the debug location attached to the first instruction in *function* matching *pattern*.
