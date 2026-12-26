@@ -91,7 +91,7 @@ module Crystal::WasmGC
     end
 
     private def self.partial_library?(type : Type, program : Program) : Bool
-      owner = type.is_a?(GenericInstanceType) ? type.generic_type.as(Type) : type
+      owner = type.is_a?(GenericInstanceType) ? type.generic_type : type
       case owner
       when PrimitiveType, program.number, program.float, program.int, program.string,
            program.proc, program.array, program.hash_type, program.range, program.slice,
