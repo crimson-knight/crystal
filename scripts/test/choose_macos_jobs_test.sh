@@ -225,7 +225,8 @@ expect_pull_request run "a top-level C-ABI fun definition" put_file src/crystal/
 expect_pull_request run "a fun with @[CallConvention]" put_file src/crystal/stdcall.cr '@[CallConvention("X86_StdCall")]\nfun __crystal_stdcall(x : Int32) : Int32\n  x\nend\n'
 expect_pull_request run "an @[CallConvention] annotation on its own" put_file src/crystal/conv.cr '@[CallConvention("X86_StdCall")]\n'
 expect_pull_request run "inline assembly (asm()" put_file src/crystal/limbs.cr 'def clear\n  asm("mov x18, #0" ::: "x18" : "volatile")\nend\n'
-expect_pull_request run "an edit inside a Darwin macro branch (math.cr)" change src/math/math.cr
+expect_pull_request run "an edit inside a Darwin macro branch (math.cr)" put_file src/math/math.cr 'module Math\n  {%% if flag?(:darwin) %%}\n    SYMBOL = "_sin"\n  {%% else %%}\n    SYMBOL = "cos"\n  {%% end %%}\nend\n'
+expect_pull_request skip "an edit after the Darwin macro branch" change src/math/math.cr
 expect_pull_request run "a Darwin macro branch removed" put_file src/math/math.cr 'module Math\n  SYMBOL = "cos"\nend\n'
 expect_pull_request run "flag?(:macos)" put_file src/flag_macos.cr '{%% if flag?(:macos) %%}\n  X = 1\n{%% end %%}\n'
 expect_pull_request run "flag?(:apple)" put_file src/flag_apple.cr '{%% if flag?(:apple) %%}\n  X = 1\n{%% end %%}\n'
@@ -233,12 +234,16 @@ expect_pull_request run "flag?(:bsd)" put_file src/flag_bsd.cr '{%% if flag?(:bs
 expect_pull_request run "flag?(:unix)" put_file src/flag_unix.cr '{%% unless flag?(:unix) %%}\n  X = 1\n{%% end %%}\n'
 expect_pull_request run "flag?(\"darwin\") as a string" put_file src/flag_string.cr '{%% if flag?("darwin") %%}\n  X = 1\n{%% end %%}\n'
 expect_pull_request run "has_flag?(\"darwin\") in codegen (fun.cr)" put_file src/compiler/crystal/codegen/fun.cr 'unless @program.has_flag?("darwin") && name.starts_with?("__crystal_personality")\n  a\nend\n'
-expect_pull_request run "an edit beside has_flag?(\"darwin\") (main_parts.cr)" change src/compiler/crystal/codegen/main_parts.cr
-expect_pull_request run "an edit beside command.cr's Darwin macro branch" change src/compiler/crystal/command.cr
-expect_pull_request run "an edit beside target.macos?" change src/compiler/crystal/target_triple.cr
+expect_pull_request run "the body of a runtime elsif" put_file src/compiler/crystal/codegen/main_parts.cr 'if @program.has_flag?("windows")\n  a\nelsif @program.has_flag?("darwin") || @program.has_flag?("solaris")\n  c\nend\n'
+expect_pull_request run "a Darwin macro body change in command.cr" put_file src/compiler/crystal/command.cr '{%% if flag?(:darwin) %%}\n  LINKER = "ld"\n{%% end %%}\n'
+expect_pull_request run "the body of target.macos?" put_file src/compiler/crystal/target_triple.cr 'if target.macos?\n  version = sdk_name\nend\n'
+expect_pull_request skip "an edit beside has_flag?(\"darwin\") (main_parts.cr)" change src/compiler/crystal/codegen/main_parts.cr
+expect_pull_request skip "an edit beside command.cr's Darwin macro branch" change src/compiler/crystal/command.cr
+expect_pull_request skip "an edit beside target.macos?" change src/compiler/crystal/target_triple.cr
 expect_pull_request run "target.apple?" put_file src/compiler/crystal/apple.cr 'flags.add "apple" if target.apple?\n'
 expect_pull_request run "target.darwin?" put_file src/compiler/crystal/darwin.cr 'return if target.darwin?\n'
-expect_pull_request run "an edit in the else of flag?(:linux)" change src/crystal/poller.cr
+expect_pull_request run "an edit in the else of flag?(:linux)" put_file src/crystal/poller.cr 'X = 0\n{%% if flag?(:linux) %%}\n  Y = "epoll"\n{%% else %%}\n  Y = "poll"\n{%% end %%}\n'
+expect_pull_request skip "an edit after the Linux alternative" change src/crystal/poller.cr
 expect_pull_request run "unless flag?(:win32)" put_file src/flag_win32.cr '{%% unless flag?(:win32) %%}\n  X = 1\n{%% end %%}\n'
 expect_pull_request run "has_flag?(\"linux\") in the compiler" put_file src/compiler/crystal/linux.cr 'return if @program.has_flag?("linux")\n'
 expect_pull_request run "a std file that branches only on Linux or Windows" put_file src/flag_linux.cr '{%% if flag?(:linux) %%}\n  X = 1\n{%% elsif flag?(:win32) %%}\n  X = 2\n{%% end %%}\n'
@@ -353,3 +358,5 @@ echo "${case_count} cases, ${failure_count} failed"
 if [[ "${failure_count}" != 0 ]]; then
   exit 1
 fi
+
+ruby --disable-gems "$SCRIPT_DIR/mac_change_scope_test.rb"

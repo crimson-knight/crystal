@@ -36,9 +36,10 @@
 #         target's `.macos?`, `.apple?` or `.darwin?`. A branch on any
 #         operating system counts, because macOS runs the `else` of
 #         `flag?(:linux)` and the body of `unless flag?(:win32)`.
-#     The whole file counts, not only the changed lines, because an edit
-#     inside a platform branch rarely touches the line that opens it. This
-#     catches the binding files the list does not name, a new one included.
+#     C declarations select the whole source. For platform-only matches,
+#     mac_change_scope.rb checks the old and new changed lines against the
+#     condition and all its arms. It also compares the parsed workflow,
+#     including shared settings and aliases. An uncertain scope runs.
 #
 #     macOS arm64 does not compile the Windows and WASI system code, a file
 #     named for an x86 architecture (`x86_64*`, `i386*`, such as Beryl's
@@ -66,6 +67,7 @@
 #   EVENT_NAME            github.event_name
 #   BASE_SHA              github.event.pull_request.base.sha (pull requests)
 #   HEAD_SHA              github.event.pull_request.head.sha (pull requests)
+#   DOCS_ONLY_OUTPUT      optional GitHub output file for a prose-only PR
 #   NATIVE_BINDING_PATHS  the workflow's list of path patterns, separated by
 #                         spaces or newlines. A pattern is a path from the
 #                         repository root; `*` stands for any characters
@@ -246,6 +248,7 @@ skips_macos_arm64() {
 # read refuses (exit 2), so the decision fails instead of skipping.
 native_content() {
   local changed_file="$1" kind="$2" revision listing contents
+  local flagged="" excluded=false
   for revision in "${merge_base}" "${head_sha}"; do
     listing="$(git ls-tree -r --name-only "${revision}" -- "${changed_file}")" ||
       refuse "git cannot list ${changed_file} at ${revision}"
@@ -255,6 +258,7 @@ native_content() {
     contents="$(code_of "${contents}")" ||
       refuse "cannot read the code of ${changed_file} at ${revision}"
     if skips_macos_arm64 "${contents}"; then
+      excluded=true
       continue
     fi
     if [[ "${kind}" == source ]] && grep -qE "${declaration_regex}" <<<"${contents}"; then
@@ -262,10 +266,14 @@ native_content() {
       return 0
     fi
     if tr '\n' ' ' <<<"${contents}" | grep -qE "${platform_branch_regex}"; then
-      echo "branches on an operating system"
-      return 0
+      # Check both revisions. A C declaration on the other side wins.
+      flagged+=" ${revision}"
     fi
   done
+  if [[ -n "$flagged" ]]; then
+    if "$excluded"; then echo "Mac exclusion changed"; else echo "flags$flagged"; fi
+    return 0
+  fi
   return 1
 }
 
@@ -296,7 +304,7 @@ while IFS= read -r changed_file; do
   changed_count=$((changed_count + 1))
   for regex in "${list_of_regexes[@]}"; do
     if [[ "${changed_file}" =~ ${regex} ]]; then
-      list_of_matches+=("${changed_file} (listed)")
+      list_of_matches+=("${changed_file}"$'\t'"listed")
       continue 2
     fi
   done
@@ -308,7 +316,7 @@ while IFS= read -r changed_file; do
       content_status=0
       reason="$(native_content "${changed_file}" source)" || content_status=$?
       case "${content_status}" in
-        0) list_of_matches+=("${changed_file} (${reason})") ;;
+        0) list_of_matches+=("${changed_file}"$'\t'"${reason}") ;;
         1) ;;
         *) exit 2 ;;
       esac
@@ -320,7 +328,7 @@ while IFS= read -r changed_file; do
       content_status=0
       reason="$(native_content "${changed_file}" spec)" || content_status=$?
       case "${content_status}" in
-        0) list_of_matches+=("${changed_file} (${reason})") ;;
+        0) list_of_matches+=("${changed_file}"$'\t'"${reason}") ;;
         1) ;;
         *) exit 2 ;;
       esac
@@ -328,9 +336,13 @@ while IFS= read -r changed_file; do
   esac
 done <<<"${list_of_changed_files}"
 
-echo "merge base ${merge_base}, head ${head_sha}: ${changed_count} changed files, ${#list_of_matches[@]} macOS-specific" >&2
-if [[ "${#list_of_matches[@]}" != 0 ]]; then
-  printf '  macOS-specific: %s\n' "${list_of_matches[@]}" >&2
+echo "merge base ${merge_base}, head ${head_sha}: ${changed_count} changed files" >&2
+directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+choice="$(printf '%s\n' "${list_of_matches[@]-}" |
+  ruby --disable-gems "${directory}/mac_change_scope.rb" "$merge_base" "$head_sha" "$operating_system_flags")" ||
+  refuse "cannot inspect the changed lines"
+if [[ "$choice" == run ]]; then
   decide run "the pull request changes a macOS-specific path"
 fi
+[[ "$choice" == skip ]] || refuse "invalid line decision"
 decide skip "the pull request changes no macOS-specific path"
