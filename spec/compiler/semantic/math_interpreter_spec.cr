@@ -58,6 +58,31 @@ describe Crystal::MathInterpreter do
         CRYSTAL
     end
 
+    it "expands the shared macro once and retains the enum's numeric width" do
+      source = <<-'CRYSTAL'
+        macro observed
+          {{ puts "evaluated" }}
+          2
+        end
+
+        INPUT = observed
+
+        enum Width : UInt64
+          Double = INPUT + INPUT
+        end
+        CRYSTAL
+      program = Crystal::Program.new
+      printed = String.build do |output|
+        program.stdout = output
+        program.top_level_semantic(program.normalize(parse(source)))
+      end
+      printed.should eq("evaluated\n")
+      width = program.types["Width"].as(Crystal::EnumType)
+      literal = width.types["Double"].as(Crystal::Const).value.as(Crystal::NumberLiteral)
+      literal.value.should eq("4")
+      literal.kind.should eq(Crystal::NumberKind::U64)
+    end
+
     context "at the boundary of the requested integer width" do
       it "interprets the same constant for independent UInt16 and UInt8 targets" do
         program = top_level_semantic("N = 255").program
@@ -110,6 +135,7 @@ describe Crystal::MathInterpreter do
     end
 
     it "retains the diagnostic for a constant that refers to itself" do
+      assert_error "A = A\nA", "can't infer type of constant A (maybe the constant refers to itself?)"
       assert_error "A = A.b\nA", "can't infer type of constant A (maybe the constant refers to itself?)"
     end
 
