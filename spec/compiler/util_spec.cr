@@ -1,7 +1,44 @@
 require "spec"
+require "compiler/crystal/syntax"
 require "compiler/crystal/util"
+require "../support/tempfile"
 
 describe Crystal do
+  describe ".relative_filename" do
+    it "shortens only paths inside the current directory" do
+      with_tempdir("app") do
+        current = Dir.current
+        Crystal.relative_filename(current).should eq(current)
+        Crystal.relative_filename(File.join(current, "a.cr")).should eq("a.cr")
+        Crystal.relative_filename(File.join(current, "lib", "a.cr")).should eq(File.join("lib", "a.cr"))
+
+        sibling = File.join("#{current}-cache", "a.bc")
+        Crystal.relative_filename(sibling).should eq(sibling)
+        Crystal.relative_filename("#{current}lication.cr").should eq("#{current}lication.cr")
+        other = File.expand_path("../ap/a.cr")
+        Crystal.relative_filename(other).should eq(other)
+      end
+    end
+
+    it "keeps the root itself and shortens its children" do
+      Dir.cd(File.expand_path("/")) do
+        root = Dir.current
+        Crystal.relative_filename(root).should eq(root)
+        Crystal.relative_filename(File.join(root, "a.cr")).should eq("a.cr")
+      end
+    end
+
+    it "passes through empty and missing filenames" do
+      Crystal.relative_filename("").should eq("")
+      Crystal.relative_filename(nil).should be_nil
+    end
+
+    it "preserves virtual file identity" do
+      file = Crystal::VirtualFile.new(Crystal::Macro.new("example", [] of Crystal::Arg, Crystal::Nop.new), "1", nil)
+      Crystal.relative_filename(file).should be(file)
+    end
+  end
+
   describe "normalize_path" do
     sep = {{ flag?(:win32) ? "\\" : "/" }}
 
