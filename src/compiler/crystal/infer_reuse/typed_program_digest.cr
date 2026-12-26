@@ -155,6 +155,15 @@ module Crystal::InferReuse
       end
 
       def visit(node : ASTNode) : Bool
+        # A literal's Def is the executable function. Handle it before
+        # the general declaration stop so its arguments and body are seen.
+        if node.is_a?(ProcLiteral)
+          append_node(node)
+          node.def.accept_children self
+          append("end proc literal\n")
+          return false
+        end
+
         # Calls lead us to the typed instances. A declaration itself only
         # executes code produced by its method_added hooks.
         if node.is_a?(Def)
@@ -167,19 +176,7 @@ module Crystal::InferReuse
           return false
         end
 
-        text = String.build do |io|
-          io << node.class.name << ' ' << node.type? << ' '
-          # An `Expressions` gets a location or not depending on how its file
-          # was parsed (an incremental build parses differently); code
-          # generation does not use it.
-          if !node.is_a?(Expressions) && (location = node.location)
-            io << location.line_number << ':' << location.column_number
-          end
-          io << ' '
-          label(node, io)
-          io << '\n'
-        end
-        append(text)
+        append_node(node)
 
         case node
         when ClassDef
@@ -192,12 +189,6 @@ module Crystal::InferReuse
           return false
         when Include, Extend
           digest_hooks(node)
-        when ProcLiteral
-          # The literal owns its function. Visiting the Def as a declaration
-          # would skip its parameters and body, even when the proc runs.
-          node.def.accept_children self
-          append("end proc literal\n")
-          return false
         when ProcPointer
           # The resolved call is separate from the pointer's syntax children.
           node.call?.try { |call| digest_targets(call) } unless node.expanded
@@ -215,6 +206,22 @@ module Crystal::InferReuse
           expanded.accept self if expanded.is_a?(ASTNode)
         end
         true
+      end
+
+      private def append_node(node : ASTNode) : Nil
+        text = String.build do |io|
+          io << node.class.name << ' ' << node.type? << ' '
+          # An `Expressions` gets a location or not depending on how its file
+          # was parsed (an incremental build parses differently); code
+          # generation does not use it.
+          if !node.is_a?(Expressions) && (location = node.location)
+            io << location.line_number << ':' << location.column_number
+          end
+          io << ' '
+          label(node, io)
+          io << '\n'
+        end
+        append(text)
       end
 
       private def digest_targets(call : Call) : Nil
