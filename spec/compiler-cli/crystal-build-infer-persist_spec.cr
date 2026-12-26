@@ -94,7 +94,7 @@ end
 
 # Use the original source path with an empty cache and a separate output.
 private def cold_symbol_build(project : InferPersistProject, label : String) : {Process::Result, String?}
-  with_tempfile("infer-persist-symbol-#{label}") do |directory|
+  with_tempfile("cold-symbol-#{label}") do |directory|
     Dir.mkdir_p(directory)
     executable = File.join(directory, "cold")
     env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
