@@ -32,6 +32,18 @@ name: Fork CI
 # standard library specs, so the lowering used before LLVM 19 runs on every
 # pull request.
 #
+# The aarch64 Linux jobs run on our own runner on the Mac Studio (labels
+# self-hosted, Linux, ARM64, crimson-studio-linux; three slots, each job in a
+# new Lima VM that is deleted afterward) for code from crimson-knight/crystal
+# itself, and on GitHub's ubuntu-24.04-arm for everything else; the x86_64
+# Linux jobs always run on GitHub's ubuntu-24.04. The linux-runner job makes
+# that choice with scripts/choose_linux_runner.sh after testing it, and the
+# repository variable FORK_CI_LINUX_RUNNER=hosted sends the aarch64 jobs back
+# to GitHub's runners (the laptop's fleet-hygiene check studio-linux-runners
+# sets it on its own when no Studio Linux runner has been online for 10
+# minutes, and reruns the runs whose aarch64 jobs were waiting for the Studio). The steps are the same
+# on both runners: the Studio's VM has Docker and runs the same build image.
+#
 # The macOS jobs run on our own runner on the Mac Studio (labels self-hosted,
 # macOS, ARM64, crimson-studio-macos) for code from crimson-knight/crystal
 # itself, and on GitHub's macos-26 for everything else, pull requests from
@@ -48,13 +60,11 @@ name: Fork CI
 # compares the slices' union with the whole list
 # (scripts/check_spec_shard_coverage.sh).
 #
-# macOS runs last, and only after Linux passes: every macOS job needs the
-# Linux jobs (linux, wasm32-simd, llvm15-simd), so a pull request that fails
-# on Linux spends no Apple hardware; its macOS jobs show as skipped and the
-# run is red from the Linux failure. Every macOS job (macos-build, macos and
-# macos-compiler) also runs on a pull request only when it changes a
-# macOS-specific path: the macos-decision job decides with
-# scripts/choose_macos_jobs.sh from NATIVE_BINDING_PATHS below and from the
+# macOS jobs wait for Linux to pass. If linux, wasm32-simd or llvm15-simd
+# fails, the macOS jobs are skipped and the run fails.
+# On pull requests, macos-build, macos and macos-compiler also require
+# a change to a macOS-specific path. The macos-decision job runs
+# scripts/choose_macos_jobs.sh to check NATIVE_BINDING_PATHS below and the
 # changed files' C library declarations and operating system branches. A pull
 # request that changes none shows its macOS jobs as skipped, and a skipped job
 # passes. spec-slice-coverage requires the macOS slices exactly when the
@@ -237,6 +247,7 @@ env:
 
     Makefile bin/** .github/workflows/fork-ci.yml .github/workflows/macos.yml
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
+    scripts/choose_linux_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh
@@ -282,9 +293,45 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
+  linux-runner:
+    name: Choose the Linux runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      x86_64: ${{ steps.choose.outputs.x86_64 }}
+      aarch64: ${{ steps.choose.outputs.aarch64 }}
+    steps:
+      - name: Download the runner choice script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Test the runner choice
+        run: scripts/test/choose_linux_runner_test.sh
+
+      - name: Choose the runner for each architecture
+        id: choose
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          RUNNER_SETTING: ${{ vars.FORK_CI_LINUX_RUNNER }}
+        run: |
+          echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
+          for arch in x86_64 aarch64; do
+            echo "${arch}=$(ARCH="${arch}" scripts/choose_linux_runner.sh)" >> "$GITHUB_OUTPUT"
+          done
+
   linux-build:
     name: "Linux ${{ matrix.arch }} (build)"
-    runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    needs: [linux-runner]
+    # GitHub's ubuntu-24.04 for x86_64; the Studio or GitHub's
+    # ubuntu-24.04-arm for aarch64 (see linux-runner).
+    runs-on: &linux-runner ${{ fromJSON(needs.linux-runner.outputs[matrix.arch]) }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -372,7 +419,7 @@ jobs:
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    needs: [linux-build]
+    needs: [linux-runner, linux-build]
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
@@ -743,8 +790,8 @@ jobs:
 
   macos-build:
     name: "macOS arm64 (build)"
-    # Linux first: no Apple hardware for a change that fails on Linux. On a
-    # pull request, only when it changes a macOS-specific path (macos-decision).
+    # macOS jobs wait for Linux to pass. On a pull request, macos-decision
+    # also requires a change to a macOS-specific path.
     # With no status function in `if`, a failed or cancelled Linux job skips it.
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner]
     if: needs.macos-decision.outputs.decision == 'run'
@@ -915,7 +962,7 @@ jobs:
 
   macos:
     name: "macOS arm64 (${{ matrix.part }})"
-    # Linux first, and only when macos-decision says run (see macos-build).
+    # macOS jobs wait for Linux to pass and for macos-decision to say run.
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
     if: needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
