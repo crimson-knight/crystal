@@ -263,6 +263,7 @@ expect_pull_request run "the workflow" change .github/workflows/fork-ci.yml
 expect_pull_request run "the compiler installer" change scripts/install_fork_compiler.sh
 expect_pull_request run "the macOS compiler link check" change scripts/check_macos_compiler_links.sh
 expect_pull_request run "the spec group runner" change scripts/run_fork_spec_group.sh
+expect_pull_request run "the Mac incremental worker" change scripts/run_mac_incremental.py
 expect_pull_request run "the per-file guard" change scripts/check_spec_group_files_ran.sh
 expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
 expect_pull_request run "the nightly macOS workflow" change .github/workflows/macos.yml

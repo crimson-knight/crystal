@@ -30,7 +30,9 @@ set -eu
 echo "$1 ${SPEC_SPLIT:-all}" >> calls
 while [ "$1" != --junit_output ]; do shift; done
 {
-  echo '<testsuite>'
+  count=1
+  if [ "${SPEC_SPLIT:-all}" = all ]; then count=2; fi
+  echo "<testsuite tests=\"$count\" errors=\"0\" failures=\"0\" skipped=\"0\">"
   for file in a b; do
     case "${SPEC_SPLIT:-all}-$file" in 0%2-b|1%2-a) continue ;; esac
     echo "  <testcase file=\"spec/${file}_spec.cr\" classname=\"group\" name=\"$file\" line=\"1\"/>"
@@ -63,3 +65,5 @@ for os in Linux macOS; do
   printf '%s\n' '--dry-run all' '--verbose all' | diff -u - calls
   echo "ok   $os incremental group"
 done
+
+ruby --disable-gems "$scripts/test/mac_incremental_test.rb"
