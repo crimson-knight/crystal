@@ -580,3 +580,171 @@ describe "Crystal::FrontendMain" do
     end
   end
 end
+
+private struct FrontendProjectReport
+  include JSON::Serializable
+
+  @[JSON::Field(key: "status")]
+  getter check_status : String
+  getter target : String
+  @[JSON::Field(key: "warnings")]
+  getter warning_count : UInt32
+end
+
+private def project_report(response : Process::Result) : FrontendProjectReport
+  response.should be_success
+  report = FrontendProjectReport.from_json(response.output)
+  report.check_status.should eq("ok")
+  report
+end
+
+private def project_check(entry : String, list_of_options : Array(String), directory : String, crystal_path : String = File.expand_path("src")) : Process::Result
+  capture_result_within([native_frontend, "--prelude=empty", "--no-color", "--error-format=json", *list_of_options, entry],
+    chdir: directory, env: {"CRYSTAL_PATH" => crystal_path})
+end
+
+private def write_deprecated_call(path : String, module_name : String) : Nil
+  Dir.mkdir_p(File.dirname(path))
+  File.write(path, <<-CRYSTAL)
+    module #{module_name}
+      @[Deprecated("use current")]
+      def self.legacy : Int32
+        1
+      end
+
+      def self.value : Int32
+        legacy
+      end
+    end
+    CRYSTAL
+end
+
+describe "Crystal::FrontendMain project options" do
+  describe ".run" do
+    it "selects explicit, profile and host targets while preserving the recorded inputs" do
+      with_tempfile("frontend-selected-target") do |directory|
+        Dir.mkdir_p(directory)
+        entry = File.join(directory, "entry.cr")
+        File.write(entry, "true\n")
+        host, _ = host_compiler_info
+        project_report(project_check(entry, [] of String, directory)).target.should eq(host)
+
+        profile_path = File.join(directory, "target.json")
+        profile = Crystal::FrontendTargetProfile.new("amd64-unknown-linux-gnu", ["profile_flag"], {"printf probe" => "recorded\n"})
+        File.write(profile_path, profile.to_json)
+        File.write(entry, <<-'CRYSTAL')
+          {% raise "missing flag" unless flag?(:profile_flag) %}
+          {% raise "missing answer" unless `printf probe`.strip == "recorded" %}
+          true
+          CRYSTAL
+        options = ["--target-profile", profile_path]
+        project_report(project_check(entry, options, directory)).target.should eq("x86_64-unknown-linux-gnu")
+        project_report(project_check(entry, [*options, "--target", "wasm32-wasip1"], directory)).target.should eq("wasm32-unknown-wasi")
+      end
+    end
+
+    context "at the boundary of dependency warnings" do
+      it "replaces both implicit roots, combines explicit exclusions and starts fresh again" do
+        with_tempfile("frontend-warning-paths") do |raw_root|
+          Dir.mkdir_p(raw_root)
+          root = File.realpath(raw_root)
+          directory = File.join(root, "app")
+          external_lib = File.join(root, "vendor", "lib")
+          write_deprecated_call(File.join(directory, "lib", "local.cr"), "LocalDep")
+          write_deprecated_call(File.join(external_lib, "external.cr"), "ExternalDep")
+          write_deprecated_call(File.join(directory, "src", "custom.cr"), "ProjectAPI")
+          crystal_path = "#{File.expand_path("src")}:#{external_lib}"
+          entry = File.join(directory, "entry.cr")
+          libraries = <<-'CRYSTAL'
+            require "./lib/local"
+            require "external"
+            LocalDep.value
+            ExternalDep.value
+            CRYSTAL
+          File.write(entry, libraries)
+          quiet = project_check(entry, [] of String, directory, crystal_path)
+          project_report(quiet).warning_count.should eq(0_u32)
+          quiet.error.should eq("")
+
+          File.write(entry, "#{libraries}\nrequire \"./src/custom\"\nProjectAPI.value\n")
+          defaults = project_check(entry, [] of String, directory, crystal_path)
+          project_report(defaults).warning_count.should eq(1_u32)
+          defaults.error.should contain("ProjectAPI.legacy")
+          defaults.error.should_not contain("LocalDep.legacy")
+          defaults.error.should_not contain("ExternalDep.legacy")
+
+          explicit = project_check(entry, %w[--exclude-warnings src], directory, crystal_path)
+          project_report(explicit).warning_count.should eq(2_u32)
+          explicit.error.should contain("LocalDep.legacy")
+          explicit.error.should contain("ExternalDep.legacy")
+          explicit.error.should_not contain("ProjectAPI.legacy")
+
+          both = project_check(entry, %w[--exclude-warnings src --exclude-warnings lib], directory, crystal_path)
+          project_report(both).warning_count.should eq(1_u32)
+          both.error.should contain("ExternalDep.legacy")
+          both.error.should_not contain("LocalDep.legacy")
+          both.error.should_not contain("ProjectAPI.legacy")
+          fresh = project_check(entry, [] of String, directory, crystal_path)
+          project_report(fresh).warning_count.should eq(1_u32)
+          fresh.error.should eq(defaults.error)
+        end
+      end
+    end
+
+    context "just past the boundary of valid project options" do
+      it "names absent flags and rejects an empty warning path or an incomplete target" do
+        %w[--target --target-profile --exclude-warnings].each do |option|
+          missing = capture_result_within([native_frontend, option])
+          missing.status.success?.should be_false
+          missing.status.exit_code.should eq(1)
+          missing.error.should eq("Error: Missing option: #{option}\n")
+        end
+        with_tempfile("frontend-bad-option") do |directory|
+          Dir.mkdir_p(directory)
+          entry = File.join(directory, "entry.cr")
+          File.write(entry, "true\n")
+          empty = project_check(entry, ["--exclude-warnings", ""], directory)
+          empty.status.success?.should be_false
+          empty.status.exit_code.should eq(1)
+          empty.error.should eq("Error: warning exclusion path must not be empty\n")
+          incomplete = project_check(entry, %w[--target wasm32], directory)
+          incomplete.status.success?.should be_false
+          incomplete.status.exit_code.should eq(1)
+          incomplete.error.should eq("Error: Invalid target triple: wasm32\n")
+        end
+      end
+
+      it "reports unreadable and malformed profiles and recovers with a supported target" do
+        with_tempfile("frontend-bad-profile") do |directory|
+          Dir.mkdir_p(directory)
+          entry = File.join(directory, "entry.cr")
+          path = File.join(directory, "target.json")
+          File.write(entry, "true\n")
+          options = ["--target-profile", path]
+          {path, directory}.each do |source|
+            unreadable = project_check(entry, ["--target-profile", source], directory)
+            unreadable.status.success?.should be_false
+            unreadable.status.exit_code.should eq(1)
+            unreadable.error.should eq("Error: cannot read target profile: #{source}\n")
+          end
+          {"{}", "{", "\xff"}.each do |bytes|
+            File.write(path, bytes)
+            invalid = project_check(entry, options, directory)
+            invalid.status.success?.should be_false
+            invalid.status.exit_code.should eq(1)
+            invalid.error.should eq("Error: invalid target profile: #{path}\n")
+          end
+          File.write(path, Crystal::FrontendTargetProfile.new("riscv64-unknown-linux-gnu").to_json)
+          unsupported = project_check(entry, options, directory)
+          unsupported.status.success?.should be_false
+          unsupported.status.exit_code.should eq(1)
+          unsupported.error.should eq("Error: unsupported target architecture: riscv64\n")
+          override = project_check(entry, [*options, "--target", "arm64-apple-darwin"], directory)
+          project_report(override).target.should eq("aarch64-apple-darwin")
+          File.write(path, Crystal::FrontendTargetProfile.new("wasm32-wasi").to_json)
+          project_report(project_check(entry, options, directory)).target.should eq("wasm32-unknown-wasi")
+        end
+      end
+    end
+  end
+end

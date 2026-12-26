@@ -14,7 +14,8 @@
 #
 # Usage:
 #
-#   crystal-frontend [--target TRIPLE] [--prelude NAME] [--error-format text|json]
+#   crystal-frontend [--target TRIPLE] [--target-profile FILE] [--prelude NAME]
+#                    [--exclude-warnings PATH] [--error-format text|json]
 #                    [--no-color] [--stats] [--memory-limit BYTES]
 #                    [--collector-off | --collector-off-below BYTES] main.cr
 #
@@ -94,6 +95,7 @@ module Crystal
       memory_limit_text = nil
       collector_off_ceiling_text = nil
       record_profile_path = nil
+      list_of_excluded_warning_paths = [] of String
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: crystal-frontend [options] file.cr\n\nOptions:"
@@ -104,9 +106,14 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
+        opts.on("--exclude-warnings PATH", "Exclude warnings from a path (repeatable, replaces the default lib exclusion)") do |path|
+          list_of_excluded_warning_paths << path
+        end
         opts.on("--memory-limit BYTES", "GC heap cap in bytes (0 disables, maximum #{FrontendMemoryLimit::MAX_BYTES})") { |bytes| memory_limit_text = bytes }
         opts.missing_option do |flag|
-          raise OptionParser::MissingOption.new(flag) unless flag == "--memory-limit"
+          unless flag.in?("--memory-limit", "--exclude-warnings", "--target", "--target-profile")
+            raise OptionParser::MissingOption.new(flag)
+          end
           STDERR.puts "Error: Missing option: #{flag}"
           exit 1
         end
@@ -156,11 +163,21 @@ module Crystal
       end
 
       source_code = File.read(filename)
-      profile = profile_path.try { |path| FrontendTargetProfile.load(path) }
+      profile = if path = profile_path
+                  begin
+                    FrontendTargetProfile.load(path)
+                  rescue JSON::ParseException | InvalidByteSequenceError
+                    STDERR.puts "Error: invalid target profile: #{path}"
+                    exit 1
+                  rescue IO::Error
+                    STDERR.puts "Error: cannot read target profile: #{path}"
+                    exit 1
+                  end
+                end
       target ||= profile.try(&.target)
 
       begin
-        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path)
+        analyze(filename, source_code, target, prelude, error_format, color, stats, defines, profile, record_profile_path, list_of_excluded_warning_paths)
       rescue ex : Crystal::CodeError
         ex.color = color
         if error_format == "json"
@@ -180,7 +197,8 @@ module Crystal
       end
     end
 
-    # Validates the source before the lexer or semantic visitors consume it.
+    # Validates the source and target before semantic analysis. Explicit
+    # warning paths replace the default dependency exclusions.
     def self.analyze(
       filename : String,
       source_code : String,
@@ -192,6 +210,7 @@ module Crystal
       defines : Array(String) = [] of String,
       profile : FrontendTargetProfile? = nil,
       record_profile_path : String? = nil,
+      list_of_excluded_warning_paths : Array(String) = [] of String,
     ) : Nil
       unless source_code.valid_encoding?
         raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
@@ -202,13 +221,13 @@ module Crystal
 
       program = Program.new
       program.filename = filename
-      target_triple = target # local copy: closured vars don't flow-narrow
-      program.codegen_target = Codegen::Target.new(target_triple || Config.host_target.to_s)
+      program.codegen_target = FrontendTargetProfile.checked_target(target || Config.host_target.to_s)
       program.color = color
       program.progress_tracker = progress_tracker
       program.user_flags.concat(defines)
       program.flags.concat(defines)
       profile.try &.apply(program)
+      FrontendTargetProfile.configure_warnings(program, list_of_excluded_warning_paths)
       # Crystal::VERSION and its peers (Crystal 1.22 defines them once the
       # target and the flags are known, not when the program is made).
       program.define_crystal_constants

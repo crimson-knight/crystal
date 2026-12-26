@@ -598,6 +598,23 @@ helper fails to compile, the first diagnostic identifies the calling
 `run` and the nested diagnostics identify the helper. The LLVM-free
 browser frontend continues to support the built-in ECR helper only.
 
+### Target profiles and warnings
+
+The frontend checks the target named by `--target`, then falls back to the
+target in `--target-profile` or the host target when both are omitted.
+The profile still supplies its flags and recorded shell answers when you
+override the target. The frontend normalizes aliases such as `amd64` and
+`arm64` and accepts architectures with known pointer and size widths
+(`avr`, `arm`, `i386`, `wasm32`, `aarch64` and `x86_64`).
+
+When upgrading, expect fewer warnings from dependencies. A fresh check
+excludes the project's `lib` path and each `CRYSTAL_PATH` root named `lib`
+by default. One or more `--exclude-warnings PATH` options replace all these
+defaults with the listed paths. To keep a library excluded alongside a
+custom path, list both. The compiler matches expanded path prefixes.
+An empty exclusion is an error. The JSON success report counts only
+warnings the command actually reports.
+
 ### Source limits
 
 Each entry, required file, prelude and macro expansion can have up to
