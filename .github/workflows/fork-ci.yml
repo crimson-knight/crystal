@@ -239,7 +239,7 @@ env:
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
-    scripts/check_macos_compiler_links.sh
+    scripts/check_macos_compiler_links.sh scripts/macos_toolchain.rb
     scripts/check_spec_group_files_ran.sh
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
@@ -767,7 +767,9 @@ jobs:
         # standard library specs link against: Crystal's OpenSSL bindings ask
         # pkg-config for the library's version, and openssl@3 is keg-only, so
         # PKG_CONFIG_PATH points at its keg.
-        # Each Homebrew bottle below is downloaded from GHCR by its pinned
+        # A prepared slot verifies the owner's receipt, original archives and
+        # relocated kegs before invoking brew. On a cold or older slot, each
+        # Homebrew bottle below is downloaded from GHCR by its pinned
         # sha256, checked against that sha256, and poured from the file, in the
         # order listed (dependencies first). The runner image's own formula
         # data and preinstalled kegs play no part, so a new runner image cannot
@@ -797,6 +799,10 @@ jobs:
             pkgconf 3.0.11_0 arm64_tahoe 84d9b76f2382bca438590bb86a0e1d464147ec70d0bc9a20c25b665c29535aa3
         run: |
           set -euo pipefail
+          # Exit 3 selects the original install. Corruption fails this job.
+          tool_status=0
+          /usr/bin/ruby --disable-gems "$GITHUB_WORKSPACE/scripts/macos_toolchain.rb" || tool_status=$?
+          case "$tool_status" in 0|3) ;; *) exit "$tool_status" ;; esac
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/bottles"
           cd "$RUNNER_TEMP/downloads"
           curl -fsSL -o crystal.tar.gz https://github.com/crystal-lang/crystal/releases/download/1.20.0/crystal-1.20.0-1-darwin-universal.tar.gz
@@ -807,26 +813,28 @@ jobs:
           echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
           core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
           core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
-          while read -r formula pinned_version bottle_tag bottle_sha256; do
-            bottle_version="${pinned_version%_0}"
-            ghcr_repository="${formula//@//}"
-            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
-            curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
-              "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
-            echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
-            # A keg the runner image preinstalled comes out first, so the keg
-            # in use is the one poured from the checked file.
-            if brew list --versions "$formula" >/dev/null 2>&1; then
-              echo "replacing the runner image's $(brew list --versions "$formula")"
-              brew uninstall --force --ignore-dependencies "$formula"
-            fi
-            brew install --ignore-dependencies "$bottle_file"
-            installed="$(brew list --versions "$formula")"
-            if [ "$installed" != "$formula $bottle_version" ]; then
-              echo "::error::installed '$installed', pinned '$formula $bottle_version'"
-              exit 1
-            fi
-          done <<< "$HOMEBREW_BOTTLE_PINS"
+          if [ "$tool_status" = 3 ]; then
+            while read -r formula pinned_version bottle_tag bottle_sha256; do
+              bottle_version="${pinned_version%_0}"
+              ghcr_repository="${formula//@//}"
+              bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
+              curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
+                "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
+              echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
+              # A keg the runner image preinstalled comes out first, so the keg
+              # in use is the one poured from the checked file.
+              if brew list --versions "$formula" >/dev/null 2>&1; then
+                echo "replacing the runner image's $(brew list --versions "$formula")"
+                brew uninstall --force --ignore-dependencies "$formula"
+              fi
+              brew install --ignore-dependencies "$bottle_file"
+              installed="$(brew list --versions "$formula")"
+              if [ "$installed" != "$formula $bottle_version" ]; then
+                echo "::error::installed '$installed', pinned '$formula $bottle_version'"
+                exit 1
+              fi
+            done <<< "$HOMEBREW_BOTTLE_PINS"
+          fi
 
           # Homebrew read no homebrew/core clone: the step leaves the tap as
           # the runner image had it.
@@ -1052,6 +1060,9 @@ jobs:
 
       - name: Test the decision on fixture histories
         run: scripts/test/choose_macos_jobs_test.sh
+
+      - name: Test the prepared macOS toolchain and cold install
+        run: ruby scripts/test/macos_toolchain_test.rb
 
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh

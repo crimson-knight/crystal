@@ -267,6 +267,7 @@ expect_pull_request run "the per-file guard" change scripts/check_spec_group_fil
 expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
 expect_pull_request run "the nightly macOS workflow" change .github/workflows/macos.yml
 expect_pull_request run "the macOS decision script" change scripts/choose_macos_jobs.sh
+expect_pull_request run "the prepared toolchain verifier" change scripts/macos_toolchain.rb
 expect_pull_request run "the Objective-C bridge sample" change samples/cross_platform/objc_bridge.c
 expect_pull_request run "the macOS app sample" change samples/cross_platform/macos_app.cr
 expect_pull_request run "the Mach-O and ELF object patcher" change src/compiler/crystal/codegen/line_patch_object.cr
