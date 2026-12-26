@@ -18,6 +18,8 @@ module Crystal::WasmGC
 
     @type_indices = {} of Type => UInt32
     @runtime_members = {} of Type => Array(Type)
+    @scalar_layouts = {} of Array(Storage) => UInt32
+    @payload_indices = {} of Type => UInt32
     # Returns the zero-based heap type index of `Object`.
     getter root_index : UInt32
 
@@ -143,9 +145,34 @@ module Crystal::WasmGC
         parent = concrete.superclass
         parent_index = parent ? index(parent) : @root_index
         slot = @type_indices[concrete] = @builder.reserve_type
-        @builder.add_struct(parent_index, fields(concrete), mutable: false, slot: slot)
+        members = fields(concrete)
+        if shared_payload?(concrete, members)
+          payload = @scalar_layouts[members] ||= @builder.add_struct(nil, members)
+          @payload_indices[concrete] = payload
+          members = [HeapRef.new(payload, false)] of Storage
+        end
+        @builder.add_struct(parent_index, members, mutable: false, slot: slot)
       end
       @type_indices[concrete] = slot
+    end
+
+    # Returns the separate mutable field layout of a registered struct
+    # that can change tag during a call. Ordinary values store fields inline.
+    def payload_index(type : Type) : UInt32?
+      @payload_indices[type.remove_alias.remove_typedef.devirtualize]?
+    end
+
+    # Only plain sibling records can share a payload. Their distinct outer
+    # layouts still decide type tests. Keep inherited field prefixes intact.
+    private def shared_payload?(type : Type, members : Array(Storage)) : Bool
+      return false if members.empty? || !copy_value?(type)
+      return false unless type.superclass == @program.struct
+      return false unless type.all_instance_vars.values.all? { |field| field.type.is_a?(PrimitiveType) && !field.type.nil_type? }
+      @program.unions.each_value do |union|
+        next unless union.is_a?(MixedUnionType) && union.union_types.includes?(type)
+        return true if union.union_types.any? { |other| other != type && copy_value?(other) }
+      end
+      false
     end
 
     # Returns the zero-based field index for *key*, including the inherited

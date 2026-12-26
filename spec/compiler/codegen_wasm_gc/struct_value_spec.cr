@@ -1172,13 +1172,58 @@ describe "WasmGC deferred struct arguments" do
         def initialize(@n : Int32)
         end
         def read(i : Int32) : Int32
-          @n
+          @n + 100
         end
       end
       v = "a" == "a" ? Red.new(1) : Blue.new(2)
       puts v.read((v = Blue.new(8); 0))
       CRYSTAL
     expected = "8\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reads and writes the replacement through the selected scalar layout" do
+    source = <<-'CRYSTAL'
+      struct North
+        def initialize(@height : Int32)
+        end
+        def read : Int32
+          @height
+        end
+        def move(delta : Int32) : Int32
+          @height += delta
+          @height + 100
+        end
+      end
+      struct South
+        def initialize(@level : Int32)
+        end
+        def read : Int32
+          @level
+        end
+        def move(delta : Int32) : Int32
+          @level -= delta
+          raise "moved" if delta == 4
+          @level + 200
+        end
+      end
+      point = "a" == "a" ? North.new(1) : South.new(2)
+      original = point
+      puts point.read
+      puts point.move((point = South.new(8); 1))
+      puts point.read
+      saved = point
+      begin
+        puts point.move((point = North.new(7); 4))
+      rescue error
+        puts error.message
+      end
+      puts point.read
+      puts original.read
+      puts saved.read
+      CRYSTAL
+    expected = "1\n109\n9\nmoved\n3\n1\n9\n"
     run_managed_source(source).should eq(expected)
     run_managed_source(source, release: true).should eq(expected)
   end

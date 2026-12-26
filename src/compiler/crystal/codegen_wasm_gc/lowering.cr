@@ -519,11 +519,38 @@ module Crystal::WasmGC
     end
 
     private def construct(type : Type) : Nil
-      code.gc(0).u(@plan.index(type))
+      index = @plan.index(type)
+      if payload = @plan.payload_index(type)
+        code.gc(0).u(payload)
+      end
+      code.gc(0).u(index)
+    end
+
+    private def default_instance(type : Type) : Nil
+      index = @plan.index(type)
+      if payload = @plan.payload_index(type)
+        code.gc(1).u(payload).gc(0).u(index)
+      else
+        code.gc(1).u(index)
+      end
+    end
+
+    private def field_home(type : Type, owner : UInt32) : {UInt32, UInt32}
+      index = @plan.index(type)
+      if payload = @plan.payload_index(type)
+        slot = @frame.reserve(HeapRef.new(payload))
+        code.load(owner).gc(2).u(index).u(0).store(slot)
+        return {slot, payload}
+      end
+      {owner, index}
     end
 
     private def field(type : Type, identifier : String) : Nil
       index = @plan.index(type)
+      if layout = @plan.payload_index(type)
+        code.gc(2).u(index).u(0)
+        index = layout
+      end
       payload = type.is_a?(PrimitiveType) ? type : type.lookup_instance_var?(identifier).try(&.type?)
       opcode = payload ? @plan.load_opcode(payload, 2) : 2_u8
       code.gc(opcode.to_u32).u(index).u(@plan.field_index(type, identifier))
@@ -550,11 +577,11 @@ module Crystal::WasmGC
           code.store(slot).load(value)
         end
       when InstanceVar
-        index = @plan.index(@frame.owner)
+        owner, index = field_home(@frame.owner, @frame.slot("self"))
         position = @plan.field_index(@frame.owner, target.name)
         @builder.mark_mutable(index, position)
         stored = @frame.owner.lookup_instance_var(target.name).type
-        assign_field(@frame.slot("self"), index, position, type, stored, move)
+        assign_field(owner, index, position, type, stored, move)
       else
         target.raise "wasm32-gc does not support assignment to #{target.class}"
       end
@@ -652,16 +679,17 @@ module Crystal::WasmGC
       enter(4)
       code.load(0).op(0x0f)
       leave
-      code.gc(1).u(layout)
+      default_instance(type)
       leave
       code.store(home)
+      destination, fields = field_home(type, home)
       type.all_instance_vars.each do |key, variable|
         position = @plan.field_index(type, key)
-        @builder.mark_mutable(layout, position)
-        code.load(home).load(0)
+        @builder.mark_mutable(fields, position)
+        code.load(destination).load(0)
         field(type, key)
-        write_value(variable.type) { code.load(home).gc(2).u(layout).u(position).load(2) }
-        code.gc(5).u(layout).u(position)
+        write_value(variable.type) { code.load(destination).gc(2).u(fields).u(position).load(2) }
+        code.gc(5).u(fields).u(position)
       end
       code.load(home).emit_into(body)
       @frame = caller
@@ -811,7 +839,7 @@ module Crystal::WasmGC
       end
       check_field_initializers(target.type) if target.new?
       if live_read?(receiver) || !static_receiver?(node, target, receiver)
-        load_current(receiver, target.owner, saved_type: @frame.types[receiver], reading_field: target.body.is_a?(InstanceVar))
+        load_current(receiver, target.owner, saved_type: @frame.types[receiver], receiver: true)
         receiver = @frame.reserve(@plan.storage(target.owner))
         @frame.types[receiver] = target.owner
         code.store(receiver)
@@ -833,7 +861,7 @@ module Crystal::WasmGC
         case primitive.name
         when "allocate"
           check_field_initializers(target.type)
-          code.gc(1).u(@plan.index(target.type))
+          default_instance(target.type)
         when "wasm_gc_puts"
           print_value(target.args.first.type, arguments.first)
           code.null

@@ -11,11 +11,15 @@ class Crystal::WasmGC::Lowering
   private def convert_for_storage(source : Type, destination : Type) : Nil
     actual = source.remove_alias.remove_typedef
     target = destination.remove_alias.remove_typedef
-    if target.is_a?(MixedUnionType) && actual.is_a?(ProcInstanceType) && adapted_proc_type(actual, target)
-      @stored_procs << actual
-    else
-      coerce(source, destination)
+    if target.is_a?(MixedUnionType) && actual.is_a?(ProcInstanceType | MixedUnionType) && actual != target
+      incoming = proc_types(actual).select { |member| adapted_proc_type(member, target) }
+      unless incoming.empty?
+        raise Unsupported.new("using #{actual} as #{target}") unless convertible?(actual, target)
+        incoming.each { |member| @stored_procs << member }
+        return
+      end
     end
+    coerce(source, destination)
   end
 
   # Each destination has one reader, resolved after all reachable bodies
@@ -79,7 +83,7 @@ class Crystal::WasmGC::Lowering
 
   # Evaluate each expression only once. A saved receiver remains the
   # owner of its field even if its original binding is assigned again.
-  private def load_current(slot : UInt32, type : Type, *, saved_type : Type = type, reading_field : Bool = false) : Nil
+  private def load_current(slot : UInt32, type : Type, *, saved_type : Type = type, receiver : Bool = false) : Nil
     read = @frame.deferred_reads[slot]?
     unless read && !read.list_of_homes.empty?
       code.load(slot)
@@ -95,7 +99,7 @@ class Crystal::WasmGC::Lowering
       elsif cell = @frame.captured_slots[home.slot]?
         code.gc(2).u(cell).u(0)
       end
-      if reading_field && @plan.copy_value?(type)
+      if receiver && @plan.copy_value?(type)
         read_struct_payload(home.type, type)
       else
         coerce(home.type, type)
@@ -107,9 +111,9 @@ class Crystal::WasmGC::Lowering
     read.list_of_homes.each { leave }
   end
 
-  # Dispatch has already selected the getter using the original tag. A
-  # later argument can replace its receiver with a different plain struct
-  # that has the same fields. Read that payload in declaration order.
+  # The old tag selects the method. The current payload supplies its fields.
+  # A view of the replacement shares its scalar fields with the original
+  # home, including writes made before an exception or nested call.
   private def read_struct_payload(source : Type, target : Type) : Nil
     members = @plan.runtime_members(source).select do |member|
       member != target && @plan.copy_value?(member) && same_scalar_fields?(member, target)
@@ -124,11 +128,16 @@ class Crystal::WasmGC::Lowering
       index = @plan.index(member)
       code.load(value).test(index)
       enter(4, @plan.storage(target))
-      member.all_instance_vars.each do |identifier, _|
-        code.load(value).cast(index)
-        field(member, identifier)
+      payload = @plan.payload_index(member)
+      if payload && payload == @plan.payload_index(target)
+        code.load(value).cast(index).gc(2).u(index).u(0).gc(0).u(@plan.index(target))
+      else
+        member.all_instance_vars.each do |identifier, _|
+          code.load(value).cast(index)
+          field(member, identifier)
+        end
+        construct(target)
       end
-      construct(target)
       code.op(5)
     end
     code.load(value)

@@ -825,6 +825,26 @@ describe "WasmGC callback representation at a storage boundary" do
     run_managed_source(source, release: true).should eq(expected)
   end
 
+  it "moves a mixed input into a wider slot without replacing its callback tag" do
+    source = <<-'CRYSTAL'
+      def choose_job(flag : Bool) : Proc(Int32) | String
+        flag ? -> { puts "called"; 42 } : "text"
+      end
+      values = [] of Proc(Nil) | String
+      values << choose_job(true)
+      puts values[0].is_a?(Proc(Nil))
+      values << choose_job(false)
+      first = values[0]
+      puts first.is_a?(Proc(Nil))
+      first.call unless first.is_a?(String)
+      second = values[1]
+      puts second if second.is_a?(String)
+      CRYSTAL
+    expected = "false\nfalse\ncalled\ntext\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
   it "returns the assigned value with its own type alongside the wider storage" do
     source = <<-'CRYSTAL'
       values = [] of Int32 | String
