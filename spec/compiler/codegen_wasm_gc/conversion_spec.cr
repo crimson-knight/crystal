@@ -549,6 +549,91 @@ describe "wasm32-gc conversions" do
       run_managed_source(source, release: true).should eq(expected)
     end
 
+    it "compares exact callback signatures before an unrestricted fallback" do
+      source = <<-'CRYSTAL'
+        def choose(job : Proc(Nil)) : Nil
+          puts "void"
+        end
+        def choose(job) : Nil
+          puts "fallback"
+        end
+        def check(flag : Bool) : Nil
+          active = flag ? -> { 1 } : -> { nil }
+          choose(active)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "fallback\nvoid\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "checks a proc inside a union restriction against its stored type" do
+      source = <<-'CRYSTAL'
+        def choose(job : Proc(Nil) | String) : Nil
+          puts "fallback"
+        end
+        def choose(job : Proc(Int32)) : Nil
+          puts "int"
+        end
+        def check(flag : Bool) : Nil
+          active = flag ? -> { 1 } : -> { nil }
+          choose(active)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "int\nfallback\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "preserves the nil arm beside a result and a result-discarding callback" do
+      source = <<-'CRYSTAL'
+        def choose(job : Proc(Nil)) : Nil
+          puts "void"
+        end
+        def choose(job : Proc(Int32)) : Nil
+          puts "int"
+        end
+        def choose(job : Nil) : Nil
+          puts "fallback"
+        end
+        def check(flag : Bool, second : Bool) : Nil
+          active = flag ? -> { nil } : -> { 1 }
+          active = nil if second
+          choose(active)
+        end
+        check(true, false)
+        check(false, false)
+        check(true, true)
+        CRYSTAL
+      expected = "void\nint\nfallback\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "distinguishes a nonreturning callback from one that returns nil" do
+      source = <<-'CRYSTAL'
+        def choose(job : Proc(Nil)) : Nil
+          puts "void"
+        end
+        def choose(job : Proc(NoReturn)) : Nil
+          puts "raise"
+        end
+        def check(flag : Bool) : Nil
+          active = flag ? -> { nil } : -> { raise "stop" }
+          choose(active)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "void\nraise\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
     it "refuses an absent argument or a union with an incompatible callback arity" do
       definitions = <<-'CRYSTAL'
         def run(job : Proc(Nil)) : Nil
