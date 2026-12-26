@@ -356,11 +356,11 @@ module Crystal::WasmGC
         cleanup.list_of_exits << pending
         code.i(cleanup.list_of_exits.size).op(0x0c).u(code.depth(cleanup.branch))
       else
-        if slot = pending.slot
-          load_current(slot, target.result.not_nil!)
-        end
-        if pending.copy_result && (result = target.result)
-          copy_value(result)
+        if result = target.result
+          if slot = pending.slot
+            load_current(slot, result)
+          end
+          copy_value(result) if pending.copy_result
         end
         if branch = target.branch
           code.op(0x0c).u(code.depth(branch))
