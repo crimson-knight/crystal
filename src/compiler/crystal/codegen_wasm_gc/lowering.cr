@@ -488,13 +488,7 @@ module Crystal::WasmGC
     private def adapted_proc_type(source : ProcInstanceType, destination : Type) : ProcInstanceType?
       expected = proc_types(destination)
       return if expected.includes?(source)
-      match = nil
-      expected.each do |type|
-        next unless source.implements?(type)
-        raise Unsupported.new("ambiguous proc conversion from #{source} to #{destination}") if match && match != type
-        match = type
-      end
-      match
+      expected.find { |type| source.implements?(type) }
     end
 
     # The frontend lets a number fit a wider parameter type and has already
