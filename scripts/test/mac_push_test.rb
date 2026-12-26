@@ -8,6 +8,24 @@ def check(ok, name)
   raise name unless ok
 end
 
+client=Object.new
+response=Net::HTTPOK.new("1.1","200","OK")
+response.define_singleton_method(:body) { '{"workflow_runs":[]}' }
+client.define_singleton_method(:get_response) do |uri|
+  check(uri.to_s=="https://api.github.com/repos/crimson-knight/crystal/actions/workflows/fork-ci.yml/runs?branch=incremental-compilation&per_page=100","public endpoint")
+  response
+end
+check(MacPush.request(MacPush::RUNS,client)=={"workflow_runs"=>[]},"run listing")
+response=Net::HTTPForbidden.new("1.1","403","Forbidden")
+response.define_singleton_method(:body) { '{"workflow_runs":[]}' }
+begin
+  MacPush.request(MacPush::RUNS,client)
+  check(false,"failed lookup accepted")
+rescue IOError => e
+  check(e.message=="GitHub returned 403","response status")
+end
+puts "ok   public read and rejected response"
+
 # A first push, a pending descendant and a previously verified branch run.
 # The two run-list reads straddle the comparison, so they can race.
 class PushFixture
@@ -123,7 +141,19 @@ trial("latest push") { |f| f.runs.delete(f.latest) }
 trial("missing current") { |f| f.runs.delete(f.current) }
 trial("duplicate current") { |f| f.runs << f.current }
 trial("duplicate replacement") { |f| f.runs << f.latest }
-trial("another active run between pushes",:skip) { |f| f.runs.unshift(f.latest.merge("run_number"=>3,"id"=>103,"head_sha"=>"3"*40,"status"=>"queued")) }
+trial("another active run between pushes",:skip) do |f|
+  f.latest["run_number"]=7
+  f.runs.unshift(f.latest.merge("run_number"=>6,"id"=>103,"head_sha"=>"3"*40,"status"=>"queued"))
+end
+trial("duplicate witness") { |f| f.runs << f.prior }
+trial("malformed listing") { |f| f.runs << nil }
+trial("candidate missing identity") { |f| f.latest.delete("id") }
+trial("invalid run number") { |f| f.latest["run_number"]="6" }
+trial("fractional run number") { |f| f.latest["run_number"]=6.5 }
+trial("wrong current SHA") { |f| f.current["head_sha"]="b"*40 }
+trial("wrong current number") { |f| f.current["run_number"]=4 }
+trial("nongreen current result") { |f| f.current["conclusion"]="failure" }
+trial("changed current attempt") { |f| f.current["run_attempt"]=2 }
 trial("newer manual run",:skip) { |f| f.runs.unshift(f.latest.merge("event"=>"workflow_dispatch","id"=>107,"run_number"=>7)) }
 trial("another run after candidate") { |f| f.runs.unshift(f.latest.merge("run_number"=>7,"id"=>107,"head_sha"=>"7"*40)) }
 {
@@ -166,6 +196,8 @@ trial("older complete proof behind a skipped run",:skip) do |f|
 end
 trial("truncated page") { |f| f.page["total_count"]+=1 }
 trial("missing record") { |f| f.jobs.pop; f.page["total_count"]-=1 }
+trial("unavailable roster") { |f| f.page["jobs"]=nil }
+trial("malformed job") { |f| f.jobs << nil; f.page["total_count"]+=1 }
 trial("duplicate record") { |f| f.jobs[-1]=f.jobs.first }
 trial("extra Mac job") { |f| f.jobs << f.jobs.first.merge("name"=>"macOS arm64 (extra)"); f.page["total_count"]+=1 }
 trial("unrelated Linux job",:skip) { |f| f.jobs << {"name"=>"Linux"}; f.page["total_count"]+=1 }
@@ -180,6 +212,12 @@ trial("queued marked finished") { |f| f.live; f.jobs.last["conclusion"]="success
 [-1,43200,43201,43260].each { |age| trial("age #{age}s") { |f| f.age(age) } }
 trial("first Mac start controls age",:keep) { |f| f.jobs.last["started_at"]=(f.now-43200).iso8601 }
 trial("stale proof during observation") { |f| f.age(43199); f.on_final=-> { f.now+=1 } }
+trial("clock before the verified start") { |f| f.on_final=-> { f.now-=91 } }
+trial("oldest job dated in future") { |f| f.jobs.first["started_at"]=(f.now+1).iso8601 }
+trial("future completion") { |f| f.prior["updated_at"]=(f.now+1).iso8601 }
+trial("non-UTC job timestamp") { |f| f.jobs.first["started_at"]="2026-12-26T08:59:12-05:00" }
+trial("missing completion") { |f| f.prior.delete("updated_at") }
+trial("completed one second before the edge",:skip) { |f| f.age(43199); f.prior["updated_at"]=(f.now-43199).iso8601 }
 trial("previously finished outside window") { |f| f.prior["updated_at"]=(f.now-43200).iso8601 }
 trial("Latest arrival") { |f| f.on_final=-> { f.runs << f.latest.merge("id"=>107,"run_number"=>7,"head_sha"=>"7"*40) } }
 trial("replacement canceled") { |f| f.on_final=-> { f.latest["status"]="completed" } }
@@ -187,6 +225,7 @@ trial("replacement identity changed") { |f| f.on_final=-> { f.latest["id"]=108 }
 trial("replacement SHA changed") { |f| f.on_final=-> { f.latest["head_sha"]="2"*40 } }
 trial("manual neighbor",:skip) { |f| f.on_final=-> { f.runs.unshift(f.latest.merge("id"=>109,"run_number"=>9,"event"=>"workflow_dispatch")) } }
 trial("witness changed") { |f| f.on_final=-> { f.prior["status"]="cancelled" } }
+trial("witness left the results") { |f| f.on_final=-> { f.runs.delete(f.prior) } }
 trial("live proof lost") { |f| f.live; f.on_final=-> { f.jobs.first["status"]="completed" } }
 trial("moved while comparing") { |f| f.on_compare=-> { f.compare["commits"]=[{"sha"=>"1"*40}] } }
 [IOError, Timeout::Error, JSON::ParserError].each { |err| trial("unavailable #{err}") { |f| f.failure=err } }
@@ -197,7 +236,7 @@ trial("unwritable summary") { |f| f.env["GITHUB_STEP_SUMMARY"]=File.dirname(f.en
 # only the operators and names used here, leaving GitHub syntax to actionlint.
 class Rule
   def initialize(input, values)
-    @data=values
+    @data=values.merge("true"=>true,"false"=>false)
     expr=input.sub(/\A\$\{\{\s*/,"").sub(/\s*\}\}\z/,"")
     @tokens=expr.scan(/cancelled\(\)|'[^']*'|[\w.-]+|==|&&|\|\||[!()]/)
     check(@tokens.join.gsub(/\s/,"")==expr.gsub(/\s/,""),"unknown syntax: #{expr}")

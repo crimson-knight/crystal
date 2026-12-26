@@ -24,9 +24,9 @@ class MacPush
     "macOS arm64 compiler slices (compiler-2of4)", "macOS arm64 compiler slices (compiler-3of4)"
   ].sort.freeze
 
-  def self.request(path)
+  def self.request(path, client = Net::HTTP)
     uri = URI("https://api.github.com/repos/#{REPO}/#{path}")
-    response = Net::HTTP.get_response(uri)
+    response = client.get_response(uri)
     raise IOError, "GitHub returned #{response.code}" unless response.is_a?(Net::HTTPOK)
     JSON.parse(response.body)
   end
@@ -105,7 +105,7 @@ class MacPush
         %w[push workflow_dispatch].include?(r["event"]) &&
         ((r["status"] == "completed" && r["conclusion"] == "success") ||
          (r["status"] == "in_progress" && r.fetch("conclusion").nil?)) &&
-        timestamp(r.fetch("updated_at")) > @clock.call - WINDOW
+        recent_update?(r)
     end.map { |r| full_mac(r) }.compact.max_by(&:last)
     return unless proof
 
@@ -123,6 +123,11 @@ class MacPush
     return unless still.size == 1 && still.first == witness
     return if witness["status"] == "in_progress" && full_mac(witness) != proof
     [candidate, proof]
+  end
+
+  def recent_update?(run)
+    elapsed = @clock.call - timestamp(run.fetch("updated_at"))
+    elapsed >= 0 && elapsed < WINDOW
   end
 
   def full_mac(run)
