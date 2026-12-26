@@ -316,3 +316,181 @@ describe "Crystal::MacroInterpreter" do
     end
   end
 end
+
+private struct FrontendSourceDiagnostic
+  include JSON::Serializable
+
+  getter file : String
+  getter line : UInt32?
+  getter column : UInt32
+  getter message : String
+end
+
+private def check_frontend_source(entry : String, prelude : String = "empty") : Process::Result
+  capture_result_within([native_frontend, "--no-color", "--error-format=json", "--prelude=#{prelude}", entry],
+    env: {"CRYSTAL_PATH" => "#{File.dirname(entry)}:#{File.expand_path("src")}"})
+end
+
+private def frontend_source_errors(response : Process::Result) : Array(FrontendSourceDiagnostic)
+  response.status.success?.should be_false
+  response.status.exit_code.should eq(1)
+  Array(FrontendSourceDiagnostic).from_json(response.error)
+end
+
+private FRONTEND_NESTING_ERROR = "syntax nesting too deep (exceeds 128)"
+
+describe "Crystal::FrontendMain" do
+  describe ".analyze" do
+    it "accepts an empty file" do
+      with_tempfile("empty-entry.cr") do |entry|
+        File.write(entry, "")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of a valid UTF-8 source" do
+      it "accepts a four-byte code point inside a comment" do
+        with_tempfile("unicode.cr") do |entry|
+          File.write(entry, "# \u{10ffff}\ntrue\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of readable entry bytes" do
+      it "locates malformed source and accepts the repaired file" do
+        with_tempfile("damaged-entry.cr") do |entry|
+          absent = check_frontend_source(entry)
+          absent.status.success?.should be_false
+          absent.status.exit_code.should eq(1)
+          absent.error.should eq("Error: file '#{entry}' does not exist\n")
+          File.write(entry, "# \xff\n")
+          error = frontend_source_errors(check_frontend_source(entry)).last
+          error.message.should eq("malformed UTF-8 source")
+          error.file.should eq(entry)
+          error.line.should eq(1)
+          error.column.should eq(1)
+          File.write(entry, "true\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+  end
+
+  describe ".check_ast_depth" do
+    it "checks an expression in the entry file" do
+      with_tempfile("plain.cr") do |entry|
+        File.write(entry, "true && true\n")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of 128 entry nodes" do
+      it "accepts the deepest expression" do
+        with_tempfile("edge.cr") do |entry|
+          File.write(entry, "true && " * 127 + "true\n")
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of entry syntax" do
+      it "reports the first excessive node before a recursive walk" do
+        with_tempfile("over.cr") do |entry|
+          File.write(entry, "true && " * 128 + "true\n")
+          refused = check_frontend_source(entry)
+          refused.status.success?.should be_false
+          error = frontend_source_errors(refused).last
+          error.message.should eq(FRONTEND_NESTING_ERROR)
+          error.file.should eq(entry)
+          error.line.should eq(1)
+          error.column.should be > 0
+        end
+      end
+    end
+  end
+end
+
+describe "Frontend required sources" do
+  it "checks a required file and a prelude at the limit and diagnoses their first invalid inputs" do
+    with_tempfile("entry.cr", "frontend_dep.cr") do |entry, dep|
+      {"empty", "frontend_dep"}.each do |prelude|
+        File.write(entry, prelude == "empty" ? %(require "./frontend_dep"\n) : "true\n")
+        File.delete?(dep)
+        missing = frontend_source_errors(check_frontend_source(entry, prelude))
+        missing.last.message.should contain("can't find file")
+        missing.last.file.should eq(entry)
+
+        File.write(dep, "true && " * 127 + "true\n")
+        check_frontend_source(entry, prelude).should be_success
+
+        File.write(dep, "true && " * 128 + "true\n")
+        excessive = frontend_source_errors(check_frontend_source(entry, prelude))
+        excessive.first.file.should eq(entry)
+        excessive.last.message.should eq(FRONTEND_NESTING_ERROR)
+        excessive.last.file.should eq(dep)
+        excessive.last.line.should eq(1)
+        excessive.last.column.should be > 0
+
+        File.write(dep, "# \xff\n")
+        malformed = frontend_source_errors(check_frontend_source(entry, prelude))
+        malformed.first.file.should eq(entry)
+        malformed.last.file.should eq(dep)
+        malformed.last.line.should eq(1)
+        malformed.last.column.should eq(1)
+        malformed.last.message.should eq("malformed UTF-8 source")
+
+        File.write(dep, "true\n")
+        check_frontend_source(entry, prelude).should be_success
+      end
+      File.write(entry, %(require "./frontend_dep"\n))
+      File.write(dep, "true && " * 128 + "true\n")
+      capture_result_within([crystal, "build", "--no-codegen", "--prelude=empty", entry]).should be_success
+    end
+  end
+end
+
+private def emitted_chain(operators : UInt8) : String
+  <<-CRYSTAL
+    macro emit_chain
+      {% for term in 0...#{operators} %}true && {% end %}true
+    end
+    emit_chain
+    CRYSTAL
+end
+
+describe "Crystal::Program" do
+  describe "#parse_macro_source" do
+    it "accepts an empty expansion" do
+      with_tempfile("empty-macro.cr") do |entry|
+        File.write(entry, "macro emit_nothing\nend\nemit_nothing\n")
+        check_frontend_source(entry).should be_success
+      end
+    end
+
+    context "at the boundary of generated syntax" do
+      it "accepts depth 128 after expansion" do
+        with_tempfile("edge-macro.cr") do |entry|
+          File.write(entry, emitted_chain(127_u8))
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of generated syntax" do
+      it "identifies the invocation file and recovers after the expansion shrinks" do
+        with_tempfile("deep-macro.cr") do |entry|
+          File.write(entry, emitted_chain(128_u8))
+          refused = check_frontend_source(entry)
+          refused.status.success?.should be_false
+          error = frontend_source_errors(refused).last
+          error.file.should eq(entry)
+          error.message.should eq(FRONTEND_NESTING_ERROR)
+          capture_result_within([crystal, "build", "--no-codegen", "--prelude=empty", entry]).should be_success
+          File.write(entry, emitted_chain(1_u8))
+          check_frontend_source(entry).should be_success
+        end
+      end
+    end
+  end
+end

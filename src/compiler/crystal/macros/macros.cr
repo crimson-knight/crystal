@@ -94,6 +94,7 @@ class Crystal::Program
     parser.type_nest = 1 if inside_type
     parser.wants_doc = @program.wants_doc?
     generated_node = yield parser
+    FrontendAstDepth.check(generated_node, virtual_file) if @program.enforce_frontend_input_limits?
     normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
     lazy_recorder.try &.attach_sources
     normalized_node

@@ -90,9 +90,10 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
   end
 
   private def require_file(node : Require, filename : String)
-    # Check pre-parsed files first (from parallel parsing, Phase 3).
-    # These were parsed during the Parse stage and stored on the program.
-    if pre_parsed = @program.pre_parsed_files.try(&.[filename]?)
+    # Both native cache paths clone a tree recursively before returning it.
+    # A frontend must read and bound the current input before any such walk.
+    bounded = @program.enforce_frontend_input_limits?
+    if !bounded && (pre_parsed = @program.pre_parsed_files.try(&.[filename]?))
       begin
         parsed_nodes = pre_parsed.clone # MUST clone - semantic mutates AST
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
@@ -105,7 +106,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       end
     end
 
-    if (compiler = @program.compiler) && compiler.incremental?
+    if !bounded && (compiler = @program.compiler) && compiler.incremental?
       parse_cache = compiler.parse_cache
       content = @program.read_source(filename)
       @program.infer_reuse_record.try &.add_source(filename, content)
@@ -142,8 +143,10 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
         raise Error.new "while requiring \"#{node.string}\"", ex
       end
     else
-      # Original code path (no incremental compilation)
       content = @program.read_source(filename)
+      if bounded && !content.valid_encoding?
+        node.raise "while requiring #{node.string.inspect}", SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
       @program.infer_reuse_record.try &.add_source(filename, content)
       parser = @program.new_parser(content)
       parser.filename = filename
@@ -155,6 +158,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       parser.def_body_recorder = lazy_recorder
       begin
         parsed_nodes = parser.parse
+        FrontendAstDepth.check(parsed_nodes, filename) if bounded
         parsed_nodes = @program.normalize(parsed_nodes, inside_exp: inside_exp?)
         lazy_recorder.try &.attach_sources
         # We must type the node immediately, in case a file requires another

@@ -574,6 +574,16 @@ already answers this command. The live version takes precedence. Other
 commands still use the profile, and ordinary native builds retain their
 existing macro execution and caching behavior.
 
+### Source limits
+
+Each entry, required file, prelude and macro expansion can have up to
+128 nested syntax nodes. The root counts as one. The frontend reports
+`syntax nesting too deep (exceeds 128)` at the first node over the limit
+before normalization. A non-UTF-8 source reports `malformed UTF-8 source`
+at the start of that file. Both errors exit with status 1. Correct the
+source and submit the check again. Ordinary native compilation keeps its
+existing parser policy.
+
 ## Troubleshooting
 
 ### "exceptions feature required"
