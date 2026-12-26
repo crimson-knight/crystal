@@ -3,6 +3,8 @@
 # A compact insertion-ordered map for the managed prelude. Lookup scans the
 # small key array so a replacement keeps the original key and position.
 class ::Hash(K, V)
+  include HashAssignment(K, V)
+
   @list_of_keys : Array(K)
   @list_of_values : Array(V)
 
@@ -15,18 +17,6 @@ class ::Hash(K, V)
   # Returns the number of distinct keys.
   def size : Int32
     @list_of_keys.size
-  end
-
-  # Adds a pair or replaces only the existing value.
-  def []=(key : K, value : V) : V
-    position = key_index(key)
-    if position == @list_of_keys.wasm_size
-      @list_of_keys << key
-      @list_of_values << value
-    else
-      @list_of_values[position] = value
-    end
-    value
   end
 
   # Returns the stored value, raising for a missing key.

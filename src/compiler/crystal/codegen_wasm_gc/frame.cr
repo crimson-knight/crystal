@@ -9,6 +9,12 @@ module Crystal::WasmGC
   # :nodoc:
   # Holds the place across cleanups and records whether leaving it transfers a value.
   record PendingExit, target : ExitTarget, slot : UInt32?, copy_result : Bool
+  # A local, a captured cell, or a field of an already evaluated receiver.
+  # A field address stores its layout and field indexes in that order.
+  record ValueHome, slot : UInt32, type : Type, field : {UInt32, UInt32}?
+  # A conditional or handler can finish in several places. Zero selects
+  # the saved value. The other choices select the live homes in order.
+  record DeferredRead, selector : UInt32, list_of_homes : Array(ValueHome)
   # :nodoc:
   # Groups exits that resume after the same ensure body.
   record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
@@ -26,6 +32,8 @@ module Crystal::WasmGC
     property bindings = {} of String => UInt32
     # Maps captured local indices to their cell type indices.
     getter captured_slots = {} of UInt32 => UInt32
+    # Records late payload reads by the slot that keeps the original tag.
+    getter deferred_reads = {} of UInt32 => DeferredRead
     # Maps each lexical receiver slot to the copy its procs share.
     getter self_copies = {} of UInt32 => UInt32
     # Returns the joined Crystal type of all writes to each bound slot.

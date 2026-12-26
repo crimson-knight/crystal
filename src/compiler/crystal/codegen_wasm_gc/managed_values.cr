@@ -31,7 +31,7 @@ class Crystal::WasmGC::Lowering
         value = arguments.last
         source = @frame.types[value]
         code.load(value)
-        coerce(source, element)
+        convert_for_storage(source, element)
         code.gc(14).u(index).load(value)
         coerce(source, target.type)
       end
@@ -98,9 +98,14 @@ class Crystal::WasmGC::Lowering
     node.exps.each_with_index(0_u32) do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
-        visit(expression)
+        if expression.type == type && type.passed_by_value?
+          slot = @frame.reserve(@plan.storage(type))
+          visit(expression, read: defer_read(slot, type))
+        else
+          visit(expression)
+          slot = @frame.reserve(@plan.storage(type))
+        end
         coerce(expression.type, type)
-        slot = @frame.reserve(@plan.storage(type))
         @frame.types[slot] = type
         bindings[parameter.name] = slot
         code.store(slot)
@@ -112,10 +117,12 @@ class Crystal::WasmGC::Lowering
     # A later yield argument may still write through an earlier place.
     node.exps.each_with_index(0_u32) do |expression, index|
       next unless parameter = site.block.args[index]?
-      next if parameter.name == "_" || !has_struct?(expression.type) || !place?(expression)
+      next if parameter.name == "_"
       slot = bindings[parameter.name]
-      code.load(slot)
-      copy_value(@frame.types[slot])
+      copy = has_struct?(expression.type) && place?(expression)
+      next unless copy || live_read?(slot)
+      load_current(slot, @frame.types[slot])
+      copy_value(@frame.types[slot]) if copy
       code.store(slot)
     end
     @frame.bindings = bindings
@@ -313,7 +320,7 @@ class Crystal::WasmGC::Lowering
     arguments.each_with_index(0_u32) do |argument, index|
       code.load(argument)
       copy_value(@frame.types[argument]) if place?(node.args[index])
-      coerce(@frame.types[argument], type.arg_types[index])
+      convert_for_storage(@frame.types[argument], type.arg_types[index])
     end
     code.load(receiver)
     field(type, "@function")

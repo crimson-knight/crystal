@@ -1,4 +1,5 @@
 require "./semantic_visitor"
+require "../codegen_wasm_gc/semantic_checks"
 
 module Crystal
   class Program
@@ -3213,6 +3214,8 @@ module Crystal
         node.exp.raise "can't take #{sizeof_description(node)} of uninstantiated generic type #{type}"
       end
 
+      WasmGC::SemanticChecks.check_layout(node, type) if @program.codegen_target.wasm_gc?
+
       # Try to resolve the node right now to a number literal
       # (useful for sizeof/alignof inside as a generic type argument, but also
       # to make it easier for LLVM to optimize things)
@@ -3229,6 +3232,7 @@ module Crystal
     end
 
     private def visit_instance_size_or_align_of(node, &)
+      node.raise "wasm32-gc does not support the memory layout of objects" if @program.codegen_target.wasm_gc?
       @in_type_args += 1
       node.exp.accept self
       @in_type_args -= 1
@@ -3267,6 +3271,7 @@ module Crystal
     end
 
     def visit(node : OffsetOf)
+      node.raise "wasm32-gc does not support the memory layout of objects" if @program.codegen_target.wasm_gc?
       @in_type_args += 1
       node.offsetof_type.accept self
       @in_type_args -= 1

@@ -760,3 +760,88 @@ describe "wasm32-gc conversions" do
     end
   end
 end
+
+describe "WasmGC callback representation at a storage boundary" do
+  before_each { require_wasm_gc_tools }
+
+  it "converts the single nullable signature in a buffer, hash and proc argument" do
+    source = <<-'CRYSTAL'
+      jobs = Array(Proc(Nil)?).new(1_u8)
+      jobs << -> { puts "first"; 1 }
+      puts jobs[0].is_a?(Proc(Nil))
+      jobs << nil
+      puts jobs.size
+      puts jobs[1].nil?
+      if job = jobs[0]
+        job.call
+      end
+      jobs[1_u32] = -> { puts "second"; 2 }
+      if job = jobs[1]
+        job.call
+      end
+      table = {} of String => Proc(Nil)?
+      table["job"] = -> { puts "hash"; 3 }
+      if job = table["job"]
+        job.call
+      end
+      invoke = ->(job : Proc(Nil)?) { job.call if job }
+      invoke.call(-> { puts "argument"; 4 })
+      invoke.call(nil)
+      puts "done"
+      CRYSTAL
+    expected = "true\n2\ntrue\nfirst\nsecond\nhash\nargument\ndone\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps the original mixed tag through growth and adapts only a narrowed call" do
+    source = <<-'CRYSTAL'
+      def read(value : Proc(Nil) | String) : Nil
+        puts value.is_a?(Proc(Nil))
+        if value.is_a?(String)
+          puts value
+        else
+          value.call
+        end
+      end
+      jobs = [] of Proc(Nil) | String
+      jobs << -> { puts "first"; 1 }
+      read(jobs[0])
+      jobs << "next"
+      read(jobs[0])
+      read(jobs[1])
+      jobs[0_u32] = -> { puts "exact"; nil }
+      read(jobs[0])
+      table = {} of String => (Proc(Nil) | String)
+      table["task"] = -> { puts "hash"; 2 }
+      read(table["task"])
+      invoke = ->(job : Proc(Nil) | String) { puts job.is_a?(Proc(Nil)); job.call unless job.is_a?(String) }
+      invoke.call(-> { puts "argument"; 3 })
+      CRYSTAL
+    expected = "false\nfirst\nfalse\nfirst\nfalse\nnext\ntrue\nexact\nfalse\nhash\nfalse\nargument\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "returns the assigned value with its own type alongside the wider storage" do
+    source = <<-'CRYSTAL'
+      values = [] of Int32 | String
+      values << "old"
+      value = (values[0_u32] = 41)
+      puts value + 1
+      table = {} of String => (Int32 | String)
+      number = (table["key"] = 9)
+      puts number + 1
+      jobs = [] of Proc(Nil) | String
+      jobs << "start"
+      written = (jobs[0_u32] = -> { puts "ran"; 19 })
+      puts written.call
+      stored = jobs[0]
+      puts stored.is_a?(Proc(Nil))
+      stored.call unless stored.is_a?(String)
+      CRYSTAL
+    expected = "42\n10\nran\n19\nfalse\nran\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+end

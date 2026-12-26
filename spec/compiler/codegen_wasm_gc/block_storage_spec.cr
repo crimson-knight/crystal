@@ -245,3 +245,119 @@ describe "wasm32-gc block storage" do
     run_managed_source(source).should eq("2\n")
   end
 end
+
+describe "WasmGC delayed arguments" do
+  before_each { require_wasm_gc_tools }
+
+  it "copies direct method arguments immediately and reads proc arguments at entry" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      def report(value : Int32?, other : Int32?) : Nil
+        show(value)
+      end
+      value = number(true)
+      report(value, (value = nil))
+      value = number(true)
+      report(value, (value = 9))
+      value = number(false)
+      report(value, (value = 5))
+
+      receive = ->(value : Int32?, later : Int32?) { show(value) }
+      value = number(true)
+      receive.call(value, (value = nil))
+      value = number(true)
+      receive.call(value, (value = 9))
+      value = number(false)
+      receive.call(value, (value = 5))
+      CRYSTAL
+    expected = "7\n7\nnil\nnil\n9\n5\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reads both changed members and replacements on yield" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      def pass(present : Bool, &)
+        value = number(present)
+        yield value, (value = nil)
+        value = number(present)
+        yield value, (value = 9)
+        value = number(false)
+        yield value, (value = 5)
+      end
+      pass(true) { |value, other| show(value) }
+      CRYSTAL
+    expected = "nil\n9\n5\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "chooses on the saved tag and reads the current value in either overload" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      def report(value : Int32?, other : Int32?, who : String) : Nil
+        show(value)
+      end
+      def report(value : Int32?, other : Int32?, who : Int32) : Nil
+        show(value)
+      end
+      def apply(flag : Bool) : Nil
+        who = flag ? 5 : "text"
+        value = number(true)
+        report(value, (value = nil), who)
+        value = number(true)
+        report(value, (value = 9), who)
+      end
+      apply(true)
+      apply(false)
+      CRYSTAL
+    expected = "nil\n9\nnil\n9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "uses the selected payload when a later argument writes through a captured cell" do
+    source = <<-'CRYSTAL'
+      v = "a" == "a" ? 1 : "s"
+      get = -> { v }
+      change = -> { v = 9 }
+      read = ->(x : Int32 | String, y : Int32) { puts x if x.is_a?(Int32) }
+      read.call(v, change.call)
+      puts get.call
+      CRYSTAL
+    expected = "9\n9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+end

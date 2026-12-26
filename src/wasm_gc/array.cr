@@ -3,6 +3,7 @@
 # Stores a contiguous prefix of initialized elements in a managed buffer.
 class ::Array(T)
   include ArrayIteration(T)
+  include ArrayAssignment(T)
 
   @buffer : Buffer(T)
   @size : UInt32
@@ -76,12 +77,6 @@ class ::Array(T)
   private def position_of(index : Int32) : UInt32
     index += size if index < 0
     index < 0 ? @size : index.to_u32
-  end
-
-  # Replaces an existing element while preserving the logical size.
-  def []=(index : UInt32, value : T) : T
-    raise IndexError.new("Index out of bounds") if index >= @size
-    @buffer[index] = value
   end
 
   # :nodoc:

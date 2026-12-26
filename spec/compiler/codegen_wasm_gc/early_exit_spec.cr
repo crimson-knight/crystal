@@ -690,3 +690,231 @@ describe "wasm32-gc early exits and exception handlers" do
     run_managed_source(source).should eq("1\nbody\n2\n3\ndone\n")
   end
 end
+
+describe "WasmGC mixed union results" do
+  before_each { require_wasm_gc_tools }
+
+  it "reads the selected local after cleanup and leaves the other local alone" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      def read(left : Bool, present : Bool) : Int32?
+        first = number(present)
+        second = number(present)
+        begin
+          return left ? first : second
+        ensure
+          first = nil
+          second = 8
+        end
+      end
+      show(read(true,true))
+      show(read(false,true))
+      CRYSTAL
+    expected = "nil\n8\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps the same-member replacement through both cleanups" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      def read(present : Bool) : Int32?
+        value = number(present)
+        begin
+          begin
+            return value
+          ensure
+            value = nil
+          end
+        ensure
+          value = 9
+        end
+      end
+      show(read(true))
+      CRYSTAL
+    expected = "9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps a direct field live when cleanup changes its member" do
+    source = <<-'CRYSTAL'
+      class Shelf
+        def initialize(@n : Int32 | String)
+        end
+        def take : Int32 | String
+          return @n
+        ensure
+          @n = "new"
+        end
+      end
+      puts Shelf.new(1).take.is_a?(String)
+      CRYSTAL
+    expected = "true\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "retains an inlined getter's receiver until the final transfer" do
+    source = <<-'CRYSTAL'
+      def number(present : Bool) : Int32?
+        present ? 7 : nil
+      end
+
+      def show(value : Int32?) : Nil
+        if value
+          puts value
+        else
+          puts "nil"
+        end
+      end
+      class Reading
+        def initialize(@value : Int32?)
+        end
+        def value : Int32?
+          @value
+        end
+        def clear : Nil
+          @value = nil
+        end
+      end
+      def read(item : Reading) : Int32?
+        return item.value
+      ensure
+        item.clear
+      end
+      show(read(Reading.new(7)))
+      CRYSTAL
+    expected = "nil\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reads a changed struct union after normal completion" do
+    source = <<-'CRYSTAL'
+      struct Tag
+        def initialize(@v : Int32)
+        end
+      end
+      def pick(flag : Bool) : Tag | Int32
+        value = flag ? Tag.new(7) : 8
+        value
+      ensure
+        value = 3
+      end
+      puts pick(true).is_a?(Tag)
+      CRYSTAL
+    expected = "false\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reloads the result of a rescue after cleanup" do
+    source = <<-'CRYSTAL'
+      def pick(flag : Bool) : Int32?
+        n = flag ? 7 : nil
+        begin
+          raise "stop"
+        rescue
+          n
+        ensure
+          n = nil
+        end
+      end
+      puts pick(true).nil?
+      CRYSTAL
+    expected = "true\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reloads a captured value after a proc clears its cell" do
+    source = <<-'CRYSTAL'
+      def pick(flag : Bool) : Int32?
+        n = flag ? 7 : nil
+        clear = -> { n = nil }
+        return n
+      ensure
+        clear.call if clear
+      end
+      puts pick(true).nil?
+      CRYSTAL
+    expected = "true\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reads a break result after an assignment to the same union member" do
+    source = <<-'CRYSTAL'
+      v = "a" == "a" ? 1 : "s"
+      result = while true
+        begin
+          break v
+        ensure
+          v = 8
+        end
+      end
+      puts result if result.is_a?(Int32)
+      CRYSTAL
+    expected = "8\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reads a block next result after its cleanup" do
+    source = <<-'CRYSTAL'
+      def hand(&)
+        yield
+      end
+      v = "a" == "a" ? 1 : "s"
+      result = hand do
+        begin
+          next v
+        ensure
+          v = 8
+        end
+      end
+      puts result if result.is_a?(Int32)
+      CRYSTAL
+    expected = "8\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps a nullable reference as an immediate value" do
+    source = <<-'CRYSTAL'
+      def read(present : Bool) : String?
+        value = present ? "hello" : nil
+        begin
+          return value
+        ensure
+          value = nil
+        end
+      end
+      puts read(true).nil?
+      CRYSTAL
+    expected = "false\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+end

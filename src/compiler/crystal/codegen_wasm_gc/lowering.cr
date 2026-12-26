@@ -65,6 +65,7 @@ module Crystal::WasmGC
         @initialize_literals.emit_into(initializer)
         @builder.start = @builder.add_function("initialize_literals", signature, [] of Storage, initializer)
       end
+      emit_proc_reads
       @builder.encode
     rescue error : Unsupported
       node.raise "wasm32-gc does not support #{error.message}"
@@ -85,18 +86,19 @@ module Crystal::WasmGC
     # A struct expression leaves a place. Only a transfer needs a copy:
     # a receiver selected now must still see writes during arguments or ensure.
     # A discarded assignment can give a fresh RHS to its destination outright.
-    private def visit(node : ASTNode, *, discarded : Bool = false) : Nil
+    private def visit(node : ASTNode, *, discarded : Bool = false, read : DeferredRead? = nil) : Nil
       case node
       when Expressions
         code.null
         node.expressions.each_with_index(0_u32) do |expression, index|
           code.op(0x1a)
-          visit(expression, discarded: discarded || index + 1_u32 < node.expressions.size)
+          last = index + 1_u32 == node.expressions.size
+          visit(expression, discarded: discarded || !last, read: last ? read : nil)
         end
       when FileNode
-        visit(node.node, discarded: discarded)
+        visit(node.node, discarded: discarded, read: read)
       when VisibilityModifier
-        visit(node.exp, discarded: discarded)
+        visit(node.exp, discarded: discarded, read: read)
       when Nop, NilLiteral, Annotation, AnnotationDef, Macro, LibDef, FunDef, Alias
         code.null
       when Generic
@@ -127,12 +129,14 @@ module Crystal::WasmGC
         string(node.value)
       when Var
         slot = binding(node.name, node.type)
+        remember_home(read, slot, @frame.types[slot]) if read
         code.load(slot)
         if cell = @frame.captured_slots[slot]?
           code.gc(2).u(cell).u(0)
         end
         coerce(@frame.types[slot], node.type)
       when InstanceVar
+        remember_field(read, @frame.slot("self"), @frame.owner, node.name) if read
         code.load(@frame.slot("self"))
         field(@frame.owner, node.name)
         coerce(@frame.owner.lookup_instance_var(node.name).type, node.type)
@@ -140,7 +144,7 @@ module Crystal::WasmGC
         if node.discarded? || node.target.is_a?(Path)
           code.null # Literal constants are materialized at each read.
         else
-          assign(node.target, node.value, node.type, discarded)
+          assign(node.target, node.value, node.type, discarded, read)
         end
       when TypeDeclaration
         variable = node.var
@@ -149,7 +153,7 @@ module Crystal::WasmGC
         elsif !variable.is_a?(Var)
           node.raise "wasm32-gc does not support #{variable.class} declarations"
         elsif value = node.value
-          assign(variable, value, node.type, discarded)
+          assign(variable, value, node.type, discarded, read)
         else
           # Its first assignment can occur inside a block with cloned bindings.
           if (declared = variable.type?) && !declared.no_return?
@@ -158,7 +162,7 @@ module Crystal::WasmGC
           code.null
         end
       when Call
-        invoke(node)
+        invoke(node, read)
       when ProcLiteral
         closure(node)
       when Yield
@@ -171,13 +175,13 @@ module Crystal::WasmGC
         if node.truthy? || node.falsey?
           visit(node.cond, discarded: true)
           code.op(0x1a)
-          visit_as(node.truthy? ? node.then : node.else, node.type, discarded: discarded)
+          visit_as(node.truthy? ? node.then : node.else, node.type, discarded: discarded, read: read)
         else
           condition(node.cond)
           enter(4, @plan.storage(node.type))
-          visit_as(node.then, node.type, discarded: discarded)
+          visit_as(node.then, node.type, discarded: discarded, read: read)
           code.op(5)
-          visit_as(node.else, node.type, discarded: discarded)
+          visit_as(node.else, node.type, discarded: discarded, read: read)
           leave
         end
         code.op(0) if node.type.no_return?
@@ -315,8 +319,12 @@ module Crystal::WasmGC
       value = node.exp
       copy_result = false
       if result = target.result
+        if @frame.list_of_cleanups.size > target.cleanup_depth
+          slot = @frame.reserve(@plan.storage(result))
+          read = defer_read(slot, result) if value && value.type.passed_by_value?
+        end
         if value
-          visit(value, discarded: result.nil_type?)
+          visit(value, discarded: result.nil_type?, read: read)
         else
           code.null
         end
@@ -331,10 +339,7 @@ module Crystal::WasmGC
         end
         coerce(source, intermediate)
         coerce(intermediate, result)
-        if @frame.list_of_cleanups.size > target.cleanup_depth
-          slot = @frame.reserve(@plan.storage(result))
-          code.store(slot)
-        end
+        code.store(slot) if slot
       elsif value
         visit(value, discarded: true)
         code.op(0x1a)
@@ -352,7 +357,7 @@ module Crystal::WasmGC
         code.i(cleanup.list_of_exits.size).op(0x0c).u(code.depth(cleanup.branch))
       else
         if slot = pending.slot
-          code.load(slot)
+          load_current(slot, target.result.not_nil!)
         end
         if pending.copy_result && (result = target.result)
           copy_value(result)
@@ -369,8 +374,8 @@ module Crystal::WasmGC
       type.is_a?(PrimitiveType) && !type.nil_type?
     end
 
-    private def visit_as(node : ASTNode, type : Type, *, discarded : Bool = false) : Nil
-      visit(node, discarded: discarded || type.nil_type?)
+    private def visit_as(node : ASTNode, type : Type, *, discarded : Bool = false, read : DeferredRead? = nil) : Nil
+      visit(node, discarded: discarded || type.nil_type?, read: node.type == type ? read : nil)
       transfer(node) if node.type != type && !type.nil_type? && !discarded
       coerce(node.type, type)
     end
@@ -440,6 +445,8 @@ module Crystal::WasmGC
       elsif scalar?(destination)
         code.cast(@plan.index(destination))
         field(destination, "@value")
+      elsif source.is_a?(MixedUnionType) && destination.is_a?(ProcInstanceType)
+        narrow_proc(source, destination)
       elsif !(list_of_procs = proc_types(source).select { |type| adapted_proc_type(type, destination) }).empty?
         adapt_members(source, destination, list_of_procs)
       elsif (storage = @plan.storage(destination)).is_a?(HeapRef) && storage != @plan.storage(source)
@@ -522,9 +529,9 @@ module Crystal::WasmGC
       code.gc(opcode.to_u32).u(index).u(@plan.field_index(type, identifier))
     end
 
-    private def assign(target : ASTNode, expression : ASTNode, result : Type, discarded : Bool) : Nil
+    private def assign(target : ASTNode, expression : ASTNode, result : Type, discarded : Bool, read : DeferredRead?) : Nil
       type = expression.type
-      visit(expression)
+      visit(expression, read: read)
       return if target.is_a?(Underscore)
       move = discarded && !place?(expression)
       case target
@@ -681,14 +688,15 @@ module Crystal::WasmGC
       end
     end
 
-    private def invoke(node : Call) : Nil
+    private def invoke(node : Call, read : DeferredRead?) : Nil
       targets = node.target_defs
       node.raise "wasm32-gc does not support unresolved call #{node.name}" unless targets && !targets.empty?
       receiver_type = node.obj.try(&.type?) || @frame.owner
       receiver = @frame.reserve(@plan.storage(receiver_type))
       @frame.types[receiver] = receiver_type
       if object = node.obj
-        visit(object)
+        receiver_read = defer_read(receiver, receiver_type) unless node.args.empty?
+        visit(object, read: receiver_read)
       elsif current = @frame.bindings["self"]?
         code.load(current)
       elsif receiver_type.is_a?(Program) || receiver_type.metaclass?
@@ -697,28 +705,25 @@ module Crystal::WasmGC
         raise Unsupported.new("a call to #{node.name} without a receiver")
       end
       code.store(receiver)
-      # Methods take a snapshot at each argument. A proc receives the
-      # places until call time, even in a dispatch that also has methods.
-      has_proc = targets.any? { |target| proc_call?(target) }
-      has_method = !has_proc || targets.any? { |target| !proc_call?(target) }
-      places = [] of UInt32 if has_proc && has_method
+      if read && targets.size == 1 && inline_place?(targets.first) && (getter = targets.first.body).is_a?(InstanceVar)
+        remember_field(read, receiver, targets.first.owner, getter.name)
+      end
+      # Direct methods copy at argument evaluation. Dispatch and proc
+      # calls retain the locations until every argument has run.
+      deferred = targets.size > 1 || proc_call?(targets.first)
       arguments = node.args.map do |argument|
-        visit(argument)
+        visit(argument) unless deferred
         index = @frame.reserve(@plan.storage(argument.type))
         @frame.types[index] = argument.type
-        if places && has_struct?(argument.type) && place?(argument)
-          original = @frame.reserve(@plan.storage(argument.type))
-          @frame.types[original] = argument.type
-          code.op(0x22).u(original)
-          places << original
-        elsif places
-          places << index
+        if deferred
+          visit(argument, read: defer_read(index, argument.type))
+        else
+          transfer(argument)
         end
-        transfer(argument) if has_method
         code.store(index)
         index
       end
-      dispatch(node, targets, receiver, arguments, places)
+      dispatch(node, targets, receiver, arguments)
       code.op(0) if targets.size > 1 && node.type.no_return?
     end
 
@@ -755,7 +760,7 @@ module Crystal::WasmGC
       end
     end
 
-    private def dispatch(node : Call, targets : Array(Def), receiver : UInt32, arguments : Array(UInt32), places : Array(UInt32)?) : Nil
+    private def dispatch(node : Call, targets : Array(Def), receiver : UInt32, arguments : Array(UInt32)) : Nil
       # A direct call can convert a value to its sole parameter type.
       if targets.size == 1
         invoke_target(node, targets.first, receiver, arguments)
@@ -782,8 +787,7 @@ module Crystal::WasmGC
           end
           enter(4, @plan.storage(node.type))
         end
-        slots = proc_call?(target) ? (places || arguments) : arguments
-        invoke_target(node, target, receiver, slots)
+        invoke_target(node, target, receiver, arguments, dispatched: true)
         code.op(5) unless last
       end
       (choices.size.to_u32 - 1_u32).times { leave }
@@ -801,22 +805,23 @@ module Crystal::WasmGC
       true
     end
 
-    private def invoke_target(node : Call, target : Def, receiver : UInt32, arguments : Array(UInt32)) : Nil
+    private def invoke_target(node : Call, target : Def, receiver : UInt32, arguments : Array(UInt32), *, dispatched : Bool = false) : Nil
       if target.is_a?(External)
         node.raise "wasm32-gc does not support lib call #{target.name}"
       end
       check_field_initializers(target.type) if target.new?
-      unless static_receiver?(node, target, receiver)
-        code.load(receiver)
-        coerce(@frame.types[receiver], target.owner)
+      if live_read?(receiver) || !static_receiver?(node, target, receiver)
+        load_current(receiver, target.owner, saved_type: @frame.types[receiver], reading_field: target.body.is_a?(InstanceVar))
         receiver = @frame.reserve(@plan.storage(target.owner))
         @frame.types[receiver] = target.owner
         code.store(receiver)
       end
       arguments = arguments.map_with_index do |slot, index|
         type = target.args[index].type
-        next slot if type == @frame.types[slot]
-        code.load(slot)
+        copy = dispatched && !proc_call?(target) && has_struct?(@frame.types[slot]) && place?(node.args[index])
+        next slot if type == @frame.types[slot] && !copy && !live_read?(slot)
+        load_current(slot, @frame.types[slot])
+        copy_value(@frame.types[slot]) if copy
         coerce(@frame.types[slot], type)
         converted = @frame.reserve(@plan.storage(type))
         @frame.types[converted] = type
@@ -999,6 +1004,7 @@ module Crystal::WasmGC
     private def handle(node : ExceptionHandler) : Nil
       result = @frame.reserve(@plan.storage(node.type)) unless node.type.no_return?
       if cleanup_body = node.ensure
+        defer_read(result, node.type) if result
         # The block delivers a fresh reason on every execution, including a
         # new iteration after next. Zero completes, -1 rethrows, positive
         # indices select saved branches. Only this outer try covers rescue/else.
@@ -1032,7 +1038,7 @@ module Crystal::WasmGC
       end
       # An end instruction restores Wasm reachability even when every
       # preceding path transferred control. NoReturn has no dummy eqref.
-      result ? code.load(result) : code.op(0)
+      result ? load_current(result, node.type) : code.op(0)
     end
 
     private def handle_rescues(node : ExceptionHandler, result : UInt32?) : Nil
@@ -1082,7 +1088,7 @@ module Crystal::WasmGC
 
     private def handler_value(expression : ASTNode, type : Type, result : UInt32?) : Nil
       if result
-        visit_as(expression, type)
+        visit_as(expression, type, read: @frame.deferred_reads[result]?)
         code.store(result)
       else
         visit(expression, discarded: true)

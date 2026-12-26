@@ -1073,3 +1073,113 @@ describe "wasm32-gc struct values" do
     run_managed_source(source).should eq("5\n1\n42\nnil\n")
   end
 end
+
+describe "WasmGC deferred struct arguments" do
+  before_each { require_wasm_gc_tools }
+
+  it "uses the current struct in both a method branch and a proc branch" do
+    source = <<-'CRYSTAL'
+      struct Reading
+        def initialize(@level : Int32)
+        end
+        def level : Int32
+          @level
+        end
+        def level=(value : Int32) : Int32
+          @level = value
+        end
+      end
+      class Reporter
+        def call(reading : Reading, later : Int32) : Nil
+          puts "method"
+          puts reading.level
+          reading.level = 40
+          puts later
+        end
+      end
+
+      def check(use_proc : Bool) : Nil
+        reading = Reading.new(1)
+        receiver = if use_proc
+          ->(item : Reading, later : Int32) { puts "proc"; puts item.level; item.level = 30; puts later }
+        else
+          Reporter.new
+        end
+        receiver.call(reading, (reading.level = 9))
+        puts reading.level
+      end
+
+      check(false)
+      check(true)
+      CRYSTAL
+    expected = "method\n9\n9\n9\nproc\n9\n9\n9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "preserves the struct when the next argument replaces the whole value" do
+    source = <<-'CRYSTAL'
+      struct Tag
+        def initialize(@n : Int32)
+        end
+        def n : Int32
+          @n
+        end
+      end
+      def show(x : Tag, y : Int32) : Nil
+        puts x.n
+      end
+      def show(x : Tag, y : String) : Nil
+        puts "s"
+      end
+      x = Tag.new(1)
+      show(x, (x = Tag.new(9); "a" == "a" ? 0 : "s"))
+      CRYSTAL
+    expected = "9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "recovers the receiver after leaving and reentering the same union arm" do
+    source = <<-'CRYSTAL'
+      struct Tag
+        def initialize(@x : Int32)
+        end
+        def read(y : Int32) : Int32
+          @x
+        end
+      end
+      v = "a" == "a" ? Tag.new(1) : 2
+      if v.is_a?(Tag)
+        puts v.read((v = 8; v = Tag.new(9); 0))
+      end
+      CRYSTAL
+    expected = "9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps the original dispatch selection with a same-layout replacement" do
+    source = <<-'CRYSTAL'
+      struct Red
+        def initialize(@n : Int32)
+        end
+        def read(i : Int32) : Int32
+          @n
+        end
+      end
+      struct Blue
+        def initialize(@n : Int32)
+        end
+        def read(i : Int32) : Int32
+          @n
+        end
+      end
+      v = "a" == "a" ? Red.new(1) : Blue.new(2)
+      puts v.read((v = Blue.new(8); 0))
+      CRYSTAL
+    expected = "8\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+end

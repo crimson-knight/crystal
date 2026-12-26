@@ -46,10 +46,6 @@ module Crystal::WasmGC
       end
     end
 
-    # The scalar types whose layout matches a 64-bit native build.
-    private SCALARS = {"Bool", "Char", "Symbol", "Int8", "Int16", "Int32", "Int64",
-                       "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"}
-
     # Checks a normalized compilation unit. Raises `TypeException` at the
     # first unsupported operation.
     def self.check(node : ASTNode) : Nil
@@ -67,13 +63,6 @@ module Crystal::WasmGC
       case node
       when PointerOf
         node.raise "wasm32-gc does not support pointerof"
-      when SizeOf, AlignOf
-        element = node.exp
-        unless element.is_a?(Path) && element.names.size == 1 && SCALARS.includes?(element.names.first)
-          node.raise "wasm32-gc does not support the memory layout of #{element}"
-        end
-      when InstanceSizeOf, InstanceAlignOf, OffsetOf
-        node.raise "wasm32-gc does not support the memory layout of objects"
       when Generic
         constructor = node.name
         if constructor.is_a?(Path) && constructor.single?("Pointer") && node.type_vars.size == 1

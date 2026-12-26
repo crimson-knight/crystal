@@ -368,3 +368,97 @@ describe "wasm32-gc refusals" do
     end
   end
 end
+
+describe "WasmGC resolved queries" do
+  before_each { require_wasm_gc_tools }
+
+  describe ".check_layout" do
+    it "admits an alias to an actual scalar despite the local spelling" do
+      source = <<-'CRYSTAL'
+        module Item
+          alias UInt8 = UInt32
+          def self.show : Nil
+            puts sizeof(UInt8)
+          end
+        end
+        Item.show
+        CRYSTAL
+      expected = "4\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "resolves expanded layout requests at both ends of the scalar widths" do
+        source = <<-'CRYSTAL'
+          macro width(type)
+            sizeof({{type}})
+          end
+          puts width(UInt8)
+          puts width(Float64)
+          puts alignof(UInt32)
+          CRYSTAL
+        expected = "1\n8\n4\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a local alias shadowing a scalar and a class with a scalar name" do
+        {"sizeof", "alignof"}.each do |operation|
+          source = "module Local\n  alias UInt8 = String\n  def self.width\n    #{operation}(UInt8)\n  end\nend\nLocal.width"
+          expect_refusal(4, "the memory layout of String", source)
+        end
+        expect_refusal(4, "the memory layout of Catalog::Int32", "class Catalog\n  class Int32\n  end\n  def self.width; sizeof(Int32); end\nend\nCatalog.width")
+      end
+
+      it "checks macro expansions before a target size or offset becomes a literal" do
+        {"sizeof(String)", "alignof(String)", "instance_sizeof(String)", "instance_alignof(String)", "offsetof(String, @bytes)"}.each do |query|
+          source = "macro inspect_layout\n  #{query}\nend\nputs inspect_layout"
+          expect_refusal(4, "the memory layout of", source)
+        end
+      end
+    end
+  end
+
+  describe ".check_query" do
+    it "recognizes a method supplied by the program and a missing neighbor" do
+      source = <<-'CRYSTAL'
+        class Local
+          def marker : Int32
+            1
+          end
+        end
+        puts Local.new.responds_to?(:marker)
+        puts Local.new.responds_to?(:absent)
+        CRYSTAL
+      expected = "true\nfalse\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "recognizes call on a proc in a mixed receiver" do
+        source = <<-'CRYSTAL'
+          def pick : Proc(Nil) | String
+            -> { 1 }
+          end
+          puts pick.responds_to?(:call)
+          CRYSTAL
+        expected = "true\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an unproven method query before constant folding" do
+        expect_refusal(1, "responds_to?(:upcase)", %q(puts "a".responds_to?(:upcase)))
+        expect_refusal(1, "responds_to?(:wasm_bytes)", %q(puts "a".responds_to?(:wasm_bytes)))
+        source = %q(value = "x" == "x" ? "label" : 1)
+        expect_refusal(2, "responds_to?(:size)", "#{source}\nputs value.responds_to?(:size)")
+      end
+    end
+  end
+end
