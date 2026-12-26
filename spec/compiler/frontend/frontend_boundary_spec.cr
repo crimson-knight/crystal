@@ -835,8 +835,13 @@ describe Crystal::FrontendIncrementalSession do
   end
 
   it "resolves manifest commands ahead of legacy target profile output" do
-    with_tempfile("profile-app") do |dir|
+    with_tempfile("profile-app") do |root|
+      dir = File.join(root, "project")
       Dir.mkdir_p(dir)
+      # The spec temp directory can itself be inside another shard.
+      # Supply the parent explicitly so its version is under test control.
+      parent = File.join(root, "shard.yml")
+      File.write(parent, "name: outer_fixture\n")
       entry = File.join(dir, "main.cr")
       profile = File.join(dir, "target.json")
       manifest = File.join(dir, "shard.yml")
@@ -853,7 +858,15 @@ describe Crystal::FrontendIncrementalSession do
       session.check(request).refused?.should be_true
       session.check(request).list_of_diagnostics.first.message.should contain("live version")
       File.delete(manifest)
-      session.check(request).list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+      missing = session.check(request)
+      missing.exit_code.should eq(1_u8)
+      missing.list_of_diagnostics.last.message.should contain("cannot resolve shards version from shard.yml in #{dir}")
+      session.@kept_state.should be_nil
+      File.write(parent, "name: outer_fixture\nversion: 1.0.0\n")
+      recovered = session.check(request)
+      recovered.exit_code.should eq(0_u8)
+      recovered.mode.should eq("cold_full")
+      session.check(request).mode.should eq("unchanged")
     end
   end
 end
