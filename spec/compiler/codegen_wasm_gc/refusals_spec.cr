@@ -555,6 +555,37 @@ describe "WasmGC resolved queries" do
     end
   end
 
+  describe "#interpret" do
+    it "expands a query answered by the program" do
+      source = <<-'CRYSTAL'
+        class Entry
+          def ready? : Bool
+            true
+          end
+        end
+        puts {{Entry.has_method?(:ready?)}}
+        CRYSTAL
+      run_managed_source(source).should eq("true\n")
+      run_managed_source(source, release: true).should eq("true\n")
+    end
+
+    context "at the boundary" do
+      it "keeps a missing application method false" do
+        source = "class Entry\nend\nputs {{Entry.has_method?(:missing_entry)}}"
+        run_managed_source(source).should eq("false\n")
+        run_managed_source(source, release: true).should eq("false\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "reports the argument naming a missing native method in release too" do
+        source = "class Entry\nend\nputs {{Entry.has_method?(:inspect)}}"
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:3:/) { compile_refusal(source, release: true) }
+        (error.message || "").should contain("wasm32-gc does not support has_method?(:inspect) on Entry")
+      end
+    end
+  end
+
   describe "#transform" do
     it "evaluates a receiver once when a known method folds to true" do
       source = <<-'CRYSTAL'

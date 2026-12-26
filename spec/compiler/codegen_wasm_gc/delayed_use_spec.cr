@@ -139,6 +139,28 @@ describe "WasmGC delayed transfers" do
     end
 
     context "just past the boundary" do
+      it "refuses a pending local returned through a call with a block before the next argument writes it" do
+        source = <<-'CRYSTAL'
+          def relay(&)
+            yield
+          end
+          def show(value : Int32, order : Int32) : Nil
+            puts value
+          end
+          def show(value : String, order : Int32) : Nil
+            puts value
+          end
+          def test(flag : Bool) : Nil
+            value = flag ? 3 : "word"
+            show(relay { value }, (value = 9; 1))
+          end
+          test(true)
+          CRYSTAL
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:12:/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support a delayed read")
+        delayed_error(source).should contain("across a possible replacement")
+      end
+
       it "refuses a changed local delivered by an inner handler, loop or block call" do
         {
           "(begin; value; rescue; value; end)",
@@ -345,6 +367,25 @@ describe "WasmGC delayed transfers" do
     end
 
     context "just past the boundary" do
+      it "rejects a byte reinterpretation across different scalar widths" do
+        source = <<-'CRYSTAL'
+          def report(value : Int32, order : Int32) : Nil
+            puts value
+          end
+          def report(value : Int64, order : Int32) : Nil
+            puts value
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? 1 : 2_i64
+            report(value, (value = 8_i64; 0))
+          end
+          check(true)
+          CRYSTAL
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:9:/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support a delayed read")
+        delayed_error(source).should contain("(Int32 | Int64)")
+      end
+
       it "refuses dissimilar fields and a write that would target a rebuilt copy" do
         delayed_error(<<-'CRYSTAL').should contain("across a possible replacement")
           struct Small
