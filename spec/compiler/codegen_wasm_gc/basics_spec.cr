@@ -3,6 +3,42 @@ require "./spec_helper"
 describe "WasmGC language basics" do
   before_each { require_wasm_gc_tools }
 
+  it "keeps a boxed false behind a module inside a union false in every condition" do
+    source = <<-'CRYSTAL'
+      module Tag
+      end
+      struct Bool
+        include Tag
+      end
+      struct Int32
+        include Tag
+      end
+      class Holder
+        def initialize(@value : Tag | String | Nil)
+        end
+        def value : Tag | String | Nil
+          @value
+        end
+        def report : Nil
+          puts value ? "true" : "false"
+          puts !value
+          while value
+            puts "body"
+            break
+          end
+        end
+      end
+      Holder.new(false).report
+      Holder.new(true).report
+      Holder.new("ok").report
+      Holder.new(0).report
+      Holder.new(nil).report
+      CRYSTAL
+    expected = "false\ntrue\ntrue\nfalse\nbody\ntrue\nfalse\nbody\ntrue\nfalse\nbody\nfalse\ntrue\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
   it "reads literal constants, initializes a declared local and evaluates discarded assignments" do
     source = <<-'CRYSTAL'
       LABEL = "body"

@@ -184,7 +184,7 @@ class Crystal::WasmGC::Lowering
   # The method still writes to its receiver. All procs created during this
   # invocation share the struct as it was on entry, including nested fields.
   private def prepare_method(target : Def, *, inline : Bool = false) : Nil
-    if target.self_closured? && @plan.copy_value?(target.owner)
+    if target.self_closured? && has_struct?(target.owner)
       receiver = @frame.slot("self")
       snapshot = @frame.reserve(@plan.storage(target.owner))
       code.load(receiver)

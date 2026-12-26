@@ -72,6 +72,40 @@ end
 describe "wasm32-gc struct values" do
   before_each { require_wasm_gc_tools }
 
+  it "captures a copy of an abstract struct at method entry and still writes the receiver" do
+    source = <<-'CRYSTAL'
+      abstract struct Counter
+        def initialize(@count : Int32)
+        end
+        def reader : Proc(Int32)
+          @count = 3
+          read = -> { @count }
+          @count = 5
+          read
+        end
+        def value : Int32
+          @count
+        end
+      end
+      struct A < Counter
+      end
+      struct B < Counter
+      end
+      def show(flag : Bool) : Nil
+        current : Counter = flag ? A.new(1) : B.new(2)
+        previous = current
+        puts current.reader.call
+        puts current.value
+        puts previous.value
+      end
+      show(true)
+      show(false)
+      CRYSTAL
+    expected = "1\n5\n1\n2\n5\n2\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
   it "copies each concrete layout on assignment through an abstract struct" do
     source = <<-CRYSTAL
       #{abstract_shapes}

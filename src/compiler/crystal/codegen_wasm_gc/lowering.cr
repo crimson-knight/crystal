@@ -191,7 +191,7 @@ module Crystal::WasmGC
           code.op(0x1a).i(filtered ? 1 : 0)
         elsif filtered.nil_type?
           code.op(0xd1)
-        elsif filtered.is_a?(UnionType)
+        elsif filtered.is_a?(UnionType | GenericClassType)
           slot = @frame.reserve
           code.store(slot)
           test_type(slot, source, filtered)
@@ -253,9 +253,12 @@ module Crystal::WasmGC
     end
 
     private def test_type(slot : UInt32, source : Type, type : Type, *, for_overload : Bool = false) : Nil
-      if type.is_a?(UnionType)
+      if type.is_a?(UnionType | GenericClassType)
+        alternatives = type.is_a?(UnionType) ? type.union_types : @plan.runtime_members(type)
         code.i(0)
-        type.union_types.each do |member|
+        alternatives.each do |member|
+          # An uninstantiated generic with no concrete children cannot match.
+          next if member == type
           test_type(slot, source, member, for_overload: for_overload)
           code.op(0x72)
         end
@@ -485,8 +488,7 @@ module Crystal::WasmGC
     end
 
     private def proc_types(type : Type) : Array(ProcInstanceType)
-      members = type.is_a?(UnionType) ? type.union_types : [type]
-      members.select(ProcInstanceType)
+      @plan.runtime_members(type).select(ProcInstanceType)
     end
 
     # Returns the proc type that *source* must be wrapped as to fit into
@@ -494,7 +496,13 @@ module Crystal::WasmGC
     private def adapted_proc_type(source : ProcInstanceType, destination : Type) : ProcInstanceType?
       expected = proc_types(destination)
       return if expected.includes?(source)
-      expected.find { |type| source.implements?(type) }
+      match = nil
+      expected.each do |type|
+        next unless source.implements?(type)
+        raise Unsupported.new("ambiguous proc conversion from #{source} to #{destination}") if match && match != type
+        match = type
+      end
+      match
     end
 
     # The frontend lets a number fit a wider parameter type and has already
@@ -571,10 +579,8 @@ module Crystal::WasmGC
 
     private def struct_members(type : Type) : Array(Type)?
       type = type.remove_alias.remove_typedef
-      return unless type.is_a?(UnionType) || (type.is_a?(VirtualType) && type.struct?) || type.module?
-      resolved = type.module? ? type.remove_indirection : type
-      members = resolved.is_a?(MultiType) ? resolved.concrete_types : [resolved]
-      members.select! { |member| @plan.copy_value?(member) }
+      return unless type.is_a?(UnionType | GenericClassType) || (type.is_a?(VirtualType) && type.struct?) || type.module?
+      @plan.runtime_members(type).select { |member| @plan.copy_value?(member) }
     end
 
     private def has_struct?(type : Type) : Bool
@@ -673,11 +679,10 @@ module Crystal::WasmGC
       visit(node)
       type = node.type
       return if type == @program.bool
-      members = type.remove_indirection
       if scalar?(type) || type.metaclass?
         @plan.storage(type)
         code.op(0x1a).i(1)
-      elsif members == @program.bool || (members.is_a?(UnionType) && members.union_types.includes?(@program.bool))
+      elsif @plan.runtime_members(type).includes?(@program.bool)
         value = @frame.reserve
         code.store(value).load(value).test(@plan.index(@program.bool))
         enter(4, I32)
@@ -760,10 +765,7 @@ module Crystal::WasmGC
           next if scalar?(actual) || actual.is_a?(ProcInstanceType)
           # Proc(Int32) implements Proc(Nil), but the two overloads have
           # distinct type IDs. A wrapper would hide the original signature.
-          needs_wrapper = actual.is_a?(UnionType) && actual.union_types.any? do |member|
-            member.is_a?(ProcInstanceType) && adapted_proc_type(member, expected)
-          end
-          next if !needs_wrapper && actual.implements?(expected) && convertible?(actual, expected)
+          next if @plan.matches_overload?(actual, expected)
           test_type(slot, actual, expected, for_overload: true)
           code.op(0x71) if tested
           tested = true

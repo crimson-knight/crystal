@@ -1,6 +1,5 @@
 # crystal: strict
 
-# :nodoc:
 # Plans WebAssembly GC storage for Crystal types.
 module Crystal::WasmGC
   # :nodoc:
@@ -9,14 +8,16 @@ module Crystal::WasmGC
   class Unsupported < Exception
   end
 
-  # :nodoc:
   # Assigns heap layouts in a single recursion group. Uses engine type tests
   # so the first payload field has index zero.
+  # A module or an unspecialized generic can contain unrelated layouts.
+  # Such a value retains the runtime type of the concrete instance.
   class TypePlanner
     private I32   = 0x7f_u8
     private EQREF = 0x6d_u8
 
     @type_indices = {} of Type => UInt32
+    @runtime_members = {} of Type => Array(Type)
     # Returns the zero-based heap type index of `Object`.
     getter root_index : UInt32
 
@@ -24,6 +25,34 @@ module Crystal::WasmGC
     def initialize(@program : Program, @builder : ModuleBuilder)
       @root_index = @builder.add_struct(nil, [] of Storage)
       @type_indices[@program.object] = @root_index
+    end
+
+    # Returns the concrete alternatives of a cleaned semantic type. The
+    # frontend expands virtuals and modules inside unions. Cache the result
+    # for the lifetime of this lowering and treat the returned array as shared.
+    def runtime_members(type : Type) : Array(Type)
+      concrete = type.remove_alias.remove_typedef
+      @runtime_members[concrete] ||= begin
+        expanded = concrete.remove_indirection
+        expanded.is_a?(MultiType) ? expanded.concrete_types : [expanded] of Type
+      end
+    end
+
+    # Returns whether every runtime alternative fits the proposed overload
+    # directly. A proc adapter changes the signature, hence the type ID.
+    def matches_overload?(actual : Type, expected : Type) : Bool
+      return false unless actual.implements?(expected)
+      runtime_members(actual).all? do |member|
+        if member.is_a?(ProcInstanceType)
+          runtime_members(expected).includes?(member)
+        else
+          member.implements?(expected)
+        end
+      end
+    end
+
+    private def shared_reference?(type : Type) : Bool
+      type.module? || type.is_a?(GenericClassType)
     end
 
     # Returns the stack representation or, when *packed*, the field or array
@@ -41,11 +70,12 @@ module Crystal::WasmGC
       when BoolType, CharType, SymbolType
         I32
       when NilableType
-        HeapRef.new(index(concrete.not_nil_type))
+        member = concrete.not_nil_type.remove_alias.remove_typedef
+        shared_reference?(member) ? EQREF : HeapRef.new(index(member))
       when UnionType, NilType, Program, NoReturnType
         EQREF
       else
-        return EQREF if concrete.metaclass? || concrete.is_a?(ModuleType) && !concrete.is_a?(ClassType)
+        return EQREF if concrete.metaclass? || shared_reference?(concrete)
         HeapRef.new(index(concrete))
       end
     end
@@ -59,6 +89,9 @@ module Crystal::WasmGC
         return cached
       end
       check(concrete)
+      if shared_reference?(concrete) || concrete.is_a?(UnionType) || concrete.metaclass?
+        raise Unsupported.new("one heap layout for #{type}")
+      end
       if element = buffer_element(concrete)
         slot = element == @program.uint8 ? 0_u32 : @builder.add_array(storage(element, packed: true))
       else

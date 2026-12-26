@@ -380,6 +380,160 @@ end
 describe "WasmGC representation boundaries" do
   before_each { require_wasm_gc_tools }
 
+  describe "#runtime_members" do
+    it "keeps concrete implementations of a generic module in fields, arrays and hashes" do
+      source = <<-'CRYSTAL'
+        module Measurement(T)
+        end
+        class Left
+          include Measurement(Int32)
+          def value : Int32
+            7
+          end
+        end
+        class Right
+          include Measurement(Int32)
+          def value : Int32
+            8
+          end
+        end
+        class Holder
+          def initialize(@reading : Measurement(Int32))
+          end
+          def reading : Measurement(Int32)
+            @reading
+          end
+        end
+        def pick(flag : Bool) : Measurement(Int32)
+          flag ? Left.new : Right.new
+        end
+        puts pick(true).value
+        puts pick(false).value
+        puts Holder.new(Left.new).reading.value
+        list_of_readings = [Left.new, Right.new] of Measurement(Int32)
+        puts list_of_readings[0].value
+        puts list_of_readings[1].value
+        table = {} of String => Measurement(Int32)
+        table["yes"] = Left.new
+        puts table["yes"].value
+        CRYSTAL
+      expected = "7\n8\n7\n7\n8\n7\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "preserves the sole implementation of a generic module and the absent case" do
+        source = <<-'CRYSTAL'
+          module Show(T)
+          end
+          class A
+            include Show(Int32)
+          end
+          class Holder
+            def initialize(@value : Show(Int32)?)
+            end
+            def check : Nil
+              puts @value ? "yes" : "no"
+            end
+          end
+          Holder.new(A.new).check
+          Holder.new(nil).check
+          CRYSTAL
+        expected = "yes\nno\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
+      it "retains the specialization behind a generic class result" do
+        source = <<-'CRYSTAL'
+          class Container(T)
+            def initialize(@value : T)
+            end
+            def value : T
+              @value
+            end
+          end
+          def create(flag : Bool) : Container
+            flag ? Container(Int32).new(1) : Container(String).new("word")
+          end
+          puts create(true).value
+          puts create(false).value
+          CRYSTAL
+        expected = "1\nword\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an ambiguous adaptation of a nonreturning callback before publication" do
+        expect_refusal(4, "ambiguous proc conversion", <<-'CRYSTAL')
+          def stop : NoReturn
+            raise "boom"
+          end
+          action : Proc(Int32) | Proc(String) = -> { stop }
+          puts action.is_a?(Proc(Int32))
+          puts action.is_a?(Proc(String))
+          CRYSTAL
+      end
+    end
+  end
+
+  describe "#matches_overload?" do
+    it "tests the stored signature through a callback type alias" do
+      source = <<-'CRYSTAL'
+        alias Operation = Proc(Int32) | Proc(Nil)
+        def pick(job : Proc(Nil)) : Nil
+          puts "nil"
+        end
+        def pick(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+        def choose(flag : Bool) : Operation
+          flag ? ->{ 42 } : ->{ nil }
+        end
+        pick(choose(true))
+        pick(choose(false))
+        CRYSTAL
+      expected = "42\nnil\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "selects the only exact alternative when two other results can be discarded" do
+        source = <<-'CRYSTAL'
+          def choose(job : Proc(Nil)) : Nil
+            puts "void"
+          end
+          def choose(job : Proc(Int32)) : Nil
+            puts "int"
+          end
+          def choose(job : Proc(String)) : Nil
+            puts "str"
+          end
+          def check(flag : Bool) : Nil
+            active = flag ? -> { 1 } : -> { "ok" }
+            choose(active)
+          end
+          check(true)
+          check(false)
+          CRYSTAL
+        expected = "int\nstr\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "preserves the refusal for a proc identity test outside dispatch" do
+        source = "callback = \"a\" == \"b\" ? -> { nil } : -> { 42 }\nputs callback.is_a?(Proc(Nil))"
+        expect_refusal(2, "runtime type tests for Proc(Nil)", source)
+      end
+    end
+  end
+
   describe "#storage" do
     it "leaves primitive parameters unboxed and boxes just a mixed return" do
       source = <<-'CRYSTAL'

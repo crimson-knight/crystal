@@ -3,6 +3,55 @@ require "./spec_helper"
 describe "wasm32-gc early exits and exception handlers" do
   before_each { require_wasm_gc_tools }
 
+  it "catches either concrete instance of a generic exception and leaves an unrelated one to the fallback" do
+    source = <<-'CRYSTAL'
+      class MyError(T) < Exception
+      end
+      def choose(number : Int32) : Nil
+        if number == 0
+          raise MyError(Int32).new("int")
+        elsif number == 1
+          raise MyError(String).new("str")
+        else
+          raise IndexError.new("other")
+        end
+      rescue error : MyError
+        puts error.message
+      rescue
+        puts "fallback"
+      end
+      choose(0)
+      choose(1)
+      choose(2)
+      CRYSTAL
+    expected = "int\nstr\nfallback\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "prefers a concrete rescue arm over the following generic one" do
+    source = <<-'CRYSTAL'
+      class MyError(T) < Exception
+      end
+      def run(count : Int32) : Nil
+        if count == 0
+          raise MyError(Int32).new("int")
+        else
+          raise MyError(String).new("str")
+        end
+      rescue error : MyError(Int32)
+        puts error.message
+      rescue error : MyError
+        puts error.message
+      end
+      run(0)
+      run(1)
+      CRYSTAL
+    expected = "int\nstr\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
   it "runs ensure once per iteration including break" do
     source = <<-'CRYSTAL'
       position = 0
