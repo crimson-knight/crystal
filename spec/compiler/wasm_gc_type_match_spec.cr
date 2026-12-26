@@ -64,16 +64,22 @@ describe Crystal::WasmGC::TypePlanner do
           end
           class Entry(T)
           end
+          lib ExternalMethods
+            fun ping : Int32
+          end
           CRYSTAL
         builder = Crystal::WasmGC::ModuleBuilder.new
         plan = Crystal::WasmGC::TypePlanner.new(program, builder)
         root = plan.index(program.object)
         before = builder.encode
+        plan.storage(program.types["ExternalMethods"]).should eq(0x6d_u8)
+        builder.encode.should eq(before)
         list_of_types = [
           program.union_of(program.int32, program.string),
           program.types["Marker"],
           program.generic_module("Source", program.int32),
           program.types["Entry"],
+          program.types["ExternalMethods"],
           program.int32.metaclass,
         ] of Crystal::Type
         list_of_types.each do |type|

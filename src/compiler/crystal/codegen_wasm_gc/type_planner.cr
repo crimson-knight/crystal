@@ -95,7 +95,9 @@ module Crystal::WasmGC
     end
 
     private def shared_reference?(type : Type) : Bool
-      type.module? || type.devirtualize.is_a?(GenericClassType)
+      # A lib is its own namespace, with neither fields nor a metaclass
+      # value. Leave the source-level refusal to the expression visitor.
+      type.module? || type.is_a?(LibType) || type.devirtualize.is_a?(GenericClassType)
     end
 
     # Returns the stack representation or, when *packed*, the field or array
