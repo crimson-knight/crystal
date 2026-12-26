@@ -216,7 +216,10 @@ File.write("output.txt", "Hello WASM!")
 Dir.entries(".").each { |e| puts e }
 ```
 
-**Not available**: `File.chmod`, `File.chown`, `File.delete`, `File.realpath`,
+`File.rename` and `File.delete` work under preopened directories with wasmtime
+and the [browser frontend host](samples/wasm/frontend/crystal_wasi.mjs).
+
+**Not available**: `File.chmod`, `File.chown`, `File.realpath`,
 file locking, blocking mode changes.
 
 ## What's Not Available
