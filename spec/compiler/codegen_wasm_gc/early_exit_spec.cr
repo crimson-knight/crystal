@@ -117,14 +117,16 @@ describe "wasm32-gc early exits and exception handlers" do
           raise MyError(String).new("str")
         end
       rescue error : MyError(Int32)
+        puts "concrete"
         puts error.message
       rescue error : MyError
+        puts "generic"
         puts error.message
       end
       run(0)
       run(1)
       CRYSTAL
-    expected = "int\nstr\n"
+    expected = "concrete\nint\ngeneric\nstr\n"
     run_managed_source(source).should eq(expected)
     run_managed_source(source, release: true).should eq(expected)
   end
