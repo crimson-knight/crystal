@@ -1,5 +1,6 @@
 require "../spec_helper"
-require "../../../src/compiler/crystal/frontend/checked_source_record"
+require "../../support/env"
+require "../../../src/compiler/crystal/frontend/frontend_incremental_session"
 
 private def build_checked_frontend_record : Tuple(Crystal::Program, Crystal::FrontendIncrementalSession::CheckedSourceRecord)
   program = Crystal::Program.new
@@ -443,6 +444,470 @@ describe Crystal::FrontendIncrementalSession::CheckedSourceRecord do
       program.begin_frontend_observation
       record.add_file_read("both.cr", value)
       record.complete_for?(program).should eq(value == "1")
+    end
+  end
+end
+
+describe Crystal::FrontendCheckResponse do
+  describe "#exit_code" do
+    it "reports success for a default response" do
+      response = Crystal::FrontendCheckResponse.from_json("{}")
+      response.exit_code.should be_a(UInt8)
+      response.exit_code.should eq(0_u8)
+    end
+
+    context "at the boundary of a recoverable refusal" do
+      it "distinguishes refusal from a failed type check" do
+        Crystal::FrontendCheckResponse.new(status: "refused").exit_code.should eq(2)
+        Crystal::FrontendCheckResponse.new(status: "error").exit_code.should eq(1)
+      end
+    end
+
+    context "just past the boundary of recognized statuses" do
+      it "fails closed on an unfamiliar or empty status" do
+        {"other", ""}.each do |status|
+          response = Crystal::FrontendCheckResponse.new(status: status)
+          response.ok?.should be_false
+          response.exit_code.should eq(1)
+        end
+      end
+    end
+  end
+end
+
+# Exercise the parser, require visitor and macro interpreter through the same
+# program configuration as the reactor, including the frontend depth guard.
+private def check_frontend_snippet(entry : String, source : String) : Crystal::FrontendCheckResponse
+  File.write(entry, source)
+  request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+  Crystal::FrontendIncrementalSession.new.check(request)
+end
+
+private def check_expansion(operators : UInt8) : Crystal::FrontendCheckResponse
+  with_tempfile("expanded.cr") do |entry|
+    check_frontend_snippet(entry, <<-CRYSTAL)
+      macro emit_chain
+        {% for i in 0...#{operators} %}true && {% end %}true
+      end
+      emit_chain
+      CRYSTAL
+  end
+end
+
+describe Crystal::Program do
+  describe "#parse_macro_source" do
+    it "checks a generated expression" do
+      check_expansion(2_u8).ok?.should be_true
+    end
+
+    context "at the boundary of a generated AST" do
+      it "accepts exactly 128 nested nodes" do
+        check_expansion(127_u8).ok?.should be_true
+      end
+    end
+
+    context "just past the boundary of a generated AST" do
+      it "rejects the 129th node at the macro call site" do
+        result = check_expansion(128_u8)
+        result.ok?.should be_false
+        result.list_of_diagnostics.last.file.should eq(result.entry_filename)
+        result.list_of_diagnostics.last.message.should contain("syntax nesting too deep (exceeds 128)")
+      end
+    end
+  end
+end
+
+describe Crystal::SemanticVisitor do
+  describe "#visit" do
+    it "resolves a relative require from the entry file" do
+      with_tempfile("main.cr", "dep.cr") do |entry, dependency|
+        File.write(dependency, "VALUE = 42\n")
+        check_frontend_snippet(entry, "require \"./dep\"\nVALUE\n").ok?.should be_true
+      end
+    end
+
+    context "at the boundary of a required AST" do
+      it "accepts 128 levels" do
+        with_tempfile("main.cr", "dep.cr") do |entry, dependency|
+          File.write(dependency, "true && " * 127 + "true\n")
+          check_frontend_snippet(entry, "require \"./dep\"\n").ok?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary of a required AST" do
+      it "distinguishes missing source from an excessive depth in that source" do
+        with_tempfile("main.cr", "dep.cr") do |entry, dependency|
+          source = "require \"./dep\"\n"
+          missing = check_frontend_snippet(entry, source)
+          missing.ok?.should be_false
+          missing.list_of_diagnostics.last.message.should contain("can't find file './dep'")
+          File.write(dependency, "true && " * 128 + "true\n")
+          too_deep = check_frontend_snippet(entry, source)
+          too_deep.ok?.should be_false
+          too_deep.list_of_diagnostics.last.message.should contain("syntax nesting too deep (exceeds 128)")
+        end
+      end
+    end
+  end
+end
+
+private def check_shard_version(manifest : String) : Crystal::FrontendCheckResponse
+  with_tempfile("shard with spaces") do |dir|
+    Dir.mkdir_p(dir)
+    File.write(File.join(dir, "shard.yml"), manifest)
+    check_frontend_snippet(File.join(dir, "version.cr"), <<-'CRYSTAL')
+      {% begin %}
+        VERSION = {{ `shards version "#{__DIR__}"`.strip.stringify }}
+      {% end %}
+      {% raise "unexpected version #{VERSION.id}" unless VERSION == "2.1.0" %}
+      CRYSTAL
+  end
+end
+
+describe Crystal::MacroInterpreter do
+  describe "#interpret_run" do
+    it "checks content at the same timestamp for the helper and a transitive source" do
+      with_tempfile("invoke.cr", "tool.cr", "tool_input.cr") do |entry, helper, dependency|
+        File.write(entry, %({{ run("./tool") }}\n))
+        File.write(helper, "require \"./tool_input\"\nputs VALUE\n")
+        File.write(dependency, "VALUE = 41\n")
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(request).ok?.should be_true
+        session.check(request).mode.should eq("unchanged")
+        { {dependency, "VALUE = 42\n"}, {helper, "require \"./tool_input\"\nputs false\n"} }.each do |(path, replacement)|
+          stamp = File.info(path).modification_time
+          replacement.bytesize.should eq(File.read(path).bytesize)
+          File.write(path, replacement)
+          File.utime(stamp, stamp, path)
+          changed = session.check(request)
+          changed.refused?.should be_true
+          changed.refusal_reason.should contain("macro program #{helper} output changed")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+
+    it "records the original relative helper lookup alongside its resolved path" do
+      with_tempfile("caller.cr", "helper.cr") do |entry, helper|
+        File.write(helper, "puts 42\n")
+        File.write(entry, %({{ run("./helper") }}\n))
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        result = session.check(request)
+        result.ok?.should(be_true, result.list_of_diagnostics.to_s)
+        kept = session.@kept_state || fail "expected a typed program"
+        lookup = kept.source_record.list_of_requires.find { |item| item.filename == "./helper" }
+        fail "missing helper lookup" unless lookup
+        lookup.relative_to.should eq(entry)
+        lookup.list_of_found_files.should eq([helper])
+        session.check(request).mode.should eq("unchanged")
+        File.delete(helper)
+        refused = session.check(request)
+        refused.refused?.should be_true
+        refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+      end
+    end
+
+    context "at the boundary of directory fallback" do
+      it "invalidates a nested helper when its preferred sibling appears" do
+        with_tempfile("caller.cr", "helper", "helper.cr") do |entry, dir, preferred|
+          Dir.mkdir_p(dir)
+          File.write(File.join(dir, "helper.cr"), "puts 1\n")
+          File.write(entry, %({{ run("./helper") }}\n))
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          File.write(preferred, "puts 2\n")
+          refused = session.check(request)
+          refused.refused?.should be_true
+          refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+        end
+      end
+    end
+
+    context "just past the boundary of a resolvable helper" do
+      it "reports the missing helper at its call site" do
+        with_tempfile("caller.cr") do |entry|
+          response = check_frontend_snippet(entry, %({{ run("./absent") }}\n))
+          response.ok?.should be_false
+          response.list_of_diagnostics.last.file.should eq(entry)
+          response.list_of_diagnostics.last.message.should contain("error executing macro 'run'")
+          response.list_of_diagnostics.last.message.should contain("./absent")
+        end
+      end
+    end
+  end
+
+  describe "#interpret_system" do
+    it "reads a quoted path through the in-process shards helper" do
+      check_shard_version("version: 2.1.0 # release\n").ok?.should be_true
+    end
+
+    context "at the boundary of the top-level manifest" do
+      it "uses the top-level version after an indented dependency version" do
+        check_shard_version("dependencies:\n  dep:\n    version: 1.0.0\nversion: '2.1.0'\n").ok?.should be_true
+      end
+    end
+
+    context "just past the boundary of the requested version" do
+      it "passes the changed value to the macro and reports its rejection" do
+        result = check_shard_version("version: \"2.1.1\"\n")
+        result.ok?.should be_false
+        result.list_of_diagnostics.first.message.should contain("unexpected version 2.1.1")
+      end
+    end
+  end
+end
+
+describe Crystal::MacroInterpreter do
+  describe "#interpret_env" do
+    it "expands a configured value and reuses it on the next check" do
+      with_tempfile("boundary-env-value.cr") do |entry|
+        with_env("CRYSTAL_FRONTEND_BOUNDARY_ENV": "ready") do
+          File.write(entry, <<-'CRYSTAL')
+            {% raise "expected ready" unless env("CRYSTAL_FRONTEND_BOUNDARY_ENV") == "ready" %}
+            CRYSTAL
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          session = Crystal::FrontendIncrementalSession.new
+          session.check(request).ok?.should be_true
+
+          reused = session.check(request)
+          reused.ok?.should be_true
+          reused.mode.should eq("unchanged")
+        end
+      end
+    end
+
+    context "at the boundary" do
+      it "expands an empty value as a string and an unset value as nil" do
+        with_tempfile("boundary-env-empty.cr") do |entry|
+          with_env("CRYSTAL_FRONTEND_BOUNDARY_EMPTY": "", "CRYSTAL_FRONTEND_BOUNDARY_UNSET": nil) do
+            response = check_frontend_snippet(entry, <<-'CRYSTAL')
+              {% raise "expected an empty string" unless env("CRYSTAL_FRONTEND_BOUNDARY_EMPTY") == "" %}
+              {% raise "expected nil" unless env("CRYSTAL_FRONTEND_BOUNDARY_UNSET") == nil %}
+              CRYSTAL
+            response.ok?.should be_true
+          end
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses reuse when an observed unset variable becomes an empty string" do
+        with_tempfile("boundary-env-changed.cr") do |entry|
+          with_env("CRYSTAL_FRONTEND_BOUNDARY_ENV": nil) do
+            File.write(entry, <<-'CRYSTAL')
+              {% raise "expected an unset variable" unless env("CRYSTAL_FRONTEND_BOUNDARY_ENV") == nil %}
+              CRYSTAL
+            request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+            session = Crystal::FrontendIncrementalSession.new
+            session.check(request).ok?.should be_true
+            session.check(request).mode.should eq("unchanged")
+
+            ENV["CRYSTAL_FRONTEND_BOUNDARY_ENV"] = ""
+            changed = session.check(request)
+            changed.refused?.should be_true
+            changed.refusal_reason.should eq("environment variable CRYSTAL_FRONTEND_BOUNDARY_ENV changed")
+
+            cold = session.check(request)
+            cold.ok?.should be_false
+            cold.list_of_diagnostics.last.message.should contain("expected an unset variable")
+          end
+        end
+      end
+    end
+  end
+
+  describe "#interpret_read_file" do
+    it "expands exact file contents and reuses the observation on the next check" do
+      with_tempfile("boundary-read-value.cr", "boundary-read-value.txt") do |entry, input|
+        content = "first\nsecond\n"
+        File.write(input, content)
+        File.write(entry, %({% raise "unexpected file contents" unless read_file(#{input.to_json}) == #{content.to_json} %}\n))
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(request).ok?.should be_true
+
+        reused = session.check(request)
+        reused.ok?.should be_true
+        reused.mode.should eq("unchanged")
+      end
+    end
+
+    context "at the boundary" do
+      it "reads empty files as strings and missing optional files as nil" do
+        with_tempfile("boundary-read-empty.cr", "boundary-read-empty.txt", "boundary-read-optional.txt") do |entry, empty, missing|
+          File.write(empty, "")
+          response = check_frontend_snippet(entry, <<-CRYSTAL)
+            {% raise "expected an empty string" unless read_file(#{empty.to_json}) == "" %}
+            {% raise "expected nil" unless read_file?(#{missing.to_json}) == nil %}
+            CRYSTAL
+          response.ok?.should be_true
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "reports a failed required read at the macro call site" do
+        with_tempfile("boundary-read-required.cr", "boundary-read-missing.txt") do |entry, missing|
+          response = check_frontend_snippet(entry, %({{ read_file(#{missing.to_json}) }}\n))
+
+          response.ok?.should be_false
+          response.list_of_diagnostics.last.file.should eq(entry)
+          response.list_of_diagnostics.last.message.should contain("Error opening file with mode 'r'")
+          response.list_of_diagnostics.last.message.should contain(File.basename(missing))
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendMemoryLimit do
+  describe ".reset" do
+    context "just past the boundary of a valid request" do
+      it "restores the callback on an invalid entry after installing a limit" do
+        original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+        response = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(memory_limit_bytes: 4_294_967_295_i64))
+        response.ok?.should be_false
+        response.list_of_diagnostics.first.message.should eq("entry_filename is required")
+        Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "discards a conflicting cold read and rechecks the modified file" do
+    with_tempfile("dual-role.cr", "dual-input.cr") do |entry, input|
+      File.write(input, "1\n")
+      File.write(entry, <<-'CRYSTAL'.sub("INPUT_FILE", input).sub("INPUT_FILE", input))
+        require "./dual-input"
+        {{ `printf ')\\n' > 'INPUT_FILE'` }}
+        {{ read_file("INPUT_FILE").size }}
+        CRYSTAL
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      session = Crystal::FrontendIncrementalSession.new
+      session.check(request).ok?.should be_true
+      session.@kept_state.should be_nil
+      retry_result = session.check(request)
+      retry_result.mode.should eq("cold_full")
+      retry_result.ok?.should be_false
+      retry_result.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+    end
+  end
+
+  it "resolves manifest commands ahead of legacy target profile output" do
+    with_tempfile("profile-app") do |dir|
+      Dir.mkdir_p(dir)
+      entry = File.join(dir, "main.cr")
+      profile = File.join(dir, "target.json")
+      manifest = File.join(dir, "shard.yml")
+      File.write(manifest, "version: 1.0.0\n")
+      File.write(profile, Crystal::FrontendTargetProfile.new("wasm32-unknown-wasi", macro_shell_answers_by_command: {"shards version #{dir}" => "1.0.0\n"}).to_json)
+      File.write(entry, <<-'CRYSTAL')
+        {% raise "live version" unless `shards version #{__DIR__}`.strip == "1.0.0" %}
+        CRYSTAL
+      session = Crystal::FrontendIncrementalSession.new
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, target_profile_path: profile, prelude: "empty")
+      session.check(request).ok?.should be_true
+      session.check(request).mode.should eq("unchanged")
+      File.write(manifest, "version: 2.0.0\n")
+      session.check(request).refused?.should be_true
+      session.check(request).list_of_diagnostics.first.message.should contain("live version")
+      File.delete(manifest)
+      session.check(request).list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "rejects malformed bytes in cold and warm entry and required sources and recovers" do
+    with_tempfile("utf-main.cr", "utf-dep.cr") do |entry, dependency|
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      {entry, dependency}.each do |file|
+        session = Crystal::FrontendIncrementalSession.new
+        valid_entry = "require \"./utf-dep\"\n"
+        File.write(entry, valid_entry)
+        File.write(dependency, "1\n")
+        2_u8.times do
+          File.write(file, Bytes[0xff_u8])
+          error = session.check(request)
+          error.exit_code.should eq(1_u8)
+          error.list_of_diagnostics.last.file.should eq(file)
+          error.list_of_diagnostics.last.message.should eq("malformed UTF-8 source")
+          session.@kept_state.should be_nil
+          File.write(file, file == entry ? valid_entry : "1\n")
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+  end
+
+  it "keeps the parent call and helper expansion filenames in their own frames" do
+    with_tempfile("origin.cr", "nested_helper.cr", "prior.cr") do |entry, helper, prior|
+      File.write(prior, "VALUE = 1\n")
+      File.write(entry, %(require "./prior"\n{{ run("./nested_helper") }}\n))
+      File.write(helper, <<-'CRYSTAL')
+        macro outer
+          inner
+        end
+        macro inner
+          missing_from_generated_helper
+        end
+        outer
+        CRYSTAL
+      result = check_frontend_snippet(entry, File.read(entry))
+      result.exit_code.should eq(1_u8)
+      frames = result.list_of_diagnostics
+      frames.first.file.should eq(entry)
+      frames.last.message.should contain("missing_from_generated_helper")
+      frames.last.file.should eq(helper)
+      frames.first.message.should eq("error executing macro 'run' for #{helper}")
+      frames.size.should be >= 3
+      frames.skip(1).each { |frame| frame.file.should eq(helper) }
+    end
+  end
+end
+
+describe Crystal::MacroInterpreter do
+  it "reads a quoted top-level key in flow and block mappings" do
+    check_shard_version(%("version": "2.1.0"\n)).ok?.should be_true
+    check_shard_version(%({dependencies: {dep: {version: 9}}, 'version': 2.1.0})).ok?.should be_true
+  end
+
+  it "rejects duplicate keys, malformed mappings and missing version fields" do
+    duplicate = check_shard_version(%(version: 2.1.0\n"version": 3.0.0\n))
+    duplicate.ok?.should be_false
+    duplicate.list_of_diagnostics.last.message.should contain("duplicate shard.yml key: version")
+    broken = check_shard_version("version: 2.1.0\nother: [\n")
+    broken.ok?.should be_false
+    broken.list_of_diagnostics.last.message.should contain("invalid shard.yml")
+    absent = check_shard_version("dependencies:\n  dep:\n    version: 2.1.0\n")
+    absent.ok?.should be_false
+    absent.list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+  end
+
+  it "starts the ancestor search only from an existing directory" do
+    with_tempfile("version-root") do |root|
+      Dir.mkdir_p(root)
+      File.write(File.join(root, "shard.yml"), "version: 2.1.0\n")
+      entry = File.join(root, "main.cr")
+      source = <<-'CRYSTAL'
+        {{ `shards version "#{__DIR__}/child"`.strip.stringify }}
+        CRYSTAL
+      missing = check_frontend_snippet(entry, source)
+      missing.ok?.should be_false
+      missing.list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+      Dir.mkdir_p(File.join(root, "child"))
+      check_frontend_snippet(entry, source).ok?.should be_true
+      Dir.delete(File.join(root, "child"))
+      File.write(File.join(root, "child"), "1")
+      check_frontend_snippet(entry, source).ok?.should be_false
     end
   end
 end
