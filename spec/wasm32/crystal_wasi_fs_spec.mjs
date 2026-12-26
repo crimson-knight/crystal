@@ -785,3 +785,113 @@ test("fd_write refuses a missing or past-end second vector before writing the fi
     assert.ok(node.mtimeNs > stamp);
   }
 });
+
+test("a refused bundle preserves live files, implicit parents, handles and generation stamps", () => {
+  const { fs, host, openFile } = makeWasiSyscallHarness();
+  const file = fs.writeFile("/work/held.cr", encoder.encode("before"));
+  const fd = openFile(file.path);
+  const initial = [fs.clockNs, fs.nextIno, file.mtimeNs, [...fs.nodes.keys()]];
+  const prefix = { "/work/held.cr": "after", "/new/a": "early" };
+  for (const [bundle, message] of [
+    [null, "Bundle files must map paths to text"],
+    [{}, "Bundle files must map paths to text"],
+    ...[null, [], "text", 1, new Map()].map(files => [{ files }, "Bundle files must map paths to text"]),
+    ...[null, {}, "/new"].map(dirs => [{ files: prefix, dirs }, "Bundle dirs must be an array"]),
+    ...[null, "relative", "/a/../b", "/a//b", "/a/", "/a\0b"].map(path =>
+      [{ files: prefix, dirs: ["/first", path] }, "Bundle paths must be absolute and normalized"]),
+    [{ files: { ...prefix, "relative": "" } }, "Bundle paths must be absolute and normalized"],
+    ...[null, 5, {}, []].map(value =>
+      [{ files: { ...prefix, "/x": value }, dirs: ["/first"] }, "Bundle file must contain text: /x"]),
+    [{ files: { ...prefix, "/work": "" } }, "Cannot write a directory as a file: /work"],
+    [{ files: { ...prefix, "/": "" } }, "Cannot write a directory as a file: /"],
+    [{ files: prefix, dirs: ["/first", "/new/a"] }, "Cannot use a file as a directory: /new/a"],
+    [{ files: prefix, dirs: ["/first", "/work/held.cr/sub"] }, "Cannot use a file as a directory: /work/held.cr"],
+    [{ files: { ...prefix, "/new": "" } }, "Cannot use a file as a directory: /new"],
+    [{ files: { "/new": "", ...prefix } }, "Cannot use a file as a directory: /new"],
+    [{ files: { "/new/a": "", "/work/held.cr/sub": "" } }, "Cannot use a file as a directory: /work/held.cr"],
+  ]) {
+    assert.throws(() => fs.loadBundle(bundle), { name: "TypeError", message });
+    assert.deepEqual([fs.clockNs, fs.nextIno, file.mtimeNs, [...fs.nodes.keys()]], initial);
+    assert.equal(host.fds.get(fd).node, file);
+    assert.equal(fs.readFileText(file.path), "before");
+  }
+  assert.deepEqual(fs.loadBundle({ dirs: ["/new", "/new"], files: prefix }), { files: 2, bytes: 10 });
+  assert.equal(host.fds.get(fd).node, file);
+  assert.equal(fs.readFileText(file.path), "after");
+  assert.equal(fs.readFileText("/new/a"), "early");
+});
+
+test("bundle admission counts unique implicit parents before spending the last inode or generation", () => {
+  for (const counter of ["inode", "generation"]) {
+    const fs = new MemoryFileSystem();
+    const held = fs.writeFile("/held", encoder.encode("old"));
+    // Two new directories and two new files fit. Rewriting the old file
+    // also needs one tick but keeps its inode.
+    if (counter === "inode") fs.nextIno = Number.MAX_SAFE_INTEGER - 3;
+    else fs.clockNs = 0xffffffffffffffffn - 5n * 1000000n;
+    const files = { "/held": "new", "/a/b/c": "c", "/a/b/d": "d" };
+    const before = [fs.clockNs, fs.nextIno, held.mtimeNs];
+    assert.throws(() => fs.loadBundle({ dirs: ["/a/b"], files: { ...files, "/extra": "" } }),
+      { name: "RangeError", message: "VFS " + counter + " exhausted" });
+    assert.deepEqual([fs.clockNs, fs.nextIno, held.mtimeNs], before);
+    assert.equal(fs.nodes.size, 2);
+    assert.equal(fs.readFileText("/held"), "old");
+    assert.deepEqual(fs.loadBundle({ dirs: ["/a/b"], files }), { files: 3, bytes: 5 });
+    assert.equal(fs.readFileText("/held"), "new");
+    assert.equal(fs.nodes.size, 6);
+    assert.equal(fs.nodes.get("/held"), held);
+    assert.throws(() => fs.loadBundle({ files: { "/past": "" } }), { message: "VFS " + counter + " exhausted" });
+    assert.equal(fs.nodes.size, 6);
+  }
+});
+
+test("writeFile accepts bytes and refuses coercions before making any directory", () => {
+  const fs = new MemoryFileSystem();
+  const source = Uint8Array.of(65, 66);
+  const held = fs.writeFile("/held", source.buffer);
+  source.fill(0);
+  const before = [fs.clockNs, fs.nextIno, held.mtimeNs];
+  for (const invalid of ["hello", 0, {}, [], new DataView(source.buffer), new Uint16Array(2), null, undefined]) {
+    for (const path of ["/held", "/absent/path"]) {
+      assert.throws(() => fs.writeFile(path, invalid), { name: "TypeError", message: "File bytes are required" });
+      assert.deepEqual([fs.clockNs, fs.nextIno, held.mtimeNs], before);
+      assert.equal(fs.nodes.has("/absent"), false);
+      assert.equal(fs.readFileText("/held"), "AB");
+    }
+  }
+  assert.equal(fs.writeFile("/held", new ArrayBuffer(0)), held);
+  assert.equal(fs.readFileText("/held"), "");
+  assert.equal(fs.writeFile("/held", encoder.encode("ok")), held);
+  assert.equal(fs.readFileText("/held"), "ok");
+});
+
+test("directory write requests leave descriptors, iovecs, cursors and output slots intact", () => {
+  const { fs, host, writePath, openDir, readDirNames } = makeWasiSyscallHarness();
+  const api = host.imports.wasi_snapshot_preview1;
+  const create = 1, directory = 2, truncate = 8, write = 64n;
+  fs.writeFile("/d/item", encoder.encode("abc"));
+  const fd = openDir("/d");
+  const before = [host.nextFd, host.fds.size, fs.clockNs, fs.nextIno];
+  host.view().setUint32(32, 0xdecafbad, true);
+  for (const [flags, rights] of [[create, 0n], [truncate, 0n], [0, write], [directory, write], [create | truncate, write]]) {
+    assert.equal(api.path_open(3, 0, ...writePath("/d"), flags, rights, 0n, 0, 32), ERRNO.ISDIR);
+    assert.equal(host.view().getUint32(32, true), 0xdecafbad);
+    assert.deepEqual([host.nextFd, host.fds.size, fs.clockNs, fs.nextIno], before);
+  }
+  host.view().setUint32(40, 60, true);
+  host.view().setUint32(44, 1, true);
+  host.bytes()[60] = 120;
+  for (const handle of [3, fd]) {
+    assert.equal(api.fd_write(handle, 40, 1, 32), ERRNO.ISDIR);
+    assert.equal(host.view().getUint32(32, true), 0xdecafbad);
+    assert.equal(host.bytes()[60], 120);
+    assert.deepEqual([host.nextFd, host.fds.size, fs.clockNs, fs.nextIno], before);
+  }
+  assert.equal(api.fd_write(0, 40, 1, 32), ERRNO.BADF);
+  assert.deepEqual(readDirNames(fd), ["item"]);
+  assert.equal(api.path_open(3, 0, ...writePath("/d/item"), 0, write, 0n, 0, 32), ERRNO.SUCCESS);
+  const writable = host.view().getUint32(32, true);
+  assert.equal(api.fd_write(writable, 40, 1, 32), ERRNO.SUCCESS);
+  assert.equal(host.view().getUint32(32, true), 1);
+  assert.equal(fs.readFileText("/d/item"), "xbc");
+});

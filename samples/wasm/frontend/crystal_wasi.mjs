@@ -10,6 +10,9 @@ const ERRNO = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, MFILE: 33,
 const FILETYPE = { UNKNOWN: 0, CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 4 };
 const OFLAGS = { CREAT: 1, DIRECTORY: 2, EXCL: 4, TRUNC: 8 };
 const FDFLAGS_APPEND = 1;
+const RIGHT_FD_WRITE = 1n << 6n;
+const TICK_NS = 1000000n;
+const MAX_NS = 0xffffffffffffffffn;
 const ALL_RIGHTS = 0x1fffffffn;
 
 // WebAssembly passes i64 as a signed BigInt. A WASI filesize or dircookie
@@ -39,8 +42,8 @@ export class MemoryFileSystem {
 
   // Returns a distinct stamp even when a guest sees millisecond precision.
   nextTickNs() {
-    if (this.clockNs > 0xffffffffffffffffn - 1000000n) throw new RangeError("VFS generation exhausted");
-    this.clockNs += 1000000n;
+    if (this.clockNs > MAX_NS - TICK_NS) throw new RangeError("VFS generation exhausted");
+    this.clockNs += TICK_NS;
     return this.clockNs;
   }
 
@@ -91,7 +94,9 @@ export class MemoryFileSystem {
 
   // Copies a Uint8Array or ArrayBuffer and updates open readers in place.
   writeFile(path, bytes) {
-    if (bytes == null) throw new TypeError("File bytes are required");
+    if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer)) {
+      throw new TypeError("File bytes are required");
+    }
     // A caller retaining the input buffer cannot mutate a stamped file.
     // Constructing a view of an ArrayBuffer alone would share its storage.
     bytes = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
@@ -113,17 +118,61 @@ export class MemoryFileSystem {
 
   // Older bundles infer directories from files. Explicit dirs preserve empty wildcard roots.
   loadBundle(bundle) {
-    if (Array.isArray(bundle.dirs)) {
-      for (const dir of bundle.dirs) this.mkdirs(dir);
+    if (!bundle || typeof bundle.files !== "object" || bundle.files === null || Array.isArray(bundle.files) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(bundle.files))) {
+      throw new TypeError("Bundle files must map paths to text");
     }
+    const { dirs = [] } = bundle;
+    if (!Array.isArray(dirs)) throw new TypeError("Bundle dirs must be an array");
+    const validatePath = path => {
+      if (typeof path !== "string" || path.includes("\0") || path !== MemoryFileSystem.normalize(path)) {
+        throw new TypeError("Bundle paths must be absolute and normalized");
+      }
+    };
+
+    // Validate implicit parents as well as declared directories against
+    // both the incoming files and the live tree before publishing anything.
+    const files = Object.entries(bundle.files);
+    const newDirs = new Set();
+    const requireDirectory = path => {
+      while (path !== "/") {
+        if (Object.hasOwn(bundle.files, path) || this.nodes.get(path)?.type === "file") {
+          throw new TypeError("Cannot use a file as a directory: " + path);
+        }
+        if (newDirs.has(path) || this.nodes.has(path)) break;
+        newDirs.add(path);
+        path = MemoryFileSystem.parent(path);
+      }
+    };
+    for (const dir of dirs) {
+      validatePath(dir);
+      requireDirectory(dir);
+    }
+    let newFileCount = 0;
+    for (const [path, text] of files) {
+      validatePath(path);
+      if (typeof text !== "string") throw new TypeError("Bundle file must contain text: " + path);
+      if (this.nodes.get(path)?.type === "dir") throw new TypeError("Cannot write a directory as a file: " + path);
+      if (!this.nodes.has(path)) newFileCount++;
+      requireDirectory(MemoryFileSystem.parent(path));
+    }
+    const additions = newDirs.size + newFileCount;
+    if (additions > 0 && additions - 1 > Number.MAX_SAFE_INTEGER - this.nextIno) {
+      throw new RangeError("VFS inode exhausted");
+    }
+    if (this.clockNs + BigInt(newDirs.size + files.length) * TICK_NS > MAX_NS) {
+      throw new RangeError("VFS generation exhausted");
+    }
+
+    for (const dir of dirs) this.mkdirs(dir);
     const encoder = new TextEncoder();
     let bytes = 0;
-    for (const [path, text] of Object.entries(bundle.files)) {
+    for (const [path, text] of files) {
       const data = encoder.encode(text);
       bytes += data.length;
       this.writeFile(path, data);
     }
-    return { files: Object.keys(bundle.files).length, bytes };
+    return { files: files.length, bytes };
   }
 
   // Removes a file or empty directory, returning false if it cannot be removed.
@@ -389,7 +438,8 @@ export class WasiHost {
 
       fd_write(fd, iovs, count, writtenPtr) {
         const entry = host.fds.get(fd);
-        if (!entry) return ERRNO.BADF;
+        if (!entry || entry.kind === "stdin") return ERRNO.BADF;
+        if (entry.kind === "dir") return ERRNO.ISDIR;
         // Check the result slot before changing file data or sending output.
         const output = new DataView(host.memory.buffer, writtenPtr >>> 0, 4);
         // Check every vector before writing any prefix. A later short span
@@ -408,7 +458,7 @@ export class WasiHost {
           else if (entry.kind === "file") {
             if (entry.append) entry.pos = entry.node.size;
             host.fileWrite(entry, chunk);
-          } else return 0;
+          }
           return len;
         });
         output.setUint32(0, total, true);
@@ -581,7 +631,7 @@ export class WasiHost {
         return host.fs.renameNode(oldPath, newPath);
       },
 
-      path_open(fd, _dirflags, pathPtr, pathLen, oflags, _rightsBase, _rightsInheriting, fdflags, fdPtr) {
+      path_open(fd, _dirflags, pathPtr, pathLen, oflags, rightsBase, _rightsInheriting, fdflags, fdPtr) {
         const path = host.resolve(fd, pathPtr, pathLen);
         if (path === null) return ERRNO.BADF;
         // wasi-libc represents a live descriptor as a nonnegative int.
@@ -590,6 +640,9 @@ export class WasiHost {
         if (newFd > 0x7fffffff) return ERRNO.MFILE;
         const output = new DataView(host.memory.buffer, fdPtr >>> 0, 4);
         let node = host.fs.nodes.get(path);
+        if (node?.type === "dir" && ((oflags & (OFLAGS.CREAT | OFLAGS.TRUNC)) || (rightsBase & RIGHT_FD_WRITE))) {
+          return ERRNO.ISDIR;
+        }
         if (node && (oflags & OFLAGS.EXCL) && (oflags & OFLAGS.CREAT)) return ERRNO.EXIST;
         if (!node) {
           if (!(oflags & OFLAGS.CREAT)) return ERRNO.NOENT;
