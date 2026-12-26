@@ -748,3 +748,74 @@ describe "Crystal::FrontendMain project options" do
     end
   end
 end
+
+private def compare_ecr_helper_diagnostics(entry : String) : Array(FrontendSourceDiagnostic)
+  env = {"CRYSTAL_PATH" => File.expand_path("src")}
+  directory = File.dirname(entry)
+  # Native run compiles ecr/process.cr with the caller's prelude.
+  # Its lexer uses the property macro from the standard prelude.
+  flags = ["--no-color", entry]
+  native = capture_result_within([crystal, "build", "--no-codegen", "--format=json", *flags], env: env, chdir: directory)
+  native.error.should start_with("[")
+  expected = frontend_source_errors(native)
+  embedded = capture_result_within([native_frontend, "--error-format=json", *flags], env: env, chdir: directory)
+  embedded.error.should start_with("[")
+  actual = frontend_source_errors(embedded)
+  actual.should eq(expected)
+  actual
+end
+
+describe "Crystal::MacroInterpreter" do
+  describe "#interpret_run" do
+    it "returns the native ECR text for ordinary and newline-terminated templates" do
+      with_tempfile("expose-ecr.cr", "visible.ecr") do |entry, template|
+        File.write(entry, %q({% raise run("ecr/process", "visible.ecr", "buffer").stringify %}))
+        {"hello", "hello\n"}.each do |content|
+          File.write(template, content)
+          diagnostic = compare_ecr_helper_diagnostics(entry).last
+          diagnostic.file.should eq(entry)
+          diagnostic.line.should eq(1_u32)
+          diagnostic.message.should contain("hello")
+        end
+      end
+    end
+
+    context "at the boundary of an empty ECR input" do
+      it "prints exactly the native helper's final newline" do
+        with_tempfile("empty-ecr.cr", "blank.ecr") do |entry, template|
+          File.write(template, "")
+          File.write(entry, %q({% raise run("ecr/process", "blank.ecr", "buffer").stringify %}))
+          diagnostic = compare_ecr_helper_diagnostics(entry).last
+          diagnostic.file.should eq(entry)
+          diagnostic.line.should eq(1_u32)
+        end
+      end
+    end
+
+    context "just past the boundary of a readable ECR input" do
+      it "matches the native missing-file error for direct and nested calls and recovers" do
+        with_tempfile("missing-ecr.cr", "unavailable.ecr") do |entry, template|
+          call = %q({{ run("ecr/process", "unavailable.ecr", "buffer") }})
+          {call, "macro render_example\n  #{call}\nend\nrender_example\n"}.each do |source|
+            File.write(entry, source)
+            frames = compare_ecr_helper_diagnostics(entry)
+            frames.first.file.should eq(entry)
+            frames.last.message.should contain("unavailable.ecr")
+            frames.last.message.includes?("unavailable.ecr: Error opening").should be_false
+          end
+          File.write(entry, call)
+          Dir.mkdir(template)
+          env = {"CRYSTAL_PATH" => File.expand_path("src")}
+          directory = File.dirname(entry)
+          args = [native_frontend, "--prelude=empty", "--no-color", "--error-format=json", entry]
+          failure = frontend_source_errors(capture_result_within(args, env: env, chdir: directory)).last
+          failure.file.should eq(entry)
+          failure.message.should contain("unavailable.ecr")
+          Dir.delete(template)
+          File.write(template, "")
+          capture_result_within(args, env: env, chdir: directory).should be_success
+        end
+      end
+    end
+  end
+end

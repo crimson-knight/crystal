@@ -173,13 +173,19 @@ class Crystal::Program
         return MacroRunResult.new("", "#{template_filename}: malformed UTF-8 source\n", InProcessMacroStatus.new(1_u8))
       end
       processed = ::ECR.process_string(template_source, template_filename, buffer_name)
-      MacroRunResult.new("#{processed}\n", "", InProcessMacroStatus.new(0_u8))
+      # Match puts in src/ecr/process.cr. A macro can inspect this text
+      # before the compiler parses it as generated Crystal.
+      output = processed.ends_with?("\n") ? processed : "#{processed}\n"
+      MacroRunResult.new(output, "", InProcessMacroStatus.new(0_u8))
     rescue ex : ::ECR::Lexer::SyntaxException
       error_line = "Syntax error in #{template_filename}:#{ex.line_number}:#{ex.column_number}: #{ex.message}"
       MacroRunResult.new("", "#{error_line}\n", InProcessMacroStatus.new(1_u8))
     rescue ex : IO::Error
       infer_reuse_record.try &.add_file_read(template_filename, nil)
-      MacroRunResult.new("", "#{template_filename}: #{ex.message}\n", InProcessMacroStatus.new(1_u8))
+      # File::Error already includes the filename. A plain IO::Error,
+      # such as a directory read, needs that context added here.
+      message = ex.is_a?(File::Error) ? ex.message.to_s : "#{template_filename}: #{ex.message}"
+      MacroRunResult.new("", "#{message}\n", InProcessMacroStatus.new(1_u8))
     end
   {% else %}
     # Captures the output and exit status of a native helper.

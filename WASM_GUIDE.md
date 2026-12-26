@@ -572,6 +572,10 @@ and restore the prior allocation-failure callback.
 
 ## Checking a project with templates
 
+Save browser templates as UTF-8. The frontend reports malformed bytes at
+the template path. For valid input the in-process ECR helper produces the
+same text as the native helper, including its final newline.
+
 The LLVM-free frontend expands `ECR.render` in process. Mount the standard
 library (including `prelude.cr` and `ecr/process.cr`) and each template at
 the path used by the application. The built-in helper takes the template path
