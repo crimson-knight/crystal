@@ -48,7 +48,8 @@ describe Crystal::InferReuse::FileEdit do
 
   it "finds private and top-level methods" do
     edit = compare(OLD_TEXT.sub(".upcase", ".downcase").sub("  1\nend", "  2\nend"))
-    edit.list_of_changed_defs.map(&.new_def.name).sort.should eq(["shout", "top_level"])
+    edit.list_of_changed_defs.map(&.new_def.name).sort!.should eq(["shout", "top_level"])
+    edit.bodies_only?.should be_true
   end
 
   it "finds nothing in an unchanged text" do
@@ -91,6 +92,59 @@ describe Crystal::InferReuse::FileEdit do
     edit.list_of_removed_defs.first.old_first_line.should eq(7)
     edit.replaced_line?(8).should be_true
     edit.line_shift.apply(12).should eq(8)
+  end
+
+  it "refuses statements before an added or removed method" do
+    plain = "class Sample\nend\n"
+    shared = "class Sample\n  puts 7; def spare\n  end\nend\n"
+    message = "greeter.cr:2 has code before method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "refuses a statement after the end of an empty method in either direction" do
+    plain = "class Sample\nend\n"
+    shared = "class Sample\n  def spare\n  end; puts 7\nend\n"
+    message = "greeter.cr:3 has code after method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "checks both ends of a one-line method in character columns" do
+    plain = "class Sample\nend\n"
+    method = "class Sample\n  def spare; \"🌲\"; end\nend\n"
+    compare(method, plain).list_of_added_defs.first.new_def.name.should eq("spare")
+    compare(plain, method).list_of_removed_defs.first.old_def.name.should eq("spare")
+    shared = method.sub("; end", "; end; puts 7")
+    message = "greeter.cr:2 has code after method 'spare'"
+    refusal_of(shared, plain).should eq(message)
+    refusal_of(plain, shared).should eq(message)
+  end
+
+  it "allows whitespace and a trailing comment but checks code before the comment" do
+    plain = "class Sample\nend\n"
+    commented = "class Sample\n\tdef spare\n\t  1\n\tend  # note\nend\n"
+    added = compare(commented, plain)
+    added.list_of_added_defs.first.new_def.name.should eq("spare")
+    added.line_shift.apply(2).should eq(5)
+    removed = compare(plain, commented)
+    removed.list_of_removed_defs.first.old_def.name.should eq("spare")
+    removed.line_shift.apply(5).should eq(2)
+    shared = commented.sub("end  #", "end; puts 7 #")
+    refusal_of(shared, plain).should eq("greeter.cr:4 has code after method 'spare'")
+    refusal_of(plain, shared).should eq("greeter.cr:4 has code after method 'spare'")
+    directive = commented.sub("# note", "#<loc:push>")
+    refusal_of(directive, plain).should eq("greeter.cr:4 has code after method 'spare'")
+    refusal_of(plain, directive).should eq("greeter.cr:4 has code after method 'spare'")
+  end
+
+  it "leaves new visibility modifiers to the top-level visitor" do
+    plain = "class Sample\nend\n"
+    {"private", "protected"}.each do |visibility|
+      method = "class Sample\n  #{visibility} def spare\n  end\nend\n"
+      refusal_of(method, plain).should eq("greeter.cr:2 has code before method 'spare'")
+      compare(plain, method).list_of_removed_defs.first.old_def.name.should eq("spare")
+    end
   end
 
   it "reads a changed method header as a method removed and one added" do
