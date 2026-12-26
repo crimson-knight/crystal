@@ -1,6 +1,6 @@
 name: Fork CI
 
-# The checks every pull request to crystal-alpha runs. They cover the platforms
+# The full checks cover the platforms
 # the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
 # Linux and arm64 Linux) and the fork's own work. Each platform builds the
 # compiler once with the bootstrap compiler and LLVM the tap builds with
@@ -55,7 +55,7 @@ name: Fork CI
 # macos-compiler) also runs on a pull request only when it changes a
 # macOS-specific path: the macos-decision job decides with
 # scripts/choose_macos_jobs.sh from NATIVE_BINDING_PATHS below and from the
-# changed files' C library declarations and operating system branches. A pull
+# changed files' C declarations and changed platform branches. A pull
 # request that changes none shows its macOS jobs as skipped, and a skipped job
 # passes. spec-slice-coverage requires the macOS slices exactly when the
 # decision is run, Linux passed, and no macOS job of the pull request was
@@ -167,9 +167,11 @@ env:
   # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
   # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
-  # Pure standard library and compiler semantic changes skip them; Linux
-  # runs every job on every pull request, and the push and release tags run
-  # macOS.
+  # The Mac selector checks changed lines on both sides of platform
+  # branches, and compares this workflow's resolved Mac and shared inputs.
+  # A PR made entirely of known prose keeps the upstream guard, both
+  # selection jobs and the documentation build. WASM.md is executable proof.
+  # Every default-branch push and release tag runs the full matrix.
   # `*` matches within one path segment, `/**` everything under a directory.
   #   - C and OS bindings: LibC for every target, the system layer shared by
   #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
@@ -236,7 +238,7 @@ env:
     samples/cross_platform/**
 
     Makefile bin/** .github/workflows/fork-ci.yml .github/workflows/macos.yml
-    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
+    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh scripts/mac_change_scope.rb
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh
@@ -283,6 +285,8 @@ jobs:
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
   linux-build:
+    needs: [macos-decision]
+    if: &test-code github.event_name != 'pull_request' || needs.macos-decision.outputs.docs_only != 'true'
     name: "Linux ${{ matrix.arch }} (build)"
     runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 100
@@ -515,8 +519,10 @@ jobs:
           retention-days: 7
 
   wasm32-simd:
+    needs: [macos-decision]
+    if: *test-code
     # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
-    # code, so every pull request builds their standard library specs for
+    # code, so the full matrix builds their standard library specs for
     # wasm32-wasi twice, with --mattr=+simd128 and without it (the scalar
     # fallback lowering), and runs both under wasmtime. The full wasm32 suite
     # (wasm32.yml) still runs by hand.
@@ -637,8 +643,10 @@ jobs:
           "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_boundary_spec --verbose < /dev/null'
 
   llvm15-simd:
+    needs: [macos-decision]
+    if: *test-code
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
-    # (llvm.minimum/maximum crash the x86 backend there), so every pull request
+    # (llvm.minimum/maximum crash the x86 backend there), so the full matrix
     # builds the compiler against LLVM 15 and runs the SIMD codegen specs and
     # the Float32x4/Int32x4 standard library specs with it. LLVM 15.0.6 is the
     # last LLVM 15 release with an x86_64 Linux build; it links statically.
@@ -1000,7 +1008,9 @@ jobs:
 
       - name: Compiler specs (${{ matrix.part }})
         if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
-        timeout-minutes: 50
+        # On #589, 383 examples took 44m55s (46m12s for the step). #529 hit
+        # 50 minutes in the last file. Its 8m30s setup plus 80 fits the 100-minute job.
+        timeout-minutes: ${{ matrix.part == 'incremental' && 80 || 50 }}
         env:
           PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
@@ -1046,6 +1056,8 @@ jobs:
         shell: bash
     outputs:
       decision: ${{ steps.choose.outputs.decision }}
+      docs_only: ${{ steps.choose.outputs.docs_only }}
+      check_docs: ${{ steps.choose.outputs.check_docs }}
     steps:
       - name: Download Crystal source with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1068,8 +1080,20 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(scripts/choose_macos_jobs.sh)"
+          decision="$(DOCS_ONLY_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"
           echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+
+  documentation:
+    # Exercise this path on edits to its own implementation, too.
+    name: Build documentation with released crystal-alpha
+    needs: [macos-decision]
+    if: github.event_name == 'pull_request' && needs.macos-decision.outputs.check_docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Check the release and render the checkout's docs
+        run: scripts/build_fork_docs.sh
 
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
@@ -1100,7 +1124,7 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || needs.macos-decision.result != 'success' || needs.macos-decision.outputs.docs_only != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
