@@ -865,7 +865,7 @@ describe Crystal::FrontendMemoryLimit do
     end
 
     context "just past the boundary of a valid request" do
-      it "restores the callback on an invalid entry after installing a limit" do
+      it "preserves the callback on a missing entry with a requested cap" do
         original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
         response = Crystal::FrontendIncrementalSession.new.check(Crystal::FrontendCheckRequest.new(memory_limit_bytes: 4_294_967_295_i64))
         response.ok?.should be_false

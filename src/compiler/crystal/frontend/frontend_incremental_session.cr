@@ -107,7 +107,6 @@ module Crystal
           FrontendDiagnostic.new(file: request.entry_filename, message: limit_error),
         ])
       end
-      FrontendMemoryLimit.apply(request.memory_limit_bytes)
 
       if request.entry_filename.empty?
         return error_response("", "", "cold_full", started, [
@@ -180,9 +179,6 @@ module Crystal
       resolved_target = resolve_effective_target(request.target, profile_target)
 
       source_code = File.read(expanded_entry)
-      unless source_code.valid_encoding?
-        raise SyntaxException.new("malformed UTF-8 source", 1, 1, expanded_entry)
-      end
       progress_tracker = ProgressTracker.new
       program = Program.new
       program.frontend_check = true
@@ -197,20 +193,21 @@ module Crystal
         loaded_profile.apply(program)
       end
       FrontendTargetProfile.configure_warnings(program, request.list_of_excluded_warning_paths)
-      program.define_crystal_constants
 
       source_record = CheckedSourceRecord.new
-      source_record.add_source(expanded_entry, source_code)
-      program.infer_reuse_record = source_record
-
       entry_ast = nil
       node = progress_tracker.stage("Parse") do
-        program.requires.add(expanded_entry)
-        parser = program.new_parser(source_code)
-        parser.filename = expanded_entry
-        parsed = parser.parse
+        parsed = FrontendAstDepth.parse(source_code, expanded_entry, enforces_limits: true) do
+          FrontendMemoryLimit.apply(request.memory_limit_bytes)
+          program.define_crystal_constants
+          source_record.add_source(expanded_entry, source_code)
+          program.infer_reuse_record = source_record
+          program.requires.add(expanded_entry)
+          parser = program.new_parser(source_code)
+          parser.filename = expanded_entry
+          parser.parse
+        end
         entry_ast = parsed
-        FrontendAstDepth.check(parsed, expanded_entry)
 
         location = Location.new(program.filename, 1, 1)
         nodes = Expressions.new([Require.new(request.prelude).at(location), parsed] of ASTNode)
@@ -325,7 +322,18 @@ module Crystal
       @warm_requests += 1_u8
       list_of_read_diagnostics = [] of FrontendDiagnostic
       verify_matching_request(kept, expanded_entry, request, list_of_read_diagnostics)
-      list_of_modified_files = collect_modified_files(kept, list_of_read_diagnostics)
+      unless list_of_read_diagnostics.empty?
+        return run_full_check(expanded_entry, request, started, "incremental_retype")
+      end
+
+      # A warm request has the same admission order as a cold one. Keep
+      # these bytes for the comparison so the entry is read only once.
+      changed_entry = read_changed_file(expanded_entry, kept)
+      if changed_entry && !changed_entry.valid_encoding?
+        return run_full_check(expanded_entry, request, started, "incremental_retype")
+      end
+      FrontendMemoryLimit.apply(request.memory_limit_bytes)
+      list_of_modified_files = collect_modified_files(kept, changed_entry, list_of_read_diagnostics)
       macro_read_refusal = verify_macro_read_files(kept, list_of_read_diagnostics)
 
       unless list_of_read_diagnostics.empty?
@@ -555,13 +563,14 @@ module Crystal
 
     private def collect_modified_files(
       kept : KeptState,
+      changed_entry : String?,
       list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Array({String, String, String})
       record = kept.source_record
       list_of_modified = [] of {String, String, String}
       record.text_by_filename.each do |filename, old_text|
         new_text = begin
-          read_changed_file(filename, kept)
+          filename == kept.entry_filename ? changed_entry : read_changed_file(filename, kept)
         rescue ex : IO::Error
           list_of_read_diagnostics << file_read_diagnostic(filename, ex)
           next

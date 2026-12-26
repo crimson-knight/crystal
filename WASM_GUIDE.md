@@ -650,6 +650,11 @@ the embedding process. A
 field `force_full` (the Crystal argument `forces_full_recheck`) for a fresh
 program. A successful forced check replaces the old generation.
 
+The session checks the entry and project options before enforcing the
+heap limit. Invalid requests return diagnostics even with a tiny cap.
+A valid request with a limit below the existing heap ends the process
+with exit 3. This also applies to a verified unchanged request.
+
 Read the `FrontendCheckResponse` before choosing the next action.
 
 | Status | Exit code | What to do |
