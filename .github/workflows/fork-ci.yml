@@ -627,6 +627,10 @@ jobs:
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
 
+      - name: Check WASI file handles and guest memory
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/crystal_wasi_fs_spec.mjs
+
       - name: Verify browser frontend asset pairs
         timeout-minutes: 2
         run: .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs

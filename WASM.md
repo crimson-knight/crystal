@@ -7,11 +7,14 @@ row's proof, runs it under wasmtime and in headless Chrome, and fails when a
 row's verdict here stops being true. Change a boundary and you change this
 file in the same pull request.
 
-**Headline: of 72 measured rows, 47 work on both hosts, 9 work partly or on one host only, and 16 are not supported (10 of those stop the build, so an agent hears about them before anything runs).**
+**Headline: of 72 measured rows, 49 work on both hosts, 7 work partly or on one host only, and 16 are not supported (10 of those stop the build, so an agent hears about them before anything runs).**
 
-Measured on 2026-12-10 with this branch's compiler (LLVM 21.1.8), Binaryen 126,
+Originally measured on 2026-12-10 with this branch's compiler (LLVM 21.1.8), Binaryen 126,
 wasm-ld from LLD 23.1 (wasi-sdk 34.0), wasm-libs 0.0.3, wasmtime 41.0.3 and
 headless Google Chrome 159.0.8154.58, on a Mac Studio (macOS, arm64).
+On 2026-12-26 UTC, the file and I/O probes ran again with wasmtime 41.0.3
+and headless Chrome for Testing 158.0.8127.88. The browser host now supports
+`File.rename` and `File.delete`.
 
 ## At a glance
 
@@ -22,7 +25,7 @@ By area: 2 work, 6 work partly, 2 are not supported, and 1 (size and startup) is
 | Fibers and concurrency | partly | Only in `--release` builds; about 510 live fibers; in a browser `sleep` does not wait. |
 | Garbage collection and memory | partly | Collects and finalizes; the heap stops near 3.8 GiB with a trap, not an exception. |
 | Exceptions | partly | `raise`/`rescue`/`ensure` work; `backtrace` is empty; stack overflow traps. |
-| Input, output and files | partly | Only inside preopened directories; no `chmod` or `realpath`; the browser shim has no stdin, rename or delete. |
+| Input, output and files | partly | Only inside preopened directories. The browser shim reads EOF on stdin. Both hosts lack `chmod` and `realpath`. |
 | Time | partly | UTC only; no named zones. |
 | Random numbers | works | |
 | Networking | no | No sockets, DNS or `HTTP::Client` (compile-time errors); parsing works. |
@@ -65,12 +68,9 @@ wasmtime run -W exceptions=y --dir ./data::/data app.wasm
   fork's own: an in-memory file system with `/` preopened, stdout and stderr to
   callbacks, the clock, `random_get` and `poll_oneoff`.
   `spec/compiler-cli/fixtures/wasm32-boundary/browser/runner.js` shows how a
-  page hosts a module with it. The shim lacks some WASI imports
-  (`path_rename`, `path_unlink_file` and others), and a module that calls
-  `File.rename` or `File.delete` imports them, so with the shim alone
-  `WebAssembly.instantiate` fails with a `LinkError`. `runner.js` answers each
-  missing import with `ENOSYS` (52), which is what the browser verdicts
-  below measure: the call raises at run time and the rest of the module runs.
+  page hosts a module with it. The shim implements `path_rename` and
+  `path_unlink_file` on the in-memory tree. The runner answers other missing
+  WASI imports with `ENOSYS` (52) so it can report each result in turn.
 
 ## Build
 
@@ -131,8 +131,8 @@ wasmtime run -W exceptions=y --dir ./data::/data app.wasm
 | A path outside every preopened directory | works | works | Raises `File::Error`, as a missing file does. | `files.outside_preopen` |
 | `Dir.mkdir`, `Dir.children`, `Dir.exists?` | works | works | | `files.directories` |
 | `Dir.mkdir_p` | partly | works | Under wasmtime it raises at `/` when the preopened directory is not `/`; create each level with `Dir.mkdir`. | `files.mkdir_p` |
-| `File.rename` | works | no | The fork's browser shim has no `path_rename`. | `files.rename` |
-| `File.delete` | works | no | The fork's browser shim has no `path_unlink_file`. | `files.delete` |
+| `File.rename` | works | works | Moves a file within the preopened tree. | `files.rename` |
+| `File.delete` | works | works | Removes a file within the preopened tree. | `files.delete` |
 | `File.tempfile(dir: ...)` | works | works | Give it a preopened directory. | `files.tempfile` |
 | `File.chmod` | no | no | Raises `NotImplementedError`: WASI has no permissions. | `files.permissions` |
 | `File.realpath` | no | no | Raises `NotImplementedError`. | `files.realpath` |
