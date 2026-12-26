@@ -371,7 +371,8 @@ describe InferenceReport do
     end
     %w[server_pid retyped_instances added_methods removed_methods replayed_expansions program_runs verify_differences].each do |key|
       {"-1", "4294967296"}.each do |value|
-        expect_raises(JSON::SerializableError, "Can't read UInt32") do
+        message = key == "server_pid" ? "Can't read UInt32" : "Couldn't parse (UInt32 | Nil) from #{value}"
+        expect_raises(JSON::SerializableError, message) do
           InferenceReport.from_json(sample.sub(%("#{key}":1), %("#{key}":#{value})))
         end
       end
