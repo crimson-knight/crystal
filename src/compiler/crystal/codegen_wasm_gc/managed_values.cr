@@ -22,11 +22,18 @@ class Crystal::WasmGC::Lowering
       code.load(receiver).gc(15)
     when "wasm_gc_buffer_get", "wasm_gc_buffer_set"
       index = @plan.index(target.owner)
+      element = @plan.buffer_element(target.owner) || node.raise "wasm32-gc does not support a buffer operation on #{target.owner}"
       code.load(receiver).load(arguments.first)
       if operation == "wasm_gc_buffer_get"
-        code.gc(@plan.load_opcode(target.type, 11).to_u32).u(index)
+        code.gc(@plan.load_opcode(element, 11).to_u32).u(index)
+        coerce(element, target.type)
       else
-        code.load(arguments.last).gc(14).u(index).load(arguments.last)
+        value = arguments.last
+        source = @frame.types[value]
+        code.load(value)
+        coerce(source, element)
+        code.gc(14).u(index).load(value)
+        coerce(source, target.type)
       end
       copy_value(target.type)
     else
@@ -299,12 +306,14 @@ class Crystal::WasmGC::Lowering
   end
 
   private def call_proc(node : Call, type : Type, receiver : UInt32, arguments : Array(UInt32)) : Nil
+    raise Unsupported.new("a proc call on #{type}") unless type.is_a?(ProcInstanceType)
     signature = proc_signature(type)
     code.load(receiver)
     field(type, "@environment")
     arguments.each_with_index(0_u32) do |argument, index|
       code.load(argument)
       copy_value(@frame.types[argument]) if place?(node.args[index])
+      coerce(@frame.types[argument], type.arg_types[index])
     end
     code.load(receiver)
     field(type, "@function")

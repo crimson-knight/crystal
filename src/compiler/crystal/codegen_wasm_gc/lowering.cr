@@ -187,16 +187,12 @@ module Crystal::WasmGC
         visit(node.obj)
         source = node.obj.type
         filtered = node.is_a?(IsA) ? source.filter_by(node.const.type) : source.filter_by_responds_to(node.name)
-        if !filtered || filtered == source
-          code.op(0x1a).i(filtered ? 1 : 0)
-        elsif filtered.nil_type?
-          code.op(0xd1)
-        elsif filtered.is_a?(UnionType | GenericClassType)
-          slot = @frame.reserve
+        if filtered
+          slot = @frame.reserve(@plan.storage(source))
           code.store(slot)
           test_type(slot, source, filtered)
         else
-          test_reference(source, filtered)
+          code.op(0x1a).i(0)
         end
       when ExceptionHandler
         handle(node)
@@ -252,37 +248,33 @@ module Crystal::WasmGC
       end
     end
 
-    private def test_type(slot : UInt32, source : Type, type : Type, *, for_overload : Bool = false) : Nil
-      if type.is_a?(UnionType | GenericClassType)
-        alternatives = type.is_a?(UnionType) ? type.union_types : @plan.runtime_members(type)
-        code.i(0)
-        alternatives.each do |member|
-          # An uninstantiated generic with no concrete children cannot match.
-          next if member == type
-          test_type(slot, source, member, for_overload: for_overload)
-          code.op(0x72)
-        end
-      elsif for_overload && type.is_a?(ProcInstanceType)
-        # Dispatch compares the signature stored in the union. Only the
-        # selected definition may adapt the callback to discard its result.
-        code.load(slot).test(@plan.index(type))
-      else
-        code.load(slot)
-        test_reference(source, type)
+    # User-visible tests retain the diagnostic for ambiguous proc tests.
+    # Overloads instead test exact signatures before performing a conversion.
+    private def check_predicate(source : Type, type : Type) : Nil
+      return if source == type
+      if type.is_a?(UnionType)
+        type.union_types.each { |member| check_predicate(source, member) }
+      elsif type.module? || type.metaclass? ||
+            (type.is_a?(ProcInstanceType) && proc_types(source).any? { |member| member != type && member.implements?(type) })
+        raise Unsupported.new("runtime type tests for #{type}")
       end
     end
 
-    # Leaves whether the reference on the stack, of static type *source*,
-    # belongs to *type*. An unboxed scalar has no heap type to test, and a
-    # proc that only fits after a conversion has the wrong one.
-    private def test_reference(source : Type, type : Type) : Nil
-      if scalar?(source) || type.module? || type.metaclass? ||
-         proc_types(source).any? { |member| member != type && member.implements?(type) }
-        raise Unsupported.new("runtime type tests for #{type}")
-      elsif type.nil_type?
-        code.op(0xd1)
+    private def test_layouts(slot : UInt32, layouts : Array(Type)) : Nil
+      layouts.each_with_index(0_u32) do |layout, index|
+        code.load(slot)
+        layout.nil_type? ? code.op(0xd1) : code.test(@plan.index(layout))
+        code.op(0x72) unless index == 0_u32
+      end
+    end
+
+    private def test_type(slot : UInt32, source : Type, target : Type) : Nil
+      check_predicate(source, target)
+      decision = @plan.match(source, target)
+      if decision.is_a?(TypePlanner::ConstantMatch)
+        code.i(decision.always? ? 1 : 0)
       else
-        code.test(@plan.index(type))
+        test_layouts(slot, decision)
       end
     end
 
@@ -732,7 +724,7 @@ module Crystal::WasmGC
         code.store(index)
         index
       end
-      dispatch(node, targets, 0_u32, receiver, arguments, places)
+      dispatch(node, targets, receiver, arguments, places)
       code.op(0) if targets.size > 1 && node.type.no_return?
     end
 
@@ -741,45 +733,66 @@ module Crystal::WasmGC
       body.is_a?(Primitive) && body.name == "proc_call"
     end
 
-    private def dispatch(node : Call, targets : Array(Def), position : UInt32, receiver : UInt32, arguments : Array(UInt32), places : Array(UInt32)?) : Nil
-      target = targets[position]
-      slots = proc_call?(target) ? (places || arguments) : arguments
-      if position + 1_u32 < targets.size
-        # The semantic pass orders the applicable definitions by specificity.
-        tested = false
-        unless static_receiver?(node, target, receiver)
-          if proc_call?(target)
-            # Each proc type of the receiver has a target of its own.
-            code.load(receiver).test(@plan.index(target.owner))
-          else
-            test_type(receiver, @frame.types[receiver], target.owner)
-          end
-          tested = true
-        end
-        arguments.each_with_index(0_u32) do |slot, index|
-          expected = target.args[index].type
-          actual = @frame.types[slot]
-          next if actual == expected
-          # A value of one static type fits every definition that the frontend
-          # chose. invoke_target converts a number or a proc where they differ.
-          next if scalar?(actual) || actual.is_a?(ProcInstanceType)
-          # Proc(Int32) implements Proc(Nil), but the two overloads have
-          # distinct type IDs. A wrapper would hide the original signature.
-          next if @plan.matches_overload?(actual, expected)
-          test_type(slot, actual, expected, for_overload: true)
-          code.op(0x71) if tested
-          tested = true
-        end
-        # Every value fits this definition, so no later one can run.
-        return invoke_target(node, target, receiver, slots) unless tested
-        enter(4, @plan.storage(node.type))
-        invoke_target(node, target, receiver, slots)
-        code.op(5)
-        dispatch(node, targets, position + 1_u32, receiver, arguments, places)
-        leave
-      else
-        invoke_target(node, target, receiver, slots)
+    private alias LayoutTest = {UInt32, Array(Type)}
+
+    # Decide eligibility before emitting any test. A later parameter may
+    # rule out this definition even when the receiver type varies.
+    private def overload_tests(node : Call, target : Def, receiver : UInt32, arguments : Array(UInt32)) : Array(LayoutTest)?
+      tests = [] of LayoutTest
+      unless static_receiver?(node, target, receiver)
+        return unless add_layout_test(tests, receiver, target.owner)
       end
+      arguments.each_with_index(0_u32) do |slot, index|
+        # Native dispatch skips literal and numeric autocasts. In contrast,
+        # one fixed proc can select a different target beside a varying value.
+        next if node.args[index].supports_autocast?(!@program.has_flag?("no_number_autocast"))
+        return unless add_layout_test(tests, slot, target.args[index].type)
+      end
+      tests
+    end
+
+    private def add_layout_test(tests : Array(LayoutTest), slot : UInt32, expected : Type) : Bool
+      decision = @plan.match(@frame.types[slot], expected)
+      if decision.is_a?(TypePlanner::ConstantMatch)
+        decision.always?
+      else
+        tests << {slot, decision}
+        true
+      end
+    end
+
+    private def dispatch(node : Call, targets : Array(Def), receiver : UInt32, arguments : Array(UInt32), places : Array(UInt32)?) : Nil
+      # A direct call can convert a value to its sole parameter type.
+      if targets.size == 1
+        invoke_target(node, targets.first, receiver, arguments)
+        return
+      end
+
+      # Preserve semantic specificity order. A definition with no tests
+      # covers every remaining combination. Skip impossible definitions.
+      choices = [] of {Def, Array(LayoutTest)}
+      targets.each do |target|
+        if tests = overload_tests(node, target, receiver, arguments)
+          choices << {target, tests}
+          break if tests.empty?
+        end
+      end
+      node.raise "wasm32-gc does not support overload selection for #{node.name}" if choices.empty?
+      choices.each_with_index(0_u32) do |choice, position|
+        target, tests = choice
+        last = position + 1_u32 == choices.size
+        unless last
+          tests.each_with_index(0_u32) do |test, index|
+            test_layouts(test[0], test[1])
+            code.op(0x71) unless index == 0_u32
+          end
+          enter(4, @plan.storage(node.type))
+        end
+        slots = proc_call?(target) ? (places || arguments) : arguments
+        invoke_target(node, target, receiver, slots)
+        code.op(5) unless last
+      end
+      (choices.size.to_u32 - 1_u32).times { leave }
     end
 
     # Returns whether *target* accepts the receiver without a runtime test.
@@ -1048,7 +1061,7 @@ module Crystal::WasmGC
         if types = handler.types
           code.i(0)
           types.each do |type|
-            test_type(exception, @program.object, type.type.instance_type)
+            test_type(exception, @program.exception.virtual_type, type.type.instance_type)
             code.op(0x72)
           end
         else

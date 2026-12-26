@@ -467,7 +467,7 @@ describe "WasmGC representation boundaries" do
     end
 
     context "just past the boundary" do
-      it "refuses an ambiguous adaptation of a nonreturning callback before publication" do
+      it "refuses a runtime query that would depend on the chosen proc wrapper" do
         source = <<-'CRYSTAL'
           def stop : NoReturn
             raise "boom"
@@ -476,13 +476,249 @@ describe "WasmGC representation boundaries" do
           puts action.is_a?(Proc(Int32))
           puts action.is_a?(Proc(String))
           CRYSTAL
-        error = expect_raises(ManagedCompilationError, /refusal\.cr:4:/) { compile_refusal(source) }
-        (error.message || "").should contain("wasm32-gc does not support ambiguous proc conversion")
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:5:6/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support runtime type tests for Proc(Int32)")
       end
     end
   end
 
-  describe "#matches_overload?" do
+  describe "#buffer_element" do
+    it "keeps mixed array slots boxed across growth and a replacement" do
+      source = <<-'CRYSTAL'
+        list_of_entries = Array(Int32 | String | Nil).new(1_u8)
+        list_of_entries << 5
+        saved = 0_u8
+        initial = list_of_entries[saved]
+        puts initial if initial
+        list_of_entries << "five"
+        first = list_of_entries[saved]
+        last = list_of_entries[-1]
+        puts first if first
+        puts last if last
+        list_of_entries[0_u32] = nil
+        puts "missing" unless list_of_entries[saved]
+        last = list_of_entries[-1]
+        puts last if last
+        CRYSTAL
+      expected = "5\n5\nfive\nmissing\nfive\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    context "at the boundary" do
+      it "uses the declared callback type when writing an array or a hash" do
+        source = <<-'CRYSTAL'
+          list_of_jobs = [] of Proc(Nil) | String
+          list_of_jobs << -> { puts "ran"; 1 }
+          job = list_of_jobs[0]
+          if job.is_a?(String)
+            puts job
+          else
+            job.call
+          end
+          table = {} of String => (Proc(Nil) | String)
+          table["key"] = ->{ puts "hash"; 1 }
+          job = table["key"]
+          if job.is_a?(String)
+            puts job
+          else
+            job.call
+          end
+          table["key"] = "replaced"
+          text = table["key"]
+          puts text if text.is_a?(String)
+          CRYSTAL
+        expected = "ran\nhash\nreplaced\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
+      it "copies mutable structs into a mixed array, a hash and a callback parameter" do
+        source = <<-'CRYSTAL'
+          struct Score
+            def initialize(@total : Int32)
+            end
+            def add : Nil
+              @total += 1
+            end
+            def total : Int32
+              @total
+            end
+          end
+          score = Score.new(9)
+          list_of_scores = [] of Score | String
+          list_of_scores << score
+          table = {} of String => (Score | String)
+          table["key"] = score
+          score.add
+          previous = list_of_scores[0]
+          puts previous.total if previous.is_a?(Score)
+          previous = table["key"]
+          puts previous.total if previous.is_a?(Score)
+          report = ->(result : Score | String) do
+            if result.is_a?(Score)
+              result.add
+              puts result.total
+            else
+              puts result
+            end
+          end
+          report.call(score)
+          report.call("next")
+          puts score.total
+          CRYSTAL
+        expected = "9\n9\n11\nnext\n10\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a type outside the mixed element union before writing a module" do
+        expect_raises(ManagedCompilationError, /Int32.*String|String.*Int32/) do
+          compile_refusal("values = [] of Int32 | String\nvalues << true")
+        end
+      end
+    end
+  end
+
+  describe "#match" do
+    it "selects a generic class, a generic subclass and the unrelated fallback" do
+      source = <<-'CRYSTAL'
+        class Parent
+        end
+        class Leaf(T) < Parent
+        end
+        class Child(T) < Leaf(T)
+        end
+        class Other < Parent
+        end
+        def choose(index : Int32) : Parent
+          return Leaf(Int32).new if index == 0
+          return Child(String).new if index == 1
+          Other.new
+        end
+        def show(value : Parent) : Nil
+          puts value.is_a?(Leaf)
+          case value
+          when Leaf
+            puts "leaf"
+          else
+            puts "other"
+          end
+        end
+        show(choose(0))
+        show(choose(1))
+        show(choose(2))
+        CRYSTAL
+      expected = "true\nleaf\ntrue\nleaf\nfalse\nother\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "matches a class family in method overloads with a base class fallback" do
+      source = <<-'CRYSTAL'
+        class Base
+        end
+        class Leaf(T) < Base
+        end
+        class Other < Base
+        end
+        def show(entry : Leaf) : Nil
+          puts "leaf"
+        end
+        def show(entry : Base) : Nil
+          puts "base"
+        end
+        def pick(flag : Bool)
+          flag ? Leaf(Int32).new : Other.new
+        end
+        show(pick(true))
+        show(pick(false))
+        CRYSTAL
+      expected = "leaf\nbase\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "uses the exact type of a single proc beside a varying argument" do
+      source = <<-'CRYSTAL'
+        def run(value : Int32, job : Proc(Nil)) : Nil
+          puts "int nil"
+        end
+        def run(value : String, job : Proc(Nil)) : Nil
+          puts "string nil"
+        end
+        def run(value : Int32, job : Proc(Int32)) : Nil
+          puts "int int"
+        end
+        def run(value : String, job : Proc(Int32)) : Nil
+          puts "string int"
+        end
+        def pick(flag : Bool)
+          flag ? 5 : "a"
+        end
+        run(pick(true), -> { 1 })
+        run(pick(false), -> { 1 })
+        run(pick(true), -> { nil })
+        run(pick(false), -> { nil })
+        CRYSTAL
+      expected = "int int\nstring int\nint nil\nstring nil\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "dispatches each stored member of a union parameter before adapting the argument" do
+      source = <<-'CRYSTAL'
+        def run(job : Proc(Nil) | String) : Nil
+          puts "nil or string"
+        end
+        def run(job : Proc(Int32)) : Nil
+          puts "int"
+        end
+        def pick(number : Int32)
+          return -> { 1 } if number == 0
+          return -> { nil } if number == 1
+          "s"
+        end
+        run(pick(0))
+        run(pick(1))
+        run(pick(2))
+        CRYSTAL
+      expected = "int\nnil or string\nnil or string\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "converts argument values to the callback signature and retains evaluation order" do
+      source = <<-'CRYSTAL'
+        def produce(number : Int32) : Int32
+          puts number
+          number
+        end
+        use = ->(job : Proc(Nil) | String) do
+          if job.is_a?(String)
+            puts job
+          else
+            job.call
+          end
+          nil
+        end
+        use.call(-> { puts "ran"; 1 })
+        use.call("here")
+        show = ->(first : Int32 | String, second : Int32?) do
+          puts first
+          puts second if second
+          puts second.nil?
+        end
+        show.call(produce(3), produce(4))
+        show.call("s", nil)
+        CRYSTAL
+      expected = "ran\nhere\n3\n4\n3\n4\nfalse\ns\ntrue\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
     it "tests the stored signature through a callback type alias" do
       source = <<-'CRYSTAL'
         alias Operation = Proc(Int32) | Proc(Nil)

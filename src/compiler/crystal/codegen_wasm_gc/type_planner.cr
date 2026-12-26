@@ -38,21 +38,64 @@ module Crystal::WasmGC
       end
     end
 
-    # Returns whether every runtime alternative fits the proposed overload
-    # directly. A proc adapter changes the signature, hence the type ID.
-    def matches_overload?(actual : Type, expected : Type) : Bool
-      return false unless actual.implements?(expected)
-      runtime_members(actual).all? do |member|
-        if member.is_a?(ProcInstanceType)
-          runtime_members(expected).includes?(member)
-        else
-          member.implements?(expected)
+    # A constant answer consumes no run-time test. A nonempty list names
+    # the layouts to test, with Nil represented by a null reference.
+    enum ConstantMatch : UInt8
+      Always
+      Never
+    end
+
+    # Returns whether the source always or never matches the requested
+    # runtime type, or the concrete heap types that decide between them.
+    # Each proc signature is distinct even if a result can be discarded.
+    def match(source : Type, target : Type) : ConstantMatch | Array(Type)
+      source = source.remove_alias.remove_typedef
+      target = target.remove_alias.remove_typedef
+      return ConstantMatch::Always if source == target
+      available = runtime_members(source)
+      return ConstantMatch::Never if available.empty?
+      candidates = [] of Type
+      collect_layouts(target, candidates)
+      candidates.select! { |candidate| available.any? { |member| matches_layout?(member, candidate) } }
+      return ConstantMatch::Never if candidates.empty?
+      if available.all? { |member| candidates.any? { |candidate| matches_layout?(member, candidate) } }
+        return ConstantMatch::Always
+      end
+      candidates
+    end
+
+    # A class has a single heap root that includes its subclasses. A module
+    # or a generic family can have several independent implementations.
+    private def collect_layouts(type : Type, candidates : Array(Type)) : Nil
+      type = type.remove_alias.remove_typedef.devirtualize
+      if type.is_a?(UnionType)
+        type.union_types.each { |member| collect_layouts(member, candidates) }
+      elsif shared_reference?(type)
+        runtime_members(type).each do |member|
+          next if member == type || shared_reference?(member)
+          candidates << member unless candidates.includes?(member)
         end
+      else
+        candidates << type unless candidates.includes?(type)
       end
     end
 
+    # Follow the same parent chain as #index. A boxed primitive or proc
+    # only matches another boxed primitive or proc of exactly its own type.
+    private def matches_layout?(member : Type, target : Type) : Bool
+      member = member.remove_alias.remove_typedef.devirtualize
+      return true if member == target
+      return false if member.nil_type? || target.is_a?(PrimitiveType | ProcInstanceType)
+      parent = member.superclass
+      while parent
+        return true if parent == target
+        parent = parent.superclass
+      end
+      false
+    end
+
     private def shared_reference?(type : Type) : Bool
-      type.module? || type.is_a?(GenericClassType)
+      type.module? || type.devirtualize.is_a?(GenericClassType)
     end
 
     # Returns the stack representation or, when *packed*, the field or array
@@ -151,7 +194,9 @@ module Crystal::WasmGC
       concrete.struct? && !concrete.abstract? && !concrete.is_a?(PrimitiveType) && !concrete.proc? && !buffer_element(concrete)
     end
 
-    private def buffer_element(type : Type) : Type?
+    # Returns the element type declared by a managed buffer, or nil for
+    # another type. The call argument can have a narrower static type.
+    def buffer_element(type : Type) : Type?
       return unless type.is_a?(GenericClassInstanceType)
       return unless type.generic_type == @program.types["Buffer"]?
       type.type_vars["T"].type
