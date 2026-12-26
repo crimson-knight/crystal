@@ -768,6 +768,40 @@ end
 
 describe Crystal::FrontendMemoryLimit do
   describe ".reset" do
+    it "returns the host callback after cold and unchanged checks with a cap" do
+      with_tempfile("capped-session.cr") do |entry|
+        File.write(entry, "1\n")
+        original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", memory_limit_bytes: 4_294_967_295_i64)
+        {"cold_full", "unchanged"}.each do |mode|
+          response = session.check(request)
+          response.exit_code.should eq(0_u8)
+          response.mode.should eq(mode)
+          Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+        end
+      end
+    end
+
+    context "at the boundary of a cold handoff" do
+      it "releases the cap before returning a decision to the host" do
+        with_tempfile("capped-pause.cr") do |entry|
+          File.write(entry, "1\n")
+          original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", memory_limit_bytes: 4_294_967_295_i64)
+          pause = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "fresh heap") do
+            session.check(request, pause_before_full: true)
+          end
+          pause.retyped.should be_nil
+          session.@kept_state.should be_nil
+          Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+          session.check(request).mode.should eq("cold_full")
+          Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(original.pointer)
+        end
+      end
+    end
+
     context "just past the boundary of a valid request" do
       it "restores the callback on an invalid entry after installing a limit" do
         original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
