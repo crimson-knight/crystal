@@ -63,6 +63,9 @@
 # commits (fetch-depth: 0).
 #
 # Inputs, from the workflow:
+#   LINUX_ARM_PATHS       additional Linux ARM roles, using the same glob syntax
+#   LINUX_ARCHES_OUTPUT   output path for the Linux matrix. When supplied
+#                         on a pull request, LINUX_ARM_PATHS is required.
 #   EVENT_NAME            github.event_name
 #   BASE_SHA              github.event.pull_request.base.sha (pull requests)
 #   HEAD_SHA              github.event.pull_request.head.sha (pull requests)
@@ -117,6 +120,9 @@ readonly flags_macos_arm64_has='darwin|macos|apple|unix|aarch64'
 # The existing OS branch check handles shared code. Check CPU flags too and
 # retain Linux code before applying the macOS-only skip_file exclusion.
 readonly linux_arm_branch='flag\?[[:space:]]*\(?[[:space:]]*(:|")(aarch64|arm64|x86_64|linux|gnu|musl)"?([^A-Za-z0-9_]|$)|\.(aarch64|arm64|x86_64|linux)\?'
+# Also catch unlisted code that spells an architecture as a triple, a
+# quoted name or a regex, and shared operations sensitive to CPU ordering.
+readonly arm_words='(^|[^[:alnum:]_])(aarch64|arm64|Atomic|Float32x4|Int32x4|:acquire|:release|:relaxed|:acq_rel|:seq_cst)([^[:alnum:]_]|$)'
 linux_only_reason=""
 
 decide() {
@@ -186,6 +192,16 @@ for pattern in "${list_of_patterns[@]}"; do
     refuse "NATIVE_BINDING_PATHS pattern '${pattern}' uses a character or a '**' this script does not read"
   list_of_regexes+=("${regex}")
 done
+
+if [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]]; then
+  read -r -d "" -a linux_patterns <<<"${LINUX_ARM_PATHS:-}" || true
+  [[ "${#linux_patterns[@]}" != 0 ]] || refuse "LINUX_ARM_PATHS is empty"
+  linux_regexes=()
+  for pattern in "${linux_patterns[@]}"; do
+    regex="$(pattern_regex "$pattern")" || refuse "invalid LINUX_ARM_PATHS pattern '$pattern'"
+    linux_regexes+=("$regex")
+  done
+fi
 
 merge_base="$(git merge-base "${base_sha}" "${head_sha}")" ||
   refuse "git finds no merge base of ${base_sha} and ${head_sha}; the checkout needs their history"
@@ -274,10 +290,16 @@ native_content() {
       refuse "git cannot read ${changed_file} at ${revision}"
     contents="$(code_of "${contents}")" ||
       refuse "cannot read the code of ${changed_file} at ${revision}"
-    if [[ "$changed_file" =~ (^|[/_.-])(aarch64|arm64)([/_.-]|$) || "$contents" =~ $linux_arm_branch ]]; then
+    if [[ "$changed_file" =~ (^|[/_.-])(aarch64|arm64)([/_.-]|$) ||
+          "$contents" =~ $linux_arm_branch || "$contents" =~ $arm_words ]]; then
       linux_match="$changed_file selects Linux or an architecture"
     fi
-    if skips_macos_arm64 "${contents}"; then
+    # A Darwin exclusion can leave assembly and new C bindings live on
+    # Linux. Sample and library sources are additional Linux inputs only.
+    if [[ "$kind" == linux ]] || skips_macos_arm64 "$contents"; then
+      if [[ "$contents" =~ $declaration_regex || "$contents" =~ $platform_branch_regex ]]; then
+        linux_match="$changed_file contains platform code outside the Mac scan"
+      fi
       continue
     fi
     if [[ "${kind}" == source ]] && grep -qE "${declaration_regex}" <<<"${contents}"; then
@@ -306,6 +328,7 @@ while IFS= read -r changed_file; do
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
     src/*.cr | spec/*.cr) ;;
+    samples/*.cr | lib/*.cr) [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]] || continue ;;
     *) continue ;;
   esac
   for regex in "${list_of_regexes[@]}"; do
@@ -323,6 +346,17 @@ list_of_matches=()
 while IFS= read -r changed_file; do
   [[ -n "${changed_file}" ]] || continue
   changed_count=$((changed_count + 1))
+  if [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]]; then
+    for regex in "${linux_regexes[@]}"; do
+      if [[ "$changed_file" =~ $regex ]]; then
+        linux_only_reason="$changed_file matches LINUX_ARM_PATHS"
+        break
+      fi
+    done
+    case "$changed_file" in
+      \"*|*.c|*.cpp|*.cc|*.h|*.hpp|*.s|*.S) linux_only_reason="$changed_file is a native or quoted path" ;;
+    esac
+  fi
   for regex in "${list_of_regexes[@]}"; do
     if [[ "${changed_file}" =~ ${regex} ]]; then
       list_of_matches+=("${changed_file} (listed)")
@@ -331,9 +365,12 @@ while IFS= read -r changed_file; do
   done
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
-    src/*.cr | spec/*.cr)
-      kind=source
-      if [[ "$changed_file" == spec/* ]]; then kind=spec; fi
+    src/*.cr | spec/*.cr | samples/*.cr | lib/*.cr)
+      case "$changed_file" in
+        src/*) kind=source ;;
+        spec/*) kind=spec ;;
+        *) [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]] || continue; kind=linux ;;
+      esac
       # native_content runs in a subshell, so its refusal (exit 2) is
       # passed on here rather than read as "not native".
       content_status=0

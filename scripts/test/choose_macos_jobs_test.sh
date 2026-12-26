@@ -81,6 +81,12 @@ workflow_native_binding_paths="$(awk '
   reading { print }
 ' "${WORKFLOW}")"
 readonly workflow_native_binding_paths
+workflow_linux_arm_paths="$(awk '
+  /^  LINUX_ARM_PATHS: >-$/ { reading = 1; next }
+  reading && /^ {0,2}[^ ]/ { exit }
+  reading { print }
+' "$WORKFLOW")"
+readonly workflow_linux_arm_paths
 pattern_count="$(wc -w <<<"${workflow_native_binding_paths}" | tr -d ' ')"
 if [[ "${pattern_count}" -lt 30 ]]; then
   echo "FAIL reading NATIVE_BINDING_PATHS from ${WORKFLOW}: ${pattern_count} patterns"
@@ -359,7 +365,8 @@ expect_architectures() {
   : >"$file"
   case_count=$((case_count + 1))
   output="$(cd "$repository" && EVENT_NAME="$event" BASE_SHA="$base_sha" HEAD_SHA="$head" \
-    NATIVE_BINDING_PATHS="$workflow_native_binding_paths" LINUX_ARCHES_OUTPUT="$file" "$CHOOSE" 2>"$reason")" || status=$?
+    NATIVE_BINDING_PATHS="$workflow_native_binding_paths" LINUX_ARM_PATHS="$workflow_linux_arm_paths" \
+    LINUX_ARCHES_OUTPUT="$file" "$CHOOSE" 2>"$reason")" || status=$?
   if [[ "$expected" == error ]]; then
     if [[ "$status" == 2 && -z "$output" && ! -s "$file" ]] &&
        grep -qF 'HEAD_SHA is empty for a pull request' "$reason"; then
@@ -404,6 +411,52 @@ GITHUB_REF=refs/tags/v1.22.3-incremental-12 expect_architectures "$both" "releas
 expect_architectures "$both" "manual" workflow_dispatch ""
 expect_architectures "$both" "missing event" "" ""
 expect_architectures error "missing head" pull_request ""
+for bad in "" 'src/**/wrong'; do
+  status=0
+  : >"$fixture_directory/arches"
+  EVENT_NAME=pull_request BASE_SHA="$base_sha" HEAD_SHA="$docs_head_sha" \
+    NATIVE_BINDING_PATHS="$workflow_native_binding_paths" LINUX_ARM_PATHS="$bad" \
+    LINUX_ARCHES_OUTPUT="$fixture_directory/arches" "$CHOOSE" >"$fixture_directory/stdout" 2>"$fixture_directory/stderr" || status=$?
+  case_count=$((case_count + 1))
+  if [[ "$status" != 2 || -s "$fixture_directory/arches" || -s "$fixture_directory/stdout" ]] ||
+     ! grep -qF 'LINUX_ARM_PATHS' "$fixture_directory/stderr"; then
+    echo "FAIL invalid Linux ARM path list: $bad"
+    failure_count=$((failure_count + 1))
+  fi
+done
+
+# A path can be ARM-sensitive without mentioning a CPU. Keep testing the Mac
+# decision too: the Linux safety net must leave the old Mac contract intact.
+expect_linux_only() {
+  local head
+  head="$(pull_request "arm-neighbor-$case_count" "$@")"
+  expect_decision skip "Mac decision stays separate for $2" pull_request "$base_sha" "$head"
+  expect_architectures "$both" "ARM-sensitive $2" pull_request "$head"
+}
+for path in \
+  src/atomic.cr src/primitives.cr src/compiler/crystal/codegen/call.cr \
+  src/compiler/crystal/codegen/line_patch_dwarf.cr src/mutex.cr src/crystal/rw_lock.cr \
+  src/sync/mu.cr src/channel.cr src/channel/select.cr src/fiber/stack_pool.cr \
+  src/fiber/execution_context/scheduler.cr src/crystal/scheduler.cr \
+  src/crystal/mica/regex/lazy_dfa.cr src/crystal/big_num/integer.cr src/float32x4.cr src/int32x4.cr \
+  spec/std/atomic_spec.cr spec/std/thread/race_spec.cr spec/std/fiber/execution_context/pool_spec.cr \
+  spec/compiler/codegen/c_union_spec.cr spec/compiler-cli/fixtures/foreign_exception.cpp \
+  spec/compiler/data/loader/foo.c samples/Makefile samples/mt_gc_test.cr; do
+  expect_linux_only change "$path"
+done
+expect_linux_only put_file src/newcpu.cr '{%% skip_file if flag?(:darwin) %%}\nlib LibC\nend\nasm("dmb ish")\n'
+expect_linux_only put_file spec/std/not_apple_spec.cr '{%% skip_file if flag?(:apple) %%}\n'
+expect_linux_only put_file src/new_lock.cr 'state = Atomic(Int32).new(0)\n'
+expect_linux_only put_file src/new_order.cr 'state.get(:acquire)\n'
+expect_linux_only put_file src/new_simd.cr 'v = Int32x4.new(0)\n'
+expect_linux_only put_file src/new_arch.cr 'case target.architecture\nwhen "aarch64"\nend\n'
+expect_linux_only put_file samples/arch.cr 'case host\nwhen /aarch64|arm64/\nend\n'
+expect_linux_only put_file lib/demo/asm.cr '{%% if flag?(:arm64) %%}\n{%% end %%}\n'
+expect_architectures "$portable" "plain library file" pull_request \
+  "$(pull_request simple-library put_file lib/demo/plain.cr 'X = 1\n')"
+expect_architectures "$portable" "unrelated sample" pull_request "$(pull_request simple-sample change samples/fibonacci.cr)"
+expect_architectures "$portable" "lock words in comments" pull_request \
+  "$(pull_request comment-only put_file src/plain.cr '# Atomic :release Float32x4 "arm64"\n')"
 
 status=0
 EVENT_NAME=push LINUX_ARCHES_OUTPUT="$fixture_directory" "$CHOOSE" >"$fixture_directory/stdout" \

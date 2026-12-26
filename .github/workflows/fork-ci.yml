@@ -244,6 +244,26 @@ env:
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
+  # These files can change layout, calling conventions, instruction lowering
+  # or memory ordering without containing a target flag. Linux ARM tests
+  # them in addition to NATIVE_BINDING_PATHS. The macOS list stays separate.
+  LINUX_ARM_PATHS: >-
+    src/compiler/crystal/codegen.cr src/compiler/crystal/codegen/**
+    src/atomic.cr src/primitives.cr src/sync.cr src/sync/**
+    src/mutex.cr src/wait_group.cr src/channel.cr src/channel/**
+    src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
+    src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
+    src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
+    src/crystal/mica/regex/cache_pool.cr src/crystal/big_num.cr src/crystal/big_num/**
+    src/float32x4.cr src/int32x4.cr
+    spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
+    spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
+    spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
+    spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
+    spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
+    spec/std/crystal/mica/regex/** spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
+
 jobs:
   no-upstream-merge:
     name: no-upstream-merge
