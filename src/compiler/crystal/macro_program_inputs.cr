@@ -149,10 +149,10 @@ module Crystal
   end
 
   # The content of everything the programs a build's macros ran (`run`) can
-  # read, as `InferReuse::ProgramRunInputs` lists it: the sources each
-  # program was compiled from, the folder tree of each program, the files and
-  # folder trees its arguments name, and the files next to an argument file
-  # (a template's layout), together with the listing of every such folder.
+  # read: the sources each program was compiled from, the folder tree of
+  # each program, the files and folder trees its arguments name, and the
+  # files next to an argument file (a template's layout), together with the
+  # listing of every such folder.
   #
   # Each input is observed before each run that can read it
   # (`#observe_run`) and compared again when the build saves its incremental
@@ -165,9 +165,9 @@ module Crystal
     include JSON::Serializable
 
     # The listing recorded for a folder that could not be read whole (more
-    # than `InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT` entries, or a read
-    # error). It matches no listing, so a build that depends on such a folder
-    # always compiles again.
+    # than `MAXIMUM_ENTRY_COUNT` entries, or a read error). It matches no
+    # listing, so a build that depends on such a folder always compiles
+    # again.
     UNKNOWN_LISTING = ""
 
     # Serializes observations: the build server runs macro programs from
@@ -284,7 +284,8 @@ module Crystal
       nil
     end
 
-    MAXIMUM_ENTRY_COUNT = InferReuse::ChangedFiles::MAXIMUM_ENTRY_COUNT.to_u32
+    # A folder tree holding more entries than this has no usable listing.
+    MAXIMUM_ENTRY_COUNT = 200_000_u32
 
     # A smaller walk budget can exercise the boundary on a small tree.
     # Cache data can never raise the limit used for validation.

@@ -713,7 +713,7 @@ module Crystal
 
     # A program a macro ran (`run`) and its arguments. An incremental build
     # compiles again when a file such a program can read changed (see
-    # `InferReuse::ProgramRunInputs`).
+    # `MacroProgramInputs`).
     record MacroProgramRun, filename : String, list_of_arguments : Array(String) do
       include JSON::Serializable
     end
