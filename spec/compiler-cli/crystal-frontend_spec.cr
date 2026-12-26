@@ -494,3 +494,89 @@ describe "Crystal::Program" do
     end
   end
 end
+
+private def frontend_with_limit(entry : String, flags : Array(String)) : Process::Result
+  capture_result_within([native_frontend, "--no-color", "--prelude=empty", *flags, entry],
+    env: {"CRYSTAL_PATH" => File.expand_path("src")})
+end
+
+describe "Crystal::FrontendMain" do
+  describe ".run" do
+    it "checks an entry without a cap and with a zero cap" do
+      with_tempfile("uncapped.cr") do |entry|
+        File.write(entry, "")
+        frontend_with_limit(entry, [] of String).should be_success
+        frontend_with_limit(entry, %w[--memory-limit 0]).should be_success
+        frontend_with_limit(entry, %w[--memory-limit 0 --collector-off]).should be_success
+        frontend_with_limit(entry, %w[--collector-off --memory-limit 0]).should be_success
+      end
+    end
+
+    context "at the boundary of the guest heap" do
+      it "accepts the largest word with a ceiling one byte below it" do
+        with_tempfile("max-limit.cr") do |entry|
+          File.write(entry, "true\n")
+          frontend_with_limit(entry, %w[--memory-limit 4294967295]).should be_success
+          frontend_with_limit(entry, %w[--memory-limit 4294967295 --collector-off-below 4294967294]).should be_success
+        end
+      end
+
+      it "checks the startup heap before loading a valid or missing prelude" do
+        with_tempfile("startup-cap.cr") do |entry|
+          File.write(entry, "1\n")
+          {"empty", "absent_startup_prelude"}.each do |prelude|
+            flags = ["--prelude=#{prelude}", "--memory-limit", "1"]
+            result = frontend_with_limit(entry, flags)
+            result.status.exit_code.should eq(3)
+            result.error.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+          end
+          frontend_with_limit(entry, %w[--memory-limit 0]).should be_success
+          missing = frontend_with_limit(entry, %w[--memory-limit 0 --prelude=absent_startup_prelude])
+          missing.status.exit_code.should eq(1)
+          missing.error.should contain("can't find file 'absent_startup_prelude'")
+          invalid = frontend_with_limit(entry, %w[--memory-limit 1 --collector-off-below 1])
+          invalid.status.exit_code.should eq(1)
+          invalid.error.should contain("below")
+        end
+      end
+
+      it "exits with status three on a real exhausted heap" do
+        with_tempfile("tiny-limit.cr") do |entry|
+          File.write(entry, "true\n" * 20_000)
+          response = frontend_with_limit(entry, %w[--memory-limit 1])
+          response.status.exit_code.should eq(3)
+          response.error.should contain("Error: out of memory: the type check needs more than the memory limit (--memory-limit)")
+        end
+      end
+    end
+
+    context "just past the boundary of the guest heap" do
+      it "names the original missing, negative, oversized or malformed input" do
+        missing = capture_result_within([native_frontend, "--memory-limit"])
+        missing.status.success?.should be_false
+        missing.status.exit_code.should eq(1)
+        missing.error.should eq("Error: Missing option: --memory-limit\n")
+        with_tempfile("rejected.cr") do |entry|
+          File.write(entry, "true\n")
+          {"-1", "4294967296", "", "NaN", "1G", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809"}.each do |text|
+            rejected = frontend_with_limit(entry, ["--memory-limit", text])
+            rejected.status.exit_code.should eq(1)
+            rejected.error.should eq("Error: memory_limit_bytes must be between 0 and 4294967295, got #{text}\n")
+          end
+        end
+      end
+
+      it "validates both options before installing a one-byte limit in either order" do
+        with_tempfile("bad-ceiling.cr") do |entry|
+          File.write(entry, "true\n")
+          { %w[--memory-limit 1 --collector-off-below 1], %w[--collector-off-below 1 --memory-limit 1] }.each do |options|
+            refused = frontend_with_limit(entry, options)
+            refused.status.success?.should be_false
+            refused.status.exit_code.should eq(1)
+            refused.error.should eq("Error: Invalid --collector-off-below: 1 must be below --memory-limit 1, or the check runs out of memory before it collects\n")
+          end
+        end
+      end
+    end
+  end
+end

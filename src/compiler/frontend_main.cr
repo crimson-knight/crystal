@@ -80,7 +80,8 @@ module Crystal
       FrontendAstDepth.check(root, filename)
     end
 
-    def self.run(args = ARGV) : Nil
+    # Parses one check, validates its size options and runs the frontend.
+    def self.run(args : Array(String) = ARGV) : Nil
       GCTuning.configure_from_env
       target = nil
       prelude = "prelude"
@@ -103,7 +104,12 @@ module Crystal
         opts.on("--error-format FORMAT", "Error output format: text|json (default: text)") { |f| error_format = f }
         opts.on("-D FLAG", "--define FLAG", "Define a compile-time flag for the analyzed program") { |f| defines << f }
         opts.on("--no-color", "Disable colored output") { color = false }
-        opts.on("--memory-limit BYTES", "Most GC heap the check may use; past it, exit 3 with a message") { |bytes| memory_limit_text = bytes }
+        opts.on("--memory-limit BYTES", "GC heap cap in bytes (0 disables, maximum #{FrontendMemoryLimit::MAX_BYTES})") { |bytes| memory_limit_text = bytes }
+        opts.missing_option do |flag|
+          raise OptionParser::MissingOption.new(flag) unless flag == "--memory-limit"
+          STDERR.puts "Error: Missing option: #{flag}"
+          exit 1
+        end
         opts.on("--collector-off", "No collection until the GC heap reaches #{GCTuning::COLLECTOR_OFF_CEILING_BYTES} bytes, then collect (one check per process)") do
           collector_off_ceiling_text = GCTuning::COLLECTOR_OFF_CEILING_BYTES.to_s
         end
@@ -133,22 +139,23 @@ module Crystal
         STDERR.puts "Error: file '#{filenames.first}' does not exist"
         exit 1
       end
-      source_code = File.read(filename)
-
       begin
-        memory_limit = nil
-        if limit_text = memory_limit_text
-          memory_limit = FrontendMemoryLimit.bytes(limit_text)
-          FrontendMemoryLimit.apply(memory_limit)
-        end
-        if ceiling_text = collector_off_ceiling_text
-          GCTuning.turn_off_collector_until(GCTuning.collector_off_ceiling_bytes(ceiling_text, memory_limit))
-        end
+        limit_text = memory_limit_text
+        bytes = limit_text ? FrontendMemoryLimit.request_bytes(limit_text) : 0_u32
+        limit = bytes.to_u64 unless bytes.zero?
+        ceiling = if ceiling_text = collector_off_ceiling_text
+                    GCTuning.collector_off_ceiling_bytes(ceiling_text, limit)
+                  end
+        # A collector-off fallback must chain to the limit's exit handler.
+        # Validate both settings before either one changes global GC state.
+        FrontendMemoryLimit.apply(bytes.to_u64)
+        GCTuning.turn_off_collector_until(ceiling) if ceiling
       rescue ex : Crystal::Error
         STDERR.puts "Error: #{ex.message}"
         exit 1
       end
 
+      source_code = File.read(filename)
       profile = profile_path.try { |path| FrontendTargetProfile.load(path) }
       target ||= profile.try(&.target)
 

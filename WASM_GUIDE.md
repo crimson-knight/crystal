@@ -553,6 +553,23 @@ absolute source paths:
 `__FILE__` and `__DIR__` in your own code still expand to absolute paths.
 Check a build with `strings app.wasm | grep -c "$HOME"`, which should print 0.
 
+## Limiting the frontend heap
+
+The frontend command accepts `--memory-limit` in bytes from 0 through
+4,294,967,295 on both native and wasm32 builds. Zero or omission selects
+an uncapped check. Previously, zero failed and a native command could
+accept a number too large for a wasm32 word. Callers that parse native
+limits directly with `FrontendMemoryLimit.bytes` retain that method's
+positive host-size range.
+
+A positive cap includes the heap already allocated at the start of the
+check. A cap smaller than that heap exits with status 3 even for a tiny
+source. Leave room for other linear memory, stack space and the host. A collector-off ceiling must be lower
+than the cap. The frontend rejects an invalid setting with exit 1 and
+reports actual heap exhaustion with exit 3. In an embedding process,
+call `FrontendMemoryLimit.reset` when a check ends to release the cap
+and restore the prior allocation-failure callback.
+
 ## Checking a project with templates
 
 The LLVM-free frontend expands `ECR.render` in process. Mount the standard
