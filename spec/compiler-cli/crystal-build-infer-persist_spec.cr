@@ -142,6 +142,21 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "types a statement after the end of an added or removed method afresh" do
+    with_project("infer-persist-shared-line") do |project|
+      main = "class Runner\n  def other\n    1\n  end\nend\nputs 11\n"
+      added = main.sub("  def other", "  def spare : Int32\n    1\n  end; puts 7\n\n  def other")
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+
+      project.write("main.cr", added)
+      expect_build(project, "7\n11\n", reused: false)
+
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+    end
+  end
+
   it "adds a method an edited body calls, and types a new class fresh" do
     with_project("infer-persist-new-method") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
@@ -157,6 +172,16 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
       # The fresh build wrote a new snapshot.
       project.write("main.cr", (added + "class Other\nend\nputs Other.new.is_a?(Other)\n").sub("    5\n", "    6\n"))
       expect_build(project, "Hello world\n17\n0\ntrue\n", reused: true)
+    end
+  end
+
+  it "verifies removal of an original method from a saved program" do
+    with_project("infer-persist-original-remove") do |project|
+      main = "class Runner\n  def configure; 3; end\n  def other; 1; end\nend\nputs 11\n"
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
+      expect_build(project, "11\n", reused: true)
     end
   end
 
