@@ -366,3 +366,117 @@ check(!Rule.new(build.fetch("if"),v).result,"canceled run started a Mac")
   end
 end
 puts "ok   Mac scheduling, runner dependencies, coverage and release roster"
+
+# A live witness can change between the two reads. Hold five jobs fixed
+# (including one running job) and vary every order of the remaining four.
+class MacRosterStates
+  def initialize(folder)
+    @folder = folder
+  end
+
+  def changes(items)
+    positions = items.each_index.to_a
+    missing = [0,1,2,3] - items.map { |value| value & 3 }
+    missing.each do |id|
+      (0..items.size).each { |i| yield :add, items.dup.insert(i,id) }
+    end
+    positions.each do |i|
+      rest = items.dup
+      old = rest.delete_at(i)
+      yield :remove, rest
+      yield :replace, rest.dup.insert(i,old ^ 4)
+      yield :rename, rest.dup.insert(i,old ^ 8)
+      yield :move, rest.dup.insert(i,old ^ 16)
+      missing.each { |id| yield :replace, rest.dup.insert(i,id) }
+    end
+    items.permutation { |order| yield :reorder, order if order != items }
+  end
+
+  def roster(original,items)
+    middle = items.map do |key|
+      job = original.fetch(1 + (key & 3)).dup
+      job["conclusion"] = "failure" if key & 4 != 0
+      job["name"] += " renamed" if key & 8 != 0
+      job["run_id"] = 103 if key & 16 != 0
+      job
+    end
+    [original.first] + middle + original.drop(5)
+  end
+
+  def check_pair(first, last, age = 90, advance = 0, updated = -1)
+    f = PushFixture.new(@folder)
+    f.age(age)
+    f.live
+    original = f.jobs.dup
+    f.prior["updated_at"] = (f.now+updated).iso8601
+    apply = lambda do |items|
+      f.jobs.replace(roster(original,items))
+      f.page["total_count"] = f.jobs.size
+    end
+    apply.call(first)
+    f.on_final = -> { apply.call(last); f.now += advance }
+    summary, output = f.env.values_at("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")
+    [summary, output].each { |file| File.unlink(file) if File.file?(file) }
+    MacPush.new(f.env,f.method(:fetch),-> { f.now }).perform
+    check(!f.calls.include?(:unknown),"unexpected API call")
+    skip = File.file?(output) && File.read(output) == "superseded=1\n"
+    check(skip == File.file?(summary),"summary and decision differ")
+    if skip
+      check(f.calls.count("actions/runs/104/jobs?filter=latest&per_page=100") == 2,"stale live assignment")
+      check(File.read(summary).include?("Branch run 104"),"other proof")
+    end
+    skip
+  end
+
+  def perform
+    all = [0,1,2,3]
+    check(!check_pair(all,all,90,0,1),"used a future update")
+    check(check_pair(all,all,0),"age zero")
+    check(check_pair(all,all,43_199),"last fresh instant")
+    check(!check_pair(all,all,43_199,1),"became stale while checking")
+    check(!check_pair(all,all,43_200),"expired before checking")
+    check(check_pair(all,all),"restored live assignment")
+    starts = (0..4).flat_map { |n| all.permutation(n).to_a }
+    edits, pairs, edges = Hash.new(0), Hash.new(0), {}
+    starts.each do |before|
+      starts.each { |after| edges[[before,after]] = true }
+      changes(before) do |kind, during|
+        edits[kind] += 1
+        edges[[before,during]] = edges[[during,during]] = true
+        changes(during) do |next_kind, after|
+          pairs[[kind,next_kind]] += 1
+          edges[[before,after]] = edges[[during,after]] = edges[[after,after]] = edges[[after,before]] = true
+        end
+      end
+    end
+    check(starts.size == 65 && edits.size == 6 && pairs.size == 36,"incomplete roster edits")
+    fresh = {}
+    edges.each_key do |a,b|
+      [a,b].each do |state|
+        next if fresh.key?(state)
+        fresh[state] = check_pair(state,state)
+        check(fresh[state] == (state.sort == all),"wrong fresh roster: #{state}")
+      end
+    end
+    skips = 0
+    edges.each_key do |a,b|
+      actual = check_pair(a,b)
+      check(actual == (fresh.fetch(a) && fresh.fetch(b)),"stale witness #{a} to #{b}")
+      skips += 1 if actual
+    end
+    "65 ordered starts, #{edits.values.sum} single changes, #{pairs.values.sum} pairs, #{pairs.size} kinds, " \
+      "#{fresh.size} fresh decisions, #{edges.size} transitions, #{skips} skips"
+  end
+end
+
+Dir.mktmpdir("rosters-") do |folder|
+  previous = $stdout
+  begin
+    $stdout = File.open(File::NULL,"w")
+    result = MacRosterStates.new(folder).perform
+  ensure
+    $stdout.close
+    $stdout = previous
+  end
+  puts "ok   #{result}"
+end
