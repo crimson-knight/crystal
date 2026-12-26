@@ -168,6 +168,32 @@ describe "Compiler with --incremental: skipping the linker" do
     end
   end
 
+  it "reports a missing input after a change and preserves the last successful executable" do
+    with_tempfile("link_skip_lost_input") do |directory|
+      helper, program = write_program(directory)
+      executable = File.join(directory, "program")
+      build_incrementally(program, executable)
+      build_incrementally(program, executable).compilation_skipped?.should be_true
+      Process.capture(executable).should eq("111\n")
+
+      File.write(helper, HELPER_SOURCE.sub("110", "1200"))
+      build_incrementally(program, executable).compilation_skipped?.should be_false
+      Process.capture(executable).should eq("1201\n")
+      previous_digest = digest_of(executable)
+
+      File.delete(helper)
+      expect_raises(Crystal::CodeError, "can't find file './helper'") do
+        build_incrementally(program, executable)
+      end
+      digest_of(executable).should eq(previous_digest)
+      Process.capture(executable).should eq("1201\n")
+
+      File.write(helper, HELPER_SOURCE)
+      build_incrementally(program, executable).compilation_skipped?.should be_false
+      Process.capture(executable).should eq("111\n")
+    end
+  end
+
   it "links again when a build-shape setting returns to a value whose objects are still cached" do
     with_tempfile("link_skip_segments") do |directory|
       _, program = write_program(directory, SEGMENTED_HELPER_SOURCE)
