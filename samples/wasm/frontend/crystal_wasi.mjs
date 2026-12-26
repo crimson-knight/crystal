@@ -61,8 +61,11 @@ export class MemoryFileSystem {
     return node;
   }
 
-  // Loads a bundle: { "files": { "/abs/path": "utf-8 text", ... } }.
+  // Older bundles infer directories from files. Explicit dirs preserve empty wildcard roots.
   loadBundle(bundle) {
+    if (Array.isArray(bundle.dirs)) {
+      for (const dir of bundle.dirs) this.mkdirs(dir);
+    }
     const encoder = new TextEncoder();
     let bytes = 0;
     for (const [path, text] of Object.entries(bundle.files)) {

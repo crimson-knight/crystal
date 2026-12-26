@@ -528,6 +528,8 @@ jobs:
       BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
       WASM_LIBS_VERSION: 0.0.3
       WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      NODE_VERSION: 24.24.0
+      NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
       WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
     defaults:
       run:
@@ -538,7 +540,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen and the wasm32 libraries, verified by sha256
+      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen, Node and the wasm32 libraries, verified by sha256
         run: |
           mkdir -p .ci/tools/bin .ci/wasm-libs "$RUNNER_TEMP/downloads"
           cd "$RUNNER_TEMP/downloads"
@@ -564,9 +566,18 @@ jobs:
           curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
           echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
           tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+
+          curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
+          echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -
+          tar -xJf node.tar.xz "node-v${NODE_VERSION}-linux-x64/bin/node"
+          install -m 755 "node-v${NODE_VERSION}-linux-x64/bin/node" "$GITHUB_WORKSPACE/.ci/tools/bin/node"
           rm -rf "$RUNNER_TEMP/downloads"
 
           "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+
+      - name: Build and load browser source bundles
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/build_bundle_spec.mjs
 
       - name: Prepare the build image
         run: |
