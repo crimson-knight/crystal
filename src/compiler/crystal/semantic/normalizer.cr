@@ -70,12 +70,18 @@ module Crystal
         group = merged.statement_group(statement)
         if group && outer
           copies ||= {} of Expressions::StatementGroup => Expressions::StatementGroup
-          group = group.inside(outer, copies)
+          group = nest_group(group, outer, copies)
         end
         if mark = group || outer
           list.mark_statement(statement, mark)
         end
       end
+    end
+
+    # Clones share immutable marks. Nesting one copy leaves the other alone.
+    private def nest_group(group : Expressions::StatementGroup, outer : Expressions::StatementGroup,
+                           copies : Hash(Expressions::StatementGroup, Expressions::StatementGroup)) : Expressions::StatementGroup
+      copies[group] ||= Expressions::StatementGroup.new(group.parent.try { |parent| nest_group(parent, outer, copies) } || outer)
     end
 
     def transform(node : Call)

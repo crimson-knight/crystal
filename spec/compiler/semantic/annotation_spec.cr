@@ -1425,6 +1425,42 @@ describe Crystal::TopLevelVisitor do
 end
 
 describe Crystal::MainVisitor do
+  describe "#visit_body" do
+    it "keeps the selection within a yielded block" do
+      expect_only_flag_thread_local("run { @[ThreadLocal]; (1; @@flag = 1) }")
+    end
+
+    context "at the boundary" do
+      it "allows a captured block to end with the selected group" do
+        expect_only_flag_thread_local("capture { @[ThreadLocal]; (1; @@flag = 1) }")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a dangling tag in a captured block" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("capture { 1; @[ThreadLocal] }; @@flag = 1") }
+      end
+    end
+  end
+
+  describe "#end_visit_any" do
+    it "takes a tag before a group" do
+      expect_only_flag_thread_local("@[ThreadLocal]; (1; @@flag = 1)")
+    end
+
+    context "at the boundary" do
+      it "takes a tag on the last write in a group" do
+        expect_only_flag_thread_local("(1; @[ThreadLocal]; @@flag = 1)")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a tag at the end of a group in a value" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("x = (1; @[ThreadLocal]); @@flag = 1") }
+      end
+    end
+  end
+
   describe "#visit" do
     it "accepts a plain local declaration" do
       assert_type("value : Int32; value = 1") { int32 }
@@ -2146,6 +2182,24 @@ describe Crystal::MainVisitor do
 end
 
 describe Crystal::SemanticVisitor do
+  describe "#end_visit_any" do
+    it "passes a macro annotation to a group" do
+      expect_only_flag_thread_local("{% begin %} @[ThreadLocal] {% end %}; (1; @@flag = 1)")
+    end
+
+    context "at the boundary" do
+      it "passes a verbatim annotation through empty macro output" do
+        expect_only_flag_thread_local("{% verbatim do %}@[ThreadLocal]{% end %}; nothing; (@@other; @@flag = 1)")
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a verbatim annotation inside its own group" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("(1; {% verbatim do %}@[ThreadLocal]{% end %}); @@flag = 1") }
+      end
+    end
+  end
+
   describe "#process_annotations" do
     it "keeps the type of a method with a defined annotation" do
       assert_type(%(@[Deprecated("x")]\ndef old; 1; end\nold)) { int32 }
@@ -2327,6 +2381,46 @@ describe Crystal::SemanticVisitor do
             Container.read
             CRYSTAL
         end
+      end
+    end
+  end
+end
+
+describe Crystal::Call do
+  describe "#instantiate" do
+    it "selects the write inside a called method" do
+      expect_only_flag_thread_local("@[ThreadLocal]; (1; setflag)")
+    end
+
+    context "at the boundary" do
+      it "keeps a guarded write at the end of the selected group" do
+        expect_only_flag_thread_local("@[ThreadLocal]; (1; @@flag = 1 if @@ready)")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a group whose only write is in the callee" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("@[ThreadLocal]; (1; writeflag)") }
+      end
+    end
+  end
+end
+
+describe Crystal::MetaTypeVar do
+  describe "#make_thread_local" do
+    it "marks one group target" do
+      expect_only_flag_thread_local("@[ThreadLocal]; (@@flag = 1; @@flag = 2)")
+    end
+
+    context "at the boundary" do
+      it "keeps the mark when a second group selects the same target" do
+        expect_only_flag_thread_local("@[ThreadLocal]; (1; @@flag = 1); @[ThreadLocal]; (2; @@flag = 2)")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a second target in the inner group" do
+        expect_raises(Crystal::TypeException, "writes @@flag and @@other") { semantic thread_local_example("@[ThreadLocal]; (@@flag = 1; (1; @@other = 2))") }
       end
     end
   end

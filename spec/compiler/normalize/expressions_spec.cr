@@ -108,20 +108,73 @@ describe "Normalize: expressions" do
     list.statement_group(list[2]).should be(group)
     list.statement_group(list[3]).should be_nil
   end
+end
 
-  it "keeps plain lists at their original size and the keyword independent of the source flag" do
-    instance_sizeof(Expressions).should eq(72)
-    list = Program.new.normalize(Parser.parse("1; 2")).should be_a(Expressions)
-    list.@statement_groups.should be_nil
-    list.clone.@statement_groups.should be_nil
-    list.keyword.none?.should be_true
-    list.holds_the_sources_given_to_the_compiler = true
-    list.keyword = :begin
-    list.holds_the_sources_given_to_the_compiler?.should be_true
-    list.keyword.begin?.should be_true
-    list.keyword = :paren
-    list.holds_the_sources_given_to_the_compiler = false
-    list.keyword.paren?.should be_true
-    list.holds_the_sources_given_to_the_compiler?.should be_false
+describe Crystal::Expressions do
+  describe "#keyword=" do
+    it "keeps plain lists at their original size and the keyword independent of the source flag" do
+      instance_sizeof(Expressions).should eq(72)
+      list = Program.new.normalize(Parser.parse("1; 2")).should be_a(Expressions)
+      list.@statement_groups.should be_nil
+      list.keyword.none?.should be_true
+      list.holds_the_sources_given_to_the_compiler = true
+      list.keyword = :begin
+      list.holds_the_sources_given_to_the_compiler?.should be_true
+      list.keyword.begin?.should be_true
+      list.keyword = :paren
+      list.holds_the_sources_given_to_the_compiler = false
+      list.keyword.paren?.should be_true
+      list.holds_the_sources_given_to_the_compiler?.should be_false
+    end
+  end
+
+  describe "#clone_without_location" do
+    it "keeps a plain copy free of group storage" do
+      list = Program.new.normalize(Parser.parse("1; 2")).should be_a(Expressions)
+      list.clone_without_location.@statement_groups.should be_nil
+    end
+
+    context "at the boundary between neighboring groups" do
+      it "keeps the same two members together after a copy is nested" do
+        original = Program.new.normalize(Parser.parse("begin; 1; (2; 3); end")).should be_a(Expressions)
+        copy = original.clone_without_location
+        list = Program.new.normalize(Expressions.new([copy, original.clone] of ASTNode)).should be_a(Expressions)
+        first = list.statement_group(list[0]).should_not be_nil
+        list.statement_group(list[1]).should_not(be_nil).parent.should be(first)
+        list.statement_group(list[2]).should be(list.statement_group(list[1]))
+        list.statement_group(list[3]).should_not be(first)
+        original.statement_group(original[1]).should_not(be_nil).parent.should be_nil
+      end
+    end
+
+    context "just past the boundary of the cloned group" do
+      it "refuses to take a write from the next statement" do
+        tree = Program.new.normalize(Parser.parse("class C; @@x = 0; def self.f; @[ThreadLocal]; (1; 2); @@x = 1; end; end; C.f"))
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic tree.clone }
+      end
+    end
+  end
+end
+
+describe Crystal::Normalizer do
+  describe "#transform" do
+    it "merges a group after a call" do
+      assert_normalize "foo; (1; 2)", "foo\n1\n2"
+    end
+
+    context "at the boundary of a nested group" do
+      it "preserves the last write across a second normalization" do
+        tree = Program.new.normalize(Parser.parse("class C; @@x = 0; def self.f; @[ThreadLocal]; ((1; 2); @@x = 1); end; end; C.f"))
+        semantic(tree).program.types["C"].class_vars["@@x"].thread_local?.should be_true
+      end
+    end
+
+    context "just past the boundary of a lowered statement" do
+      it "refuses to take the write that follows the setter" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") do
+          semantic "class C; @@x = 0; def count; nil; end; def count=(value); end; def self.f; @[ThreadLocal]; new.count ||= 1; @@x = 2; end; end; C.f"
+        end
+      end
+    end
   end
 end

@@ -234,7 +234,7 @@ module Crystal
     end
 
     # `SemanticVisitor` drops the annotations that no statement took.
-    def end_visit_any(node)
+    def end_visit_any(node : ASTNode) : Nil
       return super unless thread_local = pending_thread_local
 
       super
@@ -873,8 +873,12 @@ module Crystal
       visit_statements(node, 0_u32, node.expressions.size.to_u32)
       refuse_pending_thread_local unless node.keyword.none?
 
+      # Finish the selection before binding the result. A captured block's
+      # return type can otherwise hide the error at a misplaced annotation.
       if node.empty?
         node.set_type(@program.nil)
+      else
+        node.bind_to node.last
       end
 
       false
@@ -912,7 +916,7 @@ module Crystal
         thread_local = pending_thread_local
         if thread_local
           group = node.statement_group(statement)
-          refuse_thread_local(thread_local) if scope && !scope.includes?(group)
+          refuse_thread_local(thread_local) if scope && !in_statement_group?(group, scope)
 
           # Select the outermost group inside the annotation's own group.
           if group && !group.same?(scope)
@@ -920,7 +924,7 @@ module Crystal
               group = parent
             end
             stop = index + 1
-            while stop < limit && group.includes?(node.statement_group(node[stop]))
+            while stop < limit && in_statement_group?(node.statement_group(node[stop]), group)
               stop += 1
             end
             visit_statement(node, index, stop, thread_local) do
@@ -938,7 +942,6 @@ module Crystal
         visit_statement(node, index, index + 1, thread_local) do
           if index == node.expressions.size - 1
             statement.accept self
-            node.bind_to statement
           else
             ignoring_type_filters { statement.accept self }
           end
@@ -951,7 +954,15 @@ module Crystal
       refuse_pending_thread_local if scope
     end
 
-    private def visit_statement(node : Expressions, index : UInt32, stop : UInt32, thread_local : Annotation?, &) : Nil
+    private def in_statement_group?(group : Expressions::StatementGroup?, outer : Expressions::StatementGroup) : Bool
+      while group
+        return true if group.same?(outer)
+        group = group.parent
+      end
+      false
+    end
+
+    private def visit_statement(node : Expressions, index : UInt32, stop : UInt32, thread_local : Annotation?, & : ->) : Nil
       unless thread_local && (annotations = read_annotations)
         yield
         return

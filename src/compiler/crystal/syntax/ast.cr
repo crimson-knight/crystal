@@ -271,19 +271,6 @@ module Crystal
 
       def initialize(@parent : StatementGroup? = nil)
       end
-
-      # Clones share immutable marks. Nesting one copy leaves the other alone.
-      def inside(outer : StatementGroup, copies : Hash(StatementGroup, StatementGroup)) : StatementGroup
-        copies[self] ||= StatementGroup.new(@parent.try(&.inside(outer, copies)) || outer)
-      end
-
-      def includes?(group : StatementGroup?) : Bool
-        while group
-          return true if same?(group)
-          group = group.parent
-        end
-        false
-      end
     end
 
     # Key by identity: equal statements can belong to different groups and
