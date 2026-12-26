@@ -25,6 +25,32 @@ describe "Codegen: thread local" do
     CRYSTAL
   end
 
+  it "isolates a guarded class variable write between threads (#534)" do
+    run(<<-CRYSTAL).to_i.should eq(123)
+    require "prelude"
+
+    class Example
+      @@ready = true
+      @@flag = 0
+
+      def self.mark(value : Int32)
+        @[ThreadLocal]
+        @@flag = value if @@ready
+        @@flag
+      end
+
+      def self.flag
+        @@flag
+      end
+    end
+
+    Example.mark(123)
+    worker = 0
+    Thread.new { worker = Example.mark(456) }.join
+    worker == 456 ? Example.flag : 0
+    CRYSTAL
+  end
+
   it "works with class variable in main thread" do
     run(<<-CRYSTAL).to_i.should eq(123)
     require "prelude"

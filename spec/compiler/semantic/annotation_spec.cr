@@ -1570,6 +1570,105 @@ describe Crystal::MainVisitor do
       result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@count"].thread_local?.should be_false
     end
 
+    context "ThreadLocal on a statement in a method (#534)" do
+      ["@@flag = 1", "@@flag ||= 1", "@@flag &&= 1", "setflag", "setflag_or", "setflag_and"].each do |write|
+        [
+          "if true; #{write}; end",
+          "if @@ready; #{write}; end",
+          "(#{write}) if @@ready",
+          "value = if true; #{write}; end",
+          "@@ready && (#{write})",
+          "unless @@ready; #{write}; end",
+          "(#{write}) unless @@ready",
+          "case; when @@ready; #{write}; end",
+          "while @@ready; #{write}; break; end",
+          "if @@ready; #{write}; @@other = 2; end",
+        ].each do |statement|
+          it "selects only the first class variable written by `#{statement}`" do
+            result = semantic <<-CRYSTAL
+              class Example
+                @@ready = true
+                @@flag : Int32? = nil
+                @@other = 0
+                @@later = 0
+
+                macro setflag
+                  @@flag = 1
+                end
+
+                macro setflag_or
+                  @@flag ||= 1
+                end
+
+                macro setflag_and
+                  @@flag &&= 1
+                end
+
+                def self.mark
+                  @[ThreadLocal]
+                  #{statement}
+                  @@later = 3
+                end
+              end
+              Example.mark
+              CRYSTAL
+            vars = result.program.types["Example"].class_vars
+            vars["@@ready"].thread_local?.should be_false
+            vars["@@flag"].thread_local?.should be_true
+            vars["@@other"].thread_local?.should be_false
+            vars["@@later"].thread_local?.should be_false
+          end
+        end
+      end
+
+      it "selects only the first class variable after a local in multiple assignment" do
+        result = semantic <<-CRYSTAL
+          class Example
+            @@flag = 0
+            @@other = 0
+
+            def self.mark
+              @[ThreadLocal]
+              value, @@flag, @@other = 1, 2, 3
+            end
+          end
+          Example.mark
+          CRYSTAL
+        vars = result.program.types["Example"].class_vars
+        vars["@@flag"].thread_local?.should be_true
+        vars["@@other"].thread_local?.should be_false
+      end
+
+      [
+        "if @@ready; @@flag; end",
+        "run { @@flag = 1 }",
+        "->{ @@flag = 1 }",
+      ].each do |statement|
+        it "leaves reads, separate scopes and later writes shared after `#{statement}`" do
+          result = semantic <<-CRYSTAL
+            class Example
+              @@ready = true
+              @@flag = 0
+
+              def self.run(&)
+                yield
+              end
+
+              def self.mark
+                @[ThreadLocal]
+                #{statement}
+                @@flag = 2 if @@ready
+              end
+            end
+            Example.mark
+            CRYSTAL
+          vars = result.program.types["Example"].class_vars
+          vars["@@ready"].thread_local?.should be_false
+          vars["@@flag"].thread_local?.should be_false
+        end
+      end
+    end
+
     context "at the boundary, where the statement writes the class variable" do
       [
         "@@flag = 1",
