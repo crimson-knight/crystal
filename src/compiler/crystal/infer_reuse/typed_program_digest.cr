@@ -147,11 +147,17 @@ module Crystal::InferReuse
       end
 
       def visit(node : ASTNode) : Bool
-        # A method or macro definition in the program's source is not code:
-        # its typed instances are digested on their own, from the calls that
-        # reach them. (A build server adds and removes methods in its types
-        # without changing the parsed nodes that declared them.)
-        return false if node.is_a?(Def) || node.is_a?(Macro)
+        # Calls lead us to the typed instances. A declaration itself only
+        # executes code produced by its method_added hooks.
+        if node.is_a?(Def)
+          node.hook_expansions.try &.each { |hook| hook.accept self }
+          return false
+        end
+        return false if node.is_a?(Macro)
+        if node.is_a?(VisibilityModifier) && node.exp.is_a?(Def)
+          node.exp.accept self
+          return false
+        end
 
         text = String.build do |io|
           io << node.class.name << ' ' << node.type? << ' '
@@ -165,8 +171,13 @@ module Crystal::InferReuse
           label(node, io)
           io << '\n'
         end
-        @digest.update(text.to_slice)
-        @text.try { |io| io << text }
+        append(text)
+
+        if node.is_a?(ClassDef) || node.is_a?(ModuleDef)
+          node.superclass.try &.accept self if node.is_a?(ClassDef)
+          digest_type_body(node.body)
+          return false
+        end
 
         if node.is_a?(Call)
           node.each_target_def do |target_def|
@@ -178,6 +189,24 @@ module Crystal::InferReuse
           expanded.accept self if expanded.is_a?(ASTNode)
         end
         true
+      end
+
+      # The server edits the method table but keeps the parsed declarations.
+      # A fresh parse wraps two statements in Expressions, stores one directly
+      # and uses Nop for zero. Digest the ordered contents and the scope end
+      # independently of that wrapper. Other expression lists carry a value.
+      private def digest_type_body(body : ASTNode) : Nil
+        if body.is_a?(Expressions)
+          body.accept_children self
+        elsif !body.is_a?(Nop)
+          body.accept self
+        end
+        append("end type body\n")
+      end
+
+      private def append(text : String) : Nil
+        @digest.update(text.to_slice)
+        @text.try { |io| io << text }
       end
 
       private def label(node : ASTNode, io : IO) : Nil

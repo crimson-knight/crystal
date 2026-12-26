@@ -176,6 +176,78 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "verifies removal of an original method down to an empty class and back" do
+    with_project("infer-reuse-original-remove") do |project|
+      two = <<-CRYSTAL
+        class Runner
+          def configure : Int32
+            3
+          end
+
+          def other : Int32
+            1
+          end
+        end
+
+        puts 11
+        CRYSTAL
+      one = two.sub("  def configure : Int32\n    3\n  end\n\n", "")
+      empty = one.sub("  def other : Int32\n    1\n  end\n", "")
+      project.write("main.cr", two)
+      expect_build(project, "11\n", reused: false)
+      {one, empty, one, two}.each do |source|
+        project.write("main.cr", source)
+        expect_build(project, "11\n", reused: true)
+      end
+    end
+  end
+
+  it "verifies addition to an original single-method class" do
+    with_project("infer-reuse-original-add") do |project|
+      main = "class Runner\n  def original; end\nend\nputs 11\n"
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      project.write("main.cr", main.sub("  def original", "  def spare; end\n  def original"))
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  it "rechecks the code emitted by a removed original method's hook" do
+    with_project("infer-reuse-original-hook") do |project|
+      main = <<-CRYSTAL
+        class Runner
+          macro method_added(definition)
+            puts 7
+          end
+          def configure; end
+          def other; end
+        end
+        puts 11
+        CRYSTAL
+      project.write("main.cr", main)
+      expect_build(project, "7\n7\n11\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; end\n", ""))
+      expect_build(project, "7\n11\n", reused: false)
+      expect_build(project, "7\n11\n", reused: true)
+    end
+  end
+
+  it "still rejects the removal of a called original method" do
+    with_project("infer-reuse-original-call") do |project|
+      main = "class Runner\n  def configure; 3; end\nend\nputs Runner.new.configure\n"
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      printed.should be_nil
+      result.error.should contain("undefined method 'configure' for Runner")
+
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: true)
+    end
+  end
+
   it "re-types a body that grew, with the lines after it moved" do
     with_project("infer-reuse-lines") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)

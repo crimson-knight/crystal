@@ -520,6 +520,7 @@ module Crystal::InferReuse
       name = "'#{program_def.name}'"
       refuse = ->(why : String) { raise Refusal.new("removed method #{name} #{why}") }
       refuse.call("is an initializer or a hook") if program_def.name.in?(LIFECYCLE_NAMES)
+      refuse.call("runs a method_added hook") if program_def.hook_expansions
       refuse.call("is written by a macro") if program_def.macro_def?
       refuse.call("is abstract") if program_def.abstract?
       refuse.call("redefines or is redefined by another method") if program_def.previous || program_def.next

@@ -160,6 +160,16 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  it "verifies removal of an original method from a saved program" do
+    with_project("infer-persist-original-remove") do |project|
+      main = "class Runner\n  def configure; 3; end\n  def other; 1; end\nend\nputs 11\n"
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
   it "types the program fresh when the snapshot is damaged" do
     with_project("infer-persist-corrupt") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
