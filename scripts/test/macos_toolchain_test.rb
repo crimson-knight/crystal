@@ -70,6 +70,31 @@ Dir.mktmpdir do |temp|
   text = hashes.map { |name,sha| "#{name} 1.2_0 arm64_tahoe #{sha}" }.join("\n")
   base = {"GITHUB_WORKSPACE"=>ROOT, "RUNNER_ENVIRONMENT"=>"self-hosted",
           "PATH"=>"#{prefix}/bin:/usr/bin:/bin", "HOMEBREW_BOTTLE_PINS"=>text}
+  # Run the actual install loop with two small, real checksums. The first
+  # installer consumes stdin, as a tool invoked by Homebrew can do.
+  fixture = <<~'SH'
+    set -euo pipefail
+    tool_status=3
+    curl() { printf '%s' "$formula" > "$bottle_file"; }
+    brew() {
+      case "$1" in
+        install) cat >/dev/null; echo "$formula" >> "$RUNNER_TEMP/installed" ;;
+        list) grep -qx "$formula" "$RUNNER_TEMP/installed" 2>/dev/null && echo "$formula $bottle_version" ;;
+        *) exit 9 ;;
+      esac
+    }
+  SH
+  install = fixture + cold[cold.index('if [ "$tool_status" = 3 ]')..-1]
+  run = lambda do |input|
+    Open3.capture3(base.merge("RUNNER_TEMP"=>dir,"HOMEBREW_BOTTLE_PINS"=>input),
+                   "/bin/bash", "-c", install, unsetenv_others: true)
+  end
+  installed = File.join(dir, "installed")
+  _, err, ok = run.call(text)
+  check(ok.success? && File.readlines(installed, chomp: true) == hashes.keys, "cold pin input: #{err}")
+  File.unlink(installed)
+  _, _, bad = run.call(text.sub(hashes.fetch("fast"), "0"*64))
+  check(!bad.success? && !File.exist?(installed), "a bad archive reached install")
   exercise(decision,base,3)
   raw = MacOSToolchain.record(prefix,bottles,text)
   File.binwrite(record,raw)
