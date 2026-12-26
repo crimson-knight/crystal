@@ -1,4 +1,5 @@
 require "../semantic/ast"
+require "../codegen_wasm_gc/semantic_checks"
 require "./macros"
 require "semantic_version"
 
@@ -2199,6 +2200,9 @@ module Crystal
       when "has_method?"
         interpret_check_args do |arg|
           value = arg.to_string("argument to 'TypeNode#has_method?'")
+          if interpreter.@program.codegen_target.wasm_gc?
+            WasmGC::SemanticChecks.check_query(arg, type, value, interpreter.@program, macro_query: true)
+          end
           InferReuse.has_method_for_macro(interpreter.@program, type, value) { TypeNode.has_method?(type, value) }
         end
       when "annotation"

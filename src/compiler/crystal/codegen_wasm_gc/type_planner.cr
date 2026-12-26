@@ -199,6 +199,9 @@ module Crystal::WasmGC
     # Lists the types without a layout. A class value has no representation, so
     # only one that is known at compile time is safe to accept.
     private def check(type : Type) : Nil
+      if type.is_a?(GenericClassInstanceType) && type.generic_type == @program.types["Buffer"]? && !type.all_instance_vars.empty?
+        raise Unsupported.new("user fields on the managed Buffer type")
+      end
       case type
       when VirtualMetaclassType
         refuse_class_value(type)

@@ -22,19 +22,48 @@ module Crystal::WasmGC
     def self.check_query(node : RespondsTo, program : Program) : Nil
       type = node.obj.type?.try &.remove_indirection
       return unless type
+      check_query(node, type, node.name, program, macro_query: false)
+    end
+
+    # Check a resolved runtime or macro query before it becomes a Boolean
+    # literal. A program-defined method wins over a missing inherited one.
+    def self.check_query(node : ASTNode, type : Type, name : String, program : Program, *, macro_query : Bool) : Nil
+      type = type.remove_indirection
       members = type.is_a?(MultiType) ? type.concrete_types : [type] of Type
       members.each do |member|
         concrete = member.remove_alias.remove_typedef
-        next unless prelude_type?(concrete, program)
-        name = node.name
-        # The two preludes agree on byte counts and callable members.
-        # Both forms of the compiler-generated constructor also query
-        # finalize, which the built-in containers lack in both preludes.
+        # The constructor checks finalize even for a class with no finalizer.
         next if name == "bytesize" || name == "call" || name == "finalize"
-        if concrete.filter_by_responds_to(name) && !name.starts_with?("wasm_") && name != "to_buffer"
-          next
-        end
-        node.raise "wasm32-gc does not support responds_to?(:#{name}) on #{concrete} with the managed prelude"
+        builtin = prelude_type?(concrete, program)
+        available = macro_query ? !!concrete.has_def?(name) : !!concrete.filter_by_responds_to(name)
+        next if available && !(builtin && (name.starts_with?("wasm_") || name == "to_buffer"))
+        next unless builtin || inherited_native_method?(concrete, name, program)
+        query = macro_query ? "has_method?" : "responds_to?"
+        node.raise "wasm32-gc does not support #{query}(:#{name}) on #{concrete} with the managed prelude"
+      end
+    end
+
+    # Generate the four comparisons from the pinned native prelude, keeping
+    # methods added by the compiler or its specs out of the guest decision.
+    private macro native_name_in(family, name)
+      {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')) %}
+      case {{name}}
+      when {{rows.select { |row| row[0] == family }.map(&.last).splat}}
+        true
+      else
+        false
+      end
+    end
+
+    private def self.inherited_native_method?(type : Type, name : String, program : Program) : Bool
+      if type.metaclass?
+        native_name_in("class", name)
+      elsif type.struct?
+        native_name_in("struct", name)
+      elsif type.implements?(program.exception)
+        native_name_in("exception", name)
+      else
+        native_name_in("reference", name)
       end
     end
 

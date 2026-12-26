@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/sha256"
 
 describe "wasm32-gc refusals" do
   describe "#spawn" do
@@ -373,6 +374,20 @@ describe "WasmGC resolved queries" do
   before_each { require_wasm_gc_tools }
 
   describe ".check_layout" do
+    it "reports fields on a program-defined Buffer before binary validation" do
+      source = <<-'CRYSTAL'
+        class Buffer(T)
+          def initialize(@item : T)
+          end
+          def item : T
+            @item
+          end
+        end
+        puts Buffer(String).new("a").item
+        CRYSTAL
+      expect_refusal(8, "user fields on the managed Buffer type", source)
+    end
+
     it "admits an alias to an actual scalar despite the local spelling" do
       source = <<-'CRYSTAL'
         module Item
@@ -424,6 +439,17 @@ describe "WasmGC resolved queries" do
   end
 
   describe ".check_query" do
+    it "checks the inherited names against a fresh native prelude and its pinned digest" do
+      shipped = File.read("src/compiler/crystal/codegen_wasm_gc/native_methods.tsv")
+      Digest::SHA256.hexdigest(shipped).should eq("e4e23cdb1b85324affd5cc7fafd5dce9639a66bc83f8fde605c2ce08a15bd2f7")
+      output = IO::Memory.new
+      diagnostics = IO::Memory.new
+      status = Process.run("bin/crystal", ["run", "--no-color", "--no-debug", "scripts/wasm-gc-native-methods.cr"], output: output, error: diagnostics)
+      raise "Generating native methods failed: #{diagnostics}" unless status.success?
+      generated = output.to_s.lines.uniq!.sort!.join("\n") + "\n"
+      generated.should eq(shipped)
+    end
+
     it "recognizes a method supplied by the program and a missing neighbor" do
       source = <<-'CRYSTAL'
         class Local
@@ -440,6 +466,26 @@ describe "WasmGC resolved queries" do
     end
 
     context "at the boundary" do
+      it "allows inherited names supplied by the program and genuinely absent neighbors" do
+        source = <<-'CRYSTAL'
+          module Named
+            def to_s : String
+              "label"
+            end
+          end
+          class Label
+            include Named
+          end
+          puts Label.new.responds_to?(:to_s)
+          puts Label.new.responds_to?(:unknown_label)
+          puts {{Label.has_method?(:to_s)}}
+          puts {{Label.has_method?(:unknown_label)}}
+          CRYSTAL
+        expected = "true\nfalse\ntrue\nfalse\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
+
       it "recognizes call on a proc in a mixed receiver" do
         source = <<-'CRYSTAL'
           def pick : Proc(Nil) | String
@@ -454,6 +500,49 @@ describe "WasmGC resolved queries" do
     end
 
     context "just past the boundary" do
+      it "refuses inherited names on user classes, structs, exceptions and class objects" do
+        expect_refusal(3, "responds_to?(:to_s)", "class Point\nend\nputs Point.new.responds_to?(:to_s)")
+        expect_refusal(3, "responds_to?(:hash)", "struct Point\nend\nputs Point.new.responds_to?(:hash)")
+        expect_refusal(3, "responds_to?(:same?)", "class Point(T)\nend\nputs Point(Int32).new.responds_to?(:same?)")
+        expect_refusal(3, "responds_to?(:name)", "class Point\nend\nputs Point.responds_to?(:name)")
+        expect_refusal(3, "responds_to?(:cause)", "class Failed < Exception\nend\nputs Failed.new(\"bad\").responds_to?(:cause)")
+      end
+
+      it "refuses missing inherited methods through a module or a class family" do
+        expect_refusal(7, "responds_to?(:inspect)", <<-'CRYSTAL')
+          module Named
+          end
+          class Entry
+            include Named
+          end
+          def visible(value : Named) : Bool
+            value.responds_to?(:inspect)
+          end
+          puts visible(Entry.new)
+          CRYSTAL
+        expect_refusal(6, "responds_to?(:dup)", <<-'CRYSTAL')
+          class Root
+          end
+          class Leaf < Root
+          end
+          value = "a" == "b" ? Root.new : Leaf.new
+          puts value.responds_to?(:dup)
+          CRYSTAL
+      end
+
+      it "refuses a prelude-dependent compile-time method query before either arm expands" do
+        expect_refusal(3, "has_method?(:to_s)", <<-'CRYSTAL')
+          class Entry
+          end
+          {% if Entry.has_method?(:to_s) %}
+            puts "yes"
+          {% else %}
+            puts "no"
+          {% end %}
+          CRYSTAL
+        expect_refusal(1, "has_method?(:upcase)", "puts {{String.has_method?(:upcase)}}")
+      end
+
       it "refuses an unproven method query before constant folding" do
         failure = expect_raises(ManagedCompilationError, /refusal\.cr:1:/) do
           compile_refusal(%q(puts "a".responds_to?(:upcase)))
