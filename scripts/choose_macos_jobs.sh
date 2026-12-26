@@ -52,10 +52,10 @@
 #     other condition counts as compiled on macOS. Those revisions do not
 #     count.
 #
-# Only the macOS jobs follow this decision. Every Linux job runs on every
-# event, every merged change runs the whole macOS suite on its push to
-# incremental-compilation, and every release tag runs it again on the tagged
-# commit (release.yml does not wait for that run).
+# This decision chooses the Mac jobs. A separate docs_only output lets a
+# known prose-only PR keep its documentation build and skip the test matrix.
+# Every push to incremental-compilation runs the full suite, and each release
+# tag runs it again on the tagged commit.
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames
@@ -74,7 +74,7 @@
 #                         within one path segment, and a pattern ending in
 #                         `/**` covers everything under that directory.
 #
-# The reason for the decision, and the changed files that count, go to stderr
+# The decision and the old and new line ranges for each file go to stderr
 # for the job log. Exit status 2 when an input is missing or git cannot
 # compare the commits, so a broken decision fails its job instead of skipping.
 

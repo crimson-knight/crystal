@@ -517,7 +517,7 @@ jobs:
     needs: [macos-decision]
     if: *test-code
     # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
-    # code, so every pull request builds their standard library specs for
+    # code, so the full matrix builds their standard library specs for
     # wasm32-wasi twice, with --mattr=+simd128 and without it (the scalar
     # fallback lowering), and runs both under wasmtime. The full wasm32 suite
     # (wasm32.yml) still runs by hand.
@@ -641,7 +641,7 @@ jobs:
     needs: [macos-decision]
     if: *test-code
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
-    # (llvm.minimum/maximum crash the x86 backend there), so every pull request
+    # (llvm.minimum/maximum crash the x86 backend there), so the full matrix
     # builds the compiler against LLVM 15 and runs the SIMD codegen specs and
     # the Float32x4/Int32x4 standard library specs with it. LLVM 15.0.6 is the
     # last LLVM 15 release with an x86_64 Linux build; it links statically.

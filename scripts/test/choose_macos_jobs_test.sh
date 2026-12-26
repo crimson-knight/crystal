@@ -15,8 +15,8 @@
 #          one-line lib, `private lib`, `lib {{...}}` from a macro, `@[Link`
 #          after other text on its line); a C-ABI `fun` definition, with or
 #          without `@[CallConvention]`; inline `asm(`; a file whose C library
-#          declaration is removed; a new binding file; an edit anywhere in a
-#          file that branches on `flag?(:darwin)`, :macos, :apple, :bsd or
+#          declaration is removed; a new binding file; an edit inside a
+#          branch on `flag?(:darwin)`, :macos, :apple, :bsd or
 #          :unix (symbol or string), `has_flag?("darwin")`, `.macos?`,
 #          `.apple?` or `.darwin?` (the codegen sites in fun.cr and
 #          main_parts.cr, command.cr's macro branch); a file whose platform
@@ -39,7 +39,8 @@
 #          aarch64 C ABI spec; LibC for iOS;
 #          a push, a workflow_dispatch, a pull_request_target, a schedule, an
 #          empty event name
-#   skip   a pure std change (src/string.cr and its spec); a sample outside
+#   skip   edits after a closed platform branch; a pure std change
+#          (src/string.cr and its spec); a sample outside
 #          samples/cross_platform; src/pointer.cr
 #          (#153); a compiler semantic change; compiler codegen outside the
 #          native files (codegen.cr); spec/compiler outside the native specs;
