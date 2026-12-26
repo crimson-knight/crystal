@@ -86,6 +86,24 @@ private MAIN = <<-CRYSTAL
 
   CRYSTAL
 
+# A fresh type check may follow a successful snapshot load. Require the
+# load duration and the reason on both changed versions of the symbol.
+private record LoadedSymbolEdit, snapshot_load_seconds : Float64, reason : String do
+  include JSON::Serializable
+end
+
+# Use the original source path with an empty cache and a separate output.
+private def cold_symbol_build(project : InferPersistProject, label : String) : {Process::Result, String?}
+  with_tempfile("infer-persist-symbol-#{label}") do |directory|
+    Dir.mkdir_p(directory)
+    executable = File.join(directory, "cold")
+    env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
+    result = capture_result_within([crystal, "build", "main.cr", "-o", executable], env: env, chdir: project.directory)
+    printed = result.status.success? ? Process.capture(executable) : nil
+    {result, printed}
+  end
+end
+
 private def with_project(name, &)
   with_tempfile(name) do |directory|
     project = InferPersistProject.new(directory)
@@ -123,6 +141,77 @@ private def rewrite_header(filename : String, & : JSON::Any -> String) : Nil
 end
 
 describe "`crystal build --incremental` with persisted type inference (CRYSTAL_INFER_PERSIST=1)" do
+  it "loads the saved program for a multiline quoted symbol edit, reversal and body change" do
+    with_project("infer-persist-symbol") do |project|
+      # Keep the method immediately below the symbol unused. A call to it
+      # can independently force a fresh check and hide the stale value.
+      before = <<-CRYSTAL
+        class Runner
+          puts :"a
+            # one"
+          def spare(x : Int32) : Int32
+            1
+          end
+
+          def other : Int32
+            1
+          end
+        end
+
+        puts Runner.new.other
+
+        CRYSTAL
+      after = before.sub("# one", "# two")
+      project.write("main.cr", before)
+      expect_build(project, "a\n    # one\n1\n", reused: false)
+      project.list_of_snapshots.size.should eq(1_u8)
+
+      # Bypass the link record while keeping the previous typed program.
+      { {after, "two"}, {before, "one"} }.each do |source, word|
+        File.delete(File.join(project.directory, "app"))
+        project.write("main.cr", source)
+        cold, printed = cold_symbol_build(project, word)
+        cold.should be_success
+        expected = "a\n    # #{word}\n1\n"
+        printed.should eq(expected)
+        expect_build(project, expected, reused: false)
+        decision = LoadedSymbolEdit.from_json(File.read(project.report_filename))
+        decision.snapshot_load_seconds.should be > 0.0
+        decision.reason.should contain("main.cr:3 changed outside a method body")
+      end
+
+      project.write("main.cr", before.sub("def other : Int32\n    1", "def other : Int32\n    2"))
+      expect_build(project, "a\n    # one\n2\n", reused: true)
+    end
+  end
+
+  it "reports the line after a saved multiline quoted symbol and recovers the snapshot" do
+    with_project("infer-persist-symbol-error") do |project|
+      before = "puts :\"a\nb\"\nputs __LINE__\n"
+      project.write("main.cr", before)
+      expect_build(project, "a\nb\n3\n", reused: false)
+      executable = File.join(project.directory, "app")
+      File.delete(executable)
+      expect_build(project, "a\nb\n3\n", reused: true)
+
+      project.write("main.cr", before.sub("puts __LINE__", "MissingSymbolType"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_symbol_build(project, "invalid")
+      cold.status.exit_code.should eq(1_u8)
+      cold.error.should contain("In main.cr:3:1")
+      cold.error.should contain("Error: undefined constant MissingSymbolType")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1_u8)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(executable).should eq("a\nb\n3\n")
+
+      File.delete(executable)
+      project.write("main.cr", before)
+      expect_build(project, "a\nb\n3\n", reused: true)
+    end
+  end
+
   it "loads the typed program in a fresh process and re-types an edited body" do
     with_project("infer-persist-body") do |project|
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
