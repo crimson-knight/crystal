@@ -1,6 +1,8 @@
 // Run the wasm32 frontend in Node through crystal_wasi.mjs (no other WASI host).
 // usage: node run_node.mjs <frontend.wasm> <bundle.json> -- <frontend args...>
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { loadFrontendAssets } from "./load_assets.mjs";
 import { MemoryFileSystem, WasiHost } from "./crystal_wasi.mjs";
 
 const separator = process.argv.indexOf("--");
@@ -9,10 +11,11 @@ const frontendArgs = process.argv.slice(separator + 1);
 
 const started = performance.now();
 const fs = new MemoryFileSystem();
-const loaded = fs.loadBundle(JSON.parse(readFileSync(bundlePath, "utf8")));
+const { wasm, bundle } = await loadFrontendAssets(pathToFileURL(wasmPath), pathToFileURL(bundlePath), readFileSync);
+const loaded = fs.loadBundle(bundle);
 fs.mkdirs("/cache");
 const compileStart = performance.now();
-const module = await WebAssembly.compile(readFileSync(wasmPath));
+const module = await WebAssembly.compile(wasm);
 const compileMs = performance.now() - compileStart;
 
 const host = new WasiHost({

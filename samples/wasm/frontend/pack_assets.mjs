@@ -3,7 +3,7 @@
 // with Content-Encoding negotiation and Vary: Accept-Encoding on the raw URLs.
 // Example: node pack_assets.mjs app.wasm "$WASM_SHA" app.json "$BUNDLE_SHA" out
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib";
 
@@ -51,6 +51,9 @@ try {
   const manifest = JSON.stringify(assets, null, 2) + "\n";
   const digest = sha256(manifest);
   writeFileSync(join(stage, "manifest.json"), manifest);
+  // Publish read-only assets for other users even under a restrictive umask.
+  for (const name of [...Object.keys(assets), "manifest.json"]) chmodSync(join(stage, name), 0o644);
+  chmodSync(stage, 0o755);
   const release = join(output, digest);
   try {
     renameSync(stage, release);

@@ -2,14 +2,16 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadFrontendAssets } from "../../samples/wasm/frontend/load_assets.mjs";
 import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 
+const runner = fileURLToPath(new URL("../../samples/wasm/frontend/run_node.mjs", import.meta.url));
 const script = fileURLToPath(new URL("../../samples/wasm/frontend/pack_assets.mjs", import.meta.url));
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
@@ -161,3 +163,62 @@ for (const file of ["manifest.json", "bundle.json.gz"]) {
     assert.deepEqual(readdirSync(out), [id]);
   });
 }
+
+test("published assets are readable by a static server under a private build umask", t => {
+  const { root, args } = fixture(t);
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e",
+    "process.umask(0o077); await import(process.argv[1])", script, ...args], { cwd: root, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const release = join(root, "release", result.stdout.trim());
+  assert.equal(statSync(release).mode & 0o777, 0o755);
+  for (const name of readdirSync(release)) assert.equal(statSync(join(release, name)).mode & 0o777, 0o644, name);
+});
+
+test("both readers verify the manifest and the exact raw pair before use", async t => {
+  const { root, wasm, bundle, pack } = fixture(t);
+  const packed = pack();
+  assert.equal(packed.status, 0, packed.stderr);
+  const dir = join(root, "release", packed.stdout.trim());
+  const urls = ["frontend.wasm", "bundle.json"].map(name => pathToFileURL(join(dir, name)));
+  const fromFile = await loadFrontendAssets(...urls, readFileSync);
+  assert.deepEqual(fromFile.wasm, wasm);
+  assert.deepEqual(fromFile.bundle, JSON.parse(bundle));
+  const fromNetwork = await loadFrontendAssets(...urls, async url => new Uint8Array(readFileSync(url)));
+  assert.deepEqual(Buffer.from(fromNetwork.wasm), wasm);
+  assert.deepEqual(fromNetwork.bundle, fromFile.bundle);
+
+  for (const name of ["manifest.json", "bundle.json", "frontend.wasm"]) {
+    const path = join(dir, name);
+    const bytes = readFileSync(path);
+    const changed = Buffer.from(bytes);
+    if (name === "bundle.json") changed[changed.indexOf("1")] = "2".charCodeAt(0);
+    else changed[0] ^= 1;
+    writeFileSync(path, changed);
+    await assert.rejects(loadFrontendAssets(...urls, readFileSync), { message: "SHA-256 mismatch for " + name });
+    const command = spawnSync(process.execPath, [runner, ...urls.map(url => fileURLToPath(url)), "--"], { encoding: "utf8" });
+    assert.equal(command.status, 1);
+    assert.ok(command.stderr.includes("SHA-256 mismatch for " + name), command.stderr);
+    rmSync(path);
+    await assert.rejects(loadFrontendAssets(...urls, readFileSync), { code: "ENOENT" });
+    writeFileSync(path, bytes);
+    assert.deepEqual(await loadFrontendAssets(...urls, readFileSync), fromFile);
+  }
+  writeFileSync(join(dir, "bundle.json"), bundle.subarray(1));
+  await assert.rejects(loadFrontendAssets(...urls, readFileSync), { message: "Invalid asset size or pin for bundle.json" });
+});
+
+test("loose files remain usable and a release member cannot be mixed with another pair", async t => {
+  const { root, wasm, bundle, args, pack } = fixture(t);
+  const loose = [pathToFileURL(join(root, args[0])), pathToFileURL(join(root, args[2]))];
+  assert.deepEqual(await loadFrontendAssets(...loose, readFileSync), { wasm, bundle: JSON.parse(bundle) });
+  const packed = pack();
+  assert.equal(packed.status, 0, packed.stderr);
+  const release = join(root, "release", packed.stdout.trim());
+  const wasmURL = pathToFileURL(join(release, "frontend.wasm"));
+  const bundleURL = pathToFileURL(join(release, "bundle.json"));
+  const unrelated = pathToFileURL(join(root, "release", "0".repeat(64), "bundle.json"));
+  for (const pair of [[wasmURL, unrelated], [wasmURL, loose[1]], [loose[0], bundleURL]]) {
+    await assert.rejects(loadFrontendAssets(...pair, () => assert.fail("read before checking release")),
+      { message: "Both assets must come from the same release" });
+  }
+});
