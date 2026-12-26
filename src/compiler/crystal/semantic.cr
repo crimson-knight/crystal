@@ -70,9 +70,8 @@ class Crystal::Program
   # This alone is useful for some tools like doc or hierarchy
   # where a full semantic of the program is not needed.
   def top_level_semantic(node, main_visitor : MainVisitor = MainVisitor.new(self))
+    visitor = TopLevelVisitor.new(self)
     new_expansions = @progress_tracker.stage("Semantic (top level)") do
-      visitor = TopLevelVisitor.new(self)
-
       # Copies the vars of a MainVisitor passed in by the caller, so macro
       # calls at the top level can see them. No caller passes one now, so
       # main_visitor is the default new MainVisitor with no vars, and this
@@ -80,6 +79,7 @@ class Crystal::Program
       visitor.vars = main_visitor.vars.dup unless main_visitor.vars.empty?
 
       node.accept visitor
+      visitor.record_unclaimed_annotations
       infer_reuse_record.try &.declarations_complete = true
       visitor.process_finished_hooks
       StrictDefChecker.new(self).run
@@ -91,6 +91,11 @@ class Crystal::Program
     node, processor = @progress_tracker.stage("Semantic (type declarations)") do
       TypeDeclarationProcessor.new(self).process(node)
     end
+
+    # The aliases are resolved now, in the order the program declares them.
+    # Both checks look names up, and earlier they would change that order.
+    visitor.check_dropped_annotations
+    list_of_bounded_methods.each { |method| BoundsAnnotation.from(method, self) }
 
     @progress_tracker.stage("Semantic (abstract def check)") do
       AbstractDefChecker.new(self).run

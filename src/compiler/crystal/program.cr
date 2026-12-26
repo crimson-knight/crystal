@@ -346,6 +346,12 @@ module Crystal
       types["Override"] = @override_annotation = AnnotationType.new self, self, "Override"
       types["TypeBound"] = @type_bound_annotation = AnnotationType.new self, self, "TypeBound"
 
+      # `@[Bounds]` names this one wherever the program declares no annotation
+      # of that name (`SemanticVisitor#lookup_annotation`), so the name
+      # `Bounds` stays free for the program's own types, also in code that
+      # reopens or includes `Crystal`.
+      crystal.types["MethodBounds"] = @bounds_annotation = AnnotationType.new self, crystal, "MethodBounds"
+
       # definition in `macros/types.cr`
       define_macro_types
     end
@@ -729,7 +735,7 @@ module Crystal
                      always_inline_annotation naked_annotation returns_twice_annotation
                      raises_annotation primitive_annotation call_convention_annotation
                      flags_annotation link_annotation extern_annotation deprecated_annotation experimental_annotation
-                     type_once_annotation override_annotation type_bound_annotation) %}
+                     type_once_annotation override_annotation type_bound_annotation bounds_annotation) %}
       def {{name.id}}
         @{{name.id}}.not_nil!
       end

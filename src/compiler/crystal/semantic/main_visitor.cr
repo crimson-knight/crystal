@@ -232,9 +232,13 @@ module Crystal
     # written. Lowering reorders, wraps or drops the statement that follows, so
     # no check tied to that statement sees them all. The top-level visitor has
     # already resolved the ones on declarations, before later types could hide
-    # their names.
-    def visit(node : Annotation)
-      lookup_annotation(node, annotation_scope) unless node.resolved?
+    # their names. It also answers for each `@[Bounds]` it read, so one that is
+    # still unresolved sits in code only this pass reads, where no method is
+    # declared.
+    def visit(node : Annotation) : Bool
+      if !node.resolved? && lookup_annotation(node, annotation_scope) == @program.bounds_annotation
+        node.raise Program::BOUNDS_PLACEMENT_ERROR
+      end
       @annotated_class_var = nil
       super
     end

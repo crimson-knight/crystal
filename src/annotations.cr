@@ -219,3 +219,106 @@ end
 # does it).
 annotation Override
 end
+
+module Crystal
+  # Describes a method's accepted inputs and promised result.
+  #
+  # Write `@[Bounds]` directly above a `def`; anywhere else (a type, a `fun`,
+  # a constant, a variable, an `include`, an enum member, a parameter, a
+  # statement, or the end of a body or file) it is an error. In code the
+  # compiler checks only when it types it (inside a method, a fun, a constant's
+  # value or a `typeof`, and what macros there write), it is an error once the
+  # compiler types that code: a method nothing calls and a constant nothing
+  # reads go unreported, and `crystal docs`, which types none of it, accepts
+  # it. `@[Bounds]` belongs to the def it is written on: a redefinition or an
+  # override without its own `@[Bounds]` has no bound, and documentation
+  # inherited with `:inherit:` does not carry it.
+  #
+  # The annotation is `Crystal::MethodBounds`; `@[Bounds]` names it wherever your
+  # program has no annotation of its own called `Bounds`. Your own type of that
+  # name stays yours. To give the annotation another name or to read it in a
+  # macro, write the full name: `alias Limits = Crystal::MethodBounds`,
+  # `method.annotation(Crystal::MethodBounds)`.
+  #
+  # Each named argument refers to an ordinary parameter, by its internal name,
+  # or to the result (`returns`). Splat (`*args`), double splat and block
+  # parameters cannot be bounded. Each bounded parameter carries its own type
+  # restriction, such as `def initialize(@value : Int32)`, even when an
+  # instance variable declaration already names the type. The type must be
+  # concrete where it is written: a `forall` variable, a type parameter of the
+  # enclosing generic type or passed on to its parent, `self` in a generic type
+  # and `typeof`, anywhere in the restriction, are an error. The language keeps
+  # abstract number types such as `Int` out of unions, so an optional number
+  # names its width: `Int32?`.
+  # A range measures numeric values, characters in a String, items in an
+  # Array, or bytes in `Bytes`. An array literal lists allowed scalar values.
+  # Nil is allowed exactly when the corresponding type allows it. Use
+  # `:nilable` or `:non_nil` to check only nilability.
+  #
+  # A float limit, written as a literal or as a named constant of any declared
+  # type, is accepted when its value (the number a literal's text writes, or
+  # the number the program stores in a constant) is finite and exactly
+  # representable at the width of the field it bounds; any other value (it
+  # rounds at that width, underflows to zero, overflows, or is not finite),
+  # and any constant whose own literal overflows or underflows its type, is a
+  # compile error that names the limit, the field's type and the nearest
+  # representable value to write.
+  # So `0.1` is an error on a Float32 parameter, which names
+  # `0.100000001490116119384765625` to write instead. Write the
+  # method's own check against the same value so the method and the specs
+  # agree.
+  #
+  # ```
+  # @[Bounds(year: 1..9999, month: 1..12, returns: 28..31)]
+  # def days(year : Int, month : Int) : Int32
+  #   Time.days_in_month(year, month)
+  # end
+  # ```
+  #
+  # A range end or a listed number may also name a constant, or the negation
+  # of one (`-LIMIT..LIMIT`). The compiler
+  # looks the constant up as the method body would (the method's namespace,
+  # enclosing namespaces and ancestors, then the top level, private constants
+  # included) and computes its value at compile time: number literals, other
+  # constants, parentheses, unary `-` and `+`, integer `+ - * // % ** & | ^
+  # << >> &+ &- &*`, `+ - * /` on floats (and `/` on integers, which gives a
+  # float), and the checked conversions `to_i8` through `to_u128`, `to_i`,
+  # `to_u`, `to_f32`, `to_f64` and `to_f`. The result is the number the program
+  # computes, with the program's types: `Int32::MAX + 1` is an overflow error
+  # and `UInt16::MAX.to_i32 + 1` is 65536.
+  #
+  # A constant with a declared type, such as `LIMIT : UInt8 = 255`, has that
+  # type: a number literal that fits takes it, as the program autocasts it, and
+  # any other value must already have that type, or the constant is an error.
+  #
+  # ```
+  # class Pool
+  #   MIN_BUFFER_BYTESIZE = 4_096_u32
+  #   MAX_BUFFER_BYTESIZE = MIN_BUFFER_BYTESIZE * 256
+  #
+  #   @[Bounds(value: MIN_BUFFER_BYTESIZE..MAX_BUFFER_BYTESIZE)]
+  #   def self.buffer_bytesize(value : UInt32) : UInt32
+  #     value
+  #   end
+  # end
+  # ```
+  #
+  # The compiler checks declarations. Methods enforce their own limits and
+  # raise the top-level `::ArgumentError` for invalid values, with the message
+  # `Invalid <parameter>`. A parameter's rule can name another exception class
+  # (`Exception` or a non-generic subclass), another message, or both. A named
+  # class is looked up from the method's namespace, so `ArgumentError` written
+  # inside a module that defines its own means that module's class:
+  #
+  # ```
+  # @[Bounds(month: {1..12, "Bad month"})]
+  # @[Bounds(port: {1..65_535, ConfigurationError})]
+  # @[Bounds(port: {1..65_535, ConfigurationError, "port must be between 1 and 65535, got %{value}"})]
+  # ```
+  #
+  # In a message, `%{value}` stands for the refused value as `#{value}`
+  # renders it, and `%%` is a percent sign, so `%%{value}` is the literal text
+  # `%{value}`. Any other `%` sequence is an error.
+  annotation MethodBounds
+  end
+end
