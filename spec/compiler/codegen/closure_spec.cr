@@ -37,6 +37,143 @@ describe Crystal::MetaVar do
 end
 
 describe "Code gen: closure" do
+  describe "closures created in field initializers" do
+    it "keeps a getter's captured local per instance (#634)" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        require "prelude"
+
+        class Counter
+          getter tick : Proc(Int32) = begin
+            current = 0
+            -> { current += 1 }
+          end
+        end
+
+        current = 9
+        first = Counter.new
+        initial = first.tick.call
+        second = Counter.new
+        initial == 1 && second.tick.call == 1 && first.tick.call == 2 && current == 9
+        CRYSTAL
+    end
+
+    it "gives independent slots to two inherited fields with the same local name" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        class Parent
+          @first : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count = count &+ 1_u8 }
+          end
+          @second : Proc(UInt8) = begin
+            count = 30_u8
+            -> { count = count &+ 2_u8 }
+          end
+
+          def first : UInt8
+            @first.call
+          end
+
+          def second : UInt8
+            @second.call
+          end
+        end
+
+        class Child < Parent
+        end
+
+        child = Child.new
+        child.first == 1_u8 && child.second == 32_u8 &&
+          child.first == 2_u8 && child.second == 34_u8 && Child.new.first == 1_u8
+        CRYSTAL
+    end
+
+    it "keeps one class variable closure across two callers" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        class Counter
+          @@next_number : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count = count &+ 1_u8 }
+          end
+
+          def self.first : UInt8
+            @@next_number.call
+          end
+
+          def self.second : UInt8
+            @@next_number.call
+          end
+        end
+
+        Counter.first == 1_u8 && Counter.second == 2_u8
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "captures a scalar by reading it from a struct initializer" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          struct Reading
+            @read : Proc(UInt8) = begin
+              value = 255_u8
+              -> { value }
+            end
+
+            def read : UInt8
+              @read.call
+            end
+          end
+
+          snapshot = Reading.new
+          snapshot.read == 255_u8 && snapshot.read == 255_u8
+          CRYSTAL
+      end
+
+      it "preserves separate states for generic owners and a default without captures" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          class Counter(T)
+            @next_number : Proc(UInt8) = begin
+              current = 0_u8
+              -> { current = current &+ 1_u8 }
+            end
+            @constant : Proc(UInt8) = -> { 1_u8 }
+
+            def tick : UInt8
+              @next_number.call
+            end
+
+            def constant : UInt8
+              @constant.call
+            end
+          end
+
+          first = Counter(UInt8).new
+          second = Counter(UInt8).new
+          other = Counter(UInt16).new
+          first.tick == 1_u8 && second.tick == 1_u8 && other.tick == 1_u8 &&
+            first.tick == 2_u8 && first.constant == 1_u8 && first.constant == 1_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a captured initializer local out of the method scope" do
+        assert_error <<-'CRYSTAL', "undefined local variable or method 'current' for Counter", inject_primitives: true
+          class Counter
+            @tick : Proc(UInt8) = begin
+              current = 0_u8
+              -> { current = current &+ 1_u8 }
+            end
+
+            def read : UInt8
+              current
+            end
+          end
+
+          Counter.new.read
+          CRYSTAL
+      end
+    end
+  end
+
   it "only captures a value when the factory returns (#147)" do
     run(<<-CRYSTAL).to_b.should be_true
       require "prelude"

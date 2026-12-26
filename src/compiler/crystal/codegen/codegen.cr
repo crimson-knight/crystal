@@ -2328,7 +2328,7 @@ module Crystal
             context.vars[name] = LLVMVar.new(llvm_nil, @program.void)
           elsif var_type.no_return?
             # No alloca for NoReturn
-          elsif var.closure_in?(obj)
+          elsif needs_closure_slot?(var, obj)
             # We deal with closured vars later
           elsif !obj || var.belongs_to?(obj)
             # We deal with arguments later
@@ -2361,6 +2361,14 @@ module Crystal
       end
     end
 
+    # A field initializer allocates its own locals without a Def or Block.
+    # The semantic visitor can give those locals the program as their owner.
+    # Apply the same ownership check to stack and closure allocation so a
+    # captured local gets exactly one home. Preserve ownerless captures too.
+    private def needs_closure_slot?(variable : MetaVar, owner : ASTNode | NonGenericModuleType | Nil) : Bool
+      variable.closure_in?(owner) || (!owner && variable.closure_in?(@program))
+    end
+
     def closured_vars(vars, obj = nil)
       return unless vars
 
@@ -2371,7 +2379,7 @@ module Crystal
         # a type, as in #2196, because a branch can't be typed and is
         # finally removed before codegen. In that case we just assume
         # Nil as a type.
-        if var.closure_in?(obj) && var.type?
+        if needs_closure_slot?(var, obj) && var.type?
           closure_vars ||= [] of MetaVar
           closure_vars << var
         end
