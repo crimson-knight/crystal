@@ -49,10 +49,10 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 
 1. `src/compiler/crystal/command.cr` recognizes the target and `codegen/target.cr` identifies the managed environment. `compiler.cr` runs the existing parser and semantic passes. The managed route skips target machine construction and branches before LLVM compilation units and linking.
 2. `src/compiler/crystal/codegen_wasm_gc/refusals.cr` checks normalized source positions for unsupported operations. A typed external call has a second guard in `lowering.cr`. A source position belongs to the operation that needs the unavailable feature.
-3. `type_planner.cr` registers ancestors before descendants. Concrete references carry a heap type. The engine tests dynamic types with `ref.test`. Field zero holds the first payload field. A generated initializer that only assigns fields in order can use `struct.new` directly. Stores make fields mutable, including inherited fields. Scalars use i32, i64, f32 or f64, with packed i8 and i16 storage and signed or unsigned loads. Mixed unions use eqref with a typed box for a scalar. Nil uses a null reference.
+3. `type_planner.cr` registers ancestors before descendants. Concrete references carry a heap type. The engine tests dynamic types with `ref.test`. Fields start at index zero. For a plain scalar struct that can share a mixed union with another struct, field zero can instead hold a reference to the mutable fields. Distinct outer types preserve the dispatch tag. A generated initializer that only assigns fields in order can use `struct.new` directly. Stores make fields mutable, including inherited fields. Scalars use i32, i64, f32 or f64, with packed i8 and i16 storage and signed or unsigned loads. Mixed unions use eqref with a typed box for a scalar. Nil uses a null reference.
 4. `lowering.cr` walks cleaned AST nodes and registers functions before visiting their bodies, including recursive calls. `frame.cr` assigns local indices after parameters and tracks active exit targets, yields and cleanups per function. `instructions.cr` resolves a branch to the exact enclosing instruction sequence selected by its semantic target. `numeric.cr` checks integer operations with widening, sign tests or carry checks. `managed_values.cr` handles buffers, inlined yielding methods and closures.
    - Block locals and arguments use the joined types in the block's semantic variable map. Each block entry and each inlined method entry resets its own implicitly nil variables and allocates fresh cells for its captures. Procs created during that entry share those cells. Enclosing variables retain their original storage.
-   - A struct variable, captured cell or field owns a fixed home, so replacing its contents with the same concrete type also updates any pending receiver, including a nested field. Expressions denote places in that storage through bare field and `self` getters, same-type branches, inline blocks, loop exits and cleanup, and an assignment denotes its right-hand side. A transfer copies nested structs and preserves reference identity when storing into a home or buffer, widening the type, or returning from a function after `ensure`. Methods take each argument as it is evaluated, while blocks and procs take their arguments after all have been evaluated.
+   - A struct variable, captured cell or field owns a fixed home, so replacing its contents with the same concrete type also updates any pending receiver, including a nested field. Expressions denote places in that storage through bare field and `self` getters, same-type branches, inline blocks, loop exits and cleanup, and an assignment denotes its right-hand side. A transfer copies nested structs and preserves reference identity when storing into a home or buffer, widening the type, or returning from a function after `ensure`. A pending receiver can observe a replacement of a different struct type with the same ordered scalar fields. The selected method reads and writes those fields through a view with its original type.
    - A rescue `try_table` covers only the body. When there is an `ensure`, a surrounding `try_table` also covers the rescues and `else`. Normal completion keeps the result of the body, the successful `else` or the selected rescue. A handler with no returning path ends in `unreachable`.
    - A `return`, `break` or `next` that crosses an `ensure` evaluates its value once. For a mixed union the saved result can designate a local, captured cell or field. The exit reads that location after cleanup. A direct method copies an argument as it is evaluated. A yield, proc call or overload dispatch reads the pending arguments after all expressions run. Dispatch uses the original tags. A branch carries an i32 reason to the single copy of the cleanup outside the protected region. The reason selects normal completion, rethrow of the saved exception object or continuation of the exit through any remaining cleanups, innermost first. A raise during cleanup replaces the pending action and reaches the enclosing handler. Exits that cross no cleanup branch directly.
 5. `module_builder.cr` groups types in a recursion group, resolves indices and emits the sections in binary order. `binary.cr` provides the byte and signed and unsigned LEB128 encodings. A module start function copies passive data into the packed arrays of immutable string globals with `array.init_data` once per instance. `wat_printer.cr` disassembles the encoded bytes through Binaryen. Unreachable declarations can disappear from this rendering.
@@ -61,26 +61,26 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 
 ## Ladder
 
-The compiler and prelude at `0f2e9c59d` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+The compiler and prelude at `3e72e88a5` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
 
 | Rung | Behavior | Evidence | Bytes |
 | --- | --- | --- | ---: |
-| 01 | Literal line | Pass | 770 |
-| 02 | Checked arithmetic and overflow rescue | Pass | 8,268 |
-| 03 | While, conditionals and recursion | Pass | 1,035 |
-| 04 | Mutable class instances | Pass | 1,181 |
-| 05 | Virtual dispatch | Pass | 1,074 |
-| 06 | Nilable and reference unions | Pass | 1,417 |
-| 07 | Mixed unions | Pass | 1,309 |
-| 08 | Generic specializations | Pass | 985 |
-| 09 | Struct assignment | Pass | 1,277 |
-| 10 | Yield, break and next | Pass | 1,227 |
-| 11 | Independent captured state | Pass | 1,328 |
-| 12 | Raise, rescue and ensure | Pass | 1,266 |
-| 13 | String building and UTF-8 indexing | Pass | 3,522 |
-| 14 | Array growth and bounds | Pass | 3,395 |
-| 15 | Hash update and missing lookup | Pass | 4,963 |
-| 16 | Retained linked graph under allocation | Pass | 1,552 |
+| 01 | Literal line | Pass | 776 |
+| 02 | Checked arithmetic and overflow rescue | Pass | 8,274 |
+| 03 | While, conditionals and recursion | Pass | 1,041 |
+| 04 | Mutable class instances | Pass | 1,187 |
+| 05 | Virtual dispatch | Pass | 1,080 |
+| 06 | Nilable and reference unions | Pass | 1,423 |
+| 07 | Mixed unions | Pass | 1,315 |
+| 08 | Generic specializations | Pass | 991 |
+| 09 | Struct assignment | Pass | 1,283 |
+| 10 | Yield, break and next | Pass | 1,233 |
+| 11 | Independent captured state | Pass | 1,334 |
+| 12 | Raise, rescue and ensure | Pass | 1,272 |
+| 13 | String building and UTF-8 indexing | Pass | 3,528 |
+| 14 | Array growth and bounds | Pass | 3,401 |
+| 15 | Hash update and missing lookup | Pass | 4,972 |
+| 16 | Retained linked graph under allocation | Pass | 1,558 |
 
 A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
 
