@@ -439,6 +439,90 @@ describe "WasmGC delayed transfers" do
         delayed_error(source).should contain("(Int32 | Int64)")
       end
 
+      it "refuses a receiver with an extra field even when the first field matches" do
+        source = <<-'CRYSTAL'
+          struct Red
+            def initialize(@number : Int32)
+            end
+            def read(order : Int32) : Int32
+              @number
+            end
+          end
+          struct Blue
+            def initialize(@number : Int32, @extra : Int32)
+            end
+            def read(order : Int32) : Int32
+              @number + @extra
+            end
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? Red.new(1) : Blue.new(2, 3)
+            puts value.read((value = Blue.new(8, 9); 0))
+          end
+          check(true)
+          CRYSTAL
+        error = delayed_error(source)
+        error.should contain("refusal.cr:17:8")
+        error.should contain("(Blue | Red)")
+      end
+
+      it "refuses a narrowed handler result replaced by a scalar during cleanup" do
+        source = <<-'CRYSTAL'
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def number : Int32
+              @number
+            end
+          end
+          def pick(flag : Bool) : Int32
+            value = flag ? Tag.new(1) : 5
+            result = begin
+              if value.is_a?(Tag)
+                value
+              else
+                Tag.new(2)
+              end
+            ensure
+              value = 9
+            end
+            result.number
+          end
+          puts pick(true)
+          CRYSTAL
+        error = delayed_error(source)
+        error.should contain("refusal.cr:11:5")
+        error.should contain("a delayed read of Tag")
+      end
+
+      it "refuses a narrowed argument cleared while choosing a later overload" do
+        source = <<-'CRYSTAL'
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def number : Int32
+              @number
+            end
+          end
+          def show(value : Tag, order : Int32) : Nil
+            puts value.number
+          end
+          def show(value : Tag, order : String) : Nil
+            puts value.number
+          end
+          def check(flag : Bool) : Nil
+            value = flag ? Tag.new(4) : nil
+            if value
+              show(value, (value = nil; flag ? 1 : "s"))
+            end
+          end
+          check(true)
+          CRYSTAL
+        error = delayed_error(source)
+        error.should contain("refusal.cr:17:10")
+        error.should contain("a delayed read of Tag")
+      end
+
       it "refuses dissimilar fields and a write that would target a rebuilt copy" do
         delayed_error(<<-'CRYSTAL').should contain("across a possible replacement")
           struct Small
