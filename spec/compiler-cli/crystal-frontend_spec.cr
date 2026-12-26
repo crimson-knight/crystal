@@ -1,0 +1,318 @@
+require "./spec_helper"
+require "../../src/compiler/crystal/frontend/target_profile"
+
+private def host_compiler_info : {String, String}
+  version_output = capture_result_within([crystal, "--version"]).output
+  target = version_output[/Default target:\s*(\S+)/, 1]? || "aarch64-apple-darwin"
+  llvm_version = version_output[/LLVM:\s*(\S+)/, 1]? || "21.1.8"
+  {target, llvm_version}
+end
+
+# All examples execute the checkout's frontend in a fresh process. Share
+# the executable only within this spec run's private temporary directory.
+private def native_frontend : String
+  output_path = File.join(SPEC_TEMPFILE_PATH, "frontend-macros")
+  return output_path if File.file?(output_path)
+  Dir.mkdir_p(SPEC_TEMPFILE_PATH)
+  stdlib_src = File.expand_path("src")
+  target, llvm_version = host_compiler_info
+  env = {
+    "CRYSTAL_PATH"                => stdlib_src,
+    "CRYSTAL_CONFIG_TARGET"       => target,
+    "CRYSTAL_CONFIG_LLVM_VERSION" => llvm_version,
+    "CRYSTAL_CONFIG_PATH"         => stdlib_src,
+  }
+  result = capture_result_within([
+    crystal, "build", "src/compiler/frontend_main.cr",
+    "-o", output_path,
+    "-Dwithout_llvm", "--no-debug", "--threads", "2", "--error-on-warnings",
+  ], env: env, limit: 300.seconds)
+  result.should be_success
+  output_path
+end
+
+describe "Crystal::MacroInterpreter" do
+  describe "#interpret_run" do
+    it "processes stdlib ECR templates in-process, resolves the nearest shard.yml version, and handles malformed and missing ECR cleanly" do
+      with_tempfile("amber-like-fixture") do |app_dir|
+        frontend_bin = native_frontend
+
+        shard_src_dir = File.join(app_dir, "lib", "sample_shard", "src", "sample_shard")
+        views_dir = File.join(app_dir, "src", "views")
+        controllers_dir = File.join(app_dir, "src", "controllers")
+        Dir.mkdir_p(shard_src_dir)
+        Dir.mkdir_p(views_dir)
+        Dir.mkdir_p(controllers_dir)
+
+        # Both an outer app `shard.yml` (0.0.1) and the nearer shard `shard.yml` (1.4.2) exist;
+        # single-quoted `<<-'CRYSTAL'` preserves literal `#{__DIR__}` inside the generated file.
+        File.write(File.join(app_dir, "shard.yml"), "name: host_app\nversion: 0.0.1\n")
+        File.write(File.join(app_dir, "lib", "sample_shard", "shard.yml"), "name: sample_shard\nversion: 1.4.2\n")
+        File.write(File.join(shard_src_dir, "version.cr"), <<-'CRYSTAL')
+          module SampleShard
+            {% begin %}
+              VERSION = {{ `shards version #{__DIR__}`.strip.stringify }}
+            {% end %}
+          end
+          CRYSTAL
+
+        template_path = File.join(views_dir, "index.ecr")
+        File.write(template_path, "<h1><%= SampleShard::VERSION %> - <%= greeting_count %></h1>\n")
+
+        controller_path = File.join(controllers_dir, "home_controller.cr")
+        valid_controller_source = <<-CRYSTAL
+          require "ecr"
+          require "../../lib/sample_shard/src/sample_shard/version"
+
+          {% raise "expected SampleShard::VERSION == 1.4.2, got \#{SampleShard::VERSION}" unless SampleShard::VERSION == "1.4.2" %}
+
+          class HomeController
+            def greeting_count : Int32
+              3
+            end
+
+            def index : String
+              ECR.render("src/views/index.ecr")
+            end
+          end
+
+          puts HomeController.new.index
+          CRYSTAL
+        File.write(controller_path, valid_controller_source)
+
+        crystal_path = "#{File.expand_path("src")}:#{File.join(app_dir, "lib")}"
+        clean = capture_result_within(
+          [frontend_bin, "--error-format", "json", controller_path],
+          env: {"CRYSTAL_PATH" => crystal_path},
+          chdir: app_dir,
+        )
+        clean.should be_success
+        clean.status.exit_code.should eq(0)
+        clean.output.should contain(%("status":"ok"))
+        clean.output.should contain(%("warnings":0))
+
+        profile_path = File.join(app_dir, "profile.json")
+        env = {"CRYSTAL_PATH" => crystal_path}
+        recorded = capture_result_within([frontend_bin, "--record-target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+        recorded.should be_success
+        File.read(profile_path).should_not contain("shards version")
+        profile = Crystal::FrontendTargetProfile.load(profile_path)
+        profile.macro_shell_answers_by_command["shards version #{shard_src_dir}"] = "1.4.2\n"
+        File.write(profile_path, profile.to_json)
+        manifest = File.join(app_dir, "lib", "sample_shard", "shard.yml")
+        File.write(manifest, "name: sample_shard\nversion: 1.4.3\n")
+        changed = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+        changed.status.exit_code.should eq(1)
+        changed.error.should contain(%(Error: expected SampleShard::VERSION == 1.4.2, got "1.4.3"))
+        File.write(manifest, "name: sample_shard\nversion: 1.4.2\n")
+        restored = capture_result_within([frontend_bin, "--target-profile", profile_path, controller_path], env: env, chdir: app_dir)
+        restored.should be_success
+
+        # Introduce a real type error on line 7 and verify JSON diagnostic line numbers.
+        File.write(controller_path, <<-CRYSTAL)
+          require "ecr"
+          require "../../lib/sample_shard/src/sample_shard/version"
+
+          {% raise "expected SampleShard::VERSION == 1.4.2, got \#{SampleShard::VERSION}" unless SampleShard::VERSION == "1.4.2" %}
+
+          class HomeController
+            def greeting_count : Int32
+              "wrong_type"
+            end
+
+            def index : String
+              ECR.render("src/views/index.ecr")
+            end
+          end
+
+          puts HomeController.new.index
+          CRYSTAL
+
+        failing = capture_result_within(
+          [frontend_bin, "--error-format", "json", controller_path],
+          env: {"CRYSTAL_PATH" => crystal_path},
+          chdir: app_dir,
+        )
+        failing.status.success?.should be_false
+        failing.status.exit_code.should eq(1)
+        failing.error.should contain(%("line":7))
+        failing.error.should contain("must return Int32")
+
+        # Malformed ECR (`<%=` without closing `%>`) converts ECR::Lexer::SyntaxException
+        # into a failed InProcessMacroStatus (exit 1) with template location and message,
+        # then recovers cleanly when the template is fixed.
+        File.write(controller_path, valid_controller_source)
+        File.write(template_path, "<h1><%=")
+        malformed_ecr = capture_result_within(
+          [frontend_bin, "--error-format", "json", controller_path],
+          env: {"CRYSTAL_PATH" => crystal_path},
+          chdir: app_dir,
+        )
+        malformed_ecr.status.success?.should be_false
+        malformed_ecr.status.exit_code.should eq(1)
+        malformed_ecr.error.should contain("Error executing run")
+        malformed_ecr.error.should contain("Syntax error in src/views/index.ecr:1:8")
+        malformed_ecr.error.should contain("Unexpected end of file inside <%=")
+
+        File.write(template_path, "<h1><%= SampleShard::VERSION %> - <%= greeting_count %></h1>\n")
+        recovered_ecr = capture_result_within(
+          [frontend_bin, "--error-format", "json", controller_path],
+          env: {"CRYSTAL_PATH" => crystal_path},
+          chdir: app_dir,
+        )
+        recovered_ecr.should be_success
+        recovered_ecr.output.should contain(%("status":"ok"))
+
+        # Missing ECR template returns exit code 1 with the full macro-run diagnostic.
+        File.delete(template_path)
+        missing_ecr = capture_result_within(
+          [frontend_bin, "--error-format", "json", controller_path],
+          env: {"CRYSTAL_PATH" => crystal_path},
+          chdir: app_dir,
+        )
+        missing_ecr.status.success?.should be_false
+        missing_ecr.status.exit_code.should eq(1)
+        missing_ecr.error.should contain("Error executing run")
+        missing_ecr.error.should contain("src/views/index.ecr")
+
+        Dir.mkdir(template_path)
+        directory = capture_result_within([frontend_bin, "--error-format", "json", controller_path], env: env, chdir: app_dir)
+        directory.status.exit_code.should eq(1)
+        directory.error.should contain("Error executing run (exit code: 1)")
+        directory.error.should contain("src/views/index.ecr")
+        directory.error.should contain(controller_path)
+        directory.error.should contain(%("line":12))
+        Dir.delete(template_path)
+        File.write(template_path, "\xff")
+        bad_template = capture_result_within([frontend_bin, controller_path], env: env, chdir: app_dir)
+        bad_template.status.exit_code.should eq(1)
+        bad_template.error.should contain("src/views/index.ecr: malformed UTF-8 source")
+        File.write(template_path, "")
+        capture_result_within([frontend_bin, controller_path], env: env, chdir: app_dir).should be_success
+      end
+    end
+
+    context "at the boundary of two ECR arguments" do
+      it "expands an empty template into an empty program" do
+        with_tempfile("frontend-empty-template") do |app_dir|
+          Dir.mkdir_p(app_dir)
+          entry = File.join(app_dir, "entry.cr")
+          File.write(File.join(app_dir, "empty.ecr"), "")
+          File.write(entry, %q({{ run("ecr/process", "empty.ecr", "buffer") }}))
+          result = capture_result_within([native_frontend, "--prelude=empty", entry],
+            env: {"CRYSTAL_PATH" => File.expand_path("src")}, chdir: app_dir)
+          result.should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of the standard helper" do
+      it "locates an arbitrary helper and both wrong ECR arities at their run calls" do
+        with_tempfile("frontend-unsupported") do |app_dir|
+          Dir.mkdir_p(app_dir)
+          entry = File.join(app_dir, "entry.cr")
+          File.write(File.join(app_dir, "helper.cr"), "puts 42")
+          env = {"CRYSTAL_PATH" => File.expand_path("src")}
+          [
+            %q({{ run("./helper", "one", "two") }}),
+            %q({{ run("ecr/process", "one") }}),
+            %q({{ run("ecr/process", "one", "two", "three") }}),
+          ].each do |call|
+            File.write(entry, "\n\n#{call}\n")
+            refused = capture_result_within([native_frontend, "--error-format", "json", entry], env: env, chdir: app_dir)
+            refused.status.success?.should be_false
+            refused.status.exit_code.should eq(1)
+            refused.error.should contain("macro `run` is not supported in a frontend-only (without_llvm) compiler build")
+            refused.error.should contain(entry)
+            refused.error.should contain(%("line":3))
+          end
+        end
+      end
+    end
+  end
+
+  describe "#interpret_system" do
+    it "reads one live top-level scalar with YAML tags and styles intact" do
+      with_tempfile("frontend-version") do |app_dir|
+        source_dir = File.join(app_dir, "source root")
+        Dir.mkdir_p(source_dir)
+        entry = File.join(app_dir, "entry.cr")
+        manifest = File.join(app_dir, "shard.yml")
+        env = {"CRYSTAL_PATH" => File.expand_path("src")}
+        args = [native_frontend, "--no-color", entry]
+        File.write(entry, <<-'CRYSTAL')
+          {% begin %}
+            {% version = `shards version "source root"`.strip %}
+            {% raise "wrong version" unless version == "null" %}
+          {% end %}
+          CRYSTAL
+        {"version: 'null'", "{'version': \"null\", name: sample}", "version: !!str null", "dependencies:\n  x:\n    version: 3\nversion: 'null'"}.each do |yaml|
+          File.write(manifest, yaml)
+          capture_result_within(args, env: env, chdir: app_dir).should be_success
+        end
+        missing = "cannot resolve shards version from shard.yml in source root"
+        {"", "name: sample", "version:", "version: ''", "version: ~", "version: null", "version: Null", "version: NULL", "version: !!null 'null'"}.each do |yaml|
+          File.write(manifest, yaml)
+          response = capture_result_within(args, env: env, chdir: app_dir)
+          response.status.exit_code.should eq(1)
+          response.error.should contain(missing)
+        end
+        {
+          "version: \xff"                    => "invalid shard.yml: malformed UTF-8 source",
+          "version: 'null'\n'version': 3"    => "duplicate shard.yml key: version",
+          "version: 'null'\nname: ["         => "invalid shard.yml",
+          "version: [1]"                     => "invalid shard.yml: expected a scalar version",
+          "version: 'null'\n---\nname: next" => "invalid shard.yml: expected one mapping",
+        }.each do |yaml, message|
+          File.write(manifest, yaml)
+          response = capture_result_within(args, env: env, chdir: app_dir)
+          response.status.exit_code.should eq(1)
+          response.error.should contain(message)
+        end
+        File.write(manifest, "version: 'null'")
+        Dir.delete(source_dir)
+        response = capture_result_within(args, env: env, chdir: app_dir)
+        response.status.exit_code.should eq(1)
+        response.error.should contain(missing)
+        Dir.mkdir(source_dir)
+        capture_result_within(args, env: env, chdir: app_dir).should be_success
+      end
+    end
+
+    context "at the boundary of a version command without arguments" do
+      it "reads the current directory's version" do
+        with_tempfile("frontend-current-version") do |app_dir|
+          Dir.mkdir_p(app_dir)
+          entry = File.join(app_dir, "entry.cr")
+          File.write(File.join(app_dir, "shard.yml"), "version: 0")
+          File.write(entry, %q({% raise "wrong version" unless `shards version`.strip == "0" %}))
+          result = capture_result_within([native_frontend, "--prelude=empty", entry],
+            env: {"CRYSTAL_PATH" => File.expand_path("src")}, chdir: app_dir)
+          result.should be_success
+        end
+      end
+    end
+
+    context "just past the boundary of a resolvable version" do
+      it "keeps an incomplete child manifest from inheriting the parent's version" do
+        with_tempfile("frontend-shadow-version") do |app_dir|
+          child = File.join(app_dir, "child")
+          Dir.mkdir_p(child)
+          entry = File.join(app_dir, "entry.cr")
+          File.write(entry, %q({% raise "wrong version" unless `shards version child`.strip == "1" %}))
+          File.write(File.join(app_dir, "shard.yml"), "version: 1")
+          manifest = File.join(child, "shard.yml")
+          File.write(manifest, "name: child\n")
+          env = {"CRYSTAL_PATH" => File.expand_path("src")}
+          args = [native_frontend, "--prelude=empty", "--no-color", entry]
+          refused = capture_result_within(args, env: env, chdir: app_dir)
+          refused.status.success?.should be_false
+          refused.status.exit_code.should eq(1)
+          refused.error.should contain("cannot resolve shards version from shard.yml in child")
+          File.delete(manifest)
+          capture_result_within(args, env: env, chdir: app_dir).should be_success
+        end
+      end
+    end
+  end
+end

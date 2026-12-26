@@ -119,6 +119,7 @@ env:
     spec/compiler/machine_cores_spec.cr
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler-cli/crystal-frontend_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
     spec/compiler-cli/crystal-tool-type-worklist_spec.cr
     spec/compiler-cli/crystal-tool-strict_spec.cr
