@@ -36,6 +36,552 @@ describe Crystal::MetaVar do
   end
 end
 
+describe Crystal::CodeGenVisitor do
+  describe "#closured_vars" do
+    it "keeps a getter's captured local per instance (#634)" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        require "prelude"
+
+        class Counter
+          getter tick : Proc(Int32) = begin
+            current = 0
+            -> { current += 1 }
+          end
+        end
+
+        current = 9
+        first = Counter.new
+        initial = first.tick.call
+        second = Counter.new
+        initial == 1 && second.tick.call == 1 && first.tick.call == 2 && current == 9
+        CRYSTAL
+    end
+
+    it "gives independent slots to two inherited fields with the same local name" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        class Parent
+          @first : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count = count &+ 1_u8 }
+          end
+          @second : Proc(UInt8) = begin
+            count = 30_u8
+            -> { count = count &+ 2_u8 }
+          end
+
+          def first : UInt8
+            @first.call
+          end
+
+          def second : UInt8
+            @second.call
+          end
+        end
+
+        class Child < Parent
+        end
+
+        child = Child.new
+        child.first == 1_u8 && child.second == 32_u8 &&
+          child.first == 2_u8 && child.second == 34_u8 && Child.new.first == 1_u8
+        CRYSTAL
+    end
+
+    it "keeps one class variable closure across two callers" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        class Counter
+          @@next_number : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count = count &+ 1_u8 }
+          end
+
+          def self.first : UInt8
+            @@next_number.call
+          end
+
+          def self.second : UInt8
+            @@next_number.call
+          end
+        end
+
+        Counter.first == 1_u8 && Counter.second == 2_u8
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "captures a scalar by reading it from a struct initializer" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          struct Reading
+            @read : Proc(UInt8) = begin
+              value = 255_u8
+              -> { value }
+            end
+
+            def read : UInt8
+              @read.call
+            end
+          end
+
+          snapshot = Reading.new
+          snapshot.read == 255_u8 && snapshot.read == 255_u8
+          CRYSTAL
+      end
+
+      it "preserves separate states for generic owners and a default without captures" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter(T)
+            @next_number : Proc(UInt8) = begin
+              current = 0_u8
+              -> { current = current &+ 1_u8 }
+            end
+            @constant : Proc(UInt8) = -> { 1_u8 }
+
+            def tick : UInt8
+              @next_number.call
+            end
+
+            def constant : UInt8
+              @constant.call
+            end
+          end
+
+          first = Counter(UInt8).new
+          second = Counter(UInt8).new
+          other = Counter(UInt16).new
+          first.tick == 1_u8 && second.tick == 1_u8 && other.tick == 1_u8 &&
+            first.tick == 2_u8 && first.constant == 1_u8 && first.constant == 1_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a captured initializer local out of the method scope" do
+        source = <<-'CRYSTAL'
+          class Counter
+            @tick : Proc(UInt8) = begin
+              current = 0_u8
+              -> { current = current &+ 1_u8 }
+            end
+
+            def read : UInt8
+              current
+            end
+          end
+
+          Counter.new.read
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'current' for Counter/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+
+  describe "#run_instance_vars_initializers_non_recursive" do
+    it "allocates a field closure from a block while retaining the caller's local" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        require "prelude"
+
+        class Counter
+          getter tick : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count += 1_u8 }
+          end
+        end
+
+        def total_after_allocation : UInt8
+          total = 1_u8
+          increment = -> { total += 1_u8 }
+          [1_u8].each do
+            increment.call
+            counter = Counter.allocate
+            counter.tick.call
+            total += counter.tick.call
+          end
+          total
+        end
+
+        total_after_allocation == 4_u8
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "allocates a field closure beside a proc that captures self" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            getter tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+          end
+
+          class Owner
+            @value = 7_u8
+
+            def check : Bool
+              increment = -> { @value += 1_u8 }
+              increment.call
+              counter = Counter.allocate
+              counter.tick.call == 1_u8 && counter.tick.call == 2_u8 && @value == 8_u8
+            end
+          end
+
+          Owner.new.check
+          CRYSTAL
+      end
+
+      it "advances a mutable struct getter independently of another owner and a read-only field" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          struct Counter
+            getter tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            @read : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count }
+            end
+
+            def read : UInt8
+              @read.call
+            end
+          end
+
+          first = Counter.new
+          second = Counter.new
+          first.tick.call == 1_u8 && first.tick.call == 2_u8 &&
+            second.tick.call == 1_u8 && first.read == 0_u8 && first.read == 0_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the allocating caller's local outside the field initializer" do
+        source = <<-'CRYSTAL'
+          class Reader
+            @read : Proc(UInt8) = -> { caller_only }
+          end
+
+          def build : Reader
+            caller_only = 4_u8
+            copy = -> { caller_only }
+            copy.call
+            Reader.new
+          end
+
+          build
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'caller_only'/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+
+  describe "#create_initialize_class_var_function" do
+    it "initializes a shared field on its first read inside a capturing block" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        require "prelude"
+
+        class Counter
+          def self.start : UInt8
+            total = 100_u8
+            increment = -> { total += 1_u8 }
+            [1_u8].each do
+              increment.call
+              total += @@tick.call
+            end
+            total
+          end
+
+          FIRST = start
+          @@tick : Proc(UInt8) = begin
+            count = 0_u8
+            -> { count += 1_u8 }
+          end
+
+          def self.tick : UInt8
+            @@tick.call
+          end
+        end
+
+        Counter::FIRST == 102_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "initializes a shared field beside a proc that captures self" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            @value = 7_u8
+
+            def start : UInt8
+              increment = -> { @value += 1_u8 }
+              increment.call + @@tick.call
+            end
+
+            FIRST = new.start
+            @@tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.tick : UInt8
+              @@tick.call
+            end
+          end
+
+          Counter::FIRST == 9_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+          CRYSTAL
+      end
+
+      it "initializes a shared field inside a proc with its own captured total" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            def self.start : UInt8
+              total = 100_u8
+              increment = -> {
+                total += @@tick.call
+                total
+              }
+              increment.call
+            end
+
+            FIRST = start
+            @@tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.tick : UInt8
+              @@tick.call
+            end
+          end
+
+          Counter::FIRST == 101_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+          CRYSTAL
+      end
+
+      it "builds a list during boot using two calls to a shared counter" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Jobs
+            BOOT = load("j")
+            @@counter : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.load(prefix : String) : Array(String)
+              list_of_names = [] of String
+              append = ->(label : String) { list_of_names << label }
+              2.times { append.call "#{prefix}#{@@counter.call}" }
+              list_of_names
+            end
+          end
+
+          Jobs::BOOT == ["j1", "j2"]
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the first reader's local outside a shared initializer" do
+        source = <<-'CRYSTAL'
+          class Reader
+            def self.start : UInt8
+              caller_only = 4_u8
+              copy = -> { caller_only }
+              copy.call
+              @@read.call
+            end
+
+            FIRST = start
+            @@read : Proc(UInt8) = -> { caller_only }
+          end
+
+          Reader::FIRST
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'caller_only'/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+
+  describe "#create_initialize_const_function" do
+    it "initializes a forward constant from a capturing block and keeps the next read" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        require "prelude"
+
+        class Counter
+          def self.start : UInt8
+            total = 100_u8
+            increment = -> { total += 1_u8 }
+            [1_u8].each do
+              increment.call
+              total += TICK.call
+            end
+            total
+          end
+
+          FIRST = start
+          TICK = begin
+            count = 0_u8
+            -> { count += 1_u8 }
+          end
+        end
+
+        Counter::FIRST == 102_u8 && Counter::TICK.call == 2_u8
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "keeps separate mutable captures in top-level and nested constants" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          NEXT_COUNT = begin
+            count = 0_u8
+            -> { count = count &+ 1_u8 }
+          end
+
+          class Counter
+            NEXT_COUNT = begin
+              count = 3_u8
+              -> { count = count &+ 1_u8 }
+            end
+          end
+
+          NEXT_COUNT.call == 1_u8 && NEXT_COUNT.call == 2_u8 &&
+            Counter::NEXT_COUNT.call == 4_u8 && Counter::NEXT_COUNT.call == 5_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the first reader's local outside a constant initializer" do
+        source = <<-'CRYSTAL'
+          class Reader
+            def self.start : UInt8
+              caller_only = 4_u8
+              copy = -> { caller_only }
+              copy.call
+              READ.call
+            end
+
+            FIRST = start
+            READ = -> { caller_only }
+          end
+
+          Reader::FIRST
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /undefined local variable or method 'caller_only'/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+
+  describe "#initialize_no_init_flag_const" do
+    it "reads the startup argument count through a proc with a local capture" do
+      run(<<-'CRYSTAL').to_b.should be_true
+        original = ARGC_UNSAFE
+        same_count = -> { original == ARGC_UNSAFE }
+        same_count.call && same_count.call
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "keeps the startup count as a direct load with no reader for unused arguments" do
+        ir = codegen("ARGC_UNSAFE", single_module: true).to_s
+        ir.should contain("ARGC_UNSAFE")
+        ir.should_not contain("~ARGC_UNSAFE:const_read")
+        ir.should_not contain("ARGV_UNSAFE")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects an absent startup constant at its use" do
+        expect_raises(Crystal::TypeException, /undefined constant MISSING_ARGC/) do
+          semantic("MISSING_ARGC", inject_primitives: true)
+        end
+      end
+    end
+  end
+
+  describe "#alloca_non_closured_vars" do
+    it "allocates only the uncaptured initializer local on the stack" do
+      ir = codegen(<<-'CRYSTAL', single_module: true).to_s
+        class Sample
+          @read : Proc(UInt8) = begin
+            local_step = 2_u8
+            saved_count = local_step
+            -> { saved_count }
+          end
+
+          def read : UInt8
+            @read.call
+          end
+        end
+
+        Sample.new.read
+        CRYSTAL
+      ir.should contain("%local_step = alloca i8")
+      ir.should_not contain("%saved_count = alloca i8")
+    end
+
+    context "at the boundary" do
+      it "keeps the local of a plain default separate from the caller's captured local" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          class Sample
+            @step : UInt8 = begin
+              current = 7_u8
+              current
+            end
+
+            def step : UInt8
+              @step
+            end
+          end
+
+          current = 0_u8
+          increment = -> { current = current &+ 1_u8 }
+          increment.call == 1_u8 && Sample.new.step == 7_u8 && increment.call == 2_u8
+          CRYSTAL
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps an ordinary local out of the next field initializer" do
+        source = <<-'CRYSTAL'
+          class Sample
+            @first : UInt8 = begin
+              local_step = 7_u8
+              local_step
+            end
+            @second : UInt8 = local_step
+          end
+          Sample.new
+          CRYSTAL
+        expect_raises(Crystal::TypeException, /read before assignment to local variable 'local_step'/) do
+          semantic(source, inject_primitives: true)
+        end
+      end
+    end
+  end
+end
+
 describe "Code gen: closure" do
   it "only captures a value when the factory returns (#147)" do
     run(<<-CRYSTAL).to_b.should be_true
