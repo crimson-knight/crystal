@@ -1,0 +1,2 @@
+# crystal: strict
+puts "hello"

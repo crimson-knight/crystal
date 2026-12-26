@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crystal in the browser · WasmGC</title>
+<style>
+  :root { color-scheme: light; --ink:#192136; --muted:#526075; --line:#d5dae3; --purple:#5a38b2; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#f6f7fa; color:var(--ink); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:1060px; margin:auto; padding:6vh 36px 48px; }
+  header, .row, .bytes { display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header, .row { justify-content:space-between; }
+  header { border-bottom:1px solid var(--line); padding-bottom:18px; }
+  header strong { font-size:19px; letter-spacing:-.04em; }
+  header span { color:var(--purple); font-weight:650; }
+  h1 { font-size:clamp(36px,5vw,62px); letter-spacing:-.055em; line-height:1.08; margin:42px 0 14px; }
+  p { margin:0; color:var(--muted); }
+  button { padding:11px 21px; color:white; background:var(--purple); border:none; border-radius:8px;
+           font:600 15px system-ui; cursor:pointer; }
+  button:hover { background:#432590; }
+  button:disabled { opacity:.6; cursor:wait; }
+  .panes { margin:34px 0 0; display:grid; grid-template-columns:1fr 1fr; border-radius:16px;
+           overflow:hidden; background:white; box-shadow:0 2px 5px #17263c0c; border:1px solid var(--line); }
+  section { min-width:0; padding:25px 30px 14px; }
+  h2, .label { text-transform:uppercase; font-size:12px; font-weight:700; letter-spacing:.12em; margin:0; }
+  pre, code, .bytes { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre { font-size:26px; line-height:1.35; white-space:pre-wrap; overflow-wrap:anywhere; margin:32px 0 0; min-height:70px; }
+  code, .bytes { font-size:14px; }
+  .source pre span { color:var(--purple); }
+  .output { background:#182039; color:white; }
+  .output pre { color:#85f3c1; }
+  .output h2 { color:#ccd5f1; }
+  .facts { display:grid; grid-template-columns:repeat(3,1fr); margin:0 0 24px; }
+  .facts div { padding:22px 0; border-bottom:1px solid var(--line); }
+  dt { color:var(--muted); font-size:14px; }
+  dd { margin:4px 0 0; font-weight:650; font-size:23px; font-variant-numeric:tabular-nums; }
+  #status { font-size:14px; font-weight:600; }
+  #status[data-state=pass] { color:#116747; }
+  #status[data-state=fail] { color:#a13036; }
+  .bytes { color:var(--purple); font-size:16px; letter-spacing:.1em; }
+  footer { margin-top:22px; color:var(--muted); font-size:14px; }
+  @media (max-width:680px) {
+    main { padding:24px 18px; } .panes { grid-template-columns:1fr; }
+    section { padding:19px; } pre { margin-top:20px; min-height:44px; }
+    .facts { grid-template-columns:1fr; } .facts div { display:flex; align-items:center; justify-content:space-between; padding:10px 0; }
+    dd { font-size:18px; } .row { gap:10px; }
+  }
+</style>
+<main>
+  <header><strong>Crystal &nbsp; / &nbsp; WasmGC</strong><span>01 &nbsp; Hello world</span></header>
+  <h1>Crystal in the browser</h1>
+  <div class="row">
+    <p>This page runs <code>hello.wasm</code> compiled from one line of Crystal.</p>
+    <button id="run">Run again</button>
+  </div>
+  <div class="panes">
+    <section class="source"><h2>Crystal source</h2><pre>puts <span>"hello"</span></pre></section>
+    <section class="output"><h2>Standard output</h2><pre id="output" aria-live="polite"></pre></section>
+  </div>
+  <dl class="facts">
+    <div><dt>Module size</dt><dd id="size">—</dd></div>
+    <div><dt>Output bytes</dt><dd class="bytes" id="hex">—</dd></div>
+    <div><dt>Exit code</dt><dd id="exit">—</dd></div>
+  </dl>
+  <p id="status" role="status">Loading the module…</p>
+  <footer>The browser manages the byte array. The host reads it through <code>bytes_get</code>.
+    The final <code>0a</code> is the newline from <code>puts</code>.</footer>
+</main>
+<script type="module">
+  const field = id => document.getElementById(id);
+  const status = field("status");
+  async function execute() {
+    field("run").disabled = true;
+    status.dataset.state = "running";
+    status.textContent = "Running…";
+    for (const key of ["size", "hex", "exit", "output"]) field(key).textContent = "";
+    try {
+      const response = await fetch("./hello.wasm");
+      if (!response.ok) throw new Error("hello.wasm returned HTTP " + response.status);
+      const bytes = await response.arrayBuffer();
+      field("size").textContent = bytes.byteLength + " bytes";
+      const stdout = [], stderr = [], stop = {};
+      let code = 0;
+      const { instance } = await WebAssembly.instantiate(bytes, { crystal_host: {
+        write(fd, source, offset, length) {
+          if ((fd !== 1 && fd !== 2) || offset < 0 || length < 0) throw new Error("Invalid host write");
+          const dest = fd === 1 ? stdout : stderr;
+          for (let i = 0; i < length; ++i) dest.push(instance.exports.bytes_get(source, offset + i));
+        },
+        exit(value) { code = value; throw stop; }
+      }});
+      try { instance.exports._start(); } catch (error) { if (error !== stop) throw error; }
+      const decode = data => new TextDecoder().decode(Uint8Array.from(data));
+      field("output").textContent = decode(stdout);
+      field("hex").textContent = stdout.map(b => b.toString(16).padStart(2, "0")).join(" ");
+      field("exit").textContent = code;
+      if (stderr.length) throw new Error(decode(stderr));
+      if (code !== 0 || stdout.join() !== "104,101,108,108,111,10") throw new Error("Native output mismatch");
+      status.textContent = "All six bytes and the exit code match the native run.";
+      status.dataset.state = "pass";
+    } catch (error) {
+      status.textContent = "Run failed. " + error.message;
+      status.dataset.state = "fail";
+    } finally {
+      field("run").disabled = false;
+    }
+  }
+  field("run").addEventListener("click", execute);
+  execute();
+</script>
+</html>
