@@ -185,17 +185,53 @@ class Crystal::Program
     # Captures the output and exit status of a native helper.
     record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
-    # Runs a compiled helper using the ordinary compiler's shared cache.
+    # Runs a fresh helper for an editor check. Ordinary builds keep the
+    # program and disk caches for repeated calls to the same helper.
     def macro_run(filename : String, args : Array(String)) : MacroRunResult
-      compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
-      # Compiling the macro program made its own virtual files the current ones.
-      VirtualFile.current_program_files = @program.virtual_files
-      compiled_file = compiled_macro_run.filename
+      return run_frontend_helper(filename, args) if frontend_check?
 
+      compiled = @compiled_macros_cache[filename] ||= macro_compile(filename)
+      VirtualFile.current_program_files = @program.virtual_files
+      execute_macro_helper(compiled.filename, args)
+    end
+
+    # A process-backed check can survive a failed helper. The ordinary
+    # compiler's parser exits the process on invalid bytes, so check the
+    # source first, including on a replay after an earlier success.
+    private def read_macro_source(filename : String) : String
+      content = File.read(filename)
+      if frontend_check? && !content.valid_encoding?
+        raise SyntaxException.new("malformed UTF-8 source", 1, 1, filename)
+      end
+      content
+    end
+
+    private def run_frontend_helper(filename : String, args : Array(String)) : MacroRunResult
+      source = Compiler::Source.new(filename, read_macro_source(filename))
+      output = TempExecutable.reserve("frontend-helper", Dir.tempdir)
+      compile_frontend_helper(source, output)
+      execute_macro_helper(output, args)
+    ensure
+      TempExecutable.delete(output) if output
+    end
+
+    private def compile_frontend_helper(source : Compiler::Source, output : String) : Compiler::Result
+      host_compiler.compile_configure_program(source, output) do |child|
+        child.frontend_check = true
+        child.enforce_frontend_input_limits = true
+      end
+    ensure
+      # Keep error locations alive through the exception itself. Release
+      # the compiler and restore the outer context even on a failed build.
+      @host_compiler = nil
+      VirtualFile.current_program_files = @program.virtual_files
+    end
+
+    private def execute_macro_helper(compiled_file : String, args : Array(String)) : MacroRunResult
       out_io = IO::Memory.new
       err_io = IO::Memory.new
-      Process.run(compiled_file, args: args, output: out_io, error: err_io)
-      MacroRunResult.new(out_io.to_s, err_io.to_s, $?)
+      status = Process.run(compiled_file, args: args, output: out_io, error: err_io)
+      MacroRunResult.new(out_io.to_s, err_io.to_s, status)
     end
   {% end %}
 
@@ -204,10 +240,12 @@ class Crystal::Program
   end
 
   {% unless flag?(:without_llvm) %}
-  def macro_compile(filename)
+  # Compiles *filename* for the host. Only ordinary builds may select an
+  # existing executable using a timestamp or a compiler seed.
+  def macro_compile(filename : String) : CompiledMacroRun
     time = Time.instant
 
-    source = File.read(filename)
+    source = read_macro_source(filename)
 
     # We store the executable relative to the cache directory for 'filename',
     # that way if it's already there from a previous compilation, and no file
@@ -229,15 +267,22 @@ class Crystal::Program
       File.utime(now, now, program_dir)
     {% end %}
 
-    if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
-      return CompiledMacroRun.new(executable_path, time.elapsed, true)
+    unless frontend_check?
+      if can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+        return CompiledMacroRun.new(executable_path, time.elapsed, true)
+      end
+
+      if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
+        return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
+      end
     end
 
-    if !writing_macro_run_seed? && (seeded_executable_path = seeded_macro_run(filename))
-      return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
-    end
-
-    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
+    input = Compiler::Source.new(filename, source)
+    result = if frontend_check?
+               compile_frontend_helper(input, executable_path)
+             else
+               host_compiler.compile(input, executable_path)
+             end
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use

@@ -550,6 +550,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     # If the original exception does not have a location, it'll essentially be dropped and this node will take its place as the last frame.
     node.raise ex.message, ex, exception_type: Crystal::MacroRaiseException
   rescue ex : Crystal::CodeError
+    # The inner run call carries the precise location. Keep the enclosing
+    # frame for a named macro but avoid a second copy of the inline site.
+    raise ex if ex.is_a?(FrontendMacroRunError) && node.is_a?(MacroExpression)
     node.raise "expanding macro", ex
   end
 

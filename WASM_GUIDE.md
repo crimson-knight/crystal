@@ -574,6 +574,13 @@ already answers this command. The live version takes precedence. Other
 commands still use the profile, and ordinary native builds retain their
 existing macro execution and caching behavior.
 
+When embedding the native compiler in an editor, enable
+`program.frontend_check = true` for checks that use native macro helpers.
+Each invocation builds a private helper from the current source. If the
+helper fails to compile, the first diagnostic identifies the calling
+`run` and the nested diagnostics identify the helper. The LLVM-free
+browser frontend continues to support the built-in ECR helper only.
+
 ### Source limits
 
 Each entry, required file, prelude and macro expansion can have up to
