@@ -582,6 +582,7 @@ module Crystal::WasmGC
 
     # Test concrete layouts while keeping the original storage type for the
     # join. References, boxed scalars and nil pass through unchanged.
+    # collar: none, compiler-private traversal tested through #lower in struct_value_spec.cr for empty, single and mixed sets of structs.
     private def each_struct(type : Type, &block : Type -> Nil) : Nil
       type = type.remove_alias.remove_typedef
       if members = struct_members(type)
