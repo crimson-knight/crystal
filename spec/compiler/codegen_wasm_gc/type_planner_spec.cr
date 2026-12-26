@@ -468,7 +468,7 @@ describe "WasmGC representation boundaries" do
 
     context "just past the boundary" do
       it "refuses an ambiguous adaptation of a nonreturning callback before publication" do
-        expect_refusal(4, "ambiguous proc conversion", <<-'CRYSTAL')
+        source = <<-'CRYSTAL'
           def stop : NoReturn
             raise "boom"
           end
@@ -476,6 +476,8 @@ describe "WasmGC representation boundaries" do
           puts action.is_a?(Proc(Int32))
           puts action.is_a?(Proc(String))
           CRYSTAL
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:4:/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support ambiguous proc conversion")
       end
     end
   end
@@ -529,7 +531,8 @@ describe "WasmGC representation boundaries" do
     context "just past the boundary" do
       it "preserves the refusal for a proc identity test outside dispatch" do
         source = "callback = \"a\" == \"b\" ? -> { nil } : -> { 42 }\nputs callback.is_a?(Proc(Nil))"
-        expect_refusal(2, "runtime type tests for Proc(Nil)", source)
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support runtime type tests for Proc(Nil)")
       end
     end
   end
