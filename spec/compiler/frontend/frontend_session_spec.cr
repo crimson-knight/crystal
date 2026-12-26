@@ -126,6 +126,48 @@ end
 
 describe Crystal::FrontendIncrementalSession do
   describe "#check" do
+    it "matches a fresh check through unchanged input, a macro refusal and a repaired file" do
+      with_tempfile("stable.cr", "mode.txt") do |entry, setting|
+        File.write(entry, %({% raise "wrong mode" unless read_file(#{setting.inspect}) == "on" %}\n))
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(setting, "on")
+        first = session.check(request)
+        first.exit_code.should eq(0_u8)
+        first.mode.should eq("cold_full")
+        held = session.@kept_state || fail "missing first program"
+        repeated = session.check(request)
+        fresh = Crystal::FrontendIncrementalSession.new.check(request)
+        repeated.mode.should eq("unchanged")
+        repeated.status.should eq(fresh.status)
+        repeated.exit_code.should eq(fresh.exit_code)
+        repeated.entry_filename.should eq(fresh.entry_filename)
+        repeated.target.should eq(fresh.target)
+        repeated.warnings_count.should eq(fresh.warnings_count)
+        repeated.list_of_diagnostics.should eq(fresh.list_of_diagnostics)
+        live = session.@kept_state || fail "missing verified program"
+        live.program.should be(held.program)
+        File.write(setting, "no")
+        refused = session.check(request)
+        refused.exit_code.should eq(2_u8)
+        refused.refusal_reason.should eq("macro-read file #{setting} changed")
+        session.@kept_state.should be_nil
+        held.program.requires.should be_empty
+        rejected = session.check(request)
+        rejected.exit_code.should eq(1_u8)
+        rejected.list_of_diagnostics.last.message.should eq("wrong mode")
+        rejected.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+        File.write(setting, "on")
+        session.check(request).mode.should eq("cold_full")
+        recovered = session.check(request)
+        recovered.mode.should eq("unchanged")
+        recovered.exit_code.should eq(0_u8)
+        recovered.list_of_diagnostics.should eq(fresh.list_of_diagnostics)
+        replacement = session.@kept_state || fail "missing recovered program"
+        replacement.program.same?(held.program).should be_false
+      end
+    end
+
     it "refuses a disappeared or replaced manifest directory and recovers from a cold retry" do
       with_tempfile("manifest-ancestry") do |root|
         child = File.join(root, "child")
@@ -1441,21 +1483,21 @@ describe Crystal::FrontendIncrementalSession do
             resp.refused?.should be_false
             resp.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
             resp.mode.should eq("incremental_retype")
-            resp.list_of_diagnostics.any? do |d|
-              d.file == File.expand_path(helper_a_path) &&
-                d.message.includes?(File.expand_path(helper_a_path)) &&
-                d.message.includes?("File::NotFoundError")
+            resp.list_of_diagnostics.any? do |diagnostic|
+              diagnostic.file == File.expand_path(helper_a_path) &&
+                diagnostic.message.includes?(File.expand_path(helper_a_path)) &&
+                diagnostic.message.includes?("File::NotFoundError")
             end.should be_true
             {% if flag?(:unix) %}
               if LibC.getuid != 0
-                resp.list_of_diagnostics.any? do |d|
-                  d.file == File.expand_path(helper_b_path) &&
-                    d.message.includes?(File.expand_path(helper_b_path)) &&
-                    d.message.includes?("File::AccessDeniedError")
+                resp.list_of_diagnostics.any? do |diagnostic|
+                  diagnostic.file == File.expand_path(helper_b_path) &&
+                    diagnostic.message.includes?(File.expand_path(helper_b_path)) &&
+                    diagnostic.message.includes?("File::AccessDeniedError")
                 end.should be_true
               end
             {% end %}
-            resp.list_of_diagnostics.any? { |d| d.file == File.expand_path(helper_c_path) }.should be_false
+            resp.list_of_diagnostics.any? { |diagnostic| diagnostic.file == File.expand_path(helper_c_path) }.should be_false
 
             File.write(helper_a_path, helper_a_source)
             File.chmod(helper_b_path, 0o644)

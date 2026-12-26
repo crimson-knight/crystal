@@ -599,7 +599,7 @@ describe Crystal::MacroInterpreter do
         result = session.check(request)
         result.ok?.should(be_true, result.list_of_diagnostics.to_s)
         kept = session.@kept_state || fail "expected a typed program"
-        lookup = kept.source_record.list_of_requires.find { |item| item.filename == "./helper" }
+        lookup = kept.source_record.list_of_requires.find { |resolution| resolution.filename == "./helper" }
         fail "missing helper lookup" unless lookup
         lookup.relative_to.should eq(entry)
         lookup.list_of_found_files.should eq([helper])

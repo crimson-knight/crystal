@@ -639,6 +639,42 @@ at the start of that file. Both errors exit with status 1. Correct the
 source and submit the check again. Ordinary native compilation keeps its
 existing parser policy.
 
+## Recheck a project in one frontend session
+
+Use `Crystal::FrontendIncrementalSession` when embedding the compiler in
+an editor. Give one project a session and serialize calls to `check` in
+the embedding process. A
+`FrontendCheckRequest` names the `entry_filename` and optionally supplies
+`prelude`, `target`, `target_profile_path`, `list_of_defines`,
+`list_of_excluded_warning_paths` and `memory_limit_bytes`. Set the JSON
+field `force_full` (the Crystal argument `forces_full_recheck`) for a fresh
+program. A successful forced check replaces the old generation.
+
+Read the `FrontendCheckResponse` before choosing the next action.
+
+| Status | Exit code | What to do |
+| --- | ---: | --- |
+| `ok` | 0 | Use the result. The mode identifies the work that ran. |
+| `error` | 1 | Display `list_of_diagnostics` in order. After repair, check again. |
+| `refused` | 2 | Inspect `refusal_reason` and retry the current files from scratch. |
+
+A `cold_full` check reads the project and records the inputs used by
+inference. The session publishes a reusable program only when the evidence
+is complete, consistent and free of warnings. It rechecks ordered lookups,
+template contents, environment reads, helper results and the directories
+used to find a manifest. Native files are compared by content even when an
+edit preserves size and modification time.
+
+An `unchanged` reply reuses the verified program. Changed source needs a
+full check. Structural and macro input changes can also cause a refusal.
+Use only a completed response. A guest that requests a fresh heap must
+finish checking in that heap before the host publishes a result.
+
+An error or refusal clears retained state. Calling `reset` also retires
+the program and its private locations. The 64th warm request renews the
+program even when no files have changed. Keep only the returned values
+across a reset or renewal.
+
 ## Troubleshooting
 
 ### "exceptions feature required"
