@@ -169,4 +169,86 @@ describe Crystal::WasmGC::TypePlanner do
       end
     end
   end
+
+  describe "abstract sibling registration" do
+    it "shares the scalar layout only after registering a child of a fieldless parent" do
+      program = semantic(<<-'CRYSTAL').program
+        abstract struct Reading
+        end
+        struct Units < Reading
+          def initialize(@units : Int32)
+          end
+        end
+        struct Tens < Reading
+          def initialize(@tens : Int32)
+          end
+        end
+        Units.new(1)
+        Tens.new(8)
+        CRYSTAL
+      parent = program.types["Reading"]
+      units = program.types["Units"]
+      tens = program.types["Tens"]
+      builder = Crystal::WasmGC::ModuleBuilder.new
+      plan = Crystal::WasmGC::TypePlanner.new(program, builder)
+      parent_tag = plan.index(parent)
+      plan.payload_index(parent).should be_nil
+      plan.payload_index(units).should be_nil
+      plan.payload_index(tens).should be_nil
+
+      first_tag = plan.index(units)
+      first_tag.should_not eq(parent_tag)
+      fields = plan.payload_index(units)
+      fields.should_not be_nil
+      plan.payload_index(tens).should be_nil
+      first_layout = builder.encode
+      plan.index(units).should eq(first_tag)
+      builder.encode.should eq(first_layout)
+
+      last_tag = plan.index(tens)
+      last_tag.should_not eq(first_tag)
+      last_tag.should_not eq(parent_tag)
+      plan.payload_index(tens).should eq(fields)
+      final_layout = builder.encode
+      final_layout.should_not eq(first_layout)
+      plan.index(parent).should eq(parent_tag)
+      plan.index(units).should eq(first_tag)
+      plan.index(tens).should eq(last_tag)
+      plan.payload_index(units).should eq(fields)
+      plan.payload_index(parent).should be_nil
+      builder.encode.should eq(final_layout)
+    end
+
+    it "keeps the first inherited field inline through both child registrations" do
+      program = semantic(<<-'CRYSTAL').program
+        abstract struct Reading
+          def initialize(@number : Int32)
+          end
+        end
+        struct Units < Reading
+        end
+        struct Tens < Reading
+        end
+        Units.new(1)
+        Tens.new(8)
+        CRYSTAL
+      parent = program.types["Reading"]
+      units = program.types["Units"]
+      tens = program.types["Tens"]
+      builder = Crystal::WasmGC::ModuleBuilder.new
+      plan = Crystal::WasmGC::TypePlanner.new(program, builder)
+      parent_tag = plan.index(parent)
+      plan.field_index(parent, "@number").should eq(0_u32)
+      plan.payload_index(units).should be_nil
+      first_tag = plan.index(units)
+      plan.payload_index(units).should be_nil
+      plan.field_index(units, "@number").should eq(0_u32)
+      plan.index(tens).should_not eq(first_tag)
+      plan.payload_index(tens).should be_nil
+      plan.field_index(tens, "@number").should eq(0_u32)
+      plan.index(parent).should eq(parent_tag)
+      plan.index(units).should eq(first_tag)
+      plan.payload_index(units).should be_nil
+    end
+  end
 end
