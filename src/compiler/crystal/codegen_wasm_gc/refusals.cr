@@ -1,13 +1,13 @@
 # crystal: strict
 
-# :nodoc:
 # Checks normalized source for operations the managed target cannot lower.
 module Crystal::WasmGC
   # Reports unsupported operations at the original source token before
   # semantic analysis expands the prelude.
   class Refusals < Visitor
-    # :nodoc:
     # Collects declaration paths before checking uses, including forward references.
+    # The second pass uses these paths to distinguish application names
+    # from entry points that need a native runtime.
     class Declarations < Visitor
       # Returns the set of library paths, each split into namespace components.
       getter set_of_libraries = Set(Array(String)).new

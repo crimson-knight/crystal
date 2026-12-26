@@ -1,6 +1,5 @@
 # crystal: strict
 
-# :nodoc:
 # Tracks the state of functions being lowered to WebAssembly GC.
 module Crystal::WasmGC
   # :nodoc:
@@ -17,8 +16,9 @@ module Crystal::WasmGC
   # Preserves the caller's bindings and receiver type while inlining a yielding call.
   record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, list_of_inlined_methods : Array(Def)
 
-  # :nodoc:
   # Tracks local slots, lexical scopes and active branches for one function.
+  # A captured receiver can have a separate entry snapshot. Its ordinary
+  # binding continues to designate the live receiver in the method.
   class Frame
     # Returns local storage types in allocation order, excluding parameters.
     getter list_of_locals = [] of Storage

@@ -1,6 +1,40 @@
 require "./spec_helper"
 
 describe "wasm32-gc refusals" do
+  describe "#spawn" do
+    it "leaves an explicit method receiver in the program's control" do
+      require_wasm_gc_tools
+      source = <<-'CRYSTAL'
+        class Factory
+          def spawn(count : Int32) : Int32
+            count + 1
+          end
+        end
+        puts Factory.new.spawn(3)
+        CRYSTAL
+      run_managed_source(source).should eq("4\n")
+    end
+
+    context "at the boundary" do
+      it "keeps the program's two-argument overload beside the scheduler declaration" do
+        require_wasm_gc_tools
+        source = "def spawn(left : Int32, right : Int32) : Int32\nleft + right\nend\nputs spawn(0, 1)"
+        run_managed_source(source).should eq("1\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a scheduler block after a required file introduced an unrelated method" do
+        with_required_file("other_methods", "def other_method : Nil\nend") do
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
+            compile_refusal("require \"./other_methods\"\nspawn { puts 1 }")
+          end
+          (error.message || "").should contain("wasm32-gc does not support fibers (spawn)")
+        end
+      end
+    end
+  end
+
   describe "--emit" do
     it "rejects each emit kind before writing a module" do
       {"llvm-ir", "llvm-bc", "asm", "obj", "asm,obj"}.each do |kind|

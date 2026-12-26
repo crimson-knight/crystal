@@ -3,6 +3,83 @@ require "./spec_helper"
 describe "wasm32-gc early exits and exception handlers" do
   before_each { require_wasm_gc_tools }
 
+  describe "#push_target" do
+    it "restores the outer target after a nested block exits through cleanup" do
+      source = <<-'CRYSTAL'
+        def once(& : -> Nil) : Nil
+          yield
+        end
+        def select_value : Int32
+          once do
+            begin
+              break
+            ensure
+              puts "inner"
+            end
+          end
+          return 7
+        ensure
+          puts "outer"
+        end
+        puts select_value
+        CRYSTAL
+      run_managed_source(source).should eq("inner\nouter\n7\n")
+    end
+
+    context "at the boundary" do
+      it "resumes the caller after returning from the only active method" do
+        source = "def read : Int32\n  return 3\nend\nputs read\nputs \"resumed\""
+        run_managed_source(source).should eq("3\nresumed\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a return with no enclosing method" do
+        expect_raises(ManagedCompilationError, /can't return from top level/) { compile_refusal("return") }
+      end
+    end
+  end
+
+  describe "#exit_target" do
+    it "chooses the inner loop before resuming its outer loop" do
+      source = <<-'CRYSTAL'
+        count = 0
+        while count < 2
+          count += 1
+          while true
+            puts count
+            break
+          end
+          next if count == 1
+          puts "last"
+        end
+        CRYSTAL
+      run_managed_source(source).should eq("1\n2\nlast\n")
+    end
+
+    context "at the boundary" do
+      it "keeps the return inside a callback invoked under another function's ensure" do
+        source = <<-'CRYSTAL'
+          def call(job : Proc(Int32)) : Int32
+            job.call
+          ensure
+            puts "clean"
+          end
+          puts call(-> { return 42 })
+          CRYSTAL
+        run_managed_source(source).should eq("clean\n42\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a next that would leave a callback for a different loop" do
+        expect_raises(ManagedCompilationError, /invalid next/) do
+          compile_refusal("while true\n  callback = -> { next 1 }\n  puts callback.call\n  break\nend")
+        end
+      end
+    end
+  end
+
   it "catches either concrete instance of a generic exception and leaves an unrelated one to the fallback" do
     source = <<-'CRYSTAL'
       class MyError(T) < Exception

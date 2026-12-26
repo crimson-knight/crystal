@@ -1,6 +1,5 @@
 # crystal: strict
 
-# :nodoc:
 # Lowers typed Crystal programs to WebAssembly GC modules.
 module Crystal::WasmGC
   # :nodoc:
@@ -11,8 +10,9 @@ module Crystal::WasmGC
   alias Storage = UInt8 | HeapRef
 end
 
-# :nodoc:
 # Writes WebAssembly instructions, sections and length-prefixed byte vectors.
+# Signed values use signed LEB128. Heap type indices use the signed heap
+# type encoding even when the underlying module index is unsigned.
 class Crystal::WasmGC::Binary
   @stream = IO::Memory.new
 

@@ -1,11 +1,11 @@
 # crystal: strict
 require "./binary"
 
-# :nodoc:
 # Assembles WebAssembly GC instruction sequences.
 module Crystal::WasmGC
-  # :nodoc:
   # Interleaves flat instruction runs and nested control structures.
+  # Branches can name a surrounding sequence by identity, so nested blocks
+  # with the same label still have distinct destinations.
   class Instructions
     @run = Binary.new
     @parts = [] of Binary | Instructions

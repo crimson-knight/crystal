@@ -1,9 +1,10 @@
 # crystal: strict
 require "./binary"
 
-# :nodoc:
 # Assigns zero-based indices in declaration order and keeps function bodies
 # open until encoding so recursive calls can use their own indices.
+# Type indices identify concrete members in the module's recursion group.
+# Inheritance keeps the layout of every parent field intact.
 class Crystal::WasmGC::ModuleBuilder
   private alias Vector = Array(Storage)
   private alias PendingFunction = Tuple(UInt32, Vector, Binary)

@@ -7,7 +7,7 @@ macro spawn(call, *, name = nil, same_thread = false, &block)
   {% raise "wasm32-gc does not support fibers (spawn)" %}
 end
 
-# :nodoc:
+# Reports the unavailable scheduler when a block selects the fiber entry point.
 def spawn(*, name : String? = nil, same_thread : Bool = false, &block) : NoReturn
   {% raise "wasm32-gc does not support fibers (spawn)" %}
 end
