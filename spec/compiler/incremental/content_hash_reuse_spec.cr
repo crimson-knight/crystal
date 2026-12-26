@@ -355,7 +355,7 @@ describe "#interpret_read_file" do
           build_incremental(program, executable).compilation_skipped?.should be_false
           Process.capture(executable).should eq("\n")
           File.delete("message.txt")
-          expect_raises(Crystal::CodeError, /message.txt/) { build_incremental(program, executable) }
+          expect_raises(Crystal::TypeException, "Error opening file with mode 'r': 'message.txt': No such file or directory") { build_incremental(program, executable) }
         end
       end
     end

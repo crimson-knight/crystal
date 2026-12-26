@@ -171,7 +171,7 @@ describe Crystal::SemanticVisitor do
 
     context "just past the boundary with a missing require" do
       it "refuses the build" do
-        expect_raises(Crystal::CodeError, /helper/) do
+        expect_raises(Crystal::TypeException, "can't find file './helper'") do
           observe_required_file(nil) { fail "accepted a missing require" }
         end
       end
@@ -261,7 +261,7 @@ describe "#interpret_run" do
     it "reports the failed query" do
       with_tempfile("missing_generator") do |directory|
         Dir.mkdir_p(directory)
-        expect_raises(Crystal::CodeError, /missing_generator_tool/) do
+        expect_raises(Crystal::TypeException, %(error executing macro 'run': can't find "./missing_generator_tool" relative to "#{directory}")) do
           check_generator_query(directory, "./missing_generator_tool")
         end
       end
@@ -309,7 +309,7 @@ describe "#semantic" do
   context "just past the boundary with a failed semantic pass" do
     it "releases the link before returning the error" do
       with_tempdir("failed_link") do
-        expect_raises(Crystal::CodeError, /unknown_compiler_method/) do
+        expect_raises(Crystal::TypeException, "undefined local variable or method 'unknown_compiler_method' for top-level") do
           compile_with_owned_link(Dir.current, "unknown_compiler_method")
         end
         File.exists?("owned").should be_false

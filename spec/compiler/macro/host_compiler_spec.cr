@@ -257,7 +257,7 @@ describe "#top_level_semantic" do
         compiler = Crystal::Compiler.new
         compiler.incremental = true
         source = Crystal::Compiler::Source.new(File.join(directory, "main.cr"), %({{ run("./emit") }}\n))
-        expect_raises(Crystal::TypeException, /Error executing run \(exit code: 1\)/) { compiler.top_level_semantic(source) }
+        expect_raises(Crystal::TypeException, "Error executing run (exit code: 1)") { compiler.top_level_semantic(source) }
         slot = Crystal::CacheDir.instance.directory_for(tool)
         Dir.glob(File.join(slot, "macro_run-pin-*")).should be_empty
         compiler.top_level_semantic(Crystal::Compiler::Source.new("next.cr", ""))
