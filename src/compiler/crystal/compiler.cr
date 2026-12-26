@@ -787,9 +787,10 @@ module Crystal
     # writes, its debug companions, and the cache folder. The listed paths
     # derive from the working directory as the process sees it, so the cache
     # folder is named the same way (on macOS `/var` is a link to
-    # `/private/var`).
+    # `/private/var`). A build without code generation writes no executable,
+    # so a dangling link at the output path does not stop it.
     private def macro_input_excluded_paths(output_filename : String) : Array(String)
-      output_path = LinkRecord.destination(output_filename)
+      output_path = @no_codegen ? File.expand_path(output_filename) : LinkRecord.destination(output_filename)
       cache_directory = File.expand_path(CacheDir.instance.dir)
       cache_directory = File.realpath(cache_directory) if File.directory?(cache_directory)
       [output_path, "#{output_path}.dwarf", "#{output_path}.dwarf.tmp", "#{output_path}.dSYM", cache_directory]
@@ -968,8 +969,11 @@ module Crystal
 
       node = parse program, source
 
+      # A reserved executable is an empty file until this build links it, so
+      # there is nothing to keep. Asking would take the public lock of the
+      # shared cache folder and wait for every private link in progress.
       compilation_skipped = false
-      if keeps_link_record? && (cache_record = @current_cached_data)
+      if keeps_link_record? && !@output_reservation && (cache_record = @current_cached_data)
         cache = CacheDir.instance.directory_for(source)
         if LinkRecord.read?(cache).try(&.matches_inputs?(cache_record.serialized_hash)) &&
            cache_record.inputs_match?(program, @list_of_source_roots, @list_of_root_hashes,

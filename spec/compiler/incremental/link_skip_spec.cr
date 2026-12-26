@@ -434,6 +434,28 @@ describe "Compiler with --incremental: skipping the linker" do
   {% end %}
 end
 
+# Whether *event* arrives *within* the limit. Two links that take turns by
+# mistake never send it, and the limit turns that into a failed example.
+private def happens?(event : Channel(Nil), *, within : Time::Span = 30.seconds) : Bool
+  select
+  when event.receive
+    true
+  when timeout(within)
+    false
+  end
+end
+
+# Builds *program* the way `crystal run --incremental` does.
+private def build_into_reservation(program : String, reservation : Crystal::TempExecutable::Reservation) : Crystal::Compiler
+  compiler = Crystal::Compiler.new
+  compiler.incremental = true
+  compiler.debug = Crystal::Debug::None
+  compiler.n_threads = 2
+  compiler.prelude = "empty"
+  compiler.build([Crystal::Compiler::Source.new(program, File.read(program))], reservation)
+  compiler
+end
+
 private def with_reserved_executable(directory : String, & : Crystal::TempExecutable::Reservation ->) : Nil
   reservation = Crystal::TempExecutable::Reservation.new("spec", directory)
   begin
@@ -483,6 +505,102 @@ describe ".with_output_lock" do
     end
   end
 
+  context "with two links in progress in one folder" do
+    it "lets the link of a second reservation start and finish inside the first" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("overlapping_links") do |directory|
+        Dir.mkdir_p(directory)
+        with_reserved_executable(directory) do |first|
+          with_reserved_executable(directory) do |second|
+            list_of_steps = [] of String
+            first_started = Channel(Nil).new(1)
+            second_ended = Channel(Nil).new(1)
+            first_ended = Channel(Nil).new(1)
+
+            spawn do
+              Crystal::LinkRecord.with_output_lock(first.path, first) do
+                list_of_steps << "first link starts"
+                first_started.send(nil)
+                list_of_steps << "first link gives up" unless happens?(second_ended)
+                list_of_steps << "first link ends"
+              end
+              first_ended.send(nil)
+            end
+            happens?(first_started).should be_true
+
+            spawn do
+              Crystal::LinkRecord.with_output_lock(second.path, second) { list_of_steps << "second link runs" }
+              second_ended.send(nil)
+            end
+            happens?(first_ended).should be_true
+
+            list_of_steps.should eq(["first link starts", "second link runs", "first link ends"])
+          end
+        end
+      end
+    end
+
+    # The same path shares a cache stripe. A path through a linked folder has
+    # a stripe of its own, so only the lock of the physical folder is left.
+    {"the same path", "a path through a linked folder"}.each do |route|
+      it "makes a second link to one output wait for the first, by #{route}" do
+        pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+        with_tempfile("serialized_links") do |directory|
+          real = File.join(directory, "real")
+          Dir.mkdir_p(real)
+          alias_folder = File.join(directory, "alias")
+          File.symlink(real, alias_folder)
+          output = File.join(real, "app")
+          second_output = route == "the same path" ? output : File.join(alias_folder, "app")
+          list_of_steps = [] of String
+          second_asked = Channel(Nil).new(1)
+          second_ended = Channel(Nil).new(1)
+
+          Crystal::LinkRecord.with_output_lock(output) do
+            list_of_steps << "first link starts"
+            spawn do
+              second_asked.send(nil)
+              Crystal::LinkRecord.with_output_lock(second_output) { list_of_steps << "second link runs" }
+              second_ended.send(nil)
+            end
+            happens?(second_asked).should be_true
+            happens?(second_ended, within: 500.milliseconds).should be_false
+            list_of_steps << "first link ends"
+          end
+          happens?(second_ended).should be_true
+
+          list_of_steps.should eq(["first link starts", "first link ends", "second link runs"])
+        end
+      end
+    end
+
+    it "rebuilds an unchanged program into a reservation while another reservation links" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("unchanged_private_build") do |directory|
+        _, program = write_program(directory)
+        with_reserved_executable(directory) do |reservation|
+          build_into_reservation(program, reservation)
+          Process.capture(reservation.path).should eq("111\n")
+        end
+
+        with_reserved_executable(directory) do |other|
+          with_reserved_executable(directory) do |reservation|
+            build_ended = Channel(Nil).new(1)
+            built_during_link = Crystal::LinkRecord.with_output_lock(other.path, other) do
+              spawn do
+                build_into_reservation(program, reservation).compilation_skipped?.should be_false
+                build_ended.send(nil)
+              end
+              happens?(build_ended)
+            end
+            built_during_link.should be_true
+            Process.capture(reservation.path).should eq("111\n")
+          end
+        end
+      end
+    end
+  end
+
   context "just past the boundary with the wrong name" do
     it "rejects another reservation even in the same cache" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
@@ -523,7 +641,7 @@ describe ".destination" do
       pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
       with_tempfile("absent", "alias") do |target, link|
         File.symlink(target, link)
-        expect_raises(File::NotFoundError) { Crystal::LinkRecord.destination(link) }
+        expect_raises(File::NotFoundError, "Error resolving real path: '#{link}'") { Crystal::LinkRecord.destination(link) }
       end
     end
   end
@@ -560,7 +678,7 @@ describe ".new" do
   context "just past the boundary with a missing parent" do
     it "refuses the reservation" do
       with_tempfile("absent_parent") do |directory|
-        expect_raises(File::NotFoundError) { Crystal::TempExecutable::Reservation.new("spec", directory) }
+        expect_raises(File::NotFoundError, "Error creating temporary file: '#{directory}/") { Crystal::TempExecutable::Reservation.new("spec", directory) }
       end
     end
   end
@@ -1268,7 +1386,7 @@ describe ".destination" do
 
   context "just past the boundary with a malformed path" do
     it "rejects an embedded NUL" do
-      expect_raises(ArgumentError) { Crystal::LinkRecord.destination("app\0extra") }
+      expect_raises(ArgumentError, "String contains null byte") { Crystal::LinkRecord.destination("app\0extra") }
     end
   end
 
@@ -1301,7 +1419,7 @@ describe ".destination" do
           File.symlink(executable, link)
           File.delete(executable)
 
-          expect_raises(File::NotFoundError) { Crystal::LinkRecord.destination(link) }
+          expect_raises(File::NotFoundError, "Error resolving real path: '#{link}'") { Crystal::LinkRecord.destination(link) }
         end
       end
     end
@@ -1309,6 +1427,31 @@ describe ".destination" do
 end
 
 {% if flag?(:unix) %}
+  describe "a dangling link at the output path" do
+    it "stops a build that writes the executable and leaves a type check alone" do
+      pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
+      with_tempfile("dangling_output") do |directory|
+        _, program = write_program(directory)
+        output = File.join(directory, "app")
+        target = File.join(directory, "absent")
+        File.symlink(target, output)
+
+        compiler = Crystal::Compiler.new
+        compiler.incremental = true
+        compiler.no_codegen = true
+        compiler.prelude = "empty"
+        compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), output)
+        compiler.compilation_skipped?.should be_false
+
+        expect_raises(File::NotFoundError, "Error resolving real path: '#{File.realpath(directory)}/app'") do
+          build_incrementally(program, File.join(File.realpath(directory), "app"))
+        end
+        File.symlink?(output).should be_true
+        File.exists?(target).should be_false
+      end
+    end
+  end
+
   describe "output link count" do
     it "accepts one link, refuses two, and links again after the alias is removed" do
       with_tempfile("hard_link_transition") do |directory|

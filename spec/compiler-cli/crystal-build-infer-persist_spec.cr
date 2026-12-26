@@ -365,13 +365,13 @@ describe InferenceReport do
   it "rejects every missing required field and each out-of-range count independently" do
     sample = %({"reused":true,"reason":"hit","server_pid":1,"retyped_instances":1,"added_methods":1,"removed_methods":1,"replayed_expansions":1,"program_runs":1,"verify_differences":1})
     %w[reused reason server_pid].each do |key|
-      expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+      expect_raises(JSON::ParseException, "Missing JSON attribute: #{key}") do
         InferenceReport.from_json(sample.sub(%("#{key}":), %("absent_#{key}":)))
       end
     end
     %w[server_pid retyped_instances added_methods removed_methods replayed_expansions program_runs verify_differences].each do |key|
       {"-1", "4294967296"}.each do |value|
-        expect_raises(JSON::ParseException, /UInt32/) do
+        expect_raises(JSON::ParseException, "Can't read UInt32") do
           InferenceReport.from_json(sample.sub(%("#{key}":1), %("#{key}":#{value})))
         end
       end

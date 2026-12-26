@@ -582,6 +582,10 @@ module Crystal::InferReuse
     private def check_method_listings(list_of_added : Array(Def), list_of_removed : Array(Def)) : Nil
       return if list_of_added.empty? && list_of_removed.empty?
       record = @kept.record
+      retained = @kept.compiler.direct_evidence
+      # Built for the first affected expansion and shared by the others: the
+      # original observations stay as they are throughout the loop.
+      retained_events = nil
       record.list_of_method_list_expansions.each do |expansion|
         affected_added = list_of_added.select do |added_def|
           declared_before?(added_def, expansion) && expansion.list_of_reads.any? { |read| read_includes?(read, added_def) }
@@ -599,12 +603,12 @@ module Crystal::InferReuse
         # A comparison is not another occurrence in the retained build.
         # Verify its reads against the original observations and discard
         # them whether the comparison succeeds or raises.
-        retained = @kept.compiler.direct_evidence
+        retained_events ||= retained.list_of_events.to_set
         checked = DirectMacroEvidence.new
         @kept.compiler.direct_evidence = checked
         new_output = begin
           text = expansion.rerun
-          unless checked.list_of_events.all? { |event| retained.list_of_events.includes?(event) }
+          unless checked.list_of_events.all? { |event| retained_events.includes?(event) }
             raise Refusal.new("a macro listing acquired new inputs")
           end
           text

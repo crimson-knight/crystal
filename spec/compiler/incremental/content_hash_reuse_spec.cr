@@ -250,7 +250,7 @@ describe "#compile_configure_program" do
         %w[input_format list_of_requires macro_read_files macro_file_checks macro_program_runs].each do |field|
           damaged = original_json.sub(%("#{field}":), %("lost_#{field}":))
           damaged.should_not eq(original_json)
-          expect_raises(JSON::ParseException, /Missing JSON attribute/) do
+          expect_raises(JSON::ParseException, "Missing JSON attribute: #{field}") do
             Crystal::IncrementalCacheData.from_json(damaged)
           end
           File.write(cache_file, damaged)
@@ -728,13 +728,13 @@ describe Crystal::FileFingerprint do
     fingerprint = Crystal::FileFingerprint.new("input", -1_i64, "hash", UInt64::MAX)
     encoded = fingerprint.to_json
     Crystal::FileFingerprint.from_json(encoded).should eq(fingerprint)
-    expect_raises(JSON::ParseException, /UInt64/) do
+    expect_raises(JSON::ParseException, "Can't read UInt64") do
       Crystal::FileFingerprint.from_json(encoded.sub("18446744073709551615", "18446744073709551616"))
     end
-    expect_raises(JSON::ParseException, /UInt64/) do
+    expect_raises(JSON::ParseException, "Can't read UInt64") do
       Crystal::FileFingerprint.from_json(encoded.sub("18446744073709551615", "-1"))
     end
-    expect_raises(JSON::ParseException, /byte_size/) do
+    expect_raises(JSON::ParseException, "Missing JSON attribute: byte_size") do
       Crystal::FileFingerprint.from_json(encoded.sub("byte_size", "other"))
     end
   end
@@ -793,7 +793,7 @@ describe "#initial_string_pool_capacity" do
 
     it "rejects a capacity outside the unsigned representation before allocation" do
       encoded = Crystal::AllocationHints.new(UInt32::MAX).to_json
-      expect_raises(JSON::ParseException, /UInt32/) do
+      expect_raises(JSON::ParseException, "Can't read UInt32") do
         Crystal::AllocationHints.from_json(encoded.sub("4294967295", "4294967296"))
       end
     end
@@ -811,13 +811,13 @@ describe Crystal::AllocationHints do
     zero = Crystal::AllocationHints.new.to_json
     %w[string_pool_capacity unions_capacity total_types_count module_count].each do |key|
       {"-1", "4294967296"}.each do |invalid|
-        expect_raises(JSON::ParseException, /UInt32/) do
+        expect_raises(JSON::ParseException, "Can't read UInt32") do
           Crystal::AllocationHints.from_json(zero.sub(%("#{key}":0), %("#{key}":#{invalid})))
         end
       end
     end
     {"-1", "18446744073709551616"}.each do |invalid|
-      expect_raises(JSON::ParseException, /UInt64/) do
+      expect_raises(JSON::ParseException, "Can't read UInt64") do
         Crystal::AllocationHints.from_json(zero.sub(%("total_defs_count":0), %("total_defs_count":#{invalid})))
       end
     end
@@ -1047,7 +1047,9 @@ describe ".atomic_write" do
     it "keeps the record consistent" do
       with_tempdir("record") do
         Crystal::IncrementalCache.atomic_write("output", "a")
-        expect_raises(File::Error) { Crystal::IncrementalCache.atomic_write("output/inside", "b") }
+        expect_raises(File::Error, "Error opening file with mode 'w': 'output/inside.") do
+          Crystal::IncrementalCache.atomic_write("output/inside", "b")
+        end
         File.read("output").should eq("a")
       end
     end
