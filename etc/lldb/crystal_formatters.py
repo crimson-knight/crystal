@@ -1,5 +1,6 @@
 import lldb
 import os
+import re
 
 
 # Keep the formatter defensive. lldb-dap eagerly expands locals, including
@@ -10,7 +11,9 @@ import os
 # For mixed unions we resolve the active member via Crystal's runtime
 # `<TypeName>:type_id` globals instead of hard-coding numeric ids. This keeps
 # the formatter aligned with the current program image and allows nil to render
-# as `Nil` instead of a zeroed inactive payload field.
+# as `Nil` instead of a zeroed inactive payload field. The symbol of a private
+# type also holds its file (`/app/main.cr::Box(Int32):type_id`), which the
+# type's name in the debug info does not have.
 def _env_int(name, default):
     try:
         value = int(os.environ.get(name, default))
@@ -26,6 +29,10 @@ MAX_HASH_SCAN = _env_int('CRYSTAL_LLDB_MAX_HASH_SCAN', 4096)
 MAX_REASONABLE_COLLECTION_SIZE = _env_int('CRYSTAL_LLDB_MAX_REASONABLE_COLLECTION_SIZE', 10000000)
 
 TYPE_ID_SYMBOL_CACHE = {}
+PRIVATE_TYPE_ID_CACHE = {}
+TYPE_ID_SUFFIX = ':type_id'
+# The file of a private type in a symbol name, up to and with the `::`.
+PRIVATE_TYPE_FILE = re.compile(r'(?:[A-Za-z]:)?[/\\][^:]*::')
 
 
 def _valid_lldb_value(value):
@@ -157,6 +164,43 @@ def crystal_type_id(target, type_name):
 
     TYPE_ID_SYMBOL_CACHE[key] = result
     return result
+
+
+def _executable_symbols(target):
+    module = target.FindModule(target.GetExecutable())
+    if not module.IsValid():
+        return
+    for index in range(module.GetNumSymbols()):
+        yield module.GetSymbolAtIndex(index)
+
+
+def private_type_ids(target, type_name):
+    """The ids of the private types that the debug info calls *type_name*.
+
+    Two files can each have a private type of one name, so there can be
+    several. All symbols are read once per process.
+    """
+    process_id = target.GetProcess().GetProcessID()
+    ids_by_name = PRIVATE_TYPE_ID_CACHE.get(process_id)
+    if ids_by_name is None:
+        ids_by_name = {}
+        for symbol in _executable_symbols(target):
+            symbol_name = symbol.GetName()
+            if symbol_name is None or not symbol_name.endswith(TYPE_ID_SUFFIX):
+                continue
+
+            full_name = symbol_name[:-len(TYPE_ID_SUFFIX)]
+            name = PRIVATE_TYPE_FILE.sub('', full_name)
+            if name == full_name:
+                continue
+
+            address = symbol.GetStartAddress().GetLoadAddress(target)
+            type_id = _read_uint32(target, address)
+            if type_id is not None:
+                ids_by_name.setdefault(name, set()).add(type_id)
+        PRIVATE_TYPE_ID_CACHE[process_id] = ids_by_name
+
+    return ids_by_name.get(type_name, set())
 
 
 def dereference(value):
@@ -505,19 +549,23 @@ def selected_union_member(value):
         return 'Nil', None, type_id
 
     target = union_value.GetTarget()
+    members = []
     for index in range(union_value.GetNumChildren()):
         child = union_value.GetChildAtIndex(index)
-        if not _valid_lldb_value(child):
-            continue
+        if _valid_lldb_value(child) and child.GetName() is not None:
+            members.append((child.GetName(), child))
 
-        type_name = child.GetName()
-        if type_name is None:
-            continue
+    matches = [member for member in members if crystal_type_id(target, member[0]) == type_id]
+    if not matches:
+        matches = [member for member in members if type_id in private_type_ids(target, member[0])]
 
-        if crystal_type_id(target, type_name) == type_id:
-            return type_name, child, type_id
+    # Members of one name (private types of two files) cannot be told apart
+    # here: show the raw value instead of a wrong one.
+    if len(matches) != 1:
+        return None, None, type_id
 
-    return None, None, type_id
+    type_name, child = matches[0]
+    return type_name, child, type_id
 
 
 def raw_children(value):

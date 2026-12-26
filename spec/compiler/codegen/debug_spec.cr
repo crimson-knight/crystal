@@ -290,8 +290,8 @@ describe "Code gen: debug" do
       CRYSTAL
 
     str = mod.to_s
-    str.should match(/@"Foo::x" = global (?:ptr|%String\*) null, !dbg !/)
-    str.should contain("DIGlobalVariable(name: \"Foo::x\", linkageName: \"Foo::x\",")
+    str.should match(/@Foo\.\.x = global (?:ptr|%String\*) null, !dbg !/)
+    str.should contain("DIGlobalVariable(name: \"Foo::x\", linkageName: \"Foo..x\",")
   end
 
   it "stores and restores debug location after jumping to main (#6920)" do
