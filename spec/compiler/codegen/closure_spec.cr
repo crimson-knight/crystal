@@ -233,7 +233,7 @@ describe Crystal::CodeGenVisitor do
           end
           Sample.new
           CRYSTAL
-        expect_raises(Crystal::TypeException, /undefined local variable or method 'local_step'/) do
+        expect_raises(Crystal::TypeException, /read before assignment to local variable 'local_step'/) do
           semantic(source, inject_primitives: true)
         end
       end
