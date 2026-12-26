@@ -54,11 +54,19 @@ module MacOSToolchain
       installed = version.sub(/_0\z/, "")
       cellar = File.join(prefix, "Cellar", name)
       keg = File.join(cellar, installed)
-      unless File.directory?(keg) && !File.symlink?(keg) && Dir.children(cellar) == [installed] &&
+      raise Invalid, "linked installed keg for #{name}" if File.symlink?(keg)
+      unless File.directory?(keg) && Dir.children(cellar) == [installed] &&
              File.realpath(File.join(prefix, "opt", name)) == keg
         raise Invalid, "wrong installed version of #{name}"
       end
-      receipt = JSON.parse(File.read(File.join(keg, "INSTALL_RECEIPT.json")))
+      begin
+        receipt = JSON.parse(File.read(File.join(keg, "INSTALL_RECEIPT.json")))
+      rescue JSON::ParserError, SystemCallError
+        raise Invalid, "invalid installation receipt for #{name}"
+      end
+      unless receipt.is_a?(Hash) && receipt.key?("runtime_dependencies")
+        raise Invalid, "invalid installation receipt for #{name}"
+      end
       dependencies = receipt.fetch("runtime_dependencies")
       unless dependencies.is_a?(Array) && dependencies.all? { |dep| dep.is_a?(Hash) && names.include?(dep["full_name"]) }
         raise Invalid, "unpinned runtime dependency of #{name}"
