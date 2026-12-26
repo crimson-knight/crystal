@@ -1130,24 +1130,30 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
-    it "retires unchanged and equal-content generations on the same request budget as edits" do
-      with_tempfile("equal.cr") do |entry|
-        session = Crystal::FrontendIncrementalSession.new
-        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
-        source = "def current : Int32\n  0\nend\ncurrent\n"
-        File.write(entry, source)
-        session.check(request).ok?.should be_true
-        previous = session.@kept_state || fail "missing initial generation"
-        1_u16.upto(2_000_u16) do |step|
-          File.write(entry, source) if step > 1000
-          reply = session.check(request)
-          reply.ok?.should be_true
-          live = session.@kept_state || fail "lost generation"
-          live.program.same?(previous.program).should eq(step % 64 != 0)
-          live.source_record.text_by_filename[entry].should eq(source)
-          live.locations.entry_count.should eq(previous.locations.entry_count)
-          live.cold_pool.size.should eq(previous.cold_pool.size)
-          previous = live
+    context "at the boundary of a retained generation" do
+      it "retires unchanged and equal-content generations on the same request budget as edits" do
+        with_tempfile("equal.cr") do |entry|
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          source = "def current : Int32\n  0\nend\ncurrent\n"
+          File.write(entry, source)
+          session.check(request).ok?.should be_true
+          previous = session.@kept_state || fail "missing initial generation"
+          1_u16.upto(2_000_u16) do |step|
+            File.write(entry, source) if step > 1000
+            reply = session.check(request)
+            reply.ok?.should be_true
+            live = session.@kept_state || fail "lost generation"
+            renews = step % 64_u16 == 0
+            reply.mode.should eq(renews ? "cold_full" : "unchanged")
+            live.program.same?(previous.program).should eq(!renews)
+            previous.program.requires.empty?.should eq(renews)
+            live.program.requires.empty?.should be_false
+            live.source_record.text_by_filename[entry].should eq(source)
+            live.locations.entry_count.should eq(previous.locations.entry_count)
+            live.cold_pool.size.should eq(previous.cold_pool.size)
+            previous = live
+          end
         end
       end
     end
