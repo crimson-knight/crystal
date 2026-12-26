@@ -753,8 +753,8 @@ describe "Codegen: class var" do
         Holder.pair.x
         CRYSTAL
 
-      ir.should contain(%(@"Holder..unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
-      ir.should contain(%(@"Holder..pair" = internal global %Vec2 { float 3.000000e+00, float 4.000000e+00 }))
+      ir.should contain(%(@Holder..unit = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+      ir.should contain(%(@Holder..pair = internal global %Vec2 { float 3.000000e+00, float 4.000000e+00 }))
       ir.should_not contain(%(Holder..unit:init))
       ir.should_not contain(%(Holder..pair:init))
       ir.should_not contain(%(Holder..unit:read))
@@ -781,8 +781,8 @@ describe "Codegen: class var" do
 
       ir.should_not contain(%(Holder..state:init))
       ir.should_not contain(%(Holder..blank:init))
-      ir.should match(/@"Holder\.\.state" = internal global %State \{ .*i32 7.*\}/)
-      ir.should match(/@"Holder\.\.blank" = internal global %State \{ .*i32 3.*\}/)
+      ir.should match(/@Holder\.\.state = internal global %State \{ .*i32 7.*\}/)
+      ir.should match(/@Holder\.\.blank = internal global %State \{ .*i32 3.*\}/)
     end
 
     it "keeps the init function when initialize runs other code" do
@@ -847,7 +847,7 @@ describe "Codegen: class var" do
         compiler.compile(source, File.join(directory, "program"))
 
         ir = Dir.glob(File.join(directory, "*.ll")).join { |path| File.read(path) }
-        ir.should contain(%(@"Holder..unit" = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
+        ir.should contain(%(@Holder..unit = internal global %Vec2 { float 1.000000e+00, float 2.000000e+00 }))
         ir.should_not contain(%(Holder..unit:init))
       end
     end
