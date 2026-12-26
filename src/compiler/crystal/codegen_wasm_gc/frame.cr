@@ -8,14 +8,14 @@ module Crystal::WasmGC
   # Uses a nil branch for a function return and a nil result for a void branch.
   record ExitTarget, node : ASTNode, branch : Instructions?, result : Type?, cleanup_depth : UInt32, repeat : Bool
   # :nodoc:
-  # Pairs a deferred exit with the local index of its saved value, if any.
-  record PendingExit, target : ExitTarget, slot : UInt32?
+  # Holds the place across cleanups and records whether leaving it transfers a value.
+  record PendingExit, target : ExitTarget, slot : UInt32?, copy_result : Bool
   # :nodoc:
   # Groups exits that resume after the same ensure body.
   record Cleanup, branch : Instructions, list_of_exits : Array(PendingExit)
   # :nodoc:
   # Preserves the caller's bindings and receiver type while inlining a yielding call.
-  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?
+  record YieldSite, block : Block, bindings : Hash(String, UInt32), owner : Type, variables : MetaVars?, list_of_inlined_methods : Array(Def)
 
   # :nodoc:
   # Tracks local slots, lexical scopes and active branches for one function.
@@ -38,6 +38,9 @@ module Crystal::WasmGC
     getter list_of_cleanups = [] of Cleanup
     # Returns the lexical block sites of active inlined calls.
     getter list_of_yield_sites = [] of YieldSite
+    # Holds the methods whose bodies enclose the current expression because a
+    # block made their call inline. Entering one of them again never ends.
+    property list_of_inlined_methods = [] of Def
 
     # Holds the Crystal type of the current receiver.
     property owner : Type
@@ -71,10 +74,10 @@ module Crystal::WasmGC
       index
     end
 
-    # Returns the zero-based local index for *identifier*. Raises `CompilerError`
+    # Returns the zero-based local index for *identifier*. Raises `Unsupported`
     # if the active scope has no such binding.
     def slot(identifier : String) : UInt32
-      @bindings[identifier]? || raise CompilerError.new("wasm32-gc: missing binding #{identifier}")
+      @bindings[identifier]? || raise Unsupported.new("variable #{identifier} outside its scope")
     end
   end
 end

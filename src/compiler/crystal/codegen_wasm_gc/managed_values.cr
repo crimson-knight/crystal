@@ -1,7 +1,7 @@
 # crystal: strict
 
 class Crystal::WasmGC::Lowering
-  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32), as_value : Bool) : Nil
+  private def buffer_operation(node : Call, target : Def, operation : String, receiver : UInt32, arguments : Array(UInt32)) : Nil
     case operation
     when "wasm_gc_string_bytes"
       code.load(receiver)
@@ -28,13 +28,16 @@ class Crystal::WasmGC::Lowering
       else
         code.load(arguments.last).gc(14).u(index).load(arguments.last)
       end
-      copy_value(target.type) if as_value
+      copy_value(target.type)
     else
       node.raise "wasm32-gc does not support buffer operation #{operation}"
     end
   end
 
   private def inline_block(node : Call, target : Def, block : Block, receiver : UInt32, arguments : Array(UInt32)) : Nil
+    if @frame.list_of_inlined_methods.any?(&.same?(target))
+      node.raise "wasm32-gc does not support a method with a block that calls itself (#{node.name})"
+    end
     bindings = {"self" => receiver}
     if target.uses_block_arg? && (literal = block.fun_literal)
       # Build the closure in the caller's lexical environment. The semantic
@@ -46,8 +49,9 @@ class Crystal::WasmGC::Lowering
       code.store(slot)
       bindings[parameter.name] = slot
     end
-    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables)
+    site = YieldSite.new(block, @frame.bindings, @frame.owner, @frame.variables, @frame.list_of_inlined_methods)
     @frame.list_of_yield_sites << site
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods + [target]
     @frame.bindings = bindings
     @frame.owner = target.owner
     target.args.each_with_index(0_u32) { |arg, index| @frame.bindings[arg.name] = arguments[index] }
@@ -55,7 +59,10 @@ class Crystal::WasmGC::Lowering
     enter(2, @plan.storage(node.type), :yield_break)
     @frame.push_target(node, code, node.type)
     @frame.push_target(target, code, node.type)
-    visit_as(target.body, target.type, as_value: !target.new?)
+    visit_as(target.body, target.type)
+    if target.type != node.type && !node.type.nil_type? && target.body.type == target.type
+      transfer(target.body)
+    end
     coerce(target.type, node.type)
     @frame.list_of_targets.pop
     @frame.list_of_targets.pop
@@ -64,6 +71,7 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = site.bindings
     @frame.owner = site.owner
     @frame.variables = site.variables
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods
     @frame.list_of_yield_sites.pop
   end
 
@@ -74,6 +82,7 @@ class Crystal::WasmGC::Lowering
     caller = @frame.bindings
     owner = @frame.owner
     variables = @frame.variables
+    list_of_inlined_methods = @frame.list_of_inlined_methods
     bindings = site.bindings.dup
     block_vars = site.block.vars
     block_vars.try &.each_value do |variable|
@@ -82,18 +91,29 @@ class Crystal::WasmGC::Lowering
     node.exps.each_with_index(0_u32) do |expression, index|
       if (parameter = site.block.args[index]?) && parameter.name != "_"
         type = parameter.type? || expression.type
-        visit_as(expression, type)
+        visit(expression)
+        coerce(expression.type, type)
         slot = @frame.reserve(@plan.storage(type))
         @frame.types[slot] = type
         bindings[parameter.name] = slot
         code.store(slot)
       else
-        visit(expression)
+        visit(expression, discarded: true)
         code.op(0x1a)
       end
     end
+    # A later yield argument may still write through an earlier place.
+    node.exps.each_with_index(0_u32) do |expression, index|
+      next unless parameter = site.block.args[index]?
+      next if parameter.name == "_" || !has_struct?(expression.type) || !place?(expression)
+      slot = bindings[parameter.name]
+      code.load(slot)
+      copy_value(@frame.types[slot])
+      code.store(slot)
+    end
     @frame.bindings = bindings
     @frame.owner = site.owner
+    @frame.list_of_inlined_methods = site.list_of_inlined_methods
     prepare_variables(block_vars, site.block, inline: true)
     # A yield inside the block refers to the block of its lexical caller.
     @frame.list_of_yield_sites.pop
@@ -107,16 +127,57 @@ class Crystal::WasmGC::Lowering
     @frame.bindings = caller
     @frame.owner = owner
     @frame.variables = variables
+    @frame.list_of_inlined_methods = list_of_inlined_methods
   end
 
   @proc_signatures = {} of Type => UInt32
 
   private def proc_signature(type : Type) : UInt32
-    raise CompilerError.new("wasm32-gc: invalid closure #{type}") unless type.is_a?(ProcInstanceType)
+    raise Unsupported.new("a proc call on #{type}") unless type.is_a?(ProcInstanceType)
     @proc_signatures[type] ||= begin
       params = [EQ] of Storage
       type.arg_types.each { |argument| params << @plan.storage(argument) }
       @builder.add_signature(params, [@plan.storage(type.return_type)] of Storage)
+    end
+  end
+
+  @proc_adapters = {} of {Type, Type} => UInt32
+
+  # Each proc type has its own signature. Wrap the proc on the stack in one
+  # that calls it and converts the result: a discarded result becomes nil.
+  private def adapt_proc(source : ProcInstanceType, destination : ProcInstanceType) : Nil
+    adapter = proc_adapter(source, destination)
+    original = @frame.reserve(@plan.storage(source))
+    code.store(original).op(0xd2).u(adapter).load(original)
+    construct(destination)
+  end
+
+  # Returns the function that takes the original proc as its environment.
+  private def proc_adapter(source : ProcInstanceType, destination : ProcInstanceType) : UInt32
+    @proc_adapters[{source, destination}] ||= begin
+      count = source.arg_types.size.to_u32
+      caller = @frame
+      @frame = Frame.new(@program, count + 1_u32)
+      body = Binary.new
+      function_index = @builder.add_function("adapt_proc", proc_signature(destination), @frame.list_of_locals, body)
+      @builder.declare_function(function_index)
+      original = @frame.reserve(@plan.storage(source))
+      code.load(0).cast(@plan.index(source)).store(original)
+      signature = proc_signature(source)
+      code.load(original)
+      field(source, "@environment")
+      count.times { |position| code.load(position + 1_u32) }
+      code.load(original)
+      field(source, "@function")
+      code.cast(signature).op(0x14).u(signature)
+      if source.return_type.no_return?
+        code.op(0)
+      else
+        coerce(source.return_type, destination.return_type)
+      end
+      code.emit_into(body)
+      @frame = caller
+      function_index
     end
   end
 
@@ -143,6 +204,7 @@ class Crystal::WasmGC::Lowering
       next if scope && !variable.belongs_to?(scope)
       next unless type = variable.type?
       next if type.no_return? || variable.name == "self"
+      check_variable(variable, type)
       initial = @frame.bindings[variable.name]?
       unless variable.closured?
         if initial && @frame.types[initial] != type
@@ -177,6 +239,17 @@ class Crystal::WasmGC::Lowering
     end
   end
 
+  # Reports a variable at one of its assignments, because the scope that
+  # prepares it can start on another line.
+  private def check_variable(variable : MetaVar, type : Type) : Nil
+    return unless variable.closured?
+    @plan.storage(type)
+  rescue error : Unsupported
+    origin = variable.dependencies.find(&.location)
+    raise error unless origin
+    origin.raise "wasm32-gc does not support #{error.message}"
+  end
+
   private def closure(node : ProcLiteral) : Nil
     definition = node.def
     outer = @frame
@@ -192,6 +265,7 @@ class Crystal::WasmGC::Lowering
     environment = @builder.add_struct(@plan.root_index, fields, mutable: false)
     callee = Frame.new(outer.owner, definition.args.size.to_u32 + 1_u32)
     callee.push_target(definition, nil, node.return_type)
+    callee.list_of_inlined_methods = outer.list_of_inlined_methods
     definition.args.each_with_index(0_u32) do |arg, index|
       slot = index + 1_u32
       callee.bindings[arg.name] = slot
@@ -212,7 +286,7 @@ class Crystal::WasmGC::Lowering
       code.load(0).cast(environment).gc(2).u(environment).u(position).store(slot)
     end
     prepare_variables(definition.vars, definition)
-    visit_as(definition.body, node.return_type)
+    function_result(definition.body, node.return_type)
     code.emit_into(body)
     @frame = outer
     code.op(0xd2).u(function_index)
@@ -224,11 +298,14 @@ class Crystal::WasmGC::Lowering
     construct(node.type)
   end
 
-  private def call_proc(type : Type, receiver : UInt32, arguments : Array(UInt32)) : Nil
+  private def call_proc(node : Call, type : Type, receiver : UInt32, arguments : Array(UInt32)) : Nil
     signature = proc_signature(type)
     code.load(receiver)
     field(type, "@environment")
-    arguments.each { |argument| code.load(argument) }
+    arguments.each_with_index(0_u32) do |argument, index|
+      code.load(argument)
+      copy_value(@frame.types[argument]) if place?(node.args[index])
+    end
     code.load(receiver)
     field(type, "@function")
     code.cast(signature).op(0x14).u(signature)

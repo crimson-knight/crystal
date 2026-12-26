@@ -11,6 +11,28 @@ private def mutable_inner : String
       def x=(value : Int32) : Int32
         @x = value
       end
+      def me : Inner
+        self
+      end
+      def bump : Nil
+        @x += 1
+      end
+      def plus(value : Int32) : Int32
+        @x + value
+      end
+    end
+    CRYSTAL
+end
+
+private def inner_holder : String
+  <<-CRYSTAL
+    #{mutable_inner}
+    class Holder
+      def initialize(@inner : Inner)
+      end
+      def inner : Inner
+        @inner
+      end
     end
     CRYSTAL
 end
@@ -65,6 +87,36 @@ describe "wasm32-gc struct values" do
     expected = "1\n7\n20\n70\n"
     run_managed_source(source).should eq(expected)
     run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "reuses an abstract field for the same layout and switches members on replacement" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      class Canvas
+        def initialize(@shape : Shape)
+        end
+        def shape : Shape
+          @shape
+        end
+        def replace(shape : Shape) : Int32
+          @shape = shape
+          7
+        end
+      end
+      canvas = Canvas.new(pick(true))
+      saved = canvas.shape
+      canvas.shape.x = canvas.replace(Square.new(4))
+      puts canvas.shape.x
+      puts saved.x
+      canvas.replace(Circle.new(3))
+      puts canvas.shape.x
+      canvas.shape.x = canvas.replace(Circle.new(5))
+      puts canvas.shape.x
+      canvas.replace(saved)
+      saved.x = 9
+      puts canvas.shape.x
+      CRYSTAL
+    run_managed_source(source).should eq("7\n1\n30\n70\n1\n")
   end
 
   it "detaches abstract array elements on insertion and retrieval" do
@@ -150,7 +202,7 @@ describe "wasm32-gc struct values" do
       struct Inner
         include Mutable
       end
-      class Box
+      class MutableBox
         include Mutable
         def initialize(@x : Int32)
         end
@@ -175,7 +227,7 @@ describe "wasm32-gc struct values" do
         puts copy.x
       end
       change(Holder.new(Inner.new(1)))
-      change(Holder.new(Box.new(2)))
+      change(Holder.new(MutableBox.new(2)))
       CRYSTAL
     run_managed_source(source).should eq("1\n7\n7\n7\n")
   end
@@ -332,21 +384,327 @@ describe "wasm32-gc struct values" do
     run_managed_source(source, release: true).should eq(expected)
   end
 
-  it "returns an independent struct from a getter" do
+  it "writes through a bare field getter and isolates a local copy" do
+    source = <<-CRYSTAL
+      #{inner_holder}
+      holder = Holder.new(Inner.new(1))
+      holder.inner.x = 5
+      copy = holder.inner
+      copy.x = 6
+      puts holder.inner.x
+      CRYSTAL
+    run_managed_source(source).should eq("5\n")
+  end
+
+  it "keeps a getter chain and bare self live but copies through a local or ordinary method" do
+    source = <<-CRYSTAL
+      #{inner_holder}
+      class Holder
+        def change : Nil
+          inner.me.x = 4
+        end
+        def through : Inner
+          inner
+        end
+      end
+      struct Outer
+        def initialize(@holder : Holder)
+        end
+        def holder : Holder
+          @holder
+        end
+      end
+      holder = Holder.new(Inner.new(1))
+      holder.change
+      puts holder.inner.x
+      outer = Outer.new(holder)
+      outer.holder.inner.me.bump
+      puts holder.inner.x
+      copy = outer.holder.inner.me
+      copy.x = 7
+      holder.through.x = 8
+      holder.inner.x += 3
+      puts holder.inner.x
+      holder.inner.x = holder.inner.x + 3
+      puts holder.inner.x
+      other = Holder.new(Inner.new(2))
+      holder.inner.x = (other.inner.x = 7)
+      puts holder.inner.plus(other.inner.plus(1))
+      CRYSTAL
+    expected = "4\n5\n5\n8\n15\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "uses each dispatched getter's own field and detaches the stored result" do
+    source = <<-CRYSTAL
+      #{inner_holder}
+      class Other
+        def initialize(@other_inner : Inner)
+        end
+        def inner : Inner
+          @other_inner
+        end
+      end
+      def choose(first : Bool)
+        first ? Holder.new(Inner.new(1)) : Other.new(Inner.new(2))
+      end
+      def change(first : Bool)
+        owner = choose(first)
+        copy = owner.inner
+        owner.inner.bump
+        puts owner.inner.x
+        puts copy.x
+      end
+      change(true)
+      change(false)
+      CRYSTAL
+    run_managed_source(source).should eq("2\n1\n3\n2\n")
+  end
+
+  it "selects the last place through parentheses, begin, a conditional and short circuiting" do
     source = <<-CRYSTAL
       #{mutable_inner}
+      def choose(first : Bool, optional : Inner?)
+        left = Inner.new(1)
+        right = Inner.new(2)
+        (puts 0; left).bump
+        (begin
+          right.bump
+          first ? left : right
+        end).x = 5
+        copy = first ? left : right
+        copy.x = 6
+        puts left.x
+        puts right.x
+        (optional || right).x = 7
+        saved = optional || right
+        saved.x = 8
+        puts optional.x if optional
+        puts right.x
+      end
+      choose(true, Inner.new(4))
+      choose(false, nil)
+      CRYSTAL
+    run_managed_source(source).should eq("0\n5\n3\n7\n3\n0\n2\n5\n7\n")
+  end
+
+  it "detaches a concrete arm when the conditional widens it to a union" do
+    source = <<-CRYSTAL
+      #{abstract_shapes}
+      #{mutable_inner}
+      def change(first : Bool)
+        inner = Inner.new(1)
+        square = Square.new(2)
+        (first ? inner : square).x = 8
+        puts inner.x
+        puts square.x
+        (first ? inner : Inner.new(3)).x = 9
+        puts inner.x
+      end
+      change(true)
+      change(false)
+      CRYSTAL
+    run_managed_source(source).should eq("1\n2\n9\n1\n2\n1\n")
+  end
+
+  it "returns the right-hand place of a local, chained or field assignment" do
+    source = <<-CRYSTAL
+      #{inner_holder}
       class Holder
+        def store(value : Inner) : Nil
+          (@inner = value).x = 5
+          puts value.x
+          puts @inner.x
+        end
+      end
+      original = Inner.new(1)
+      (saved = original).x = 5
+      puts saved.x
+      puts original.x
+      (first = second = original).x = 6
+      puts original.x
+      puts first.x
+      puts second.x
+      (fresh = Inner.new(7)).x = 8
+      puts fresh.x
+      Holder.new(Inner.new(1)).store(Inner.new(2))
+      CRYSTAL
+    expected = "1\n5\n6\n5\n5\n7\n5\n2\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps local, captured and nested field receivers live through replacement" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      struct Outer
         def initialize(@inner : Inner)
         end
         def inner : Inner
           @inner
         end
       end
-      h = Holder.new(Inner.new(1))
-      h.inner.x = 5
-      puts h.inner.x
+      class Container
+        def initialize(@outer : Outer)
+        end
+        def outer : Outer
+          @outer
+        end
+        def replace(value : Inner) : Int32
+          @outer = Outer.new(value)
+          value.x = 90
+          1
+        end
+      end
+      local = Inner.new(1)
+      saved = local
+      puts local.plus((local = Inner.new(9); 1))
+      puts saved.x
+      captured = local
+      replace = ->{ captured = Inner.new(6); 2 }
+      puts captured.plus(replace.call)
+      puts captured.x
+      puts local.x
+      container = Container.new(Outer.new(Inner.new(3)))
+      copy = container.outer
+      replacement = Inner.new(8)
+      puts container.outer.inner.plus(container.replace(replacement))
+      puts container.outer.inner.x
+      puts replacement.x
+      puts copy.inner.x
       CRYSTAL
-    run_managed_source(source).should eq("1\n")
+    expected = "10\n1\n8\n6\n9\n9\n8\n8\n3\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "takes method and constructor arguments immediately and block and proc arguments at entry" do
+    source = <<-CRYSTAL
+      #{inner_holder}
+      def show(value : Inner, number : Int32) : Nil
+        puts value.x
+        value.x = 20
+        puts number
+      end
+      class Pair
+        def initialize(@first : Inner, @number : Int32)
+        end
+        def first : Inner
+          @first
+        end
+      end
+      def hand(&) : Nil
+        yielded = Inner.new(1)
+        yield yielded, (yielded.x = 9)
+        puts yielded.x
+        yield yielded, (yielded = Inner.new(8); 2)
+        puts yielded.x
+      end
+      holder = Holder.new(Inner.new(1))
+      show(holder.inner, (holder.inner.x = 9))
+      puts holder.inner.x
+      argument = Inner.new(3)
+      pair = Pair.new(argument, (argument = Inner.new(4); 2))
+      puts pair.first.x
+      puts argument.x
+      hand { |value, number| puts value.x; value.x = 20; puts number }
+      callback = ->(value : Inner, number : Int32) { puts value.x; value.x = 30; puts number }
+      callback.call(argument, (argument.x = 9))
+      puts argument.x
+      callback.call(argument, (argument = Inner.new(4); 2))
+      puts argument.x
+      CRYSTAL
+    expected = "1\n9\n9\n3\n4\n9\n9\n9\n8\n2\n8\n9\n9\n9\n4\n2\n4\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
+  end
+
+  it "keeps the yield, inline return and block break places until a store" do
+    source = <<-CRYSTAL
+      #{inner_holder}
+      def change(& : -> Inner) : Nil
+        (yield).bump
+      end
+      class Holder
+        def choose(&) : Inner
+          return @inner if yield
+          Inner.new(100)
+        end
+      end
+      holder = Holder.new(Inner.new(1))
+      change { holder.inner }
+      puts holder.inner.x
+      saved = holder.choose { true }
+      holder.choose { true }.x = 5
+      holder.choose { false }.x = 6
+      puts holder.inner.x
+      puts saved.x
+      holder.choose { break holder.inner }.x = 7
+      copy = holder.choose { break holder.inner }
+      copy.bump
+      puts holder.inner.x
+      CRYSTAL
+    run_managed_source(source).should eq("2\n5\n2\n7\n")
+  end
+
+  it "preserves loop and rescue places as receivers and detaches their stored values" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      original = Inner.new(1)
+      (while true
+        break original
+      end).x = 5
+      saved = while true
+        break original
+      end
+      saved.bump
+      puts original.x
+      (begin
+        raise "fail"
+      rescue
+        original
+      ensure
+        original.x = 7
+      end).bump
+      puts original.x
+      puts saved.x
+      CRYSTAL
+    run_managed_source(source).should eq("5\n8\n6\n")
+  end
+
+  it "sees replacements in ensure and then detaches function results" do
+    source = <<-CRYSTAL
+      #{mutable_inner}
+      def leave(value : Inner) : Inner
+        return value
+      ensure
+        value = Inner.new(70)
+      end
+      original = Inner.new(1)
+      puts leave(original).x
+      puts original.x
+      saved = begin
+        original
+      ensure
+        original = Inner.new(60)
+      end
+      puts saved.x
+      saved.bump
+      puts original.x
+      read = ->{
+        begin
+          original
+        ensure
+          original.x = 9
+        end
+      }
+      read.call.bump
+      puts original.x
+      CRYSTAL
+    expected = "70\n1\n60\n60\n9\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
   end
 
   it "detaches an element before calling a setter on it" do
@@ -516,7 +874,7 @@ describe "wasm32-gc struct values" do
     run_managed_source(source).should eq("1\n8\n3\n")
   end
 
-  it "isolates both fallthrough and next block results" do
+  it "mutates through fallthrough and next block results until they are stored" do
     source = <<-CRYSTAL
       #{mutable_inner}
       def take(&)
@@ -525,10 +883,15 @@ describe "wasm32-gc struct values" do
       original = Inner.new(1)
       take { original }.x = 2
       puts original.x
+      saved = take { original }
       take { next original }.x = 3
       puts original.x
+      puts saved.x
+      copy = take { next original }
+      copy.bump
+      puts original.x
       CRYSTAL
-    run_managed_source(source).should eq("1\n1\n")
+    run_managed_source(source).should eq("2\n3\n2\n3\n")
   end
 
   it "detaches the result of a proc from the captured cell" do
@@ -546,7 +909,7 @@ describe "wasm32-gc struct values" do
     run_managed_source(source, release: true).should eq(expected)
   end
 
-  it "saves a rescue result before ensure changes the original" do
+  it "copies the rescue result after ensure changes the original" do
     source = <<-CRYSTAL
       #{mutable_inner}
       original = Inner.new(1)
@@ -561,7 +924,7 @@ describe "wasm32-gc struct values" do
       result.x = 3
       puts original.x
       CRYSTAL
-    run_managed_source(source).should eq("1\n2\n")
+    run_managed_source(source).should eq("2\n2\n")
   end
 
   it "yields an independent value on both passes" do
@@ -580,7 +943,7 @@ describe "wasm32-gc struct values" do
     run_managed_source(source).should eq("1\n1\n1\n")
   end
 
-  it "isolates loop and early return values before cleanup" do
+  it "copies loop and early return values after cleanup" do
     source = <<-CRYSTAL
       #{mutable_inner}
       def select_value(value : Inner) : Inner
@@ -602,7 +965,7 @@ describe "wasm32-gc struct values" do
       puts read(original).x
       puts original.x
       CRYSTAL
-    run_managed_source(source).should eq("1\n1\n1\n")
+    run_managed_source(source).should eq("2\n3\n1\n")
   end
 
   it "separates chained assignments and keeps the old element across growth" do

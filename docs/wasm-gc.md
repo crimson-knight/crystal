@@ -16,6 +16,8 @@ bin/crystal build --target wasm32-gc --prelude wasm_gc/prelude hello.cr -o hello
 
 If an example needs `wasm-opt` or `node` and the tool is missing from `PATH`, the example is pending with an install hint. The fork's compiler slices set `CRYSTAL_SPEC_REQUIRE_WASM_GC=1` so a missing tool fails the example. In-memory checks run either way.
 
+The Linux compiler job sets `CRYSTAL_SPEC_COMPARE_NATIVE=1` to compare stdout and exit status with a native build of the same source. A managed-only example supplies its reason through `native_difference:` and still checks the guest output.
+
 For validation alone, use `scripts/wasm32-tools.sh --gc`. On macOS arm64, `scripts/wasm32-tools.sh --gc-host` installs Node and Chrome Headless Shell 137.0.7151.119 for the host checks.
 
 The modules use `try_table` for exception handling. Older versions such as Node 23.6.0 require `--experimental-wasm-exnref`.
@@ -50,7 +52,7 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 3. `type_planner.cr` registers ancestors before descendants. Concrete references carry a heap type. The engine tests dynamic types with `ref.test`. Field zero holds the first payload field. A generated initializer that only assigns fields in order can use `struct.new` directly. Stores make fields mutable, including inherited fields. Scalars use i32, i64, f32 or f64, with packed i8 and i16 storage and signed or unsigned loads. Mixed unions use eqref with a typed box for a scalar. Nil uses a null reference.
 4. `lowering.cr` walks cleaned AST nodes and registers functions before visiting their bodies, including recursive calls. `frame.cr` assigns local indices after parameters and tracks active exit targets, yields and cleanups per function. `instructions.cr` resolves a branch to the exact enclosing instruction sequence selected by its semantic target. `numeric.cr` checks integer operations with widening, sign tests or carry checks. `managed_values.cr` handles buffers, inlined yielding methods and closures.
    - Block locals and arguments use the joined types in the block's semantic variable map. Each block entry and each inlined method entry resets its own implicitly nil variables and allocates fresh cells for its captures. Procs created during that entry share those cells. Enclosing variables retain their original storage.
-   - Reading a struct as a value copies its nested structs, including the active struct member of a union. Reference fields retain their identity. A call on a local, captured variable, instance variable or `self` uses that storage directly. Getters, buffer reads, proc calls, yields and loop exits deliver independent values. A destination can take a fresh constructor or call result directly.
+   - A struct variable, captured cell or field owns a fixed home, so replacing its contents with the same concrete type also updates any pending receiver, including a nested field. Expressions denote places in that storage through bare field and `self` getters, same-type branches, inline blocks, loop exits and cleanup, and an assignment denotes its right-hand side. A transfer copies nested structs and preserves reference identity when storing into a home or buffer, widening the type, or returning from a function after `ensure`. Methods take each argument as it is evaluated, while blocks and procs take their arguments after all have been evaluated.
    - A rescue `try_table` covers only the body. When there is an `ensure`, a surrounding `try_table` also covers the rescues and `else`. Normal completion keeps the result of the body, the successful `else` or the selected rescue. A handler with no returning path ends in `unreachable`.
    - A `return`, `break` or `next` that crosses an `ensure` evaluates its value once and saves it in a typed local. A branch carries an i32 reason to the single copy of the cleanup outside the protected region. The reason selects normal completion, rethrow of the saved exception object or continuation of the exit through any remaining cleanups, innermost first. A raise during cleanup replaces the pending action and reaches the enclosing handler. Exits that cross no cleanup branch directly.
 5. `module_builder.cr` groups types in a recursion group, resolves indices and emits the sections in binary order. `binary.cr` provides the byte and signed and unsigned LEB128 encodings. A module start function copies passive data into the packed arrays of immutable string globals with `array.init_data` once per instance. `wat_printer.cr` disassembles the encoded bytes through Binaryen. Unreachable declarations can disappear from this rendering.
@@ -59,26 +61,26 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 
 ## Ladder
 
-The compiler and prelude at `2fb179a82` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+The compiler and prelude at `a8bccf724` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
 
 | Rung | Behavior | Evidence | Bytes |
 | --- | --- | --- | ---: |
-| 01 | Literal line | Pass | 749 |
-| 02 | Checked arithmetic and overflow rescue | Pass | 1,620 |
-| 03 | While, conditionals and recursion | Pass | 1,014 |
-| 04 | Mutable class instances | Pass | 1,160 |
-| 05 | Virtual dispatch | Pass | 1,053 |
-| 06 | Nilable and reference unions | Pass | 1,390 |
-| 07 | Mixed unions | Pass | 1,275 |
-| 08 | Generic specializations | Pass | 964 |
-| 09 | Struct assignment | Pass | 1,184 |
-| 10 | Yield, break and next | Pass | 1,206 |
-| 11 | Independent captured state | Pass | 1,307 |
-| 12 | Raise, rescue and ensure | Pass | 1,248 |
-| 13 | String building and UTF-8 indexing | Pass | 3,471 |
-| 14 | Array growth and bounds | Pass | 3,248 |
-| 15 | Hash update and missing lookup | Pass | 4,777 |
-| 16 | Retained linked graph under allocation | Pass | 1,531 |
+| 01 | Literal line | Pass | 770 |
+| 02 | Checked arithmetic and overflow rescue | Pass | 8,268 |
+| 03 | While, conditionals and recursion | Pass | 1,035 |
+| 04 | Mutable class instances | Pass | 1,181 |
+| 05 | Virtual dispatch | Pass | 1,074 |
+| 06 | Nilable and reference unions | Pass | 1,411 |
+| 07 | Mixed unions | Pass | 1,296 |
+| 08 | Generic specializations | Pass | 985 |
+| 09 | Struct assignment | Pass | 1,277 |
+| 10 | Yield, break and next | Pass | 1,227 |
+| 11 | Independent captured state | Pass | 1,328 |
+| 12 | Raise, rescue and ensure | Pass | 1,269 |
+| 13 | String building and UTF-8 indexing | Pass | 3,522 |
+| 14 | Array growth and bounds | Pass | 3,395 |
+| 15 | Hash update and missing lookup | Pass | 4,963 |
+| 16 | Retained linked graph under allocation | Pass | 1,552 |
 
 A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
 
@@ -92,7 +94,16 @@ The [block storage](../spec/compiler/codegen_wasm_gc/block_storage_spec.cr) and 
 
 [Float output](../spec/compiler/codegen_wasm_gc/float_spec.cr) follows `Float::Printer`. Decimal point positions from −3 through 15 use fixed notation. Other finite nonzero values use a signed exponent. Both widths preserve `-0.0` and print `Infinity`, `-Infinity` and `NaN`.
 
-Pointer access to managed data, address-taking, C calls and fiber scheduling are outside this milestone. The backend reports unsupported operations at their source location before writing a module. These include nonliteral constants, executable type bodies, scoped yields, splat block parameters, runtime module and metaclass tests, 128-bit integers and float-to-integer conversions. Allocation pressure alone does not measure collections or prove a memory bound.
+Pointer access to managed data, address-taking, C calls and fiber scheduling are outside this milestone. The backend reports unsupported operations at their source location before writing a module. These include nonliteral constants, executable type bodies, scoped yields, splat block parameters, runtime module and metaclass tests, 128-bit integers, float-to-integer conversions, and values of enum, tuple, static array and pointer types. The memory layout expressions accept only the scalar types in `sizeof` and `alignof`, because the size of an object differs from a 64-bit native build. Allocation pressure alone does not measure collections or prove a memory bound.
+
+An accepted program prints what a native build prints, and anything else ends in a source error. The [conversion examples](../spec/compiler/codegen_wasm_gc/conversion_spec.cr) hold the following rules:
+
+- The backend names each pair of types that it can convert. Using a value as any other type is an error.
+- A class value works when the compiler knows the class, as in `Cat.new` or `x = Cat; x.new`. A value that can be one of several classes, or a class or nil, is an error where it arises. This covers unions, families such as `Animal.class`, arrays and fields.
+- A proc with a result can be used as `Proc(..., Nil)`, and a proc that never returns can be used with any result type. The backend wraps it in a proc of the expected type. A union of proc types is wrapped member by member. A type test that a wrapped proc would answer differently, such as `is_a?(Proc(Nil))` on a union that also holds a `Proc(Int32)`, is an error.
+- A method with a block is inlined at its call. A call that reaches a method inside its own inlined body is an error, also through other methods with blocks. Pass a proc as an ordinary argument to recurse.
+
+Four differences from the native library remain. A `KeyError` message does not show the key. `String::Builder#to_s` can be called more than once. An uncaught exception writes its message without a class name or backtrace. The managed prelude declares fewer names, so a program can declare a type that conflicts with the native library, such as `struct Fiber`. A native build refuses it, because `Fiber` is a class there.
 
 1. Compare randomized Float32 and Float64 bit patterns with the native printer.
 2. Extend checked arithmetic to additional mixed-width operations and conversions.
@@ -103,7 +114,7 @@ Pointer access to managed data, address-taking, C calls and fiber scheduling are
 
 Logical negation treats only nil and false as falsey. For equal-width integer operands of the same signedness, `//` rounds down and `%` follows the divisor's sign. Both raise `DivisionByZeroError` on zero. Signed `MIN // -1` raises `ArgumentError`, and `MIN % -1` returns zero.
 
-The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. Negative indexes remain unsupported.
+The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. A negative Int32 index reads from the end. Assignment takes a UInt32 index, so a negative one is a source error.
 
 ## Reproduce the render counter
 

@@ -3,16 +3,15 @@
 class Crystal::WasmGC::Lowering
   private def number(node : NumberLiteral) : Nil
     type = node.type
+    @plan.storage(type) # Refuses an enum or a 128-bit number by name.
     if type == @program.float64
       code.double(node.value.to_f64)
     elsif type == @program.float32
       code.single(node.value.to_f32)
-    elsif type.is_a?(IntegerType) && type.bytes <= 4
-      code.i(node.integer_value.to_i32!)
     elsif type.is_a?(IntegerType) && type.bytes == 8
       code.wide(node.integer_value.to_i64!)
     else
-      node.raise "wasm32-gc does not support #{type} (unsupported number)"
+      code.i(node.integer_value.to_i32!)
     end
   end
 
@@ -120,7 +119,7 @@ class Crystal::WasmGC::Lowering
     code.op(type.is_a?(IntegerType) && type.signed? ? 0xac_u8 : 0xad_u8)
   end
 
-  private def convert(node : Call, source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
+  private def convert(source : Type, destination : Type, receiver : UInt32, checked : Bool) : Nil
     if source.is_a?(IntegerType) && destination.is_a?(IntegerType)
       if destination.bytes == 8
         extend_integer(receiver, source)
@@ -150,6 +149,7 @@ class Crystal::WasmGC::Lowering
       opcode += 1_u8 if source.unsigned?
       code.load(receiver).op(opcode)
     elsif source.is_a?(FloatType) && destination.is_a?(FloatType)
+      check_float32_range(receiver) if checked && source.bytes > destination.bytes
       code.load(receiver)
       code.op(destination.bytes == 4 ? 0xb6_u8 : 0xbb_u8) if source != destination
     elsif source == @program.char && destination == @program.int32
@@ -158,8 +158,17 @@ class Crystal::WasmGC::Lowering
       code.load(receiver)
       code.op(0xa7) if source.bytes == 8
     else
-      node.raise "wasm32-gc does not support conversion from #{source} to #{destination}"
+      raise Unsupported.new("conversion from #{source} to #{destination}")
     end
+  end
+
+  # Raises past either end of Float32. Infinity equals its double and NaN
+  # fails both comparisons, so native code converts them without an error.
+  private def check_float32_range(value : UInt32) : Nil
+    code.load(value).double(Float32::MIN.to_f64).op(0x63)
+    code.load(value).double(Float32::MAX.to_f64).op(0x64).op(0x72)
+    code.load(value).load(value).double(2.0).op(0xa2).op(0x62).op(0x71)
+    overflow
   end
 
   # Signed addition overflows when both operands differ in sign from the

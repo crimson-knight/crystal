@@ -3,12 +3,18 @@
 class ::String
   # Returns the number of UTF-8 bytes in this string.
   @[Primitive(:wasm_gc_string_size)]
-  def bytesize : UInt32
+  def bytesize : Int32
+  end
+
+  # :nodoc:
+  # Returns the same number in the type that the managed buffer uses.
+  @[Primitive(:wasm_gc_string_size)]
+  def wasm_bytesize : UInt32
   end
 
   # Reads one unsigned byte, raising for an out-of-bounds index.
   def byte_at(index : UInt32) : UInt8
-    raise IndexError.new("Index out of bounds") if index >= bytesize
+    raise IndexError.new("Index out of bounds") if index >= wasm_bytesize
     wasm_bytes[index]
   end
 
@@ -19,7 +25,7 @@ class ::String
 
   # Returns nil when the byte lies beyond the string.
   def byte_at?(index : UInt32) : UInt8?
-    wasm_bytes[index] if index < bytesize
+    wasm_bytes[index] if index < wasm_bytesize
   end
 
   # :ditto:
@@ -29,9 +35,9 @@ class ::String
 
   # Compares bytes so separately constructed strings can address one key.
   def ==(other : String) : Bool
-    return false if bytesize != other.bytesize
+    return false if wasm_bytesize != other.wasm_bytesize
     index = 0_u32
-    while index < bytesize
+    while index < wasm_bytesize
       return false if wasm_bytes[index] != other.wasm_bytes[index]
       index += 1_u32
     end
@@ -51,7 +57,7 @@ class ::String
 
     # Reserves the entire append before publishing a new size.
     def <<(text : String) : self
-      required = @size + text.bytesize
+      required = @size + text.wasm_bytesize
       capacity = @buffer.size
       if required > capacity
         capacity = 1_u32 if capacity == 0_u32
@@ -60,7 +66,7 @@ class ::String
         end
         @buffer = @buffer.resized(capacity, @size)
       end
-      @buffer.copy_from(text.wasm_bytes, @size, text.bytesize)
+      @buffer.copy_from(text.wasm_bytes, @size, text.wasm_bytesize)
       @size = required
       self
     end

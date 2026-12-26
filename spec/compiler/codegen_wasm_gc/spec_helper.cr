@@ -41,9 +41,43 @@ end
 
 include WasmGCSpecHelpers
 
+# Keeps a failed compiler run distinct from a host failure or missing output.
+class ManagedCompilationError < Exception
+end
+
+# Expects the compiler to reject *source_text* without writing a module.
+# Raises `ManagedCompilationError` with its diagnostics.
+def compile_refusal(source_text : String, *, emit : String? = nil) : Nil
+  with_tempfile("refusal.cr", "refusal.wasm") do |input, output|
+    File.write(input, source_text)
+    diagnostics = IO::Memory.new
+    flags = ["build", "--no-color", "--target", "wasm32-gc", "--prelude", "wasm_gc/prelude", input, "-o", output]
+    flags << "--emit" << emit if emit
+    status = Process.run("bin/crystal", flags, error: diagnostics)
+    status.exit_code.should eq(1)
+    File.exists?(output).should be_false
+    raise ManagedCompilationError.new(diagnostics.to_s)
+  end
+end
+
+# Writes *source_text* where the program of the block can require it by name.
+def with_required_file(name : String, source_text : String, & : -> Nil) : Nil
+  with_tempfile("#{name}.cr") do |path|
+    File.write(path, source_text)
+    yield
+  end
+end
+
+# Expects a source error on *line* that says the target does not support *construct*.
+def expect_refusal(line : UInt8, construct : String, source_text : String) : Nil
+  error = expect_raises(ManagedCompilationError, /refusal\.cr:#{line}:/) { compile_refusal(source_text) }
+  (error.message || "").should contain("wasm32-gc does not support #{construct}")
+end
+
 # Uses the driver and the host ABI so an invalid module or wrong bytes fail here.
-# Compares the guest's termination status and stderr before returning stdout.
-def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false) : String
+# Set *native_difference* to the reason a managed-only program lacks a native oracle.
+def run_managed_source(source_text : String, target : String = "wasm32-gc", *, exit_code : UInt8 = 0_u8, error_text : String = "", release : Bool = false, native_difference : String? = nil) : String
+  raise ArgumentError.new("Give a reason for the native difference") if native_difference.try(&.blank?)
   with_tempfile("wasm-gc-example.cr", "wasm-gc-example.wasm") do |input, path|
     File.write(input, source_text)
     diagnostics = IO::Memory.new
@@ -69,9 +103,27 @@ def run_managed_source(source_text : String, target : String = "wasm32-gc", *, e
       }})
       instance.exports._start()
       JS
-    unless status.exit_code == exit_code && errors.to_s == error_text
-      raise "Node exited #{status.exit_code}: #{errors}"
+    stdout = output.to_s
+    if ENV["CRYSTAL_SPEC_COMPARE_NATIVE"]? == "1" && !native_difference
+      compare_native_source(input, status, stdout)
     end
-    output.to_s
+    unless status.exit_code? == exit_code && errors.to_s == error_text
+      raise "Node exited #{status}: #{errors}"
+    end
+    stdout
+  end
+end
+
+private def compare_native_source(input : String, guest_status : Process::Status, guest_output : String) : Nil
+  with_temp_executable("wasm-gc-native") do |executable|
+    diagnostics = IO::Memory.new
+    compilation = Process.run("bin/crystal", ["build", input, "-o", executable], error: diagnostics)
+    raise "Native compilation failed: #{diagnostics}" unless compilation.success?
+
+    output = IO::Memory.new
+    status = Process.run(executable, [] of String, output: output)
+    unless status.normal_exit? && status.exit_code? == guest_status.exit_code? && output.to_s == guest_output
+      fail "Native (#{status}) stdout #{output.to_s.inspect}\nWasmGC (#{guest_status}) stdout #{guest_output.inspect}"
+    end
   end
 end

@@ -509,6 +509,7 @@ jobs:
             tools_env=\$(scripts/wasm32-tools.sh --env)
             eval \"\$tools_env\"
             export CRYSTAL_SPEC_REQUIRE_WASM_GC=1
+            export CRYSTAL_SPEC_COMPARE_NATIVE=1
             wasm-opt --version
             node --version
             make .build/compiler_spec

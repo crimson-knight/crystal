@@ -19,7 +19,13 @@ class ::Array(T)
   end
 
   # Returns the number of initialized elements.
-  def size : UInt32
+  def size : Int32
+    @size.to_i32!
+  end
+
+  # :nodoc:
+  # Returns the same number in the type that the managed buffer uses.
+  def wasm_size : UInt32
     @size
   end
 
@@ -45,9 +51,9 @@ class ::Array(T)
     self[index.to_u32]
   end
 
-  # Handles the default type of an integer literal without ambiguous casts.
+  # Counts a negative index back from the end.
   def [](index : Int32) : T
-    self[checked_index(index)]
+    self[position_of(index)]
   end
 
   # Returns nil for an index past the last element.
@@ -62,12 +68,14 @@ class ::Array(T)
 
   # :ditto:
   def []?(index : Int32) : T?
-    self[checked_index(index)]?
+    self[position_of(index)]?
   end
 
-  private def checked_index(index : Int32) : UInt32
-    raise IndexError.new("Expected a UInt32 array index") if index < 0
-    index.to_u32
+  # Returns the first unused position for an index before the first element,
+  # so that both readers treat it like any other index out of bounds.
+  private def position_of(index : Int32) : UInt32
+    index += size if index < 0
+    index < 0 ? @size : index.to_u32
   end
 
   # Replaces an existing element while preserving the logical size.
