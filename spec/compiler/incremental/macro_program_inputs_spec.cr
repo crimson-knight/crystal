@@ -300,7 +300,7 @@ describe Crystal::MacroProgramInputs do
         list_of_generator_queries source_filenames_by_program].each do |key|
         damaged = original.sub(%("#{key}":), %("lost_#{key}":))
         damaged.should_not eq(original)
-        expect_raises(JSON::ParseException, "Missing JSON attribute: #{key}") do
+        expect_raises(JSON::SerializableError, "Missing JSON attribute: #{key}") do
           Crystal::MacroProgramInputs.from_json(damaged)
         end
       end
@@ -551,10 +551,10 @@ describe Crystal::Program::RequireWithTimestamp do
     source = Crystal::Program::RequireWithTimestamp.new("a.cr", -1_i64, "digest", UInt32::MAX)
     encoded = source.to_json
     Crystal::Program::RequireWithTimestamp.from_json(encoded).should eq(source)
-    expect_raises(JSON::ParseException, "Can't read UInt32") do
+    expect_raises(JSON::SerializableError, "Couldn't parse (UInt32 | Nil) from 4294967296") do
       Crystal::Program::RequireWithTimestamp.from_json(encoded.sub("4294967295", "4294967296"))
     end
-    expect_raises(JSON::ParseException, "Can't read UInt32") do
+    expect_raises(JSON::SerializableError, "Couldn't parse (UInt32 | Nil) from -1") do
       Crystal::Program::RequireWithTimestamp.from_json(encoded.sub("4294967295", "-1"))
     end
   end
@@ -748,7 +748,7 @@ describe "evidence decoding" do
   it "requires the node inventory and rejects negative and overflowing counts" do
     data = Crystal::MacroProgramInputs.new([] of String).to_json
     %w[lookup_evidence selection_evidence direct_evidence macro_program_runs run_count list_of_execution_digests working_directory].each do |field|
-      expect_raises(JSON::ParseException, "Missing JSON attribute: #{field}") do
+      expect_raises(JSON::SerializableError, "Missing JSON attribute: #{field}") do
         Crystal::MacroProgramInputs.from_json(data.sub(%("#{field}":), %("lost_#{field}":)))
       end
     end
@@ -769,11 +769,11 @@ describe "evidence decoding" do
       end
       maximum.reason_incomplete.should_not be_nil
       {"-1", "4294967296"}.each do |value|
-        expect_raises(JSON::ParseException, "Can't read UInt32") do
+        expect_raises(JSON::SerializableError, "Can't read UInt32") do
           Crystal::MacroProgramInputs.from_json(data.sub(key, "#{prefix}#{value}"))
         end
       end
-      expect_raises(JSON::ParseException, %(Missing JSON attribute: #{field == "run_count" ? field : "count"})) do
+      expect_raises(JSON::SerializableError, %(Missing JSON attribute: #{field == "run_count" ? field : "count"})) do
         Crystal::MacroProgramInputs.from_json(data.sub(key, key.sub("count", "lost")))
       end
     end
@@ -933,7 +933,8 @@ describe "unsigned server reporting" do
         {"-1", "4294967296"}.each do |invalid|
           text = producer.to_json.sub(%("#{field}":#{current}), %("#{field}":#{invalid}))
           text.should_not eq(producer.to_json)
-          expect_raises(JSON::ParseException, "Can't read UInt32") { Crystal::InferReuse::Report.from_json(text) }
+          message = field == "program_runs" ? "Couldn't parse (UInt32 | Nil) from #{invalid}" : "Can't read UInt32"
+          expect_raises(JSON::SerializableError, message) { Crystal::InferReuse::Report.from_json(text) }
         end
       end
     end
