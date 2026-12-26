@@ -100,6 +100,11 @@ module Crystal
     # needed a new one.
     property generic_instance_count = 0
 
+    # Whether a `@[ThreadLocal]` in a method made a class variable thread local.
+    # A build server then types every edit from scratch (see
+    # `InferReuse::Retyper`).
+    property? method_sets_thread_local = false
+
     # All created unions in a program, indexed by an array of opaque
     # ids of each type in the union. The array (the key) is sorted
     # by this opaque id.

@@ -663,12 +663,12 @@ class Crystal::Call
 
             if typed_once
               begin
-                typed_def.body.accept visitor
+                visitor.visit_body(typed_def.body)
               rescue ex : CodeError
                 raise_type_once_failure(typed_def, match, called_match, ex)
               end
             else
-              typed_def.body.accept visitor
+              visitor.visit_body(typed_def.body)
             end
 
             if yields_to_block

@@ -1,5 +1,81 @@
 require "../../spec_helper"
 
+private THREAD_LOCAL_WITHOUT_WRITE = "@[ThreadLocal] must precede a statement that writes a class variable, outside of any block or proc in it: put it directly on the class variable write"
+
+# A class whose method `mark` has the given body, then *last_statement*, and a
+# call to it.
+private def thread_local_example(body : String, extra_method : String = "", last_statement : String = "@@later = 3") : String
+  <<-CRYSTAL
+    class Example
+      @@ready = true
+      @@flag : Int32? = nil
+      @@other : Int32? = 0
+      @@later = 0
+
+      macro nothing
+      end
+
+      macro setflag
+        @@flag = 1
+      end
+
+      macro setflag_or
+        @@flag ||= 1
+      end
+
+      macro setflag_and
+        @@flag &&= 1
+      end
+
+      def self.run(&)
+        yield
+      end
+
+      def self.capture(&block : -> Int32)
+        block
+      end
+
+      def self.sink(value)
+        value
+      end
+
+      def self.writeflag
+        @@flag = 1
+      end
+
+      #{extra_method}
+
+      def self.mark
+        #{body}
+        #{last_statement}
+      end
+    end
+    Example.mark
+    CRYSTAL
+end
+
+private def expect_only_flag_thread_local(body : String, extra_method : String = "") : Nil
+  vars = semantic(thread_local_example(body, extra_method)).program.types["Example"].class_vars
+  vars.select { |_, var| var.thread_local? }.keys.should eq(["@@flag"])
+end
+
+# Expects the error at the first `@[ThreadLocal]` of *code*, whatever calls
+# lead to it.
+private def expect_error_at_thread_local(code : String, message : String) : Nil
+  error = expect_raises(Crystal::TypeException) { semantic code }
+  while (inner = error.inner).is_a?(Crystal::TypeException)
+    error = inner
+  end
+  error.message.should eq(message)
+
+  before = code[0, code.index!("@[ThreadLocal]")]
+  {error.line_number, error.column_number}.should eq({before.count('\n') + 1, before.size - (before.rindex('\n') || -1)})
+end
+
+private def expect_thread_local_error(body : String, message : String, last_statement : String = "@@later = 3") : Nil
+  expect_error_at_thread_local(thread_local_example(body, last_statement: last_statement), message)
+end
+
 describe "Semantic: annotation" do
   it "declares annotation" do
     result = semantic(<<-CRYSTAL)
@@ -1551,28 +1627,10 @@ describe Crystal::MainVisitor do
       end
     end
 
-    it "leaves a class variable passed to a call shared between threads" do
-      result = semantic <<-CRYSTAL
-        class Example
-          @@count = 1
-
-          def self.sink(value : Int32) : Int32
-            value
-          end
-
-          def self.read
-            @[ThreadLocal]
-            sink(@@count)
-          end
-        end
-        Example.read
-        CRYSTAL
-      result.program.types["Example"].as(Crystal::ClassVarContainer).class_vars["@@count"].thread_local?.should be_false
-    end
-
     context "ThreadLocal on a statement in a method (#534)" do
       ["@@flag = 1", "@@flag ||= 1", "@@flag &&= 1", "setflag", "setflag_or", "setflag_and"].each do |write|
         [
+          write,
           "if true; #{write}; end",
           "if @@ready; #{write}; end",
           "(#{write}) if @@ready",
@@ -1582,68 +1640,38 @@ describe Crystal::MainVisitor do
           "(#{write}) unless @@ready",
           "case; when @@ready; #{write}; end",
           "while @@ready; #{write}; break; end",
-          "if @@ready; #{write}; @@other = 2; end",
+          "if @@ready; #{write}; else; #{write}; end",
+          "if @@ready; @[ThreadLocal]; #{write}; end",
         ].each do |statement|
-          it "selects only the first class variable written by `#{statement}`" do
-            result = semantic <<-CRYSTAL
-              class Example
-                @@ready = true
-                @@flag : Int32? = nil
-                @@other = 0
-                @@later = 0
-
-                macro setflag
-                  @@flag = 1
-                end
-
-                macro setflag_or
-                  @@flag ||= 1
-                end
-
-                macro setflag_and
-                  @@flag &&= 1
-                end
-
-                def self.mark
-                  @[ThreadLocal]
-                  #{statement}
-                  @@later = 3
-                end
-              end
-              Example.mark
-              CRYSTAL
-            vars = result.program.types["Example"].class_vars
-            vars["@@ready"].thread_local?.should be_false
-            vars["@@flag"].thread_local?.should be_true
-            vars["@@other"].thread_local?.should be_false
-            vars["@@later"].thread_local?.should be_false
+          it "selects the class variable written by `#{statement}`" do
+            expect_only_flag_thread_local("@[ThreadLocal]; #{statement}")
           end
         end
       end
 
       [
-        "value, @@flag, @@other = 1, 2, 3",
-        "if true; @@flag = uninitialized Int32; @@other = 2; end",
-        "if true; @[ThreadLocal]; @@flag = 1; @@other = 2; end",
-        "if true; @[ThreadLocal]; @@other; @@flag = 1; end",
-      ].each do |statement|
-        it "consumes ThreadLocal once in `#{statement}`" do
-          result = semantic <<-CRYSTAL
-            class Example
-              @@flag = 0
-              @@other = 0
-
-              def self.mark
-                @[ThreadLocal]
-                #{statement}
-              end
-            end
-            Example.mark
-            CRYSTAL
-          vars = result.program.types["Example"].class_vars
-          vars["@@flag"].thread_local?.should be_true
-          vars["@@other"].thread_local?.should be_false
+        "{% if false %} @@other = 1 {% end %}",
+        "{% if flag?(:missing_flag) %} puts 1 {% end %}",
+        "{% for name in [] of Nil %} @@other = 1 {% end %}",
+        "{% value = 1 %}",
+        "{% if false %} @[ThreadLocal] {% end %}",
+        "{% if true %} @[ThreadLocal] {% end %}",
+        "{% begin %} {% value = 1 %} {% end %}",
+        "{% verbatim do %} {% end %}",
+        "nothing",
+        "nothing; {% value = 1 %}; nothing",
+        "(nothing)",
+        "()",
+      ].each do |nothing|
+        ["@@flag = 1", "@@flag = 1 if @@ready", "setflag_or"].each do |statement|
+          it "keeps ThreadLocal past `#{nothing}` for `#{statement}`" do
+            expect_only_flag_thread_local("@[ThreadLocal]; #{nothing}; #{statement}")
+          end
         end
+      end
+
+      it "takes a ThreadLocal that a macro expands to" do
+        expect_only_flag_thread_local("{% begin %} @[ThreadLocal] {% end %}; @@flag = 1")
       end
 
       it "checks every annotation on a guarded write" do
@@ -1663,31 +1691,170 @@ describe Crystal::MainVisitor do
       end
 
       [
+        # Only reads.
+        "@@flag",
         "if @@ready; @@flag; end",
+        "sink(@@flag)",
+        "value = @@flag",
+        "value = 1",
+        "nil",
+        "{% if true %} @@flag {% end %}",
+        # Writes that only another scope makes.
         "run { @@flag = 1 }",
+        "run { setflag }",
+        "capture { @@flag = 1 }",
         "->{ @@flag = 1 }",
+        "value = run { @@flag = 1 } if @@ready",
+        "writeflag",
       ].each do |statement|
-        it "leaves reads, separate scopes and later writes shared after `#{statement}`" do
-          result = semantic <<-CRYSTAL
-            class Example
-              @@ready = true
-              @@flag = 0
+        it "refuses ThreadLocal before `#{statement}`, which writes no class variable" do
+          expect_thread_local_error("@[ThreadLocal]; #{statement}; @@flag = 2", THREAD_LOCAL_WITHOUT_WRITE)
+        end
+      end
 
-              def self.run(&)
-                yield
-              end
+      [
+        "@[ThreadLocal]",
+        "@@flag = 1; @[ThreadLocal]",
+        "@[ThreadLocal]; {% if false %} @@flag = 1 {% end %}",
+        "@[ThreadLocal]; nothing",
+        "run { @[ThreadLocal] }; @@flag = 1",
+        "->{ @[ThreadLocal] }; @@flag = 1",
+        "if @@ready; @[ThreadLocal]; end; @@flag = 1",
+        "if @@ready; @[ThreadLocal]; else; @@flag = 1; end",
+        "if @@ready; @[ThreadLocal]; else; value = 1; @@flag = 1; end",
+        "if @@ready; @[ThreadLocal]; else; @@flag = 1; value = 1; end",
+        "begin; @[ThreadLocal]; rescue; @@flag = 1; end",
+        "while @@ready; @[ThreadLocal]; end; @@flag = 1",
+      ].each do |body|
+        it "refuses ThreadLocal with no statement after it in `#{body}`" do
+          expect_thread_local_error(body, THREAD_LOCAL_WITHOUT_WRITE, last_statement: "")
+        end
+      end
 
-              def self.mark
-                @[ThreadLocal]
-                #{statement}
-                @@flag = 2 if @@ready
+      {
+        "value, @@flag, @@other = 1, 2, 3"                                      => {"@@flag", "@@other"},
+        "if @@ready; @@flag = 1; else; @@other = 2; end"                        => {"@@flag", "@@other"},
+        "if @@ready; @@flag = 1; @@other = 2; end"                              => {"@@flag", "@@other"},
+        "if @@ready; setflag; @@other ||= 2; end"                               => {"@@flag", "@@other"},
+        "if @@ready; @@flag = uninitialized Int32?; @@other = 2; end"           => {"@@flag", "@@other"},
+        "@@flag = @@other = 1"                                                  => {"@@other", "@@flag"},
+        "if @@ready; @[ThreadLocal]; @@flag = 1; @@other = 2; end"              => {"@@flag", "@@other"},
+        "{% begin %} @@flag = 1; {% if true %} @@other = 2 {% end %} {% end %}" => {"@@flag", "@@other"},
+      }.each do |statement, (first, second)|
+        it "refuses one ThreadLocal for the two class variables of `#{statement}`" do
+          expect_thread_local_error("@[ThreadLocal]; #{statement}",
+            "@[ThreadLocal] applies to one class variable, but the next statement writes #{first} and #{second}: put one annotation directly on each class variable write")
+        end
+      end
+
+      it "takes one ThreadLocal for each of two class variables" do
+        vars = semantic(thread_local_example("if @@ready; @[ThreadLocal]; @@flag = 1; @[ThreadLocal]; @@other = 2; end")).program.types["Example"].class_vars
+        vars.select { |_, var| var.thread_local? }.keys.should eq(["@@flag", "@@other"])
+      end
+
+      context "in a method that is typed several times" do
+        it "marks the class variable of a generic type" do
+          ["Box(Int32).mark(1); Box(String).mark(2)", "Box(String).flag; Box(Int32).mark(1)"].each do |calls|
+            result = semantic <<-CRYSTAL
+              class Box(T)
+                @@flag = 0
+                @@other = 0
+
+                def self.mark(value)
+                  @[ThreadLocal]
+                  @@flag = value if @@other
+                end
+
+                def self.flag
+                  @@flag
+                end
               end
+              #{calls}
+              CRYSTAL
+            vars = result.program.types["Box"].as(Crystal::ClassVarContainer).class_vars
+            vars["@@flag"].thread_local?.should be_true
+            vars["@@other"].thread_local?.should be_false
+          end
+        end
+
+        it "gives the same error in every instance of a generic type" do
+          ["Box(Int32).mark", "Box(String).mark", "Box(String).new.mark; Box(Int32).new.mark"].each do |calls|
+            expect_error_at_thread_local(<<-CRYSTAL, THREAD_LOCAL_WITHOUT_WRITE)
+              class Box(T)
+                @@flag = 0
+
+                def self.mark
+                  @[ThreadLocal]
+                  @@flag
+                end
+
+                def mark
+                  Box(T).mark
+                end
+              end
+              #{calls}
+              CRYSTAL
+          end
+        end
+
+        it "marks the class variable once for a method that yields to several blocks" do
+          expect_only_flag_thread_local("run { 1 }; run { 2 }; run { nil }",
+            "def self.run(&); @[ThreadLocal]; {% if false %} 1 {% end %}; @@flag = yield; end")
+        end
+
+        it "marks a class variable for the types that inherit it, in any order of calls" do
+          calls = ["Parent.mark", "Child.flag", "Grandchild.flag"]
+          calls.each_permutation(reuse: false) do |ordered_calls|
+            result = semantic <<-CRYSTAL
+              class Parent
+                @@flag = 0
+                @@other = 0
+
+                def self.mark
+                  @[ThreadLocal]
+                  @@flag = 1 if @@other
+                end
+
+                def self.flag
+                  @@other
+                  @@flag
+                end
+              end
+              class Child < Parent; end
+              class Grandchild < Child; end
+              #{ordered_calls.join("; ")}
+              CRYSTAL
+            %w(Parent Child Grandchild).each do |name|
+              vars = result.program.types[name].as(Crystal::ClassVarContainer).class_vars
+              vars["@@flag"].thread_local?.should be_true
+              vars["@@other"].thread_local?.should be_false
             end
-            Example.mark
-            CRYSTAL
-          vars = result.program.types["Example"].class_vars
-          vars["@@ready"].thread_local?.should be_false
-          vars["@@flag"].thread_local?.should be_false
+          end
+        end
+
+        it "marks a class variable that a virtual type writes for every type it can be" do
+          ["parent.mark; Child.new.flag", "Child.new.flag; parent.mark"].each do |calls|
+            result = semantic <<-CRYSTAL
+              class Parent
+                @@flag = 0
+
+                def mark
+                  @[ThreadLocal]
+                  @@flag = 1
+                end
+
+                def flag
+                  @@flag
+                end
+              end
+              class Child < Parent; end
+              parent = Child.new || Parent.new
+              #{calls}
+              CRYSTAL
+            %w(Parent Child).each do |name|
+              result.program.types[name].as(Crystal::ClassVarContainer).class_vars["@@flag"].thread_local?.should be_true
+            end
+          end
         end
       end
     end

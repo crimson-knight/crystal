@@ -133,6 +133,71 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "types the whole program again when a method makes a class variable thread local" do
+    with_project("infer-reuse-thread-local") do |project|
+      marked = <<-CRYSTAL
+        class Example
+          @@flag = 0
+
+          macro mark_flag(value)
+            @[ThreadLocal]
+            @@flag = {{value}}
+          end
+
+          macro share_flag(value)
+            @@flag = {{value}}
+          end
+
+          macro misplace_flag(value)
+            @[ThreadLocal]
+            sink(@@flag)
+          end
+
+          def self.sink(value : Int32) : Int32
+            value
+          end
+
+          def self.mark(value : Int32) : Int32
+            mark_flag(value)
+          end
+
+          def self.flag : Int32
+            @@flag
+          end
+        end
+
+        Example.mark(123)
+        Thread.new { Example.mark(456) }.join
+        puts Example.flag
+
+        CRYSTAL
+      shared = marked.sub("    mark_flag(value)", "    share_flag(value)")
+      misplaced = marked.sub("    mark_flag(value)", "    misplace_flag(value)")
+
+      project.write("main.cr", shared)
+      expect_build(project, "456\n", reused: false)
+      project.write("main.cr", marked)
+      report = expect_build(project, "123\n", reused: false)
+      report["reason"].as_s.should contain("a method makes a class variable thread local")
+
+      project.write("main.cr", misplaced)
+      list_of_errors = Array.new(2) do
+        result, _, _ = project.build
+        result.should be_failure
+        result.error
+      end
+      list_of_errors.first.should contain("@[ThreadLocal] must precede a statement that writes a class variable")
+      list_of_errors.last.should eq(list_of_errors.first)
+
+      # The server still keeps the program of this same text.
+      project.write("main.cr", marked)
+      expect_build(project, "123\n", reused: true)
+      project.write("main.cr", shared)
+      report = expect_build(project, "456\n", reused: false)
+      report["reason"].as_s.should contain("a method makes a class variable thread local")
+    end
+  end
+
   it "types the whole program again when an instance variable's type changes" do
     with_project("infer-reuse-ivar") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
