@@ -1000,7 +1000,9 @@ jobs:
 
       - name: Compiler specs (${{ matrix.part }})
         if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
-        timeout-minutes: 50
+        # On #589, 383 examples took 44m55s (46m12s for the step). #529 hit
+        # 50 minutes in the last file. Its 8m30s setup plus 80 fits the 100-minute job.
+        timeout-minutes: ${{ matrix.part == 'incremental' && 80 || 50 }}
         env:
           PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
