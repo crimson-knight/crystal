@@ -3,10 +3,21 @@ require "./semantic_visitor"
 # Interprets math expressions like 1 + 2 for enum values and
 # constant values that are being used for the N of a StaticArray.
 struct Crystal::MathInterpreter
+  # A missing key is new, nil marks a constant being evaluated, and an
+  # integer is its completed value. Literals alone need no table.
+  @values_by_constant : Hash(Const, Int::Primitive?)?
+
   def initialize(@path_lookup : Type, @visitor : SemanticVisitor? = nil, @target_type : IntegerType? = nil)
   end
 
-  def interpret(node : NumberLiteral)
+  def interpret(node : ASTNode) : Int::Primitive
+    evaluate(node)
+  ensure
+    # A later expression may see different constant values, even after an error.
+    @values_by_constant = nil
+  end
+
+  private def evaluate(node : NumberLiteral) : Int::Primitive
     case node.kind
     when .signed_int?, .unsigned_int?
       target_kind = @target_type.try(&.kind) || node.kind
@@ -29,7 +40,7 @@ struct Crystal::MathInterpreter
     end
   end
 
-  def interpret(node : Call)
+  private def evaluate(node : Call) : Int::Primitive
     obj = node.obj
     if obj
       if obj.is_a?(Path)
@@ -39,7 +50,7 @@ struct Crystal::MathInterpreter
 
       case node.args.size
       when 0
-        left = interpret(obj)
+        left = evaluate(obj)
 
         case node.name
         when "+" then +left
@@ -58,8 +69,8 @@ struct Crystal::MathInterpreter
           interpret_call_macro(node)
         end
       when 1
-        left = interpret(obj)
-        right = interpret(node.args.first)
+        left = evaluate(obj)
+        right = evaluate(node.args.first)
 
         case node.name
         when "+"  then left + right
@@ -90,12 +101,12 @@ struct Crystal::MathInterpreter
     node.raise ex.message
   end
 
-  def interpret_call_macro(node : Call)
+  private def interpret_call_macro(node : Call) : Int::Primitive
     interpret_call_macro?(node) ||
       node.raise("invalid constant value")
   end
 
-  def interpret_call_macro?(node : Call)
+  private def interpret_call_macro?(node : Call) : Int::Primitive?
     visitor = @visitor
     return unless visitor
 
@@ -106,31 +117,37 @@ struct Crystal::MathInterpreter
     end
 
     if visitor.expand_macro(node, raise_on_missing_const: false, first_pass: true)
-      return interpret(node.expanded.not_nil!)
+      return evaluate(node.expanded.not_nil!)
     end
 
     nil
   end
 
-  def interpret(node : Path)
+  private def evaluate(node : Path) : Int::Primitive
     type = @path_lookup.lookup_type_var(node)
     case type
     when Const
-      interpret(type.value)
+      # Resolve the path first. Different namespaces can use the same name,
+      # and multiple paths can share one constant in a chain like S1 + S1.
+      values = @values_by_constant ||= Hash(Const, Int::Primitive?).new.compare_by_identity
+      values.fetch(type) do
+        values[type] = nil
+        values[type] = evaluate(type.value)
+      end || node.raise "can't infer type of constant #{type} (maybe the constant refers to itself?)"
     else
       node.raise "invalid constant value"
     end
   end
 
-  def interpret(node : Expressions)
+  private def evaluate(node : Expressions) : Int::Primitive
     if node.expressions.size == 1
-      interpret(node.expressions.first)
+      evaluate(node.expressions.first)
     else
       node.raise "invalid constant value"
     end
   end
 
-  def interpret(node : ASTNode)
+  private def evaluate(node : ASTNode) : NoReturn
     node.raise "invalid constant value"
   end
 end
