@@ -361,6 +361,43 @@ for platform in linux-x86_64 linux-aarch64 macos-arm64; do
     write_report "${slice}/examples-run.xml" "${list_of_suite_examples[index]}" "${list_of_suite_examples[index+2]}"
   done
 done
+# Only an explicit portable PR may omit Linux ARM. Legacy callers require both.
+portable="$fixture_directory/portable"
+both='["x86_64","aarch64"]'
+one='["x86_64"]'
+write_platform_slices "$portable" linux-x86_64 0 1 2 3
+cp -R "$release/spec-coverage-linux-x86_64-release-0of2" "$portable/"
+cp -R "$release/spec-coverage-linux-x86_64-release-1of2" "$portable/"
+for suite in compiler release; do
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "portable $suite" 0 \
+    "$suite specs, linux-x86_64: every example ran exactly once" "$portable" skip passed "$suite"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$both" expect_platforms "ARM required on Linux-only $suite" 1 \
+    "linux-aarch64: no slice left its example lists" "$portable" skip passed "$suite"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$both" expect_platforms "ARM required with macOS $suite" 1 \
+    "linux-aarch64: no slice left its example lists" "$portable" run passed "$suite"
+done
+for event in push workflow_dispatch ""; do
+  GITHUB_EVENT_NAME="$event" LINUX_ARCHES="$one" expect_platforms "reduced matrix outside PR ($event)" 1 \
+    "invalid Linux architecture selection" "$portable" skip passed
+done
+for selection in "" '[]' '["aarch64"]' '["x86_64","other"]'; do
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$selection" expect_platforms "invalid matrix ($selection)" 1 \
+    "invalid Linux architecture selection" "$portable" skip passed
+done
+GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "reduced native matrix" 1 \
+  "invalid Linux architecture selection" "$portable" run passed
+expect_platforms "legacy callers require ARM" 1 "linux-aarch64: no slice left its example lists" "$portable" skip passed
+for part in compiler-3of4 release-1of2; do
+  dir="spec-coverage-linux-x86_64-$part"
+  mv "$portable/$dir" "$fixture_directory/$dir"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "last x86_64 $part missing" 1 \
+    "$dir/all-examples.xml is missing" "$portable" skip passed "${part%-*}"
+  mv "$fixture_directory/$dir" "$portable/$dir"
+done
+write_platform_slices "$portable" linux-aarch64 0
+GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "unexpected partial ARM" 1 \
+  "linux-aarch64-compiler-1of4/all-examples.xml is missing" "$portable" skip passed
+
 expect_platforms "release, decision run, every platform complete" 0 "release specs, macos-arm64: every example ran exactly once" \
   "$release" run passed release
 expect_platforms "release, decision skip, macOS lists present are still checked" 0 "release specs, macos-arm64: every example ran exactly once" \
