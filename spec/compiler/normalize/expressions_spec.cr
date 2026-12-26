@@ -126,6 +126,21 @@ describe Crystal::Expressions do
       list.keyword.paren?.should be_true
       list.holds_the_sources_given_to_the_compiler?.should be_false
     end
+
+    context "at the boundary of a parenthesized macro expansion" do
+      it "keeps the annotation with a write inside the parentheses" do
+        source = "class C; @@x = 0; macro mark; (1; @[ThreadLocal]; @@x = 1); end; def self.f; mark; end; end; C.f"
+        semantic(source).program.types["C"].class_vars["@@x"].thread_local?.should be_true
+      end
+    end
+
+    context "just past the boundary of the same expansion" do
+      it "rejects the annotation before a write outside the parentheses" do
+        expect_raises(Crystal::TypeException, "put it directly on the class variable write") do
+          semantic "class C; @@x = 0; macro mark; (1; @[ThreadLocal]); end; def self.f; mark; @@x = 1; end; end; C.f"
+        end
+      end
+    end
   end
 
   describe "#clone_without_location" do
