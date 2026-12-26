@@ -1,7 +1,89 @@
 require "spec"
 require "spec/helpers/iterate"
 
+private module StaticArrayLiteralSpec
+  ROW  = StaticArray[4, 5]
+  GRID = StaticArray[ROW, StaticArray[6, 7]]
+
+  def self.grid(row : Int32[2]) : Int32[2][2]
+    StaticArray[row, StaticArray[6, 7]]
+  end
+
+  def self.record(trace : Array(UInt8), value : UInt8) : UInt8
+    trace << value
+    raise "stop here" if value == 0_u8
+    value
+  end
+end
+
+# A block has a different macro expansion pass. Exercise the file scope too.
+literal_row = StaticArray[4, 5]
+literal_grid = StaticArray[literal_row, StaticArray[6, 7]]
+
 describe "StaticArray" do
+  describe ".[]" do
+    it "infers the same nested type and values at the top level, in a constant, a method and a block" do
+      row = StaticArray[4, 5]
+      inline = StaticArray[row, StaticArray[6, 7]]
+      {literal_grid, StaticArrayLiteralSpec::GRID, StaticArrayLiteralSpec.grid(row), inline}.each do |grid|
+        grid.should be_a(Int32[2][2])
+        grid[0][0].should eq(4)
+        grid[1][1].should eq(7)
+        expect_raises(IndexError) { grid[2] }
+        expect_raises(IndexError) { grid[1][2] }
+        grid[1][1].should eq(7)
+      end
+    end
+
+    it "evaluates each nested element exactly once in source order" do
+      cases = 0_u8
+      {% for size in 1..4 %}
+        [1_u8, 2_u8, 3_u8, 4_u8].each_permutation({{size}}) do |order|
+          trace = [] of UInt8
+          rows = StaticArray[
+            {% for position in 0...size %}
+              StaticArray[StaticArrayLiteralSpec.record(trace, order[{{position}}])],
+            {% end %}
+          ]
+          trace.should eq(order)
+          rows.map { |row| row[0] }.to_a.should eq(order)
+          cases += 1_u8
+        end
+      {% end %}
+      cases.should eq(64)
+    end
+
+    it "stops on the first raising element before publishing the new value" do
+      trace = [] of UInt8
+      grid = StaticArray[StaticArray[8_u8, 9_u8], StaticArray[6_u8, 7_u8]]
+      expect_raises(Exception, "stop here") do
+        grid = StaticArray[
+          StaticArray[StaticArrayLiteralSpec.record(trace, 1_u8), StaticArrayLiteralSpec.record(trace, 2_u8)],
+          StaticArray[StaticArrayLiteralSpec.record(trace, 0_u8), StaticArrayLiteralSpec.record(trace, 3_u8)],
+        ]
+      end
+      trace.should eq([1_u8, 2_u8, 0_u8])
+      grid[0].should eq(StaticArray[8_u8, 9_u8])
+      grid[1].should eq(StaticArray[6_u8, 7_u8])
+    end
+
+    it "keeps earlier value copies and the inferred element union" do
+      row = StaticArray[4, 'a']
+      grid = StaticArray[row, StaticArray[6, 'b']]
+      grid.should be_a(StaticArray(StaticArray(Char | Int32, 2), 2))
+      row[0] = 9
+      grid[0].should eq(StaticArray[4, 'a'])
+      changed = grid[1]
+      changed[1] = 'c'
+      grid[1][1].should eq('b')
+      grid[1] = changed
+      expect_raises(IndexError) { grid[2] = row }
+      expect_raises(IndexError) { changed[2] = 10 }
+      grid[0].should eq(StaticArray[4, 'a'])
+      grid[1].should eq(StaticArray[6, 'c'])
+    end
+  end
+
   it "creates with new" do
     a = StaticArray(Int32, 3).new 0
     a.size.should eq(3)
