@@ -1621,22 +1621,45 @@ describe Crystal::MainVisitor do
         end
       end
 
-      it "selects only the first class variable after a local in multiple assignment" do
-        result = semantic <<-CRYSTAL
+      [
+        "value, @@flag, @@other = 1, 2, 3",
+        "if true; @@flag = uninitialized Int32; @@other = 2; end",
+        "if true; @[ThreadLocal]; @@flag = 1; @@other = 2; end",
+        "if true; @[ThreadLocal]; @@other; @@flag = 1; end",
+      ].each do |statement|
+        it "consumes ThreadLocal once in `#{statement}`" do
+          result = semantic <<-CRYSTAL
+            class Example
+              @@flag = 0
+              @@other = 0
+
+              def self.mark
+                @[ThreadLocal]
+                #{statement}
+              end
+            end
+            Example.mark
+            CRYSTAL
+          vars = result.program.types["Example"].class_vars
+          vars["@@flag"].thread_local?.should be_true
+          vars["@@other"].thread_local?.should be_false
+        end
+      end
+
+      it "checks every annotation on a guarded write" do
+        assert_error <<-CRYSTAL, "class variables can only be annotated with ThreadLocal"
+          annotation Tag; end
           class Example
             @@flag = 0
-            @@other = 0
 
             def self.mark
               @[ThreadLocal]
-              value, @@flag, @@other = 1, 2, 3
+              @[Tag]
+              @@flag = 1 if true
             end
           end
           Example.mark
           CRYSTAL
-        vars = result.program.types["Example"].class_vars
-        vars["@@flag"].thread_local?.should be_true
-        vars["@@other"].thread_local?.should be_false
       end
 
       [

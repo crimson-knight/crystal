@@ -599,9 +599,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     annotations.try(&.first?).try &.doc
   end
 
-  def check_class_var_annotations(lookup_scope : Type = current_type) : Bool
+  def check_class_var_annotations(lookup_scope : Type = current_type, annotations : Array(Annotation)? = @annotations) : Bool
     thread_local = false
-    process_annotations(@annotations, lookup_scope) do |annotation_type, ann|
+    process_annotations(annotations, lookup_scope) do |annotation_type, ann|
       if annotation_type == @program.thread_local_annotation
         thread_local = true
       else

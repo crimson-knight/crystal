@@ -694,7 +694,7 @@ module Crystal
           node.raise "can only declare instance variables of a non-generic class, not a #{type.type_desc} (#{type})"
         end
       when ClassVar
-        thread_local = check_class_var_annotations(annotation_scope)
+        thread_local = check_class_var_annotations(annotation_scope) | consume_statement_thread_local
 
         class_var = visit_class_var var
         class_var.thread_local = true if thread_local
@@ -853,10 +853,10 @@ module Crystal
       exp_count = node.expressions.size
       node.expressions.each_with_index do |exp, i|
         if i == exp_count - 1
-          exp.accept self
+          visit_statement(exp)
           node.bind_to exp
         else
-          ignoring_type_filters { exp.accept self }
+          ignoring_type_filters { visit_statement(exp) }
         end
       end
 
@@ -865,6 +865,32 @@ module Crystal
       end
 
       false
+    end
+
+    # A guard can finish before the assignment, clearing @annotations. Keep
+    # ThreadLocal with its statement until the first write, including writes
+    # that only become visible during expansion. Blocks have their own visitor.
+    @thread_local_annotations : Array(Annotation)?
+
+    private def visit_statement(statement : ASTNode) : Nil
+      if @typed_def && (annotations = @annotations) &&
+         !statement.is_a?(Annotation) && !statement.is_a?(Nop) &&
+         annotations.any? { |ann| lookup_annotation(ann, annotation_scope) == @program.thread_local_annotation }
+        outer = @thread_local_annotations
+        @thread_local_annotations = read_annotations
+        statement.accept self
+        # A nested write consumes the enclosing selection too.
+        @thread_local_annotations = outer if @thread_local_annotations
+      else
+        statement.accept self
+      end
+    end
+
+    private def consume_statement_thread_local : Bool
+      return false unless annotations = @thread_local_annotations
+
+      @thread_local_annotations = nil
+      check_class_var_annotations(annotation_scope, annotations)
     end
 
     def visit(node : Assign)
@@ -1050,6 +1076,7 @@ module Crystal
 
     def type_assign(target : ClassVar, value, node)
       thread_local = annotated?(target) && check_class_var_annotations(annotation_scope)
+      thread_local |= consume_statement_thread_local
 
       # Outside a def is already handled by ClassVarsInitializerVisitor
       # (@exp_nest is 1 if we are at the top level because it was incremented
