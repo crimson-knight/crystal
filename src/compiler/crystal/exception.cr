@@ -252,6 +252,7 @@ module Crystal
     end
 
     def append_expanded_macro(io, source)
+      source = source.scrub unless source.valid_encoding?
       line_number = @line_number
       if @error_trace || !line_number
         source, _ = minimize_indentation(source.lines)

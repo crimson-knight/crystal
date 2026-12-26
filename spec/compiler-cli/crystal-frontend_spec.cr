@@ -968,6 +968,65 @@ private def program_with_missing_method(expansion : String) : String
     CRYSTAL
 end
 
+private def macro_text_result(source : String) : Process::Result
+  with_tempfile("generated.cr") do |entry|
+    File.write(entry, source)
+    capture_result_within([native_frontend, "--no-color", "--prelude=empty", entry])
+  end
+end
+
+private def expect_malformed_macro_text(result : Process::Result, location : String) : Nil
+  result.status.exit_code.should eq(1)
+  result.output.should eq("")
+  result.error.valid_encoding?.should be_true
+  result.error.should contain("generated.cr:#{location}")
+  result.error.should contain("Which expanded to:\n\n > 1 | \uFFFD\n")
+  result.error.should contain("Error: malformed UTF-8 source")
+end
+
+describe "Crystal::ErrorFormat" do
+  describe "#append_expanded_macro" do
+    it "shows malformed inline macro output at the source location in text" do
+      result = macro_text_result(%q[{{ "\xff".id }}])
+      result.status.success?.should be_false
+      expect_malformed_macro_text(result, "1:1")
+    end
+
+    context "at the boundary between valid and malformed output from a called macro" do
+      it "preserves valid text and locates invalid bytes at the invocation" do
+        valid = macro_text_result(<<-'CRYSTAL')
+          macro g
+            {{ "missing_call".id }}
+          end
+          g
+          CRYSTAL
+        valid.status.exit_code.should eq(1)
+        valid.error.should contain(" > 1 | missing_call\n")
+        valid.error.should contain("undefined local variable or method 'missing_call'")
+
+        result = macro_text_result(<<-'CRYSTAL')
+          macro g
+            {{ "\xff".id }}
+          end
+          g
+          CRYSTAL
+        result.status.success?.should be_false
+        result.error.should contain("expanding macro 'g'")
+        expect_malformed_macro_text(result, "4:1")
+      end
+    end
+
+    context "just past the boundary of valid method_missing output" do
+      it "shows the malformed expansion at the macro definition in text" do
+        result = macro_text_result(program_with_missing_method(%q[{{ "\xff".id }}]))
+        result.status.success?.should be_false
+        result.error.should contain("expanding macro 'method_missing'")
+        expect_malformed_macro_text(result, "2:3")
+      end
+    end
+  end
+end
+
 describe "Crystal::Type" do
   describe "#define_method_from_method_missing" do
     it "checks both an expression and a definition generated for the missing call" do
