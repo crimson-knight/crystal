@@ -173,13 +173,15 @@ module Crystal::InferReuse
         end
         append(text)
 
-        if node.is_a?(ClassDef) || node.is_a?(ModuleDef)
-          node.superclass.try &.accept self if node.is_a?(ClassDef)
+        case node
+        when ClassDef
+          node.superclass.try &.accept self
           digest_type_body(node.body)
           return false
-        end
-
-        if node.is_a?(Call)
+        when ModuleDef
+          digest_type_body(node.body)
+          return false
+        when Call
           node.each_target_def do |target_def|
             @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
             @list_of_target_defs << target_def
