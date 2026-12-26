@@ -129,6 +129,8 @@ describe Crystal::CodeGenVisitor do
 
       it "preserves separate states for generic owners and a default without captures" do
         run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
           class Counter(T)
             @next_number : Proc(UInt8) = begin
               current = 0_u8
