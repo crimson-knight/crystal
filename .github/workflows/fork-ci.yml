@@ -55,7 +55,7 @@ name: Fork CI
 # macos-compiler) also runs on a pull request only when it changes a
 # macOS-specific path: the macos-decision job decides with
 # scripts/choose_macos_jobs.sh from NATIVE_BINDING_PATHS below and from the
-# changed files' C declarations and changed platform branches. A pull
+# changed files' C library declarations and operating system branches. A pull
 # request that changes none shows its macOS jobs as skipped, and a skipped job
 # passes. spec-slice-coverage requires the macOS slices exactly when the
 # decision is run, Linux passed, and no macOS job of the pull request was
@@ -168,11 +168,10 @@ env:
   # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
   # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
-  # The Mac selector checks changed lines on both sides of platform
-  # branches, and compares this workflow's resolved Mac and shared inputs.
-  # A PR made entirely of known prose keeps the upstream guard, both
-  # selection jobs and the documentation build. WASM.md is executable proof.
-  # Every default-branch push and release tag runs the full matrix.
+  # A PR entirely within the audited prose list runs the upstream guard,
+  # both selection jobs and the documentation build. A file with its own
+  # proof, such as WASM.md, keeps the regular checks. Pushes, releases
+  # and manual runs use the full matrix.
   # `*` matches within one path segment, `/**` everything under a directory.
   #   - C and OS bindings: LibC for every target, the system layer shared by
   #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
@@ -239,7 +238,7 @@ env:
     samples/cross_platform/**
 
     Makefile bin/** .github/workflows/fork-ci.yml .github/workflows/macos.yml
-    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh scripts/mac_change_scope.rb
+    scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh
@@ -286,9 +285,16 @@ jobs:
         run: scripts/check_no_upstream_merge.sh "$BASE_SHA" "$HEAD_SHA" refs/upstream
 
   linux-build:
-    needs: [macos-decision]
-    if: &test-code github.event_name != 'pull_request' || needs.macos-decision.outputs.docs_only != 'true'
     name: "Linux ${{ matrix.arch }} (build)"
+    needs: [macos-decision]
+    # Only a complete, successful prose decision can replace the matrix.
+    # Keep the jobs runnable when the decision itself fails.
+    if: &test-code >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      needs.macos-decision.result != 'success' ||
+      needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.docs_only != 'true' ||
+      needs.macos-decision.outputs.check_docs != 'true') }}
     runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 100
     strategy:
@@ -378,6 +384,7 @@ jobs:
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
     needs: [linux-build]
+    if: ${{ !cancelled() && needs.linux-build.result == 'success' }}
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
@@ -1009,9 +1016,7 @@ jobs:
 
       - name: Compiler specs (${{ matrix.part }})
         if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
-        # On #589, 383 examples took 44m55s (46m12s for the step). #529 hit
-        # 50 minutes in the last file. Its 8m30s setup plus 80 fits the 100-minute job.
-        timeout-minutes: ${{ matrix.part == 'incremental' && 80 || 50 }}
+        timeout-minutes: 50
         env:
           PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
@@ -1074,6 +1079,11 @@ jobs:
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh
 
+      - name: Check the prose decision and released documentation tool
+        run: |
+          ruby --disable-gems scripts/test/prose_checks_test.rb
+          ruby --disable-gems scripts/test/build_fork_docs_test.rb
+
       - name: Decide for this event
         id: choose
         env:
@@ -1081,19 +1091,19 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(DOCS_ONLY_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"
+          decision="$(scripts/choose_macos_jobs.sh)"
           echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+          MACOS_DECISION="$decision" ruby --disable-gems scripts/choose_prose_checks.rb >> "$GITHUB_OUTPUT"
 
   documentation:
-    # Exercise this path on edits to its own implementation, too.
     name: Build documentation with released crystal-alpha
     needs: [macos-decision]
-    if: github.event_name == 'pull_request' && needs.macos-decision.outputs.check_docs == 'true'
+    if: github.event_name == 'pull_request' && needs.macos-decision.result == 'success' && needs.macos-decision.outputs.check_docs == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - *checkout
-      - name: Check the release and render the checkout's docs
+      - name: Verify the released compiler and render the checkout's docs
         run: scripts/build_fork_docs.sh
 
   macos-compiler:
@@ -1125,7 +1135,12 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
-    if: always() && (github.event_name != 'pull_request' || needs.macos-decision.result != 'success' || needs.macos-decision.outputs.docs_only != 'true')
+    if: >-
+      always() && (github.event_name != 'pull_request' ||
+      needs.macos-decision.result != 'success' ||
+      needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.docs_only != 'true' ||
+      needs.macos-decision.outputs.check_docs != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
