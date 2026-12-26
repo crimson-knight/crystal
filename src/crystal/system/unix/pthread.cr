@@ -286,21 +286,45 @@ module Crystal::System::Thread
 
   protected def init_semaphore : Nil
     {% if flag?(:darwin) %}
-      # macOS deprecated then removed unnamed POSIX semaphores, we thus fallback
-      # to a named semaphore that we immediately unlink to keep it private (and
-      # maybe leaking a semaphore name); it will be destroyed when we close it,
-      # at worst on exec or when the process exits
       LibC.pthread_threadid_np(@system_handle, out tid)
-      sem_name = "/CRYSTAL/#{tid}" # limited to PSNAMLEN chars (31)
-      @semaphore = LibC.sem_open(sem_name, LibC::O_CREAT | LibC::O_EXCL, 0o644, 0)
-      raise RuntimeError.from_errno("sem_open") if @semaphore == Pointer(LibC::SemT).new(-1.to_u64!) # LibC::SEM_FAILED
-      LibC.sem_unlink(sem_name)
+      @semaphore = Crystal::System::Thread.open_private_semaphore("/CRYSTAL/#{tid}")
     {% else %}
       if LibC.sem_init(pointerof(@semaphore), 0, 0) == -1
         raise RuntimeError.from_errno("sem_init")
       end
     {% end %}
   end
+
+  {% if flag?(:darwin) %}
+    # Darwin returns the descriptor number as a semaphore handle. Unlink
+    # removes its name, but sem_open ignores O_CLOEXEC. Set FD_CLOEXEC under
+    # the process lock so an exec cannot inherit a private wait handle.
+    def self.open_private_semaphore(sem_name : String) : LibC::SemT*
+      raise RuntimeError.from_os_error("sem_open", Errno::EINVAL) if sem_name.empty?
+      with_semaphore_lock do
+        handle = LibC.sem_open(sem_name, LibC::O_CREAT | LibC::O_EXCL, 0o644_u32, 0_u32)
+        raise RuntimeError.from_errno("sem_open") if handle == Pointer(LibC::SemT).new(-1.to_u64!) # LibC::SEM_FAILED
+        begin
+          LibC.sem_unlink(sem_name)
+          fd = handle.address.to_i32
+          flags = Crystal::System::FileDescriptor.fcntl(fd, LibC::F_GETFD)
+          Crystal::System::FileDescriptor.fcntl(fd, LibC::F_SETFD, flags | LibC::FD_CLOEXEC)
+          handle
+        rescue exception
+          LibC.sem_close(handle)
+          raise exception
+        end
+      end
+    end
+
+    private def self.with_semaphore_lock(& : -> LibC::SemT*) : LibC::SemT*
+      # The main thread initializes its handle before Thread.current
+      # exists. Initializing the process lock then would reenter Thread.current
+      # through Crystal.once. Worker creation runs in an initialized thread.
+      return yield unless current_thread?
+      Crystal::System::Process.lock_read { yield }
+    end
+  {% end %}
 
   def wait : Nil
     while LibC.sem_wait(semaphore) == -1
