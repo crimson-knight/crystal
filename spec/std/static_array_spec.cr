@@ -35,52 +35,56 @@ describe "StaticArray" do
       end
     end
 
-    it "evaluates each nested element exactly once in source order" do
-      cases = 0_u8
-      {% for size in 1..4 %}
-        [1_u8, 2_u8, 3_u8, 4_u8].each_permutation({{size}}) do |order|
-          trace = [] of UInt8
-          rows = StaticArray[
-            {% for position in 0...size %}
-              StaticArray[StaticArrayLiteralSpec.record(trace, order[{{position}}])],
-            {% end %}
-          ]
-          trace.should eq(order)
-          rows.map { |row| row[0] }.to_a.should eq(order)
-          cases += 1_u8
-        end
-      {% end %}
-      cases.should eq(64)
-    end
-
-    it "stops on the first raising element before publishing the new value" do
-      trace = [] of UInt8
-      grid = StaticArray[StaticArray[8_u8, 9_u8], StaticArray[6_u8, 7_u8]]
-      expect_raises(Exception, "stop here") do
-        grid = StaticArray[
-          StaticArray[StaticArrayLiteralSpec.record(trace, 1_u8), StaticArrayLiteralSpec.record(trace, 2_u8)],
-          StaticArray[StaticArrayLiteralSpec.record(trace, 0_u8), StaticArrayLiteralSpec.record(trace, 3_u8)],
-        ]
+    context "at the boundary" do
+      it "evaluates each nested element exactly once in source order" do
+        cases = 0_u8
+        {% for size in 1..4 %}
+          [1_u8, 2_u8, 3_u8, 4_u8].each_permutation({{size}}) do |order|
+            trace = [] of UInt8
+            rows = StaticArray[
+              {% for position in 0...size %}
+                StaticArray[StaticArrayLiteralSpec.record(trace, order[{{position}}])],
+              {% end %}
+            ]
+            trace.should eq(order)
+            rows.map { |row| row[0] }.to_a.should eq(order)
+            cases += 1_u8
+          end
+        {% end %}
+        cases.should eq(64)
       end
-      trace.should eq([1_u8, 2_u8, 0_u8])
-      grid[0].should eq(StaticArray[8_u8, 9_u8])
-      grid[1].should eq(StaticArray[6_u8, 7_u8])
     end
 
-    it "keeps earlier value copies and the inferred element union" do
-      row = StaticArray[4, 'a']
-      grid = StaticArray[row, StaticArray[6, 'b']]
-      grid.should be_a(StaticArray(StaticArray(Char | Int32, 2), 2))
-      row[0] = 9
-      grid[0].should eq(StaticArray[4, 'a'])
-      changed = grid[1]
-      changed[1] = 'c'
-      grid[1][1].should eq('b')
-      grid[1] = changed
-      expect_raises(IndexError) { grid[2] = row }
-      expect_raises(IndexError) { changed[2] = 10 }
-      grid[0].should eq(StaticArray[4, 'a'])
-      grid[1].should eq(StaticArray[6, 'c'])
+    context "just past the boundary" do
+      it "stops on the first raising element before publishing the new value" do
+        trace = [] of UInt8
+        grid = StaticArray[StaticArray[8_u8, 9_u8], StaticArray[6_u8, 7_u8]]
+        expect_raises(Exception, "stop here") do
+          grid = StaticArray[
+            StaticArray[StaticArrayLiteralSpec.record(trace, 1_u8), StaticArrayLiteralSpec.record(trace, 2_u8)],
+            StaticArray[StaticArrayLiteralSpec.record(trace, 0_u8), StaticArrayLiteralSpec.record(trace, 3_u8)],
+          ]
+        end
+        trace.should eq([1_u8, 2_u8, 0_u8])
+        grid[0].should eq(StaticArray[8_u8, 9_u8])
+        grid[1].should eq(StaticArray[6_u8, 7_u8])
+      end
+
+      it "keeps earlier value copies and the inferred element union" do
+        row = StaticArray[4, 'a']
+        grid = StaticArray[row, StaticArray[6, 'b']]
+        grid.should be_a(StaticArray(StaticArray(Char | Int32, 2), 2))
+        row[0] = 9
+        grid[0].should eq(StaticArray[4, 'a'])
+        changed = grid[1]
+        changed[1] = 'c'
+        grid[1][1].should eq('b')
+        grid[1] = changed
+        expect_raises(IndexError) { grid[2] = row }
+        expect_raises(IndexError) { changed[2] = 10 }
+        grid[0].should eq(StaticArray[4, 'a'])
+        grid[1].should eq(StaticArray[6, 'c'])
+      end
     end
   end
 
