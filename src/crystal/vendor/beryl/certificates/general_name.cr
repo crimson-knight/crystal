@@ -111,5 +111,22 @@ module Crystal::Beryl::Certificates
     def text : String
       String.new(@value)
     end
+
+    # A readable form for messages and logs, on one line: an IP address, a
+    # directory name as `DistinguishedName#to_s` writes it, or the value in
+    # double quotes with a control character, an invisible one or a byte that
+    # is not UTF-8 in hexadecimal. A value that needs more than 512 bytes is
+    # cut and ends with its size.
+    def to_s(io : IO) : Nil
+      case @kind
+      when .internet_protocol_address? then io << ServiceIdentity.format_ip_address(@value)
+      when .directory_name?            then io << @directory_name
+      else                                  io << PeerText.quoted(@value)
+      end
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<Crystal::Beryl::Certificates::GeneralName " << @kind << ' ' << self << '>'
+    end
   end
 end

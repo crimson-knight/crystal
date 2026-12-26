@@ -10,7 +10,7 @@ can call each other. Preserve the [Crystal 1.22.x compatibility promise](SEPARAT
 
 The [agent-crystal tap](https://github.com/crimson-knight/homebrew-agent-crystal)
 provides the `crystal-alpha` command. For a fresh install, the following checks
-the [1.22.3-incremental-11 formula](https://github.com/crimson-knight/homebrew-agent-crystal/blob/93c3baa96445b4b5117a194710614cc8065b5c3e/Formula/agent-crystal.rb)
+the [1.22.3-incremental-12 formula](https://github.com/crimson-knight/homebrew-agent-crystal/blob/53a59bdb9247ebecc950acae783896ae815e26bc/Formula/agent-crystal.rb)
 before trusting that formula. Homebrew then verifies the bottle or source
 archive against its SHA-256.
 
@@ -20,7 +20,7 @@ archive against its SHA-256.
   export HOMEBREW_NO_AUTO_UPDATE=1
   brew tap crimson-knight/agent-crystal
   tap=$(brew --repo crimson-knight/agent-crystal)
-  printf '%s  %s\n' eca5254a37885dfe223a718d7f63801819bb9831dcd3528450dc3de8e649147d \
+  printf '%s  %s\n' b05f221c5081a1691dc62ab477558dbbb6c27837792fe846bd1ab91e06c1f36a \
     "$tap/Formula/agent-crystal.rb" | shasum -a 256 -c -
   brew trust --formula crimson-knight/agent-crystal/agent-crystal
   brew install crimson-knight/agent-crystal/agent-crystal

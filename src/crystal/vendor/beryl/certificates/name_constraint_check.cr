@@ -1,5 +1,6 @@
 require "./certificate"
 require "./service_identity"
+require "./work_budget"
 
 module Crystal::Beryl::Certificates
   # Applies one CA's name constraints (RFC 5280 §4.2.1.10) to the names of
@@ -27,15 +28,62 @@ module Crystal::Beryl::Certificates
   #
   # Every comparison is counted against a budget shared by the whole
   # validation, so a certificate with thousands of names under thousands of
-  # constraints is refused instead of taking quadratic time.
+  # constraints is refused instead of taking quadratic time. One check reads
+  # each certificate's names and each issuer's constraints once, and decides
+  # each pair of them once, however many paths lead through them.
   class NameConstraintCheck
     # Raised inside the check when the budget runs out.
     class BudgetExhausted < Exception
     end
 
+    # :nodoc:
+    #
+    # One name of a certificate, read once: *host* in lowercase and without a
+    # leading `*.`, *local_part* for a mailbox, *list_of_relative_names* for
+    # a directory name.
+    record PresentedName,
+      name : GeneralName,
+      is_well_formed : Bool = true,
+      host : String = "",
+      is_wildcard : Bool = false,
+      local_part : String = "",
+      list_of_relative_names : Array(Bytes) = [] of Bytes
+
+    # :nodoc:
+    #
+    # One subtree of the constraints, read once. *host* is in lowercase, with
+    # the leading period of a domain; *local_part* is `nil` unless the
+    # constraint is one mailbox.
+    record Subtree,
+      value : Bytes,
+      host : String = "",
+      local_part : String? = nil,
+      list_of_relative_names : Array(Bytes) = [] of Bytes
+
+    # :nodoc:
+    #
+    # The subtrees of one issuer by the kind of name they constrain.
+    # *constraints* is kept so that its lists, the key of the check's cache,
+    # stay in memory.
+    class SubtreesByKind
+      getter constraints : NameConstraints
+      getter permitted : Array(Array(Subtree))
+      getter excluded : Array(Array(Subtree))
+
+      def initialize(@constraints : NameConstraints)
+        kind_count = GeneralName::Kind.values.size
+        @permitted = Array.new(kind_count) { [] of Subtree }
+        @excluded = Array.new(kind_count) { [] of Subtree }
+      end
+    end
+
     getter comparison_count : Int64 = 0
 
-    def initialize(@largest_comparison_count : Int64)
+    @names_by_certificate : Hash(Certificate, Array(PresentedName)) = Hash(Certificate, Array(PresentedName)).new.compare_by_identity
+    @subtrees_by_constraints : Hash({UInt64, UInt64}, SubtreesByKind) = Hash({UInt64, UInt64}, SubtreesByKind).new
+    @violation_by_pair : Hash({UInt64, UInt64}, String?) = Hash({UInt64, UInt64}, String?).new
+
+    def initialize(@largest_comparison_count : Int64, @work_budget : WorkBudget = WorkBudget.new(UInt64::MAX))
     end
 
     # Returns why *constraints* are malformed, or `nil` when they are
@@ -64,17 +112,17 @@ module Crystal::Beryl::Certificates
       when .domain_name?
         text = constraint.text
         return nil if text.empty?
-        return "a dNSName constraint #{text.inspect} is not a host name" unless ServiceIdentity.valid_host_name?(text)
+        return "a dNSName constraint #{PeerText.quoted(constraint.value)} is not a host name" unless ServiceIdentity.valid_host_name?(text)
       when .internet_protocol_address?
         value = constraint.value
         return "an iPAddress constraint of #{value.size} bytes" unless value.size == 8 || value.size == 32
         return "an iPAddress constraint whose mask is not contiguous" unless contiguous_mask?(value[value.size // 2, value.size // 2])
       when .electronic_mail_address?
-        return "an rfc822Name constraint #{constraint.text.inspect} is malformed" unless valid_mail_constraint?(constraint.text)
+        return "an rfc822Name constraint #{PeerText.quoted(constraint.value)} is malformed" unless valid_mail_constraint?(constraint.text)
       when .uniform_resource_identifier?
         text = constraint.text
         host = text.starts_with?('.') ? text[1..] : text
-        return "a URI constraint #{text.inspect} is not a host or domain" unless ServiceIdentity.valid_host_name?(host)
+        return "a URI constraint #{PeerText.quoted(constraint.value)} is not a host or domain" unless ServiceIdentity.valid_host_name?(host)
       end
       nil
     end
@@ -109,26 +157,30 @@ module Crystal::Beryl::Certificates
     # Returns why *certificate*'s names break *constraints*, or `nil` when
     # every name is allowed. *constraints* must be well formed.
     def violation(constraints : NameConstraints, certificate : Certificate) : String?
-      list_of_names = names_of(certificate)
-      permitted = constraints.list_of_permitted_subtrees || [] of GeneralName
-      excluded = constraints.list_of_excluded_subtrees || [] of GeneralName
+      @work_budget.charge(WorkBudget::CONSTRAINT_PAIR_COST)
+      subtrees = subtrees_of(constraints)
+      @violation_by_pair.fetch({subtrees.object_id, certificate.object_id}) do |pair|
+        @violation_by_pair[pair] = first_violation(subtrees, names_of(certificate))
+      end
+    end
 
-      list_of_names.each do |name|
-        kind = name.kind
-        list_of_excluded = excluded.select { |constraint| constraint.kind == kind }
-        list_of_permitted = permitted.select { |constraint| constraint.kind == kind }
-        next if list_of_excluded.empty? && list_of_permitted.empty?
+    private def first_violation(subtrees : SubtreesByKind, list_of_names : Array(PresentedName)) : String?
+      @work_budget.charge(list_of_names.size.to_u64 * WorkBudget::CONSTRAINED_NAME_COST)
+
+      list_of_names.each do |presented|
+        kind = presented.name.kind
+        excluded = subtrees.excluded[kind.value]
+        permitted = subtrees.permitted[kind.value]
+        next if excluded.empty? && permitted.empty?
 
         case kind
         when .domain_name?, .internet_protocol_address?, .electronic_mail_address?, .uniform_resource_identifier?, .directory_name?
-          unless well_formed_name?(name)
-            return "the #{kind} #{describe(name)} is malformed and cannot be checked against the name constraints"
+          return "the #{kind} #{describe(presented)} is malformed and cannot be checked against the name constraints" unless presented.is_well_formed
+          if excluded.any? { |subtree| hits_excluded?(presented, subtree) }
+            return "the #{kind} #{describe(presented)} is excluded by the name constraints"
           end
-          list_of_excluded.each do |constraint|
-            return "the #{kind} #{describe(name)} is excluded by the name constraints" if hits_excluded?(name, constraint)
-          end
-          unless list_of_permitted.empty? || list_of_permitted.any? { |constraint| within_permitted?(name, constraint) }
-            return "the #{kind} #{describe(name)} is outside the permitted name constraints"
+          unless permitted.empty? || permitted.any? { |subtree| within?(presented, subtree) }
+            return "the #{kind} #{describe(presented)} is outside the permitted name constraints"
           end
         else
           return "the certificate has a #{kind} name, a kind of name constraint Beryl does not process"
@@ -137,138 +189,163 @@ module Crystal::Beryl::Certificates
       nil
     end
 
-    private def names_of(certificate : Certificate) : Array(GeneralName)
-      list_of_names = [] of GeneralName
-      subject = certificate.subject
-      unless subject.empty?
-        list_of_names << GeneralName.new(GeneralName::Kind::DirectoryName, subject.encoded, subject)
-        subject.list_of_values(ObjectIdentifiers::EMAIL_ADDRESS).each do |attribute|
-          if value = attribute.string_value
-            list_of_names << GeneralName.new(GeneralName::Kind::ElectronicMailAddress, value)
+    private def names_of(certificate : Certificate) : Array(PresentedName)
+      @names_by_certificate.fetch(certificate) do
+        list_of_names = [] of PresentedName
+        subject = certificate.subject
+        unless subject.empty?
+          list_of_names << read_name(GeneralName.new(GeneralName::Kind::DirectoryName, subject.encoded, subject))
+          subject.list_of_values(ObjectIdentifiers::EMAIL_ADDRESS).each do |attribute|
+            if value = attribute.string_value
+              list_of_names << read_name(GeneralName.new(GeneralName::Kind::ElectronicMailAddress, value))
+            end
           end
         end
-      end
-      if list = certificate.list_of_subject_alternative_names
-        list_of_names.concat(list)
-      end
-      list_of_names
-    end
-
-    private def describe(name : GeneralName) : String
-      case name.kind
-      when .internet_protocol_address? then ServiceIdentity.format_ip_address(name.value)
-      when .directory_name?            then name.directory_name.to_s
-      else                                  name.text.inspect
+        certificate.list_of_subject_alternative_names.try(&.each { |name| list_of_names << read_name(name) })
+        @names_by_certificate[certificate] = list_of_names
       end
     end
 
-    private def well_formed_name?(name : GeneralName) : Bool
+    private def subtrees_of(constraints : NameConstraints) : SubtreesByKind
+      permitted = constraints.list_of_permitted_subtrees
+      excluded = constraints.list_of_excluded_subtrees
+      @subtrees_by_constraints.fetch({permitted.try(&.object_id) || 0_u64, excluded.try(&.object_id) || 0_u64}) do |lists|
+        subtrees = SubtreesByKind.new(constraints)
+        permitted.try(&.each { |constraint| subtrees.permitted[constraint.kind.value] << read_subtree(constraint) })
+        excluded.try(&.each { |constraint| subtrees.excluded[constraint.kind.value] << read_subtree(constraint) })
+        @subtrees_by_constraints[lists] = subtrees
+      end
+    end
+
+    private def read_name(name : GeneralName) : PresentedName
+      charge_reading(name)
       case name.kind
       when .domain_name?
-        text = name.text
-        ServiceIdentity.valid_host_name?(text.starts_with?("*.") ? text[2..] : text)
+        text = name.text.downcase
+        is_wildcard = text.starts_with?("*.")
+        host = is_wildcard ? text[2..] : text
+        PresentedName.new(name, is_well_formed: ServiceIdentity.valid_host_name?(host), host: host, is_wildcard: is_wildcard)
       when .internet_protocol_address?
-        name.value.size == 4 || name.value.size == 16
+        PresentedName.new(name, is_well_formed: name.value.size == 4 || name.value.size == 16)
       when .electronic_mail_address?
-        mailbox = split_mailbox(name.text)
-        !mailbox.nil?
-      when .uniform_resource_identifier?
-        !uri_host(name.text).nil?
-      else
-        true
-      end
-    end
-
-    private def count_comparison : Nil
-      @comparison_count += 1
-      raise BudgetExhausted.new if @comparison_count > @largest_comparison_count
-    end
-
-    private def within_permitted?(name : GeneralName, constraint : GeneralName) : Bool
-      count_comparison
-      case name.kind
-      when .domain_name?
-        text = name.text.downcase
-        base = constraint.text.downcase
-        text.starts_with?("*.") ? dns_within?(text[2..], base) : dns_within?(text, base)
-      else
-        matches?(name, constraint)
-      end
-    end
-
-    private def hits_excluded?(name : GeneralName, constraint : GeneralName) : Bool
-      count_comparison
-      case name.kind
-      when .domain_name?
-        text = name.text.downcase
-        base = constraint.text.downcase
-        if text.starts_with?("*.")
-          wildcard_base = text[2..]
-          dns_within?(wildcard_base, base) || base.ends_with?(".#{wildcard_base}")
+        if mailbox = split_mailbox(name.text)
+          PresentedName.new(name, host: mailbox[1], local_part: mailbox[0])
         else
-          dns_within?(text, base)
+          PresentedName.new(name, is_well_formed: false)
         end
-      else
-        matches?(name, constraint)
-      end
-    end
-
-    private def matches?(name : GeneralName, constraint : GeneralName) : Bool
-      case name.kind
-      when .internet_protocol_address?
-        address = name.value
-        half = constraint.value.size // 2
-        return false unless address.size == half
-
-        address.each_with_index.all? do |byte, index|
-          mask = constraint.value[half + index]
-          byte & mask == constraint.value[index] & mask
-        end
-      when .electronic_mail_address?
-        mail_within?(name.text, constraint.text)
       when .uniform_resource_identifier?
         host = uri_host(name.text)
-        return false unless host
-        constraint_text = constraint.text.downcase
-        if constraint_text.starts_with?('.')
-          host.ends_with?(constraint_text)
+        PresentedName.new(name, is_well_formed: !host.nil?, host: host || "")
+      when .directory_name?
+        PresentedName.new(name, list_of_relative_names: encoded_relative_names(name))
+      else
+        PresentedName.new(name)
+      end
+    end
+
+    private def read_subtree(constraint : GeneralName) : Subtree
+      charge_reading(constraint)
+      case constraint.kind
+      when .domain_name?, .uniform_resource_identifier?
+        Subtree.new(constraint.value, host: constraint.text.downcase)
+      when .electronic_mail_address?
+        local_part, at_sign, host = constraint.text.partition('@')
+        if at_sign.empty?
+          Subtree.new(constraint.value, host: local_part.downcase)
         else
-          host == constraint_text
+          Subtree.new(constraint.value, host: host.downcase, local_part: local_part)
         end
       when .directory_name?
-        prefix = constraint.directory_name
-        directory = name.directory_name
-        !prefix.nil? && !directory.nil? && directory.starts_with?(prefix)
+        Subtree.new(constraint.value, list_of_relative_names: encoded_relative_names(constraint))
+      else
+        Subtree.new(constraint.value)
+      end
+    end
+
+    private def charge_reading(name : GeneralName) : Nil
+      relative_name_count = name.directory_name.try(&.list_of_relative_names.size) || 0
+      @work_budget.charge_name_reading(name.value.size.to_u32, relative_name_count.to_u32)
+    end
+
+    private def encoded_relative_names(name : GeneralName) : Array(Bytes)
+      directory_name = name.directory_name
+      return [] of Bytes unless directory_name
+
+      directory_name.list_of_relative_names.map { |relative_name| DistinguishedName.encode_relative_name(relative_name) }
+    end
+
+    # The name of *presented* for a message, at most once for each pair of a
+    # certificate and an issuer.
+    private def describe(presented : PresentedName) : String
+      @work_budget.charge(WorkBudget::PRINTED_NAME_COST)
+      presented.name.to_s
+    end
+
+    private def count_comparison(subtree : Subtree) : Nil
+      @comparison_count += 1
+      raise BudgetExhausted.new if @comparison_count > @largest_comparison_count
+      @work_budget.charge_name_comparison(subtree.value.size.to_u32, subtree.list_of_relative_names.size.to_u32)
+    end
+
+    # Whether every name that *presented* stands for lies in *subtree*.
+    private def within?(presented : PresentedName, subtree : Subtree) : Bool
+      count_comparison(subtree)
+      inside?(presented, subtree)
+    end
+
+    # Whether some name that *presented* stands for lies in *subtree*: for a
+    # wildcard also when the subtree lies below it.
+    private def hits_excluded?(presented : PresentedName, subtree : Subtree) : Bool
+      count_comparison(subtree)
+      inside?(presented, subtree) || (presented.is_wildcard && below?(subtree.host, presented.host))
+    end
+
+    private def inside?(presented : PresentedName, subtree : Subtree) : Bool
+      host = presented.host
+      case presented.name.kind
+      when .domain_name?
+        subtree.host.empty? || host == subtree.host || below?(host, subtree.host)
+      when .internet_protocol_address?
+        address_within?(presented.name.value, subtree.value)
+      when .electronic_mail_address?, .uniform_resource_identifier?
+        if local_part = subtree.local_part
+          presented.local_part == local_part && host == subtree.host
+        elsif subtree.host.starts_with?('.')
+          host.ends_with?(subtree.host)
+        else
+          host == subtree.host
+        end
+      when .directory_name?
+        prefix = subtree.list_of_relative_names
+        names = presented.list_of_relative_names
+        prefix.size <= names.size && prefix.each_with_index.all? { |relative_name, index| relative_name == names[index] }
       else
         false
       end
     end
 
-    private def dns_within?(name : String, base : String) : Bool
-      base.empty? || name == base || name.ends_with?(".#{base}")
+    # Whether *name* ends with a period and *base*.
+    private def below?(name : String, base : String) : Bool
+      period_index = name.bytesize - base.bytesize - 1
+      period_index >= 0 && name.byte_at(period_index) == '.'.ord && name.ends_with?(base)
+    end
+
+    private def address_within?(address : Bytes, address_and_mask : Bytes) : Bool
+      half = address_and_mask.size // 2
+      return false unless address.size == half
+
+      address.each_with_index.all? do |byte, index|
+        mask = address_and_mask[half + index]
+        byte & mask == address_and_mask[index] & mask
+      end
     end
 
     private def split_mailbox(text : String) : {String, String}?
       return nil unless text.count('@') == 1
 
-      local, host = text.split('@', 2)
-      return nil if local.empty? || !ServiceIdentity.valid_host_name?(host)
-      {local, host.downcase}
-    end
-
-    private def mail_within?(address : String, constraint : String) : Bool
-      mailbox = split_mailbox(address)
-      return false unless mailbox
-      local, host = mailbox
-
-      if constraint.includes?('@')
-        constraint_local, constraint_host = constraint.split('@', 2)
-        local == constraint_local && host == constraint_host.downcase
-      elsif constraint.starts_with?('.')
-        host.ends_with?(constraint.downcase)
-      else
-        host == constraint.downcase
-      end
+      local_part, _, host = text.partition('@')
+      return nil if local_part.empty? || !ServiceIdentity.valid_host_name?(host)
+      {local_part, host.downcase}
     end
 
     # The host of a URI with an authority (`scheme://[userinfo@]host[:port]...`),
