@@ -216,7 +216,10 @@ File.write("output.txt", "Hello WASM!")
 Dir.entries(".").each { |e| puts e }
 ```
 
-**Not available**: `File.chmod`, `File.chown`, `File.delete`, `File.realpath`,
+`File.rename` and `File.delete` work under preopened directories with wasmtime
+and the [browser frontend host](samples/wasm/frontend/crystal_wasi.mjs).
+
+**Not available**: `File.chmod`, `File.chown`, `File.realpath`,
 file locking, blocking mode changes.
 
 ## What's Not Available
@@ -273,6 +276,46 @@ These Crystal features require C libraries that aren't compiled for WASM:
 
 Crystal compiles to `wasm32-wasi`, which requires a WASI implementation to run.
 Browsers don't provide WASI natively, so you need a JavaScript shim.
+
+### Load a project for the browser compiler
+
+[build_bundle.rb](samples/wasm/frontend/build_bundle.rb) maps directories
+and individual public files to absolute guest paths. A directory contributes
+its regular `.cr`, `.ecr` and `shard.yml` files and empty subdirectories.
+**Every included path and file is public.** Review the resulting JSON before
+serving it. An individual mount can add another UTF-8 asset, such as a target
+profile. The generator rejects a file that also serves as a directory,
+including an implicit parent in a different mount.
+
+The generator reports skipped directories and symlinks on standard error.
+It skips `examples`, `samples`, `docs`, `benchmarks`, `tmp`, `.amber` and
+`.minecart` at project and `lib/<shard>` roots. It keeps required files in
+directories such as `src/docs` and `lib/ui/src/components/examples`.
+The existing exclusions for `spec`, `compiler`, `.git`, `.build` and
+`node_modules` still apply. A standard library with a regular `prelude.cr`
+includes the compiler syntax files that its highlighter requires. Mount an
+excluded public tree explicitly to include it.
+
+[pack_assets.mjs](samples/wasm/frontend/pack_assets.mjs) checks both raw
+SHA-256 digests and writes the pair and its gzip and Brotli representations
+under a directory named for the SHA-256 of `manifest.json`. Give the server
+read and traversal access to its parent. Serve the raw URLs with the matching
+`Content-Encoding` and `Vary: Accept-Encoding` when negotiating compression.
+
+Use the approved 64-character lowercase digest as the directory name in
+both URLs. Set the [sample page](samples/wasm/frontend/index.html)'s
+`wasm` and `bundle` query parameters to that directory's `frontend.wasm` and
+`bundle.json` over HTTPS or localhost. The page and
+[Node runner](samples/wasm/frontend/run_node.mjs) verify the manifest against
+that digest, then verify both decoded files before compiling or mounting.
+Both files must belong to one release. Loose paths outside digest directories
+still support local development and rely on the supplied files directly.
+
+In a bundle, `files` maps absolute normalized paths to strings. The optional
+`dirs` array preserves empty wildcard roots. The filesystem checks all entries
+against the existing tree before changing it. For edits, pass a `Uint8Array`
+or `ArrayBuffer` to `writeFile`. A directory stays readable through its open
+handle and returns WASI `ISDIR` on a write.
 
 ### Required WebAssembly Proposals
 
