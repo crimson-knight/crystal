@@ -154,8 +154,10 @@ export class MemoryFileSystem {
       if (typeof text !== "string") throw new TypeError("Bundle file must contain text: " + path);
       if (this.nodes.get(path)?.type === "dir") throw new TypeError("Cannot write a directory as a file: " + path);
       if (!this.nodes.has(path)) newFileCount++;
-      requireDirectory(MemoryFileSystem.parent(path));
     }
+    // Prefer the existing directory's error even if the bundle lists a
+    // child of that directory before the conflicting file.
+    for (const [path] of files) requireDirectory(MemoryFileSystem.parent(path));
     const additions = newDirs.size + newFileCount;
     if (additions > 0 && additions - 1 > Number.MAX_SAFE_INTEGER - this.nextIno) {
       throw new RangeError("VFS inode exhausted");

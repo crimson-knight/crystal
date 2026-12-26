@@ -803,6 +803,7 @@ test("a refused bundle preserves live files, implicit parents, handles and gener
     ...[null, 5, {}, []].map(value =>
       [{ files: { ...prefix, "/x": value }, dirs: ["/first"] }, "Bundle file must contain text: /x"]),
     [{ files: { ...prefix, "/work": "" } }, "Cannot write a directory as a file: /work"],
+    [{ files: { "/work": "", ...prefix } }, "Cannot write a directory as a file: /work"],
     [{ files: { ...prefix, "/": "" } }, "Cannot write a directory as a file: /"],
     [{ files: prefix, dirs: ["/first", "/new/a"] }, "Cannot use a file as a directory: /new/a"],
     [{ files: prefix, dirs: ["/first", "/work/held.cr/sub"] }, "Cannot use a file as a directory: /work/held.cr"],
@@ -888,7 +889,7 @@ test("directory write requests leave descriptors, iovecs, cursors and output slo
     assert.deepEqual([host.nextFd, host.fds.size, fs.clockNs, fs.nextIno], before);
   }
   assert.equal(api.fd_write(0, 40, 1, 32), ERRNO.BADF);
-  assert.deepEqual(readDirNames(fd), ["item"]);
+  assert.deepEqual(readDirNames(fd), [".", "..", "item"]);
   assert.equal(api.path_open(3, 0, ...writePath("/d/item"), 0, write, 0n, 0, 32), ERRNO.SUCCESS);
   const writable = host.view().getUint32(32, true);
   assert.equal(api.fd_write(writable, 40, 1, 32), ERRNO.SUCCESS);
