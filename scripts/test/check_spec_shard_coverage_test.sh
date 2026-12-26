@@ -62,6 +62,15 @@ trap 'rm -rf "${fixture_directory}"' EXIT
 failure_count=0
 case_count=0
 
+# A failed prerequisite still needs a verdict. Only a canceled pull request
+# releases the check without giving that run a passing summary.
+gate="$(sed -n '/^  spec-slice-coverage:$/,/^  [a-z][-a-z0-9]*:$/p' "$REPO_ROOT/.github/workflows/fork-ci.yml")"
+case_count=$((case_count + 1))
+if ! grep -Fqx "    if: always() && (github.event_name != 'pull_request' || !cancelled())" <<<"$gate"; then
+  echo "FAIL coverage must check failures and release canceled pull requests"
+  failure_count=$((failure_count + 1))
+fi
+
 # write_report PATH EXAMPLE...
 #
 # Each EXAMPLE is "file:line:description"; the report holds one testcase per

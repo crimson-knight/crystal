@@ -254,14 +254,16 @@ env:
     src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
     src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
     src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
-    src/crystal/mica/regex/cache_pool.cr src/crystal/big_num.cr src/crystal/big_num/**
+    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding/**
+    src/crystal/big_num.cr src/crystal/big_num/**
     src/float32x4.cr src/int32x4.cr
     spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
     spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
     spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
     spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
     spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
-    spec/std/crystal/mica/regex/** spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/regex* spec/std/regex/** spec/support/thread.cr
+    spec/std/crystal/big_num* spec/std/crystal/big_num/**
     spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
 
 jobs:
@@ -1121,7 +1123,8 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
-    if: always()
+    # A superseded PR must release its group even with every runner busy.
+    if: always() && (github.event_name != 'pull_request' || !cancelled())
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
