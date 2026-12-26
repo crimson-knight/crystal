@@ -1,16 +1,49 @@
+class Crystal::Def
+  # Keep the real declaration in the type's method table. A macro sees a
+  # shallow copy of the same class with its own slot for the lazy source.
+  def for_macro_listing(record : InferReuse::SourceRecord) : Def
+    dup.with_listed_body(InferReuse::ListedBody.new(self, record))
+  end
+
+  protected def with_listed_body(source : InferReuse::ListedBody) : Def
+    @rare_fields = @rare_fields.try(&.dup)
+    drop_body(source)
+    self
+  end
+end
+
 module Crystal::InferReuse
-  # `TypeNode#methods` and `#all_methods` for a macro: what *block* gives,
-  # recorded for a build server; or, while a build server runs the
-  # expansion again, the answer `MethodListReplay` gives.
+  # Def#body materializes this on the first read, including reads by
+  # printing, cloning, visiting, comparing and hashing nested containers.
+  # Reading a name or signature leaves the source and the record alone.
+  class ListedBody < LazyDefBody
+    def initialize(@original : Def, @record : SourceRecord)
+    end
+
+    @[Override]
+    def body_for(a_def : Def) : ASTNode
+      @record.note_body_read(@original, "body", @original.location)
+      @original.body
+    end
+  end
+
+  # The history needs the identity of each declaration for the next edit.
+  # Both the initial expansion and a replay observe the same body getter.
   def self.methods_for_macro(program : Program, type : Type, kind : String, & : -> ArrayLiteral) : ArrayLiteral
     record = program.infer_reuse_record || return yield
-    if replay = record.method_list_replay
-      return ArrayLiteral.new(replay.methods(type, kind).map(&.as(ASTNode)))
-    end
-    result = yield
-    list_of_defs = result.elements.compact_map(&.as?(Def))
-    record.add_method_list_read(MethodListRead.new(type, kind, list_of_defs, nil, false))
-    result
+    list_of_defs = if replay = record.method_list_replay
+                     replay.methods(type, kind)
+                   else
+                     result = yield
+                     declarations = result.elements.compact_map(&.as?(Def))
+                     if declarations.size != result.elements.size
+                       record.block("a macro listed a non-method for #{type}")
+                       return result
+                     end
+                     record.add_method_list_read(MethodListRead.new(type, kind, declarations, nil, false))
+                     declarations
+                   end
+    ArrayLiteral.map(list_of_defs) { |entry| entry.for_macro_listing(record) }
   end
 
   # `TypeNode#has_method?` for a macro, like `.methods_for_macro`.

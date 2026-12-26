@@ -435,6 +435,18 @@ describe Crystal::InferReuse::MethodListReplay do
         end
       end
 
+      it "refuses two survivors even when removing the unrelated overload preserves their order" do
+        owner, _ = methods_with_partial_order
+        narrow, union, unrelated = owner.lookup_defs("a")
+        read = Crystal::InferReuse::MethodListRead.new(owner, "methods", [narrow, union, unrelated], nil, false)
+        replay = Crystal::InferReuse::MethodListReplay.new([read], [] of Crystal::Def, [unrelated])
+        replay.complete?.should be_false
+        error = expect_raises(Crystal::InferReuse::Refusal) { replay.methods(owner, "methods") }
+        error.message.should eq("cannot prove the declaration order of methods for Foo")
+        replay.complete?.should be_true
+        read.list_of_defs.should eq([narrow, union, unrelated])
+      end
+
       it "checks the ancestor's surviving definitions in all_methods" do
         owner, child = methods_with_partial_order
         narrow, union, unrelated = owner.lookup_defs("a")

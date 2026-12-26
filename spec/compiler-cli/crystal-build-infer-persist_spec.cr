@@ -335,6 +335,29 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  MethodListHook::LIST_OF_BODY_ERRORS.each do |label, original, edited, message|
+    it "checks the #{label} macro diagnostic after a body edit on reload" do
+      with_project("saved-observed-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: false, extra_env: {"CRYSTAL_INFER_REUSE_VERIFY" => "0"})
+        project.write("main.cr", edited)
+        failed, printed, _ = project.build({"CRYSTAL_INFER_REUSE_VERIFY" => "0"})
+        cold, cold_output = cold_symbol_build(project, label)
+        cold.status.exit_code.should eq(1_u8)
+        cold.error.should contain("Error: #{message}")
+        cold_output.should be_nil
+        failed.status.exit_code.should eq(1_u8)
+        failed.error.should eq(cold.error)
+        printed.should be_nil
+        Process.capture(File.join(project.directory, "app")).should eq("ok\n")
+
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: true)
+        expect_loaded_listing(project, reused: true)
+      end
+    end
+  end
+
   MethodListHook::LIST_OF_DECLARATION_EDITS.each do |label, original, edited, before, after|
     it "checks the saved #{label} dependency on edit, repeat and undo" do
       with_project("disk-#{label}") do |project|

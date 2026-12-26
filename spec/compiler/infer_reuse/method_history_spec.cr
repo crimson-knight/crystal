@@ -19,6 +19,14 @@ private class MethodHistory
     # Typing the constant or call is sufficient. The CLI tests also run it.
     original = original.sub("puts ", "")
     edited = edited.sub("puts ", "")
+    if @label == "list-text" || @label == "interpolated-text"
+      # There is no prelude in this semantic-only run. Compare the emitted
+      # text itself here. The executable cases call String#includes?.
+      original = original.sub(%q(.includes?("2_u8")), "")
+      edited = edited.sub(%q(.includes?("2_u8")), "")
+      before = "1_u8"
+      after = "2_u8"
+    end
     history = [{original, before}, {edited, after}, {original, before}]
     if @label == "copied-site"
       # The same copied Def claims a site earlier than both insertions.
@@ -80,7 +88,7 @@ private class MethodHistory
     values = kept.record.list_of_method_list_expansions.map do |expansion|
       expansion.output || fail "missing expansion output"
     end
-    if @label == "emitted-body"
+    if @label == "emitted-body" || @label == "joined-body"
       declaration = kept.program.types["Child"].lookup_defs_without_parents("a").first
       values << declaration.body.to_s
     end

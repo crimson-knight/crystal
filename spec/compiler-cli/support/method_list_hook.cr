@@ -100,6 +100,44 @@ module MethodListHook
     puts Child.new.a
     CRYSTAL
 
+  JOINED_SOURCE = EMIT_SOURCE.sub("Base.methods.first", %q(Base.methods.join("\n").id))
+  TEXT_SOURCE   = EMIT_SOURCE.sub("{{ Base.methods.first }}", %q(OBSERVED = {{ Base.methods.stringify }}))
+    .sub("Child.new.a", %q(Child::OBSERVED.includes?("2_u8")))
+  INTERPOLATED_SOURCE = TEXT_SOURCE.sub("Base.methods.stringify", %q("#{Base.methods.first}"))
+
+  EQUAL_SOURCE = <<-CRYSTAL
+    class LeftEq
+      def secret : String
+        "first"
+      end
+    end
+    class RightEq
+      def secret : String
+        "second"
+      end
+    end
+    puts {{ LeftEq.methods.first == RightEq.methods.first }}
+    CRYSTAL
+  UNEQUAL_SOURCE = EQUAL_SOURCE.sub(" == ", " != ")
+  EQUAL_CHECK    = EQUAL_SOURCE.sub("puts {{ LeftEq.methods.first == RightEq.methods.first }}",
+    %q({% if LeftEq.methods.first == RightEq.methods.first %}{% raise "same def body" %}{% end %}) + "\nputs \"ok\"")
+  UNEQUAL_CHECK      = EQUAL_CHECK.sub(" == ", " != ").sub("same def body", "changed def body")
+  INTERPOLATED_CHECK = <<-'CRYSTAL'
+    class SourceInterp
+      def secret : String
+        "v1"
+      end
+    end
+    {% if "#{SourceInterp.methods.first}".includes?("v2") %}{% raise "macro saw v2" %}{% end %}
+    puts "ok"
+    CRYSTAL
+
+  LIST_OF_BODY_ERRORS = {
+    {"equal", EQUAL_CHECK, EQUAL_CHECK.sub(%q("first"), %q("second")), "same def body"},
+    {"unequal", UNEQUAL_CHECK.sub(%q("second"), %q("first")), UNEQUAL_CHECK, "changed def body"},
+    {"interpolated", INTERPOLATED_CHECK, INTERPOLATED_CHECK.sub(%q("v1"), %q("v2")), "macro saw v2"},
+  }
+
   # The caller reads the emitted body at runtime. Inspecting it from a
   # second macro would mask a missing dependency in the first expansion.
   LIST_OF_DECLARATION_EDITS = {
@@ -107,6 +145,11 @@ module MethodListHook
     {"generic-table", GENERIC_SOURCE, GENERIC_SOURCE.sub("  def spot : UInt8\n    1_u8\n  end\n", ""), "true\n", "false\n"},
     {"late-method", MISSING_SOURCE, MISSING_SOURCE.sub("def go : UInt8\n    1_u8", "def go : UInt8\n    ghost"), "observe\n", "ghost\n"},
     {"emitted-body", EMIT_SOURCE, EMIT_SOURCE.sub("1_u8", "2_u8"), "1\n", "2\n"},
+    {"joined-body", JOINED_SOURCE, JOINED_SOURCE.sub("1_u8", "2_u8"), "1\n", "2\n"},
+    {"list-text", TEXT_SOURCE, TEXT_SOURCE.sub("1_u8", "2_u8"), "false\n", "true\n"},
+    {"interpolated-text", INTERPOLATED_SOURCE, INTERPOLATED_SOURCE.sub("1_u8", "2_u8"), "false\n", "true\n"},
+    {"equal-right", EQUAL_SOURCE, EQUAL_SOURCE.sub(%q("second"), %q("first")), "false\n", "true\n"},
+    {"unequal-right", UNEQUAL_SOURCE, UNEQUAL_SOURCE.sub(%q("second"), %q("first")), "true\n", "false\n"},
   }
 
   # An observed change at the other end could force a full build and

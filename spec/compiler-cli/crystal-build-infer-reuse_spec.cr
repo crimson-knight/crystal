@@ -305,6 +305,28 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  MethodListHook::LIST_OF_BODY_ERRORS.each do |label, original, edited, message|
+    it "checks the #{label} macro diagnostic after a body edit" do
+      with_project("observed-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: false, verify: false)
+        project.write("main.cr", edited)
+        failed, printed, _ = project.build(verify: false)
+        cold, cold_output = cold_literal_build(project)
+        cold.status.exit_code.should eq(1_u8)
+        cold.error.should contain("Error: #{message}")
+        cold_output.should be_nil
+        failed.status.exit_code.should eq(1_u8)
+        failed.error.should eq(cold.error)
+        printed.should be_nil
+        Process.capture(File.join(project.directory, "app")).should eq("ok\n")
+
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: true)
+      end
+    end
+  end
+
   MethodListHook::LIST_OF_DECLARATION_EDITS.each do |label, original, edited, before, after|
     it "checks the #{label} dependency on edit, repeat and undo" do
       with_project("origin-#{label}") do |project|

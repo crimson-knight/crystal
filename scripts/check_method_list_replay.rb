@@ -107,6 +107,21 @@ obligation("No two declared events can reverse", "(and #{direct} #{other} (< eve
 record = source("infer_reuse/source_record")
 required(source("macros/interpreter"), 'note_body_read(emitted, "emit", node.location)', "direct output")
 required(source("macros/methods"), "note_body_read(self, method, name_loc)", "body inspection")
+# A macro's copy starts with the lazy sentinel. Derive which accessor
+# branch materializes it. The original may itself have a parser source.
+syntax = source("syntax/ast")
+required(methods, "dup.with_listed_body(InferReuse::ListedBody.new(self, record))", "listed copy")
+required(methods, "@rare_fields = @rare_fields.try(&.dup)\ndrop_body(source)", "independent source")
+required(methods, "ArrayLiteral.map(list_of_defs) { |entry| entry.for_macro_listing(record) }", "both list routes")
+required(methods, '@record.note_body_read(@original, "body", @original.location)' + "\n@original.body", "read before materialization")
+required(syntax, "self.lazy_body = source\n@body = LAZY_BODY", "install sentinel")
+required(syntax, "@body = source.body_for(self)", "cache first read")
+left_branch, right_branch = extract(syntax, /^body\.same\?\(LAZY_BODY\) \? (\w+) : (\w+)$/, "body accessor")
+dispatch = {"materialize_lazy_body" => 1, "body" => 0}
+puts "(declare-const slot Int)\n(declare-const sentinel Int)"
+puts "(define-fun loads () Int (ite (= slot sentinel) #{dispatch.fetch(left_branch)} #{dispatch.fetch(right_branch)}))"
+obligation("A first body read reaches the listing source", "(= slot sentinel)", "(= loads 1)")
+obligation("A materialized body needs no new load", "(distinct slot sentinel)", "(= loads 0)")
 required(record, "add_def_body_read(filename, a_def.name, location.line_number, ending.line_number)", "body coordinates")
 required(source("semantic/method_missing"), "note_generated_method(owner)\nowner.add_def(a_def)", "synthesized method")
 required(source("semantic/method_lookup"), "note_generated_method(change.type)\nchange.type.add_def change.def", "late copy")
