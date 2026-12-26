@@ -17,23 +17,29 @@ private def build_multi_type(output_path, cache_dir, *extra_args)
 end
 
 describe "`crystal build` with object file workers" do
-  it "round-trips class methods when a type argument has the type parameter's name (#573)" do
+  it "reads the bitcode of a generic class whose type variable has the name of a type argument (#573)" do
+    expected_output = <<-OUTPUT
+      instance Builder(Model)
+      Builder(Model)
+      neighbor Builder(UInt8)
+      Query(Model)
+      instance Query(Model)
+
+      OUTPUT
     with_tempfile("generic-metaclass-cache") do |cache_dir|
       with_temp_executable "generic-metaclass" do |output_path|
-        # Class#to_s(io) needs a runtime receiver only for the specialization.
-        # Request it first for the class and last for the module.
-        result = Process.capture_result(crystal, "build", "--threads", "2", "--stats", "--resident-modules", "2",
-          "-o", output_path, fixture_path("generic-metaclass.cr"),
-          env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
-        result.output.should contain("object files were built by 2 worker processes")
-        Process.capture_result(output_path).should(be_success).output.should eq(<<-OUTPUT)
-          instance Builder(Model)
-          Builder(Model)
-          neighbor Builder(UInt8)
-          Query(Model)
-          instance Query(Model)
-
-          OUTPUT
+        # `Class#to_s(io)` takes the class as an argument for an instance and
+        # not for the generic type: with one name for both functions, the
+        # bitcode calls one of them with the arguments of the other. The
+        # program asks for the instance first for the class, and last for the
+        # module.
+        {"no previous .o files were reused", "all previous .o files were reused"}.each do |expected_reuse|
+          build = Process.capture_result(crystal, "build", "--threads", "2", "--stats", "--resident-modules", "2",
+            "-o", output_path, fixture_path("generic-metaclass.cr"),
+            env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
+          build.output.should contain(expected_reuse)
+          Process.capture_result(output_path).should(be_success).output.should eq(expected_output)
+        end
       end
     end
   end
