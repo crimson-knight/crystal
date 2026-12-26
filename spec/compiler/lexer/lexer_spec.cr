@@ -596,6 +596,65 @@ describe "Lexer" do
     token.value.should eq("\"")
   end
 
+  describe "#next_token" do
+    it "finishes a multiline quoted symbol at the end of the input" do
+      lexer = Lexer.new(":\"a\nb\"")
+      lexer.next_token.value.should eq("a\nb")
+      last = lexer.next_token
+      last.type.should eq(t :EOF)
+      last.line_number.should eq(2_u8)
+      last.column_number.should eq(3_u8)
+    end
+
+    context "at the boundary between a quoted symbol and the next token" do
+      {
+        {"single line", "a", "a", 1_u8, 5_u8},
+        {"raw newline", "a\nb", "a\nb", 2_u8, 3_u8},
+        {"empty closing line", "a\n", "a\n", 2_u8, 2_u8},
+        {"repeated newlines", "a\n\nb", "a\n\nb", 3_u8, 3_u8},
+        {"CRLF", "a\r\nb", "a\r\nb", 2_u8, 3_u8},
+        {"escaped physical break", "a\\\nb", "a\nb", 2_u8, 3_u8},
+        {"escape sequence", "a\\nb", "a\nb", 1_u8, 8_u8},
+        {"Unicode column", "a\n日", "a\n日", 2_u8, 3_u8},
+      }.each do |description, input, value, line, column|
+        it "tracks the source position after a quoted symbol with #{description}" do
+          source = ":\"#{input}\""
+          lexer = Lexer.new("#{source};after\nnext_word")
+          lexer.wants_raw = true
+          symbol = lexer.next_token
+          symbol.type.should eq(t :SYMBOL)
+          symbol.raw.should eq(source)
+          symbol.value.should eq(value)
+          symbol.line_number.should eq(1_u8)
+          symbol.column_number.should eq(1_u8)
+
+          separator = lexer.next_token
+          separator.type.should eq(t :OP_SEMICOLON)
+          separator.line_number.should eq(line)
+          separator.column_number.should eq(column)
+          lexer.next_token.value.should eq("after")
+          lexer.next_token.type.should eq(t :NEWLINE)
+          following = lexer.next_token
+          following.value.should eq("next_word")
+          following.line_number.should eq(line + 1_u8)
+          following.column_number.should eq(1_u8)
+        end
+      end
+    end
+
+    context "just past the boundary of an unterminated quoted symbol" do
+      {":\"a\nb", ":\"a\nb\\"}.each do |source|
+        it "points to the opening quote of #{source.inspect}" do
+          error = expect_raises(SyntaxException, "unterminated quoted symbol") do
+            Lexer.new(source).next_token
+          end
+          error.line_number.should eq(1_u8)
+          error.column_number.should eq(2_u8)
+        end
+      end
+    end
+  end
+
   it "lexes symbol with backslash (#2187)" do
     lexer = Lexer.new %(:"\\\\")
     token = lexer.next_token
