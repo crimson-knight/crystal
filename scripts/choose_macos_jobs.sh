@@ -51,10 +51,10 @@
 #     other condition counts as compiled on macOS. Those revisions do not
 #     count.
 #
-# Only the macOS jobs follow this decision. Every Linux job runs on every
-# event, every merged change runs the whole macOS suite on its push to
-# incremental-compilation, and every release tag runs it again on the tagged
-# commit (release.yml does not wait for that run).
+# The workflow also supplies LINUX_ARCHES_OUTPUT for the two Linux matrices.
+# Both run x86_64. A platform match also selects aarch64. A Linux-only file
+# can require ARM tests even when its skip_file excludes macOS. The existing
+# stdout contract remains one line, run or skip, for the macOS consumers.
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames
@@ -63,6 +63,9 @@
 # commits (fetch-depth: 0).
 #
 # Inputs, from the workflow:
+#   LINUX_ARM_PATHS       additional Linux ARM roles, using the same glob syntax
+#   LINUX_ARCHES_OUTPUT   output path for the Linux matrix. When supplied
+#                         on a pull request, LINUX_ARM_PATHS is required.
 #   EVENT_NAME            github.event_name
 #   BASE_SHA              github.event.pull_request.base.sha (pull requests)
 #   HEAD_SHA              github.event.pull_request.head.sha (pull requests)
@@ -114,8 +117,29 @@ readonly skip_file_term_regex='^[[:space:]]*(!?)flag\?(\([[:space:]]*:([a-z0-9_]
 readonly flags_macos_arm64_lacks='linux|win32|windows|wasi|wasm32|gnu|musl|android|freebsd|openbsd|netbsd|dragonfly|solaris|x86_64|i386|arm|armhf'
 readonly flags_macos_arm64_has='darwin|macos|apple|unix|aarch64'
 
+# The existing OS branch check handles shared code. Check CPU flags too and
+# retain Linux code before applying the macOS-only skip_file exclusion.
+readonly linux_arm_branch='flag\?[[:space:]]*\(?[[:space:]]*(:|")(aarch64|arm64|x86_64|linux|gnu|musl)"?([^A-Za-z0-9_]|$)|\.(aarch64|arm64|x86_64|linux)\?'
+# Also catch unlisted code that spells an architecture as a triple, a
+# quoted name or a regex, and shared operations sensitive to CPU ordering.
+readonly arm_words='(^|[^[:alnum:]_])(aarch64|arm64|Atomic|Float32x4|Int32x4|:acquire|:release|:relaxed|:acq_rel|:seq_cst)([^[:alnum:]_]|$)'
+linux_only_reason=""
+
 decide() {
   local decision="$1" reason="$2"
+  local arches='["x86_64","aarch64"]'
+  if [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]]; then
+    if [[ "$decision" == run ]]; then
+      echo "Linux aarch64: run ($reason)" >&2
+    elif [[ -n "$linux_only_reason" ]]; then
+      echo "Linux aarch64: run ($linux_only_reason)" >&2
+    else
+      arches='["x86_64"]'
+      echo "Linux aarch64: skip (portable pull request)" >&2
+    fi
+    printf 'linux_arches=%s\n' "$arches" >>"$LINUX_ARCHES_OUTPUT" ||
+      refuse "cannot write the Linux architecture selection"
+  fi
   echo "macOS jobs: ${decision} (${reason})" >&2
   echo "${decision}"
   exit 0
@@ -168,6 +192,16 @@ for pattern in "${list_of_patterns[@]}"; do
     refuse "NATIVE_BINDING_PATHS pattern '${pattern}' uses a character or a '**' this script does not read"
   list_of_regexes+=("${regex}")
 done
+
+if [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]]; then
+  read -r -d "" -a linux_patterns <<<"${LINUX_ARM_PATHS:-}" || true
+  [[ "${#linux_patterns[@]}" != 0 ]] || refuse "LINUX_ARM_PATHS is empty"
+  linux_regexes=()
+  for pattern in "${linux_patterns[@]}"; do
+    regex="$(pattern_regex "$pattern")" || refuse "invalid LINUX_ARM_PATHS pattern '$pattern'"
+    linux_regexes+=("$regex")
+  done
+fi
 
 merge_base="$(git merge-base "${base_sha}" "${head_sha}")" ||
   refuse "git finds no merge base of ${base_sha} and ${head_sha}; the checkout needs their history"
@@ -238,14 +272,16 @@ skips_macos_arm64() {
   [[ "${excludes_macos}" == true ]]
 }
 
-# native_content FILE KIND: prints why FILE counts and returns true when FILE,
+# native_content FILE KIND: prints why FILE counts and returns 0 when FILE,
 # at the merge base or at the head, is code macOS arm64 compiles that
 # declares a C library or a C-ABI entry point (KIND `source` only), or that
-# branches on an operating system (KIND `source` or `spec`).
+# branches on an operating system (KIND `source` or `spec`). Returns 3 for a
+# Linux or CPU branch that needs ARM testing alone and 1 for portable code.
 # A revision without the file is passed over; a file git lists but cannot
 # read refuses (exit 2), so the decision fails instead of skipping.
 native_content() {
   local changed_file="$1" kind="$2" revision listing contents
+  local linux_match=""
   for revision in "${merge_base}" "${head_sha}"; do
     listing="$(git ls-tree -r --name-only "${revision}" -- "${changed_file}")" ||
       refuse "git cannot list ${changed_file} at ${revision}"
@@ -254,7 +290,16 @@ native_content() {
       refuse "git cannot read ${changed_file} at ${revision}"
     contents="$(code_of "${contents}")" ||
       refuse "cannot read the code of ${changed_file} at ${revision}"
-    if skips_macos_arm64 "${contents}"; then
+    if [[ "$changed_file" =~ (^|[/_.-])(aarch64|arm64)([/_.-]|$) ||
+          "$contents" =~ $linux_arm_branch || "$contents" =~ $arm_words ]]; then
+      linux_match="$changed_file selects Linux or an architecture"
+    fi
+    # A Darwin exclusion can leave assembly and new C bindings live on
+    # Linux. Sample and library sources are additional Linux inputs only.
+    if [[ "$kind" == linux ]] || skips_macos_arm64 "$contents"; then
+      if [[ "$contents" =~ $declaration_regex || "$contents" =~ $platform_branch_regex ]]; then
+        linux_match="$changed_file contains platform code outside the Mac scan"
+      fi
       continue
     fi
     if [[ "${kind}" == source ]] && grep -qE "${declaration_regex}" <<<"${contents}"; then
@@ -266,6 +311,12 @@ native_content() {
       return 0
     fi
   done
+  # A Mac match on either revision takes precedence. Return 3 only after
+  # checking both revisions so a rename or removal cannot hide a Mac match.
+  if [[ -n "$linux_match" ]]; then
+    echo "$linux_match"
+    return 3
+  fi
   return 1
 }
 
@@ -277,6 +328,7 @@ while IFS= read -r changed_file; do
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
     src/*.cr | spec/*.cr) ;;
+    samples/*.cr | lib/*.cr) [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]] || continue ;;
     *) continue ;;
   esac
   for regex in "${list_of_regexes[@]}"; do
@@ -294,6 +346,17 @@ list_of_matches=()
 while IFS= read -r changed_file; do
   [[ -n "${changed_file}" ]] || continue
   changed_count=$((changed_count + 1))
+  if [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]]; then
+    for regex in "${linux_regexes[@]}"; do
+      if [[ "$changed_file" =~ $regex ]]; then
+        linux_only_reason="$changed_file matches LINUX_ARM_PATHS"
+        break
+      fi
+    done
+    case "$changed_file" in
+      \"*|*.c|*.cpp|*.cc|*.h|*.hpp|*.s|*.S) linux_only_reason="$changed_file is a native or quoted path" ;;
+    esac
+  fi
   for regex in "${list_of_regexes[@]}"; do
     if [[ "${changed_file}" =~ ${regex} ]]; then
       list_of_matches+=("${changed_file} (listed)")
@@ -302,26 +365,20 @@ while IFS= read -r changed_file; do
   done
   case "${changed_file}" in
     src/crystal/system/win32/* | src/crystal/system/wasi/* | src/*/x86_64[-_]*.cr | src/*/i386[-_]*.cr) continue ;;
-    src/*.cr)
+    src/*.cr | spec/*.cr | samples/*.cr | lib/*.cr)
+      case "$changed_file" in
+        src/*) kind=source ;;
+        spec/*) kind=spec ;;
+        *) [[ -n "${LINUX_ARCHES_OUTPUT:-}" ]] || continue; kind=linux ;;
+      esac
       # native_content runs in a subshell, so its refusal (exit 2) is
       # passed on here rather than read as "not native".
       content_status=0
-      reason="$(native_content "${changed_file}" source)" || content_status=$?
+      reason="$(native_content "${changed_file}" "$kind")" || content_status=$?
       case "${content_status}" in
         0) list_of_matches+=("${changed_file} (${reason})") ;;
         1) ;;
-        *) exit 2 ;;
-      esac
-      ;;
-    spec/*.cr)
-      # A spec file counts only for an operating system branch: its C
-      # library declarations are fixtures, and compiler specs hold `lib` and
-      # `fun` inside the Crystal source strings they compile.
-      content_status=0
-      reason="$(native_content "${changed_file}" spec)" || content_status=$?
-      case "${content_status}" in
-        0) list_of_matches+=("${changed_file} (${reason})") ;;
-        1) ;;
+        3) linux_only_reason="$reason" ;;
         *) exit 2 ;;
       esac
       ;;

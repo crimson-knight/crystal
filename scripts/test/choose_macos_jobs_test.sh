@@ -81,6 +81,12 @@ workflow_native_binding_paths="$(awk '
   reading { print }
 ' "${WORKFLOW}")"
 readonly workflow_native_binding_paths
+workflow_linux_arm_paths="$(awk '
+  /^  LINUX_ARM_PATHS: >-$/ { reading = 1; next }
+  reading && /^ {0,2}[^ ]/ { exit }
+  reading { print }
+' "$WORKFLOW")"
+readonly workflow_linux_arm_paths
 pattern_count="$(wc -w <<<"${workflow_native_binding_paths}" | tr -d ' ')"
 if [[ "${pattern_count}" -lt 30 ]]; then
   echo "FAIL reading NATIVE_BINDING_PATHS from ${WORKFLOW}: ${pattern_count} patterns"
@@ -332,6 +338,135 @@ expect_decision run "a workflow_dispatch" workflow_dispatch "" ""
 expect_decision run "a pull_request_target" pull_request_target "" ""
 expect_decision run "a schedule" schedule "" ""
 expect_decision run "an empty event name" "" "" ""
+
+# The producer, eight slices, and coverage must use the same architecture set.
+check_linux_matrix() {
+  local build test
+  build="$(sed -n '/^  linux-build:$/,/^  linux:$/p' "$WORKFLOW")"
+  test="$(sed -n '/^  linux:$/,/^  [a-z][-a-z0-9]*:$/p' "$WORKFLOW")"
+  grep -Fqx '    needs: [macos-decision]' <<<"$build" &&
+    grep -Fqx '    needs: [linux-build, macos-decision]' <<<"$test" &&
+    grep -Fq 'arch: &linux-architectures ${{ fromJSON(needs.macos-decision.outputs.linux_arches' <<<"$build" &&
+    grep -Fqx '        arch: *linux-architectures' <<<"$test" &&
+    grep -Fqx '        part: [std, release-0of2, release-1of2, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]' <<<"$test" &&
+    grep -Fqx '      linux_arches: ${{ steps.choose.outputs.linux_arches }}' "$WORKFLOW" &&
+    grep -Fqx '          LINUX_ARCHES: ${{ needs.macos-decision.outputs.linux_arches }}' "$WORKFLOW" &&
+    grep -Fq 'LINUX_ARCHES_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh' "$WORKFLOW"
+}
+
+if ! check_linux_matrix; then
+  echo "FAIL Linux matrix wiring"
+  failure_count=$((failure_count + 1))
+fi
+
+expect_architectures() {
+  local expected="$1" description="$2" event="$3" head="$4" status=0
+  local file="$fixture_directory/arches" reason="$fixture_directory/reason" output
+  : >"$file"
+  case_count=$((case_count + 1))
+  output="$(cd "$repository" && EVENT_NAME="$event" BASE_SHA="$base_sha" HEAD_SHA="$head" \
+    NATIVE_BINDING_PATHS="$workflow_native_binding_paths" LINUX_ARM_PATHS="$workflow_linux_arm_paths" \
+    LINUX_ARCHES_OUTPUT="$file" "$CHOOSE" 2>"$reason")" || status=$?
+  if [[ "$expected" == error ]]; then
+    if [[ "$status" == 2 && -z "$output" && ! -s "$file" ]] &&
+       grep -qF 'HEAD_SHA is empty for a pull request' "$reason"; then
+      echo "ok   $description: refused before matrix publication"
+      return
+    fi
+  elif [[ "$status" == 0 && "$(cat "$file")" == "linux_arches=$expected" ]] &&
+       grep -qE '^Linux aarch64: (run|skip) \(.+\)$' "$reason"; then
+    echo "ok   $description: $expected"
+    return
+  fi
+  echo "FAIL $description: exit $status, expected $expected, got $(cat "$file")"
+  failure_count=$((failure_count + 1))
+}
+
+both='["x86_64","aarch64"]'
+portable='["x86_64"]'
+expect_architectures "$portable" "empty diff" pull_request "$base_sha"
+expect_architectures "$portable" "documentation only" pull_request "$docs_head_sha"
+expect_architectures "$portable" "portable implementation" pull_request "$(pull_request plain change src/string.cr)"
+expect_architectures "$both" "one native path" pull_request "$(pull_request native change src/lib_c.cr)"
+expect_architectures "$both" "only Linux builds this ARM file" pull_request \
+  "$(pull_request linux-arm change src/syscall/aarch64-linux.cr)"
+expect_architectures "$both" "deleted ARM code" pull_request \
+  "$(pull_request arm-deleted git rm -q src/syscall/aarch64-linux.cr)"
+expect_architectures "$both" "new ARM branch in a spec" pull_request \
+  "$(pull_request arm-spec put_file spec/std/native_spec.cr '{%% if flag?(:aarch64) %%}\n{%% end %%}\n')"
+expect_architectures "$both" "new architecture guard in source" pull_request \
+  "$(pull_request arm-source put_file src/cpu.cr 'if target.aarch64?\n  host\nend\n')"
+expect_architectures "$both" "Linux changed to Mac on the same path" pull_request \
+  "$(pull_request different-platform put_file src/syscall/aarch64-linux.cr 'asm("svc #0")\n')"
+expect_architectures "$both" "a Linux-only source file" pull_request \
+  "$(pull_request linux-only put_file src/target.cr '{%% skip_file unless flag?(:linux) %%}\n')"
+expect_architectures "$portable" "an architecture in a comment" pull_request \
+  "$(pull_request arm-doc put_file src/comment.cr '# flag?(:aarch64)\n')"
+expect_architectures "$both" "moved out of the native list" pull_request \
+  "$(pull_request native-out git mv src/lib_c/aarch64-darwin/c/stdlib.cr tools/moved.cr)"
+expect_architectures "$both" "moved into the native list" pull_request \
+  "$(pull_request native-in git mv tools/helper.cr src/lib_c/helper.cr)"
+expect_architectures "$both" "integration branch push" push ""
+GITHUB_REF=refs/tags/v1.22.3-incremental-12 expect_architectures "$both" "release tag" push ""
+expect_architectures "$both" "manual" workflow_dispatch ""
+expect_architectures "$both" "missing event" "" ""
+expect_architectures error "missing head" pull_request ""
+for bad in "" 'src/**/wrong'; do
+  status=0
+  : >"$fixture_directory/arches"
+  EVENT_NAME=pull_request BASE_SHA="$base_sha" HEAD_SHA="$docs_head_sha" \
+    NATIVE_BINDING_PATHS="$workflow_native_binding_paths" LINUX_ARM_PATHS="$bad" \
+    LINUX_ARCHES_OUTPUT="$fixture_directory/arches" "$CHOOSE" >"$fixture_directory/stdout" 2>"$fixture_directory/stderr" || status=$?
+  case_count=$((case_count + 1))
+  if [[ "$status" != 2 || -s "$fixture_directory/arches" || -s "$fixture_directory/stdout" ]] ||
+     ! grep -qF 'LINUX_ARM_PATHS' "$fixture_directory/stderr"; then
+    echo "FAIL invalid Linux ARM path list: $bad"
+    failure_count=$((failure_count + 1))
+  fi
+done
+
+# A path can be ARM-sensitive without mentioning a CPU. Keep testing the Mac
+# decision too: the Linux safety net must leave the old Mac contract intact.
+expect_linux_only() {
+  local head
+  head="$(pull_request "arm-neighbor-$case_count" "$@")"
+  expect_decision skip "Mac decision stays separate for $2" pull_request "$base_sha" "$head"
+  expect_architectures "$both" "ARM-sensitive $2" pull_request "$head"
+}
+for path in \
+  src/atomic.cr src/primitives.cr src/compiler/crystal/codegen/call.cr \
+  src/compiler/crystal/codegen/line_patch_dwarf.cr src/mutex.cr src/crystal/rw_lock.cr \
+  src/sync/mu.cr src/channel.cr src/channel/select.cr src/fiber/stack_pool.cr \
+  src/fiber/execution_context/scheduler.cr src/crystal/scheduler.cr \
+  src/crystal/mica/regex/lazy_dfa.cr src/crystal/big_num/integer.cr src/float32x4.cr src/int32x4.cr \
+  spec/std/atomic_spec.cr spec/std/thread/race_spec.cr spec/std/fiber/execution_context/pool_spec.cr \
+  spec/compiler/codegen/c_union_spec.cr spec/compiler-cli/fixtures/foreign_exception.cpp \
+  spec/compiler/data/loader/foo.c samples/Makefile samples/mt_gc_test.cr; do
+  expect_linux_only change "$path"
+done
+expect_linux_only put_file src/newcpu.cr '{%% skip_file if flag?(:darwin) %%}\nlib LibC\nend\nasm("dmb ish")\n'
+expect_linux_only put_file spec/std/not_apple_spec.cr '{%% skip_file if flag?(:apple) %%}\n'
+expect_linux_only put_file src/new_lock.cr 'state = Atomic(Int32).new(0)\n'
+expect_linux_only put_file src/new_order.cr 'state.get(:acquire)\n'
+expect_linux_only put_file src/new_simd.cr 'v = Int32x4.new(0)\n'
+expect_linux_only put_file src/new_arch.cr 'case target.architecture\nwhen "aarch64"\nend\n'
+expect_linux_only put_file samples/arch.cr 'case host\nwhen /aarch64|arm64/\nend\n'
+expect_linux_only put_file lib/demo/asm.cr '{%% if flag?(:arm64) %%}\n{%% end %%}\n'
+expect_architectures "$portable" "plain library file" pull_request \
+  "$(pull_request simple-library put_file lib/demo/plain.cr 'X = 1\n')"
+expect_architectures "$portable" "unrelated sample" pull_request "$(pull_request simple-sample change samples/fibonacci.cr)"
+expect_architectures "$portable" "lock words in comments" pull_request \
+  "$(pull_request comment-only put_file src/plain.cr '# Atomic :release Float32x4 "arm64"\n')"
+
+status=0
+EVENT_NAME=push LINUX_ARCHES_OUTPUT="$fixture_directory" "$CHOOSE" >"$fixture_directory/stdout" \
+  2>"$fixture_directory/stderr" || status=$?
+case_count=$((case_count + 1))
+if [[ "$status" != 2 || -s "$fixture_directory/stdout" ]] ||
+   ! grep -qF 'cannot write the Linux architecture selection' "$fixture_directory/stderr"; then
+  echo "FAIL unreadable Linux output destination"
+  failure_count=$((failure_count + 1))
+fi
 
 # A decision that cannot be made fails instead of skipping.
 expect_decision error "a pull request without a base commit" pull_request "" "${docs_head_sha}"
