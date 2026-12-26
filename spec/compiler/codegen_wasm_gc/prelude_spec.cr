@@ -259,6 +259,20 @@ describe "WasmGC prelude" do
     end
 
     context "just past the boundary" do
+      it "accepts a negative read but requires an unsigned index and a value for assignment" do
+        source = "bytes = [1_u8]\n"
+        program = source + "bytes[0_u32] = 255_u8\nputs bytes[-1]"
+        run_managed_source(program).should eq("255\n")
+        run_managed_source(program, release: true).should eq("255\n")
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:2:/) do
+          compile_refusal(source + "bytes[-1] = 7_u8")
+        end
+        (error.message || "").should contain("UInt32")
+        {"bytes.[]=(0_u32)", "bytes.[]=()"}.each do |call|
+          expect_raises(ManagedCompilationError, /wrong number of arguments/) { compile_refusal(source + call) }
+        end
+      end
+
       it "refuses to write an unused slot even when capacity remains" do
         expect_raises(Exception, /Index out of bounds/) do
           run_managed_source("Array(UInt8).new(1_u8)[0_u32] = 0_u8")

@@ -322,7 +322,9 @@ describe "WasmGC concrete storage" do
         puts "minimum"
       end
       CRYSTAL
-    run_managed_source(source).should eq("9223372036854775807\n18446744073709551615\nhigh\nlow\nproduct\nminimum\n")
+    expected = "9223372036854775807\n18446744073709551615\nhigh\nlow\nproduct\nminimum\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
   end
 end
 

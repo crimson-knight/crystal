@@ -87,6 +87,8 @@ check_platform() {
     eval "$exports"
     test "$(command -v node)" = "$WASM32_TOOLS_DIR/gc-node-25/$2/bin/node"
     case ":$PATH:" in *":$WASM32_TOOLS_DIR/binaryen/bin:"*) ;; *) exit 1 ;; esac
+    case ":$PATH:" in *":$WASM32_TOOLS_DIR/wasmtime:$WASM32_TOOLS_DIR/wasm-ld:"*) ;; *) exit 1 ;; esac
+    test "$CRYSTAL_SPEC_WASM32_LIBS" = "$WASM32_TOOLS_DIR/wasm-libs"
     test -z "${CHROME:-}"
   ' sh "$installer" "$folder" >log 2>&1; then
     fail "$platform exports"

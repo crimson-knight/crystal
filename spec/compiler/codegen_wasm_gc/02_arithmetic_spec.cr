@@ -19,7 +19,9 @@ describe "wasm32-gc rung 02" do
         puts "too low"
       end
       CRYSTAL
-    run_managed_source(source).should eq("-2147483648\n4294967295\n255\ntoo high\ntoo low\n")
+    expected = "-2147483648\n4294967295\n255\ntoo high\ntoo low\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
   end
 
   it "keeps checked arithmetic in a release module" do
@@ -45,5 +47,6 @@ describe "wasm32-gc rung 02" do
       CRYSTAL
     expected = "-1\n3.5\n2147483647\noverflow\n"
     run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
   end
 end
