@@ -32,11 +32,17 @@ module Crystal::WasmGC
       members = type.is_a?(MultiType) ? type.concrete_types : [type] of Type
       members.each do |member|
         concrete = member.remove_alias.remove_typedef
-        # The constructor checks finalize even for a class with no finalizer.
-        next if name == "bytesize" || name == "call" || name == "finalize"
-        builtin = prelude_type?(concrete, program)
+        # Constructors check finalize even for a class with no finalizer.
+        next if name == "finalize"
+        # In String | Int32 and Proc | String queries, the missing arm is
+        # known to be absent in both preludes. Char and String::Builder
+        # have bytesize in the native library, so keep the receiver here.
+        next if name == "bytesize" && concrete.is_a?(IntegerType)
+        next if name == "call" && concrete == program.string
         available = macro_query ? !!concrete.has_def?(name) : !!concrete.filter_by_responds_to(name)
-        next if available && !(builtin && (name.starts_with?("wasm_") || name == "to_buffer"))
+        next if available && !managed_helper?(name)
+        builtin = prelude_type?(concrete, program)
+        next if available && !builtin
         next unless builtin || inherited_native_method?(concrete, name, program)
         query = macro_query ? "has_method?" : "responds_to?"
         node.raise "wasm32-gc does not support #{query}(:#{name}) on #{concrete} with the managed prelude"
@@ -67,12 +73,34 @@ module Crystal::WasmGC
       end
     end
 
-    private def self.prelude_type?(type : Type, program : Program) : Bool
-      return true if type == program.string || type.is_a?(PrimitiveType | ProcInstanceType)
-      if type.is_a?(GenericClassInstanceType)
-        return type.generic_type == program.array || type.generic_type == program.hash_type
+    private def self.managed_helper?(name : String) : Bool
+      case name
+      when "wasm_bytes", "wasm_bytesize", "wasm_size", "to_buffer", "from_buffer", "from_prefix", "position_of", "key_index"
+        true
+      else
+        false
       end
-      false
+    end
+
+    # A query on the class object can also depend on a missing library
+    # method. Check the corresponding declaration and its resolved parents.
+    # The four common root families use the narrower native lists above.
+    private def self.prelude_type?(type : Type, program : Program) : Bool
+      instance = type.instance_type.devirtualize
+      partial_library?(instance, program) || instance.ancestors.any? { |ancestor| partial_library?(ancestor, program) }
+    end
+
+    private def self.partial_library?(type : Type, program : Program) : Bool
+      owner = type.is_a?(GenericInstanceType) ? type.generic_type.as(Type) : type
+      case owner
+      when PrimitiveType, program.number, program.float, program.int, program.string,
+           program.proc, program.array, program.hash_type, program.range, program.slice,
+           program.regex, program.indexable, program.enumerable, program.tuple, program.named_tuple,
+           program.static_array, program.pointer, program.enum
+        true
+      else
+        owner == program.string.lookup_name("Builder")
+      end
     end
   end
 end

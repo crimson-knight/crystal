@@ -497,9 +497,60 @@ describe "WasmGC resolved queries" do
         run_managed_source(source).should eq(expected)
         run_managed_source(source, release: true).should eq(expected)
       end
+
+      it "keeps an application's own builder and helper names distinct from library declarations" do
+        source = <<-'CRYSTAL'
+          module Project
+            class Builder
+              def from_buffer : String
+                "ready"
+              end
+            end
+          end
+          puts Project::Builder.new.responds_to?(:from_buffer)
+          puts Project::Builder.new.responds_to?(:capacity)
+          puts {{Project::Builder.has_method?(:from_buffer)}}
+          puts {{Project::Builder.has_method?(:bytesize)}}
+          CRYSTAL
+        expected = "true\nfalse\ntrue\nfalse\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
     end
 
     context "just past the boundary" do
+      it "limits the bytesize exception to receivers with a proven answer" do
+        expect_refusal(1, "responds_to?(:bytesize)", "puts 'a'.responds_to?(:bytesize)")
+        expect_refusal(1, "responds_to?(:bytesize)", "puts String::Builder.new.responds_to?(:bytesize)")
+        expect_refusal(1, "has_method?(:bytesize)", "puts {{Char.has_method?(:bytesize)}}")
+        expect_refusal(2, "has_method?(:bytesize)", "alias Data = Slice(UInt8)\nputs {{Data.has_method?(:bytesize)}}")
+      end
+
+      it "checks ancestors, included generic modules and class methods on specialized types" do
+        expect_refusal(3, "responds_to?(:capacity)", "class Output < String::Builder\nend\nputs Output.new.responds_to?(:capacity)")
+        expect_refusal(1, "responds_to?(:build)", "puts Array(Int32).responds_to?(:build)")
+        expect_refusal(1, "has_method?(:first)", "puts {{Array.has_method?(:first)}}")
+        expect_refusal(7, "has_method?(:map)", <<-'CRYSTAL')
+          class Names
+            include Enumerable(String)
+            def each(& : String ->) : Nil
+              yield "name"
+            end
+          end
+          puts {{Names.has_method?(:map)}}
+          CRYSTAL
+      end
+
+      it "rejects answers based on managed-only class and private helper names" do
+        expect_refusal(1, "responds_to?(:from_buffer)", "puts String.responds_to?(:from_buffer)")
+        expect_refusal(1, "has_method?(:position_of)", "puts {{Array(Int32).has_method?(:position_of)}}")
+        expect_refusal(1, "has_method?(:key_index)", "puts {{Hash(String, Int32).has_method?(:key_index)}}")
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:1:/) do
+          compile_refusal("puts {{String::Builder.has_method?(:capacity)}}", release: true)
+        end
+        (error.message || "").should contain("wasm32-gc does not support has_method?(:capacity) on String::Builder")
+      end
+
       it "refuses inherited names on user classes, structs, exceptions and class objects" do
         expect_refusal(3, "responds_to?(:to_s)", "class Point\nend\nputs Point.new.responds_to?(:to_s)")
         expect_refusal(3, "responds_to?(:hash)", "struct Point\nend\nputs Point.new.responds_to?(:hash)")
