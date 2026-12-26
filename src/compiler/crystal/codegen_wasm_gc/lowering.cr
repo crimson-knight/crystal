@@ -743,12 +743,12 @@ module Crystal::WasmGC
       # Direct methods copy at argument evaluation. Dispatch and proc
       # calls retain the locations until every argument has run.
       deferred = targets.size > 1 || proc_call?(targets.first)
-      arguments = node.args.map_with_index(0_u32) do |argument, position|
+      arguments = node.args.map_with_index do |argument, position|
         visit(argument) unless deferred
         index = @frame.reserve(@plan.storage(argument.type))
         @frame.types[index] = argument.type
         if deferred
-          delayed = argument_home?(node, targets, argument, position) ? defer_read(index, argument.type) : nil
+          delayed = argument_home?(node, targets, argument, position.to_u32) ? defer_read(index, argument.type) : nil
           visit(argument, read: delayed)
         else
           transfer(argument)
