@@ -483,6 +483,20 @@ describe "WasmGC resolved queries" do
       it "folds a known negative byte-count query" do
         run_managed_source("puts 1.responds_to?(:bytesize)").should eq("false\n")
       end
+
+      it "preserves the constructor's finalize check for both guest containers" do
+        source = <<-'CRYSTAL'
+          list = Array(Int32).new
+          table = Hash(String, Int32).new
+          puts list.responds_to?(:finalize)
+          puts table.responds_to?(:finalize)
+          puts list.responds_to?(:size)
+          puts table.responds_to?(:size)
+          CRYSTAL
+        expected = "false\nfalse\ntrue\ntrue\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
+      end
     end
 
     context "just past the boundary" do

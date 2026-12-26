@@ -27,9 +27,10 @@ module Crystal::WasmGC
         concrete = member.remove_alias.remove_typedef
         next unless prelude_type?(concrete, program)
         name = node.name
-        # These two predicates have matching positive and negative cases
-        # even when only one member of the union supplies the operation.
-        next if name == "bytesize" || name == "call"
+        # The two preludes agree on byte counts and callable members.
+        # Both forms of the compiler-generated constructor also query
+        # finalize, which the built-in containers lack in both preludes.
+        next if name == "bytesize" || name == "call" || name == "finalize"
         if concrete.filter_by_responds_to(name) && !name.starts_with?("wasm_") && name != "to_buffer"
           next
         end
