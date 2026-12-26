@@ -163,6 +163,36 @@ describe Crystal::InferReuse::FileEdit do
     end
   end
 
+  {
+    {"quoted symbol", "  puts :\"a\n    # one\"\n"},
+    {"plain closing text", "  puts :\"a\n    one\"\n"},
+    {"percent literal", "  puts %(a\n    # one)\n"},
+    {"heredoc", "  puts <<-TXT\n    # one\n    TXT\n"},
+    {"regular expression", "  puts /a\n    # one/x.source\n"},
+    {"string array", "  puts %w(a\n    # one).last\n"},
+  }.each do |description, literal|
+    it "keeps the last line of a multiline #{description} outside the next method" do
+      before = "class Runner\n#{literal}  def spare(x : Int32) : Int32\n    1\n  end\nend\n"
+      changed = before.sub("one", "two")
+      {changed, changed.sub("x : Int32", "x : Int64")}.each do |after|
+        { {before, after}, {after, before} }.each do |original, edited|
+          refusal = expect_raises(Crystal::InferReuse::Refusal) do
+            Crystal::InferReuse::FileEdit.compare(Crystal::Program.new, "main.cr", original, edited)
+          end
+          refusal.message.should eq("main.cr:3 changed outside a method body")
+        end
+      end
+    end
+  end
+
+  it "finds the body edit below an unchanged multiline quoted symbol" do
+    before = "class Runner\n  puts :\"a\n    # one\"\n  def other : Int32\n    1\n  end\nend\n"
+    edit = compare(before.sub("    1", "    2"), before)
+    edit.bodies_only?.should be_true
+    edit.list_of_changed_defs.size.should eq(1_u8)
+    edit.list_of_changed_defs.first.old_line.should eq(4_u8)
+  end
+
   it "moves only the documentation belonging to the method" do
     plain = "class Sample\n  def other; end\nend\n"
     documented = plain.sub("  def other", "  # First\n  #\n  # Last\n  def spare; end\n  def other")

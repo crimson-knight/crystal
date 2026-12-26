@@ -2602,9 +2602,6 @@ module Crystal
               io << consume_string_unicode_escape
             when '0', '1', '2', '3', '4', '5', '6', '7'
               io.write_byte consume_octal_escape(char)
-            when '\n'
-              incr_line_number nil
-              io << '\n'
             when '\0'
               raise "unterminated quoted symbol", line, column
             else
@@ -2617,6 +2614,9 @@ module Crystal
           else
             io << char
           end
+          # Count a physical LF, including one after a backslash. The next
+          # call to next_char advances to column one of the new line.
+          incr_line_number 0 if char == '\n'
         end
 
         @token.type = :SYMBOL
