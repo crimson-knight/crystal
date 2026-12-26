@@ -239,9 +239,9 @@ env:
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
-    scripts/run_mac_incremental.py
     scripts/check_macos_compiler_links.sh
     scripts/check_spec_group_files_ran.sh
+    scripts/run_mac_incremental.py
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
