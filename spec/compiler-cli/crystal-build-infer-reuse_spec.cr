@@ -94,6 +94,19 @@ private def with_project(name, &)
   end
 end
 
+# Compile the same path with a new cache and a separate output, so even
+# a failing control leaves the server's last successful executable intact.
+private def cold_literal_build(project : InferReuseProject) : {Process::Result, String?}
+  with_tempfile("infer-reuse-literal-control") do |directory|
+    Dir.mkdir_p(directory)
+    executable = File.join(directory, "cold")
+    env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
+    result = capture_result_within([crystal, "build", "main.cr", "-o", executable], env: env, chdir: project.directory)
+    printed = result.status.exit_code == 0 ? Process.capture(executable) : nil
+    {result, printed}
+  end
+end
+
 private def expect_build(project, expected_output, reused : Bool, list_of_extra_args = [] of String)
   result, printed, report = project.build(list_of_extra_args)
   result.should be_success
@@ -176,6 +189,109 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "verifies removal of an original method down to an empty class and back" do
+    with_project("infer-reuse-original-remove") do |project|
+      two = <<-CRYSTAL
+        class Runner
+          def configure : Int32
+            3
+          end
+
+          def other : Int32
+            1
+          end
+        end
+
+        puts 11
+        CRYSTAL
+      one = two.sub("  def configure : Int32\n    3\n  end\n\n", "")
+      empty = one.sub("  def other : Int32\n    1\n  end\n", "")
+      project.write("main.cr", two)
+      expect_build(project, "11\n", reused: false)
+      {one, empty, one, two}.each do |source|
+        project.write("main.cr", source)
+        expect_build(project, "11\n", reused: true)
+      end
+    end
+  end
+
+  it "verifies addition to an original single-method class" do
+    with_project("infer-reuse-original-add") do |project|
+      main = "class Runner\n  def original; end\nend\nputs 11\n"
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      project.write("main.cr", main.sub("  def original", "  def spare; end\n  def original"))
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  it "rechecks the code emitted by a removed original method's hook" do
+    with_project("infer-reuse-original-hook") do |project|
+      main = <<-CRYSTAL
+        class Runner
+          macro method_added(definition)
+            puts 7
+          end
+          def configure; end
+          def other; end
+        end
+        puts 11
+        CRYSTAL
+      project.write("main.cr", main)
+      expect_build(project, "7\n7\n11\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; end\n", ""))
+      expect_build(project, "7\n11\n", reused: false)
+      expect_build(project, "7\n11\n", reused: true)
+    end
+  end
+
+  { {"direct", "{{ Base.methods.size }}"}, {"proc", "->{ {{ Base.methods.size }} }.call"} }.each do |form, count|
+    it "rejects stale inherited hook output and keeps the original program for the #{form} case" do
+      with_project("infer-reuse-inherited-output-#{form}") do |project|
+        source = <<-CRYSTAL
+        class Watch
+          macro inherited
+            puts #{count}
+          end
+        end
+        class Base
+          def other; 1; end
+        end
+        class Kid < Watch
+        end
+        puts 11
+        CRYSTAL
+        project.write("main.cr", source)
+        expect_build(project, "1\n11\n", reused: false)
+        project.write("main.cr", source.sub("  def other", "  def spare; 2; end\n  def other"))
+        result, printed, _ = project.build
+        result.status.exit_code.should eq(1)
+        result.error.should contain("Error: infer reuse verification failed: 1 typed defs differ from a fresh type check\n  <root>\n")
+        printed.should be_nil
+        Process.capture(File.join(project.directory, "app")).should eq("1\n11\n")
+
+        project.write("main.cr", source)
+        expect_build(project, "1\n11\n", reused: true)
+      end
+    end
+  end
+
+  it "still rejects the removal of a called original method" do
+    with_project("infer-reuse-original-call") do |project|
+      main = "class Runner\n  def configure; 3; end\nend\nputs Runner.new.configure\n"
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      printed.should be_nil
+      result.error.should contain("undefined method 'configure' for Runner")
+
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: true)
+    end
+  end
+
   it "re-types a body that grew, with the lines after it moved" do
     with_project("infer-reuse-lines") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
@@ -206,6 +322,94 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("main.cr", main)
       expect_build(project, "11\n", reused: false)
       expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  {
+    {"statement", "# one\"; puts 7", "# one\"; puts 8", "a\n# one\n7\n1\n", "a\n# one\n8\n1\n"},
+    {"text", "# one\"", "# two\"", "a\n# one\n1\n", "a\n# two\n1\n"},
+  }.each do |change, original, edited, before_output, after_output|
+    it "matches a clean build for a multiline literal #{change} edit and its reversal" do
+      with_project("infer-reuse-literal-#{change}") do |project|
+        before = "class Runner\n  puts \"a\n#{original}\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("Int32", "Int64")
+        project.write("main.cr", before)
+        expect_build(project, before_output, reused: false)
+        { {after, after_output}, {before, before_output} }.each do |source, expected|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0)
+          printed.should eq(expected)
+          expect_build(project, printed, reused: false)
+        end
+      end
+    end
+  end
+
+  {
+    {"text", "# one", "# two", "Int32"},
+    {"header", "one", "two", "Int64"},
+  }.each do |change, original, edited, argument_type|
+    it "matches a clean build after a multiline quoted symbol #{change} edit and its reversal" do
+      with_project("infer-reuse-symbol-#{change}") do |project|
+        before = "class Runner\n  puts :\"a\n    #{original}\"\n  def spare(x : Int32) : Int32\n    1\n  end\n  def other : Int32\n    1\n  end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("x : Int32", "x : #{argument_type}")
+        project.write("main.cr", before)
+        expect_build(project, "a\n    #{original}\n1\n", reused: false)
+        { {after, edited}, {before, original} }.each do |source, text|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0_u8)
+          printed.should eq("a\n    #{text}\n1\n")
+          expect_build(project, printed, reused: false)
+        end
+
+        project.write("main.cr", before.sub("other : Int32\n    1", "other : Int32\n    2"))
+        expect_build(project, "a\n    #{original}\n2\n", reused: true)
+      end
+    end
+  end
+
+  it "reports the line after a multiline quoted symbol and keeps the last program on error" do
+    with_project("infer-reuse-symbol-error") do |project|
+      source = "puts :\"a\nb\"\nputs __LINE__\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: false)
+      project.write("main.cr", source.sub("puts __LINE__", "MissingSymbolType"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1_u8)
+      cold.error.should contain("In main.cr:3:1")
+      cold.error.should contain("Error: undefined constant MissingSymbolType")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1_u8)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\nb\n3\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: true)
+    end
+  end
+
+  it "keeps the last program when a multiline literal loses its closing quote" do
+    with_project("infer-reuse-literal-missing") do |project|
+      source = "class Runner\n  puts \"a\n# one\"\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: false)
+      project.write("main.cr", source.sub("# one\"", "# one").sub("Int32", "Int64"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1)
+      cold.error.should contain("Error: Unterminated string literal")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\n# one\n1\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: true)
     end
   end
 

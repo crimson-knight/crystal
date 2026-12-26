@@ -177,6 +177,27 @@ describe Doc::Generator do
   end
 
   describe "#formatted_doc" do
+    it "keeps the spaces of a parameter annotation whose parameter is named like a sibling method" do
+      program = semantic(<<-CRYSTAL, wants_doc: true).program
+        class Mailer
+          def recipient
+          end
+
+          def to
+          end
+
+          def send_message(@[Deprecated("Use `to` instead.")] recipient : String = "")
+          end
+        end
+        CRYSTAL
+      generator = Doc::Generator.new(program, [""])
+      mailer = program.types["Mailer"]
+      method = Doc::Method.new(generator, generator.type(mailer), mailer.lookup_defs("send_message").first, false)
+      html = %(<p><span class="flag red">DEPRECATED parameter <code><a href="Mailer.html#recipient-instance-method">#recipient</a></code></span>  Use <code><a href="Mailer.html#to-instance-method">#to</a></code> instead.</p>)
+      method.formatted_doc.should eq(html)
+      method.formatted_summary.should eq(html)
+    end
+
     ANNOTATION_COLORS.each do |ann, color|
       describe "with a #{ann} annotation, and no docs" do
         it "should generate just the #{ann} tag" do
