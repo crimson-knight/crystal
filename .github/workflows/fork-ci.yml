@@ -167,9 +167,9 @@ env:
   # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
   # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
-  # Pure standard library and compiler semantic changes skip them; Linux
-  # runs every job on every pull request, and the push and release tags run
-  # macOS.
+  # Portable pull requests run the x86_64 build and its eight test parts.
+  # The same scan selects both Linux architectures for platform changes,
+  # including ARM code excluded on macOS. Pushes and manual runs keep all jobs.
   # `*` matches within one path segment, `/**` everything under a directory.
   #   - C and OS bindings: LibC for every target, the system layer shared by
   #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
@@ -284,12 +284,16 @@ jobs:
 
   linux-build:
     name: "Linux ${{ matrix.arch }} (build)"
+    needs: [macos-decision]
+    # An unavailable decision still runs both Linux architectures and fails
+    # the separate coverage check. Each test downloads its own build below.
+    if: ${{ !cancelled() }}
     runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: &linux-architectures ${{ fromJSON(needs.macos-decision.outputs.linux_arches || '["x86_64","aarch64"]') }}
     # Each matrix leg sets only its own key. Completion order cannot
     # substitute the digest from the other architecture.
     outputs:
@@ -372,13 +376,14 @@ jobs:
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    needs: [linux-build]
+    needs: [linux-build, macos-decision]
+    if: ${{ !cancelled() && needs.linux-build.result == 'success' }}
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: *linux-architectures
         part: [std, release-0of2, release-1of2, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
     env: *linux-env
     defaults:
@@ -1041,6 +1046,7 @@ jobs:
         shell: bash
     outputs:
       decision: ${{ steps.choose.outputs.decision }}
+      linux_arches: ${{ steps.choose.outputs.linux_arches }}
     steps:
       - name: Download Crystal source with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1063,7 +1069,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(scripts/choose_macos_jobs.sh)"
+          decision="$(LINUX_ARCHES_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"
           echo "decision=${decision}" >> "$GITHUB_OUTPUT"
 
   macos-compiler:
@@ -1121,6 +1127,7 @@ jobs:
       - name: Check each platform's compiler and release slices
         env:
           MACOS_DECISION: ${{ needs.macos-decision.outputs.decision }}
+          LINUX_ARCHES: ${{ needs.macos-decision.outputs.linux_arches }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
           # `cancelled` only on a pull request, and only when a macOS job was
           # cancelled and none failed; pushes, tags and workflow_dispatch

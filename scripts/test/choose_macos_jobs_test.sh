@@ -387,6 +387,10 @@ expect_architectures "$both" "deleted ARM code" pull_request \
   "$(pull_request arm-deleted git rm -q src/syscall/aarch64-linux.cr)"
 expect_architectures "$both" "new ARM branch in a spec" pull_request \
   "$(pull_request arm-spec put_file spec/std/native_spec.cr '{%% if flag?(:aarch64) %%}\n{%% end %%}\n')"
+expect_architectures "$both" "new architecture guard in source" pull_request \
+  "$(pull_request arm-source put_file src/cpu.cr 'if target.aarch64?\n  host\nend\n')"
+expect_architectures "$both" "Linux changed to Mac on the same path" pull_request \
+  "$(pull_request different-platform put_file src/syscall/aarch64-linux.cr 'asm("svc #0")\n')"
 expect_architectures "$both" "a Linux-only source file" pull_request \
   "$(pull_request linux-only put_file src/target.cr '{%% skip_file unless flag?(:linux) %%}\n')"
 expect_architectures "$portable" "an architecture in a comment" pull_request \
@@ -400,6 +404,16 @@ GITHUB_REF=refs/tags/v1.22.3-incremental-12 expect_architectures "$both" "releas
 expect_architectures "$both" "manual" workflow_dispatch ""
 expect_architectures "$both" "missing event" "" ""
 expect_architectures error "missing head" pull_request ""
+
+status=0
+EVENT_NAME=push LINUX_ARCHES_OUTPUT="$fixture_directory" "$CHOOSE" >"$fixture_directory/stdout" \
+  2>"$fixture_directory/stderr" || status=$?
+case_count=$((case_count + 1))
+if [[ "$status" != 2 || -s "$fixture_directory/stdout" ]] ||
+   ! grep -qF 'cannot write the Linux architecture selection' "$fixture_directory/stderr"; then
+  echo "FAIL unreadable Linux output destination"
+  failure_count=$((failure_count + 1))
+fi
 
 # A decision that cannot be made fails instead of skipping.
 expect_decision error "a pull request without a base commit" pull_request "" "${docs_head_sha}"

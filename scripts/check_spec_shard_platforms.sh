@@ -8,7 +8,8 @@
 # spec-coverage-PLATFORM-SUITE-NofM under COVERAGE_DIRECTORY. The
 # platforms checked are:
 #
-#   linux-x86_64, linux-aarch64   always
+#   linux-x86_64                  always
+#   linux-aarch64                 except an explicitly reduced, portable PR
 #   macos-arm64                   when the macOS decision is `run`, Linux
 #                                 passed, and MACOS_JOBS is not `cancelled`
 #   any other platform            whose slices left lists, so a platform added
@@ -79,7 +80,20 @@ case "${linux_jobs}" in
     ;;
 esac
 
-list_of_platforms=(linux-x86_64 linux-aarch64)
+# Older callers require both. An empty output from the workflow is a failure.
+list_of_platforms=(linux-x86_64)
+readonly all_linux='["x86_64","aarch64"]'
+case "${LINUX_ARCHES-$all_linux}" in
+  "$all_linux") list_of_platforms+=(linux-aarch64) ;;
+  '["x86_64"]')
+    if [[ "${GITHUB_EVENT_NAME:-}" != pull_request || "$macos_decision" != skip ]]; then
+      echo "::error::invalid Linux architecture selection"
+      exit 1
+    fi
+    echo "linux-aarch64: $suite slices skipped on a portable pull request"
+    ;;
+  *) echo "::error::invalid Linux architecture selection"; exit 1 ;;
+esac
 if [ "${macos_decision}" = skip ]; then
   echo "macos-arm64: ${suite} slices skipped on purpose (no macOS-specific path changed); not required"
 elif [ "${linux_jobs}" = failed ]; then
