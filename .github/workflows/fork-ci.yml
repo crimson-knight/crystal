@@ -627,6 +627,10 @@ jobs:
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
 
+      - name: Verify browser frontend asset pairs
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs
+
       - name: Run the wasm32 build specs (wasm-ld, Binaryen)
         timeout-minutes: 30
         run: |
