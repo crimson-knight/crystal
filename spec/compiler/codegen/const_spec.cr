@@ -123,6 +123,12 @@ describe Crystal::CodeGenVisitor do
     end
 
     context "just past the boundary" do
+      it "rejects a missing constant before requesting its address" do
+        expect_raises(Crystal::TypeException, "undefined constant MISSING") do
+          semantic("pointerof(MISSING)")
+        end
+      end
+
       it "keeps an initializer failure unhandled outside a protected region" do
         result = run_constant_access(<<-'CRYSTAL')
           ATTEMPTS = Attempts.new(1_u8)
@@ -175,7 +181,9 @@ describe Crystal::CodeGenVisitor do
 
     context "just past the boundary" do
       it "keeps the source error for declaring a constant inside a handler" do
-        assert_error("begin\n  ANSWER = 42\nrescue\n  0\nend\nANSWER", "can't declare constant dynamically")
+        expect_raises(Crystal::TypeException, "can't declare constant dynamically") do
+          semantic("begin\n  ANSWER = 42\nrescue\n  0\nend\nANSWER")
+        end
       end
     end
   end
