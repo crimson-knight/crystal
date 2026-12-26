@@ -2,10 +2,10 @@ require "../../spec_helper"
 
 # Finds the list that starts with an annotation.
 private class AnnotatedListFinder < Visitor
-  getter list_of_classes = [] of ASTNode.class
+  getter list : Expressions?
 
   def visit(node : Expressions) : Bool
-    @list_of_classes = node.expressions.map { |exp| exp.class.as(ASTNode.class) } if node.expressions.first?.is_a?(Annotation)
+    @list = node if node.expressions.first?.is_a?(Annotation)
     true
   end
 
@@ -34,18 +34,19 @@ describe "Normalize: expressions" do
       normalized.expressions.map(&.class).should eq([NumberLiteral, NumberLiteral, NumberLiteral])
     end
 
-    it "stays whole after an annotation" do
+    it "merges the group after an annotation even across empty statements" do
       ["", "()\n  ", "{% if false %}\n  {% end %}\n  "].each do |nothing|
         body = Parser.parse("def foo\n  @[Tag]\n  #{nothing}begin\n    2\n    3\n  end\nend")
         normalized = Program.new.normalize(body).as(Def).body.as(Expressions)
-        normalized.expressions.last.should be_a(Expressions)
+        normalized.expressions.any?(Expressions).should be_false
+        normalized.expressions.last.should be_a(NumberLiteral)
       end
     end
   end
 
   # A list outside of a method can belong to a block that turns into a proc, or
   # be the output of a macro, so what it belongs to makes no difference.
-  it "keeps a list whole after an annotation wherever it stands" do
+  it "marks every member of a written or lowered group wherever it stands" do
     {
       "%s",
       "class Foo\n%s\nend",
@@ -59,7 +60,13 @@ describe "Normalize: expressions" do
       {"begin\n  2\n  3\nend", "(2; 3)", "foo[0] += 1"}.each do |group|
         finder = AnnotatedListFinder.new
         Program.new.normalize(Parser.parse(code.sub("%s", "@[Tag]\n#{group}"))).accept finder
-        finder.list_of_classes.should eq([Annotation, Expressions])
+        list = finder.list.should_not be_nil
+        list.expressions.any?(Expressions).should be_false
+        list.statement_group(list[0]).should be_nil
+        mark = list.statement_group(list[1]).should_not be_nil
+        list.expressions.each_with_index do |statement, index|
+          list.statement_group(statement).should be(mark) unless index == 0
+        end
       end
     end
   end
@@ -69,7 +76,52 @@ describe "Normalize: expressions" do
       sources = ["1\n#{last_statement}", "2\n3"].map { |source| Parser.parse(source).as(ASTNode) }
       normalized = Program.new.normalize(Expressions.new(sources)).as(Expressions)
       normalized.expressions.size.should eq(4)
+      normalized.@statement_groups.should be_nil
       normalized.expressions.any?(Expressions).should be_false
     end
+  end
+
+  it "preserves nested boundaries and separates adjacent identical groups through cloning" do
+    list = Program.new.normalize(Parser.parse("1; (1; (1; 1)); (1; 1); 1")).should be_a(Expressions)
+    {list, list.clone}.each do |body|
+      body.expressions.size.should eq(7)
+      body.statement_group(body[0]).should be_nil
+      outer = body.statement_group(body[1]).should_not be_nil
+      outer.parent.should be_nil
+      inner = body.statement_group(body[2]).should_not be_nil
+      inner.parent.should be(outer)
+      body.statement_group(body[3]).should be(inner)
+      following = body.statement_group(body[4]).should_not be_nil
+      following.should_not be(outer)
+      following.parent.should be_nil
+      body.statement_group(body[5]).should be(following)
+      body.statement_group(body[6]).should be_nil
+    end
+  end
+
+  it "keeps group marks through a source list without grouping the source" do
+    source = Parser.parse("1; (2; 3); 4")
+    list = Program.new.normalize(Expressions.new([source] of ASTNode)).should be_a(Expressions)
+    list.statement_group(list[0]).should be_nil
+    group = list.statement_group(list[1]).should_not be_nil
+    group.parent.should be_nil
+    list.statement_group(list[2]).should be(group)
+    list.statement_group(list[3]).should be_nil
+  end
+
+  it "keeps plain lists at their original size and the keyword independent of the source flag" do
+    instance_sizeof(Expressions).should eq(72)
+    list = Program.new.normalize(Parser.parse("1; 2")).should be_a(Expressions)
+    list.@statement_groups.should be_nil
+    list.clone.@statement_groups.should be_nil
+    list.keyword.none?.should be_true
+    list.holds_the_sources_given_to_the_compiler = true
+    list.keyword = :begin
+    list.holds_the_sources_given_to_the_compiler?.should be_true
+    list.keyword.begin?.should be_true
+    list.keyword = :paren
+    list.holds_the_sources_given_to_the_compiler = false
+    list.keyword.paren?.should be_true
+    list.holds_the_sources_given_to_the_compiler?.should be_false
   end
 end

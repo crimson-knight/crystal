@@ -1545,7 +1545,6 @@ describe "Semantic: macro" do
       res.program.types.has_key?("D").should be_false
     end
 
-    # The normalizer keeps a group after an annotation or a macro whole.
     it "skips the rest of the file from a group of statements" do
       ["", "@[Tag]", "nothing", "{% if false %} 1 {% end %}", "()"].each do |before|
         [

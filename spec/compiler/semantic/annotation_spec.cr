@@ -1737,6 +1737,19 @@ describe Crystal::MainVisitor do
         expect_only_flag_thread_local("{% verbatim do %}@[ThreadLocal]{% end %}; @@flag = 1")
       end
 
+      it "takes the outer group after verbatim and stops at the next group" do
+        expect_only_flag_thread_local("{% verbatim do %}@[ThreadLocal]{% end %}; ((1; 2); @@flag = 1); (1; @@other = 2)")
+      end
+
+      it "takes just the next statement inside the annotation's own group" do
+        expect_only_flag_thread_local("begin; 1; @[ThreadLocal]; (@@other; @@flag = 1); @@other = 2; end")
+        expect_only_flag_thread_local("(1; @[ThreadLocal]; @@flag = 1; @@other = 2)")
+      end
+
+      it "keeps an outer annotation past a group of empty expansions" do
+        expect_only_flag_thread_local("@[ThreadLocal]; (nothing; nothing); (@@other; @@flag = 1)")
+      end
+
       it "checks every annotation on a guarded write" do
         assert_error <<-CRYSTAL, "class variables can only be annotated with ThreadLocal"
           annotation Tag; end
@@ -1781,6 +1794,10 @@ describe Crystal::MainVisitor do
         "@[ThreadLocal]",
         "@@flag = 1; @[ThreadLocal]",
         "(1; @[ThreadLocal]); @@flag = 1",
+        "(1; (2; @[ThreadLocal]); @@flag = 1)",
+        "((1; @[ThreadLocal]); (2; @@flag = 1))",
+        "(1; @[ThreadLocal]; nothing); @@flag = 1",
+        "(1; @[ThreadLocal]; (nothing)); @@flag = 1",
         "begin; 1; @[ThreadLocal]; end; @@flag = 1",
         "@[ThreadLocal]; {% if false %} @@flag = 1 {% end %}",
         "@[ThreadLocal]; nothing",
@@ -1917,6 +1934,16 @@ describe Crystal::MainVisitor do
       end
 
       context "in a method that is typed several times" do
+        it "keeps the group in each typed copy of a generic method" do
+          expect_only_flag_thread_local("mark_value(1); mark_value(false)", <<-CRYSTAL)
+            def self.mark_value(value)
+              @[ThreadLocal]
+              (@@other; @@flag = 1)
+              @@later = 2
+            end
+            CRYSTAL
+        end
+
         it "marks the class variable of a generic type" do
           ["Box(Int32).mark(1); Box(String).mark(2)", "Box(String).flag; Box(Int32).mark(1)"].each do |calls|
             result = semantic <<-CRYSTAL
