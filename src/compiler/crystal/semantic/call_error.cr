@@ -123,8 +123,7 @@ class Crystal::Call
     check_extra_named_arguments(call_errors, owner, defs, arg_types, inner_exception)
     check_arguments_already_specified(call_errors, owner, defs, arg_types, inner_exception)
     check_wrong_number_of_arguments(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
-    check_arguments_type_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
-    check_extra_types_arguments_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
+    check_arguments_type_mismatch(call_errors.select(ArgumentsTypeMismatch), owner, defs, def_name, arg_types, inner_exception)
 
     if args.size == 1 && args.first.type.includes_type?(program.nil)
       owner_trace = args.first.find_owner_trace(program, program.nil)
@@ -260,65 +259,28 @@ class Crystal::Call
     raise_matches_not_found_named_args(owner, def_name, defs, arg_types, named_args_types, inner_exception)
   end
 
-  private def check_extra_types_arguments_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
-    call_errors = call_errors.select(ArgumentsTypeMismatch)
-    return if call_errors.empty?
+  private def check_arguments_type_mismatch(failures : Array(ArgumentsTypeMismatch), owner : Type, defs : Array(Def),
+                                            def_name : String, arg_types : Array(Type), inner_exception : TypeException?) : Nil
+    selected = ArgumentsTypeMismatch.first_reportable(failures)
+    return unless selected
 
-    call_errors = call_errors.map &.as(ArgumentsTypeMismatch)
-    argument_type_mismatches = call_errors.flat_map(&.errors)
+    mismatches = failures.flat_map(&.errors)
+    mismatches.select!(&.index_or_name.==(selected.index_or_name))
+    mismatches.select!(&.extra_types) if selected.extra_types
+    expected_types = mismatches.map(&.expected_type).uniq!
+    actual_type = selected.actual_type
 
-    argument_type_mismatches.select!(&.extra_types)
-    return if argument_type_mismatches.empty?
+    if selected.extra_types
+      actual_types = actual_type.is_a?(UnionType) ? actual_type.union_types : [actual_type] of Type
 
-    argument_type_mismatches.each do |target_error|
-      index_or_name = target_error.index_or_name
-
-      mismatches = argument_type_mismatches.select(&.index_or_name.==(index_or_name))
-      expected_types = mismatches.map(&.expected_type).uniq!
-      actual_type = mismatches.first.actual_type
-
-      actual_types =
-        if actual_type.is_a?(UnionType)
-          actual_type.union_types
-        else
-          [actual_type] of Type
-        end
-
-      # It could happen that a type that's missing in one overload is actually
-      # covered in another overload, and eventually all overloads are covered
+      # Different overloads can cover the union separately while none
+      # accepts the entire call. Show the first partial match in that case.
       if expected_types.to_set == actual_types.to_set
-        expected_types = [target_error.expected_type]
-      end
-
-      raise_argument_type_mismatch(index_or_name, actual_type, expected_types.sort_by!(&.to_s), owner, defs, def_name, arg_types, inner_exception)
-    end
-  end
-
-  private def check_arguments_type_mismatch(call_errors, owner, defs, def_name, arg_types, named_args_types, inner_exception)
-    call_errors = call_errors.select(ArgumentsTypeMismatch)
-    return if call_errors.empty?
-
-    call_errors = call_errors.map &.as(ArgumentsTypeMismatch)
-    # A numeric literal may match one signature exactly and need a
-    # conversion for another. First report the operand rejected outright
-    # by every signature. Leave partial matches to the coverage check.
-    rejected = call_errors.first.errors.find do |candidate|
-      next false if candidate.extra_types
-      call_errors.all? do |failure|
-        failure.errors.any? do |entry|
-          entry.index_or_name == candidate.index_or_name && entry.extra_types.nil?
-        end
+        expected_types = [selected.expected_type]
       end
     end
-    return unless rejected
 
-    # Only show the first error. We'll still list all overloads.
-    index_or_name = rejected.index_or_name
-    mismatches = call_errors.flat_map(&.errors).select(&.index_or_name.==(index_or_name))
-    expected_types = mismatches.map(&.expected_type).uniq!.sort_by!(&.to_s)
-    actual_type = mismatches.first.actual_type
-
-    raise_argument_type_mismatch(index_or_name, actual_type, expected_types, owner, defs, def_name, arg_types, inner_exception)
+    raise_argument_type_mismatch(selected.index_or_name, actual_type, expected_types.sort_by!(&.to_s), owner, defs, def_name, arg_types, inner_exception)
   end
 
   private def raise_argument_type_mismatch(index_or_name, actual_type, expected_types, owner, defs, def_name, arg_types, inner_exception)
@@ -400,12 +362,38 @@ class Crystal::Call
   record BlockMismatch
   record ExtraNamedArguments, names : Array(String), similar_names : Array(String?)
   record ArgumentsAlreadySpecified, names : Array(String)
-  record ArgumentsTypeMismatch, errors : Array(ArgumentTypeMismatch)
   record ArgumentTypeMismatch,
     index_or_name : (Int32 | String),
     expected_type : Type | ASTNode,
     actual_type : Type,
     extra_types : Array(Type)?
+
+  record ArgumentsTypeMismatch, errors : Array(ArgumentTypeMismatch) do
+    # Report the first argument every candidate rejects outright. An
+    # absent entry is a match and extra types indicate partial coverage.
+    # With no common rejection, prefer the earliest partial match, if any.
+    def self.first_reportable(failures : Array(ArgumentsTypeMismatch)) : ArgumentTypeMismatch?
+      first = failures.first?
+      return unless first
+
+      first.errors.each do |candidate|
+        next if candidate.extra_types
+        rejected = failures.each.skip(1_u8).all? do |failure|
+          failure.errors.any? do |entry|
+            entry.index_or_name == candidate.index_or_name && entry.extra_types.nil?
+          end
+        end
+        return candidate if rejected
+      end
+
+      failures.each do |failure|
+        if partial = failure.errors.find(&.extra_types)
+          return partial
+        end
+      end
+      nil
+    end
+  end
 
   private def compute_call_error_reason(owner, a_def, arg_types, named_args_types)
     if (block && !a_def.block_arity) || (!block && a_def.block_arity)

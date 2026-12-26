@@ -632,18 +632,43 @@ describe "Call errors for numeric overloads" do
           horizontal = order.first.includes?("horizontal : Float32") ? "2.0_f32" : "2.0"
           assert_type(declarations + "HeadingProbe.direction(#{vertical}, #{horizontal})") { nil_type }
           {
-            {"true, #{horizontal}", "#1"},
-            {"#{vertical}, true", "#2"},
-            {"horizontal: #{horizontal}, vertical: true", "'vertical'"},
-            {"vertical: #{vertical}, horizontal: true", "'horizontal'"},
-          }.each do |operands, rejected|
-            error = assert_error(declarations + "HeadingProbe.direction(#{operands})", "expected argument #{rejected} to 'HeadingProbe.direction'")
-            (error.message || "").should contain("not Bool")
+            {"true, #{horizontal}", "#1", "vertical"},
+            {"#{vertical}, true", "#2", "horizontal"},
+            {"horizontal: #{horizontal}, vertical: true", "'vertical'", "vertical"},
+            {"vertical: #{vertical}, horizontal: true", "'horizontal'", "horizontal"},
+          }.each do |operands, rejected, coordinate|
+            types = ["Float32", "Float64"].select do |type|
+              order.any? { |signature| signature.includes?("#{coordinate} : #{type}") }
+            end
+            expected = "expected argument #{rejected} to 'HeadingProbe.direction' to be #{types.join(" or ")}, not Bool"
+            assert_error(declarations + "HeadingProbe.direction(#{operands})", expected)
           end
           orders += 1_u8
         end
       end
       orders.should eq(64)
+    end
+
+    it "lists only the overload covering part of a union in either declaration order" do
+      ["Char", "Int32"].each_permutation do |order|
+        declarations = order.map { |type| "def foo(x : #{type}) : Nil\nend\n" }.join
+        error = assert_error(declarations + "foo(1 || nil)", "expected argument #1 to 'foo' to be Int32, not (Int32 | Nil)")
+        error.column_number.should eq(5)
+      end
+    end
+
+    it "blames the Bool when an earlier or later overload can convert the other literal" do
+      ["x : String, y : Int32", "x : Float64, y : Char"].each_permutation do |order|
+        declarations = order.map { |signature| "def foo(#{signature}) : Nil\nend\n" }.join
+        {
+          {"1.0_f32, true", "#2", 14_u8},
+          {"x: 1.0_f32, y: true", "'y'", 17_u8},
+          {"y: true, x: 1.0_f32", "'y'", 5_u8},
+        }.each do |operands, rejected, column|
+          error = assert_error(declarations + "foo(#{operands})", "expected argument #{rejected} to 'foo' to be Char or Int32, not Bool")
+          error.column_number.should eq(column)
+        end
+      end
     end
   end
 end
