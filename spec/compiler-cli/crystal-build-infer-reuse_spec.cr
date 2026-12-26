@@ -232,6 +232,35 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "rejects stale inherited hook output and keeps the original program" do
+    with_project("infer-reuse-inherited-output") do |project|
+      source = <<-CRYSTAL
+        class Watch
+          macro inherited
+            puts {{ Base.methods.size }}
+          end
+        end
+        class Base
+          def other; 1; end
+        end
+        class Kid < Watch
+        end
+        puts 11
+        CRYSTAL
+      project.write("main.cr", source)
+      expect_build(project, "1\n11\n", reused: false)
+      project.write("main.cr", source.sub("  def other", "  def spare; 2; end\n  def other"))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      result.error.should contain("Error: infer reuse verification failed: 1 typed defs differ from a fresh type check\n  <root>\n")
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("1\n11\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "1\n11\n", reused: true)
+    end
+  end
+
   it "still rejects the removal of a called original method" do
     with_project("infer-reuse-original-call") do |project|
       main = "class Runner\n  def configure; 3; end\nend\nputs Runner.new.configure\n"

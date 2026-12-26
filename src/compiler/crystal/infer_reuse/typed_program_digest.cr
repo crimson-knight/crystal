@@ -150,7 +150,7 @@ module Crystal::InferReuse
         # Calls lead us to the typed instances. A declaration itself only
         # executes code produced by its method_added hooks.
         if node.is_a?(Def)
-          node.hook_expansions.try &.each { |hook| hook.accept self }
+          digest_hooks(node)
           return false
         end
         return false if node.is_a?(Macro)
@@ -176,11 +176,14 @@ module Crystal::InferReuse
         case node
         when ClassDef
           node.superclass.try &.accept self
+          digest_hooks(node)
           digest_type_body(node.body)
           return false
         when ModuleDef
           digest_type_body(node.body)
           return false
+        when Include, Extend
+          digest_hooks(node)
         when Call
           node.each_target_def do |target_def|
             @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
@@ -191,6 +194,12 @@ module Crystal::InferReuse
           expanded.accept self if expanded.is_a?(ASTNode)
         end
         true
+      end
+
+      # Code generation runs these expansions at the declaration, before
+      # a class's body. They are separate from the node's syntax children.
+      private def digest_hooks(node : HookExpansionsContainer) : Nil
+        node.hook_expansions.try &.each { |hook| hook.accept self }
       end
 
       # The server edits the method table but keeps the parsed declarations.

@@ -79,6 +79,30 @@ describe Crystal::InferReuse::TypedProgramDigest::BodyDigester do
         after = digest_after_fresh_names(code.sub("    7", "    8"), 0)
         before.differences(after).should eq(["<root>"])
       end
+
+      {
+        {"class", "inherited", "class Kid < Watch\nend"},
+        {"module", "included", "class Kid\n  include Watch\nend"},
+        {"module", "extended", "class Kid\n  extend Watch\nend"},
+      }.each do |kind, hook, trigger|
+        it "compares #{hook} hook output across zero, one and two methods" do
+          # Each declaration replaces a blank line so the trigger stays
+          # in place. Only the code emitted by the hook changes.
+          code = "#{kind} Watch\n  macro #{hook}\n    {{ Base.methods.size }}\n  end\nend\nclass Base\n\n\nend\n#{trigger}\n"
+          one = code.sub("class Base\n\n", "class Base\n  def other; 1; end\n")
+          two = one.sub("  def other; 1; end\n\n", "  def other; 1; end\n  def spare; 2; end\n")
+          empty = digest_after_fresh_names(code, 0)
+          single = digest_after_fresh_names(one, 0)
+          both = digest_after_fresh_names(two, 0)
+          empty.differences(single).should eq(["<root>"])
+          single.differences(both).should eq(["<root>"])
+          both.differences(digest_after_fresh_names(two, 0)).should be_empty
+
+          literal = code.sub("{{ Base.methods.size }}", "7")
+          changed = literal.sub("    7", "    8")
+          digest_after_fresh_names(literal, 0).differences(digest_after_fresh_names(changed, 0)).should eq(["<root>"])
+        end
+      end
     end
   end
 end
