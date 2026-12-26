@@ -80,6 +80,7 @@ Dir.mktmpdir("mac-scope") do |folder|
     code("unclosed macro",broken,broken.sub("a\n","b\n"),"run",reasons:["uncertain structure"])
     code("lost flag but new C ABI",macro,"lib NewBinding\nend\n","run",reasons:["declares a C library"])
     code("older C ABI","lib OldBinding\nend\n",macro,"run",reasons:["declares a C library"])
+    code("binding beside unchanged platform code",macro,macro+"lib Added\nend\n","run",reasons:["declares a C library"])
     inline = "x = {% if flag?(:darwin) %}1{% else %}2{% end %}\n"
     code("complete inline macro",inline,inline+"y\n","skip")
     multiline = "{% unless flag?(\n  :win32) %}\n  x\n{% end %}\n"
@@ -94,6 +95,16 @@ Dir.mktmpdir("mac-scope") do |folder|
     modifier = "return file unless has_flag?(\"wasm32\") && file.valid?\n"
     code("postfix outside",modifier,modifier+"after\n","skip")
     code("postfix changed",modifier,modifier.sub("file.valid?","valid?"),"run")
+    code("postfix call","emit(node) if target.macos?\n","emit(node) if target.macos?\ntail\n","skip")
+    region = "if target.macos?\n  {% if option %}\n    use(x) if enabled\n  {% end %}\nend\n"
+    code("runtime around macro",region,region.sub("use(x)","use(y)"),"run")
+    code("after runtime around macro",region,region+"y\n","skip")
+    option = "sep = {{ flag?(:win32) ? 1 : 0 }}\n"
+    code("one-line macro value",option,option+"x\n","skip")
+    code("changed macro value",option,option.sub("1","2"),"run")
+    wrapped = "if {{ flag?(:linux) }}\n  a\nend\n"
+    code("macro condition of runtime branch",wrapped,wrapped.sub("  a","  b"),"run")
+    code("unterminated interpolation",option.sub("}}",""),option.sub("}}","")+"x\n","run",reasons:["uncertain structure"])
     skip = "{% skip_file if flag?(:openbsd) || (flag?(:win32) && flag?(:gnu)) %}\n"
     code("unchanged first line",skip+"a\n",skip+"b\n","skip")
     code("missing structure","guard = target.darwin?\n","guard = target.darwin?\nmore\n","run",reasons:["uncertain structure"])
@@ -127,7 +138,18 @@ Dir.mktmpdir("mac-scope") do |folder|
     compare("push",base,head,"run",event:"push")
     compare("manual dispatch",base,head,"run",event:"workflow_dispatch")
     compare("empty",head,head,"skip")
-    compare("mixed",base,revision("src/ordinary.cr"=>"ordinary\n"),"skip")
+    compare("mixed prose and portable source",base,revision("src/plain.cr"=>"ordinary\n"),"skip")
+    compare("removal of an OS predicate",base,revision("src/ordinary.cr"=>"ordinary\n"),"run")
+    skill = ".claude/skills/strict-crystal/SKILL.md"
+    check_edit("documented skill",{skill=>"a\n"},{skill=>"b\n"},"skip",docs:true)
+    image = "doc/brand/social-preview.png"
+    check_edit("known preview image",{image=>"a\0b"},{image=>"a\0c"},"skip")
+    template = ".github/ISSUE_TEMPLATE/task.yml"
+    check_edit("issue form",{template=>"old\n"},{template=>"new\n"},"skip")
+    formatter = "etc/lldb/crystal_formatters.py"
+    check_edit("standalone debugger formatter",{formatter=>"old\n"},{formatter=>"new\n"},"skip")
+    check_edit("unknown formatter",{"etc/other.py"=>"a\n"},{"etc/other.py"=>"b\n"},"run")
+    check_edit("unrecognized data in source",{"src/x.odd"=>"a\n"},{"src/x.odd"=>"b\n"},"run")
     %w[WASM.md SEPARATION.md UNKNOWN.md unknown.xyz].each do |name|
       check_edit(name,{name=>"old\n"},{name=>"new\n"},"run")
     end

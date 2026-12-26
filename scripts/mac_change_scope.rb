@@ -25,7 +25,13 @@ module MacChangeScope
     IC_PHASE_0_DOCS.md IC_PHASE_1_WATCH.md IC_PHASE_2_CACHE.md IC_PHASE_3_PARALLEL_PARSE.md
     IC_PHASE_4_CODEGEN_CACHE.md IC_PHASE_5_PARALLEL_CHECKS.md IC_PHASE_6_SIGNATURES.md
     IC_PHASE_7_SEMANTIC.md
+    .claude/skills/strict-crystal/SKILL.md
+    .claude/skills/strict-crystal/references/measurement.md
+    .claude/skills/strict-crystal/references/style.md
   ].freeze
+  # These are copied site assets. They have no text lines. The whole-file
+  # rule for an explicitly listed path takes priority over this exception.
+  ART = %w[doc/brand/social-preview.png doc/brand/wordmark-dark.png doc/brand/wordmark-light.png].freeze
 
   def git(*args)
     text, status = Open3.capture2("git", *args)
@@ -102,10 +108,19 @@ module MacChangeScope
   # Find the enclosing runtime if/unless chain, including an OS predicate
   # in an elsif. Only accept standalone, consistently indented blocks.
   # Unknown syntax, an unmatched end or an ambiguous string retains CI.
+  def modifier?(line)
+    line.match?(/\A *(?:(?:return|next|break|raise|pending!)(?:\s+.*?)?|[\w.@!?]+\([^()]*\))\s+(?:if|unless)\s+/) &&
+      !line.rstrip.match?(/(?:&&|\|\||\\|,|\.)\z/)
+  end
+
   def runtime_region(lines, index)
     line = lines.fetch(index)
-    return [index,index] if line.match?(/^\s*(?:return|next|break|raise|pending!).*?\s(?:if|unless)\s/) &&
-                            !line.match?(/(?:&&|\|\||\\|,|\.)\s*$/)
+    return [index,index] if modifier?(line)
+    # A complete macro value is local to its expression. A runtime condition
+    # using such a value still owns its entire if/else block.
+    if line.match?(/\A *(?:[\w@.]+ *= *|[\w.]+\([^{}]*:\s*|[\w.]+\.)\{\{[^{}]*\}\}/)
+      return [index,index]
+    end
     prefix = line[/^ */]
     header = /\A#{prefix}(?:[\w@.]+ *= *)?(if|unless|elsif)\s/
     raise Unclear unless line.match?(header)
@@ -125,6 +140,8 @@ module MacChangeScope
       next if text.strip.empty?
       depth = text[/^ */].size
       code = text.gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/, "s").strip
+      # These boundaries have already been paired by the macro scan.
+      next if depth > levels.last && code.match?(/\A\{%[^{}]*%\}\z/)
       raise Unclear if text.include?("\t") || code.match?(/["'\x60;]|<<[-~]|%\w?[\[({|]|\{%/)
       if code == "end"
         raise Unclear unless levels.pop == depth
@@ -135,7 +152,7 @@ module MacChangeScope
         raise Unclear if depth <= levels.last
         if code.match?(/(?:\A|=\s*)(?:if|unless|case|while|until|begin|select|for)\b|\bdo\b(?:\s*\|.*\|)?$/)
           levels << depth
-        elsif code.match?(/\bend\b|\b(?:if|unless|do|case|begin)\b/)
+        elsif !modifier?(text) && code.match?(/\bend\b|\b(?:if|unless|do|case|begin)\b/)
           raise Unclear
         end
       end
@@ -215,7 +232,12 @@ module MacChangeScope
       return [false,"outside OS branches"]
     end
     return [false,"documentation"] if PROSE.include?(file)
-    return [false,"no Mac-specific path or code"] if file.match?(%r{\A(?:src|spec|samples|doc|lib|\.github/workflows)/})
+    # The LLDB formatter is a standalone Python script. Neither the compiler
+    # nor a Mac workflow step imports it.
+    return [false,"standalone debugger formatter"] if file == "etc/lldb/crystal_formatters.py"
+    if file.match?(%r{\A(?:(?:src|spec|samples|lib)/.*\.cr|(?:spec/wasm32|samples/wasm)/.*\.(?:mjs|html)|doc/.*\.(?:md|svg)|\.github/(?:ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE|workflows)/.+)\z})
+      return [false,"no Mac-specific path or code"]
+    end
     [true,"unrecognized path"]
   rescue Unclear, Psych::Exception, ArgumentError, SystemStackError
     [true,"uncertain structure"]
@@ -238,8 +260,11 @@ module MacChangeScope
     files.zip(pieces).each do |(meta, path),patch|
       changed = ranges(patch)
       # An opaque Git path or binary delta is never evidence of a safe skip.
-      run, why = if !path.match?(/\A[ -~]+\z/) || path.match?(/["\\]/) ||
-                    !meta.match?(/\A:(?:100[67]\d\d|000000) (?:100[67]\d\d|000000) /) || changed.all?(&:empty?)
+      regular = meta.match?(/\A:(?:100[67]\d\d|000000) (?:100[67]\d\d|000000) /)
+      run, why = if ART.include?(path) && regular && !decisions.key?(path)
+                   [false,"known documentation image (binary)"]
+                 elsif !path.match?(/\A[ -~]+\z/) || path.match?(/["\\]/) ||
+                    !regular || changed.all?(&:empty?)
                    [true,"path or content has no reliable text ranges"]
                  elsif path == WORKFLOW && !meta.end_with?(" M")
                    [true,"workflow added or removed"]
@@ -247,7 +272,7 @@ module MacChangeScope
                    reason(path, decisions[path], [base,head], changed, flag)
                  end
       docs_only &&= !run && PROSE.include?(path)
-      probe ||= [WORKFLOW,"scripts/mac_change_scope.rb","scripts/build_fork_docs.sh"].include?(path)
+      probe ||= ["scripts/mac_change_scope.rb","scripts/build_fork_docs.sh"].include?(path)
       mac ||= run
       warn "  #{path.dump} old #{numbers(changed[0])} new #{numbers(changed[1])}: #{run ? 'run' : 'skip'} (#{why})"
     end
