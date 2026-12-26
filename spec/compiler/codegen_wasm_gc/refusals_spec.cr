@@ -408,7 +408,8 @@ describe "WasmGC resolved queries" do
       it "refuses a local alias shadowing a scalar and a class with a scalar name" do
         {"sizeof", "alignof"}.each do |operation|
           source = "module Local\n  alias UInt8 = String\n  def self.width\n    #{operation}(UInt8)\n  end\nend\nLocal.width"
-          expect_refusal(4, "the memory layout of String", source)
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:4:/) { compile_refusal(source) }
+          (error.message || "").should contain("wasm32-gc does not support the memory layout of String")
         end
         expect_refusal(4, "the memory layout of Catalog::Int32", "class Catalog\n  class Int32\n  end\n  def self.width; sizeof(Int32); end\nend\nCatalog.width")
       end
@@ -454,10 +455,41 @@ describe "WasmGC resolved queries" do
 
     context "just past the boundary" do
       it "refuses an unproven method query before constant folding" do
-        expect_refusal(1, "responds_to?(:upcase)", %q(puts "a".responds_to?(:upcase)))
+        failure = expect_raises(ManagedCompilationError, /refusal\.cr:1:/) do
+          compile_refusal(%q(puts "a".responds_to?(:upcase)))
+        end
+        (failure.message || "").should contain("wasm32-gc does not support responds_to?(:upcase) on String")
         expect_refusal(1, "responds_to?(:wasm_bytes)", %q(puts "a".responds_to?(:wasm_bytes)))
         source = %q(value = "x" == "x" ? "label" : 1)
         expect_refusal(2, "responds_to?(:size)", "#{source}\nputs value.responds_to?(:size)")
+      end
+    end
+  end
+
+  describe "#transform" do
+    it "evaluates a receiver once when a known method folds to true" do
+      source = <<-'CRYSTAL'
+        def text : String
+          puts "receiver"
+          "word"
+        end
+        puts text.responds_to?(:bytesize)
+        CRYSTAL
+      run_managed_source(source).should eq("receiver\ntrue\n")
+      run_managed_source(source, release: true).should eq("receiver\ntrue\n")
+    end
+
+    context "at the boundary" do
+      it "folds a known negative byte-count query" do
+        run_managed_source("puts 1.responds_to?(:bytesize)").should eq("false\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an expanded query about an absent numeric method with a source diagnostic" do
+        source = "macro check(value)\n  {{ value }}.responds_to?(:abs)\nend\nputs check(1)"
+        error = expect_raises(ManagedCompilationError, /refusal\.cr:4:/) { compile_refusal(source) }
+        (error.message || "").should contain("wasm32-gc does not support responds_to?(:abs) on Int32")
       end
     end
   end
