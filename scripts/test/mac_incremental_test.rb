@@ -4,8 +4,18 @@
 require "fileutils"
 require "open3"
 require "tmpdir"
+require "yaml"
 
 SCRIPTS = File.expand_path("..", __dir__)
+workflow = YAML.safe_load(File.read(File.expand_path("../.github/workflows/fork-ci.yml", SCRIPTS)), aliases: true)
+gate = workflow.fetch("jobs").fetch("spec-slice-coverage")
+launch = 'python3 -I -B "$scripts/test/mac_incremental_states_test.py"'
+fixture = File.readlines(File.join(SCRIPTS, "test/run_fork_spec_group_test.sh"), chomp: true)
+unless gate.fetch("steps").any? { |step| step["run"].to_s.lines.map(&:strip).include?("scripts/test/run_fork_spec_group_test.sh") } &&
+       fixture.count(launch) == 1
+  raise "the coverage job must run the inventory comparison once"
+end
+
 FILES = %w[spec/compiler-cli/crystal-build-infer-persist_spec.cr
            spec/compiler-cli/crystal-build-infer-reuse_spec.cr
            spec/compiler-cli/crystal-build_spec.cr
@@ -121,25 +131,32 @@ FAKE = <<~'PROGRAM'
   end
 PROGRAM
 
-def exercise(variant, error = nil)
+def exercise(variant, error = nil, runner_temp: "runner", workers: "7")
   Dir.mktmpdir("incremental") do |folder|
     Dir.chdir(folder) do
-      FileUtils.mkdir_p(%w[bin .build runner])
+      FileUtils.mkdir_p(%w[bin .build runner fallback])
       File.symlink(SCRIPTS, "scripts")
       FILES.each { |f| FileUtils.mkdir_p(File.dirname(f)); File.write(f, "") }
       File.write("inputs", FILES.join("\n") + "\n")
-      File.write("bin/crystal", "#!/bin/sh\nprintf '%s\\n' \"$@\" >> built\n")
+      File.write("bin/crystal", <<~'BUILD')
+        #!/bin/sh
+        printf '%s\n' "$@" >> built
+        printf '%s\n' "${CRYSTAL_WORKERS-unset}" > build-workers
+      BUILD
       File.write(".build/fork_spec", FAKE)
       FileUtils.chmod(0o755, %w[bin/crystal .build/fork_spec])
       skips = variant == "foreign skip" ? "spec/missing.cr" : FILES.last
       list = variant == "duplicate input" ? FILES + [FILES.first] : FILES
       env = { "CASE" => variant, "PART" => "incremental", "RUNNER_OS" => "macOS",
-              "RUNNER_TEMP" => File.expand_path("runner"), "FORK_SPEC_FLAGS" => "-D strict_multi_assign",
+              "RUNNER_TEMP" => runner_temp == "runner" ? File.expand_path("runner") : runner_temp,
+              "TMPDIR" => File.expand_path(runner_temp == "runner" ? "fallback" : "runner"),
+              "CRYSTAL_WORKERS" => workers, "FORK_SPEC_FLAGS" => "-D strict_multi_assign",
               "INCREMENTAL_SPEC_GROUP" => list.join(" "), "SPEC_FILES_SKIPPED_HERE" => skips,
               "SPEC_FILES_THAT_MAY_BE_ABSENT" => "", "FORK_SPEC_EXCLUDED" => "", "SPEC_SPLIT" => "1%2" }
       out, status = Open3.capture2e(env, "scripts/run_fork_spec_group.sh")
       expected = %w[build -D strict_multi_assign -o .build/fork_spec] + list
       raise "build order" unless File.readlines("built", chomp: true) == expected
+      raise "serial build must keep its worker setting" unless File.read("build-workers").chomp == (workers || "unset")
       raise "private folders left by #{variant}" unless Dir.children("runner").empty?
       if error
         raise "#{variant}: expected #{error}\n#{out}" unless !status.success? && out.include?("::error::#{error}")
@@ -153,12 +170,14 @@ def exercise(variant, error = nil)
         raise "completion order" unless File.readlines("finish", chomp: true) == %w[compiler cli inference]
         raise "overlapping worker paths" unless Dir["run-*"].flat_map { |p| File.readlines(p, chomp: true) }.uniq.size == 6
       end
-      puts "ok   Mac incremental #{variant}"
+      puts "ok   Mac incremental #{variant} runner_temp=#{runner_temp.inspect} build_workers=#{workers.inspect}"
     end
   end
 end
 
 exercise("reverse")
+exercise("reverse", runner_temp: "")
+exercise("reverse", runner_temp: nil, workers: nil)
 exercise("nonzero", "worker failed: cli (exit 7)")
 exercise("duplicate input", "duplicate spec file")
 exercise("omitted", "missing examples")

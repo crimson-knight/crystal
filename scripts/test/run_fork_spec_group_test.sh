@@ -67,3 +67,4 @@ for os in Linux macOS; do
 done
 
 ruby --disable-gems "$scripts/test/mac_incremental_test.rb"
+python3 -I -B "$scripts/test/mac_incremental_states_test.py"

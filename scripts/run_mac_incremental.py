@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 BINARY = ".build/fork_spec"
 CHECK = "scripts/check_spec_group_files_ran.sh"
+INVENTORY_RULE = "Each worker must return exactly its listed examples in order."
 
 
 def group(file):
@@ -95,7 +96,8 @@ def run_workers(folder, parts, files, listing):
             rows, suite = read_report(output, files)
             for expected, actual in zip_longest(parts[key], rows):
                 if actual != expected:
-                    raise ValueError(f"example mismatch in {key} {option}: expected {expected!r}, got {actual!r}")
+                    raise ValueError(f"example mismatch in {key} {option}: {INVENTORY_RULE} "
+                                     f"Expected {expected!r}, got {actual!r}")
             reports[key] = suite
     return reports
 
@@ -145,7 +147,7 @@ if __name__ == "__main__":
     try:
         # The short runner temp path leaves room for the build server's
         # Unix socket name. Clean up after all children, on either result.
-        with tempfile.TemporaryDirectory(prefix="i", dir=os.environ.get("RUNNER_TEMP")) as directory:
+        with tempfile.TemporaryDirectory(prefix="i", dir=os.environ.get("RUNNER_TEMP") or None) as directory:
             run(sys.argv[1:], Path(directory).resolve())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"::error::{error}")
