@@ -4,7 +4,7 @@ class Crystal::WasmGC::Lowering
   # A mixed union keeps the signature of its incoming proc. A nullable
   # proc instead has one declared signature, so it needs conversion now.
   # A reader may be compiled before any of the writes that feed it.
-  private record ProcRead, index : UInt32, source : MixedUnionType, frame : Frame, body : Binary
+  record ProcRead, index : UInt32, source : MixedUnionType, frame : Frame, body : Binary
   @proc_reads = {} of ProcInstanceType => ProcRead
   @stored_procs = Set(ProcInstanceType).new
 
