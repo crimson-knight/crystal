@@ -353,6 +353,218 @@ describe "wasm32-gc conversions" do
       run_managed_source("#{procs_source}\n#{source}").should eq("text\nnothing\nnumber\ntrue\nfalse\nstopped\n7\n")
     end
 
+    it "selects the stored signature for both definition orders and either member" do
+      source = <<-'CRYSTAL'
+        def run(job : Proc(Nil)) : Nil
+          puts "nil proc"
+          job.call
+        end
+        def run(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+        def reverse(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+        def reverse(job : Proc(Nil)) : Nil
+          puts "nil proc"
+          job.call
+        end
+        def check(flag : Bool) : Nil
+          job = flag ? -> { puts "one"; 1 } : -> { puts "two"; nil }
+          run(job)
+          reverse(job)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "one\n1\none\n1\nnil proc\ntwo\nnil proc\ntwo\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "matches a string result on an instance before adapting a callback" do
+      source = <<-'CRYSTAL'
+        class Selector
+          def consume(job : Proc(Nil)) : Nil
+            puts "nil proc"
+            job.call
+          end
+          def consume(job : Proc(String)) : Nil
+            puts job.call
+          end
+        end
+        def check(flag : Bool) : Nil
+          job = flag ? -> { "text" } : -> { puts "void"; nil }
+          Selector.new.consume(job)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "text\nnil proc\nvoid\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "preserves the callback parameter and second argument on a class method" do
+      source = <<-'CRYSTAL'
+        class Worker
+          def self.dispatch(job : Proc(Int32, Nil), value : Int32) : Nil
+            puts "discard"
+            job.call(value)
+          end
+
+          def self.dispatch(job : Proc(Int32, Int32), value : Int32) : Nil
+            puts job.call(value)
+          end
+        end
+
+        def check(flag : Bool) : Nil
+          job = flag ? ->(number : Int32) { number + 1 } : ->(number : Int32) { puts number; nil }
+          Worker.dispatch(job, 4)
+        end
+        check(true)
+        check(false)
+        CRYSTAL
+      expected = "5\ndiscard\n4\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "chooses among three distinct callback signatures" do
+      source = <<-'CRYSTAL'
+        def select_callback(job : Proc(Nil)) : Nil
+          puts "discard"
+          job.call
+        end
+
+        def select_callback(job : Proc(String)) : Nil
+          puts job.call
+        end
+
+        def select_callback(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+
+        def check(number : Int32) : Nil
+          job = if number == 0
+            -> { 7 }
+          elsif number == 1
+            -> { puts "empty"; nil }
+          else
+            -> { "text" }
+          end
+          select_callback(job)
+        end
+
+        check(0)
+        check(1)
+        check(2)
+        CRYSTAL
+      expected = "7\ndiscard\nempty\ntext\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "checks both arguments when either can change the overload" do
+      source = <<-'CRYSTAL'
+        def run(job : Proc(Nil), side : String) : Nil
+          puts "nil string"
+        end
+        def run(job : Proc(Int32), side : String) : Nil
+          puts "int string"
+        end
+        def run(job : Proc(Nil), side : Int32) : Nil
+          puts "nil integer"
+        end
+        def run(job : Proc(Int32), side : Int32) : Nil
+          puts "int integer"
+        end
+        def check(first : Bool, second : Bool) : Nil
+          job = first ? -> { 42 } : -> { nil }
+          run(job, (second ? "word" : 42))
+        end
+        check(true,true)
+        check(true,false)
+        check(false,true)
+        check(false,false)
+        CRYSTAL
+      expected = "int string\nint integer\nnil string\nnil integer\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "keeps an ordinary string argument distinct from two callback types" do
+      source = <<-'CRYSTAL'
+        def choose(job : Proc(Nil)) : Nil
+          puts "nil proc"
+        end
+        def choose(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+        def choose(job : String) : Nil
+          puts job
+        end
+        def check(number : Int32) : Nil
+          value = if number == 0
+            -> { 1 }
+          elsif number == 1
+            -> { nil }
+          else
+            "text"
+          end
+          choose(value)
+        end
+        check(0)
+        check(1)
+        check(2)
+        CRYSTAL
+      expected = "1\nnil proc\ntext\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "preserves a captured callback's signature across a result-discarding assignment" do
+      source = <<-'CRYSTAL'
+        def pick(job : Proc(Nil)) : Nil
+          puts "discard"
+          job.call
+        end
+        def pick(job : Proc(Int32)) : Nil
+          puts job.call
+        end
+        def exercise(flag : Bool) : Nil
+          count = 0
+          job = flag ? -> { count += 1 } : -> { count += 10; nil }
+          pick(job)
+          narrowed : Proc(Nil) = job
+          narrowed.call
+          pick(job)
+          puts count
+        end
+        exercise(true)
+        exercise(false)
+        CRYSTAL
+      expected = "1\n3\n3\ndiscard\ndiscard\n30\n"
+      run_managed_source(source).should eq(expected)
+      run_managed_source(source, release: true).should eq(expected)
+    end
+
+    it "refuses an absent argument or a union with an incompatible callback arity" do
+      definitions = <<-'CRYSTAL'
+        def run(job : Proc(Nil)) : Nil
+        end
+        def run(job : Proc(Int32)) : Nil
+        end
+        CRYSTAL
+      expect_raises(ManagedCompilationError, /wrong number of arguments/) do
+        compile_refusal("#{definitions}\nrun")
+      end
+      wrong = %q(job = "a" == "a" ? ->(number : Int32) { number } : -> { nil })
+      expect_raises(ManagedCompilationError, /no overload matches|expected argument/) do
+        compile_refusal("#{definitions}\n#{wrong}\nrun(job)")
+      end
+    end
+
     it "refuses a type test that a wrapped proc would answer differently" do
       source = "job = \"a\" == \"a\" ? -> { 1 } : -> { nil }\nputs job.is_a?(Proc(Nil))"
       expect_refusal(2, "runtime type tests for Proc(Nil)", source)

@@ -251,13 +251,17 @@ module Crystal::WasmGC
       end
     end
 
-    private def test_type(slot : UInt32, source : Type, type : Type) : Nil
+    private def test_type(slot : UInt32, source : Type, type : Type, *, for_overload : Bool = false) : Nil
       if type.is_a?(UnionType)
         code.i(0)
         type.union_types.each do |member|
-          test_type(slot, source, member)
+          test_type(slot, source, member, for_overload: for_overload)
           code.op(0x72)
         end
+      elsif for_overload && type.is_a?(ProcInstanceType)
+        # Dispatch compares the signature stored in the union. Only the
+        # selected definition may adapt the callback to discard its result.
+        code.load(slot).test(@plan.index(type))
       else
         code.load(slot)
         test_reference(source, type)
@@ -754,8 +758,13 @@ module Crystal::WasmGC
           # A value of one static type fits every definition that the frontend
           # chose. invoke_target converts a number or a proc where they differ.
           next if scalar?(actual) || actual.is_a?(ProcInstanceType)
-          next if actual.implements?(expected) && convertible?(actual, expected)
-          test_type(slot, actual, expected)
+          # Proc(Int32) implements Proc(Nil), but the two overloads have
+          # distinct type IDs. A wrapper would hide the original signature.
+          needs_wrapper = actual.is_a?(UnionType) && actual.union_types.any? do |member|
+            member.is_a?(ProcInstanceType) && adapted_proc_type(member, expected)
+          end
+          next if !needs_wrapper && actual.implements?(expected) && convertible?(actual, expected)
+          test_type(slot, actual, expected, for_overload: true)
           code.op(0x71) if tested
           tested = true
         end
