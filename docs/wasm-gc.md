@@ -61,7 +61,7 @@ The host must terminate the guest when it receives `exit`. Browser hosts can thr
 
 ## Ladder
 
-The compiler and prelude at `a8bccf724` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+The compiler and prelude at `0f2e9c59d` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
 
 | Rung | Behavior | Evidence | Bytes |
 | --- | --- | --- | ---: |
@@ -70,13 +70,13 @@ The compiler and prelude at `a8bccf724` produced all 16 modules. Binaryen 126 an
 | 03 | While, conditionals and recursion | Pass | 1,035 |
 | 04 | Mutable class instances | Pass | 1,181 |
 | 05 | Virtual dispatch | Pass | 1,074 |
-| 06 | Nilable and reference unions | Pass | 1,411 |
-| 07 | Mixed unions | Pass | 1,296 |
+| 06 | Nilable and reference unions | Pass | 1,417 |
+| 07 | Mixed unions | Pass | 1,309 |
 | 08 | Generic specializations | Pass | 985 |
 | 09 | Struct assignment | Pass | 1,277 |
 | 10 | Yield, break and next | Pass | 1,227 |
 | 11 | Independent captured state | Pass | 1,328 |
-| 12 | Raise, rescue and ensure | Pass | 1,269 |
+| 12 | Raise, rescue and ensure | Pass | 1,266 |
 | 13 | String building and UTF-8 indexing | Pass | 3,522 |
 | 14 | Array growth and bounds | Pass | 3,395 |
 | 15 | Hash update and missing lookup | Pass | 4,963 |
