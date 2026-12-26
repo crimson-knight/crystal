@@ -17,6 +17,27 @@ private def build_multi_type(output_path, cache_dir, *extra_args)
 end
 
 describe "`crystal build` with object file workers" do
+  it "round-trips class methods when a type argument has the type parameter's name (#573)" do
+    with_tempfile("generic-metaclass-cache") do |cache_dir|
+      with_temp_executable "generic-metaclass" do |output_path|
+        # Class#to_s(io) needs a runtime receiver only for the specialization.
+        # Request it first for the class and last for the module.
+        result = Process.capture_result(crystal, "build", "--threads", "2", "--stats", "--resident-modules", "2",
+          "-o", output_path, fixture_path("generic-metaclass.cr"),
+          env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
+        result.output.should contain("object files were built by 2 worker processes")
+        Process.capture_result(output_path).should(be_success).output.should eq(<<-OUTPUT)
+          instance Builder(Model)
+          Builder(Model)
+          neighbor Builder(UInt8)
+          Query(Model)
+          instance Query(Model)
+
+          OUTPUT
+      end
+    end
+  end
+
   it "builds a multi-module program in worker processes and reuses its objects" do
     with_tempfile("object-workers-cache") do |cache_dir|
       with_temp_executable "object-workers" do |output_path|
