@@ -127,6 +127,221 @@ describe Crystal::CodeGenVisitor do
           CRYSTAL
       end
 
+      it "advances a mutable struct getter independently of another owner and a read-only field" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          struct Counter
+            getter tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            @read : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count }
+            end
+
+            def read : UInt8
+              @read.call
+            end
+          end
+
+          first = Counter.new
+          second = Counter.new
+          first.tick.call == 1_u8 && first.tick.call == 2_u8 &&
+            second.tick.call == 1_u8 && first.read == 0_u8 && first.read == 0_u8
+          CRYSTAL
+      end
+
+      it "allocates a field closure from a block while retaining the caller's local" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            getter tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+          end
+
+          def total_after_allocation : UInt8
+            total = 1_u8
+            increment = -> { total += 1_u8 }
+            [1_u8].each do
+              increment.call
+              counter = Counter.allocate
+              counter.tick.call
+              total += counter.tick.call
+            end
+            total
+          end
+
+          total_after_allocation == 4_u8
+          CRYSTAL
+      end
+
+      it "allocates a field closure beside a proc that captures self" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            getter tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+          end
+
+          class Owner
+            @value = 7_u8
+
+            def check : Bool
+              increment = -> { @value += 1_u8 }
+              increment.call
+              counter = Counter.allocate
+              counter.tick.call == 1_u8 && counter.tick.call == 2_u8 && @value == 8_u8
+            end
+          end
+
+          Owner.new.check
+          CRYSTAL
+      end
+
+      it "initializes a shared field on its first read inside a capturing block" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            def self.start : UInt8
+              total = 100_u8
+              increment = -> { total += 1_u8 }
+              [1_u8].each do
+                increment.call
+                total += @@tick.call
+              end
+              total
+            end
+
+            FIRST = start
+            @@tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.tick : UInt8
+              @@tick.call
+            end
+          end
+
+          Counter::FIRST == 102_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+          CRYSTAL
+      end
+
+      it "initializes a shared field beside a proc that captures self" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            @value = 7_u8
+
+            def start : UInt8
+              increment = -> { @value += 1_u8 }
+              increment.call + @@tick.call
+            end
+
+            FIRST = new.start
+            @@tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.tick : UInt8
+              @@tick.call
+            end
+          end
+
+          Counter::FIRST == 9_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+          CRYSTAL
+      end
+
+      it "initializes a shared field inside a proc with its own captured total" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            def self.start : UInt8
+              total = 100_u8
+              increment = -> {
+                total += @@tick.call
+                total
+              }
+              increment.call
+            end
+
+            FIRST = start
+            @@tick : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.tick : UInt8
+              @@tick.call
+            end
+          end
+
+          Counter::FIRST == 101_u8 && Counter.tick == 2_u8 && Counter.tick == 3_u8
+          CRYSTAL
+      end
+
+      it "builds a list during boot using two calls to a shared counter" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Jobs
+            BOOT = load("j")
+            @@counter : Proc(UInt8) = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+
+            def self.load(prefix : String) : Array(String)
+              list_of_names = [] of String
+              append = ->(label : String) { list_of_names << label }
+              2.times { append.call "#{prefix}#{@@counter.call}" }
+              list_of_names
+            end
+          end
+
+          Jobs::BOOT == ["j1", "j2"]
+          CRYSTAL
+      end
+
+      it "initializes a forward constant from a capturing block and keeps the next read" do
+        run(<<-'CRYSTAL').to_b.should be_true
+          require "prelude"
+
+          class Counter
+            def self.start : UInt8
+              total = 100_u8
+              increment = -> { total += 1_u8 }
+              [1_u8].each do
+                increment.call
+                total += TICK.call
+              end
+              total
+            end
+
+            FIRST = start
+            TICK = begin
+              count = 0_u8
+              -> { count += 1_u8 }
+            end
+          end
+
+          Counter::FIRST == 102_u8 && Counter::TICK.call == 2_u8
+          CRYSTAL
+      end
+
       it "preserves separate states for generic owners and a default without captures" do
         run(<<-'CRYSTAL').to_b.should be_true
           require "prelude"

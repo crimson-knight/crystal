@@ -2585,6 +2585,9 @@ module Crystal
           # properly set up to the type being allocated
           context.type = real_type.metaclass
           context.vars = LLVMVars.new
+          # The field owns its captures even when allocate is emitted in
+          # a block or method that already has a closure parent or self.
+          context.reset_closure
           alloca_vars init.meta_vars
 
           request_value(init.value)

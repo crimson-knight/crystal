@@ -132,11 +132,12 @@ class Crystal::CodeGenVisitor
       # "self" in a constant is the constant's namespace
       context.type = const.namespace
 
-      # Start with fresh variables
+      # Startup constants have their own locals and closure environment.
       context.vars = LLVMVars.new
 
       set_current_debug_location const.locations.try &.first? if @debug.line_numbers?
 
+      context.reset_closure
       alloca_vars const.fake_def.try(&.vars), const.fake_def
       request_value(const.value)
     end
@@ -187,9 +188,10 @@ class Crystal::CodeGenVisitor
           # "self" in a constant is the constant's namespace
           context.type = const.namespace
 
-          # Start with fresh variables
+          # A forward read can generate this function from inside a
+          # capturing caller. Only the constant's own locals belong here.
           context.vars = LLVMVars.new
-
+          context.reset_closure
           alloca_vars const.fake_def.try(&.vars), const.fake_def
 
           request_value(const.value)
