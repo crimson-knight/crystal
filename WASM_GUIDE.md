@@ -650,6 +650,13 @@ the embedding process. A
 field `force_full` (the Crystal argument `forces_full_recheck`) for a fresh
 program. A successful forced check replaces the old generation.
 
+An embedding host can pass `pause_before_full: true` to `check`. A warm
+answer returns normally. If a full pass is necessary, the session retires
+its program and raises `ColdPassRequired`. Retry on a fresh heap with the
+same files and pass the exception's `retyped` count as `confirming:`.
+A missing count requests a normal cold pass. A count, including zero,
+requests a full confirmation and preserves that count in the response.
+
 The session checks the entry and project options before enforcing the
 heap limit. Invalid requests return diagnostics even with a tiny cap.
 A valid request with a limit below the existing heap ends the process
@@ -669,6 +676,13 @@ is complete, consistent and free of warnings. It rechecks ordered lookups,
 template contents, environment reads, helper results and the directories
 used to find a manifest. Native files are compared by content even when an
 edit preserves size and modification time.
+
+The session compares the compiler's source, library, default and cache
+paths and its selected regex engine. A change to these settings can
+return `refused` with `compiler settings changed` even if every required
+file resolves to the same path. An optional read that still fails on a
+regular file continues to produce `nil`. Reads of special files require a
+fresh check each time.
 
 An `unchanged` reply reuses the verified program. Changed source needs a
 full check. Structural and macro input changes can also cause a refusal.

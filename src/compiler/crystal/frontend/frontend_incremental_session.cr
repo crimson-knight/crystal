@@ -25,6 +25,20 @@ module Crystal
     # :nodoc:
     record FileStamp, digest : Bytes, generation : Time?
 
+    # The compiler exposes these paths as constants. The source path can
+    # change even when adding target-specific entries gives the same list.
+    private record CompilerSettings,
+      source_path : String,
+      library_path : String,
+      configured_path : String,
+      cache_directory : String,
+      uses_mica_regex_engine : Bool
+
+    private def compiler_settings(program : Program) : CompilerSettings
+      CompilerSettings.new(CrystalPath.default_path, CrystalLibraryPath.default_path,
+        Config.path, CacheDir.instance.dir, program.uses_mica_regex_engine?)
+    end
+
     private record KeptState,
       locations : FrontendLocationTable,
       location_count : UInt32,
@@ -42,6 +56,7 @@ module Crystal
       prelude : String,
       list_of_defines : Array(String),
       list_of_excluded_warning_paths : Array(String),
+      settings : CompilerSettings,
       working_directory : String,
       file_stamp_by_filename : Hash(String, FileStamp)
 
@@ -83,7 +98,7 @@ module Crystal
       previous_table = fiber.frontend_location_table
       previous_virtual_files = VirtualFile.current_program_files
       begin
-        response = check_in_session(request, confirming)
+        response = check_in_session(request, confirming, Time.instant)
         reset unless response.ok?
         response
       ensure
@@ -99,8 +114,7 @@ module Crystal
       @kept_state.try(&.locations.entry_count) || 0_u32
     end
 
-    private def check_in_session(request : FrontendCheckRequest, confirming : UInt32?) : FrontendCheckResponse
-      started = Time.instant
+    private def check_in_session(request : FrontendCheckRequest, confirming : UInt32?, started : Time::Instant) : FrontendCheckResponse
       reset if request.forces_full_recheck? || confirming
       if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
         return error_response(request.entry_filename, request.target, "cold_full", started, [
@@ -133,6 +147,12 @@ module Crystal
         return run_full_check(expanded_entry, request, started, "incremental_retype", confirming)
       end
       run_full_check(expanded_entry, request, started)
+    rescue ex : ArgumentError | IO::Error
+      # Path expansion, host file probes and macro environment keys can
+      # fail before the compiler has a source location for the diagnostic.
+      error_response(request.entry_filename, request.target, "cold_full", started, [
+        FrontendDiagnostic.new(file: request.entry_filename, message: "#{ex.class}: #{ex.message}"),
+      ])
     end
 
     # Drops any kept program state so the next check runs a cold full pass.
@@ -161,10 +181,10 @@ module Crystal
       mode : String = "cold_full",
       retyped : UInt32 = 0_u32,
     ) : FrontendCheckResponse
+      reset
       if @pause_before_full
         raise ColdPassRequired.new(mode == "incremental_retype" ? retyped : nil)
       end
-      reset
       locations = FrontendLocationTable.new
       Fiber.current.frontend_location_table = locations
       target_profile_content = nil
@@ -224,7 +244,7 @@ module Crystal
           source_record.block("target profile conflicts with another input")
         end
       end
-      if warnings_count == 0 && source_record.complete_for?(program)
+      if warnings_count == 0 && source_record.complete_for?(program) && reusable_macro_reads?(source_record)
         file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
         @verified_tree_generation = tree_generation
         @kept_state = KeptState.new(
@@ -244,6 +264,7 @@ module Crystal
           prelude: request.prelude,
           list_of_defines: request.list_of_defines.dup,
           list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
+          settings: compiler_settings(program),
           working_directory: Dir.current,
           file_stamp_by_filename: file_stamps,
         )
@@ -431,9 +452,37 @@ module Crystal
       unless effective_target == kept.target
         raise InferReuse::Refusal.new("target changed")
       end
+      unless compiler_settings(kept.program) == kept.settings
+        raise InferReuse::Refusal.new("compiler settings changed")
+      end
       if blocked = kept.source_record.blocked_reason
         raise InferReuse::Refusal.new(blocked)
       end
+    end
+
+    # A special file can yield different bytes without a new file version.
+    # Optional reads can also return nil for an invalid host path.
+    private def reusable_macro_reads?(record : CheckedSourceRecord) : Bool
+      record.content_by_read_file.all? do |filename, contents|
+        next false if filename.includes?('\0')
+        if observed_file = File.info?(filename)
+          observed_file.file?
+        else
+          contents.nil?
+        end
+      end
+    end
+
+    private def optional_read_changed?(filename : String) : Bool
+      observed_file = File.info?(filename)
+      return false unless observed_file
+      return true unless observed_file.file?
+      # Repeat the same read as read_file?. An existing regular file may
+      # still be unreadable, in which case the macro continues to see nil.
+      File.read(filename)
+      true
+    rescue IO::Error
+      false
     end
 
     private def verify_macro_read_files(
@@ -443,10 +492,10 @@ module Crystal
       refusal_reason : String? = nil
       kept.source_record.content_by_read_file.each do |filename, expected_content|
         begin
-          changed = if File.file?(filename)
-                      expected_content.nil? || !read_changed_file(filename, kept).nil?
+          changed = if expected_content
+                      !File.file?(filename) || !read_changed_file(filename, kept).nil?
                     else
-                      !expected_content.nil?
+                      optional_read_changed?(filename)
                     end
         rescue ex : IO::Error
           list_of_read_diagnostics << file_read_diagnostic(filename, ex)

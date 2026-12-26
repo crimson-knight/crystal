@@ -3,8 +3,7 @@
 require "json"
 
 module Crystal
-  # Typed JSON request consumed by `FrontendIncrementalSession` and the WASI
-  # reactor entry point (`src/compiler/frontend_reactor.cr`).
+  # Typed JSON request consumed by `FrontendIncrementalSession`.
   struct FrontendCheckRequest
     include JSON::Serializable
 

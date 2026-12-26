@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "../../support/env"
 require "../../support/gc_tuning_state"
 require "../../../src/compiler/crystal/frontend/target_profile"
 require "../../../src/compiler/crystal/frontend/memory_limit"
@@ -1678,6 +1679,449 @@ describe Crystal::FrontendIncrementalSession do
           session.retained_location_count.should eq(original)
         end
       end
+    end
+  end
+end
+
+# A refusal must retire its generation before the caller can retry the same bytes.
+private def assert_changed_compiler_settings(
+  session : Crystal::FrontendIncrementalSession,
+  request : Crystal::FrontendCheckRequest,
+) : Crystal::FrontendCheckResponse
+  prior = session.@kept_state || fail "missing compiler settings"
+  changed = session.check(request)
+  changed.exit_code.should eq(2_u8)
+  changed.refusal_reason.should eq("compiler settings changed")
+  session.@kept_state.should be_nil
+  prior.program.infer_reuse_record.should be_nil
+  retry_result = session.check(request)
+  cold = Crystal::FrontendIncrementalSession.new.check(request)
+  retry_result.mode.should eq("cold_full")
+  retry_result.exit_code.should eq(cold.exit_code)
+  retry_result.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+  retry_result
+end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "compiler settings on recheck" do
+    it "refuses a different Crystal::PATH even when target expansion preserves all entries" do
+      with_tempfile("constant-path") do |dir|
+        Dir.mkdir_p(dir)
+        root = File.realpath(dir)
+        target_dir = File.join(root, "lib_c", "wasm32-wasi")
+        Dir.mkdir_p(target_dir)
+        File.write(File.join(root, "empty.cr"), "")
+        entry = File.join(root, "main.cr")
+        File.write(entry, %({% raise "changed source constant" unless Crystal::PATH == #{root.inspect} %}\n))
+        with_env("CRYSTAL_PATH": root) do
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", target: "wasm32-unknown-wasi")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          kept = session.@kept_state || fail "missing first path"
+          ENV["CRYSTAL_PATH"] = "#{root}#{Process::PATH_DELIMITER}#{target_dir}"
+          Crystal::CrystalPath.new(codegen_target: kept.program.codegen_target).entries.should eq(kept.program.crystal_path.entries)
+          reply = assert_changed_compiler_settings(session, request)
+          reply.list_of_diagnostics.last.message.should contain("changed source constant")
+        end
+      end
+    end
+
+    it "refuses a library path change before reusing an exposed constant" do
+      with_tempfile("library-path.cr") do |entry|
+        File.write(entry, %({% raise "changed library constant" unless Crystal::LIBRARY_PATH == "/one" %}\n))
+        with_env("CRYSTAL_LIBRARY_PATH": "/one") do
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          session.check(request).ok?.should be_true
+          session.check(request).mode.should eq("unchanged")
+          ENV["CRYSTAL_LIBRARY_PATH"] = "/two"
+          reply = assert_changed_compiler_settings(session, request)
+          reply.list_of_diagnostics.last.message.should contain("changed library constant")
+        end
+      end
+    end
+
+    it "checks the selected regex engine without relying on a prelude environment read" do
+      with_tempfile("selected-regex.cr") do |entry|
+        File.write(entry, <<-CRYSTAL)
+          class Regex
+            @[Flags]
+            enum Options
+              IGNORE_CASE
+            end
+
+            def self.new(source : String, options : Options) : Nil
+            end
+          end
+          /(?C1)a/
+          CRYSTAL
+        with_env("USE_PCRE1": "1") do
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          initial = session.check(request)
+          initial.ok?.should be_true, initial.list_of_diagnostics.inspect
+          session.check(request).mode.should eq("unchanged")
+          ENV.delete("USE_PCRE1")
+          reply = assert_changed_compiler_settings(session, request)
+          reply.list_of_diagnostics.last.message.should contain("invalid regex for the Mica regex engine")
+        end
+      end
+    end
+
+    it "retains the program when expanded paths and the effective engine are equal" do
+      with_tempfile("equivalent-settings.cr") do |entry|
+        File.write(entry, "true\n")
+        path = Crystal::CrystalPath.default_path
+        with_env("CRYSTAL_PATH": path, "CRYSTAL_LIBRARY_PATH": "/one", "USE_PCRE1": "1") do
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", list_of_defines: ["use_pcre2"])
+          session.check(request).ok?.should be_true
+          before = session.@kept_state || fail "missing retained settings"
+          ENV["CRYSTAL_PATH"] = "#{path}#{Process::PATH_DELIMITER}"
+          ENV["CRYSTAL_LIBRARY_PATH"] = "/one#{Process::PATH_DELIMITER}"
+          ENV.delete("USE_PCRE1")
+          session.check(request).mode.should eq("unchanged")
+          current = session.@kept_state || fail "lost equivalent program"
+          current.program.should be(before.program)
+        end
+      end
+    end
+
+    it "rechecks the configured default even when the environment selects a fixed source path" do
+      with_env("CRYSTAL_PATH": Crystal::CrystalPath.default_path) do
+        configured = Crystal::Config.path
+        begin
+          with_retained_session do |session, request, _path|
+            Crystal::Config.path = "#{configured}/different"
+            assert_changed_compiler_settings(session, request).ok?.should be_true
+          end
+        ensure
+          Crystal::Config.path = configured
+        end
+      end
+    end
+
+    it "refuses a changed cache constant when the host switches its active directory" do
+      with_retained_session do |session, request, _path|
+        Crystal::CacheDir.instance.with_throwaway_directory do
+          assert_changed_compiler_settings(session, request).ok?.should be_true
+        end
+        assert_changed_compiler_settings(session, request).ok?.should be_true
+      end
+    end
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "recheck transitions" do
+    it "replaces an unchanged program when the caller forces a full check" do
+      with_retained_session do |session, request, path|
+        initial = session.@kept_state || fail "missing first generation"
+        session.check(request).mode.should eq("unchanged")
+        forced = Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty", forces_full_recheck: true)
+        full = session.check(forced)
+        full.exit_code.should eq(0_u8)
+        full.mode.should eq("cold_full")
+        full.retyped_defs_count.should eq(0_u32)
+        initial.program.infer_reuse_record.should be_nil
+        replacement = session.@kept_state || fail "missing replacement"
+        replacement.program.should_not be(initial.program)
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    it "replaces the kept program on confirmation and preserves zero through UInt32::MAX" do
+      with_retained_session do |session, request, _path|
+        {0_u32, 3_u32, UInt32::MAX}.each do |count|
+          before = session.@kept_state || fail "missing prior generation"
+          confirmed = session.check(request, confirming: count)
+          confirmed.exit_code.should eq(0_u8)
+          confirmed.mode.should eq("incremental_retype")
+          confirmed.retyped_defs_count.should eq(count)
+          before.program.infer_reuse_record.should be_nil
+          current = session.@kept_state || fail "missing confirmed generation"
+          current.program.should_not be(before.program)
+          repeated = session.check(request)
+          repeated.mode.should eq("unchanged")
+          repeated.retyped_defs_count.should eq(0_u32)
+        end
+      end
+    end
+
+    it "pauses a confirmation after retirement and carries the exact count into a new check" do
+      with_retained_session do |session, request, _path|
+        prior = session.@kept_state || fail "missing prior generation"
+        pause = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "frontend requires a fresh heap") do
+          session.check(request, confirming: 7_u32, pause_before_full: true)
+        end
+        pause.retyped.should eq(7_u32)
+        session.@kept_state.should be_nil
+        session.retained_location_count.should eq(0_u32)
+        prior.program.infer_reuse_record.should be_nil
+        resumed = session.check(request, confirming: pause.retyped)
+        resumed.mode.should eq("incremental_retype")
+        resumed.retyped_defs_count.should eq(7_u32)
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    it "pauses a changed kept project only when a full pass becomes necessary" do
+      with_retained_session do |session, request, path|
+        saved = session.@kept_state || fail "missing retained generation"
+        session.@warm_requests.should eq(0_u8)
+        session.check(request, pause_before_full: true).mode.should eq("unchanged")
+        session.@warm_requests.should eq(1_u8)
+        File.write(path, "def answer_428 : Int32\n\n  2\nend\nanswer_428\n")
+        pause = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "frontend requires a fresh heap") do
+          session.check(request, pause_before_full: true)
+        end
+        pause.retyped.should be_nil
+        session.@kept_state.should be_nil
+        saved.program.infer_reuse_record.should be_nil
+        session.retained_location_count.should eq(0_u32)
+        session.@warm_requests.should eq(0_u8)
+        session.check(request).mode.should eq("cold_full")
+        session.@warm_requests.should eq(0_u8)
+        session.check(request).mode.should eq("unchanged")
+        session.@warm_requests.should eq(1_u8)
+      end
+    end
+
+    it "retires a kept program on an invalid request even with force_full omitted" do
+      with_retained_session do |session, request, path|
+        {
+          {Crystal::FrontendCheckRequest.new, "entry_filename is required"},
+          {Crystal::FrontendCheckRequest.new(entry_filename: path, memory_limit_bytes: -1_i64), "memory_limit_bytes must be between 0 and 4294967295, got -1"},
+          {Crystal::FrontendCheckRequest.new(entry_filename: path, memory_limit_bytes: 4_294_967_296_i64), "memory_limit_bytes must be between 0 and 4294967295, got 4294967296"},
+        }.each do |(invalid, message)|
+          kept = session.@kept_state || fail "missing valid generation"
+          reply = session.check(invalid)
+          reply.exit_code.should eq(1_u8)
+          reply.list_of_diagnostics.first.message.should eq(message)
+          kept.program.infer_reuse_record.should be_nil
+          session.@kept_state.should be_nil
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+        File.delete(path)
+        missing = session.check(request)
+        missing.exit_code.should eq(1_u8)
+        missing.list_of_diagnostics.first.message.should eq("file '#{path}' does not exist")
+        session.@kept_state.should be_nil
+      end
+    end
+
+    it "renews the retained table after one unaccounted location and preserves the held index" do
+      with_retained_session do |session, request, path|
+        kept = session.@kept_state || fail "missing retained table"
+        session.check(request).mode.should eq("unchanged")
+        before = kept.location_count
+        label = "#{path}.generated"
+        index = kept.locations.file_index(label)
+        kept.locations.entry_count.should eq(before + 1_u32)
+        kept.locations.filename_at(index).should eq(label)
+        session.check(request).mode.should eq("cold_full")
+        current = session.@kept_state || fail "missing replacement table"
+        current.locations.should_not be(kept.locations)
+        current.location_count.should eq(before)
+        kept.locations.filename_at(index).should eq(label)
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    it "restores the cold string pool on the retained program after verification" do
+      with_retained_session do |session, request, _path|
+        kept = session.@kept_state || fail "missing original pool"
+        kept.program.string_pool.should be(kept.cold_pool)
+        temporary = StringPool.new
+        kept.program.string_pool = temporary
+        kept.program.string_pool.should be(temporary)
+        session.check(request).mode.should eq("unchanged")
+        kept.program.string_pool.should be(kept.cold_pool)
+        current = session.@kept_state || fail "missing original program"
+        current.program.should be(kept.program)
+      end
+    end
+  end
+end
+
+private def optional_recheck_source(filename : String) : String
+  %({% read_file?(#{filename.inspect}) %}\n)
+end
+
+describe Crystal::FrontendIncrementalSession do
+  describe "recheck file and environment errors" do
+    it "reports a zero byte in a request path and retires the previous program" do
+      with_retained_session do |session, request, path|
+        bad_name = "#{path}\0extra"
+        invalid = Crystal::FrontendCheckRequest.new(entry_filename: bad_name, prelude: "empty")
+        reply = session.check(invalid)
+        reply.exit_code.should eq(1_u8)
+        reply.list_of_diagnostics.first.file.should eq(bad_name)
+        reply.list_of_diagnostics.first.message.should contain("null byte")
+        session.@kept_state.should be_nil
+        session.check(request).mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    it "returns a diagnostic for invalid macro and require names on cold and warm checks" do
+      with_tempfile("bad-names.cr") do |entry|
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        {
+          %q({{ env("a\0b") }}),
+          %q({{ file_exists?("a\0b") }}),
+          %q(require "a\0b"),
+        }.each do |source|
+          session = Crystal::FrontendIncrementalSession.new
+          File.write(entry, "true\n")
+          session.check(request).ok?.should be_true
+          File.write(entry, source)
+          warm = session.check(request)
+          warm.exit_code.should eq(1_u8)
+          session.@kept_state.should be_nil
+          cold = session.check(request)
+          cold.exit_code.should eq(1_u8)
+          cold.list_of_diagnostics.should eq(warm.list_of_diagnostics)
+          cold.list_of_diagnostics.last.message.should contain("null byte")
+          File.write(entry, "true\n")
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    end
+
+    it "keeps a failed optional read of an invalid name out of the retained program" do
+      with_tempfile("optional-name.cr") do |entry|
+        session = Crystal::FrontendIncrementalSession.new
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        File.write(entry, %q({% read_file?("a\0b") %}))
+        session.check(request).ok?.should be_true
+        session.@kept_state.should be_nil
+        File.write(entry, "true\n")
+        session.check(request).mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    {% if flag?(:unix) %}
+      it "returns an error when the working directory disappears and recovers from the original one" do
+        with_retained_session do |session, request, path|
+          folder = File.join(File.dirname(path), "detached")
+          Dir.mkdir_p(folder)
+          original = Dir.current
+          begin
+            Dir.cd(folder)
+            Dir.delete(folder)
+            invalid = Crystal::FrontendCheckRequest.new(entry_filename: "main.cr", prelude: "empty")
+            reply = session.check(invalid)
+            reply.exit_code.should eq(1_u8)
+            reply.list_of_diagnostics.first.message.should contain("File::NotFoundError")
+            session.@kept_state.should be_nil
+          ensure
+            Dir.cd(original)
+          end
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+
+      it "reuses an optional unreadable regular file only until its read result changes" do
+        with_tempfile("optional.cr", "observed.txt") do |entry, observed|
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          File.write(observed, "first")
+          File.write(entry, optional_recheck_source(observed))
+          begin
+            File.chmod(observed, 0o000)
+            session.check(request).ok?.should be_true
+            original = session.@kept_state || fail "missing optional input"
+            value = original.source_record.content_by_read_file[observed]
+            if LibC.getuid == 0
+              value.should eq("first")
+            else
+              value.should be_nil
+            end
+            5_u8.times { session.check(request).mode.should eq("unchanged") }
+          ensure
+            File.chmod(observed, 0o644)
+          end
+          File.write(observed, "next") if LibC.getuid == 0
+          changed = session.check(request)
+          changed.exit_code.should eq(2_u8)
+          changed.refusal_reason.should eq("macro-read file #{observed} changed")
+          session.@kept_state.should be_nil
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+
+      it "checks special macro files afresh without claiming that their contents changed" do
+        with_tempfile("special-input.cr") do |entry|
+          session = Crystal::FrontendIncrementalSession.new
+          request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+          File.write(entry, optional_recheck_source("/dev/null"))
+          3_u8.times do
+            result = session.check(request)
+            result.exit_code.should eq(0_u8)
+            result.mode.should eq("cold_full")
+            session.@kept_state.should be_nil
+          end
+          File.write(entry, "true\n")
+          session.check(request).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
+        end
+      end
+    {% end %}
+  end
+end
+
+# Observe the replay boundary before the outer check restores its own context.
+class Crystal::FrontendIncrementalSession
+  def replay_helper_for_spec(program : Crystal::Program, run : Crystal::InferReuse::SourceRecord::ProgramRun) : Nil
+    check_macro_program_run(program, run)
+  end
+end
+
+describe Crystal::FrontendIncrementalSession do
+  it "restores the caller table and virtual files on successful and interrupted helper replay" do
+    with_tempfile("replay.cr", "print_value.cr") do |entry, helper|
+      File.write(entry, %({{ run("./print_value") }}\n))
+      File.write(helper, "puts 42\n")
+      session = Crystal::FrontendIncrementalSession.new
+      request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+      session.check(request).ok?.should be_true
+      kept = session.@kept_state || fail "missing recorded helper"
+      run = kept.source_record.list_of_program_runs.first
+      original = Crystal::VirtualFile.current_program_files
+      begin
+        kept.locations.with_active do |table|
+          Crystal::VirtualFile.current_program_files = kept.program.virtual_files
+          caller = Crystal::Location.new(entry, 1, 1)
+          session.replay_helper_for_spec(kept.program, run)
+          Fiber.current.frontend_location_table.should be(table)
+          Crystal::VirtualFile.current_program_files.should be(kept.program.virtual_files)
+          caller.filename.should eq(entry)
+          File.delete(helper)
+          Crystal::VirtualFile.current_program_files = [] of Crystal::VirtualFile
+          expect_raises(Crystal::InferReuse::Refusal, "macro program #{helper} failed") do
+            session.replay_helper_for_spec(kept.program, run)
+          end
+          Fiber.current.frontend_location_table.should be(table)
+          Crystal::VirtualFile.current_program_files.should be(kept.program.virtual_files)
+          caller.filename.should eq(entry)
+        end
+      ensure
+        Crystal::VirtualFile.current_program_files = original
+      end
+      File.write(helper, "\xff")
+      reply = session.check(request)
+      reply.exit_code.should eq(1_u8)
+      reply.list_of_diagnostics.first.file.should eq(entry)
+      reply.list_of_diagnostics.last.file.should eq(helper)
+      reply.list_of_diagnostics.last.message.should eq("malformed UTF-8 source")
+      Crystal::VirtualFile.current_program_files.should be(original)
     end
   end
 end
