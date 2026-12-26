@@ -28,8 +28,12 @@ module Crystal::InferReuse
 
     def initialize(program : Program, node : ASTNode)
       @digests_by_def_name = {} of String => Array(String)
-      digest_root(node)
-      program.class_var_initializers.each { |initializer| digest_root(initializer.node) }
+      # Finished hooks are kept separately from the main syntax tree.
+      # Visit them in execution order with the rest of the program.
+      digest_root { |digester| program.visit_with_finished_hooks(node, digester) }
+      program.class_var_initializers.each do |initializer|
+        digest_root { |digester| initializer.node.accept digester }
+      end
       visited = Set(UInt64).new
       each_type(program, visited) { |type| digest_type(type) }
       program.file_modules.each_value { |file_module| each_type(file_module, visited) { |type| digest_type(type) } }
@@ -91,9 +95,9 @@ module Crystal::InferReuse
       end
     end
 
-    private def digest_root(node : ASTNode) : Nil
+    private def digest_root(&block : BodyDigester -> Nil) : Nil
       @text.try { |io| io << "== <root>\n" }
-      (@digests_by_def_name["<root>"] ||= [] of String) << digest_of(node)
+      (@digests_by_def_name["<root>"] ||= [] of String) << digest_of(&block)
     end
 
     private def digest_type(type : Type) : Nil
@@ -119,8 +123,12 @@ module Crystal::InferReuse
     end
 
     private def digest_of(node : ASTNode) : String
+      digest_of { |digester| node.accept digester }
+    end
+
+    private def digest_of(& : BodyDigester -> Nil) : String
       digester = BodyDigester.new(@text)
-      node.accept digester
+      yield digester
       digester.list_of_target_defs.each do |target_def|
         @pending << target_def if @seen.add?(target_def)
       end
@@ -147,12 +155,60 @@ module Crystal::InferReuse
       end
 
       def visit(node : ASTNode) : Bool
-        # A method or macro definition in the program's source is not code:
-        # its typed instances are digested on their own, from the calls that
-        # reach them. (A build server adds and removes methods in its types
-        # without changing the parsed nodes that declared them.)
-        return false if node.is_a?(Def) || node.is_a?(Macro)
+        # A literal's Def is the executable function. Handle it before
+        # the general declaration stop so its arguments and body are seen.
+        if node.is_a?(ProcLiteral)
+          append_node(node)
+          node.def.accept_children self
+          append("end proc literal\n")
+          return false
+        end
 
+        # Calls lead us to the typed instances. A declaration itself only
+        # executes code produced by its method_added hooks.
+        if node.is_a?(Def)
+          digest_hooks(node)
+          return false
+        end
+        return false if node.is_a?(Macro)
+        if node.is_a?(VisibilityModifier) && node.exp.is_a?(Def)
+          node.exp.accept self
+          return false
+        end
+
+        append_node(node)
+
+        case node
+        when ClassDef
+          node.superclass.try &.accept self
+          digest_hooks(node)
+          digest_type_body(node.body)
+          return false
+        when ModuleDef
+          digest_type_body(node.body)
+          return false
+        when Include, Extend
+          digest_hooks(node)
+        when ProcPointer
+          # The resolved call is separate from the pointer's syntax children.
+          node.call?.try { |call| digest_targets(call) } unless node.expanded
+        when Block
+          # A captured block can have its own lowered body (e.g. unpacking).
+          # The shared body already appears among the block's children.
+          literal = node.fun_literal
+          if literal.is_a?(ProcLiteral) && !literal.def.body.same?(node.body)
+            literal.accept self
+          end
+        when Call
+          digest_targets(node)
+        end
+        if node.responds_to?(:expanded) && (expanded = node.expanded)
+          expanded.accept self if expanded.is_a?(ASTNode)
+        end
+        true
+      end
+
+      private def append_node(node : ASTNode) : Nil
         text = String.build do |io|
           io << node.class.name << ' ' << node.type? << ' '
           # An `Expressions` gets a location or not depending on how its file
@@ -165,19 +221,38 @@ module Crystal::InferReuse
           label(node, io)
           io << '\n'
         end
+        append(text)
+      end
+
+      private def digest_targets(call : Call) : Nil
+        call.each_target_def do |target_def|
+          @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
+          @list_of_target_defs << target_def
+        end
+      end
+
+      # Code generation runs these expansions at the declaration, before
+      # a class's body. They are separate from the node's syntax children.
+      private def digest_hooks(node : HookExpansionsContainer) : Nil
+        node.hook_expansions.try &.each { |hook| hook.accept self }
+      end
+
+      # The server edits the method table but keeps the parsed declarations.
+      # A fresh parse wraps two statements in Expressions, stores one directly
+      # and uses Nop for zero. Digest the ordered contents and the scope end
+      # independently of that wrapper. Other expression lists carry a value.
+      private def digest_type_body(body : ASTNode) : Nil
+        if body.is_a?(Expressions)
+          body.accept_children self
+        elsif !body.is_a?(Nop)
+          body.accept self
+        end
+        append("end type body\n")
+      end
+
+      private def append(text : String) : Nil
         @digest.update(text.to_slice)
         @text.try { |io| io << text }
-
-        if node.is_a?(Call)
-          node.each_target_def do |target_def|
-            @digest.update(TypedProgramDigest.def_name(target_def).to_slice)
-            @list_of_target_defs << target_def
-          end
-        end
-        if node.responds_to?(:expanded) && (expanded = node.expanded)
-          expanded.accept self if expanded.is_a?(ASTNode)
-        end
-        true
       end
 
       private def label(node : ASTNode, io : IO) : Nil

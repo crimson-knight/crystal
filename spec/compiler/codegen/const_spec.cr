@@ -63,6 +63,19 @@ describe "Codegen: const" do
       CRYSTAL
   end
 
+  {60_u8, 63_u8}.each do |depth|
+    it "evaluates a chain of #{depth} doubled integer constants (#570)" do
+      code = String.build do |source|
+        source << "module Sizes\n  S0 = 1_u64\n"
+        depth.times do |index|
+          source << "  S#{index + 1_u8} = S#{index} + S#{index}\n"
+        end
+        source << "end\nSizes::S#{depth}\n"
+      end
+      run(code).to_u64.should eq(1_u64 << depth)
+    end
+  end
+
   it "finds global constant" do
     run(<<-CRYSTAL).to_i.should eq(1)
       CONST = 1
