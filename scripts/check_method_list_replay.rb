@@ -1,0 +1,151 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Generate SMT-LIB for the decision the compiler and the state walk use.
+# Each question asks for a violation. An unsatisfiable answer proves the
+# named property under its incoming facts. A change outside this small
+# translation needs a new derivation. The compiler specs check the input
+# facts, including the lexical owner, physical location and macro effects.
+def source(path)
+  File.read(File.expand_path("../src/compiler/crystal/#{path}.cr", __dir__)).lines
+      .map(&:strip).reject { |line| line.empty? || line.start_with?("#") }.join("\n")
+end
+
+def extract(text, pattern, rule)
+  matches = text.scan(pattern)
+  abort "#{rule}: expected one production rule, found #{matches.size}" unless matches.size == 1
+  matches.first
+end
+
+def predicate(source, operand, rule)
+  op, value = extract(source, /#{operand} (<=|>=|==|!=|<|>) (\d+)(?:_u8)?$/, rule)
+  op = {"==" => "=", "!=" => "distinct"}.fetch(op, op)
+  ->(variable) { "(#{op} #{variable} #{value})" }
+end
+
+def required(text, fragment, rule)
+  abort "#{rule}: missing production step #{fragment}" unless text.include?(fragment)
+end
+
+def obligation(title, facts, conclusion)
+  puts %((echo "#{title}")\n(push)\n(assert #{facts})\n(assert (not #{conclusion}))\n(check-sat)\n(pop))
+end
+
+methods = source("infer_reuse/method_listing")
+edit = source("infer_reuse/file_edit")
+writer = source("types")
+retyper = source("infer_reuse/retyper")
+slot = source("semantic/restrictions").split("def insertion_point(", 2).fetch(1).split("def compare_strictness(", 2).first
+required(writer, "index, replaces = metadata.insertion_point(list_of_overloads, self)", "live insertion")
+required(methods, "insertion, replaces = candidate.insertion_point(group, owner)", "replay insertion")
+required(slot, "list_of_overloads.each_with_index do |existing, index|\ncomparison = compare_strictness(existing, owner)", "first win")
+required(slot, "return {index.to_u32, comparison.zero?}", "override")
+required(slot, "{list_of_overloads.size.to_u32, false}", "append")
+hit = predicate(slot, "if comparison && comparison", "insertion")
+surplus = predicate(methods, /if list_of_defs\.count \{ [^\n]+ \}/, "removal")
+new_group = predicate(methods, /refuse_order\(owner\) unless group\.size/, "addition")
+advance, width = extract(methods, /^position \+= (\d+)_u(\d+)$/, "flattening cursor")
+consume, read_width = extract(methods, /^@next_read_index \+= (\d+)_u(\d+)$/, "read cursor")
+required(methods, "refuse_order(owner) unless list_of_defs[position]?.try(&.same?(entry.def))", "definition identity")
+required(methods, "list_of_defs.insert(position, entry.def)", "add at boundary")
+required(methods, "refuse_order(owner) unless position == list_of_defs.size", "complete list")
+required(methods, "refuse_order(owner) if replaces", "override needs fresh typing")
+required(methods, "list_of_declarations.sort_by!(&.first)", "physical order")
+required(methods, "refuse_order(owner) unless list_of_sites.add?(site)", "unique sites")
+required(methods, "position = location <=> opening\nrefuse_order(type) unless position && position.positive? && location.column_number.positive?", "after opening")
+required(retyper, "replay.check_origins(@list_of_file_edits)", "source witness")
+required(methods, "refuse_order(owner) unless list_of_edits.any? { |edit| edit.direct_declarations.includes?(direct) }", "direct declaration")
+
+# Set membership is equality of the record fields. Translate the actual
+# constructors on both sides, so omission or repetition of a field matters.
+def fields(text, pattern, names)
+  args = extract(text, pattern, "lexical witness").first.split(", ")
+  args.map { |arg| names.fetch(arg) }
+end
+
+left = fields(edit, /direct_declarations\.add\(FileEdit::DirectDeclaration\.new\((.*)\)\)$/,
+              "opening" => "owner", "site" => "event", "span.a_def.name" => "name", "!receiver.nil?" => "side")
+right = fields(methods, /direct = FileEdit::DirectDeclaration\.new\((.*)\)$/,
+               "openings.first" => "expected", "site" => "site", "a_def.name" => "key", "owner.metaclass?" => "meta")
+abort "lexical witness: incompatible keys" unless left.size == right.size
+direct = "(and #{left.zip(right).map { |x, y| "(= #{x} #{y})" }.join(" ")})"
+
+puts "(set-logic QF_UFLIA)"
+%w[n i j old added read kept size position input answer owner expected event site name key side meta].each do |id|
+  puts "(declare-const #{id} Int)"
+end
+puts "(declare-const comparable Bool)"
+puts "(declare-fun order (Int) Int)"
+puts "(declare-fun accepts (Int) Bool)"
+puts "(define-fun length ((x Int)) Bool (and (<= 0 x) (<= x 2147483647)))"
+puts "(define-fun win ((k Int)) Bool (and (accepts k) #{hit.call('(order k)')}))"
+puts "(define-fun eligible ((k Int) (other Int)) Bool
+        (and (<= 0 k) (<= k n) (or (= k n) (win k))
+             (=> (and (<= 0 other) (< other k)) (not (win other)))))"
+
+obligation("An empty group starts at zero", "(and (= n 0) (eligible i 0))", "(= i 0)")
+obligation("A stricter or equivalent declaration wins",
+           "(and comparable (<= input 0))", "(and comparable #{hit.call('input')})")
+obligation("A weaker or incomparable declaration passes",
+           "(or (not comparable) (> input 0))", "(not (and comparable #{hit.call('input')}))")
+# Instantiate the prefix condition of each scan at the other scan's stop.
+obligation("Two scans have one earliest stop", "(and (length n) (eligible i j) (eligible j i))", "(= i j)")
+obligation("A deletion leaves no pair to invert", "(and (length n) (not #{surplus.call('n')}))", "(<= n 1)")
+obligation("A new name has a single definition", "(and (length n) #{new_group.call('n')})", "(= n 1)")
+obligation("The site identifies a physical event", direct, "(= site event)")
+obligation("A retained declaration has its own lexical owner", direct, "(= owner expected)")
+obligation("An instance and a class declaration stay distinct", direct, "(and (= side meta) (= name key))")
+obligation("A nested copy cannot be the owner's declaration", "(and (= owner 7) (= expected 6) (= site 8) (= event 8))", "(not #{direct})")
+# A pair of arbitrary direct witnesses. Uniqueness is checked before sorting.
+puts "(declare-const other-site Int)\n(declare-const other-event Int)"
+other = direct.gsub(/\bsite\b/, "other-site").gsub(/\bevent\b/, "other-event")
+obligation("No two declared events can reverse", "(and #{direct} #{other} (< event other-event))", "(< site other-site)")
+
+# Source facts (physical declarations, target bodies and owner tables)
+# are exercised by method_history_spec. Here a present table has an
+# identity; an absent table is a separate case in the production branch.
+record = source("infer_reuse/source_record")
+required(source("macros/interpreter"), 'note_body_read(emitted, "emit", node.location)', "direct output")
+required(source("macros/methods"), "note_body_read(self, method, name_loc)", "body inspection")
+required(record, "add_def_body_read(filename, a_def.name, location.line_number, ending.line_number)", "body coordinates")
+required(source("semantic/method_missing"), "note_generated_method(owner)\nowner.add_def(a_def)", "synthesized method")
+required(source("semantic/method_lookup"), "note_generated_method(change.type)\nchange.type.add_def change.def", "late copy")
+required(retyper, "RecursiveStructChecker.new(program).run\n@kept.record.check_generated_methods", "post-inference check")
+required(record, "if owners.any? { |owner| MethodListReplay.lists?(read.type, read.kind, owner) }\nraise Refusal.new(", "affected reader")
+required(methods, "table.same?(owner.defs)", "backing table identity")
+absent = extract(methods, /^table = type\.defs \|\| return (true|false)$/, "absent table").first
+present = extract(methods, /^return (true|false) if type\.same\?\(owner\)$/, "same owner").first
+scope = extract(methods, /^kind (!=|==) "methods" && type\.ancestors\.any\? \{ \|ancestor\| same_table\?\(ancestor, owner\) \}$/, "ancestor")[0]
+puts "(declare-const direct-read Bool)\n(declare-const same-owner Bool)\n(declare-const available Bool)"
+puts "(define-fun shares () Bool (ite same-owner #{present} (ite available (= i j) #{absent})))"
+ancestor = scope == "!=" ? "(not direct-read)" : "direct-read"
+obligation("A generic ancestor sees its backing declarations", "(and (not direct-read) available (= i j))", "(and #{ancestor} shares)")
+obligation("Two absent tables imply no shared owner", "(and (not same-owner) (not available))", "(not shares)")
+obligation("A direct read excludes ancestor-only changes", "direct-read", "(not #{ancestor})")
+obligation("A newly synthesized method invalidates its own reader", "same-owner", "shares")
+
+# Translate both interval guards. A skipped interval cannot overlap the
+# recorded body, even at the last source line.
+%w[changed removed].each do |kind|
+  match = /next if read\.last_line (<|<=) #{kind}\.old_(?:first_)?line \|\| #{kind}\.old_last_line(?: \+ (\d+))? (<|<=) read\.first_line/
+  before, pad, after = extract(retyper, match, "#{kind} source range")
+  skip = "(or (#{before} j old) (#{after} (+ size #{pad || 0}) i))"
+  facts = "(and (<= 1 i) (<= i j) (<= 1 old) (<= old size) (<= old j) (<= i size))"
+  obligation("An emitted body cannot skip a #{kind} line", facts, "(not #{skip})")
+end
+
+# The prefix is the count of retained and inserted definitions so far.
+# Constrain only incoming counts. Compute the next cursor from the code.
+prefix = "(and (length old) (length added) (length (+ old added))
+           (<= 0 kept) (<= kept old) (<= 0 read) (<= read added)
+           (= size (+ old read)) (= position (+ kept read)))"
+next_pos = "(+ position #{advance})"
+cursor_max = (1 << Integer(width)) - 1
+obligation("A retained slot exists and advances by one", "(and #{prefix} (< kept old))",
+           "(and (< position size) (= #{next_pos} (+ kept 1 read)) (<= #{next_pos} size) (<= #{next_pos} #{cursor_max}))")
+obligation("A new slot preserves the prefix and fits", "(and #{prefix} (< read added))",
+           "(and (<= position size) (length (+ size 1)) (= #{next_pos} (+ kept read 1)) (<= #{next_pos} (+ size 1)) (<= #{next_pos} #{cursor_max}))")
+obligation("Exhaustion checks all slots", "(and #{prefix} (>= kept old) (>= read added))", "(= position size)")
+obligation("Each existing observation consumes one read", "(and (length n) (<= 0 i) (< i n))",
+           "(and (= (+ i #{consume}) (+ i 1)) (<= (+ i #{consume}) n) (<= (+ i #{consume}) #{(1 << Integer(read_width)) - 1}))")
+puts "(exit)"

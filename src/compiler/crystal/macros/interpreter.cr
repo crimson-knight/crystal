@@ -134,6 +134,10 @@ module Crystal
       node.exp.accept self
 
       if node.output?
+        # Serializing a Def reads its body without invoking Def#interpret.
+        if (emitted = @last).is_a?(Def)
+          @program.infer_reuse_record.try &.note_body_read(emitted, "emit", node.location)
+        end
         is_yield = node.exp.is_a?(Yield) && !@last.is_a?(Nop)
         if (loc = @last.location) && loc.filename.is_a?(String) || is_yield
           macro_expansion_pragmas = @macro_expansion_pragmas ||= {} of Int32 => Array(Lexer::LocPragma)

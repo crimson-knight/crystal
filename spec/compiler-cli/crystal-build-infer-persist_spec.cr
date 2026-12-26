@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "./support/method_list_hook"
 require "json"
 
 # Builds with persisted type inference on (`CRYSTAL_INFER_PERSIST=1`): every
@@ -123,6 +124,18 @@ private def expect_build(project, expected_output, reused : Bool, extra_env = {}
     report["snapshot_load_seconds"].as_f.should be > 0
   end
   report
+end
+
+# A method-list refusal must happen after the previous snapshot loaded.
+private record LoadedMethodListing, snapshot_load_seconds : Float64, reused : Bool, reason : String do
+  include JSON::Serializable
+end
+
+private def expect_loaded_listing(project : InferPersistProject, reused : Bool) : String
+  decision = LoadedMethodListing.from_json(File.read(project.report_filename))
+  decision.snapshot_load_seconds.should be > 0.0
+  decision.reused.should eq(reused)
+  decision.reason
 end
 
 # Replaces the header of the snapshot with what *block* makes of it.
@@ -271,6 +284,202 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
       expect_build(project, "11\n", reused: false)
       project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
       expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  MethodListHook::LIST_OF_TRIGGERS.each do |hook, owner, trigger|
+    it "checks the method list at a saved #{hook} hook trigger" do
+      with_project("infer-persist-hook-#{hook}") do |project|
+        source = MethodListHook.source(hook, owner, trigger)
+        one = source.sub("class Base\n", "class Base\n  def other; 1; end\n")
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+        project.list_of_snapshots.size.should eq(1_u8)
+        project.write("main.cr", one.sub("  def other", "  def spare; 2; end\n  def other"))
+        expect_build(project, "2\n11\n", reused: false)
+        project.list_of_snapshots.size.should eq(1_u8)
+
+        # With the output still in place the disk cache answers before
+        # inference. Removing only that output exercises the saved program.
+        result, printed, _ = project.build
+        result.should be_success
+        printed.should eq("2\n11\n")
+        File.exists?(project.report_filename).should be_false
+        File.delete(File.join(project.directory, "app"))
+        expect_build(project, "2\n11\n", reused: true)
+
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+      end
+    end
+  end
+
+  {
+    {"first", MethodListHook.first_definition_sources(is_emitted: false)},
+    {"last", MethodListHook.last_definition_sources},
+    {"emitted", MethodListHook.first_definition_sources(is_emitted: true)},
+  }.each do |endpoint, sources|
+    it "rechecks the saved #{endpoint} definition when two overloads survive a removal" do
+      with_project("s-overloads-#{endpoint}") do |project|
+        original, changed, before, after = sources
+        settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, extra_env: settings)
+        project.write("main.cr", changed)
+        expect_build(project, after, reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false).should contain("cannot prove the declaration order of methods for Base")
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false)
+      end
+    end
+  end
+
+  MethodListHook::LIST_OF_DECLARATION_EDITS.each do |label, original, edited, before, after|
+    it "checks the saved #{label} dependency on edit, repeat and undo" do
+      with_project("disk-#{label}") do |project|
+        settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, extra_env: settings)
+        project.write("main.cr", edited)
+        expect_build(project, after, reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false)
+        File.delete(File.join(project.directory, "app"))
+        expect_build(project, after, reused: true)
+        expect_loaded_listing(project, reused: true)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false)
+      end
+    end
+  end
+
+  it "observes a user method before a generated initializer after reload" do
+    with_project("saved-generated-initialize") do |project|
+      settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}
+      project.write("main.cr", MethodListHook::EMPTY_STRUCT)
+      expect_build(project, "initialize\n", reused: false, extra_env: settings)
+      project.write("main.cr", MethodListHook::STRUCT_WITH_METHOD)
+      expect_build(project, "a\n", reused: false, extra_env: settings)
+      expect_loaded_listing(project, reused: false).should contain("cannot prove the declaration order of methods for Base")
+      project.write("main.cr", MethodListHook::EMPTY_STRUCT)
+      expect_build(project, "initialize\n", reused: false, extra_env: settings)
+      expect_loaded_listing(project, reused: false).should contain("cannot prove the declaration order of methods for Base")
+    end
+  end
+
+  it "checks a first method-list observation after reloading an earlier insertion" do
+    with_project("saved-later") do |project|
+      original, added, observed = MethodListHook.later_sources
+      project.write("main.cr", original)
+      expect_build(project, "initial\n", reused: false)
+      project.write("main.cr", added)
+      expect_build(project, "initial\n", reused: true)
+      project.write("main.cr", observed)
+      expect_build(project, "spare\n", reused: false)
+      # SemanticVisitor wraps the refusal from the macro in a TypeException.
+      expect_loaded_listing(project, reused: false).should eq("re-typing raised Crystal::TypeException: expanding macro")
+    end
+  end
+
+  it "retains the literal spelling of the last name after loading a snapshot" do
+    with_project("literal-last") do |project|
+      original, after = MethodListHook.literal_sources(is_first: false)
+      project.write("main.cr", original)
+      expect_build(project, "phase__temp_7\n11\n", reused: false)
+      project.write("main.cr", after)
+      expect_build(project, "phase__temp_8\n11\n", reused: false)
+      expect_loaded_listing(project, reused: false).should contain("writes other code with the edit")
+    end
+  end
+
+  MethodListHook::LIST_OF_OBSERVERS.each do |hook, owner, trigger|
+    {true, false}.each do |is_first|
+      endpoint = is_first ? "first" : "last"
+      it "observes the saved #{hook} #{endpoint} name alone on either side" do
+        with_project("s-#{hook}-#{endpoint}") do |project|
+          original, before, after = MethodListHook.single_sources(hook, owner, trigger, is_first)
+          settings = {"CRYSTAL_INFER_REUSE_VERIFY" => is_first ? "0" : "1"}
+          project.write("main.cr", original)
+          expect_build(project, "other\n11\n", reused: false, extra_env: settings)
+          { {before, is_first}, {after, !is_first} }.each do |source, changes_answer|
+            expected = changes_answer ? "spare\n11\n" : "other\n11\n"
+            { {source, expected}, {original, "other\n11\n"} }.each do |text, output|
+              project.write("main.cr", text)
+              if is_first
+                result, printed, _ = project.build(settings)
+                result.should be_success
+                printed.should eq(output)
+              else
+                expect_build(project, output, reused: !changes_answer)
+              end
+              expect_loaded_listing(project, reused: !changes_answer)
+            end
+          end
+        end
+      end
+    end
+
+    it "rechecks the saved #{hook} order after removing the first overload" do
+      with_project("s-overload-#{hook}") do |project|
+        original, removed = MethodListHook.overload_sources(hook, owner, trigger)
+        settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}
+        project.write("main.cr", original)
+        expect_build(project, "a\nb\n11\n", reused: false, extra_env: settings)
+        project.write("main.cr", removed)
+        expect_build(project, "b\na\n11\n", reused: false, extra_env: settings)
+        filename = File.realpath(File.join(project.directory, "main.cr"))
+        position = hook == "plain" ? "9:6" : "3:1"
+        expected = "a macro that listed methods (#{filename}:#{position}) raised when run again: cannot prove the declaration order of methods for Base"
+        expect_loaded_listing(project, reused: false).should eq(expected)
+        project.write("main.cr", original)
+        expect_build(project, "a\nb\n11\n", reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false)
+      end
+    end
+
+    it "preserves the saved #{hook} listing order on both sides of a method" do
+      with_project("s-order-#{hook}") do |project|
+        original, before, after = MethodListHook.ordered_sources(hook, owner, trigger)
+        project.write("main.cr", original)
+        expect_build(project, "other\nother\n11\n", reused: false)
+        project.list_of_snapshots.size.should eq(1_u8)
+        File.delete(File.join(project.directory, "app"))
+        expect_build(project, "other\nother\n11\n", reused: true)
+        { {before, "spare\nother"}, {after, "other\nspare"} }.each do |source, names|
+          project.write("main.cr", source)
+          expect_build(project, "#{names}\n11\n", reused: false)
+          expect_loaded_listing(project, reused: false)
+          project.write("main.cr", original)
+          expect_build(project, "other\nother\n11\n", reused: false)
+          expect_loaded_listing(project, reused: false)
+        end
+      end
+    end
+  end
+
+  {true, false}.each do |is_hook|
+    {true, false}.each do |is_staged|
+      it "preserves one saved registry entry for a #{is_hook ? "hook" : "plain"} macro in #{is_staged ? "two edits" : "one edit"}" do
+        with_project("s-reg-#{is_hook}-#{is_staged}") do |project|
+          original, added, exposed = MethodListHook.registration_sources(is_hook)
+          settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}
+          project.write("main.cr", original)
+          expect_build(project, "1000\n", reused: false, extra_env: settings)
+          project.list_of_snapshots.size.should eq(1_u8)
+          if is_staged
+            project.write("main.cr", added)
+            expect_build(project, "1000\n", reused: false, extra_env: settings)
+            expect_loaded_listing(project, reused: false).should eq("cannot prove a method-list macro is safe to repeat")
+          end
+          project.write("main.cr", exposed)
+          result, printed, _ = project.build(settings)
+          result.should be_success
+          printed.should eq("1\n")
+          reason = expect_loaded_listing(project, reused: is_staged)
+          reason.should eq("cannot prove a method-list macro is safe to repeat") unless is_staged
+        end
+      end
     end
   end
 

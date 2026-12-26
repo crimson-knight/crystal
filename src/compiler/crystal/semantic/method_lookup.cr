@@ -541,6 +541,7 @@ module Crystal
       end
 
       changes.try &.each do |change|
+        change.type.program.infer_reuse_record.try &.note_generated_method(change.type)
         change.type.add_def change.def
       end
 

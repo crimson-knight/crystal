@@ -102,6 +102,7 @@ module Crystal
 
       return false unless owner.is_a?(ModuleType)
 
+      program.infer_reuse_record.try &.note_generated_method(owner)
       owner.add_def(a_def)
 
       # If it expanded to a def, we check if the def

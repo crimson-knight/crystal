@@ -426,6 +426,9 @@ module Crystal::InferReuse
       @new_typed_def_count = new_typed_defs.size
       check_new_types_stay_apart(list_of_new_types, new_typed_defs) unless list_of_new_types.empty?
       RecursiveStructChecker.new(program).run
+      # A retyped call can create a method after the initial replay. A
+      # removed call can also leave an old generated method in the table.
+      @kept.record.check_generated_methods
 
       unless @kept.compiler.warnings.infos.empty?
         raise Refusal.new("re-typing produced warnings")
@@ -566,9 +569,11 @@ module Crystal::InferReuse
     private def check_method_listings(list_of_added : Array(Def), list_of_removed : Array(Def)) : Nil
       return if list_of_added.empty? && list_of_removed.empty?
       record = @kept.record
+      list_of_added.each { |a_def| record.note_changed_method_order(a_def.owner) }
+      list_of_removed.each { |a_def| record.note_changed_method_order(a_def.owner) }
       record.list_of_method_list_expansions.each do |expansion|
         affected_added = list_of_added.select do |added_def|
-          declared_before?(added_def, expansion) && expansion.list_of_reads.any? { |read| read_includes?(read, added_def) }
+          expansion.list_of_reads.any? { |read| read_includes?(read, added_def) } && declared_before?(added_def, expansion)
         end
         affected_removed = list_of_removed.select do |removed_def|
           expansion.list_of_reads.any? do |read|
@@ -579,9 +584,13 @@ module Crystal::InferReuse
 
         place = expansion.site.try(&.expanded_location)
         output = expansion.output || raise Refusal.new("a macro that listed methods (#{place}) left no output")
-        record.method_list_replay = MethodListReplay.new(expansion.list_of_reads, affected_added, affected_removed)
+        replay = MethodListReplay.new(expansion.list_of_reads, affected_added, affected_removed)
+        replay.check_origins(@list_of_file_edits)
+        record.method_list_replay = replay
         new_output = begin
-          expansion.rerun
+          text = expansion.rerun
+          raise Refusal.new("a macro run again read fewer lists of methods than before") unless replay.complete?
+          text
         rescue ex : Refusal
           raise ex
         rescue ex
@@ -589,7 +598,9 @@ module Crystal::InferReuse
         ensure
           record.method_list_replay = nil
         end
-        shift = MethodListExpansion.compare(program, output, new_output)
+        # MacroRerun rejects MacroVar before replay. A name that looks like
+        # a temporary here can be the literal name of a listed method.
+        shift = MethodListExpansion.compare(program, output, new_output, can_generate_names: false)
         unless shift
           # With `CRYSTAL_INFER_REUSE_DIGEST_TEXT` set to a directory, both
           # texts go there for comparing by hand.
@@ -606,7 +617,6 @@ module Crystal::InferReuse
           expansion.output = new_output
         end
         # The next edit compares against the lists this build would have read.
-        replay = MethodListReplay.new(expansion.list_of_reads, affected_added, affected_removed)
         expansion.list_of_reads.map! { |read| replay.edited(read) }
         @replayed_expansion_count += 1
       end
@@ -621,15 +631,21 @@ module Crystal::InferReuse
       end
     end
 
-    # Whether *a_def* was declared when *expansion* ran: always during type
-    # inference; at the top level, when it comes before the expansion in the
-    # same file (a method in another file counts as declared).
+    # During inference every method has been declared. At the top level we
+    # need a physical ordering between the new method and the trigger.
     private def declared_before?(a_def : Def, expansion : MethodListExpansion) : Bool
       return true if expansion.after_top_level?
-      site = expansion.site.try(&.expanded_location) || return true
-      location = a_def.location || return true
-      return true unless site.filename == location.filename
-      location.line_number < site.line_number
+      # A hook's body is written at its definition, but it reads methods
+      # when the subclass, include or extend triggers it. The virtual file
+      # records that trigger, including one written by another macro.
+      file = expansion.virtual_file
+      trigger = file ? file.expanded_location : expansion.site
+      site = trigger.try(&.expanded_location)
+      location = a_def.location
+      if site && location && (position = location <=> site) && !position.zero?
+        return position < 0
+      end
+      raise Refusal.new("cannot order a new method relative to the macro that listed it")
     end
 
     private def related?(type : Type, other : Type) : Bool

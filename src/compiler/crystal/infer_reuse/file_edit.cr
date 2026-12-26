@@ -36,6 +36,12 @@ module Crystal::InferReuse
     getter list_of_changed_defs = [] of ChangedDef
     getter list_of_added_defs = [] of AddedDef
     getter list_of_removed_defs = [] of RemovedDef
+
+    # A diagnostic position can come from a different lexical owner when
+    # a macro prints a Def. Only direct declarations in the edited source
+    # can certify their insertion order from those positions.
+    record DirectDeclaration, opening : Location, site : Location, method_name : String, class_method : Bool
+    getter direct_declarations = Set(DirectDeclaration).new
     # Old line numbers to new ones, for the nodes the program keeps.
     getter line_shift : Location::LineShift
     # The file indexes of the locations parsed from earlier texts of the
@@ -154,6 +160,15 @@ module Crystal::InferReuse
       list_of_new_spans.each_with_index do |span, index|
         next if new_matched.includes?(index)
         edit.list_of_added_defs << FileEdit::AddedDef.new(@filename, span.a_def, span.list_of_scopes)
+      end
+      unless edit.bodies_only? || @new_text.includes?("#<loc:") || @old_text.includes?("#<loc:")
+        list_of_new_spans.each do |span|
+          opening = span.list_of_scopes.last?.try(&.location) || next
+          site = span.a_def.location || next
+          receiver = span.a_def.receiver
+          next if receiver && !(receiver.is_a?(Var) && receiver.name == "self")
+          edit.direct_declarations.add(FileEdit::DirectDeclaration.new(opening, site, span.a_def.name, !receiver.nil?))
+        end
       end
       edit
     end
