@@ -378,6 +378,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     end
 
     return false unless the_macro.is_a?(Macro)
+    @program.infer_reuse_record.try &.add_macro_lookup(node, macro_scope)
     check_type_once_macro_call(node, the_macro) if obj.nil?
 
     # If we find a macro outside a def/block and this is not the first pass it means that the

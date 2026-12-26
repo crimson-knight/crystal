@@ -119,6 +119,34 @@ module Crystal::InferReuse
       @uncached_call_names << name
     end
 
+    # An expansion has no typed method for candidate_calls to find. Keep
+    # just its lookup roots, once per name and type, instead of the call AST.
+    @macro_lookup_scopes_by_name = {} of String => Set(Type)
+
+    # Records the receiver of a qualified call or the possible lookup roots
+    # of an implicit one, including the scope of a `with ... yield`.
+    def add_macro_lookup(call : Call, receiver : Type?) : Nil
+      scopes = (@macro_lookup_scopes_by_name[call.name] ||= Set(Type).new)
+      if receiver
+        scopes << receiver.metaclass
+      else
+        call.in_macro_target do |scope|
+          scopes << scope
+          nil # Visit every fallback, even when the first scope was recorded.
+        end
+      end
+    end
+
+    # A method name blocks lookup in outer scopes even if its arity differs.
+    # Type#lookup_macro walks instance ancestors on the same side of the type.
+    def may_shadow_macro?(method_name : String, owner : Type) : Bool
+      scopes = @macro_lookup_scopes_by_name[method_name]? || return false
+      scopes.any? do |scope|
+        lookup_type = scope.devirtualize
+        lookup_type.metaclass? == owner.metaclass? && lookup_type.instance_type.implements?(owner.instance_type)
+      end
+    end
+
     def add_responds_to(name : String) : Nil
       @responds_to_names << name
     end
