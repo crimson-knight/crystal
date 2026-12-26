@@ -346,6 +346,52 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  {
+    {"text", "# one", "# two", "Int32"},
+    {"header", "one", "two", "Int64"},
+  }.each do |change, original, edited, argument_type|
+    it "matches a clean build after a multiline quoted symbol #{change} edit and its reversal" do
+      with_project("infer-reuse-symbol-#{change}") do |project|
+        before = "class Runner\n  puts :\"a\n    #{original}\"\n  def spare(x : Int32) : Int32\n    1\n  end\n  def other : Int32\n    1\n  end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("x : Int32", "x : #{argument_type}")
+        project.write("main.cr", before)
+        expect_build(project, "a\n    #{original}\n1\n", reused: false)
+        { {after, edited}, {before, original} }.each do |source, text|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0_u8)
+          printed.should eq("a\n    #{text}\n1\n")
+          expect_build(project, printed, reused: false)
+        end
+
+        project.write("main.cr", before.sub("other : Int32\n    1", "other : Int32\n    2"))
+        expect_build(project, "a\n    #{original}\n2\n", reused: true)
+      end
+    end
+  end
+
+  it "reports the line after a multiline quoted symbol and keeps the last program on error" do
+    with_project("infer-reuse-symbol-error") do |project|
+      source = "puts :\"a\nb\"\nputs __LINE__\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: false)
+      project.write("main.cr", source.sub("puts __LINE__", "MissingSymbolType"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1_u8)
+      cold.error.should contain("In main.cr:3:1")
+      cold.error.should contain("Error: undefined constant MissingSymbolType")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1_u8)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\nb\n3\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: true)
+    end
+  end
+
   it "keeps the last program when a multiline literal loses its closing quote" do
     with_project("infer-reuse-literal-missing") do |project|
       source = "class Runner\n  puts \"a\n# one\"\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
