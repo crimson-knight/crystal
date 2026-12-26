@@ -740,8 +740,10 @@ class Crystal::Command
           compiler.module_segment_instructions = module_segment_instructions.to_i? || raise Error.new("Invalid number of instructions per module segment: #{module_segment_instructions}")
         end
         unless run
-          opts.on("--target TRIPLE", "Target triple") do |triple|
-            compiler.codegen_target = Codegen::Target.new(triple)
+          opts.on("--target TRIPLE", "Target triple or wasm32-gc") do |triple|
+            # The two-part GC spelling is a compiler target, outside LLVM's
+            # list of recognized operating systems.
+            compiler.codegen_target = Codegen::Target.new(triple == "wasm32-gc" ? "wasm32-unknown-gc" : triple)
           end
         end
         opts.on("--verbose", "Display executed commands") do
@@ -824,6 +826,10 @@ class Crystal::Command
     # else the memory limit of the container or process, where one is set.
     if memory_budget = @memory_budget || ENV["CRYSTAL_MEMORY_BUDGET"]?.presence.try { |size| MemoryBudget.parse(size) } || MemoryBudget.from_system_limit
       memory_budget.apply(compiler)
+    end
+
+    if compiler.codegen_target.wasm_gc? && !compiler.emit_targets.none?
+      raise CompilerError.new("wasm32-gc does not support --emit", :USAGE_ERROR)
     end
 
     apply_straight_through_setting(compiler, codegen: !no_codegen)

@@ -1,6 +1,7 @@
 require "../syntax/ast"
 require "../syntax/transformer"
 require "../types"
+require "../codegen_wasm_gc/semantic_checks"
 
 module Crystal
   class Program
@@ -976,6 +977,7 @@ module Crystal
     def transform(node : RespondsTo)
       super
       reset_last_status
+      WasmGC::SemanticChecks.check_query(node, @program) if @program.codegen_target.wasm_gc?
       transform_is_a_or_responds_to node, &.filter_by_responds_to(node.name)
     end
 

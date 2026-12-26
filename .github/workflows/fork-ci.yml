@@ -239,7 +239,7 @@ env:
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
-    scripts/check_macos_compiler_links.sh
+    scripts/check_macos_compiler_links.sh scripts/wasm32-tools.sh
     scripts/check_spec_group_files_ran.sh
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
@@ -334,8 +334,10 @@ jobs:
           "$RUNNER_TEMP/in-image" "crystal --version && \"\$(src/llvm/ext/find-llvm-config.sh)\" --version"
 
       - &test-compiler-install
-        name: Test compiler verification on fixture binaries
-        run: scripts/test/install_fork_compiler_test.sh
+        name: Test compiler and WasmGC tool verification on fixtures
+        run: |
+          scripts/test/install_fork_compiler_test.sh
+          scripts/test/wasm32_tools_test.sh
 
       - name: Build the compiler from this branch
         run: |
@@ -481,6 +483,13 @@ jobs:
           "$RUNNER_TEMP/in-image" '.build/partition_spec --verbose --junit_output .build/partition_run.xml < /dev/null'
           SPEC_FILES_SKIPPED_HERE="" scripts/check_spec_group_files_ran.sh .build/partition_listed.xml .build/partition_run.xml "$file"
 
+      # Every slice can draw WasmGC examples. They need Binaryen to validate
+      # the module and a Node with exception references to run it.
+      - &install-wasm-gc-tools
+        name: Install the WasmGC tools, verified by sha256
+        if: startsWith(matrix.part, 'compiler-')
+        run: scripts/wasm32-tools.sh --gc-spec
+
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
         timeout-minutes: 80
@@ -494,15 +503,25 @@ jobs:
           spec_seed="$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))"
           echo "SPEC_SPLIT=$spec_split order=$spec_seed"
           echo "Reproduce this slice: make .build/compiler_spec && SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed"
-          "$RUNNER_TEMP/in-image" 'make .build/compiler_spec'
           mkdir -p .ci/spec-coverage
           # The checkout as the spec binary sees it in the build image, so
           # spec-slice-coverage compares the slices' files relative to it.
           echo /mnt > .ci/spec-coverage/checkout-root
-          # The whole suite, listed without running it, for spec-slice-coverage.
-          "$RUNNER_TEMP/in-image" '.build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null'
-          # Standard input is empty, as on a runner without a terminal.
-          "$RUNNER_TEMP/in-image" "SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed junit_output=.ci/spec-coverage/examples-run.xml < /dev/null"
+          # Resolve the host's downloads at /mnt. A missing tool must fail
+          # the slice even though it only makes a local example pending.
+          "$RUNNER_TEMP/in-image" "
+            set -e
+            tools_env=\$(scripts/wasm32-tools.sh --env)
+            eval \"\$tools_env\"
+            export CRYSTAL_SPEC_REQUIRE_WASM_GC=1
+            export CRYSTAL_SPEC_COMPARE_NATIVE=1
+            wasm-opt --version
+            node --version
+            make .build/compiler_spec
+            # List the whole suite before selecting this slice.
+            .build/compiler_spec --dry-run --order=default --junit_output .ci/spec-coverage/all-examples.xml > /dev/null
+            SPEC_SPLIT='$spec_split' make compiler_spec order=$spec_seed junit_output=.ci/spec-coverage/examples-run.xml < /dev/null
+          "
 
       - name: Keep the slice's example lists for spec-slice-coverage
         if: always() && (startsWith(matrix.part, 'compiler-') || startsWith(matrix.part, 'release-'))
@@ -1006,12 +1025,20 @@ jobs:
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
         run: scripts/run_fork_spec_group.sh
 
+      - *install-wasm-gc-tools
+
       - name: Whole compiler spec suite, one slice
         if: startsWith(matrix.part, 'compiler-')
         timeout-minutes: 80
         env:
           PART: ${{ matrix.part }}
         run: |
+          # As on Linux, the WasmGC examples must run in every slice.
+          tools_env=$(scripts/wasm32-tools.sh --env)
+          eval "$tools_env"
+          export CRYSTAL_SPEC_REQUIRE_WASM_GC=1
+          wasm-opt --version
+          node --version
           slice="${PART#compiler-}"
           spec_split="${slice%of*}%${slice#*of}"
           # As on Linux: a random order within the slice, its seed printed first.

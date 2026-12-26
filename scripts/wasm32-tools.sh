@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Fetches the tools a wasm32-wasi build and run needs into .wasm32-tools/,
-# each pinned to an exact release and checked against its SHA-256 (the digest
-# GitHub publishes for the release asset; the wasm-libs pin is the one
-# .github/workflows/wasm32.yml uses). A mismatch stops the script.
+# Fetches the tools for wasm32-wasi and WasmGC into .wasm32-tools/,
+# each pinned to an exact release and checked against its SHA-256. The
+# wasm-libs pin is the one .github/workflows/wasm32.yml uses. A mismatch
+# stops the script.
 #
 #   Binaryen 126 (wasm-opt, wasm-merge)   the post-link step of every build
+#   Node 25.2.1                           runs WasmGC modules in the specs
 #   wasmtime 41.0.3                       runs WASI modules outside a browser
 #   lbguilherme/wasm-libs 0.0.3           wasi-libc, libgc, libpcre2 for wasm32
 #   wasi-sdk 34.0 (bin/lld as wasm-ld, and lib/)   the linker (LLD 23.1)
@@ -13,7 +14,10 @@
 # checkouts), else to .wasm32-tools/ in this checkout.
 #
 # Usage: scripts/wasm32-tools.sh                   fetch what is missing
-#        eval "$(scripts/wasm32-tools.sh --env)"   export PATH and the library path
+#        scripts/wasm32-tools.sh --gc              fetch only the WasmGC validator
+#        scripts/wasm32-tools.sh --gc-spec         fetch Binaryen and Node for the WasmGC specs
+#        scripts/wasm32-tools.sh --gc-host         install the two arm64 macOS proof engines
+#        eval "$(scripts/wasm32-tools.sh --env)"   export PATH, the library path and CHROME when installed
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +25,8 @@ tools="${WASM32_TOOLS_DIR:-$root/.wasm32-tools}"
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
+    node_folder=node-v25.2.1-darwin-arm64
+    node_sha256=be87e21bd235a451fad02c89e5bf7cb17e206e4cd89dd5664f20d19e7dfde6f9
     binaryen_asset=binaryen-version_126-arm64-macos.tar.gz
     binaryen_sha256=3f1e1379894944531501a8ccc6b59c57f0c7a00fc136dd933f8a6b0c53515a88
     wasmtime_asset=wasmtime-v41.0.3-aarch64-macos.tar.xz
@@ -29,6 +35,8 @@ case "$(uname -s)-$(uname -m)" in
     wasi_sdk_sha256=9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9
     ;;
   Linux-x86_64)
+    node_folder=node-v25.2.1-linux-x64
+    node_sha256=2094ecdc844ea11e9777cac42672b0d89cd63d27204193a587dc5a2d276bb940
     binaryen_asset=binaryen-version_126-x86_64-linux.tar.gz
     binaryen_sha256=e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
     wasmtime_asset=wasmtime-v41.0.3-x86_64-linux.tar.xz
@@ -37,6 +45,8 @@ case "$(uname -s)-$(uname -m)" in
     wasi_sdk_sha256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
     ;;
   Linux-aarch64)
+    node_folder=node-v25.2.1-linux-arm64
+    node_sha256=905238a17be9ae62c16e596019268d8ca9f0fc3142602a1f860dc4a7c1ddbf82
     binaryen_asset=binaryen-version_126-aarch64-linux.tar.gz
     binaryen_sha256=4013cbcee8928abca015884e3f89d01804f6e1d9f40a4ea01dcdd0aba3e609f5
     wasmtime_asset=wasmtime-v41.0.3-aarch64-linux.tar.xz
@@ -51,14 +61,27 @@ case "$(uname -s)-$(uname -m)" in
 esac
 wasm_libs_sha256=cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
 
-# The folder that holds wasm-ld, the pinned one from wasi-sdk.
-wasm_ld_dir() {
-  echo "$tools/wasm-ld"
+# Escape a literal path inside double quotes for eval in a POSIX shell.
+env_path() {
+  printf '%s' "$1" | sed 's/["$`\\]/\\&/g'
 }
 
 if [ "${1:-}" = "--env" ]; then
-  echo "export PATH=\"$tools/binaryen/bin:$tools/wasmtime:$(wasm_ld_dir):\$PATH\""
-  echo "export CRYSTAL_SPEC_WASM32_LIBS=\"$tools/wasm-libs\""
+  # Resolve the paths here. The Linux slice sees the host checkout at /mnt.
+  tool_path="$tools/binaryen/bin:$tools/wasmtime:$tools/wasm-ld"
+  node_bin="$tools/gc-node-25/$node_folder/bin"
+  chrome="$tools/headless/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+  if [ -x "$node_bin/node" ]; then
+    tool_path="$tool_path:$node_bin"
+  fi
+  if [ -x "$chrome" ]; then
+    chrome=$(env_path "$chrome")
+    printf 'export CHROME="%s"\n' "$chrome"
+  fi
+  tool_path=$(env_path "$tool_path")
+  libs=$(env_path "$tools/wasm-libs")
+  printf 'export PATH="%s:%s"\n' "$tool_path" "\$PATH"
+  printf 'export CRYSTAL_SPEC_WASM32_LIBS="%s"\n' "$libs"
   exit 0
 fi
 
@@ -95,9 +118,28 @@ fetch() {
   echo "$name: fetched and checked ($sha256)"
 }
 
+# Node publishes these archive digests in SHASUMS256.txt.
+fetch_node() {
+  fetch gc-node-25 "https://nodejs.org/dist/v25.2.1/$node_folder.tar.gz" "$node_sha256" -xzf "$node_folder/bin/node"
+}
+
 mkdir -p "$tools"
+if [ "${1:-}" = "--gc-host" ]; then
+  [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "Expected arm64 macOS" >&2; exit 1; }
+  fetch_node
+  fetch headless https://storage.googleapis.com/chrome-for-testing-public/137.0.7151.119/mac-arm64/chrome-headless-shell-mac-arm64.zip \
+    bb970ac1288c9141fa362daffcd0f49c82613d2f2ed4deafd792f30750192b94 -xf
+  exit 0
+fi
 fetch binaryen-release "https://github.com/WebAssembly/binaryen/releases/download/version_126/$binaryen_asset" "$binaryen_sha256" -xzf
 ln -sfn "binaryen-release/binaryen-version_126" "$tools/binaryen"
+if [ "${1:-}" = "--gc" ]; then
+  exit 0
+fi
+if [ "${1:-}" = "--gc-spec" ]; then
+  fetch_node
+  exit 0
+fi
 fetch wasmtime-release "https://github.com/bytecodealliance/wasmtime/releases/download/v41.0.3/$wasmtime_asset" "$wasmtime_sha256" -xJf
 ln -sfn "wasmtime-release/${wasmtime_asset%.tar.xz}" "$tools/wasmtime"
 fetch wasm-libs "https://github.com/lbguilherme/wasm-libs/releases/download/0.0.3/wasm32-wasi-libs.tar.gz" "$wasm_libs_sha256" -xzf

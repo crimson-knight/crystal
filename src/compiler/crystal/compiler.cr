@@ -9,6 +9,7 @@ require "./codegen/cached_object_record"
 require "./codegen/partition_object_record"
 require "./codegen/link"
 require "./codegen/link_record"
+require "./codegen_wasm_gc/backend"
 require "./tools/require_graph_discoverer"
 require "./missing_library_hint"
 {% if flag?(:msvc) %}
@@ -852,6 +853,7 @@ module Crystal
       @link_skipped = false
 
       node = parse program, source
+      WasmGC::Refusals.check(node) if @codegen_target.wasm_gc?
 
       # Load incremental cache data once for the entire compilation
       if @incremental && !@no_cache
@@ -951,9 +953,13 @@ module Crystal
           end
 
           unless @no_codegen
-            release_semantic_only_data(program, node)
-            units, output_dir = generate_compilation_units(program, node, source)
-            link_context = LinkContext.from(program)
+            if @codegen_target.wasm_gc?
+              WasmGC::Backend.build(program, node, output_filename)
+            else
+              release_semantic_only_data(program, node)
+              units, output_dir = generate_compilation_units(program, node, source)
+              link_context = LinkContext.from(program)
+            end
           end
         rescue ex
           persist.try &.finish(false)
@@ -1070,7 +1076,7 @@ module Crystal
       program.compiler = self
       program.filename = sources.first.filename
       program.codegen_target = codegen_target
-      program.target_machine = create_target_machine
+      program.target_machine = create_target_machine unless @codegen_target.wasm_gc?
       program.flags << "release" if release?
       program.flags << "debug" unless debug.none?
       program.flags << "static" if static?

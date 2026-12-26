@@ -41,7 +41,7 @@ module Crystal
     #     ary.concat(temp2)
     #     ary << 4
     #     ary
-    def expand(node : ArrayLiteral)
+    def expand(node : ArrayLiteral) : ASTNode
       elem_temp_vars, elem_temp_var_count = complex_elem_temp_vars(node.elements)
       if node_of = node.of
         type_var = node_of
@@ -53,10 +53,14 @@ module Crystal
 
       generic = Generic.new(Path.global("Array"), type_var).at(node)
 
-      if node.elements.any?(Splat)
+      # Managed arrays have no raw pointer. Reuse the ordered append path
+      # with an exact initial capacity, including for nested literals.
+      managed = @program.codegen_target.wasm_gc?
+      if node.elements.any?(Splat) || (managed && capacity > 0)
         ary_var = new_temp_var.at(node)
 
-        ary_instance = Call.new(generic, "new", NumberLiteral.new(capacity).at(node)).at(node)
+        size = managed ? NumberLiteral.new(capacity.to_u32) : NumberLiteral.new(capacity)
+        ary_instance = Call.new(generic, "new", size.at(node)).at(node)
 
         exps = Array(ASTNode).new(node.elements.size + elem_temp_var_count + 2)
         elem_temp_vars.try &.each_with_index do |elem_temp_var, i|
