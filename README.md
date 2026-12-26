@@ -35,6 +35,8 @@ The formula installs three names for one compiler: `crystal-alpha`, `agent-cryst
 
 ## The numbers
 
+### Release and debug builds on an M1 Max
+
 One Amber web app, built by Crystal 1.22.3 and by crystal-alpha 1.22.3-incremental-12 on an Apple M1 Max with 32 GB. Each figure is the middle value of five runs. "70% faster" means the build takes 70% less time. In the picture, "release rebuilds" are release builds repeated with no change, and the memory figure is a clean debug build.
 
 | Build | Crystal 1.22.3 | crystal-alpha | Result |
@@ -55,7 +57,26 @@ Both compilers ran the same command, `build src/reference_app.cr -o out`, with `
 
 </details>
 
-Small debug rebuilds are the next thing to make faster.
+### Debug builds on an M4 Mac mini
+
+On an M4 Mac mini with 16 GB, the installed crystal-alpha took **20.3% less time on an unchanged build** and **10.2% less time after a one-line edit** than Crystal 1.22.3. It used 7.1% and 18.5% more CPU time, respectively.
+
+| Debug build | Crystal 1.22.3 | crystal-alpha 1.22.3-incremental-12 | crystal-alpha [from source](https://github.com/crimson-knight/crystal/commit/de9c76864d691a156ed82d64e6a5e9103a1d6000) |
+|---|---:|---:|---:|
+| Clean | 14.218 s | 4.238 s | 4.149 s |
+| No change | 3.562 s | 2.839 s | 2.710 s |
+| One controller line | 3.217 s | 2.890 s | 2.780 s |
+
+The source build used the same CPU time as stock on an unchanged build (3.54 s) and 12.9% more after the edit (3.60 s versus 3.19 s).
+
+<details>
+<summary>How the M4 comparison was measured</summary>
+
+Each time is the median of five runs of `build src/reference_app.cr -o out` on the [reference Amber V2 app in #584](https://github.com/crimson-knight/crystal/issues/584). Each group started with a fresh copy and an empty compiler cache. The next build kept the same files, output path and cache. For the third build, one line in `HomeController#index` set an `X-Benchmark-Edit` response header.
+
+Crystal 1.22.3 and the installed crystal-alpha alternated order. The compiler built from source ran the same five edits in a separate session on the same idle Mac. It used profile-guided optimization and ThinLTO. Both crystal-alpha compilers used an ECR helper prepared before timing. The installed compiler's helper used its default CPU target. The source build's helper used the installer’s `--mcpu generic` setting. CPU time includes user and system time across the build. These are local measurements, unverified by CI.
+
+</details>
 
 ## What is in it
 
