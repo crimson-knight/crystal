@@ -168,6 +168,9 @@ env:
   # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
   # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
+  # Portable pull requests run the x86_64 build and its eight test parts.
+  # The same scan selects both Linux architectures for platform changes,
+  # including ARM code excluded on macOS. Pushes and manual runs keep all jobs.
   # A PR entirely within the audited prose list runs the upstream guard,
   # both selection jobs and the documentation build. A file with its own
   # proof, such as WASM.md, keeps the regular checks. Pushes, releases
@@ -246,6 +249,26 @@ env:
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
+  # These files can change layout, calling conventions, instruction lowering
+  # or memory ordering without containing a target flag. Linux ARM tests
+  # them in addition to NATIVE_BINDING_PATHS. The macOS list stays separate.
+  LINUX_ARM_PATHS: >-
+    src/compiler/crystal/codegen.cr src/compiler/crystal/codegen/**
+    src/atomic.cr src/primitives.cr src/sync.cr src/sync/**
+    src/mutex.cr src/wait_group.cr src/channel.cr src/channel/**
+    src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
+    src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
+    src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
+    src/crystal/mica/regex/cache_pool.cr src/crystal/big_num.cr src/crystal/big_num/**
+    src/float32x4.cr src/int32x4.cr
+    spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
+    spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
+    spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
+    spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
+    spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
+    spec/std/crystal/mica/regex/** spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
+
 jobs:
   no-upstream-merge:
     name: no-upstream-merge
@@ -293,6 +316,7 @@ jobs:
       ${{ !cancelled() && (github.event_name != 'pull_request' ||
       needs.macos-decision.result != 'success' ||
       needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||
       needs.macos-decision.outputs.docs_only != 'true' ||
       needs.macos-decision.outputs.check_docs != 'true') }}
     runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -300,7 +324,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: &linux-architectures ${{ fromJSON(needs.macos-decision.outputs.linux_arches || '["x86_64","aarch64"]') }}
     # Each matrix leg sets only its own key. Completion order cannot
     # substitute the digest from the other architecture.
     outputs:
@@ -383,14 +407,14 @@ jobs:
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    needs: [linux-build]
+    needs: [linux-build, macos-decision]
     if: ${{ !cancelled() && needs.linux-build.result == 'success' }}
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: *linux-architectures
         part: [std, release-0of2, release-1of2, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
     env: *linux-env
     defaults:
@@ -1062,6 +1086,7 @@ jobs:
         shell: bash
     outputs:
       decision: ${{ steps.choose.outputs.decision }}
+      linux_arches: ${{ steps.choose.outputs.linux_arches }}
       docs_only: ${{ steps.choose.outputs.docs_only }}
       check_docs: ${{ steps.choose.outputs.check_docs }}
     steps:
@@ -1091,9 +1116,19 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(scripts/choose_macos_jobs.sh)"
-          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
-          MACOS_DECISION="$decision" ruby --disable-gems scripts/choose_prose_checks.rb >> "$GITHUB_OUTPUT"
+          # Publish both selections together. A failing second selector
+          # leaves Linux's fallback to both architectures intact.
+          set -euo pipefail
+          result="$(mktemp "$RUNNER_TEMP/selection.XXXXXX")"
+          trap 'rm -f "$result"' EXIT
+          select_checks() {
+            local GITHUB_OUTPUT="$1" decision
+            decision="$(LINUX_ARCHES_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"
+            echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+            MACOS_DECISION="$decision" ruby --disable-gems scripts/choose_prose_checks.rb >> "$GITHUB_OUTPUT"
+          }
+          select_checks "$result"
+          cat "$result" >> "$GITHUB_OUTPUT"
 
   documentation:
     name: Build documentation with released crystal-alpha
@@ -1139,6 +1174,7 @@ jobs:
       always() && (github.event_name != 'pull_request' ||
       needs.macos-decision.result != 'success' ||
       needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||
       needs.macos-decision.outputs.docs_only != 'true' ||
       needs.macos-decision.outputs.check_docs != 'true')
     runs-on: ubuntu-24.04
@@ -1166,6 +1202,7 @@ jobs:
       - name: Check each platform's compiler and release slices
         env:
           MACOS_DECISION: ${{ needs.macos-decision.outputs.decision }}
+          LINUX_ARCHES: ${{ needs.macos-decision.outputs.linux_arches }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
           # `cancelled` only on a pull request, and only when a macOS job was
           # cancelled and none failed; pushes, tags and workflow_dispatch

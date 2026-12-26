@@ -153,12 +153,12 @@ def expect(label, actual, wanted)
 end
 
 decision = JOBS.fetch("macos-decision")
-%w[decision docs_only check_docs].each do |output|
+%w[decision linux_arches docs_only check_docs].each do |output|
   expect(output, decision.dig("outputs", output), "${{ steps.choose.outputs.#{output} }}")
 end
 expect("history", decision["steps"].first.dig("with", "fetch-depth"), 0)
 choose = decision["steps"].find { |step| step["id"] == "choose" }
-expect("Mac first", choose["run"].include?('decision="$(scripts/choose_macos_jobs.sh)"'), true)
+expect("Mac first", choose["run"].include?('decision="$(LINUX_ARCHES_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"'), true)
 expect("Mac output", choose["run"].include?('echo "decision=${decision}" >> "$GITHUB_OUTPUT"'), true)
 expect("prose output", choose["run"].include?('MACOS_DECISION="$decision" ruby --disable-gems scripts/choose_prose_checks.rb >> "$GITHUB_OUTPUT"'), true)
 %w[prose_checks build_fork_docs].each do |test|
@@ -181,7 +181,8 @@ expect("render guard", docs["if"], "github.event_name == 'pull_request' && needs
 # Check the exact Actions status function, then exercise each input to the
 # disjunction. Without !cancelled(), Actions silently requires success().
 terms = { "github.event_name" => "pull_request", "needs.macos-decision.result" => "success",
-          "needs.macos-decision.outputs.decision" => "skip", "needs.macos-decision.outputs.docs_only" => "true",
+          "needs.macos-decision.outputs.decision" => "skip", "needs.macos-decision.outputs.linux_arches" => '["x86_64"]',
+          "needs.macos-decision.outputs.docs_only" => "true",
           "needs.macos-decision.outputs.check_docs" => "true" }
 fallback = terms.map { |key, value| "#{key} != '#{value}'" }.join(" || ")
 %w[linux-build wasm32-simd llvm15-simd].each do |name|
@@ -190,14 +191,16 @@ fallback = terms.map { |key, value| "#{key} != '#{value}'" }.join(" || ")
   expect("#{name} live fallback", job["if"], "${{ !cancelled() && (#{fallback}) }}")
 end
 expect("Linux parts after build", JOBS.dig("linux", "if"), "${{ !cancelled() && needs.linux-build.result == 'success' }}")
-expect("Linux dependency", JOBS.dig("linux", "needs"), ["linux-build"])
+expect("Linux dependency", JOBS.dig("linux", "needs"), ["linux-build", "macos-decision"])
 expect("ordinary coverage", JOBS.dig("spec-slice-coverage", "if"), "always() && (#{fallback})")
 
-read_terms = JOBS.dig("linux-build", "if").scan(/([\w.-]+) != '(\w+)'/)
+read_terms = JOBS.dig("linux-build", "if").scan(/([\w.-]+) != '([^']+)'/)
+expect("all conditions including the architecture list", read_terms.to_h, terms)
 run = lambda do |provided, canceled|
   !canceled && read_terms.any? { |key, value| provided[key] != value }
 end
 expect("only exact prose", run.call(terms, false), false)
+expect("ARM keeps its jobs", run.call(terms.merge("needs.macos-decision.outputs.linux_arches" => '["x86_64","aarch64"]'), false), true)
 terms.each_key do |key|
   expect("missing #{key}", run.call(terms.merge(key => nil), false), true)
 end
@@ -208,4 +211,45 @@ end
 end
 %w[push workflow_dispatch].each do |event|
   expect("force full matrix on #{event}", run.call(terms.merge("github.event_name" => event), false), true)
+end
+
+# Exercise the exact final step. Failed selectors must leave no partial
+# output that could cause a later consumer to omit Linux ARM jobs.
+Dir.mktmpdir("selection") do |dir|
+  Dir.chdir(dir) do
+    git("init", "-q")
+    Dir.mkdir("scripts")
+    Dir.mkdir("temp")
+    %w[choose_macos_jobs.sh choose_prose_checks.rb].each do |file|
+      File.symlink(File.join(ROOT, "scripts", file), File.join("scripts", file))
+    end
+    published = File.join(dir, "results")
+    base = revision("README.md" => "first\n")
+    prose = revision({ "README.md" => "second\n" }, base)
+    shared = revision({ "src/new_lock.cr" => "state = Atomic(Int32).new(0)\n" }, prose)
+    native = revision({ "src/lib_c.cr" => "lib LibC\nend\n" }, base)
+    env = YAML.safe_load(File.read(File.join(ROOT, ".github/workflows/fork-ci.yml")), aliases: true)
+              .fetch("env").slice("NATIVE_BINDING_PATHS", "LINUX_ARM_PATHS")
+    env.merge!("RUNNER_TEMP" => File.join(dir, "temp"), "GITHUB_OUTPUT" => published, "BASE_SHA" => base)
+    verify = lambda do |event, head, code, expected|
+      File.write(published, "previous=value\n")
+      out, err, status = Open3.capture3(env.merge("EVENT_NAME" => event, "HEAD_SHA" => head),
+                                       "/bin/bash", "-c", choose.fetch("run"))
+      raise "selection failed #{event} #{head}: #{status} #{out} #{err}" unless status.exitstatus == code
+      lines = File.readlines(published, chomp: true)
+      raise "partial selection #{lines.inspect}" unless lines == ["previous=value"] + expected
+      raise "staged output left behind" unless Dir.children("temp").empty?
+      puts "ok   combined #{event} #{head} exit #{code}"
+    end
+    both = 'linux_arches=["x86_64","aarch64"]'
+    regular = %w[docs_only=false check_docs=false]
+    verify.call("pull_request", prose, 0, ['linux_arches=["x86_64"]', "decision=skip", "docs_only=true", "check_docs=true"])
+    verify.call("pull_request", shared, 0, [both, "decision=skip", *regular])
+    verify.call("pull_request", native, 0, [both, "decision=run", *regular])
+    verify.call("push", prose, 0, [both, "decision=run", *regular])
+    verify.call("pull_request", nil, 2, [])
+    File.unlink("scripts/choose_prose_checks.rb")
+    File.write("scripts/choose_prose_checks.rb", "puts 'docs_only=true'\nexit 3\n")
+    verify.call("pull_request", prose, 3, [])
+  end
 end
