@@ -814,7 +814,9 @@ describe "WasmGC callback representation at a storage boundary" do
       read(jobs[0])
       table = {} of String => (Proc(Nil) | String)
       table["task"] = -> { puts "hash"; 2 }
-      read(table["task"])
+      stored = table["task"]
+      puts stored.is_a?(Proc(Nil))
+      stored.call unless stored.is_a?(String)
       invoke = ->(job : Proc(Nil) | String) { puts job.is_a?(Proc(Nil)); job.call unless job.is_a?(String) }
       invoke.call(-> { puts "argument"; 3 })
       CRYSTAL
