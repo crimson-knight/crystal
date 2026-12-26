@@ -1,0 +1,329 @@
+#!/usr/bin/env ruby
+require "tmpdir"
+require "yaml"
+require "stringio"
+require_relative "../mac_push"
+
+def check(ok, name)
+  raise name unless ok
+end
+
+# A first push, a pending descendant and a previously verified branch run.
+# The two run-list reads straddle the comparison, so they can race.
+class PushFixture
+  attr_reader :env, :prior, :current, :latest, :compare, :runs, :jobs, :calls, :page
+  attr_accessor :on_final, :on_compare, :now, :failure
+  def initialize(folder)
+    @now = Time.utc(2026,12,26,14)
+    @calls = []
+    @prior, @current, @latest = [4, 5, 6].map do |n|
+      {
+        "id"=>100+n, "run_number"=>n, "run_attempt"=>1, "head_sha"=>n.to_s*40,
+        "path"=>".github/workflows/fork-ci.yml", "event"=>"push", "head_branch"=>"incremental-compilation",
+        "repository"=>{"full_name"=>"crimson-knight/crystal"},
+        "head_repository"=>{"full_name"=>"crimson-knight/crystal"},
+        "status"=>"in_progress", "conclusion"=>nil, "updated_at"=>(@now-1).iso8601
+      }
+    end
+    @prior.update("status"=>"completed","conclusion"=>"success")
+    @latest["status"]="pending"
+    @runs = [@latest,@current,@prior]
+    @env = {"GITHUB_RUN_ID"=>"105","GITHUB_RUN_NUMBER"=>"5","GITHUB_RUN_ATTEMPT"=>"1",
+            "GITHUB_SHA"=>"5"*40,"GITHUB_EVENT_NAME"=>"push","GITHUB_REPOSITORY"=>"crimson-knight/crystal",
+            "GITHUB_REF"=>"refs/heads/incremental-compilation","GITHUB_STEP_SUMMARY"=>"#{folder}/summary",
+            "GITHUB_OUTPUT"=>"#{folder}/output"}
+    @jobs = MacPush::MAC.map do |name|
+      {"name"=>name,"status"=>"completed","conclusion"=>"success","head_sha"=>"4"*40,
+       "run_id"=>104,"runner_id"=>1,"started_at"=>(@now-90).iso8601}
+    end
+    @page = {"total_count"=>@jobs.size,"jobs"=>@jobs}
+    @compare = {"base_commit"=>{"sha"=>"5"*40},"merge_base_commit"=>{"sha"=>"5"*40},
+                "status"=>"ahead","ahead_by"=>1,"behind_by"=>0,"commits"=>[{"sha"=>"6"*40}]}
+  end
+
+  def age(seconds)
+    @jobs.each { |j| j["started_at"]=(@now-seconds).iso8601 }
+  end
+
+  def live
+    @prior.update("status"=>"in_progress","conclusion"=>nil)
+    @jobs.first.update("status"=>"in_progress","conclusion"=>nil)
+    @jobs.last.update("status"=>"queued","conclusion"=>nil,"runner_id"=>nil,"started_at"=>nil)
+  end
+
+  def fetch(path)
+    @calls << path
+    raise @failure if @failure
+    reply = case path
+    when "actions/workflows/fork-ci.yml/runs?branch=incremental-compilation&per_page=100"
+      @on_final.call if @calls.count(path)>1 && @on_final
+      {"workflow_runs"=>@runs}
+    when "actions/runs/104/jobs?filter=latest&per_page=100"
+      @page
+    when "actions/runs/106/jobs?filter=latest&per_page=100"
+      {"total_count"=>0,"jobs"=>[]}
+    when "actions/runs/103/jobs?filter=latest&per_page=100"
+      other = @jobs.map { |j| j.merge("run_id"=>103,"head_sha"=>"3"*40,"conclusion"=>"success") }
+      {"total_count"=>other.size,"jobs"=>other}
+    when "compare/#{"5"*40}...incremental-compilation"
+      @on_compare.call if @on_compare
+      @compare
+    else
+      # Recorded for the assertion outside the fail-safe API boundary.
+      @calls << :unknown
+      raise IOError
+    end
+    JSON.parse(JSON.generate(reply))
+  end
+end
+
+def trial(name, result=:keep)
+  Dir.mktmpdir("push-") do |folder|
+    f = PushFixture.new(folder)
+    yield f if block_given?
+    old_out, old_err = $stdout, $stderr
+    begin
+      $stdout = StringIO.new
+      $stderr = StringIO.new
+      MacPush.new(f.env, f.method(:fetch), -> { f.now }).perform
+      error = $stderr.string
+    ensure
+      $stdout, $stderr = old_out, old_err
+    end
+    output = File.file?("#{folder}/output") ? File.read("#{folder}/output") : ""
+    summary = File.file?("#{folder}/summary") ? File.read("#{folder}/summary") : ""
+    check(!f.calls.include?(:unknown),"#{name}: unexpected path #{f.calls}")
+    check(output==(result==:skip ? "superseded=1\n" : ""),"#{name}: output #{output.inspect} #{error}")
+    if result==:skip
+      check(summary.lines.size==1 && summary.include?("6"*40) && summary.include?("run 106") &&
+            summary.include?("Linux coverage") && summary.include?("no Mac release proof"),"#{name}: summary")
+      check(f.calls.count(MacPush::RUNS)==2,"#{name}: both snapshots")
+    else
+      check(summary.empty?,"#{name}: misleading skip summary")
+      check(f.calls.empty?,"#{name}: read for unrelated event") if result==:local
+    end
+  end
+  puts "ok   #{name}"
+end
+
+trial("Default push",:skip)
+{
+  "GITHUB_EVENT_NAME"=>%w[pull_request workflow_dispatch schedule], "GITHUB_RUN_ATTEMPT"=>["2","0"],
+  "GITHUB_REF"=>%w[refs/tags/v1.22.3-incremental-1 refs/heads/other refs/heads/Incremental-compilation],
+  "GITHUB_REPOSITORY"=>["elsewhere/crystal"], "GITHUB_SHA"=>["5"*39,"5"*41,"x"*40]
+}.each do |key,values|
+  (values+["",nil]).each { |v| trial("event #{key} #{v.inspect}",:local) { |f| f.env[key]=v } }
+end
+%w[GITHUB_RUN_ID GITHUB_RUN_NUMBER].each do |key|
+  ["",nil,"6"].each { |v| trial("identity #{key} #{v.inspect}") { |f| f.env[key]=v } }
+end
+
+%w[queued in_progress pending].each { |s| trial("Replacement #{s}",:skip) { |f| f.latest["status"]=s } }
+trial("latest push") { |f| f.runs.delete(f.latest) }
+trial("missing current") { |f| f.runs.delete(f.current) }
+trial("duplicate current") { |f| f.runs << f.current }
+trial("duplicate replacement") { |f| f.runs << f.latest }
+trial("another active run between pushes",:skip) { |f| f.runs.unshift(f.latest.merge("run_number"=>3,"id"=>103,"head_sha"=>"3"*40,"status"=>"queued")) }
+trial("newer manual run",:skip) { |f| f.runs.unshift(f.latest.merge("event"=>"workflow_dispatch","id"=>107,"run_number"=>7)) }
+trial("another run after candidate") { |f| f.runs.unshift(f.latest.merge("run_number"=>7,"id"=>107,"head_sha"=>"7"*40)) }
+{
+ "status"=>["completed","cancelled","waiting",nil],"conclusion"=>["failure","cancelled","success"],
+ "event"=>["pull_request","workflow_dispatch",nil],"head_sha"=>["5"*40,"a"*39,"a"*41,"x"*40,nil],
+ "head_branch"=>["other",nil],"repository"=>[{},nil],"head_repository"=>[{},nil],
+ "run_attempt"=>[2,nil],"run_number"=>[4,5,nil],"path"=>["other.yml",nil],"id"=>[0,nil]
+}.each do |key,values|
+  values.each { |v| trial("replacement #{key}=#{v.inspect}") { |f| f.latest[key]=v } }
+end
+%w[status conclusion head_sha run_attempt].each do |key|
+  trial("current #{key} absent") { |f| f.current.delete(key) }
+end
+trial("missing replacement conclusion") { |f| f.latest.delete("conclusion") }
+trial("wrong current workflow state") { |f| f.current["status"]="completed" }
+trial("Strict descendant",:skip) { |f| f.compare["commits"].unshift({"sha"=>"7"*40}); f.compare["ahead_by"]=2 }
+%w[identical behind diverged].each { |s| trial("compare #{s}") { |f| f.compare["status"]=s } }
+%w[status behind_by ahead_by merge_base_commit base_commit commits].each do |k|
+  trial("missing compare #{k}") { |f| f.compare.delete(k) }
+end
+trial("zero lead") { |f| f.compare["ahead_by"]=0 }
+trial("one behind") { |f| f.compare["behind_by"]=1 }
+trial("another base") { |f| f.compare["base_commit"]["sha"]="a"*40 }
+trial("another merge base") { |f| f.compare["merge_base_commit"]["sha"]="a"*40 }
+trial("non-tip ancestor") { |f| f.compare["commits"] << {"sha"=>"7"*40} }
+trial("no history") { |f| f.compare["commits"]=[] }
+
+trial("Full Mac run missing") { |f| f.runs.delete(f.prior) }
+trial("green manual proof",:skip) { |f| f.prior["event"]="workflow_dispatch" }
+trial("running assigned with queued neighbor",:skip) { |f| f.live }
+trial("running without active job") { |f| f.prior.update("status"=>"in_progress","conclusion"=>nil) }
+trial("queued only") { |f| f.live; f.jobs.each { |j| j.update("status"=>"queued","conclusion"=>nil) } }
+trial("running on another branch") { |f| f.live; f.prior["head_branch"]="other" }
+trial("unknown branch run") { |f| f.prior["event"]="pull_request" }
+trial("failed branch") { |f| f.prior["conclusion"]="failure" }
+trial("skipped prior cannot refresh the clock") { |f| f.jobs.each { |j| j["conclusion"]="skipped" } }
+trial("older complete proof behind a skipped run",:skip) do |f|
+  f.runs.push(f.prior.merge("run_number"=>3,"id"=>103,"head_sha"=>"3"*40))
+  f.jobs.last["conclusion"]="skipped"
+end
+trial("truncated page") { |f| f.page["total_count"]+=1 }
+trial("missing record") { |f| f.jobs.pop; f.page["total_count"]-=1 }
+trial("duplicate record") { |f| f.jobs[-1]=f.jobs.first }
+trial("extra Mac job") { |f| f.jobs << f.jobs.first.merge("name"=>"macOS arm64 (extra)"); f.page["total_count"]+=1 }
+trial("unrelated Linux job",:skip) { |f| f.jobs << {"name"=>"Linux"}; f.page["total_count"]+=1 }
+{"status"=>["cancelled","in_progress","queued",nil],"conclusion"=>["failure","cancelled","skipped",nil],
+ "runner_id"=>[0,nil],"started_at"=>[nil,"bad","2026-12-26T13:00:00"],"head_sha"=>["e"*40,nil],"run_id"=>[103,nil]}.each do |key,values|
+  values.each { |v| trial("job #{key}=#{v.inspect}") { |f| f.jobs.last[key]=v } }
+end
+trial("running marked finished") { |f| f.live; f.jobs.first["conclusion"]="success" }
+trial("queued marked finished") { |f| f.live; f.jobs.last["conclusion"]="success" }
+
+[0,43140,43199].each { |age| trial("Freshness #{age}s",:skip) { |f| f.age(age) } }
+[-1,43200,43201,43260].each { |age| trial("age #{age}s") { |f| f.age(age) } }
+trial("first Mac start controls age",:keep) { |f| f.jobs.last["started_at"]=(f.now-43200).iso8601 }
+trial("stale proof during observation") { |f| f.age(43199); f.on_final=-> { f.now+=1 } }
+trial("previously finished outside window") { |f| f.prior["updated_at"]=(f.now-43200).iso8601 }
+trial("Latest arrival") { |f| f.on_final=-> { f.runs << f.latest.merge("id"=>107,"run_number"=>7,"head_sha"=>"7"*40) } }
+trial("replacement canceled") { |f| f.on_final=-> { f.latest["status"]="completed" } }
+trial("replacement identity changed") { |f| f.on_final=-> { f.latest["id"]=108 } }
+trial("replacement SHA changed") { |f| f.on_final=-> { f.latest["head_sha"]="2"*40 } }
+trial("manual neighbor",:skip) { |f| f.on_final=-> { f.runs.unshift(f.latest.merge("id"=>109,"run_number"=>9,"event"=>"workflow_dispatch")) } }
+trial("witness changed") { |f| f.on_final=-> { f.prior["status"]="cancelled" } }
+trial("live proof lost") { |f| f.live; f.on_final=-> { f.jobs.first["status"]="completed" } }
+trial("moved while comparing") { |f| f.on_compare=-> { f.compare["commits"]=[{"sha"=>"1"*40}] } }
+[IOError, Timeout::Error, JSON::ParserError].each { |err| trial("unavailable #{err}") { |f| f.failure=err } }
+trial("Summary and release") { |f| f.env.delete("GITHUB_STEP_SUMMARY") }
+trial("unwritable summary") { |f| f.env["GITHUB_STEP_SUMMARY"]=File.dirname(f.env["GITHUB_STEP_SUMMARY"]) }
+
+# Exercise the workflow's expression text with fixture results. Accept
+# only the operators and names used here, leaving GitHub syntax to actionlint.
+class Rule
+  def initialize(input, values)
+    @data=values
+    expr=input.sub(/\A\$\{\{\s*/,"").sub(/\s*\}\}\z/,"")
+    @tokens=expr.scan(/cancelled\(\)|'[^']*'|[\w.-]+|==|&&|\|\||[!()]/)
+    check(@tokens.join.gsub(/\s/,"")==expr.gsub(/\s/,""),"unknown syntax: #{expr}")
+  end
+  def result
+    value=disjunction
+    check(@tokens.empty?,"unread expression")
+    value
+  end
+  def take(token)
+    @tokens.shift if @tokens.first==token
+  end
+  def disjunction
+    value=conjunction
+    while take("||")
+      rhs=conjunction
+      value=rhs if !value || value==""
+    end
+    value
+  end
+  def conjunction
+    value=term
+    while take("&&")
+      rhs=term
+      value=rhs if value && value!=""
+    end
+    value
+  end
+  def term
+    return !term if take("!")
+    if take("(")
+      value=disjunction
+      check(take(")"),"unclosed expression")
+      return value
+    end
+    token=@tokens.shift
+    value=token.start_with?("'") ? token[1...-1] : @data.fetch(token)
+    take("==") ? value==term : value
+  end
+end
+
+root=File.expand_path("../..",__dir__)
+config=YAML.safe_load(File.read("#{root}/.github/workflows/fork-ci.yml"),aliases:true)
+jobs=config.fetch("jobs")
+earlier=jobs.fetch("newer-push")
+build=jobs.fetch("macos-build")
+parts=jobs.fetch("macos")
+compiler=jobs.fetch("macos-compiler")
+choice=jobs.fetch("macos-decision")
+coverage=jobs.fetch("spec-slice-coverage")
+summary=coverage.fetch("steps").last.fetch("env").fetch("MACOS_DECISION")
+inputs=%w[linux wasm32-simd llvm15-simd macos-decision macos-runner]
+check(config["permissions"]=={} && !earlier.key?("permissions"),"workflow permissions")
+check(earlier["needs"].sort==inputs.sort,"push check follows Linux")
+check(build["needs"].sort==(inputs+["newer-push"]).sort,"Mac build dependencies")
+check(earlier.dig("outputs","superseded")=='${{ steps.check.outputs.superseded }}' &&
+      earlier["steps"].any? { |s| s["id"]=="check" && s["run"]=="ruby scripts/mac_push.rb" },"push output")
+check(earlier["timeout-minutes"]==5 && earlier["runs-on"]=="ubuntu-24.04","push budget")
+check(earlier["steps"].first.dig("with","persist-credentials")==false,"checkout credentials")
+check(choice.dig("outputs","decision")=='${{ steps.choose.outputs.decision }}' &&
+      choice["steps"].first.dig("with","fetch-depth")==0,"decision signal and full history")
+check(choice["steps"].any? { |s| s["run"]=="ruby scripts/test/mac_push_test.rb" },"exercise the scheduler")
+check(coverage["if"]=="always()" && coverage["needs"].include?("newer-push"),"coverage after replacement")
+check([build,parts,compiler].all? { |job| job["timeout-minutes"]==100 },"Mac budgets")
+check(parts["needs"].include?("macos-build") && compiler["needs"].include?("macos-build"),"parts wait for build")
+check(config.dig("concurrency","group")==%q(${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/incremental-compilation' && format('manual-{0}', github.run_id) || github.ref }}),"manual run separated from default push")
+check(config.dig("concurrency","cancel-in-progress")==%q(${{ github.ref != 'refs/heads/incremental-compilation' && !startsWith(github.ref, 'refs/tags/') }}),"running default push preserved")
+roster=[build["name"]]
+[parts,compiler].each do |job|
+  job.dig("strategy","matrix","part").each do |name|
+    title=job.fetch("name")
+    roster << (title.include?('${{ matrix.part }}') ? title.sub('${{ matrix.part }}',name) : "#{title} (#{name})")
+  end
+end
+gate=File.read("#{root}/scripts/check_release_macos_gate.sh")
+listed=gate[/^readonly -a MACOS_JOBS=\(\n(.*?)^\)/m,1].scan(/"([^"]+)"/).flatten
+check(MacPush::MAC==roster.sort && listed.sort==roster.sort,"full release roster")
+
+values=inputs.each_with_object({}) { |n,v| v["needs.#{n}.result"]="success" }
+values.update("github.repository"=>"crimson-knight/crystal","github.event_name"=>"push",
+ "github.ref"=>"refs/heads/incremental-compilation","github.run_attempt"=>"1",
+ "needs.macos-decision.outputs.decision"=>"run","needs.newer-push.result"=>"success",
+ "needs.newer-push.outputs.superseded"=>"1","needs.macos-build.result"=>"skipped",
+ "needs.macos.result"=>"skipped","needs.macos-compiler.result"=>"skipped","cancelled()"=>false)
+assert_rule=lambda do |what,change,active,launch,report|
+  v=values.merge(change)
+  check(Rule.new(earlier.fetch("if"),v).result==active,"#{what} push eligibility")
+  check(Rule.new(build.fetch("if"),v).result==launch,"#{what} build")
+  check(Rule.new(summary,v).result==report,"#{what} coverage")
+end
+assert_rule.call("Mac scheduling",{},true,false,"skip")
+{
+ "github.event_name"=>["workflow_dispatch","pull_request","schedule"],
+ "github.ref"=>["refs/tags/v1.22.3-incremental-1","refs/heads/other"],
+ "github.run_attempt"=>["2",""], "github.repository"=>["other/crystal"]
+}.each do |name,alternatives|
+  alternatives.each { |v| assert_rule.call(v,{name=>v},false,true,"run") }
+end
+["skipped","failure","", "cancelled"].each do |s|
+  assert_rule.call("decision #{s}",{"needs.newer-push.result"=>s},true,true,"run")
+end
+["","0","true","2"].each do |v|
+  assert_rule.call("signal #{v}",{"needs.newer-push.outputs.superseded"=>v},true,true,"run")
+end
+%w[macos-build macos macos-compiler].each do |name|
+  %w[success failure cancelled].each do |v|
+    assert_rule.call("#{name} #{v}",{"needs.#{name}.result"=>v},true,false,"run")
+  end
+end
+assert_rule.call("PR file skip",{"github.event_name"=>"pull_request","needs.macos-decision.outputs.decision"=>"skip",
+                                 "needs.newer-push.result"=>"skipped"},false,false,"skip")
+assert_rule.call("absent decision",{"needs.macos-decision.outputs.decision"=>""},false,false,"")
+# GitHub also requires success() for the job without a status function.
+# Unlike the implicit condition, the Mac build must allow a skipped check.
+inputs.each do |n|
+  %w[failure skipped cancelled].each do |s|
+    v=values.merge("needs.#{n}.result"=>s,"needs.newer-push.result"=>"skipped")
+    check(!Rule.new(build.fetch("if"),v).result,"#{n} #{s} still reached a Mac")
+  end
+end
+v=values.merge("cancelled()"=>true,"needs.newer-push.result"=>"skipped")
+check(!Rule.new(build.fetch("if"),v).result,"canceled run started a Mac")
+[parts,compiler].each do |job|
+  %w[skipped success failure cancelled].product([false,true],["run","skip",""]).each do |result,cancel,choice|
+    v=values.merge("needs.macos-build.result"=>result,"cancelled()"=>cancel,"needs.macos-decision.outputs.decision"=>choice)
+    check(Rule.new(job.fetch("if"),v).result==(result=="success" && !cancel && choice=="run"),"parts after #{result}")
+  end
+end
+puts "ok   Mac scheduling, runner dependencies, coverage and release roster"

@@ -62,8 +62,11 @@ name: Fork CI
 # cancelled (a cancelled job is rerun after the merge by
 # `agent-merge --macos-follow-up`). Every push to incremental-compilation,
 # every release tag (v*-incremental-*) and every workflow_dispatch runs the
-# whole macOS suite, so each merged change gets the full macOS run as it lands
-# and each tagged commit runs it again. release.yml publishes a tag only after
+# whole macOS suite, with one case for an older default push. After
+# Linux, a newer pending or running descendant at the branch tip may carry
+# its Mac work if a full Mac run started less than 12 hours ago and is
+# green or running. A skipped run supplies no Mac proof for a release.
+# release.yml publishes a tag only after
 # the tag's run here completes green with every macOS job succeeded
 # (scripts/check_release_macos_gate.sh); macos-decision tests that gate on
 # fixture runs, so a pull request that changes it proves it first.
@@ -98,7 +101,9 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A manual run on the default branch keeps its own place. It cannot
+  # displace a pending push or be displaced by it.
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/incremental-compilation' && format('manual-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/incremental-compilation' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -746,13 +751,42 @@ jobs:
           echo "repository=${REPOSITORY} event=${EVENT_NAME} head=${HEAD_REPOSITORY:-none} setting=${RUNNER_SETTING:-unset}"
           echo "runs-on=$(scripts/choose_macos_runner.sh)" >> "$GITHUB_OUTPUT"
 
+  newer-push:
+    name: Check for a newer branch push
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner]
+    if: >-
+      github.repository == 'crimson-knight/crystal' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/incremental-compilation' && github.run_attempt == '1' &&
+      needs.macos-decision.outputs.decision == 'run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      superseded: ${{ steps.check.outputs.superseded }}
+    steps:
+      - name: Download the push check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Check branch, ancestry and recent Mac work
+        id: check
+        run: ruby scripts/mac_push.rb
+
   macos-build:
     name: "macOS arm64 (build)"
     # Linux first: no Apple hardware for a change that fails on Linux. On a
     # pull request, only when it changes a macOS-specific path (macos-decision).
-    # With no status function in `if`, a failed or cancelled Linux job skips it.
-    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner]
-    if: needs.macos-decision.outputs.decision == 'run'
+    # A skipped newer-push is normal outside the first default-branch push
+    # attempt. Explicitly retain every prerequisite when overriding success().
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, newer-push]
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success' &&
+      needs.macos-runner.result == 'success' && needs.macos-decision.result == 'success' &&
+      needs.macos-decision.outputs.decision == 'run' &&
+      !(github.repository == 'crimson-knight/crystal' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/incremental-compilation' &&
+      github.run_attempt == '1' && needs.newer-push.result == 'success' && needs.newer-push.outputs.superseded == '1')
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -922,7 +956,9 @@ jobs:
     name: "macOS arm64 (${{ matrix.part }})"
     # Linux first, and only when macos-decision says run (see macos-build).
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
-    if: needs.macos-decision.outputs.decision == 'run'
+    if: &macos-parts >-
+      !cancelled() && needs.macos-build.result == 'success' &&
+      needs.macos-decision.outputs.decision == 'run'
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -1058,6 +1094,9 @@ jobs:
       - name: Test the decision on fixture histories
         run: scripts/test/choose_macos_jobs_test.sh
 
+      - name: Test push scheduling and Mac evidence
+        run: ruby scripts/test/mac_push_test.rb
+
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh
 
@@ -1074,11 +1113,10 @@ jobs:
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
     # parts. They run after Linux passes, and on a pull request only when it
-    # changes a macOS-specific path; macos-decision decides. With no status
-    # function in `if`, a failed or cancelled Linux job skips them.
+    # changes a macOS-specific path. Both matrices require a successful build.
     name: macOS arm64 compiler slices
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-runner, macos-build]
-    if: needs.macos-decision.outputs.decision == 'run'
+    if: *macos-parts
     # Our Mac Studio runner or GitHub's macos-26; see macos-runner.
     runs-on: ${{ fromJSON(needs.macos-runner.outputs.runs-on) }}
     timeout-minutes: 100
@@ -1099,7 +1137,7 @@ jobs:
     # on a pull request whose macOS jobs were cancelled (no runner, or a
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
-    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
+    needs: [linux, wasm32-simd, llvm15-simd, macos-decision, newer-push, macos-build, macos, macos-compiler]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1125,11 +1163,17 @@ jobs:
 
       - name: Check each platform's compiler and release slices
         env:
-          MACOS_DECISION: ${{ needs.macos-decision.outputs.decision }}
+          # Keep checking Linux, including on a superseded push. A failed
+          # or partial Mac run still needs its normal coverage proof.
+          MACOS_DECISION: >-
+            ${{ (github.repository == 'crimson-knight/crystal' && github.event_name == 'push' &&
+            github.ref == 'refs/heads/incremental-compilation' && needs.macos-decision.outputs.decision == 'run' &&
+            github.run_attempt == '1' && needs.newer-push.result == 'success' && needs.newer-push.outputs.superseded == '1' &&
+            needs.macos-build.result == 'skipped' && needs.macos.result == 'skipped' &&
+            needs.macos-compiler.result == 'skipped') && 'skip' || needs.macos-decision.outputs.decision }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
           # `cancelled` only on a pull request, and only when a macOS job was
-          # cancelled and none failed; pushes, tags and workflow_dispatch
-          # always require every macOS slice.
+          # cancelled and none failed. Tags and dispatches require every Mac slice.
           MACOS_JOBS: ${{ (github.event_name == 'pull_request' && needs.macos-build.result != 'failure' && needs.macos.result != 'failure' && needs.macos-compiler.result != 'failure' && (needs.macos-build.result == 'cancelled' || needs.macos.result == 'cancelled' || needs.macos-compiler.result == 'cancelled')) && 'cancelled' || 'finished' }}
         run: |
           status=0
