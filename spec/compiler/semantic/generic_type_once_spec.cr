@@ -347,6 +347,26 @@ describe "Semantic: typed once for every instance of a generic class" do
       ), "write the check is_a?(T) without T"
   end
 
+  it "shares a method returning self from a group after a call (#534)" do
+    copies(BOX + %(
+      class Box(T)
+        def noop : Nil
+        end
+
+        @[TypeOnce]
+        def touch : self
+          noop
+          begin
+            self
+          end
+        end
+      end
+
+      Box(First).new(1).touch
+      Box(Second).new(2).touch
+      ), "touch").should eq(1)
+  end
+
   it "gives each caller its own instance back from a method that returns self" do
     code = BOX + %(
     class Box(T)

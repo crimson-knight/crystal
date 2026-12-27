@@ -96,6 +96,15 @@ private def with_project(name, &)
   end
 end
 
+# The server key includes the project directory and its cache. Give each
+# edit its own key even while a previous server is still shutting down.
+private def with_panel_project(edit : String, & : InferReuseProject -> Nil) : String
+  with_project("infer-reuse-panel-#{edit}") do |project|
+    yield project
+    project.directory
+  end
+end
+
 # Compile the same path with a new cache and a separate output, so even
 # a failing control leaves the server's last successful executable intact.
 private def cold_literal_build(project : InferReuseProject) : {Process::Result, String?}
@@ -145,6 +154,71 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       project.write("helper.cr", HELPER.sub("def self.value : Int32\n", "def self.value(offset : Int32 = 0) : Int32\n"))
       report = expect_build(project, "Hello world\n11\n0\n", reused: false)
       report["reason"].as_s.should contain("removed method 'value' is still called")
+    end
+  end
+
+  it "types the whole program again when a method makes a class variable thread local" do
+    with_project("infer-reuse-thread-local") do |project|
+      marked = <<-CRYSTAL
+        class Example
+          @@flag = 0
+
+          macro mark_flag(value)
+            @[ThreadLocal]
+            @@flag = {{value}}
+          end
+
+          macro share_flag(value)
+            @@flag = {{value}}
+          end
+
+          macro misplace_flag(value)
+            @[ThreadLocal]
+            sink(@@flag)
+          end
+
+          def self.sink(value : Int32) : Int32
+            value
+          end
+
+          def self.mark(value : Int32) : Int32
+            mark_flag(value)
+          end
+
+          def self.flag : Int32
+            @@flag
+          end
+        end
+
+        Example.mark(123)
+        Thread.new { Example.mark(456) }.join
+        puts Example.flag
+
+        CRYSTAL
+      shared = marked.sub("    mark_flag(value)", "    share_flag(value)")
+      misplaced = marked.sub("    mark_flag(value)", "    misplace_flag(value)")
+
+      project.write("main.cr", shared)
+      expect_build(project, "456\n", reused: false)
+      project.write("main.cr", marked)
+      report = expect_build(project, "123\n", reused: false)
+      report["reason"].as_s.should contain("a method makes a class variable thread local")
+
+      project.write("main.cr", misplaced)
+      list_of_errors = Array.new(2) do
+        result, _, _ = project.build
+        result.should be_failure
+        result.error
+      end
+      list_of_errors.first.should contain("@[ThreadLocal] must precede a statement that writes a class variable, outside of any block or proc in it: put it directly on the class variable write")
+      list_of_errors.last.should eq(list_of_errors.first)
+
+      # The server still keeps the program of this same text.
+      project.write("main.cr", marked)
+      expect_build(project, "123\n", reused: true)
+      project.write("main.cr", shared)
+      report = expect_build(project, "456\n", reused: false)
+      report["reason"].as_s.should contain("a method makes a class variable thread local")
     end
   end
 
@@ -1147,7 +1221,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   bounded_sample = "class Sample\n  BEFORE\n  def original(x : Int32) : Int32\n    x\n  end\nend\nputs Sample.new.original(1)\n"
   spare = "  def spare(z : Int32) : Int32\n    z\n  end\n\n  def original"
   requires = "require \"./helper\"\nrequire \"./routes\"\n"
-  {
+  edits = {
     "a body that names an alias of an alias, beside another annotation"  => {"main.cr", tree.sub("PARAMETER", "@[Deprecated] n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
     "the same body without an annotation"                                => {"main.cr", tree.sub("PARAMETER", "n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
     "an annotation reached by an alias declared below it"                => {"main.cr", wire, "\"z\"", "\"y\"", HELPER, "{\"y\":1}\n"},
@@ -1164,9 +1238,32 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     "a method removed below a macro call that writes @[Bounds]"          => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits").sub("  def original", "  def spare(x : Int32) : Int32\n    x\n  end\n\n  def original").sub("original(x : Int32)", "original(y : Int32)").sub("    x\n  end\nend", "    y\n  end\nend")}", "  def spare(x : Int32) : Int32\n    x\n  end\n\n", "", HELPER, nil},
     "that call, in a method the program calls"                           => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\ngo\n", "  1\n", "  mark(1)\n", other_file, nil},
     "a call to a macro of a file whose private method has the same name" => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\n", "  1\n", "  mark(1)\n", other_file, ""},
-  }.each do |edit, (name, text, before, after, helper, printed_after)|
+  }
+
+  it "keeps every bounds edit independent of a live neighbor and its cleanup" do
+    edits.size.should eq(16)
+    edits.each_key do |edit|
+      with_panel_project(edit) do |outer|
+        saved = File.join(outer.directory, "main.cr")
+        outer.write("main.cr", edit)
+        File.read(saved).should eq(edit)
+        edits.each_key do |neighbor|
+          next if neighbor == edit
+          directory = with_panel_project(neighbor) do |inner|
+            inner.directory.should_not eq(outer.directory), "Each bounds edit needs a separate project directory"
+            inner.write("main.cr", neighbor)
+            File.read(saved).should eq(edit)
+          end
+          Dir.exists?(directory).should eq(!SPEC_TEMPFILE_CLEANUP)
+          File.read(saved).should eq(edit)
+        end
+      end
+    end
+  end
+
+  edits.each do |edit, (name, text, before, after, helper, printed_after)|
     it "answers as a fresh build after an edit: #{edit}" do
-      with_project("infer-reuse-panel") do |project|
+      with_panel_project(edit) do |project|
         project.write("helper.cr", helper)
         project.write("main.cr", requires)
         project.write(name, text)

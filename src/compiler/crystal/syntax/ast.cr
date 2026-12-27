@@ -251,7 +251,42 @@ module Crystal
     end
 
     property expressions : Array(ASTNode)
-    property keyword : Keyword = Keyword::None
+
+    # Keep the keyword in bits 0 and 1 and the source-list flag in bit 2.
+    # The group table then fits in the word the two fields used to occupy.
+    def keyword : Keyword
+      Keyword.new((@flags & 3_u8).to_i32)
+    end
+
+    def keyword=(keyword : Keyword) : Keyword
+      @flags = (@flags & ~3_u8) | keyword.value.to_u8
+      keyword
+    end
+
+    # :nodoc:
+    # A flattened group has one identity, shared by its statements. An inner
+    # annotation can select a smaller group than an annotation outside it.
+    class StatementGroup
+      getter parent : StatementGroup?
+
+      def initialize(@parent : StatementGroup? = nil)
+      end
+    end
+
+    # Key by identity: equal statements can belong to different groups and
+    # block argument unpacking can insert statements ahead of the group.
+    @statement_groups : Hash(ASTNode, StatementGroup)?
+
+    # :nodoc:
+    def statement_group(statement : ASTNode) : StatementGroup?
+      @statement_groups.try &.[statement]?
+    end
+
+    # :nodoc:
+    def mark_statement(statement : ASTNode, group : StatementGroup) : Nil
+      groups = @statement_groups ||= ({} of ASTNode => StatementGroup).compare_by_identity
+      groups[statement] = group
+    end
 
     def self.from(obj : Nil)
       Nop.new
@@ -331,7 +366,16 @@ module Crystal
     end
 
     def clone_without_location
-      Expressions.new(@expressions.clone).tap &.keyword = keyword
+      copy = Expressions.new(@expressions.clone)
+      copy.keyword = keyword
+      if groups = @statement_groups
+        @expressions.each_with_index do |statement, index|
+          if group = groups[statement]?
+            copy.mark_statement(copy[index], group)
+          end
+        end
+      end
+      copy
     end
 
     def_equals_and_hash expressions

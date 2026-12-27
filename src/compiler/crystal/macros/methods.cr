@@ -1,9 +1,7 @@
 require "../semantic/ast"
 require "./macros"
 require "semantic_version"
-{% if flag?(:without_llvm) %}
-  require "crystal/mica/yaml"
-{% end %}
+require "crystal/mica/yaml"
 
 module Crystal
   class MacroInterpreter
@@ -22,6 +20,7 @@ module Crystal
       else
         begin
           relative_to = @location.try &.original_filename
+          @program.begin_frontend_observation
           found_filenames = @program.find_in_path(filename, relative_to)
         rescue ex
           return yield ex.message
@@ -146,6 +145,7 @@ module Crystal
       interpret_check_args_toplevel do |arg|
         arg.accept self
         cmd = @last.to_macro_id
+        @program.begin_frontend_observation
         env_value = ENV[cmd]?
         @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
@@ -258,22 +258,20 @@ module Crystal
       end
       cmd = cmd.join " "
 
-      {% if flag?(:without_llvm) %}
-        # A project version is a live filesystem input, including when an
-        # older target profile contains a recorded answer for this spelling.
-        if directory = shards_version_directory(cmd)
-          begin
-            if version = resolve_shards_version_from_manifest(directory)
-              return @last = MacroId.new(version)
-            end
-          rescue ex : ::Crystal::Mica::Error
-            node.raise "invalid shard.yml: #{ex.message}"
-          rescue ex : Crystal::Error
-            node.raise ex.message.to_s
+      # A project version is a live filesystem input, including when an
+      # older target profile contains a recorded answer for this spelling.
+      if @program.frontend_check? && (directory = shards_version_directory(cmd))
+        begin
+          if version = resolve_shards_version_from_manifest(directory)
+            return @last = MacroId.new(version)
           end
-          node.raise "cannot resolve shards version from shard.yml in #{directory}"
+        rescue ex : ::Crystal::Mica::Error
+          node.raise "invalid shard.yml: #{ex.message}"
+        rescue ex : Crystal::Error
+          node.raise ex.message.to_s
         end
-      {% end %}
+        node.raise "cannot resolve shards version from shard.yml in #{directory}"
+      end
 
       # A target profile (see `Program#macro_shell_answers_by_command`) answers the
       # commands a target's std library runs at macro time, such as
@@ -289,91 +287,96 @@ module Crystal
       run_macro_system_command(node, cmd)
     end
 
-    {% if flag?(:without_llvm) %}
-      # Resolves `shards version [DIR]` directly from the nearest `shard.yml`
-      # in the virtual or local file system so shards invoking `shards version`
-      # at macro time (for example Grant) type-check on WASI.
-      private def shards_version_directory(cmd : String) : String?
-        stripped = cmd.strip
-        if stripped == "shards version"
-          Dir.current
-        elsif stripped.starts_with?("shards version ")
-          extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
+    # Resolves `shards version [DIR]` directly from the nearest `shard.yml`
+    # in the virtual or local file system so shards invoking `shards version`
+    # at macro time (for example Grant) type-check on WASI.
+    private def shards_version_directory(cmd : String) : String?
+      stripped = cmd.strip
+      if stripped == "shards version"
+        Dir.current
+      elsif stripped.starts_with?("shards version ")
+        extract_single_shards_path(stripped.byte_slice("shards version ".bytesize).strip)
+      end
+    end
+
+    private def resolve_shards_version_from_manifest(raw_dir : String) : String?
+      current_dir = File.expand_path(raw_dir)
+      return nil unless Dir.exists?(current_dir)
+      loop do
+        if @program.infer_reuse_record
+          @program.list_of_manifest_directories.add(current_dir)
         end
+        # Both the existence test and the content (including absence)
+        # must be recorded before a later check can reuse this lookup.
+        @program.begin_frontend_observation
+        @program.begin_frontend_observation
+        manifest_path = File.join(current_dir, "shard.yml")
+        if File.file?(manifest_path)
+          content = File.read(manifest_path)
+          @program.infer_reuse_record.try &.add_file_check(manifest_path, true)
+          @program.infer_reuse_record.try &.add_file_read(manifest_path, content)
+          version = parse_top_level_shard_version(content)
+          return version ? "#{version}\n" : nil
+        else
+          @program.infer_reuse_record.try &.add_file_check(manifest_path, File.exists?(manifest_path))
+          @program.infer_reuse_record.try &.add_file_read(manifest_path, nil)
+        end
+        parent_dir = File.dirname(current_dir)
+        break if parent_dir == current_dir
+        current_dir = parent_dir
+      end
+      nil
+    rescue IO::Error
+      nil
+    end
+
+    private def extract_single_shards_path(argument : String) : String?
+      return nil if argument.empty?
+      return nil if argument.each_char.any?(&.in?(';', '|', '&', '$', '`', '<', '>', '\n', '\r'))
+
+      if (argument.starts_with?('"') && argument.ends_with?('"')) ||
+         (argument.starts_with?('\'') && argument.ends_with?('\''))
+        return nil if argument.bytesize < 2
+        unquoted = argument.byte_slice(1, argument.bytesize - 2)
+        return nil if unquoted.includes?('"') || unquoted.includes?('\'')
+        return unquoted.empty? ? nil : unquoted
       end
 
-      private def resolve_shards_version_from_manifest(raw_dir : String) : String?
-        current_dir = File.expand_path(raw_dir)
-        return nil unless Dir.exists?(current_dir)
-        loop do
-          manifest_path = File.join(current_dir, "shard.yml")
-          if File.file?(manifest_path)
-            content = File.read(manifest_path)
-            @program.infer_reuse_record.try &.add_file_check(manifest_path, true)
-            @program.infer_reuse_record.try &.add_file_read(manifest_path, content)
-            version = parse_top_level_shard_version(content)
-            return version ? "#{version}\n" : nil
-          else
-            @program.infer_reuse_record.try &.add_file_check(manifest_path, File.exists?(manifest_path))
-            @program.infer_reuse_record.try &.add_file_read(manifest_path, nil)
-          end
-          parent_dir = File.dirname(current_dir)
-          break if parent_dir == current_dir
-          current_dir = parent_dir
-        end
-        nil
-      rescue IO::Error
-        nil
-      end
+      return nil if argument.starts_with?('-') || argument.each_char.any?(&.ascii_whitespace?)
+      argument
+    end
 
-      private def extract_single_shards_path(argument : String) : String?
-        return nil if argument.empty?
-        return nil if argument.each_char.any?(&.in?(';', '|', '&', '$', '`', '<', '>', '\n', '\r'))
-
-        if (argument.starts_with?('"') && argument.ends_with?('"')) ||
-           (argument.starts_with?('\'') && argument.ends_with?('\''))
-          return nil if argument.bytesize < 2
-          unquoted = argument.byte_slice(1, argument.bytesize - 2)
-          return nil if unquoted.includes?('"') || unquoted.includes?('\'')
-          return unquoted.empty? ? nil : unquoted
-        end
-
-        return nil if argument.starts_with?('-') || argument.each_char.any?(&.ascii_whitespace?)
-        argument
-      end
-
-      private def parse_top_level_shard_version(manifest_content : String) : String?
-        raise Crystal::Error.new("invalid shard.yml: malformed UTF-8 source") unless manifest_content.valid_encoding?
-        # Mica decodes quoted and flow keys with the vendored, bounded
-        # scanner. Consume the entire mapping so a later duplicate or syntax
-        # error cannot be hidden by an earlier version.
-        parser = ::Crystal::Mica::YAML::PullParser.new(manifest_content,
-          limits: ::Crystal::Mica::YAML::ParseLimits::CONFIG_FILE, timeout: nil)
-        return nil unless parser.read_next.document_start?
-        return nil unless parser.read_next.mapping_start?
-        keys = Set(String).new
-        version = nil
+    private def parse_top_level_shard_version(manifest_content : String) : String?
+      raise Crystal::Error.new("invalid shard.yml: malformed UTF-8 source") unless manifest_content.valid_encoding?
+      # Mica decodes quoted and flow keys with the vendored, bounded
+      # scanner. Consume the entire mapping so a later duplicate or syntax
+      # error cannot be hidden by an earlier version.
+      parser = ::Crystal::Mica::YAML::PullParser.new(manifest_content,
+        limits: ::Crystal::Mica::YAML::ParseLimits::CONFIG_FILE, timeout: nil)
+      return nil unless parser.read_next.document_start?
+      return nil unless parser.read_next.mapping_start?
+      keys = Set(String).new
+      version = nil
+      parser.read_next
+      until parser.kind.mapping_end?
+        raise Crystal::Error.new("invalid shard.yml: expected a scalar key") unless parser.kind.scalar?
+        key = parser.value
+        raise Crystal::Error.new("duplicate shard.yml key: #{key}") unless keys.add?(key)
         parser.read_next
-        until parser.kind.mapping_end?
-          raise Crystal::Error.new("invalid shard.yml: expected a scalar key") unless parser.kind.scalar?
-          key = parser.value
-          raise Crystal::Error.new("duplicate shard.yml key: #{key}") unless keys.add?(key)
-          parser.read_next
-          if key == "version"
-            raise Crystal::Error.new("invalid shard.yml: expected a scalar version") unless parser.kind.scalar?
-            # Explicit string tags and quoted text preserve values like "null".
-            tag = parser.tag
-            plain_null = !tag && parser.scalar_style.plain? && parser.value.in?("~", "null", "Null", "NULL")
-            version = parser.value unless tag == "tag:yaml.org,2002:null" || plain_null
-          end
-          parser.skip
+        if key == "version"
+          raise Crystal::Error.new("invalid shard.yml: expected a scalar version") unless parser.kind.scalar?
+          # Explicit string tags and quoted text preserve values like "null".
+          tag = parser.tag
+          plain_null = !tag && parser.scalar_style.plain? && parser.value.in?("~", "null", "Null", "NULL")
+          version = parser.value unless tag == "tag:yaml.org,2002:null" || plain_null
         end
-        unless parser.read_next.document_end? && parser.read_next.stream_end?
-          raise Crystal::Error.new("invalid shard.yml: expected one mapping")
-        end
-        version unless version.try(&.empty?)
+        parser.skip
       end
-    {% end %}
+      unless parser.read_next.document_end? && parser.read_next.stream_end?
+        raise Crystal::Error.new("invalid shard.yml: expected one mapping")
+      end
+      version unless version.try(&.empty?)
+    end
 
     {% if flag?(:wasm32) %}
       # WASI has no subprocesses: macro `system`/backticks cannot work.
@@ -385,6 +388,7 @@ module Crystal
     {% else %}
       private def run_macro_system_command(node, cmd)
         begin
+          @program.begin_frontend_observation
           result = `#{cmd}`
         rescue exc : File::Error | IO::Error
           # Taking the os_error message to avoid duplicating the "error executing process: "
@@ -420,6 +424,7 @@ module Crystal
         arg.accept self
         filename = @last.to_macro_id
 
+        @program.begin_frontend_observation
         exists = File.exists?(filename)
         @program.infer_reuse_record.try &.add_file_check(filename, exists)
         @last = BoolLiteral.new(exists)
@@ -432,6 +437,7 @@ module Crystal
         filename = @last.to_macro_id
 
         begin
+          @program.begin_frontend_observation
           content = File.read(filename)
           @program.infer_reuse_record.try &.add_file_read(filename, content)
           @last = StringLiteral.new(content)
@@ -463,6 +469,7 @@ module Crystal
         run_args << @last.to_macro_id
       end
 
+      @program.begin_frontend_observation
       result = begin
         @program.macro_run(filename, run_args)
       rescue ex : CodeError

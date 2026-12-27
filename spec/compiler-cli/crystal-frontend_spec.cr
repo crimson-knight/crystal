@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../../src/compiler/crystal/frontend/frontend_check_response"
 require "../../src/compiler/crystal/frontend/target_profile"
 
 private def host_compiler_info : {String, String}
@@ -10,8 +11,8 @@ end
 
 # All examples execute the checkout's frontend in a fresh process. Share
 # the executable only within this spec run's private temporary directory.
-private def native_frontend : String
-  output_path = File.join(SPEC_TEMPFILE_PATH, "frontend-macros")
+private def build_frontend(source : String, output_name : String) : String
+  output_path = File.join(SPEC_TEMPFILE_PATH, output_name)
   return output_path if File.file?(output_path)
   Dir.mkdir_p(SPEC_TEMPFILE_PATH)
   stdlib_src = File.expand_path("src")
@@ -23,12 +24,57 @@ private def native_frontend : String
     "CRYSTAL_CONFIG_PATH"         => stdlib_src,
   }
   result = capture_result_within([
-    crystal, "build", "src/compiler/frontend_main.cr",
+    crystal, "build", source,
     "-o", output_path,
     "-Dwithout_llvm", "--no-debug", "--threads", "2", "--error-on-warnings",
   ], env: env, limit: 300.seconds)
   result.should be_success
   output_path
+end
+
+private def native_frontend : String
+  build_frontend("src/compiler/frontend_main.cr", "frontend-macros")
+end
+
+describe "LLVM-free frontend sessions" do
+  it "reuses an observed ECR template only while both stdlib markers and the template match" do
+    binary = build_frontend(fixture_path("frontend_session.cr"), "frontend-session")
+    with_tempfile("session-stdlib") do |directory|
+      Dir.mkdir_p(File.join(directory, "ecr"))
+      root = File.realpath(directory)
+      template = File.join(root, "view.ecr")
+      helper = File.join(root, "ecr", "process.cr")
+      File.write(File.join(root, "empty.cr"), "")
+      File.write(File.join(root, "prelude.cr"), "")
+      File.write(helper, "")
+      File.write(template, "<% 1 %>")
+      File.write(File.join(root, "main.cr"), %({{ run(#{helper.inspect}, #{template.inspect}, "buffer") }}\n))
+
+      result = capture_result_within([binary], chdir: root, env: {"CRYSTAL_PATH" => root})
+      result.should be_success
+      replies = result.output.lines.map { |line| Crystal::FrontendCheckResponse.from_json(line) }
+      replies.size.should eq(11_u8)
+      helper_missing = "macro program #{helper} is no longer a stdlib helper"
+      {"macro-read file #{template} changed", helper_missing, helper_missing}.each_with_index do |reason, index|
+        refusal = replies[3_u8 * index.to_u8 + 2_u8]
+        refusal.status.should eq("refused")
+        refusal.exit_code.should eq(2_u8)
+        refusal.mode.should eq("refused")
+        refusal.refusal_reason.should eq(reason)
+        refusal.list_of_diagnostics.should be_empty
+      end
+      4_u8.times do |index|
+        cold = replies[3_u8 * index]
+        cold.mode.should eq("cold_full")
+        cold.exit_code.should eq(0_u8)
+        cold.list_of_diagnostics.should be_empty
+        retry_reply = replies[3_u8 * index + 1_u8]
+        retry_reply.mode.should eq("unchanged")
+        retry_reply.exit_code.should eq(0_u8)
+        retry_reply.list_of_diagnostics.should eq(cold.list_of_diagnostics)
+      end
+    end
+  end
 end
 
 describe "Crystal::MacroInterpreter" do

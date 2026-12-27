@@ -44,6 +44,7 @@ module Crystal
         new_exp = exp.transform(self)
         if new_exp
           if new_exp.is_a?(Expressions)
+            merge_statement_groups(node, exp, new_exp)
             exps.concat new_exp.expressions
           else
             exps << new_exp
@@ -58,6 +59,29 @@ module Crystal
         node.expressions = exps
         node
       end
+    end
+
+    # A source file is a plain list. Preserve just its inner groups. A written
+    # group or one statement lowered to several also has a boundary of its own.
+    private def merge_statement_groups(list : Expressions, original : ASTNode, merged : Expressions) : Nil
+      outer = Expressions::StatementGroup.new unless original.is_a?(Expressions) && original.keyword.none?
+      copies = nil
+      merged.expressions.each do |statement|
+        group = merged.statement_group(statement)
+        if group && outer
+          copies ||= {} of Expressions::StatementGroup => Expressions::StatementGroup
+          group = nest_group(group, outer, copies)
+        end
+        if mark = group || outer
+          list.mark_statement(statement, mark)
+        end
+      end
+    end
+
+    # Clones share immutable marks. Nesting one copy leaves the other alone.
+    private def nest_group(group : Expressions::StatementGroup, outer : Expressions::StatementGroup,
+                           copies : Hash(Expressions::StatementGroup, Expressions::StatementGroup)) : Expressions::StatementGroup
+      copies[group] ||= Expressions::StatementGroup.new(group.parent.try { |parent| nest_group(parent, outer, copies) } || outer)
     end
 
     def transform(node : Call)
