@@ -1,0 +1,172 @@
+require "./spec_helper"
+
+# Exercise the lowering used by the driver with small typed expressions.
+# The caller supplies the original frame and the later syntax, including
+# assignments that are guarded or occur inside a later call.
+class Crystal::WasmGC::Lowering
+  # Returns the production decision for one pending transfer.
+  def read_for_spec(frame : Frame, value : ASTNode, later : Array(ASTNode), target : Type,
+                    *, observes : Bool = true, updates : Bool = false, restricted : Bool = false) : ReadChoice
+    @frame = frame
+    read_choice(value, following(later, 0_u32), [Consumer.new(target, observes, updates)], restricted: restricted)
+  end
+end
+
+# An order is a list of up to four distinct assignments. The three high
+# bits change the destination, the right hand side or the surrounding
+# control flow. Iterating over copies keeps each enclosing order live.
+private def each_write_edit(order : Array(UInt8), & : Array(UInt8) -> Nil) : Nil
+  yield order
+  available = [0_u8, 1_u8, 2_u8, 3_u8] - order.map { |write| write & 3_u8 }
+  available.each do |write|
+    (0_u8..order.size.to_u8).each { |position| yield order.dup.insert(position, write) }
+  end
+  order.size.to_u8.times do |position|
+    shorter = order.dup
+    removed = shorter.delete_at(position)
+    yield shorter
+    available.each { |write| yield shorter.dup.insert(position, write) }
+    {4_u8, 8_u8, 16_u8}.each do |change|
+      changed = order.dup
+      changed[position] ^= change
+      yield changed
+    end
+    order.size.to_u8.times do |destination|
+      yield shorter.dup.insert(destination, removed) if position != destination
+    end
+  end
+  order.each_permutation { |permutation| yield permutation unless permutation == order }
+end
+
+private def later_assignment(name : String, type : Crystal::Type) : Crystal::Assign
+  value = Crystal::Var.new("replacement")
+  value.type = type
+  Crystal::Assign.new(Crystal::Var.new(name), value)
+end
+
+private def pending_frame(program : Crystal::Program, storage : Crystal::Type) : Crystal::WasmGC::Frame
+  frame = Crystal::WasmGC::Frame.new(program, 0_u32)
+  slot = frame.reserve
+  frame.bindings["pending"] = slot
+  frame.types[slot] = storage
+  frame
+end
+
+describe Crystal::WasmGC::Lowering do
+  describe "#read_choice" do
+    it "keeps a snapshot for an undisturbed place or an unused payload" do
+      program = Crystal::Program.new
+      compiler = Crystal::WasmGC::Lowering.new(program)
+      storage = program.union_of(program.int32, program.nil)
+      frame = pending_frame(program, storage)
+      value = Crystal::Var.new("pending")
+      value.type = storage
+      compiler.read_for_spec(frame, value, [] of Crystal::ASTNode, program.int32).snapshot?.should be_true
+      later = [later_assignment("pending", program.nil)] of Crystal::ASTNode
+      compiler.read_for_spec(frame, value, later, program.int32, observes: false).snapshot?.should be_true
+      compiler.read_for_spec(frame, value, later, program.int32).unproven?.should be_true
+    end
+
+    context "at the boundary" do
+      it "compares each edited write sequence with its original syntax and with a fresh lowering" do
+        program = semantic(<<-'CRYSTAL').program
+          struct Original
+            def initialize(@units : Int32)
+            end
+          end
+          struct Peer
+            def initialize(@tens : Int32)
+            end
+          end
+          struct Wider
+            def initialize(@units : Int64)
+            end
+          end
+          Original.new(1)
+          Peer.new(2)
+          Wider.new(3_i64)
+          CRYSTAL
+        original = program.types["Original"]
+        peer = program.types["Peer"]
+        wider = program.types["Wider"]
+        storage = program.union_of([original, peer, wider, program.nil] of Crystal::Type) || raise "Missing input types"
+        frame = pending_frame(program, storage)
+        pending = Crystal::Var.new("pending")
+        pending.type = storage
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        writes = [] of Crystal::ASTNode
+        # Originals and peers both carry exactly one Int32. The two
+        # other inputs have either a wider field or no field at all.
+        members = [original, peer, wider, program.nil] of Crystal::Type
+        32_u8.times do |code|
+          name = (code & 4_u8) == 0 ? "pending" : "unrelated"
+          source = code & 3_u8
+          source ^= 2_u8 if (code & 8_u8) != 0
+          assignment = later_assignment(name, members[source])
+          writes << ((code & 16_u8) == 0 ? assignment : Crystal::If.new(Crystal::Var.new("flag"), assignment))
+        end
+
+        starts = 0_u8
+        changes = 0_u16
+        paths = 0_u32
+        (0_u8..4_u8).each do |length|
+          [0_u8, 1_u8, 2_u8, 3_u8].each_permutation(length.to_i32) do |initial|
+            starts += 1_u8
+            first = initial.map { |code| writes[code] }
+            before = compiler.read_for_spec(frame, pending, first, original, updates: true)
+            each_write_edit(initial) do |middle|
+              changes += 1_u16
+              next_writes = middle.map { |code| writes[code] }
+              during = compiler.read_for_spec(frame, pending, next_writes, original, updates: true)
+              each_write_edit(middle) do |final|
+                paths += 1_u32
+                expressions = final.map { |code| writes[code] }
+                actual = compiler.read_for_spec(frame, pending, expressions, original, updates: true)
+                fresh = Crystal::WasmGC::Lowering.new(program)
+                actual.should eq(fresh.read_for_spec(pending_frame(program, storage), pending, expressions, original, updates: true)),
+                  "A previous layout registration cannot change the next pending transfer"
+                last = nil
+                final.each { |code| last = code if (code & 4_u8) == 0 }
+                # The raw single-Int32 writes are 0, 1, 10 and 11. A
+                # guarded write may leave any member, including Nil.
+                case last
+                when nil
+                  actual.snapshot?.should be_true, "An unrelated assignment leaves the evaluated value intact"
+                when 0_u8, 1_u8, 10_u8, 11_u8
+                  actual.home?.should be_true, "The last certain single-Int32 assignment supplies the writable payload"
+                else
+                  actual.unproven?.should be_true, "A wider, absent or uncertain payload cannot back a writable Int32 receiver"
+                end
+              end
+              compiler.read_for_spec(frame, pending, next_writes, original, updates: true).should eq(during),
+                "Revisiting the middle sequence restores its own last write"
+            end
+            compiler.read_for_spec(frame, pending, first, original, updates: true).should eq(before),
+              "Revisiting the outer sequence preserves its original decision"
+          end
+        end
+        starts.should eq(65)
+        changes.should eq(2_317)
+        paths.should eq(94_577)
+      end
+    end
+
+    context "just past the boundary" do
+      it "treats an intervening call as a possible writer only after capture" do
+        program = Crystal::Program.new
+        storage = program.union_of(program.int32, program.nil)
+        frame = pending_frame(program, storage)
+        value = Crystal::Var.new("pending")
+        value.type = storage
+        later = [Crystal::Call.new(nil, "replace")] of Crystal::ASTNode
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        compiler.read_for_spec(frame, value, later, program.int32).snapshot?.should be_true
+        frame.captured_slots[frame.slot("pending")] = 0_u32
+        compiler.read_for_spec(frame, value, later, program.int32).unproven?.should be_true,
+          "A call can clear a captured value even without a visible assignment"
+        compiler.read_for_spec(frame, value, later, program.int32, observes: false).snapshot?.should be_true
+        compiler.read_for_spec(frame, value, later, program.int32, restricted: true).unproven?.should be_true
+      end
+    end
+  end
+end
