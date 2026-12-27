@@ -1,5 +1,7 @@
 # crystal: strict
 
+require "./session_rules"
+
 module Crystal
   class FrontendIncrementalSession
     # Only this producer can publish reusable evidence. Attempts are counted
@@ -13,7 +15,7 @@ module Crystal
       def add_require(filename : String, relative_to : String?, list_of_found_files : Array(String)?) : Nil
         super
         last = list_of_requires.last?
-        complete(!last.nil? && last.filename == filename && last.relative_to == relative_to && last.list_of_found_files == list_of_found_files)
+        complete(!last.nil? && last.filename == filename && last.relative_to == relative_to && SessionRules.same_lookup?(last.list_of_found_files, list_of_found_files))
       end
 
       # Checks that repeated invocations agree on successful output.
@@ -21,30 +23,26 @@ module Crystal
       def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
         key = Program::MacroProgramRun.new(filename, list_of_arguments)
         run = ProgramRun.new(filename, list_of_arguments, output)
-        if previous = @run_by_input[key]?
-          if previous.output != output
-            list_of_program_runs << run
-            block("conflicting helper observations")
-          end
-        else
-          list_of_program_runs << run
-          @run_by_input[key] = run
-        end
-        complete(!output.nil? && @run_by_input.has_key?(key))
+        previous = @run_by_input[key]?
+        answer = SessionRules::HelperAnswer.new(!previous.nil?, previous.try(&.output), output)
+        list_of_program_runs << run if answer.append?
+        @run_by_input[key] = run unless previous
+        block("conflicting helper observations") if answer.conflict?
+        complete(answer.complete? && @run_by_input.has_key?(key))
       end
 
       # Records unset variables separately from empty strings.
       @[Override]
       def add_env_read(name : String, value : String?) : Nil
         super
-        complete(env_value_by_name.has_key?(name) && env_value_by_name[name] == value)
+        complete(SessionRules.observed?(env_value_by_name.has_key?(name), env_value_by_name[name]?, value))
       end
 
       # Records exact bytes or an explicit missing file.
       @[Override]
       def add_file_read(filename : String, content : String?) : Nil
         super
-        complete(content_by_read_file.has_key?(filename) && content_by_read_file[filename] == content)
+        complete(SessionRules.observed?(content_by_read_file.has_key?(filename), content_by_read_file[filename]?, content))
       end
 
       # Checks the result of an existence test, including false.
@@ -58,7 +56,7 @@ module Crystal
       @[Override]
       def add_command_output(command : String, output : String?) : Nil
         super
-        complete(output != nil && output_by_command[command]? == output)
+        complete(SessionRules.observed?(output_by_command.has_key?(command), output_by_command[command]?, output, required: true))
       end
 
       private def complete(matches : Bool) : Nil
@@ -68,16 +66,17 @@ module Crystal
 
       # Checks interpreter attempts and independent source and run inventories.
       def complete_for?(program : Program) : Bool
-        return false if blocked_reason || @completed != program.frontend_observations
-        return false unless program.requires.size == text_by_filename.size
-        return false unless program.requires.all? { |file| text_by_filename.has_key?(file) }
-        return false unless content_by_read_file.all? do |path, value|
-                              !text_by_filename.has_key?(path) || text_by_filename[path] == value
-                            end
         runs = program.set_of_macro_program_runs
-        runs.size == list_of_program_runs.size && list_of_program_runs.all? do |run|
-          runs.includes?(Program::MacroProgramRun.new(run.filename, run.list_of_arguments))
-        end
+        SessionRules::Observations.new(
+          blocked: !blocked_reason.nil?,
+          attempts: program.frontend_observations,
+          completed: @completed,
+          same_source_count: program.requires.size == text_by_filename.size,
+          same_sources: program.requires.all? { |file| text_by_filename.has_key?(file) },
+          same_contents: content_by_read_file.all? { |path, value| !text_by_filename.has_key?(path) || text_by_filename[path] == value },
+          same_run_count: runs.size == list_of_program_runs.size,
+          same_runs: list_of_program_runs.all? { |run| runs.includes?(Program::MacroProgramRun.new(run.filename, run.list_of_arguments)) },
+        ).complete?
       end
 
       # Each collection is append-only during cold analysis. Retyping is

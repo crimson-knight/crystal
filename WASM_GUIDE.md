@@ -657,6 +657,12 @@ same files and pass the exception's `retyped` count as `confirming:`.
 A missing count requests a normal cold pass. A count, including zero,
 requests a full confirmation and preserves that count in the response.
 
+For example, an edit can remove both a `require` and the file it used to
+load. The session rereads the current entry. If it needs a new heap, the
+pause carries no count. A successful retry reports `cold_full` with zero
+retyped definitions. A successful confirmation reports
+`incremental_retype` with the count the caller supplied.
+
 The session checks the entry and project options before enforcing the
 heap limit. Invalid requests return diagnostics even with a tiny cap.
 A valid request with a limit below the existing heap ends the process

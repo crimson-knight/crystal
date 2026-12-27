@@ -199,7 +199,7 @@ describe Crystal::FrontendIncrementalSession do
           failed.mode.should eq("cold_full")
           failed.exit_code.should eq(1_u8)
           failed.list_of_diagnostics.last.file.should eq(entry)
-          failed.list_of_diagnostics.last.message.should contain("cannot resolve shards version from shard.yml in #{child}")
+          failed.list_of_diagnostics.last.message.should eq("cannot resolve shards version from shard.yml in #{child}")
           session.@kept_state.should be_nil
           File.delete(child) if replace_with_file
           Dir.mkdir(child)
@@ -337,12 +337,12 @@ describe Crystal::FrontendIncrementalSession do
         invalid = session.check(empty)
         invalid.exit_code.should eq(1_u8)
         invalid.list_of_diagnostics.first.file.should eq(entry)
-        invalid.list_of_diagnostics.first.message.should contain("Invalid target triple: ")
+        invalid.list_of_diagnostics.first.message.should eq("Crystal::Codegen::Target::Error: Invalid target triple: unknown")
         session.@kept_state.should be_nil
         session.check(empty).list_of_diagnostics.should eq(invalid.list_of_diagnostics)
         warning = session.check(Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", list_of_excluded_warning_paths: ["src", ""]))
         warning.exit_code.should eq(1_u8)
-        warning.list_of_diagnostics.first.message.should contain("warning exclusion path must not be empty")
+        warning.list_of_diagnostics.first.message.should eq("Crystal::Error: warning exclusion path must not be empty")
         session.@kept_state.should be_nil
         session.check(implicit).mode.should eq("cold_full")
         session.check(implicit).mode.should eq("unchanged")
@@ -374,10 +374,10 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).mode.should eq("unchanged")
           Dir.mkdir_p(preferred)
           File.write(File.join(preferred, "dep.cr"), "def answer : Int32\n  \"wrong\"\nend\n")
-          session.check(request).refusal_reason.should contain("resolves to different files")
+          session.check(request).refusal_reason.should eq(%(require "dep" resolves to different files))
           cold = session.check(request)
           cold.mode.should eq("cold_full")
-          cold.list_of_diagnostics.last.message.should contain("must return Int32")
+          cold.list_of_diagnostics.last.message.should eq("method ::answer must return Int32 but it is returning String")
         ensure
           ENV["CRYSTAL_PATH"] = previous
         end
@@ -409,7 +409,7 @@ describe Crystal::FrontendIncrementalSession do
           File.write(File.join(first_target, "answer.cr"), "def answer : Int32\n  false\nend\n")
           cold = Crystal::FrontendIncrementalSession.new.check(request)
           cold.status.should eq("error")
-          cold.list_of_diagnostics.last.message.should contain("must return Int32")
+          cold.list_of_diagnostics.last.message.should eq("method ::answer must return Int32 but it is returning Bool")
           session.check(request).refusal_reason.should eq("CRYSTAL_PATH changed")
           session.check(request).list_of_diagnostics.should eq(cold.list_of_diagnostics)
         ensure
@@ -445,7 +445,7 @@ describe Crystal::FrontendIncrementalSession do
             session.check(request).refusal_reason.should eq("CRYSTAL_PATH changed")
             cold = session.check(request)
             cold.mode.should eq("cold_full")
-            cold.list_of_diagnostics.last.message.should contain("must return Int32")
+            cold.list_of_diagnostics.last.message.should eq("method ::answer must return Int32 but it is returning Bool")
           end
           Dir.cd(first) { session.check(request).ok?.should be_true }
         ensure
@@ -467,7 +467,7 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).mode.should eq("unchanged")
           ENV[key] = "changed"
           session.check(request).refusal_reason.should eq("environment variable #{key} changed")
-          session.check(request).list_of_diagnostics.first.message.should contain("unexpected input")
+          session.check(request).list_of_diagnostics.first.message.should eq("unexpected input")
           ENV.delete(key)
           session.check(request).mode.should eq("cold_full")
           session.check(request).mode.should eq("unchanged")
@@ -493,7 +493,7 @@ describe Crystal::FrontendIncrementalSession do
         File.utime(past, past, path)
         result = session.check(request)
         cold = session.check(Crystal::FrontendCheckRequest.new(entry_filename: path, prelude: "empty", forces_full_recheck: true))
-        cold.list_of_diagnostics.last.message.should contain("must return Int32")
+        cold.list_of_diagnostics.last.message.should eq("method ::answer must return Int32 but it is returning String")
         result.status.should eq(cold.status)
         result.list_of_diagnostics.last.should eq(cold.list_of_diagnostics.last)
       end
@@ -514,8 +514,8 @@ describe Crystal::FrontendIncrementalSession do
         session.check(request).mode.should eq("unchanged")
         File.write(template, "two")
         File.utime(past, past, template)
-        session.check(request).refusal_reason.should contain("macro-read file")
-        session.check(request).list_of_diagnostics.last.message.should contain("changed")
+        session.check(request).refusal_reason.should eq("macro-read file #{template} changed")
+        session.check(request).list_of_diagnostics.last.message.should eq("changed")
       end
     end
 
@@ -536,7 +536,10 @@ describe Crystal::FrontendIncrementalSession do
         File.write(profile, text.sub("}", "!"))
         File.utime(past, past, profile)
         session.check(request).refusal_reason.should eq("target profile content changed")
-        session.check(request).status.should eq("error")
+        invalid = session.check(request)
+        invalid.status.should eq("error")
+        invalid.list_of_diagnostics.should eq([Crystal::FrontendDiagnostic.new(
+          file: path, message: "JSON::ParseException: Unexpected char '!' at line 1, column 33")])
       end
     end
 
@@ -556,14 +559,20 @@ describe Crystal::FrontendIncrementalSession do
         refreshed.mode.should eq("cold_full")
         session.check(request).mode.should eq("unchanged")
         invalid = Crystal::FrontendCheckRequest.from_json(%({"entry_filename":#{path.to_json},"prelude":"empty","force_full":true,"memory_limit_bytes":-1}))
-        session.check(invalid).status.should eq("error")
+        rejected = session.check(invalid)
+        rejected.status.should eq("error")
+        rejected.list_of_diagnostics.should eq([Crystal::FrontendDiagnostic.new(
+          file: path, message: "memory_limit_bytes must be between 0 and 4294967295, got -1")])
+        session.@kept_state.should be_nil
         session.check(request).mode.should eq("cold_full")
         session.check(request).mode.should eq("unchanged")
         File.write(path, ")\n")
         failed = session.check(forced)
         failed.status.should eq("error")
         failed.mode.should eq("cold_full")
-        failed.list_of_diagnostics.last.line.should eq(1)
+        failed.list_of_diagnostics.should eq([Crystal::FrontendDiagnostic.new(
+          file: path, line: 1_u32, column: 1_u32, message: %q[unexpected token: ")"])])
+        session.@kept_state.should be_nil
         File.write(path, "1\n")
         session.check(request).mode.should eq("cold_full")
         session.check(request).mode.should eq("unchanged")
@@ -677,7 +686,7 @@ describe Crystal::FrontendIncrementalSession do
         first_diag = darwin_cold.list_of_diagnostics.first?
         first_diag.should_not be_nil
         if diag = first_diag
-          diag.message.should contain("expected linux target flag")
+          diag.message.should eq("expected linux target flag")
         end
 
         # Also test explicit wasm32 target cleared to "" without a profile (falls back to host target).
@@ -766,6 +775,9 @@ describe Crystal::FrontendIncrementalSession do
         broken_profile_full = session.check(request)
         broken_profile_full.ok?.should be_false
         broken_profile_full.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_ERROR)
+        broken_profile_full.list_of_diagnostics.should eq([Crystal::FrontendDiagnostic.new(
+          file: entry_path, message: "JSON::ParseException: Unexpected token: <EOF> at line 1, column 2")])
+        session.@kept_state.should be_nil
 
         # Restore a valid profile, re-warm, and verify adding a new wildcard-matched file refuses reuse.
         File.write(profile_path, %({"target":"aarch64-apple-darwin","list_of_flags":["darwin"]}))
@@ -774,7 +786,7 @@ describe Crystal::FrontendIncrementalSession do
         File.write(File.join(models_dir, "post.cr"), "class Post\nend\n")
         glob_changed = session.check(request)
         glob_changed.refused?.should be_true
-        glob_changed.refusal_reason.should contain("resolves to different files")
+        glob_changed.refusal_reason.should eq(%(require "./models/*" resolves to different files))
       end
     end
 
@@ -836,11 +848,10 @@ describe Crystal::FrontendIncrementalSession do
           # Fresh check under the new CRYSTAL_PATH resolves `lib_b/shared_dep.cr` (`String`) and fails `Int32`.
           rechecked = session.check(request)
           rechecked.ok?.should be_false
-          leaf_diag = rechecked.list_of_diagnostics.last?
-          leaf_diag.should_not be_nil
-          if diag = leaf_diag
-            diag.message.should contain("must return Int32")
-          end
+          diagnostic = rechecked.list_of_diagnostics.last
+          diagnostic.file.should eq(entry_path)
+          diagnostic.line.should eq(4_u32)
+          diagnostic.message.should eq("method Consumer#run must return Int32 but it is returning String")
         ensure
           if previous_crystal_path
             ENV["CRYSTAL_PATH"] = previous_crystal_path
@@ -890,14 +901,13 @@ describe Crystal::FrontendIncrementalSession do
         File.write(nearer_manifest, "name: example\nversion: 2.3.4\n")
         created_refusal = session.check(request)
         created_refusal.refused?.should be_true
+        created_refusal.refusal_reason.should eq("macro-read file #{nearer_manifest} changed")
+        session.@kept_state.should be_nil
 
         after_create = session.check(request)
         after_create.ok?.should be_false
-        create_diag = after_create.list_of_diagnostics.first?
-        create_diag.should_not be_nil
-        if diag = create_diag
-          diag.message.should contain("resolved_version=2.3.4")
-        end
+        after_create.list_of_diagnostics.first.should eq(Crystal::FrontendDiagnostic.new(
+          file: entry_path, line: 2_u32, column: 4_u32, size: 5_u32, message: "resolved_version=2.3.4"))
 
         # Align assertion with 2.3.4 and re-warm.
         File.write(entry_path, <<-CRYSTAL)
@@ -910,14 +920,13 @@ describe Crystal::FrontendIncrementalSession do
         File.write(nearer_manifest, "name: example\nversion: 2.3.5\n")
         modified_refusal = session.check(request)
         modified_refusal.refused?.should be_true
+        modified_refusal.refusal_reason.should eq("macro-read file #{nearer_manifest} changed")
+        session.@kept_state.should be_nil
 
         after_modify = session.check(request)
         after_modify.ok?.should be_false
-        modify_diag = after_modify.list_of_diagnostics.first?
-        modify_diag.should_not be_nil
-        if diag = modify_diag
-          diag.message.should contain("resolved_version=2.3.5")
-        end
+        after_modify.list_of_diagnostics.first.should eq(Crystal::FrontendDiagnostic.new(
+          file: entry_path, line: 2_u32, column: 4_u32, size: 5_u32, message: "resolved_version=2.3.5"))
 
         # Align assertion with 2.3.5 and re-warm.
         File.write(entry_path, <<-CRYSTAL)
@@ -930,14 +939,13 @@ describe Crystal::FrontendIncrementalSession do
         File.delete(nearer_manifest)
         deleted_refusal = session.check(request)
         deleted_refusal.refused?.should be_true
+        deleted_refusal.refusal_reason.should eq("macro-read file #{nearer_manifest} changed")
+        session.@kept_state.should be_nil
 
         after_delete = session.check(request)
         after_delete.ok?.should be_false
-        delete_diag = after_delete.list_of_diagnostics.first?
-        delete_diag.should_not be_nil
-        if diag = delete_diag
-          diag.message.should contain("resolved_version=0.1.0")
-        end
+        after_delete.list_of_diagnostics.first.should eq(Crystal::FrontendDiagnostic.new(
+          file: entry_path, line: 2_u32, column: 4_u32, size: 5_u32, message: "resolved_version=0.1.0"))
       end
     end
 
@@ -1052,7 +1060,7 @@ describe Crystal::FrontendIncrementalSession do
         over_diag.should_not be_nil
         if diag = over_diag
           diag.file.should eq(File.expand_path(deep_path))
-          diag.message.should contain("syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})")
+          diag.message.should eq("syntax nesting too deep (exceeds #{Crystal::FrontendAstDepth::MAX_AST_DEPTH})")
         end
       end
     end
@@ -1073,7 +1081,7 @@ describe Crystal::FrontendIncrementalSession do
           cold.status.should eq("error")
           cold.list_of_diagnostics.last.message.should contain("can't find file './wild_models/#{wildcard}'")
           warm.refused?.should be_true
-          warm.refusal_reason.should contain("wild_models/#{wildcard}")
+          warm.refusal_reason.should eq(%(require "./wild_models/#{wildcard}" resolves to different files))
           Dir.mkdir_p(models)
           session.check(request).ok?.should be_true
           session.check(force).ok?.should be_true
@@ -1082,23 +1090,93 @@ describe Crystal::FrontendIncrementalSession do
       end
     end
 
-    it "checks a deleted import against the current entry in either discovery order" do
+    it "rechecks a deleted import without inventing a retype or confirmation count" do
       with_tempfile("graph.cr", "gone.cr") do |entry, gone|
         request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
-        { %(require "./gone"\n), %({{ read_file(#{gone.inspect}).size }}\n) }.each do |read|
+        {false, true}.each do |pause|
           session = Crystal::FrontendIncrementalSession.new
           File.write(gone, "1\n")
-          File.write(entry, read)
-          session.check(request).ok?.should be_true
+          File.write(entry, %(require "./gone"\n))
+          session.check(request).mode.should eq("cold_full")
+          saved = session.@kept_state || fail "missing original import"
+          saved.program.requires.includes?(gone).should be_true
+          session.check(request, pause_before_full: pause).mode.should eq("unchanged")
+          session.@warm_requests.should eq(1_u8)
+
           File.delete(gone)
           File.write(entry, "2\n")
-          result = session.check(request)
-          if result.refused?
+          if pause
+            handoff = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "frontend requires a fresh heap") do
+              session.check(request, pause_before_full: true)
+            end
+            handoff.retyped.should(be_nil, "a deleted import must start a cold pass without a confirmation count")
+            saved.program.infer_reuse_record.should be_nil
             session.@kept_state.should be_nil
-            result = session.check(request)
+            session.@warm_requests.should eq(0_u8)
+            session.retained_location_count.should eq(0_u32)
           end
-          result.ok?.should be_true
-          result.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+          recovered = session.check(request)
+          recovered.mode.should(eq("cold_full"), "a deleted import requires a cold check of the current entry")
+          recovered.retyped_defs_count.should eq(0_u32)
+          recovered.exit_code.should eq(0_u8)
+          recovered.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
+          saved.program.infer_reuse_record.should be_nil
+          current = session.@kept_state || fail "missing current program"
+          current.program.should_not be(saved.program)
+          current.program.requires.includes?(gone).should be_false
+          session.@warm_requests.should eq(0_u8)
+          session.check(request, pause_before_full: true).mode.should eq("unchanged")
+          session.@warm_requests.should eq(1_u8)
+          session.reset
+        end
+      end
+    end
+
+    it "refuses a deleted macro input before switching to the new entry" do
+      with_tempfile("graph.cr", "gone.cr") do |entry, gone|
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
+        session = Crystal::FrontendIncrementalSession.new
+        File.write(gone, "1\n")
+        File.write(entry, %({{ read_file(#{gone.inspect}).size }}\n))
+        session.check(request).mode.should eq("cold_full")
+        File.delete(gone)
+        File.write(entry, "2\n")
+        refused = session.check(request, pause_before_full: true)
+        refused.exit_code.should eq(2_u8)
+        refused.refusal_reason.should eq("macro-read file #{gone} changed")
+        session.@kept_state.should be_nil
+        session.check(request).mode.should eq("cold_full")
+        session.check(request).mode.should eq("unchanged")
+      end
+    end
+
+    it "pauses a failed profile read or invalid entry before allocating a new program" do
+      with_tempfile("retry.cr", "profile.json") do |entry, profile|
+        target = %({"target":"wasm32-unknown-wasi"})
+        File.write(entry, "true\n")
+        File.write(profile, target)
+        request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", target_profile_path: profile)
+        session = Crystal::FrontendIncrementalSession.new
+        session.check(request).mode.should eq("cold_full")
+        {profile, entry}.each do |path|
+          saved = session.@kept_state || fail "missing original program"
+          session.check(request, pause_before_full: true).mode.should eq("unchanged")
+          if path == profile
+            File.delete(profile)
+          else
+            File.write(entry, Bytes[0xff_u8])
+          end
+          paused = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "frontend requires a fresh heap") do
+            session.check(request, pause_before_full: true)
+          end
+          paused.retyped.should(be_nil, "a failed input read must pause without a completed retype")
+          session.@kept_state.should be_nil
+          session.@warm_requests.should eq(0_u8)
+          saved.program.infer_reuse_record.should be_nil
+          File.write(profile, target)
+          File.write(entry, "true\n")
+          session.check(request, confirming: paused.retyped).mode.should eq("cold_full")
+          session.check(request).mode.should eq("unchanged")
         end
       end
     end
@@ -1126,8 +1204,14 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).mode.should eq("cold_full")
         end
         File.write(optional, "")
-        session.check(request).refused?.should be_true
-        session.check(request).list_of_diagnostics.last.message.should contain("appeared")
+        refused = session.check(request)
+        refused.refused?.should be_true
+        refused.refusal_reason.should eq("checked file #{optional} existence changed")
+        session.@kept_state.should be_nil
+        retry_result = session.check(request)
+        retry_result.exit_code.should eq(1_u8)
+        retry_result.list_of_diagnostics.last.should eq(Crystal::FrontendDiagnostic.new(
+          file: entry, line: 1_u32, column: 4_u32, size: 5_u32, message: "appeared"))
       end
     end
 
@@ -1326,10 +1410,14 @@ describe Crystal::FrontendIncrementalSession do
         unchanged.ok?.should be_true
         unchanged.mode.should eq("unchanged")
 
+        kept = session.@kept_state || fail "expected a retained ECR invocation"
+        helper = kept.source_record.list_of_program_runs.first.filename
         File.write(template_path, "Welcome back, <%= user_name %>!\n")
         after_template_edit = session.check(request)
         after_template_edit.refused?.should be_true
         after_template_edit.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
+        after_template_edit.refusal_reason.should eq("macro program #{helper} output changed")
+        session.@kept_state.should be_nil
       end
     end
 
@@ -1368,7 +1456,7 @@ describe Crystal::FrontendIncrementalSession do
         after_command_change = session.check(request)
         after_command_change.refused?.should be_true
         after_command_change.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
-        after_command_change.refusal_reason.should contain("macro command")
+        after_command_change.refusal_reason.should eq("macro command `cat #{Process.quote(stamp_path)}` output changed")
       end
     end
 
@@ -1421,7 +1509,7 @@ describe Crystal::FrontendIncrementalSession do
           after_add = session.check(request)
           after_add.refused?.should be_true
           after_add.exit_code.should eq(Crystal::FrontendCheckResponse::EXIT_REFUSED)
-          after_add.refusal_reason.should contain("resolves to different files")
+          after_add.refusal_reason.should eq(%(require "./models/*" resolves to different files))
         ensure
           if previous_crystal_path
             ENV["CRYSTAL_PATH"] = previous_crystal_path
@@ -1624,9 +1712,15 @@ describe Crystal::FrontendIncrementalSession do
       it "cannot revive an invalid program" do
         with_retained_session do |session, request, path|
           File.write(path, ")\n")
-          session.check(request).ok?.should be_false
+          expected = Crystal::FrontendDiagnostic.new(file: path, line: 1_u32, column: 1_u32, message: %q[unexpected token: ")"])
+          failed = session.check(request)
+          failed.ok?.should be_false
+          failed.list_of_diagnostics.should eq([expected])
+          session.@kept_state.should be_nil
           session.reset
-          session.check(request).list_of_diagnostics.last.message.should contain("unexpected token")
+          retry_result = session.check(request)
+          retry_result.exit_code.should eq(1_u8)
+          retry_result.list_of_diagnostics.should eq([expected])
           session.@kept_state.should be_nil
         end
       end
@@ -1722,7 +1816,7 @@ describe Crystal::FrontendIncrementalSession do
           ENV["CRYSTAL_PATH"] = "#{root}#{Process::PATH_DELIMITER}#{target_dir}"
           Crystal::CrystalPath.new(codegen_target: kept.program.codegen_target).entries.should eq(kept.program.crystal_path.entries)
           reply = assert_changed_compiler_settings(session, request)
-          reply.list_of_diagnostics.last.message.should contain("changed source constant")
+          reply.list_of_diagnostics.last.message.should eq("changed source constant")
         end
       end
     end
@@ -1737,7 +1831,7 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).mode.should eq("unchanged")
           ENV["CRYSTAL_LIBRARY_PATH"] = "/two"
           reply = assert_changed_compiler_settings(session, request)
-          reply.list_of_diagnostics.last.message.should contain("changed library constant")
+          reply.list_of_diagnostics.last.message.should eq("changed library constant")
         end
       end
     end
@@ -1764,7 +1858,7 @@ describe Crystal::FrontendIncrementalSession do
           session.check(request).mode.should eq("unchanged")
           ENV.delete("USE_PCRE1")
           reply = assert_changed_compiler_settings(session, request)
-          reply.list_of_diagnostics.last.message.should contain("invalid regex for the Mica regex engine")
+          reply.list_of_diagnostics.last.message.should eq("invalid regex for the Mica regex engine: a callout (at 0) is not supported. Build with -Duse_pcre2 to run this pattern on PCRE2. See doc/regex_mica.md for rewrites.")
         end
       end
     end

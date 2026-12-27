@@ -5,6 +5,7 @@ require "crystal/digest/sha256"
 require "./frontend_location_table"
 require "./frontend_check_request"
 require "./frontend_check_response"
+require "./session_rules"
 require "./checked_source_record"
 require "./target_profile"
 require "./memory_limit"
@@ -25,17 +26,10 @@ module Crystal
     # :nodoc:
     record FileStamp, digest : Bytes, generation : Time?
 
-    # The compiler exposes these paths as constants. The source path can
-    # change even when adding target-specific entries gives the same list.
-    private record CompilerSettings,
-      source_path : String,
-      library_path : String,
-      configured_path : String,
-      cache_directory : String,
-      uses_mica_regex_engine : Bool
-
-    private def compiler_settings(program : Program) : CompilerSettings
-      CompilerSettings.new(CrystalPath.default_path, CrystalLibraryPath.default_path,
+    # Reads the settings actually exposed by a fresh compiler program.
+    # :nodoc:
+    def self.compiler_settings(program : Program) : SessionRules::CompilerSettings
+      SessionRules::CompilerSettings.new(CrystalPath.default_path, CrystalLibraryPath.default_path,
         Config.path, CacheDir.instance.dir, program.uses_mica_regex_engine?)
     end
 
@@ -49,15 +43,8 @@ module Crystal
       inventory : Array(UInt32),
       stamp_count : UInt32,
       list_of_manifest_directories : Set(String),
-      entry_filename : String,
-      target : String,
+      project : SessionRules::Project,
       profile_target : String?,
-      target_profile_path : String,
-      prelude : String,
-      list_of_defines : Array(String),
-      list_of_excluded_warning_paths : Array(String),
-      settings : CompilerSettings,
-      working_directory : String,
       file_stamp_by_filename : Hash(String, FileStamp)
 
     # Requests a fresh heap before starting the next full pass. The
@@ -65,13 +52,12 @@ module Crystal
     class ColdPassRequired < Exception
       getter retyped : UInt32?
 
+      # Preserves a completed confirmation count, including zero, or nil for a cold pass.
       def initialize(@retyped : UInt32?)
         super("frontend requires a fresh heap")
       end
     end
 
-    @pause_before_full = false
-    private MAX_WARM_REQUESTS = 64_u8
     @warm_requests = 0_u8
     @kept_state : KeptState? = nil
     @host_tracks_generations : Bool = false
@@ -93,16 +79,15 @@ module Crystal
     # A checkpoint host can pause before allocating a replacement graph.
     # After rollback, pass the completed retype count for a confirmation.
     def check(request : FrontendCheckRequest, *, pause_before_full : Bool = false, confirming : UInt32? = nil) : FrontendCheckResponse
-      @pause_before_full = pause_before_full
       fiber = Fiber.current
       previous_table = fiber.frontend_location_table
       previous_virtual_files = VirtualFile.current_program_files
       begin
-        response = check_in_session(request, confirming, Time.instant)
+        plan = SessionRules::Plan.new(request, !@kept_state.nil?, pause_before_full, confirming)
+        response = check_in_session(request, plan, Time.instant)
         reset unless response.ok?
         response
       ensure
-        @pause_before_full = false
         FrontendMemoryLimit.reset
         fiber.frontend_location_table = previous_table
         VirtualFile.current_program_files = previous_virtual_files
@@ -114,17 +99,11 @@ module Crystal
       @kept_state.try(&.locations.entry_count) || 0_u32
     end
 
-    private def check_in_session(request : FrontendCheckRequest, confirming : UInt32?, started : Time::Instant) : FrontendCheckResponse
-      reset if request.forces_full_recheck? || confirming
-      if limit_error = FrontendMemoryLimit.validation_error(request.memory_limit_bytes)
-        return error_response(request.entry_filename, request.target, "cold_full", started, [
-          FrontendDiagnostic.new(file: request.entry_filename, message: limit_error),
-        ])
-      end
-
-      if request.entry_filename.empty?
-        return error_response("", "", "cold_full", started, [
-          FrontendDiagnostic.new(message: "entry_filename is required"),
+    private def check_in_session(request : FrontendCheckRequest, plan : SessionRules::Plan, started : Time::Instant) : FrontendCheckResponse
+      reset unless plan.action.verify?
+      if problem = plan.problem
+        return error_response(request.entry_filename, plan.target, "cold_full", started, [
+          FrontendDiagnostic.new(file: request.entry_filename, message: problem),
         ])
       end
 
@@ -140,13 +119,9 @@ module Crystal
       @kept_state = nil
       if kept
         Fiber.current.frontend_location_table = kept.locations
-        return run_incremental_check(kept, expanded_entry, request, started)
+        return run_incremental_check(kept, expanded_entry, request, plan, started)
       end
-
-      if confirming
-        return run_full_check(expanded_entry, request, started, "incremental_retype", confirming)
-      end
-      run_full_check(expanded_entry, request, started)
+      run_full_check(expanded_entry, request, plan, started)
     rescue ex : ArgumentError | IO::Error
       # Path expansion, host file probes and macro environment keys can
       # fail before the compiler has a source location for the diagnostic.
@@ -177,14 +152,13 @@ module Crystal
     private def run_full_check(
       expanded_entry : String,
       request : FrontendCheckRequest,
+      plan : SessionRules::Plan,
       started : Time::Instant,
-      mode : String = "cold_full",
-      retyped : UInt32 = 0_u32,
+      *,
+      recovering : Bool = false,
     ) : FrontendCheckResponse
       reset
-      if @pause_before_full
-        raise ColdPassRequired.new(mode == "incremental_retype" ? retyped : nil)
-      end
+      raise ColdPassRequired.new(plan.confirming) if plan.full_action.pause?
       locations = FrontendLocationTable.new
       Fiber.current.frontend_location_table = locations
       target_profile_content = nil
@@ -196,7 +170,7 @@ module Crystal
                   FrontendTargetProfile.from_json(raw_profile)
                 end
       profile_target = profile.try(&.target)
-      resolved_target = resolve_effective_target(request.target, profile_target)
+      resolved_target = SessionRules.effective_target(request.target, profile_target) || Config.host_target.to_s
 
       source_code = File.read(expanded_entry)
       progress_tracker = ProgressTracker.new
@@ -244,7 +218,7 @@ module Crystal
           source_record.block("target profile conflicts with another input")
         end
       end
-      if warnings_count == 0 && source_record.complete_for?(program) && reusable_macro_reads?(source_record)
+      if SessionRules.publish?(warnings_count, source_record.complete_for?(program), reusable_macro_reads?(source_record))
         file_stamps = collect_file_stamps(source_record, request.target_profile_path, target_profile_content)
         @verified_tree_generation = tree_generation
         @kept_state = KeptState.new(
@@ -257,40 +231,43 @@ module Crystal
           inventory: source_record.inventory,
           stamp_count: file_stamps.size.to_u32,
           list_of_manifest_directories: program.list_of_manifest_directories.dup,
-          entry_filename: expanded_entry,
-          target: program.codegen_target.to_s,
+          project: SessionRules::Project.new(
+            entry_filename: expanded_entry,
+            prelude: request.prelude,
+            working_directory: Dir.current,
+            list_of_search_paths: program.crystal_path.entries.dup,
+            target_profile_path: request.target_profile_path,
+            list_of_defines: request.list_of_defines.dup,
+            list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
+            target: program.codegen_target.to_s,
+            settings: self.class.compiler_settings(program),
+          ),
           profile_target: profile_target,
-          target_profile_path: request.target_profile_path,
-          prelude: request.prelude,
-          list_of_defines: request.list_of_defines.dup,
-          list_of_excluded_warning_paths: request.list_of_excluded_warning_paths.dup,
-          settings: compiler_settings(program),
-          working_directory: Dir.current,
           file_stamp_by_filename: file_stamps,
         )
       end
 
       FrontendCheckResponse.new(
         status: "ok",
-        mode: mode,
+        mode: plan.mode,
         entry_filename: expanded_entry,
         target: program.codegen_target.to_s,
         warnings_count: warnings_count,
-        retyped_defs_count: retyped,
+        retyped_defs_count: plan.confirming || 0_u32,
         elapsed_milliseconds: elapsed_ms_since(started),
       )
     rescue ex : CodeError
       @kept_state = nil
       diagnostics = program ? direct_read_errors(program, expanded_entry, entry_ast) : [] of FrontendDiagnostic
       diagnostics.concat(diagnostics_from_code_error(ex))
-      error_response(expanded_entry, request.target, mode, started, diagnostics)
+      error_response(expanded_entry, request.target, plan.diagnostic_mode(recovering), started, diagnostics)
     rescue ex : Crystal::Error | JSON::ParseException | IO::Error | InvalidByteSequenceError
       @kept_state = nil
       if program
         diagnostics = direct_read_errors(program, expanded_entry, entry_ast)
-        return error_response(expanded_entry, request.target, mode, started, diagnostics) unless diagnostics.empty?
+        return error_response(expanded_entry, request.target, plan.diagnostic_mode(recovering), started, diagnostics) unless diagnostics.empty?
       end
-      error_response(expanded_entry, request.target, mode, started, [
+      error_response(expanded_entry, request.target, plan.diagnostic_mode(recovering), started, [
         FrontendDiagnostic.new(file: expanded_entry, message: "#{ex.class}: #{ex.message}"),
       ])
     ensure
@@ -299,8 +276,8 @@ module Crystal
       end
     end
 
-    # On failure, collect all directly imported missing or unreadable
-    # siblings from the current entry in source order on both check paths.
+    # Collect unreadable siblings in source order for top-level, non-wildcard
+    # "./" requires. Other failures use the compiler's enclosing diagnostic.
     private def direct_read_errors(program : Program, entry : String, parsed : ASTNode?) : Array(FrontendDiagnostic)
       diagnostics = [] of FrontendDiagnostic
       return diagnostics unless parsed
@@ -329,29 +306,30 @@ module Crystal
       kept : KeptState,
       expanded_entry : String,
       request : FrontendCheckRequest,
+      plan : SessionRules::Plan,
       started : Time::Instant,
     ) : FrontendCheckResponse
       program = kept.program
       VirtualFile.current_program_files = program.virtual_files
 
       record = kept.source_record
-      unless record.complete_for?(program) && kept.inventory == record.inventory &&
-             kept.stamp_count == kept.file_stamp_by_filename.size &&
-             kept.list_of_manifest_directories == program.list_of_manifest_directories
+      unless SessionRules.intact?(record.complete_for?(program), kept.inventory == record.inventory,
+               kept.stamp_count == kept.file_stamp_by_filename.size,
+               kept.list_of_manifest_directories == program.list_of_manifest_directories)
         raise InferReuse::Refusal.new("incomplete frontend evidence")
       end
       @warm_requests += 1_u8
       list_of_read_diagnostics = [] of FrontendDiagnostic
       verify_matching_request(kept, expanded_entry, request, list_of_read_diagnostics)
       unless list_of_read_diagnostics.empty?
-        return run_full_check(expanded_entry, request, started, "incremental_retype")
+        return run_full_check(expanded_entry, request, plan, started, recovering: true)
       end
 
       # A warm request has the same admission order as a cold one. Keep
       # these bytes for the comparison so the entry is read only once.
       changed_entry = read_changed_file(expanded_entry, kept)
       if changed_entry && !changed_entry.valid_encoding?
-        return run_full_check(expanded_entry, request, started, "incremental_retype")
+        return run_full_check(expanded_entry, request, plan, started, recovering: true)
       end
       FrontendMemoryLimit.apply(request.memory_limit_bytes)
       list_of_modified_files = collect_modified_files(kept, changed_entry, list_of_read_diagnostics)
@@ -360,7 +338,7 @@ module Crystal
       unless list_of_read_diagnostics.empty?
         @kept_state = nil
         # A deleted input may have disappeared from the program as well.
-        return run_full_check(expanded_entry, request, started, "incremental_retype")
+        return run_full_check(expanded_entry, request, plan, started, recovering: true)
       end
 
       if refusal_reason = macro_read_refusal
@@ -368,39 +346,36 @@ module Crystal
       end
 
       verify_macro_inputs_unchanged(kept)
-      if list_of_modified_files.empty?
-        if @warm_requests >= MAX_WARM_REQUESTS || kept.locations.entry_count != kept.location_count
-          return run_full_check(expanded_entry, request, started)
-        end
+      if SessionRules.keep?(@warm_requests, list_of_modified_files.empty?, kept.location_count, kept.locations.entry_count)
         @kept_state = kept
         return FrontendCheckResponse.new(
           status: "ok",
           mode: "unchanged",
           entry_filename: expanded_entry,
-          target: kept.target,
+          target: kept.project.target,
           warnings_count: program.warnings.infos.size.to_u32,
           retyped_defs_count: 0_u32,
           elapsed_milliseconds: elapsed_ms_since(started),
         )
       end
 
-      run_full_check(expanded_entry, request, started)
+      run_full_check(expanded_entry, request, plan, started)
     rescue CodeError
       # Only a fresh traversal can decide the diagnostic stack and whether
       # a formerly instantiated method is still reachable.
-      run_full_check(expanded_entry, request, started, "incremental_retype")
+      run_full_check(expanded_entry, request, plan, started, recovering: true)
     rescue ex : InferReuse::Refusal
       @kept_state = nil
       FrontendCheckResponse.new(
         status: "refused",
         mode: "refused",
         entry_filename: expanded_entry,
-        target: kept.target,
+        target: kept.project.target,
         elapsed_milliseconds: elapsed_ms_since(started),
         refusal_reason: ex.message || "incremental re-typing refused",
       )
     rescue Crystal::Error | IO::Error | InvalidByteSequenceError
-      run_full_check(expanded_entry, request, started, "incremental_retype")
+      run_full_check(expanded_entry, request, plan, started, recovering: true)
     ensure
       published = @kept_state
       if published && published.program.same?(kept.program)
@@ -410,50 +385,37 @@ module Crystal
       end
     end
 
-    private def resolve_effective_target(request_target : String, profile_target : String?) : String
-      if !request_target.empty?
-        request_target
-      elsif profile_target
-        profile_target
-      else
-        Config.host_target.to_s
-      end
-    end
-
     private def verify_matching_request(
       kept : KeptState,
       expanded_entry : String,
       request : FrontendCheckRequest,
       list_of_read_diagnostics : Array(FrontendDiagnostic),
     ) : Nil
-      raise InferReuse::Refusal.new("entry file changed") unless expanded_entry == kept.entry_filename
-      raise InferReuse::Refusal.new("prelude changed") unless request.prelude == kept.prelude
-      # CrystalPath appends the first existing lib_c/<arch>-<os> directory.
-      # A new target directory can change that choice with identical ENV.
-      path = CrystalPath.new(codegen_target: kept.program.codegen_target)
-      unless Dir.current == kept.working_directory && path.entries == kept.program.crystal_path.entries
-        raise InferReuse::Refusal.new("CRYSTAL_PATH changed")
+      project = kept.project
+      if reason = project.entry_change(expanded_entry, request.prelude)
+        raise InferReuse::Refusal.new(reason)
       end
-      raise InferReuse::Refusal.new("target profile changed") unless request.target_profile_path == kept.target_profile_path
+      # A new lib_c/<arch>-<os> directory can change the search order
+      # without changing the environment.
+      path = CrystalPath.new(codegen_target: kept.program.codegen_target)
+      if reason = project.path_change(Dir.current, path.entries, request.target_profile_path)
+        raise InferReuse::Refusal.new(reason)
+      end
+      profile_changed = false
       unless request.target_profile_path.empty?
         begin
-          if read_changed_file(request.target_profile_path, kept)
-            raise InferReuse::Refusal.new("target profile content changed")
-          end
+          profile_changed = !read_changed_file(request.target_profile_path, kept).nil?
         rescue ex : IO::Error
           list_of_read_diagnostics << file_read_diagnostic(request.target_profile_path, ex)
         end
       end
-      raise InferReuse::Refusal.new("defines changed") unless request.list_of_defines == kept.list_of_defines
-      unless request.list_of_excluded_warning_paths == kept.list_of_excluded_warning_paths
-        raise InferReuse::Refusal.new("excluded warning paths changed")
+      if reason = project.option_change(profile_changed, request.list_of_defines, request.list_of_excluded_warning_paths)
+        raise InferReuse::Refusal.new(reason)
       end
-      effective_target = FrontendTargetProfile.checked_target(resolve_effective_target(request.target, kept.profile_target)).to_s
-      unless effective_target == kept.target
-        raise InferReuse::Refusal.new("target changed")
-      end
-      unless compiler_settings(kept.program) == kept.settings
-        raise InferReuse::Refusal.new("compiler settings changed")
+      selected = SessionRules.effective_target(request.target, kept.profile_target) || Config.host_target.to_s
+      effective = FrontendTargetProfile.checked_target(selected).to_s
+      if reason = project.compiler_change(effective, self.class.compiler_settings(kept.program))
+        raise InferReuse::Refusal.new(reason)
       end
       if blocked = kept.source_record.blocked_reason
         raise InferReuse::Refusal.new(blocked)
@@ -521,7 +483,7 @@ module Crystal
             nil
           end
           # Empty wildcard matches are valid. A failed lookup is distinct.
-          unless found && found == result.list_of_found_files
+          unless SessionRules.same_lookup?(result.list_of_found_files, found)
             raise InferReuse::Refusal.new("require \"#{result.filename}\" resolves to different files")
           end
         end
@@ -619,7 +581,7 @@ module Crystal
       list_of_modified = [] of {String, String, String}
       record.text_by_filename.each do |filename, old_text|
         new_text = begin
-          filename == kept.entry_filename ? changed_entry : read_changed_file(filename, kept)
+          filename == kept.project.entry_filename ? changed_entry : read_changed_file(filename, kept)
         rescue ex : IO::Error
           list_of_read_diagnostics << file_read_diagnostic(filename, ex)
           next

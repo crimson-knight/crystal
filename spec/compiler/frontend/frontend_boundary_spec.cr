@@ -511,7 +511,7 @@ describe Crystal::Program do
         result = check_expansion(128_u8)
         result.ok?.should be_false
         result.list_of_diagnostics.last.file.should eq(result.entry_filename)
-        result.list_of_diagnostics.last.message.should contain("syntax nesting too deep (exceeds 128)")
+        result.list_of_diagnostics.last.message.should eq("syntax nesting too deep (exceeds 128)")
       end
     end
   end
@@ -545,7 +545,7 @@ describe Crystal::SemanticVisitor do
           File.write(dependency, "true && " * 128 + "true\n")
           too_deep = check_frontend_snippet(entry, source)
           too_deep.ok?.should be_false
-          too_deep.list_of_diagnostics.last.message.should contain("syntax nesting too deep (exceeds 128)")
+          too_deep.list_of_diagnostics.last.message.should eq("syntax nesting too deep (exceeds 128)")
         end
       end
     end
@@ -583,7 +583,7 @@ describe Crystal::MacroInterpreter do
           File.utime(stamp, stamp, path)
           changed = session.check(request)
           changed.refused?.should be_true
-          changed.refusal_reason.should contain("macro program #{helper} output changed")
+          changed.refusal_reason.should eq("macro program #{helper} output changed")
           session.check(request).ok?.should be_true
           session.check(request).mode.should eq("unchanged")
         end
@@ -607,7 +607,7 @@ describe Crystal::MacroInterpreter do
         File.delete(helper)
         refused = session.check(request)
         refused.refused?.should be_true
-        refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+        refused.refusal_reason.should eq(%(require "./helper" resolves to different files))
       end
     end
 
@@ -624,7 +624,7 @@ describe Crystal::MacroInterpreter do
           File.write(preferred, "puts 2\n")
           refused = session.check(request)
           refused.refused?.should be_true
-          refused.refusal_reason.should contain(%(require "./helper" resolves to different files))
+          refused.refusal_reason.should eq(%(require "./helper" resolves to different files))
         end
       end
     end
@@ -657,7 +657,7 @@ describe Crystal::MacroInterpreter do
       it "passes the changed value to the macro and reports its rejection" do
         result = check_shard_version("version: \"2.1.1\"\n")
         result.ok?.should be_false
-        result.list_of_diagnostics.first.message.should contain("unexpected version 2.1.1")
+        result.list_of_diagnostics.first.message.should eq("unexpected version 2.1.1")
       end
     end
   end
@@ -715,7 +715,7 @@ describe Crystal::MacroInterpreter do
 
             cold = session.check(request)
             cold.ok?.should be_false
-            cold.list_of_diagnostics.last.message.should contain("expected an unset variable")
+            cold.list_of_diagnostics.last.message.should eq("expected an unset variable")
           end
         end
       end
@@ -811,7 +811,23 @@ describe Crystal::FrontendMemoryLimit do
           response = session.check(request)
           response.exit_code.should eq(1_u8)
           response.status.should eq("error")
-          response.list_of_diagnostics.empty?.should be_false
+          expected = case scenario
+                     when "absent"
+                       Crystal::FrontendDiagnostic.new(message: "entry_filename is required")
+                     when "missing"
+                       Crystal::FrontendDiagnostic.new(file: entry, message: "file '#{entry}' does not exist")
+                     when "target"
+                       Crystal::FrontendDiagnostic.new(file: entry, message: "Crystal::Codegen::Target::Error: unsupported target architecture: riscv64")
+                     when "profile"
+                       Crystal::FrontendDiagnostic.new(file: entry, message: "JSON::ParseException: Unexpected token: <EOF> at line 1, column 2")
+                     when "warning"
+                       Crystal::FrontendDiagnostic.new(file: entry, message: "Crystal::Error: warning exclusion path must not be empty")
+                     when "bad", "warm-bad", "forced-bad"
+                       Crystal::FrontendDiagnostic.new(file: entry, line: 1_u32, column: 1_u32, message: "malformed UTF-8 source")
+                     else
+                       fail "the one-byte cap must terminate a valid #{scenario} request"
+                     end
+          response.list_of_diagnostics.should eq([expected])
           session.retained_location_count.should eq(0_u32)
           Fiber.current.frontend_location_table.should eq(previous)
           Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn.pointer.should eq(handler.pointer)
@@ -852,7 +868,7 @@ describe Crystal::FrontendMemoryLimit do
           original = Crystal::FrontendMemoryLimit::LibGCLimit.get_oom_fn
           session = Crystal::FrontendIncrementalSession.new
           request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty", memory_limit_bytes: 4_294_967_295_i64)
-          pause = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "fresh heap") do
+          pause = expect_raises(Crystal::FrontendIncrementalSession::ColdPassRequired, "frontend requires a fresh heap") do
             session.check(request, pause_before_full: true)
           end
           pause.retyped.should be_nil
@@ -892,6 +908,8 @@ describe Crystal::FrontendIncrementalSession do
       retry_result = session.check(request)
       retry_result.mode.should eq("cold_full")
       retry_result.ok?.should be_false
+      retry_result.list_of_diagnostics.last.should eq(Crystal::FrontendDiagnostic.new(
+        file: input, line: 1_u32, column: 1_u32, message: %q[unexpected token: ")"]))
       retry_result.list_of_diagnostics.should eq(Crystal::FrontendIncrementalSession.new.check(request).list_of_diagnostics)
     end
   end
@@ -917,12 +935,19 @@ describe Crystal::FrontendIncrementalSession do
       session.check(request).ok?.should be_true
       session.check(request).mode.should eq("unchanged")
       File.write(manifest, "version: 2.0.0\n")
-      session.check(request).refused?.should be_true
-      session.check(request).list_of_diagnostics.first.message.should contain("live version")
+      refused = session.check(request)
+      refused.refused?.should be_true
+      refused.refusal_reason.should eq("macro-read file #{manifest} changed")
+      session.@kept_state.should be_nil
+      live = session.check(request)
+      live.exit_code.should eq(1_u8)
+      live.list_of_diagnostics.first.file.should eq(entry)
+      live.list_of_diagnostics.first.line.should eq(1_u32)
+      live.list_of_diagnostics.first.message.should eq("live version")
       File.delete(manifest)
       missing = session.check(request)
       missing.exit_code.should eq(1_u8)
-      missing.list_of_diagnostics.last.message.should contain("cannot resolve shards version from shard.yml in #{dir}")
+      missing.list_of_diagnostics.last.message.should eq("cannot resolve shards version from shard.yml in #{dir}")
       session.@kept_state.should be_nil
       File.write(parent, "name: outer_fixture\nversion: 1.0.0\n")
       recovered = session.check(request)
@@ -974,7 +999,7 @@ describe Crystal::FrontendIncrementalSession do
       result.exit_code.should eq(1_u8)
       frames = result.list_of_diagnostics
       frames.first.file.should eq(entry)
-      frames.last.message.should contain("missing_from_generated_helper")
+      frames.last.message.should eq("undefined local variable or method 'missing_from_generated_helper' for top-level")
       frames.last.file.should eq(helper)
       frames.first.message.should eq("error executing macro 'run' for #{helper}")
       frames.size.should be >= 3
@@ -992,7 +1017,7 @@ describe Crystal::MacroInterpreter do
   it "rejects duplicate keys, malformed mappings and missing version fields" do
     duplicate = check_shard_version(%(version: 2.1.0\n"version": 3.0.0\n))
     duplicate.ok?.should be_false
-    duplicate.list_of_diagnostics.last.message.should contain("duplicate shard.yml key: version")
+    duplicate.list_of_diagnostics.last.message.should eq("duplicate shard.yml key: version")
     broken = check_shard_version("version: 2.1.0\nother: [\n")
     broken.ok?.should be_false
     broken.list_of_diagnostics.last.message.should contain("invalid shard.yml")
@@ -1011,12 +1036,16 @@ describe Crystal::MacroInterpreter do
         CRYSTAL
       missing = check_frontend_snippet(entry, source)
       missing.ok?.should be_false
-      missing.list_of_diagnostics.last.message.should contain("cannot resolve shards version")
+      expected = Crystal::FrontendDiagnostic.new(file: entry, line: 1_u32, column: 4_u32, size: 1_u32,
+        message: "cannot resolve shards version from shard.yml in #{root}/child")
+      missing.list_of_diagnostics.last.should eq(expected)
       Dir.mkdir_p(File.join(root, "child"))
       check_frontend_snippet(entry, source).ok?.should be_true
       Dir.delete(File.join(root, "child"))
       File.write(File.join(root, "child"), "1")
-      check_frontend_snippet(entry, source).ok?.should be_false
+      wrong_kind = check_frontend_snippet(entry, source)
+      wrong_kind.ok?.should be_false
+      wrong_kind.list_of_diagnostics.last.should eq(expected)
     end
   end
 end
