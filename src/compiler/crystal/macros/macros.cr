@@ -286,11 +286,7 @@ class Crystal::Program
       return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
     end
 
-    # The host compiler runs on the caller's fiber. Its own method reads
-    # belong to the helper, even when an outer macro is still expanding.
-    result = InferReuse.with_macro_body_reads(nil) do
-      host_compiler.compile Compiler::Source.new(filename, source), executable_path
-    end
+    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use

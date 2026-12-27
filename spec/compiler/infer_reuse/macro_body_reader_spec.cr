@@ -200,7 +200,7 @@ describe Crystal::InferReuse do
     synthetic_cases = cases.select(&.starts_with?("synthetic\t"))
     synthetic_cases.each do |line|
       _, rule, lifetime, source = line.split('\t')
-      it "#{rule} with a #{lifetime} cache" do
+      it "#{rule} with #{lifetime} storage" do
         with_tempdir("third-helper") do
           caller = Crystal::Program.new
           caller.compiler = create_spec_compiler

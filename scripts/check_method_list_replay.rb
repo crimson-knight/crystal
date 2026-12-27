@@ -202,11 +202,26 @@ obligation("An inactive evaluation records nothing", "true", "(not (observes fal
 helpers = parts.fetch("helper")
 pairs = helpers.map { |row| row.last(2) }
 abort "missing or duplicate helper transition" unless pairs == %w[cold warm].product(%w[live saved])
-native = source("macros/macros").split("def macro_compile(", 2).fetch(1)
-compile = "host_compiler.compile Compiler::Source.new(filename, source), executable_path"
-required(native, "#{compile}\nend\nFile.open(recorded_requires_path", "nested helper compile")
-consumer = extract(native, /^result = InferReuse\.with_macro_body_reads\((nil|Fiber\.current\.crystal_macro_body_reads)\) do\n#{Regexp.escape(compile)}$/, "nested helper consumer").first
-hit = extract(native, /^if can_reuse_previous_compilation\?.*\n(return )?CompiledMacroRun\.new\(executable_path, time\.elapsed, true\)$/, "cached helper").first
+# Inventory the joined source, including the editor path above macro_compile.
+# A new compiler entry must account for both the user and the helper.
+macros = source("macros/macros")
+compiler = source("compiler")
+calls = macros.scan(/\bhost_compiler\s*\.\s*((?:compile|build)\w*)/).flatten
+abort "unaccounted host compilation: #{calls.inspect}" unless calls.sort == %w[compile compile_configure_program]
+required(macros, "result = host_compiler.compile Compiler::Source.new(filename, source), executable_path\nFile.open(recorded_requires_path", "native helper")
+required(macros, "return run_frontend_helper(filename, args) if frontend_check?", "editor helper dispatch")
+required(macros, "compile_frontend_helper(source, output)\nexecute_macro_helper(output, args)", "editor helper execution")
+required(macros, "host_compiler.compile_configure_program(source, output) do |child|\nchild.frontend_check = true\nchild.enforce_frontend_input_limits = true\nend\nensure\n@host_compiler = nil\nVirtualFile.current_program_files = @program.virtual_files", "editor helper cleanup")
+required(compiler, "compile_configure_program(source, output_filename) { }", "native helper delegates to configured compilation")
+%w[compile build].each do |entry|
+  call = "#{entry}_with_cache(source, output_filename)"
+  call += " { |program| yield program }" if entry == "compile"
+  required(compiler, "with_compilation_scope do\n#{call}\nend", "#{entry} isolates its reader")
+  invocations = compiler.scan(/\b#{entry}_with_cache\s*\(/)
+  abort "unaccounted #{entry} cache entry" unless invocations.size == 2 # one definition and one call
+end
+consumer = extract(compiler, /^private def with_compilation_scope\(.*\nInferReuse\.with_macro_body_reads\((nil|Fiber\.current\.crystal_macro_body_reads)\) do\nif straight_through\?\nCacheDir\.instance\.with_throwaway_directory \{ yield \}\nelse\nyield\nend\nend\nend$/, "nested compilation scope").first
+hit = extract(macros, /^if can_reuse_previous_compilation\?.*\n(return )?CompiledMacroRun\.new\(executable_path, time\.elapsed, true\)$/, "cached helper").first
 restore = extract(methods, /^ensure\nfiber\.crystal_macro_body_reads = (previous|record|nil)$/, "helper scope exit").first
 puts "(declare-const outer Bool)"
 helpers.each do |_, rule, cache, route|
@@ -216,6 +231,21 @@ helpers.each do |_, rule, cache, route|
   sees_helper = "(observes #{inner} #{builds})"
   obligation("#{rule} | #{cache} | #{route}", "outer",
              "(and (= #{builds} #{cache == 'cold'}) (not #{sees_helper}) (observes #{after} true))")
+end
+
+# A missing file fails before the first compilation. All three editor cases
+# then retry with new bytes, and the synthetic route uses the build API.
+editor = parts.fetch("frontend")
+third = parts.fetch("synthetic")
+abort "missing or duplicate editor transition" unless editor.map { |row| row[2] } == %w[success failure missing]
+abort "missing or duplicate build lifetime" unless third.map { |row| row[2] } == %w[ordinary temporary]
+(editor + third).each do |route, rule, event, _|
+  first_build = event != "missing"
+  retry_build = route == "frontend"
+  inner = consumer == "nil" ? "false" : "outer"
+  after = restore == "previous" ? "outer" : inner
+  obligation("#{rule} | #{event}", "outer",
+             "(and (not (observes #{inner} #{first_build})) (not (observes #{inner} #{retry_build})) (observes #{after} true))")
 end
 
 # Use the same symbolic source intervals as the production overlap test.
