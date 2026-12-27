@@ -508,7 +508,7 @@ module Spec
         if expectation.is_a?(EqualExpectation) && Fiber.current.junit_details
           failure = AssertionFailed.new(failure_message, file, line)
           failure.comparison = {expectation.expected_value.pretty_inspect, pretty_inspect}
-          raise failure
+          ::raise failure
         end
         fail(failure_message, file, line)
       end
@@ -567,7 +567,7 @@ module Spec
         if expectation.is_a?(EqualExpectation) && Fiber.current.junit_details
           failure = AssertionFailed.new(failure_message, file, line)
           failure.comparison = {expectation.expected_value.pretty_inspect, pretty_inspect}
-          raise failure
+          ::raise failure
         end
         fail(failure_message, file, line)
       else

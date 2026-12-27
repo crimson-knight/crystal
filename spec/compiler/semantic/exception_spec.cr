@@ -1,6 +1,16 @@
 require "../../spec_helper"
 
 describe "Semantic: exception" do
+  it "raises assertion failures for equality checks on nodes with their own raise method" do
+    node = Crystal::BoolLiteral.new(true)
+    other = Crystal::BoolLiteral.new(false)
+
+    node.should eq(node)
+    node.should_not eq(other)
+    expect_raises(Spec::AssertionFailed, /\Adifferent nodes\z/) { node.should eq(other), "different nodes" }
+    expect_raises(Spec::AssertionFailed, /\Aequal nodes\z/) { node.should_not eq(node), "equal nodes" }
+  end
+
   it "type is union of main and rescue blocks" do
     assert_type(<<-CRYSTAL) { union_of(int32, char) }
       begin
