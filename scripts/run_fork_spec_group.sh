@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compile the complete group in definition order on every platform. Only the
-# release run is split. The incremental run keeps its original per-file check.
+# Compile the complete group in definition order on every platform. Release
+# slices share a definition order. Mac incremental workers share one binary.
 set -euo pipefail
 
 unset SPEC_SPLIT SPEC_GROUP_ALL_EXAMPLES
@@ -64,6 +64,11 @@ fi
 listed=.build/fork_spec_listed.xml
 report=.build/fork_spec_report.xml
 if [ "$PART" = incremental ]; then
+  if [ "$RUNNER_OS" = macOS ]; then
+    # Bound nested compilers in the file groups after the single group build.
+    export CRYSTAL_WORKERS=2
+    exec python3 -I -B scripts/run_mac_incremental.py "${list_of_spec_files[@]}"
+  fi
   run_in_checkout .build/fork_spec --dry-run --junit_output "$listed" > /dev/null
   run_in_checkout .build/fork_spec --verbose --junit_output "$report"
 else

@@ -55,6 +55,9 @@
 # Both run x86_64. A platform match also selects aarch64. A Linux-only file
 # can require ARM tests even when its skip_file excludes macOS. The existing
 # stdout contract remains one line, run or skip, for the macOS consumers.
+# The separate prose check can replace the Linux matrix with a docs build
+# only on a pull request where this decision says skip. The whole-file
+# platform rules below apply to every change.
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames

@@ -66,7 +66,7 @@ case_count=0
 # releases the check without giving that run a passing summary.
 gate="$(sed -n '/^  spec-slice-coverage:$/,/^  [a-z][-a-z0-9]*:$/p' "$REPO_ROOT/.github/workflows/fork-ci.yml")"
 case_count=$((case_count + 1))
-if ! grep -Fqx "    if: always() && (github.event_name != 'pull_request' || !cancelled())" <<<"$gate"; then
+if ! grep -Fqx "      always() && (github.event_name != 'pull_request' || !cancelled()) &&" <<<"$gate"; then
   echo "FAIL coverage must check failures and release canceled pull requests"
   failure_count=$((failure_count + 1))
 fi

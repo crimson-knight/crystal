@@ -35,6 +35,8 @@ module Crystal
           return yield "#{filename.inspect} is a directory"
         end
 
+        # A preferred sibling may appear without changing the old helper.
+        @program.infer_reuse_record.try &.add_require(filename, relative_to, found_filenames)
         filename = found_filenames.first
       end
       filename
@@ -461,15 +463,15 @@ module Crystal
         run_args << @last.to_macro_id
       end
 
-      result = {% if flag?(:without_llvm) %}
-                 begin
-                   @program.macro_run(filename, run_args)
-                 rescue ex : Crystal::Error
-                   node.raise ex.message.to_s
-                 end
-               {% else %}
-                 @program.macro_run(filename, run_args)
-               {% end %}
+      result = begin
+        @program.macro_run(filename, run_args)
+      rescue ex : CodeError
+        raise ex unless @program.frontend_check?
+        node.raise "error executing macro 'run' for #{filename}", ex, exception_type: FrontendMacroRunError
+      rescue ex : Crystal::Error | IO::Error
+        raise ex unless @program.frontend_check?
+        node.raise ex.message.to_s
+      end
       @program.infer_reuse_record.try &.add_program_run(filename, run_args, result.status.success? ? result.stdout : nil)
       @program.record_macro_program_run(filename, run_args)
       if result.status.success?
