@@ -125,6 +125,11 @@ Logical negation treats only nil and false as falsey. For equal-width integer op
 
 The managed literal expansion reserves capacity and appends initialized values in source order. It supports nested literals and typed empty arrays. `Array#each` reads the current size after each yield, so growth during iteration is visible. A block can skip with `next` or return a value with `break`. A negative Int32 index reads from the end. Assignment takes a UInt32 index, so a negative one is a source error.
 
+`Array#size`, `Hash#size` and `String#bytesize` return `Int32`, matching the
+native signatures. This preserves overload selection and lets a size
+difference be negative. The managed buffers use `UInt32` for their
+internal lengths and offsets.
+
 ## Reproduce the render counter
 
 Use the pinned proof fixture and host from commit `9f83e9c4ea29fe4f8a0815aaca4d81d65fab88d8` of `wasmgc/m1-proof`. The commands below expect that revision in `$proof`, a new output directory in `$out`, and the checked Node 25.2.1, Binaryen 126 and wasm-tools 1.264.0 on PATH.
