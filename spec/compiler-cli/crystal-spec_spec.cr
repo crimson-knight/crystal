@@ -181,6 +181,76 @@ describe Crystal::SpecArguments do
 end
 
 describe "JUnit reports" do
+  it "keeps a second fiber's writes on the console and out of the example" do
+    with_tempdir "junit-fibers" do
+      File.write("streams_spec.cr", <<-'CR'
+        require "spec"
+        it "writes" do
+          finished = Channel(Nil).new
+          STDOUT.print "out-before"
+          STDERR.print "err-before"
+          spawn do
+            STDOUT.print "child-out"
+            STDERR.print "child-err"
+          ensure
+            finished.send(nil)
+          end
+          finished.receive
+          STDOUT.print "out-after"
+          STDERR.print "err-after"
+        end
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "streams_spec.cr", "--junit_output=out.xml"])
+      run.should be_success
+      run.output.should contain("out-beforechild-outout-after")
+      run.error.should eq("err-beforechild-errerr-after")
+      report = File.read("out.xml")
+      report.should_not contain("child-")
+      example = report.partition(%(name="writes"))[2].partition("</testcase>")[0]
+      example.should contain("<system-out>out-beforeout-after</system-out>")
+      example.should contain("<system-err>err-beforeerr-after</system-err>")
+    end
+  end
+
+  it "exits with the report write error even when every example passed" do
+    with_tempdir "junit-write" do
+      File.write("write_spec.cr", <<-'CR'
+        require "spec"
+        output = File.new("out.xml", "w")
+        Spec.cli.add_formatter(Spec::JUnitFormatter.new(Spec.cli, output))
+        it("passes") { output.close }
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "write_spec.cr", "--tap"])
+      run.should be_failure(1)
+      run.output.should eq("ok 1 - passes\n1..1\n")
+      run.error.should eq("Cannot write JUnit report 'out.xml': Closed stream\n")
+    end
+  end
+
+  it "prints the failure summary once when closing the report raises" do
+    with_tempdir "junit-close" do
+      File.write("close_spec.cr", <<-'CR'
+        require "spec"
+        class RefusingReport < IO::Memory
+          def close : Nil
+            super
+            raise IO::Error.new("No space left on device")
+          end
+        end
+        Spec.cli.add_formatter(Spec::JUnitFormatter.new(Spec.cli, RefusingReport.new))
+        it("fails") { 1.should eq(2) }
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "close_spec.cr", "--no-color"])
+      run.should be_failure(1)
+      run.error.should eq("Cannot write JUnit report 'output': No space left on device\n")
+      run.output.lines.count("1 examples, 1 failures, 0 errors, 0 pending").should eq(1), run.output
+      run.output.should contain("crystal spec close_spec.cr:9 # fails\n")
+    end
+  end
+
   it "matches console totals and keeps output, properties and failures with their examples" do
     with_tempdir "junit-run" do
       Dir.mkdir("spec")
