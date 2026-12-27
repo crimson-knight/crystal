@@ -2328,7 +2328,7 @@ module Crystal
             context.vars[name] = LLVMVar.new(llvm_nil, @program.void)
           elsif var_type.no_return?
             # No alloca for NoReturn
-          elsif var.closure_in?(obj)
+          elsif needs_closure_slot?(var, obj)
             # We deal with closured vars later
           elsif !obj || var.belongs_to?(obj)
             # We deal with arguments later
@@ -2361,6 +2361,14 @@ module Crystal
       end
     end
 
+    # Returns whether *variable* belongs in the closure of *owner*. Both
+    # allocators use this decision so each capture gets exactly one home.
+    # A field initializer has no Def or Block. Its locals can belong to the
+    # program or have no recorded owner.
+    def needs_closure_slot?(variable : MetaVar, owner : ASTNode | NonGenericModuleType | Nil) : Bool
+      variable.closure_in?(owner) || (!owner && variable.closure_in?(@program))
+    end
+
     def closured_vars(vars, obj = nil)
       return unless vars
 
@@ -2371,7 +2379,7 @@ module Crystal
         # a type, as in #2196, because a branch can't be typed and is
         # finally removed before codegen. In that case we just assume
         # Nil as a type.
-        if var.closure_in?(obj) && var.type?
+        if needs_closure_slot?(var, obj) && var.type?
           closure_vars ||= [] of MetaVar
           closure_vars << var
         end
@@ -2572,11 +2580,7 @@ module Crystal
       initializers.each do |init|
         ivar = real_type.lookup_instance_var(init.name)
 
-        with_cloned_context do
-          # Instance var initializers must run with "self"
-          # properly set up to the type being allocated
-          context.type = real_type.metaclass
-          context.vars = LLVMVars.new
+        with_initializer_context(real_type.metaclass) do
           alloca_vars init.meta_vars
 
           request_value(init.value)

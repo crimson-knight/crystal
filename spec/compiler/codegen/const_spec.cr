@@ -20,7 +20,9 @@ private READ_ATTEMPTS = <<-'CRYSTAL'
 private def run_constant_access(body : String) : Process::Result
   with_temp_executable("constant-access") do |executable|
     compiler = create_spec_compiler
-    ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
+    if flags = ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?
+      compiler.flags.concat(flags.split)
+    end
     compiler.compile Crystal::Compiler::Source.new("constant.cr", READ_ATTEMPTS + "\n" + body), executable
     Process.capture_result([executable])
   end
