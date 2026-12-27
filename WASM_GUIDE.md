@@ -690,6 +690,67 @@ at the start of that file. Both errors exit with status 1. Correct the
 source and submit the check again. Ordinary native compilation keeps its
 existing parser policy.
 
+## Recheck a project in one frontend session
+
+Use `Crystal::FrontendIncrementalSession` when embedding the compiler in
+an editor. Give one project a session and serialize calls to `check` in
+the embedding process. A
+`FrontendCheckRequest` names the `entry_filename` and optionally supplies
+`prelude`, `target`, `target_profile_path`, `list_of_defines`,
+`list_of_excluded_warning_paths` and `memory_limit_bytes`. Set the JSON
+field `force_full` (the Crystal argument `forces_full_recheck`) for a fresh
+program. A successful forced check replaces the old generation.
+
+An embedding host can pass `pause_before_full: true` to `check`. A warm
+answer returns normally. If a full pass is necessary, the session retires
+its program and raises `ColdPassRequired`. Retry on a fresh heap with the
+same files and pass the exception's `retyped` count as `confirming:`.
+A missing count requests a normal cold pass. A count, including zero,
+requests a full confirmation and preserves that count in the response.
+
+For example, an edit can remove both a `require` and the file it used to
+load. The session rereads the current entry. If it needs a new heap, the
+pause carries no count. A successful retry reports `cold_full` with zero
+retyped definitions. A successful confirmation reports
+`incremental_retype` with the count the caller supplied.
+
+The session checks the entry and project options before enforcing the
+heap limit. Invalid requests return diagnostics even with a tiny cap.
+A valid request with a limit below the existing heap ends the process
+with exit 3. This also applies to a verified unchanged request.
+
+Read the `FrontendCheckResponse` before choosing the next action.
+
+| Status | Exit code | What to do |
+| --- | ---: | --- |
+| `ok` | 0 | Use the result. The mode identifies the work that ran. |
+| `error` | 1 | Display `list_of_diagnostics` in order. After repair, check again. |
+| `refused` | 2 | Inspect `refusal_reason` and retry the current files from scratch. |
+
+A `cold_full` check reads the project and records the inputs used by
+inference. The session publishes a reusable program only when the evidence
+is complete, consistent and free of warnings. It rechecks ordered lookups,
+template contents, environment reads, helper results and the directories
+used to find a manifest. Native files are compared by content even when an
+edit preserves size and modification time.
+
+The session compares the compiler's source, library, default and cache
+paths and its selected regex engine. A change to these settings can
+return `refused` with `compiler settings changed` even if every required
+file resolves to the same path. An optional read that still fails on a
+regular file continues to produce `nil`. Reads of special files require a
+fresh check each time.
+
+An `unchanged` reply reuses the verified program. Changed source needs a
+full check. Structural and macro input changes can also cause a refusal.
+Use only a completed response. A guest that requests a fresh heap must
+finish checking in that heap before the host publishes a result.
+
+An error or refusal clears retained state. Calling `reset` also retires
+the program and its private locations. The 64th warm request renews the
+program even when no files have changed. Keep only the returned values
+across a reset or renewal.
+
 ## Troubleshooting
 
 ### "exceptions feature required"
