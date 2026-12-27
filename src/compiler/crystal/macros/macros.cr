@@ -208,6 +208,16 @@ class Crystal::Program
     def macro_run(filename : String, args : Array(String)) : MacroRunResult
       return run_frontend_helper(filename, args) if frontend_check?
 
+      # Native helpers, including ECR, can read inputs whose size and mtime
+      # survive an edit. Record the script and file arguments before the run.
+      if record = parse_record
+        record.add_file_read(filename, File.read(filename))
+        args.each do |argument|
+          file = File.file?(argument)
+          record.add_file_check(argument, File.exists?(argument))
+          record.add_file_read(argument, File.read(argument)) if file
+        end
+      end
       compiled = @compiled_macros_cache[filename] ||= macro_compile(filename)
       VirtualFile.current_program_files = @program.virtual_files
       execute_macro_helper(compiled.filename, args)

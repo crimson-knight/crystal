@@ -973,6 +973,29 @@ private def link_in_object_stage(program : String, output : String, cache : Stri
 end
 
 describe "#link_object_files" do
+  {% if flag?(:unix) %}
+    it "keeps the public name throughout a failed incremental link" do
+      with_tempdir do
+        directory = Dir.current
+        output = File.join(directory, "app")
+        File.write(output, "original")
+        compiler = Crystal::Compiler.new
+        compiler.parse_generation = generation = Crystal::ParseInputs.begin_request(directory)
+        temporary = File.join(directory, ".crystal-link-#{generation}", "app")
+        command = "test -f #{Process.quote_posix(output)} && echo partial > #{Process.quote_posix(temporary)} && exit 7"
+        error = expect_raises(Crystal::CompilerError) do
+          compiler.link_object_files("cc", command, nil, output, directory, nil, [] of String, [] of String)
+        end
+        error.class.should eq(Crystal::CompilerError)
+        error.status.should eq(7)
+        public_command = command.sub(Process.quote_posix(temporary), Process.quote_posix(output))
+        error.message.should eq("execution of command failed with exit status 7: #{public_command}")
+        File.read(output).should eq("original")
+        File.exists?(File.dirname(temporary)).should be_false
+      end
+    end
+  {% end %}
+
   it "publishes an uncached object-stage product" do
     pending! "requires POSIX output locks" unless {{ flag?(:unix) }}
     with_tempfile("handoff_product") do |directory|

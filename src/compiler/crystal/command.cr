@@ -501,7 +501,7 @@ class Crystal::Command
                               hierarchy = false, cursor_command = false,
                               single_file = false, dependencies = false,
                               path_filter = false, unreachable_command = false,
-                              allowed_formats = ["text", "json"])
+                              allowed_formats = ["text", "json"], environment : ENV.class = ENV)
     compiler = new_compiler
     compiler.progress_tracker = @progress_tracker
     compiler.no_codegen = no_codegen
@@ -856,6 +856,23 @@ class Crystal::Command
 
     if run
       emit_base_filename = ::Path[sources.first.filename].stem
+    end
+
+    if command == "build" && compiler.incremental?
+      compiler.parse_mode = ParseMode.select({
+        :build       => true,
+        :file        => !has_stdin_filename && sources.size == 1 && File.file?(sources.first.filename),
+        :output      => !compiler.no_codegen? && !compiler.shared? && !compiler.static? && !output_filename.empty? && output_filename != "-",
+        :incremental => compiler.incremental?,
+        :cache       => !compiler.no_cache?,
+        :debug       => compiler.optimization_mode.o0? && !compiler.debug.none?,
+        :native      => !compiler.cross_compile? && compiler.codegen_target.to_s == Config.host_target.to_s,
+        :prelude     => compiler.prelude == "prelude",
+        :modules     => !compiler.single_module? && compiler.emit_targets.none?,
+        :one_shot    => InferReuse.handoff.nil? && environment[InferReuse::ENABLE_VARIABLE]? != "1" && environment[InferReuse::DIGEST_VARIABLE]?.nil?,
+        :snapshot    => !InferPersist.enabled?,
+      }, environment["CRYSTAL_PARALLEL_PARSE"]?)
+      compiler.parse_environment = environment.to_h if compiler.parse_mode
     end
 
     @config = CompilerConfig.new compiler, sources, output_filename, emit_base_filename,
