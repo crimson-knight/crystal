@@ -15,7 +15,7 @@ require "./missing_library_hint"
   require "./loader"
 {% end %}
 {% unless flag?(:without_mt) %}
-  require "wait_group"
+  require "./codegen/object_queue"
 {% end %}
 
 module Crystal
@@ -1979,7 +1979,7 @@ module Crystal
           end
         else
           return_free_memory_to_os if release_front_end_memory
-          parallel_codegen(units, n_threads)
+          parallel_codegen(units, n_threads.to_u32)
         end
         finish_ir_skip_session(output_dir, units)
         verify_line_patches(@list_of_line_patch_checks)
@@ -2354,46 +2354,32 @@ module Crystal
       {% end %}
     end
 
-    private def parallel_codegen(units, n_threads)
+    private def parallel_codegen(units : Array(CompilationUnit), n_threads : UInt32) : Nil
       {% if !flag?(:without_mt) %}
         raise "LLVM isn't multithreaded and cannot fork compiler in multithread mode." unless LLVM.multithreaded?
-        mt_codegen(units, n_threads)
+        capacity = Math.min(n_threads * 2_u32, units.size.to_u32)
+        channel = Channel(CompilationUnit).new(capacity.to_i32)
+        mutex = Sync::Mutex.new
+
+        ObjectQueue.new(channel).run do |queue|
+          n_threads.times do
+            queue.start do |unit|
+              unit.compile(isolate_context: true)
+              mutex.synchronize { @progress_tracker.stage_progress += 1 }
+            end
+          end
+
+          units.each do |unit|
+            break if queue.failed?
+            # Only the producer can use the shared LLVM contexts. Workers
+            # parse the resulting bitcode in their own isolated contexts.
+            unit.generate_bitcode
+            channel.send(unit)
+          end
+        end
       {% else %}
         sequential_codegen(units)
       {% end %}
-    end
-
-    private def mt_codegen(units, n_threads)
-      channel = Channel(CompilationUnit).new(n_threads * 2)
-      wg = WaitGroup.new
-      mutex = Sync::Mutex.new
-
-      n_threads.times do
-        wg.spawn do
-          while unit = channel.receive?
-            unit.compile(isolate_context: true)
-            mutex.synchronize { @progress_tracker.stage_progress += 1 }
-          end
-        end
-      end
-
-      units.each do |unit|
-        # We generate the bitcode in the main thread because LLVM contexts
-        # must be unique per compilation unit, but we share different contexts
-        # across many modules (or rely on the global context); trying to
-        # codegen in parallel would segfault!
-        #
-        # Luckily generating the bitcode is quick and once the bitcode is
-        # generated we don't need the global LLVM contexts anymore but can
-        # parse the bitcode in an isolated context and we can parallelize the
-        # slowest part: the optimization pass & compiling the object file.
-        unit.generate_bitcode
-
-        channel.send(unit)
-      end
-      channel.close
-
-      wg.wait
     end
 
     private def snapshot_macro_run_stats(program : Program) : Array(MacroRunStat)
