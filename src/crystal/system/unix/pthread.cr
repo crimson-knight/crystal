@@ -296,10 +296,14 @@ module Crystal::System::Thread
   end
 
   {% if flag?(:darwin) %}
-    # Darwin returns the descriptor number as a semaphore handle. Unlink
-    # removes its name, but sem_open ignores O_CLOEXEC. Set FD_CLOEXEC under
-    # the process lock so an exec cannot inherit a private wait handle.
+    # Returns an unlinked semaphore opened with *sem_name* for this process.
+    # Raises ArgumentError for a NUL byte, RuntimeError on an invalid or
+    # occupied name, and IO::Error if descriptor configuration fails.
+    #
+    # Darwin returns a descriptor as the handle and ignores O_CLOEXEC
+    # in sem_open. Apply FD_CLOEXEC before leaving the process lock.
     def self.open_private_semaphore(sem_name : String) : LibC::SemT*
+      sem_name.check_no_null_byte("sem_name")
       raise RuntimeError.from_os_error("sem_open", Errno::EINVAL) if sem_name.empty?
       with_semaphore_lock do
         handle = LibC.sem_open(sem_name, LibC::O_CREAT | LibC::O_EXCL, 0o644_u32, 0_u32)
