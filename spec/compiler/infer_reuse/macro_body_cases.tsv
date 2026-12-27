@@ -59,3 +59,7 @@ helper	a helper program is built while a macro reads	cold	live
 helper	a helper program is built while a macro reads	cold	saved
 helper	a helper program is built while a macro reads	warm	live
 helper	a helper program is built while a macro reads	warm	saved
+# frontend, caller rule, initial event, helper source or missing file marker
+frontend	A successful editor helper keeps the caller's reads	success	puts 7
+frontend	A failed editor helper keeps the caller's reads	failure	MissingFrontendNumber
+frontend	A missing editor helper keeps the caller's reads	missing	-

@@ -5,6 +5,15 @@ private def physical_method(name : String) : Crystal::Def
   parse("def #{name}; 7; end", filename: "body.cr").as(Crystal::Def)
 end
 
+private def assert_editor_consumer(program : Crystal::Program, consumer : Crystal::InferReuse::SourceRecord, rule : String) : Nil
+  Fiber.current.crystal_macro_body_reads.should be(consumer), rule
+  consumer.blocked_reason.should be_nil, rule
+  consumer.list_of_def_body_reads.map(&.name).should eq(["before"]), rule
+  program.@host_compiler.should be_nil
+  program.compiled_macros_cache.should be_empty
+  Crystal::VirtualFile.current_program_files.should be(program.virtual_files)
+end
+
 describe Crystal::Def do
   describe "#body" do
     it "records an actual body read and leaves its identity intact" do
@@ -130,6 +139,58 @@ describe Crystal::InferReuse do
         end
         consumer.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
         Fiber.current.crystal_macro_body_reads.should be_nil
+      end
+    end
+
+    editor_cases = File.read(File.join(__DIR__, "macro_body_cases.tsv")).lines.select(&.starts_with?("frontend\t"))
+    editor_cases.each do |line|
+      _, rule, event, source = line.split('\t')
+      it rule do
+        with_tempdir("frontend-body-reader") do
+          tool = File.join(Dir.current, "number.cr")
+          consumer = Crystal::InferReuse::SourceRecord.new
+          program = Crystal::Program.new
+          compiler = create_spec_compiler
+          compiler.n_threads = 2
+          program.compiler = compiler
+          program.frontend_check = true
+          program.enforce_frontend_input_limits = true
+          program.infer_reuse_record = consumer
+          before = physical_method("before")
+          after = physical_method("after")
+          previous = Fiber.current.crystal_macro_body_reads
+          previous_files = Crystal::VirtualFile.current_program_files
+          begin
+            Crystal::VirtualFile.current_program_files = program.virtual_files
+            Crystal::InferReuse.with_macro_body_reads(consumer) do
+              before.body
+              consumer.list_of_def_body_reads.map(&.name).should eq(["before"])
+              File.write(tool, source) unless event == "missing"
+              case event
+              when "success"
+                program.macro_run(tool, [] of String).stdout.should eq("7\n")
+              when "failure"
+                expect_raises(Crystal::TypeException, "undefined constant MissingFrontendNumber") do
+                  program.macro_run(tool, [] of String)
+                end
+              when "missing"
+                expect_raises(File::NotFoundError) { program.macro_run(tool, [] of String) }
+              else
+                fail "Unknown editor helper case: #{event}"
+              end
+              assert_editor_consumer(program, consumer, rule)
+
+              File.write(tool, "puts 8\n")
+              program.macro_run(tool, [] of String).stdout.should eq("8\n")
+              assert_editor_consumer(program, consumer, rule)
+              after.body
+            end
+            consumer.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
+            Fiber.current.crystal_macro_body_reads.should be(previous)
+          ensure
+            Crystal::VirtualFile.current_program_files = previous_files
+          end
+        end
       end
     end
 
