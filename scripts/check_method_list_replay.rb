@@ -1,4 +1,3 @@
-#!/usr/bin/env ruby
 # frozen_string_literal: true
 
 # Generate SMT-LIB for the decision the compiler and the state walk use.
@@ -197,6 +196,27 @@ puts "(declare-const hooked Bool)"
   obligation("#{caller} leaves an absent hook eligible", "(not hooked)", "(not #{refusal})")
 end
 obligation("An inactive evaluation records nothing", "true", "(not (observes false true))")
+
+# Nested compilation reads the helper's own methods. Its caller stays
+# active before the compilation and returns on both success and error.
+helpers = parts.fetch("helper")
+pairs = helpers.map { |row| row.last(2) }
+abort "missing or duplicate helper transition" unless pairs == %w[cold warm].product(%w[live saved])
+native = source("macros/macros").split("def macro_compile(", 2).fetch(1)
+compile = "host_compiler.compile Compiler::Source.new(filename, source), executable_path"
+required(native, "#{compile}\nend\nFile.open(recorded_requires_path", "nested helper compile")
+consumer = extract(native, /^result = InferReuse\.with_macro_body_reads\((nil|Fiber\.current\.crystal_macro_body_reads)\) do\n#{Regexp.escape(compile)}$/, "nested helper consumer").first
+hit = extract(native, /^if can_reuse_previous_compilation\?.*\n(return )?CompiledMacroRun\.new\(executable_path, time\.elapsed, true\)$/, "cached helper").first
+restore = extract(methods, /^ensure\nfiber\.crystal_macro_body_reads = (previous|record|nil)$/, "helper scope exit").first
+puts "(declare-const outer Bool)"
+helpers.each do |_, rule, cache, route|
+  builds = cache == "cold" || !hit
+  inner = consumer == "nil" ? "false" : "outer"
+  after = builds && restore != "previous" ? inner : "outer"
+  sees_helper = "(observes #{inner} #{builds})"
+  obligation("#{rule} | #{cache} | #{route}", "outer",
+             "(and (= #{builds} #{cache == 'cold'}) (not #{sees_helper}) (observes #{after} true))")
+end
 
 # Use the same symbolic source intervals as the production overlap test.
 # An edit of a declaration head takes a different path through FileEdit.

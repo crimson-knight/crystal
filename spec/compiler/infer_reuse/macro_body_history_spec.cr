@@ -92,10 +92,13 @@ describe Crystal::InferReuse do
     routes = BODY_CASES.select { |row| row.first == "route" }
     operations = BODY_CASES.select { |row| row.first == "operation" }
     states = BODY_CASES.select { |row| row.first == "state" }
+    helpers = BODY_CASES.select { |row| row.first == "helper" }
 
     it "keeps the entire operation table and both undo steps" do
       BODY_CASES.all? { |row| row.size == 4_u8 }.should be_true
-      BODY_CASES.size.should eq(routes.size + operations.size + states.size)
+      BODY_CASES.size.should eq(routes.size + operations.size + states.size + helpers.size)
+      helpers.map(&.[1]).to_set.should eq(Set{"a helper program is built while a macro reads"})
+      helpers.map { |row| {row[2], row[3]} }.should eq([{"cold", "live"}, {"cold", "saved"}, {"warm", "live"}, {"warm", "saved"}])
       routes.map(&.[1]).should eq(["methods", "all_methods", "method_added", "@def", "@def-inline", "@caller"])
       operations.map(&.[1]).to_set.size.should eq(41_u8)
       operations.size.should eq(41_u8)

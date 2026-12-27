@@ -3,6 +3,52 @@
 # Each source has the same observation and a different trigger. Keep the
 # declaration between the definition of the hook and its execution.
 module MethodListHook
+  # Both CLI routes take their cold and warm transitions from the same
+  # rows as the in-process walk and solver.
+  LIST_OF_HELPER_CASES = File.read(File.join(__DIR__, "../../compiler/infer_reuse/macro_body_cases.tsv"))
+    .lines.select(&.starts_with?("helper\t")).map(&.split('\t'))
+
+  HELPER_READER = <<-CRYSTAL
+    require "./helper"
+    class BeforeTool
+      def left : Int32
+        3
+      end
+    end
+    class AfterTool
+      def right : Int32
+        4
+      end
+    end
+    macro read_around_tool
+      puts {{ BeforeTool.methods.first.body }}
+      puts {{ run("./compile_number") }}
+      puts {{ AfterTool.methods.first.body }}
+    end
+    read_around_tool
+    puts Helper.value
+    CRYSTAL
+
+  # Compiles a separate caller so only the helper is already in the
+  # cache when the build server or saved session first sees main.cr.
+  def self.prepare_helper(directory : String, warm : Bool) : Nil
+    File.write(File.join(directory, "compile_number.cr"), "puts 7\n")
+    return unless warm
+
+    File.write(File.join(directory, "seed.cr"), %(puts {{ run("./compile_number") }}\n))
+    env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
+    result = capture_result_within([crystal, "build", "--no-codegen", "--stats", "seed.cr"], env: env, chdir: directory)
+    check_helper_cache(result, false)
+  end
+
+  # The compiler reports the path and whether a real compilation ran.
+  def self.check_helper_cache(result : Process::Result, warm : Bool) : Nil
+    result.should be_success
+    lines = result.output.lines.select(&.includes?("compile_number.cr: "))
+    lines.size.should eq(1_u8), result.output
+    lines.first.includes?("reused previous compilation").should eq(warm), result.output
+  end
+
   INHERITED = {"inherited", "class Watch", "class Kid < Watch\nend"}
 
   LIST_OF_TRIGGERS = {

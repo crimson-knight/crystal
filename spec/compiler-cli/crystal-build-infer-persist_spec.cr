@@ -358,6 +358,33 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
+  MethodListHook::LIST_OF_HELPER_CASES.each do |row|
+    next unless row[3] == "saved"
+
+    it "#{row[1]} (#{row[2]} helper, saved)" do
+      with_project("saved-reader-#{row[2]}") do |project|
+        warm = row[2] == "warm"
+        MethodListHook.prepare_helper(project.directory, warm)
+        source = MethodListHook::HELPER_READER
+        project.write("main.cr", source)
+        settings = {"CRYSTAL_OPTS" => "--stats"}
+        result, printed, _ = project.build(settings)
+        MethodListHook.check_helper_cache(result, warm)
+        printed.should eq("3\n7\n4\n1\n")
+        project.list_of_snapshots.size.should eq(1_u8)
+
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        expect_build(project, "3\n7\n4\n5\n", reused: true, extra_env: settings)
+        project.write("main.cr", source.sub("    4\n", "    8\n"))
+        expect_build(project, "3\n7\n8\n5\n", reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false).should contain("a macro read the body of method 'right'")
+        project.write("main.cr", source)
+        expect_build(project, "3\n7\n4\n5\n", reused: false, extra_env: settings)
+        expect_loaded_listing(project, reused: false).should contain("a macro read the body of method 'right'")
+      end
+    end
+  end
+
   MethodListHook::LIST_OF_HEADER_EDITS.each do |label, original, before, after, reused|
     it "tracks the saved #{label} header on edit, repeat and undo" do
       with_project("saved-#{label}") do |project|

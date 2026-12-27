@@ -327,6 +327,30 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  MethodListHook::LIST_OF_HELPER_CASES.each do |row|
+    next unless row[3] == "live"
+
+    it "#{row[1]} (#{row[2]} helper, live)" do
+      with_project("live-reader-#{row[2]}") do |project|
+        warm = row[2] == "warm"
+        MethodListHook.prepare_helper(project.directory, warm)
+        source = MethodListHook::HELPER_READER
+        project.write("main.cr", source)
+        settings = ["--stats"]
+        result, printed, _ = project.build(settings)
+        MethodListHook.check_helper_cache(result, warm)
+        printed.should eq("3\n7\n4\n1\n")
+
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        expect_build(project, "3\n7\n4\n5\n", reused: true, list_of_extra_args: settings)
+        project.write("main.cr", source.sub("    4\n", "    8\n"))
+        expect_build(project, "3\n7\n8\n5\n", reused: false, list_of_extra_args: settings)
+        project.write("main.cr", source)
+        expect_build(project, "3\n7\n4\n5\n", reused: false, list_of_extra_args: settings)
+      end
+    end
+  end
+
   MethodListHook::LIST_OF_HEADER_EDITS.each do |label, original, before, after, reused|
     it "tracks the #{label} header on edit, repeat and undo" do
       with_project("live-#{label}") do |project|

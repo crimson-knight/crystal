@@ -101,6 +101,38 @@ end
 
 describe Crystal::InferReuse do
   describe ".with_macro_body_reads" do
+    it "restores the two outer reads across failed, cold and cached helper compiles" do
+      with_tempdir("macro-body-helper") do
+        accepted = physical_method("before")
+        following = physical_method("after")
+        consumer = Crystal::InferReuse::SourceRecord.new
+        tool = File.join(Dir.current, "number.cr")
+        program = Crystal::Program.new
+        program.compiler = Crystal::Compiler.new
+        File.write(tool, "MissingNestedNumber\n")
+        Crystal::InferReuse.with_macro_body_reads(consumer) do
+          accepted.body
+          expect_raises(Crystal::TypeException, "undefined constant MissingNestedNumber") do
+            program.macro_compile(tool)
+          end
+          Fiber.current.crystal_macro_body_reads.should be(consumer)
+          consumer.blocked_reason.should be_nil
+          consumer.list_of_def_body_reads.map(&.name).should eq(["before"])
+
+          File.write(tool, "puts 7\n")
+          {false, true}.each do |warm|
+            program.macro_compile(tool).reused.should eq(warm)
+            Fiber.current.crystal_macro_body_reads.should be(consumer)
+            consumer.blocked_reason.should be_nil
+            consumer.list_of_def_body_reads.map(&.name).should eq(["before"])
+          end
+          following.body
+        end
+        consumer.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
+        Fiber.current.crystal_macro_body_reads.should be_nil
+      end
+    end
+
     it "restores the surrounding consumer after a nested call and a disabled evaluation" do
       parent = Crystal::InferReuse::SourceRecord.new
       child = Crystal::InferReuse::SourceRecord.new
