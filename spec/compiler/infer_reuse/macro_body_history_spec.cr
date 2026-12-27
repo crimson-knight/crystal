@@ -94,11 +94,13 @@ describe Crystal::InferReuse do
     states = BODY_CASES.select { |row| row.first == "state" }
     helpers = BODY_CASES.select { |row| row.first == "helper" }
     frontend = BODY_CASES.select { |row| row.first == "frontend" }
+    synthetic = BODY_CASES.select { |row| row.first == "synthetic" }
 
     it "keeps the entire operation table and both undo steps" do
       BODY_CASES.all? { |row| row.size == 4_u8 }.should be_true
-      BODY_CASES.size.should eq(routes.size + operations.size + states.size + helpers.size + frontend.size)
+      BODY_CASES.size.should eq(routes.size + operations.size + states.size + helpers.size + frontend.size + synthetic.size)
       frontend.map(&.[2]).should eq(["success", "failure", "missing"])
+      synthetic.map(&.[2]).should eq(["ordinary", "temporary"])
       helpers.map(&.[1]).to_set.should eq(Set{"a helper program is built while a macro reads"})
       helpers.map { |row| {row[2], row[3]} }.should eq([{"cold", "live"}, {"cold", "saved"}, {"warm", "live"}, {"warm", "saved"}])
       routes.map(&.[1]).should eq(["methods", "all_methods", "method_added", "@def", "@def-inline", "@caller"])

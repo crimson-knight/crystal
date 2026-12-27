@@ -63,3 +63,6 @@ helper	a helper program is built while a macro reads	warm	saved
 frontend	A successful editor helper keeps the caller's reads	success	puts 7
 frontend	A failed editor helper keeps the caller's reads	failure	MissingFrontendNumber
 frontend	A missing editor helper keeps the caller's reads	missing	-
+# synthetic, caller rule, cache lifetime, third route source
+synthetic	A new helper route keeps the caller's reads	ordinary	puts 9
+synthetic	A new helper route keeps the caller's reads	temporary	puts 9

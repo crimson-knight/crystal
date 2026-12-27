@@ -142,7 +142,8 @@ describe Crystal::InferReuse do
       end
     end
 
-    editor_cases = File.read(File.join(__DIR__, "macro_body_cases.tsv")).lines.select(&.starts_with?("frontend\t"))
+    cases = File.read(File.join(__DIR__, "macro_body_cases.tsv")).lines
+    editor_cases = cases.select(&.starts_with?("frontend\t"))
     editor_cases.each do |line|
       _, rule, event, source = line.split('\t')
       it rule do
@@ -183,6 +184,44 @@ describe Crystal::InferReuse do
               File.write(tool, "puts 8\n")
               program.macro_run(tool, [] of String).stdout.should eq("8\n")
               assert_editor_consumer(program, consumer, rule)
+              after.body
+            end
+            consumer.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
+            Fiber.current.crystal_macro_body_reads.should be(previous)
+          ensure
+            Crystal::VirtualFile.current_program_files = previous_files
+          end
+        end
+      end
+    end
+
+    # This third route calls the host's result-free build API directly. It
+    # knows nothing about the native and editor helper implementations.
+    synthetic_cases = cases.select(&.starts_with?("synthetic\t"))
+    synthetic_cases.each do |line|
+      _, rule, lifetime, source = line.split('\t')
+      it "#{rule} with a #{lifetime} cache" do
+        with_tempdir("third-helper") do
+          caller = Crystal::Program.new
+          caller.compiler = create_spec_compiler
+          host = caller.host_compiler
+          host.straight_through = lifetime == "temporary"
+          helper = Crystal::Compiler::Source.new(File.join(Dir.current, "helper.cr"), source)
+          output = File.join(Dir.current, "helper")
+          consumer = Crystal::InferReuse::SourceRecord.new
+          previous = Fiber.current.crystal_macro_body_reads
+          previous_files = Crystal::VirtualFile.current_program_files
+          before = physical_method("before")
+          after = physical_method("after")
+          begin
+            Crystal::InferReuse.with_macro_body_reads(consumer) do
+              before.body
+              consumer.list_of_def_body_reads.map(&.name).should eq(["before"])
+              host.build(helper, output)
+              Process.capture(output).should eq("9\n")
+              Fiber.current.crystal_macro_body_reads.should be(consumer), rule
+              consumer.blocked_reason.should be_nil, rule
+              consumer.list_of_def_body_reads.map(&.name).should eq(["before"]), rule
               after.body
             end
             consumer.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
