@@ -76,9 +76,8 @@ module Crystal::WasmGC
     end
 
     private def self.native_name?(name : String) : Bool
-      {% names = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t').last).uniq %}
       case name
-      when {{names.splat}}
+      when {{read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t').last).uniq.splat}}
         true
       else
         false
