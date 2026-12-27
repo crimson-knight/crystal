@@ -292,7 +292,7 @@ class Crystal::WasmGC::Lowering
         !consumer.observes || members.all? { |member| compatible_read?(member, consumer) }
       end
     end
-    expected = DelayedRead::Consumer.at(use.site, value.type, use.intermediate, use.result,
+    expected = DelayedRead::Consumer.new(use.site, value.type, use.intermediate, use.result,
       observes: use.consumers.any?(&.observes), compatible: compatible, in_block: use.in_block || converted)
     DelayedRead.decide(origin, interval, expected)
   end

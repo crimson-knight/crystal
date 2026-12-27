@@ -60,7 +60,7 @@ class Crystal::WasmGC::Lowering
   # consumer uses a live payload with a known compatible representation.
   def class_for_spec(kind : ASTNode.class, site : Site) : {ReadChoice, ReadChoice}
     type = @program.union_of(@program.int32, @program.nil)
-    consumer = DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true)
+    consumer = DelayedRead::Consumer.new(site, type, type, type, observes: true, compatible: true)
     syntax = DelayedRead.syntax(kind)
     later = Accesses.new
     later.record_kind(syntax)
@@ -112,24 +112,23 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
 end
 
 describe Crystal::WasmGC::DelayedRead::Consumer do
-  describe ".at" do
+  describe "#initialize" do
     it "preserves the observation and both types for a direct receiver" do
       type = Crystal::Program.new.int32
       site = Crystal::WasmGC::DelayedRead::Site::Receiver
-      facts = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true)
-      facts.site.should eq(site)
-      facts.exact.should be_true
-      facts.compatible.should be_true
-      facts.tag_only.should be_false
+      facts = Crystal::WasmGC::DelayedRead::Consumer.new(site, type, type, type, observes: true, compatible: true)
+      facts.exact?.should be_true
+      facts.compatible?.should be_true
+      facts.tag_only?.should be_false
     end
 
     context "at the boundary" do
       it "retains only the tag of an ignored operand at a dispatch or yield" do
         type = Crystal::Program.new.int32
         Crystal::WasmGC::DelayedRead::Site.values.each do |site|
-          facts = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: false, compatible: false)
-          facts.tag_only.should eq(!site.exit? && !site.handler?)
-          facts.compatible.should be_false
+          facts = Crystal::WasmGC::DelayedRead::Consumer.new(site, type, type, type, observes: false, compatible: false)
+          facts.tag_only?.should eq(!site.exit? && !site.handler?)
+          facts.compatible?.should be_false
         end
       end
     end
@@ -139,10 +138,10 @@ describe Crystal::WasmGC::DelayedRead::Consumer do
         program = Crystal::Program.new
         site = Crystal::WasmGC::DelayedRead::Site::Receiver
         type = program.int32
-        widened = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, program.object, type, observes: true, compatible: true)
-        widened.exact.should be_false
-        held = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true, in_block: true)
-        held.exact.should be_false
+        widened = Crystal::WasmGC::DelayedRead::Consumer.new(site, type, program.object, type, observes: true, compatible: true)
+        widened.exact?.should be_false
+        held = Crystal::WasmGC::DelayedRead::Consumer.new(site, type, type, type, observes: true, compatible: true, in_block: true)
+        held.exact?.should be_false
       end
     end
   end
@@ -300,7 +299,7 @@ describe Crystal::WasmGC::DelayedRead do
     context "just past the boundary" do
       it "requires a compatible payload even when the two conversions agree" do
         type = Crystal::Program.new.int32
-        facts = Crystal::WasmGC::DelayedRead::Consumer.at(Crystal::WasmGC::DelayedRead::Site::Exit,
+        facts = Crystal::WasmGC::DelayedRead::Consumer.new(Crystal::WasmGC::DelayedRead::Site::Exit,
           type, type, type, observes: true, compatible: false)
         result = Crystal::WasmGC::DelayedRead.decide(Crystal::WasmGC::DelayedRead::Origin::Place,
           Crystal::WasmGC::DelayedRead::Interval::Write, facts)

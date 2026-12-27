@@ -42,13 +42,19 @@ module Crystal::WasmGC::DelayedRead
 
   # The original tag alone can select an overload. A payload may need
   # two conversions, for instance a method return followed by a block join.
-  record Consumer, site : Site, tag_only : Bool, exact : Bool, compatible : Bool do
-    # Capture both conversions before any branch is emitted.
-    def self.at(site : Site, source : Type, intermediate : Type, result : Type, *,
-                observes : Bool, compatible : Bool, in_block : Bool = false) : self
-      exact = source == intermediate && intermediate == result && !in_block
-      tag_only = !observes && (site.argument? || site.receiver? || site.yield_argument?)
-      new(site, tag_only, exact, compatible)
+  struct Consumer
+    # Whether selection alone exhausts all uses of the value.
+    getter? tag_only : Bool
+    # Whether both conversions preserve the place up to the transfer.
+    getter? exact : Bool
+    # Whether every observable replacement has a usable representation.
+    getter? compatible : Bool
+
+    # Derives all three facts from the transfer before emitting a branch.
+    def initialize(site : Site, source : Type, intermediate : Type, result : Type, *,
+                   observes : Bool, @compatible : Bool, in_block : Bool = false)
+      @exact = source == intermediate && intermediate == result && !in_block
+      @tag_only = !observes && (site.argument? || site.receiver? || site.yield_argument?)
     end
   end
 
@@ -56,10 +62,10 @@ module Crystal::WasmGC::DelayedRead
   # place with both conversions unchanged can supply a replaced payload.
   def self.decide(value : Origin, interval : Interval, consumer : Consumer) : Choice
     return Choice::Unproven if value.unknown? || interval.unknown?
-    return Choice::Snapshot if interval.quiet? || value.fresh? || consumer.tag_only
+    return Choice::Snapshot if interval.quiet? || value.fresh? || consumer.tag_only?
     return Choice::Snapshot if value.fixed? && interval.callback?
     return Choice::Snapshot if interval.separate? && (value.place? || value.composite?)
-    return Choice::Home if value.place? && interval.write? && consumer.exact && consumer.compatible
+    return Choice::Home if value.place? && interval.write? && consumer.exact? && consumer.compatible?
     Choice::Unproven
   end
 
