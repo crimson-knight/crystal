@@ -136,12 +136,7 @@ class Crystal::CodeGenVisitor
         define_main_function(init_function_name, ([] of LLVM::Type), llvm_context.void, needs_alloca: true) do |func|
           set_internal_fun_debug_location(func, init_function_name, node.location)
 
-          with_cloned_context do
-            # The class variable belongs to its owner even when a block
-            # or proc makes the first read before the declaration.
-            context.type = class_var.owner
-            context.vars = LLVMVars.new
-            context.reset_closure
+          with_initializer_context(class_var.owner) do
             alloca_vars initializer.meta_vars
 
             request_value(node)

@@ -36,7 +36,280 @@ describe Crystal::MetaVar do
   end
 end
 
+# The low two bits identify one of four declarations. The next bits
+# change the spelling, replace the value type or move the declaration
+# to the caller. Keep the original available while exploring each edit.
+private def each_capture_edit(order : Array(UInt8), & : Array(UInt8) -> Nil) : Nil
+  yield order
+  missing = [0_u8, 1_u8, 2_u8, 3_u8] - order.map { |declaration| declaration & 3_u8 }
+  missing.each do |declaration|
+    (0_u8..order.size.to_u8).each { |position| yield order.dup.insert(position, declaration) }
+  end
+  order.size.to_u8.times do |position|
+    shorter = order.dup
+    removed = shorter.delete_at(position)
+    yield shorter
+    missing.each { |declaration| yield shorter.dup.insert(position, declaration) }
+    {4_u8, 8_u8, 16_u8}.each do |change|
+      changed = order.dup
+      changed[position] ^= change
+      yield changed
+    end
+    order.size.to_u8.times do |destination|
+      yield shorter.dup.insert(destination, removed) if position != destination
+    end
+  end
+  order.each_permutation { |permutation| yield permutation unless permutation == order }
+end
+
+private def with_capture_order(visitor : Crystal::CodeGenVisitor, program : Crystal::Program, order : Array(UInt8), & : -> Nil) : Nil
+  caller = visitor.context
+  prior = caller.closure_vars
+  visitor.with_initializer_context(program) do
+    scope = visitor.context
+    scope.closure_vars.should be_nil, "A new initializer sees none of the saved declarations"
+    vars = Crystal::MetaVars.new
+    expected = [] of Crystal::MetaVar
+    order.each do |declaration|
+      type = (declaration & 8_u8) == 0 ? program.uint8 : program.nil
+      local = Crystal::MetaVar.new("v#{declaration & 7_u8}", type)
+      local.mark_as_closured
+      if (declaration & 16_u8) == 0
+        local.context = program
+        expected << local
+      else
+        local.context = program.file_module("caller.cr")
+      end
+      vars[local.name] = local
+    end
+    scope.closure_vars = saved = visitor.closured_vars(vars)
+    saved.should eq(expected.empty? ? nil : expected), "Initial captures follow the declared order"
+    yield
+    visitor.context.should be(scope), "A nested edit restores the enclosing scope"
+    scope.closure_vars.should be(saved), "A nested edit preserves the saved list itself"
+    fresh = visitor.closured_vars(vars)
+    {saved, fresh}.each do |list|
+      if expected.empty?
+        list.should be_nil, "No declarations in this initializer means no private closure"
+      else
+        raise "Every declaration still in the initializer needs its own capture" unless list
+        list.size.should eq(expected.size), "A closure has exactly its own declarations"
+        expected.size.to_u8.times do |position|
+          list[position].should be(expected[position]), "Each saved and fresh position belongs to the original declaration in source order"
+        end
+      end
+    end
+  end
+  visitor.context.should be(caller), "Every edit returns to the caller that made it"
+  caller.closure_vars.should be(prior), "Every edit leaves the caller's saved positions intact"
+end
+
 describe Crystal::CodeGenVisitor do
+  describe "#needs_closure_slot?" do
+    it "includes a program capture for a field without an explicit owner" do
+      result = semantic("nil")
+      visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+      variable = Crystal::MetaVar.new("counter", result.program.uint8)
+      variable.context = result.program
+      variable.mark_as_closured
+      visitor.needs_closure_slot?(variable, nil).should be_true
+      visitor.finish
+    end
+
+    context "at the boundary" do
+      it "assigns each captured local to its declaring scope for every owner and value state" do
+        result = semantic("nil")
+        program = result.program
+        visitor = Crystal::CodeGenVisitor.new(program, result.node, debug: Crystal::Debug::None)
+        method = Crystal::Def.new("make")
+        block = Crystal::Block.new
+        file = program.file_module("fields.cr")
+        unrelated = Crystal::Def.new("make")
+        sources = [nil, program, method, block, file, unrelated]
+        # The row lists every source whose captures belong to this scope.
+        owners = [
+          {nil, [nil, program]},
+          {program, [program]},
+          {method, [method]},
+          {block, [block]},
+          {file, [file]},
+        ]
+        cases = 0_u8
+        owners.each do |owner, permitted|
+          sources.each do |source|
+            {nil, program.no_return, program.nil, program.uint8}.each do |type|
+              {false, true}.each do |captured|
+                local = Crystal::MetaVar.new("counter", type)
+                local.context = source
+                local.mark_as_closured if captured
+                vars = Crystal::MetaVars.new
+                vars[local.name] = local
+                belongs = permitted.any? { |scope| scope.same?(source) }
+                expected = captured && type != program.no_return && belongs
+                visitor.needs_closure_slot?(local, owner).should eq(expected),
+                  "A capture belongs only to its declaring scope or to the field that owns a program local"
+                selected = visitor.closured_vars(vars, owner)
+                if expected && type
+                  selected.should eq([local]), "Every typed capture with a returning value gets one field, even Nil"
+                else
+                  selected.should be_nil, "A missing type, nonreturning assignment or foreign local adds no field"
+                end
+                cases += 1_u8
+              end
+            end
+          end
+        end
+        cases.should eq(240)
+        visitor.finish
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves program captures out of an explicit block" do
+        result = semantic("nil")
+        visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+        variable = Crystal::MetaVar.new("counter", result.program.uint8)
+        variable.context = result.program
+        variable.mark_as_closured
+        visitor.needs_closure_slot?(variable, Crystal::Block.new).should be_false
+        visitor.finish
+      end
+    end
+  end
+
+  describe "#with_initializer_context" do
+    it "keeps the caller's locals when an initializer declares the same name" do
+      result = semantic("nil")
+      visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+      caller = visitor.context
+      local = Crystal::CodeGenVisitor::LLVMVar.new(visitor.last, result.program.nil)
+      caller.vars["counter"] = local
+      visitor.with_initializer_context(result.program.uint8.metaclass) do
+        visitor.context.vars.empty?.should be_true
+        visitor.context.vars["counter"] = Crystal::CodeGenVisitor::LLVMVar.new(visitor.last, result.program.nil)
+      end
+      visitor.context.vars["counter"].should be(local)
+      visitor.finish
+    end
+
+    context "at the boundary" do
+      it "keeps the saved captures across every pair of edits to four declarations" do
+        result = semantic("nil")
+        visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+        starts = 0_u8
+        edits = 0_u16
+        paths = 0_u32
+        (0_u8..4_u8).each do |length|
+          [0_u8, 1_u8, 2_u8, 3_u8].each_permutation(length.to_i32) do |initial|
+            starts += 1_u8
+            with_capture_order(visitor, result.program, initial) do
+              each_capture_edit(initial) do |middle|
+                edits += 1_u16
+                with_capture_order(visitor, result.program, middle) do
+                  each_capture_edit(middle) do |final|
+                    paths += 1_u32
+                    with_capture_order(visitor, result.program, final) { }
+                  end
+                end
+              end
+            end
+          end
+        end
+        starts.should eq(65)
+        edits.should eq(2_317)
+        paths.should eq(94_577)
+        visitor.finish
+      end
+
+      it "isolates all six closure fields before, during and after each normal or exceptional return" do
+        result = semantic("nil")
+        program = result.program
+        visitor = Crystal::CodeGenVisitor.new(program, result.node, debug: Crystal::Debug::None)
+        caller = visitor.context
+        locals = caller.vars
+        parent = caller.clone
+        counter = Crystal::MetaVar.new("counter", program.uint8)
+        pointer = caller.fun.params[1]
+        owner = program.uint8.metaclass
+        cases = 0_u8
+        64_u8.times do |mask|
+          captures = (mask & 1_u8) == 0 ? nil : [counter]
+          layout = (mask & 2_u8) == 0 ? nil : pointer.type
+          address = (mask & 4_u8) == 0 ? nil : pointer
+          skip = (mask & 8_u8) != 0
+          enclosing = (mask & 16_u8) == 0 ? nil : parent
+          receiver = (mask & 32_u8) == 0 ? nil : program.string
+          caller.closure_vars = captures
+          caller.closure_type = layout
+          caller.closure_ptr = address
+          caller.closure_skip_parent = skip
+          caller.closure_parent_context = enclosing
+          caller.closure_self = receiver
+          {false, true}.each do |stop|
+            visitor.context.should be(caller)
+            stopped = false
+            begin
+              visitor.with_initializer_context(owner) do
+                inner = visitor.context
+                inner.should_not be(caller), "The initializer always gets its own context"
+                inner.type.should be(owner), "Self belongs to the initializer's namespace"
+                inner.vars.should_not be(locals), "The initializer has its own local table"
+                inner.vars.empty?.should be_true, "A caller local is invisible at entry"
+                inner.closure_vars.should be_nil, "A field never inherits the caller's capture list"
+                inner.closure_type.should be_nil, "A field never inherits the caller's LLVM layout"
+                inner.closure_ptr.should be_nil, "A field never writes through the caller's closure pointer"
+                inner.closure_skip_parent.should be_false, "A new closure starts without a skipped parent"
+                inner.closure_parent_context.should be_nil, "A field never inherits the caller's parent"
+                inner.closure_self.should be_nil, "A field never inherits the caller's captured self"
+                inner.closure_vars = [counter]
+                inner.closure_self = program.uint8
+                visitor.with_initializer_context(program) do
+                  visitor.context.closure_vars.should be_nil, "Each nested initializer owns its captures"
+                  visitor.context.closure_self.should be_nil, "Each nested initializer owns its self"
+                end
+                visitor.context.should be(inner), "A nested return restores the enclosing initializer"
+                inner.closure_self.should be(program.uint8)
+                raise "initializer stopped" if stop
+              end
+            rescue error
+              raise error unless stop && error.message == "initializer stopped"
+              stopped = true
+            end
+            stopped.should eq(stop), "An initializer error reaches its caller exactly once"
+            visitor.context.should be(caller), "Returning or raising restores the original caller"
+            caller.type.should be(program)
+            caller.vars.should be(locals)
+            caller.closure_vars.should be(captures), "The caller retains its exact captures"
+            caller.closure_type.should eq(layout), "The caller retains its LLVM layout"
+            caller.closure_ptr.should eq(address), "The caller retains its closure pointer"
+            caller.closure_skip_parent.should eq(skip), "The caller retains its parent traversal rule"
+            caller.closure_parent_context.should be(enclosing), "The caller retains its exact parent"
+            caller.closure_self.should be(receiver), "The caller retains its captured self"
+            cases += 1_u8
+          end
+        end
+        cases.should eq(128)
+        caller.reset_closure
+        visitor.finish
+      end
+    end
+
+    context "just past the boundary" do
+      it "restores the outermost caller when two initializers unwind together" do
+        result = semantic("nil")
+        visitor = Crystal::CodeGenVisitor.new(result.program, result.node, debug: Crystal::Debug::None)
+        caller = visitor.context
+        expect_raises(Exception, "nested exit") do
+          visitor.with_initializer_context(result.program.string) do
+            visitor.with_initializer_context(result.program.uint8.metaclass) { raise "nested exit" }
+          end
+        end
+        visitor.context.should be(caller)
+        visitor.finish
+      end
+    end
+  end
+
   describe "#closured_vars" do
     it "keeps a getter's captured local per instance (#634)" do
       run(<<-'CRYSTAL').to_b.should be_true

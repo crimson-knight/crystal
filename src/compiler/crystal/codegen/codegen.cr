@@ -2361,11 +2361,11 @@ module Crystal
       end
     end
 
-    # A field initializer allocates its own locals without a Def or Block.
-    # The semantic visitor can give those locals the program as their owner.
-    # Apply the same ownership check to stack and closure allocation so a
-    # captured local gets exactly one home. Preserve ownerless captures too.
-    private def needs_closure_slot?(variable : MetaVar, owner : ASTNode | NonGenericModuleType | Nil) : Bool
+    # Returns whether *variable* belongs in the closure of *owner*. Both
+    # allocators use this decision so each capture gets exactly one home.
+    # A field initializer has no Def or Block. Its locals can belong to the
+    # program or have no recorded owner.
+    def needs_closure_slot?(variable : MetaVar, owner : ASTNode | NonGenericModuleType | Nil) : Bool
       variable.closure_in?(owner) || (!owner && variable.closure_in?(@program))
     end
 
@@ -2580,14 +2580,7 @@ module Crystal
       initializers.each do |init|
         ivar = real_type.lookup_instance_var(init.name)
 
-        with_cloned_context do
-          # Instance var initializers must run with "self"
-          # properly set up to the type being allocated
-          context.type = real_type.metaclass
-          context.vars = LLVMVars.new
-          # The field owns its captures even when allocate is emitted in
-          # a block or method that already has a closure parent or self.
-          context.reset_closure
+        with_initializer_context(real_type.metaclass) do
           alloca_vars init.meta_vars
 
           request_value(init.value)
