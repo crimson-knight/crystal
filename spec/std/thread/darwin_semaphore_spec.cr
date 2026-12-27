@@ -72,10 +72,17 @@ require "../spec_helper"
         fail_with(error)
       end
 
+      # A change that discards read_flags can still pass a literal word
+      # to the OS. Record the loss as a value so the same assertion runs.
+      def set_flags(fd : Int32, constant : Int32) : Nil
+        set_flags(fd, ObservedFlags.new(constant, "(_ bv#{constant.to_u32!} 32)"))
+      end
+
       def set_flags(fd : Int32, update : ObservedFlags) : Nil
         @list_of_steps << "write:#{fd}"
         fd.should eq(@handle.address.to_i32), "Update the acquired descriptor"
         @expression = update.expression
+        @expression.should contain("prior"), "Preserve the flags read from the acquired descriptor"
         @native.set_flags(@failure.write? ? -1 : fd, update.bits)
       rescue error : IO::Error
         fail_with(error)
@@ -132,6 +139,9 @@ require "../spec_helper"
     end
 
     fd = failure.open? ? "-" : trial.handle.address.to_s
+    if initialized
+      trial.list_of_steps.first.should eq("lock"), "Lock a worker before acquisition"
+    end
     steps = [] of String
     steps << "lock" if initialized
     steps << "open:#{LibC::O_CREAT | LibC::O_EXCL}"
