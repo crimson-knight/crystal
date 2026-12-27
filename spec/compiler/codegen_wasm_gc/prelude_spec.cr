@@ -394,6 +394,29 @@ describe "WasmGC live prefixes" do
 
     context "just past the boundary" do
       it "rejects source overrun, wrapped offsets and a missing count" do
+        source_only = <<-'CRYSTAL'
+          source = Buffer(UInt8).new(1_u32)
+          source[0_u32] = 7_u8
+          dest = Buffer(UInt8).new(2_u32)
+          dest[0_u32] = 3_u8
+          dest[1_u32] = 5_u8
+          puts dest[0_u32]
+          puts dest[1_u32]
+          begin
+            dest.copy_from(source, 0_u32, 2_u32)
+          rescue error : IndexError
+            puts error.message
+            puts dest[0_u32]
+            puts dest[1_u32]
+          end
+          dest.copy_from(source, 1_u32, 1_u32)
+          puts dest[0_u32]
+          puts dest[1_u32]
+          CRYSTAL
+        {false, true}.each do |release|
+          actual = run_managed_source(source_only, release: release, native_difference: "Buffer is specific to the managed prelude")
+          actual.should eq("3\n5\nInvalid buffer prefix\n3\n5\n3\n7\n")
+        end
         prefix = "b = Buffer(UInt8).new(1_u32)\n"
         {"0_u32, 2_u32", "4294967295_u32, 0_u32"}.each do |range|
           run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")

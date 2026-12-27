@@ -2,6 +2,45 @@ require "./spec_helper"
 require "digest/sha256"
 
 describe "wasm32-gc refusals" do
+  describe "Box(T)" do
+    it "keeps a namespaced application's type separate from the native box" do
+      require_wasm_gc_tools
+      source = <<-'CRYSTAL'
+        module Application
+          class Box
+            def initialize(@value : Int32)
+            end
+            def value : Int32
+              @value
+            end
+          end
+        end
+        puts Application::Box.new(3).value
+        CRYSTAL
+      run_managed_source(source).should eq("3\n")
+      run_managed_source(source, release: true).should eq("3\n")
+    end
+
+    context "at the boundary" do
+      it "allows reopening the generic to declare an independent class method" do
+        require_wasm_gc_tools
+        source = "class Box(T)\n  def self.unit : Int32\n    4\n  end\nend\nputs Box(Int32).unit"
+        run_managed_source(source).should eq("4\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "requires the native object field and refuses the pointer bridge" do
+        source = "class Box\n  def initialize(@number : Int32)\n  end\nend\nBox.new(4)"
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:2:7/) { compile_refusal(source, release: release) }
+          (error.message || "").should contain("doesn't explicitly initialize instance variable '@object' of Box(T)")
+        end
+        expect_refusal(1, "the native Box(T) pointer bridge", "Box(Int32).new(1)")
+      end
+    end
+  end
+
   describe "#spawn" do
     it "leaves an explicit method receiver in the program's control" do
       require_wasm_gc_tools

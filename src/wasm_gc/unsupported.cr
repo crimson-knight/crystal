@@ -31,3 +31,12 @@ end
 macro pp!(*exps)
   {% raise "wasm32-gc does not support the pp! macro" %}
 end
+
+# Preserve the native parameter and field when a program reopens Box.
+# The bridge to a C pointer is unavailable on this target.
+class Box(T)
+  # Reports an attempt to use the native box constructor.
+  def initialize(@object : T)
+    {% raise "wasm32-gc does not support the native Box(T) pointer bridge" %}
+  end
+end
