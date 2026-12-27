@@ -1,3 +1,5 @@
+# crystal: strict
+
 require "json"
 
 module Crystal
@@ -16,7 +18,45 @@ module Crystal
     getter list_of_flags : Array(String) = [] of String
     getter macro_shell_answers_by_command : Hash(String, String) = {} of String => String
 
-    def initialize(@target, @list_of_flags = [] of String, @macro_shell_answers_by_command = {} of String => String)
+    # A profile with just a target starts with independent empty flag and
+    # command collections.
+    def initialize(
+      @target : String,
+      @list_of_flags : Array(String) = [] of String,
+      @macro_shell_answers_by_command : Hash(String, String) = {} of String => String,
+    )
+    end
+
+    # Checks the normalized architecture before the frontend asks for the
+    # pointer and size widths defined by `Codegen::Target`.
+    def self.checked_target(triple : String) : Codegen::Target
+      target = Codegen::Target.new(triple)
+      unless target.architecture.in?("aarch64", "x86_64", "arm", "i386", "wasm32", "avr")
+        raise Codegen::Target::Error.new("unsupported target architecture: #{target.architecture}")
+      end
+      target
+    end
+
+    # Configures a fresh program after selecting its target. With no explicit
+    # paths, the project lib and each lib search root are dependency paths.
+    # Explicit paths replace both defaults, as in the native command.
+    def self.configure_warnings(program : Program, list_of_excluded_warning_paths : Array(String)) : Nil
+      # Expanding an empty path would hide warnings across the whole project.
+      if list_of_excluded_warning_paths.any?(&.empty?)
+        raise Crystal::Error.new("warning exclusion path must not be empty")
+      end
+
+      warnings = program.warnings
+      if list_of_excluded_warning_paths.empty?
+        warnings.exclude_lib_path = true
+        program.crystal_path.entries.each do |entry|
+          root = File.expand_path(entry)
+          warnings.exclude_path(root) if File.basename(root) == "lib"
+        end
+      else
+        warnings.exclude_lib_path = false
+        list_of_excluded_warning_paths.each { |path| warnings.exclude_path(path) }
+      end
     end
 
     def self.load(path : String) : self
