@@ -800,7 +800,8 @@ describe "WasmGC representation boundaries" do
     context "just past the boundary" do
       it "refuses unsupported 128-bit literals" do
         run_managed_source("puts 9223372036854775807_i64").should eq("9223372036854775807\n")
-        expect_raises(ArgumentError, /unsupported number/) { managed_layout("v = 1_i128") }
+        expect_refusal(1_u8, "Int128 (unsupported number)", "v = 1_i128")
+        expect_refusal(1_u8, "UInt128 (unsupported number)", "v = 1_u128")
       end
     end
   end

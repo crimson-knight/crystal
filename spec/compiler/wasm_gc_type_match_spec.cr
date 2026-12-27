@@ -254,6 +254,48 @@ describe Crystal::WasmGC::TypePlanner do
 end
 
 describe Crystal::WasmGC::SemanticChecks do
+  describe ".check_layout" do
+    it "agrees with integer storage for the largest scalar widths" do
+      program = Crystal::Program.new
+      plan = Crystal::WasmGC::TypePlanner.new(program, Crystal::WasmGC::ModuleBuilder.new)
+      {program.int64, program.uint64}.each do |word|
+        plan.storage(word).should eq(0x7e_u8)
+        Crystal::WasmGC::SemanticChecks.check_layout(Crystal::SizeOf.new(Crystal::Var.new("word")), word).should be_nil
+      end
+    end
+
+    context "at the boundary" do
+      it "accepts both size and alignment at eight bytes" do
+        program = Crystal::Program.new
+        Crystal::WasmGC::SemanticChecks.check_layout(Crystal::SizeOf.new(Crystal::Var.new("word")), program.uint64).should be_nil
+        Crystal::WasmGC::SemanticChecks.check_layout(Crystal::AlignOf.new(Crystal::Var.new("word")), program.uint64).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses the ninth byte, both native wide words and an unresolved query" do
+        program = Crystal::Program.new
+        plan = Crystal::WasmGC::TypePlanner.new(program, Crystal::WasmGC::ModuleBuilder.new)
+        # There is no nine-byte source type. Put one directly at the
+        # boundary shared by the front end and the storage planner.
+        ninth = Crystal::IntegerType.new(program, program, "Word72", program.int, 9, 10, :u128)
+        {ninth, program.int128, program.uint128}.each do |word|
+          expect_raises(Crystal::WasmGC::Unsupported, "#{word} (unsupported number)") { plan.storage(word) }
+          message = "wasm32-gc does not support the memory layout of #{word}"
+          expect_raises(Crystal::TypeException, message) do
+            Crystal::WasmGC::SemanticChecks.check_layout(Crystal::SizeOf.new(Crystal::Var.new("word")), word)
+          end
+          expect_raises(Crystal::TypeException, message) do
+            Crystal::WasmGC::SemanticChecks.check_layout(Crystal::AlignOf.new(Crystal::Var.new("word")), word)
+          end
+        end
+        expect_raises(Crystal::TypeException, "wasm32-gc does not support the memory layout of missing") do
+          Crystal::WasmGC::SemanticChecks.check_layout(Crystal::SizeOf.new(Crystal::Var.new("missing")), nil)
+        end
+      end
+    end
+  end
+
   describe ".check_query" do
     it "checks the library family for every receiver before answering a runtime or macro query" do
       program = semantic(<<-'CRYSTAL').program

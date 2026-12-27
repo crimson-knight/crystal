@@ -16,8 +16,8 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "distinguishes an uninitialized slot and a missing key" do
-        expect_raises(Exception, /Index out of bounds/) { run_managed_source("puts Array(UInt8).new[0_u8]") }
-        expect_raises(Exception, /Missing hash key/) { run_managed_source(%(puts Hash(String, UInt8).new["x"])) }
+        run_managed_source("puts Array(UInt8).new[0_u8]", exit_code: 1_u8, error_text: "Index out of bounds\n").should eq("")
+        run_managed_source(%(puts Hash(String, UInt8).new["x"]), exit_code: 1_u8, error_text: "Missing hash key\n").should eq("")
       end
     end
   end
@@ -60,7 +60,9 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects a missing operand" do
-        expect_raises(Exception, /wrong number of arguments/) { run_managed_source(%("a".==())) }
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#==' \(given 0, expected 1\)$/) do
+          compile_refusal(%("a".==()))
+        end
       end
     end
   end
@@ -79,8 +81,8 @@ describe "WasmGC prelude" do
     context "just past the boundary" do
       it "returns nil beyond the last byte and rejects an absent index" do
         run_managed_source(%(puts "absent" unless "é".byte_at?(2_u32))).should eq("absent\n")
-        expect_raises(Exception, /wrong number of arguments/) do
-          run_managed_source(%("é".byte_at?))
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#byte_at\?' \(given 0, expected 1\)$/) do
+          compile_refusal(%("é".byte_at?))
         end
       end
     end
@@ -113,8 +115,8 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "refuses an omitted message or exception" do
-        expect_raises(Exception, /wrong number of arguments/) do
-          run_managed_source("raise")
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'raise' \(given 0, expected 1\)$/) do
+          compile_refusal("raise")
         end
       end
     end
@@ -140,8 +142,8 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects a reference buffer" do
-        expect_raises(Exception, /Buffer\(UInt8\)/) do
-          run_managed_source("puts String.from_buffer(Buffer(String).new(1_u32))")
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'String\.from_buffer' to be Buffer\(UInt8\), not Buffer\(String\)$/) do
+          compile_refusal("puts String.from_buffer(Buffer(String).new(1_u32))")
         end
       end
     end
@@ -171,12 +173,8 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects source and destination overruns before copying" do
-        expect_raises(Exception, /Invalid buffer prefix/) do
-          run_managed_source("Buffer(UInt8).new(1_u32).resized(2_u32, 2_u32)", native_difference: "Buffer is specific to the managed prelude")
-        end
-        expect_raises(Exception, /Invalid buffer prefix/) do
-          run_managed_source("Buffer(UInt8).new(2_u32).resized(1_u32, 2_u32)", native_difference: "Buffer is specific to the managed prelude")
-        end
+        run_managed_source("Buffer(UInt8).new(1_u32).resized(2_u32, 2_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
+        run_managed_source("Buffer(UInt8).new(2_u32).resized(1_u32, 2_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
       end
     end
   end
@@ -221,8 +219,8 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects an element of a different type" do
-        expect_raises(Exception, /UInt8/) do
-          run_managed_source(%(Array(UInt8).new << "wrong"))
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(UInt8\)#<<' to be UInt8, not String$/) do
+          compile_refusal(%(Array(UInt8).new << "wrong"))
         end
       end
     end
@@ -274,9 +272,7 @@ describe "WasmGC prelude" do
       end
 
       it "refuses to write an unused slot even when capacity remains" do
-        expect_raises(Exception, /Index out of bounds/) do
-          run_managed_source("Array(UInt8).new(1_u8)[0_u32] = 0_u8")
-        end
+        run_managed_source("Array(UInt8).new(1_u8)[0_u32] = 0_u8", exit_code: 1_u8, error_text: "Index out of bounds\n").should eq("")
       end
     end
   end
@@ -305,9 +301,7 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "raises for the first index after the string" do
-        expect_raises(Exception, /Index out of bounds/) do
-          run_managed_source(%(puts "é".byte_at(2_u8)))
-        end
+        run_managed_source(%(puts "é".byte_at(2_u8)), exit_code: 1_u8, error_text: "Index out of bounds\n").should eq("")
       end
     end
   end
@@ -318,6 +312,10 @@ describe "WasmGC sizes and indexes" do
 
   it "subtracts past zero from the size of an array, a hash and a string" do
     source = <<-'CRYSTAL'
+      # These public results participate in overload selection as Int32.
+      puts [1, 2].size.is_a?(Int32)
+      puts Hash(String, Int32).new.size.is_a?(Int32)
+      puts "é".bytesize.is_a?(Int32)
       puts [1, 2].size - 3
       puts Hash(String, Int32).new.size - 1
       puts "é".bytesize - 4
@@ -325,7 +323,9 @@ describe "WasmGC sizes and indexes" do
       size = [1].size
       puts size
       CRYSTAL
-    run_managed_source(source).should eq("-1\n-1\n-2\n1\n")
+    expected = "true\ntrue\ntrue\n-1\n-1\n-2\n1\n"
+    run_managed_source(source).should eq(expected)
+    run_managed_source(source, release: true).should eq(expected)
   end
 
   it "counts a negative index from the end and refuses one before the first element" do
@@ -386,7 +386,9 @@ describe "WasmGC live prefixes" do
         {"0_u32, 2_u32", "4294967295_u32, 0_u32"}.each do |range|
           run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
         end
-        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("#{prefix}b.copy_from(b, 0_u32)") }
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Buffer\(UInt8\)#copy_from' \(given 2, expected 3\)$/) do
+          compile_refusal("#{prefix}b.copy_from(b, 0_u32)")
+        end
       end
     end
   end
@@ -442,7 +444,9 @@ describe "WasmGC live prefixes" do
 
     context "just past the boundary" do
       it "rejects a logical size one past the backing array" do
-        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("String::Builder.new.to_s(0_u32)") }
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String::Builder#to_s' \(given 1, expected 0\)$/) do
+          compile_refusal("String::Builder.new.to_s(0_u32)")
+        end
         run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
       end
     end

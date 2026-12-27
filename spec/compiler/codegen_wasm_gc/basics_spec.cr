@@ -108,7 +108,9 @@ describe "WasmGC language basics" do
     context "just past the boundary" do
       it "requires exactly one operand" do
         run_managed_source("puts !false").should eq("true\n")
-        expect_raises(Exception, /unexpected|expecting/) { run_managed_source("!") }
+        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/) do
+          compile_refusal("!")
+        end
       end
     end
   end
@@ -134,7 +136,9 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects 1.%() with missing input" do
-        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("1.%()") }
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#%' \(given 0, expected 1\)$/) do
+          compile_refusal("1.%()")
+        end
       end
     end
   end
@@ -159,7 +163,9 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects 1.//() with missing input" do
-        expect_raises(Exception, /wrong number of arguments/) { run_managed_source("1.//()") }
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#\/\/' \(given 0, expected 1\)$/) do
+          compile_refusal("1.//()")
+        end
       end
     end
   end
@@ -238,7 +244,9 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects [1].each with missing input" do
-        expect_raises(Exception, /block/) { run_managed_source("[1].each") }
+        expect_raises(ManagedCompilationError, /^Error: 'Array\(Int32\)#each' is expected to be invoked with a block, but no block was given$/) do
+          compile_refusal("[1].each")
+        end
       end
     end
   end
@@ -291,8 +299,12 @@ describe "Crystal::LiteralExpander" do
     context "just past the boundary" do
       it "rejects an untyped empty literal and a mismatched element" do
         run_managed_source("puts ![1]").should eq("false\n")
-        expect_raises(Exception, /empty array|empty arrays|array type|use .* of/) { run_managed_source("[]") }
-        expect_raises(Exception, /Int32/) { run_managed_source(%(["x"] of Int32)) }
+        expect_raises(ManagedCompilationError, /^Error: for empty arrays use '\[\] of ElementType'$/) do
+          compile_refusal("[]")
+        end
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(Int32\)#<<' to be Int32, not String$/) do
+          compile_refusal(%(["x"] of Int32))
+        end
       end
     end
   end

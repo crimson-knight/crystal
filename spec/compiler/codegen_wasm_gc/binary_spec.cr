@@ -54,8 +54,10 @@ describe Crystal::WasmGC::Binary do
   describe "#length_constant" do
     it "encodes length constant bytes" do
       binary = Crystal::WasmGC::Binary.new
+      binary.length_constant(0_u32)
+      binary.bytes.should eq(Bytes[0x41, 0])
       binary.length_constant(1)
-      binary.bytes.should eq(Bytes[0x41, 1])
+      binary.bytes.should eq(Bytes[0x41, 0, 0x41, 1])
     end
 
     context "at the boundary" do
@@ -69,6 +71,7 @@ describe Crystal::WasmGC::Binary do
     context "just past the boundary" do
       it "rejects input outside the parameter type" do
         expect_raises(ArgumentError, /UInt32/) { check_binary_call("length_constant(-1)") }
+        expect_raises(ArgumentError, /wrong number of arguments/) { check_binary_call("length_constant()") }
       end
 
       it "preserves the positive sign of the length" do

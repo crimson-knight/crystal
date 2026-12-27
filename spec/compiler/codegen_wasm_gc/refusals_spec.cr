@@ -285,8 +285,8 @@ describe "wasm32-gc refusals" do
 
       it "gives the native size of a scalar" do
         require_wasm_gc_tools
-        source = "puts sizeof(Bool)\nputs sizeof(Char)\nputs sizeof(Int64)\nputs alignof(UInt16)"
-        run_managed_source(source).should eq("1\n4\n8\n2\n")
+        source = "puts sizeof(Bool)\nputs sizeof(Char)\nputs sizeof(Int64)\nputs alignof(UInt16)\nputs sizeof(UInt64)\nputs alignof(Int64)\nputs alignof(UInt64)"
+        run_managed_source(source).should eq("1\n4\n8\n2\n8\n8\n8\n")
       end
 
       it "distinguishes a method named spawn from bare spawn" do
@@ -298,10 +298,18 @@ describe "wasm32-gc refusals" do
 
     context "just past the boundary" do
       it "detects a spawn block" do
-        error = expect_raises(ManagedCompilationError, /refusal\.cr:1:1/) do
-          compile_refusal(%(spawn { puts "later" }))
+        {"spawn { puts \"later\" }", "spawn { }", "spawn { 1 }", "spawn { raise \"early\" }", "spawn(name: \"name\") { 3 }"}.each do |call|
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:1:1/) { compile_refusal(call) }
+          (error.message || "").should contain("wasm32-gc does not support fibers (spawn)")
         end
-        (error.message || "").should contain("wasm32-gc does not support fibers (spawn)")
+      end
+
+      it "refuses size and alignment for the next integer width after 64 bits" do
+        {"Int128", "UInt128"}.each do |name|
+          {"sizeof", "alignof"}.each do |operation|
+            expect_refusal(1_u8, "the memory layout of #{name}", "puts #{operation}(#{name})")
+          end
+        end
       end
 
       it "refuses calls that the native library's macros take from a method of the program" do

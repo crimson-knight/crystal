@@ -16,8 +16,8 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "publishes nothing for an incomplete expression" do
-        expect_raises(Exception, /expecting|unterminated|unexpected/) do
-          run_managed_source("puts (")
+        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/) do
+          compile_refusal("puts (")
         end
       end
     end
@@ -36,8 +36,8 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "fails on an unresolved name before emitting a module" do
-        expect_raises(Exception, /undefined local variable or method 'missing_text'/) do
-          run_managed_source("puts missing_text")
+        expect_raises(ManagedCompilationError, /^Error: undefined local variable or method 'missing_text' for top-level$/) do
+          compile_refusal("puts missing_text")
         end
       end
     end
@@ -56,8 +56,8 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "keeps an unknown target on the normal target diagnostic path" do
-        expect_raises(Exception, /Invalid target triple: wasm32-gcx/) do
-          run_managed_source(%(puts "hello"), "wasm32-gcx")
+        expect_raises(ManagedCompilationError, /^Error: Invalid target triple: wasm32-gcx$/) do
+          compile_refusal(%(puts "hello"), target: "wasm32-gcx")
         end
       end
     end
@@ -81,14 +81,14 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "rejects a missing argument in semantic analysis" do
-        expect_raises(Exception, /wrong number of arguments/) do
-          run_managed_source("puts")
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 0, expected 1\)$/) do
+          compile_refusal("puts")
         end
       end
 
       it "rejects an extra argument in semantic analysis" do
-        expect_raises(Exception, /wrong number of arguments/) do
-          run_managed_source(%(puts "a", "b"))
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 2, expected 1\)$/) do
+          compile_refusal(%(puts "a", "b"))
         end
       end
     end

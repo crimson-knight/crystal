@@ -299,8 +299,8 @@ describe "Crystal::WasmGC::Frame" do
 
     context "just past the boundary" do
       it "refuses a reference to an unbound source name" do
-        expect_raises(Exception, /undefined local variable or method 'missing_local'/) do
-          run_managed_source("puts missing_local")
+        expect_raises(ManagedCompilationError, /^Error: undefined local variable or method 'missing_local' for top-level$/) do
+          compile_refusal("puts missing_local")
         end
       end
     end

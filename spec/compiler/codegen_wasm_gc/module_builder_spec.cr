@@ -401,8 +401,9 @@ describe Crystal::WasmGC::ModuleBuilder do
         builder = Crystal::WasmGC::ModuleBuilder.new
         slot = builder.add_struct(nil, [0x7f_u8] of Storage, mutable: false)
         before = builder.encode
-        expect_raises(KeyError) { builder.mark_mutable(1_u32, 0_u32) }
-        expect_raises(IndexError) { builder.mark_mutable(slot, 1_u32) }
+        expect_raises(KeyError, "Missing hash key: 1") { builder.mark_mutable(1_u32, 0_u32) }
+        builder.encode.should eq(before)
+        expect_raises(IndexError, "Index out of bounds") { builder.mark_mutable(slot, 1_u32) }
         builder.encode.should eq(before)
       end
     end
