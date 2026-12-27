@@ -244,9 +244,10 @@ env:
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
-    scripts/check_macos_compiler_links.sh scripts/macos_toolchain.rb scripts/wasm32-tools.sh
+    scripts/check_macos_compiler_links.sh scripts/macos_toolchain.rb scripts/mac_extension.rb
+    scripts/wasm32-tools.sh
     scripts/check_spec_group_files_ran.sh
-    scripts/run_mac_incremental.py
+    scripts/run_fork_incremental.py
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
@@ -260,14 +261,16 @@ env:
     src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
     src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
     src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
-    src/crystal/mica/regex/cache_pool.cr src/crystal/big_num.cr src/crystal/big_num/**
+    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding.cr src/crystal/mica/encoding/**
+    src/crystal/big_num.cr src/crystal/big_num/**
     src/float32x4.cr src/int32x4.cr
     spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
     spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
     spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
     spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
     spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
-    spec/std/crystal/mica/regex/** spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/regex* spec/std/regex/** spec/support/thread.cr
+    spec/std/crystal/big_num* spec/std/crystal/big_num/**
     spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
 
 jobs:
@@ -591,6 +594,8 @@ jobs:
       BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
       WASM_LIBS_VERSION: 0.0.3
       WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      NODE_VERSION: 24.24.0
+      NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
       WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
     defaults:
       run:
@@ -601,7 +606,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen and the wasm32 libraries, verified by sha256
+      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen, Node and the wasm32 libraries, verified by sha256
         run: |
           mkdir -p .ci/tools/bin .ci/wasm-libs "$RUNNER_TEMP/downloads"
           cd "$RUNNER_TEMP/downloads"
@@ -627,9 +632,18 @@ jobs:
           curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
           echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
           tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+
+          curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
+          echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -
+          tar -xJf node.tar.xz "node-v${NODE_VERSION}-linux-x64/bin/node"
+          install -m 755 "node-v${NODE_VERSION}-linux-x64/bin/node" "$GITHUB_WORKSPACE/.ci/tools/bin/node"
           rm -rf "$RUNNER_TEMP/downloads"
 
           "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+
+      - name: Build and load browser source bundles
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/build_bundle_spec.mjs
 
       - name: Prepare the build image
         run: |
@@ -678,6 +692,14 @@ jobs:
       - name: Run the SIMD specs under wasmtime (scalar fallback)
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
+
+      - name: Check WASI file handles and guest memory
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/crystal_wasi_fs_spec.mjs
+
+      - name: Verify browser frontend asset pairs
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs
 
       - name: Run the wasm32 build specs (wasm-ld, Binaryen)
         timeout-minutes: 30
@@ -818,6 +840,7 @@ jobs:
     timeout-minutes: 100
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
+      extension: ${{ steps.digest.outputs.extension }}
     defaults:
       run:
         shell: bash
@@ -927,6 +950,7 @@ jobs:
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           {
             echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config"
+            echo "LLVM_BOTTLE_SHA256=$(awk '$1 == "llvm@21" {print $4}' <<< "$HOMEBREW_BOTTLE_PINS")"
             echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib"
             echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
           } >> "$GITHUB_ENV"
@@ -943,9 +967,11 @@ jobs:
         run: scripts/test/check_macos_compiler_links_test.sh
 
       - name: Build the compiler from this branch
+        id: extension
         run: |
           crystal --version
           "$LLVM_CONFIG" --version
+          /usr/bin/ruby --disable-gems scripts/mac_extension.rb prepare
           make crystal stats=1
           bin/crystal --version
 
@@ -973,15 +999,20 @@ jobs:
 
       - name: Publish the compiler SHA-256
         id: digest
+        env:
+          BUILT_EXTENSION: ${{ steps.extension.outputs.built }}
         run: |
           digest="$(shasum -a 256 .build/crystal)"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          EXPECTED_SHA256="${digest%% *}" /usr/bin/ruby --disable-gems scripts/mac_extension.rb publish
 
       - name: Share the release compiler with this platform's slices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compiler-macos-arm64
-          path: .build/crystal
+          path: |
+            .build/crystal
+            .build/llvm_ext.o
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
@@ -1018,8 +1049,9 @@ jobs:
       - name: Verify and install the compiler before running any specs
         env:
           EXPECTED_SHA256: ${{ needs.macos-build.outputs.sha256 }}
+          EXPECTED_EXTENSION: ${{ needs.macos-build.outputs.extension }}
         run: |
-          make llvm_ext
+          /usr/bin/ruby --disable-gems scripts/mac_extension.rb restore
           scripts/install_fork_compiler.sh
           make -q .build/crystal
           echo "$EXPECTED_SHA256  .build/crystal" | shasum -a 256 -c -
@@ -1143,6 +1175,9 @@ jobs:
       - name: Test the prepared macOS toolchain and cold install
         run: ruby scripts/test/macos_toolchain_test.rb
 
+      - name: Test the macOS extension handoff and all input changes
+        run: ruby scripts/test/mac_extension_test.rb
+
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh
 
@@ -1212,8 +1247,13 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
+    # Release an obsolete PR canceled before Linux finished. Once all Linux
+    # legs pass, even a manual cancellation for --macos-follow-up must check
+    # the Linux slices. Keep the normal verdict on live failures and full runs.
     if: >-
-      always() && (github.event_name != 'pull_request' ||
+      always() && (github.event_name != 'pull_request' || !cancelled() ||
+      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&
+      (github.event_name != 'pull_request' ||
       needs.macos-decision.result != 'success' ||
       needs.macos-decision.outputs.decision != 'skip' ||
       needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||

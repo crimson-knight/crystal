@@ -270,12 +270,13 @@ expect_pull_request run "the compiler installer" change scripts/install_fork_com
 expect_pull_request run "the WasmGC tools installer" change scripts/wasm32-tools.sh
 expect_pull_request run "the macOS compiler link check" change scripts/check_macos_compiler_links.sh
 expect_pull_request run "the spec group runner" change scripts/run_fork_spec_group.sh
-expect_pull_request run "the Mac incremental worker" change scripts/run_mac_incremental.py
+expect_pull_request run "the shared incremental worker" change scripts/run_fork_incremental.py
 expect_pull_request run "the per-file guard" change scripts/check_spec_group_files_ran.sh
 expect_pull_request run "a script test the workflow runs" change scripts/test/new_test.sh
 expect_pull_request run "the nightly macOS workflow" change .github/workflows/macos.yml
 expect_pull_request run "the macOS decision script" change scripts/choose_macos_jobs.sh
 expect_pull_request run "the prepared toolchain verifier" change scripts/macos_toolchain.rb
+expect_pull_request run "the same-build LLVM extension" change scripts/mac_extension.rb
 expect_pull_request run "the Objective-C bridge sample" change samples/cross_platform/objc_bridge.c
 expect_pull_request run "the macOS app sample" change samples/cross_platform/macos_app.cr
 expect_pull_request run "the Mach-O and ELF object patcher" change src/compiler/crystal/codegen/line_patch_object.cr
@@ -442,6 +443,9 @@ for path in \
   src/sync/mu.cr src/channel.cr src/channel/select.cr src/fiber/stack_pool.cr \
   src/fiber/execution_context/scheduler.cr src/crystal/scheduler.cr \
   src/crystal/mica/regex/lazy_dfa.cr src/crystal/big_num/integer.cr src/float32x4.cr src/int32x4.cr \
+  src/crystal/mica/encoding.cr src/crystal/mica/encoding/tables.cr src/crystal/mica/encoding/encoder.cr \
+  src/crystal/mica/encoding/decoders/legacy.cr spec/std/regex_spec.cr \
+  spec/std/regex/mica_engine_spec.cr spec/support/thread.cr \
   spec/std/atomic_spec.cr spec/std/thread/race_spec.cr spec/std/fiber/execution_context/pool_spec.cr \
   spec/compiler/codegen/c_union_spec.cr spec/compiler-cli/fixtures/foreign_exception.cpp \
   spec/compiler/data/loader/foo.c samples/Makefile samples/mt_gc_test.cr; do
@@ -455,6 +459,15 @@ expect_linux_only put_file src/new_simd.cr 'v = Int32x4.new(0)\n'
 expect_linux_only put_file src/new_arch.cr 'case target.architecture\nwhen "aarch64"\nend\n'
 expect_linux_only put_file samples/arch.cr 'case host\nwhen /aarch64|arm64/\nend\n'
 expect_linux_only put_file lib/demo/asm.cr '{%% if flag?(:arm64) %%}\n{%% end %%}\n'
+expect_linux_only put_file samples/ffi.cr 'lib LibDemo\nend\n'
+expect_linux_only put_file samples/later.cr 'require "math"\n\nlib LibDemo\nend\n'
+expect_linux_only put_file lib/demo/later.cr 'require "math"\n  private lib LibDemo\n  end\n'
+expect_linux_only put_file samples/entry.cr 'require "math"\nfun entry : Nil\nend\n'
+expect_linux_only put_file lib/demo/entry.cr 'require "math"\n  fun entry : Nil\n  end\n'
+expect_architectures "$portable" "commented library declaration" pull_request \
+  "$(pull_request commented-lib put_file samples/dry.cr 'require "math"\n  # lib LibDemo\n')"
+expect_architectures "$portable" "neighbor of the encoding directory" pull_request \
+  "$(pull_request neighbor-encoding change src/crystal/mica/plain.cr)"
 expect_architectures "$portable" "plain library file" pull_request \
   "$(pull_request simple-library put_file lib/demo/plain.cr 'X = 1\n')"
 expect_architectures "$portable" "unrelated sample" pull_request "$(pull_request simple-sample change samples/fibonacci.cr)"
