@@ -1181,6 +1181,14 @@ jobs:
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh
 
+      - name: Test native release inputs, fixed settings and memory limits
+        run: |
+          scripts/test/release_archives.sh
+          scripts/test/release_compiler.sh
+          scripts/test/build_native_archive.sh
+          scripts/test/release_workflow.sh
+          python3 -B scripts/test/measure_release_build.py
+
       - name: Check the prose decision and released documentation tool
         run: |
           ruby --disable-gems scripts/test/prose_checks_test.rb
