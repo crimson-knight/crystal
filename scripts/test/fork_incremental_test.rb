@@ -114,7 +114,7 @@ FAKE = <<~'PROGRAM'
       end
     end
     File.write("#{phase}-#{key}", directories.join("\n"))
-    if ["reverse", "two"].include?(variant) && !dry
+    if ["reverse", "two", "Darwin handoff"].include?(variant) && !dry
       assigned.each_key { |worker| wait_for("run-#{worker}") }
       wait_for("ended-compiler") if key == "cli" && assigned.key?("compiler")
       wait_for("ended-cli") if key == "inference"
