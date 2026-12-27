@@ -297,8 +297,43 @@ describe Crystal::WasmGC::SemanticChecks do
   end
 
   describe ".check_query" do
+    it "refuses a missing method on each predefined receiver and its metaclass in both modes" do
+      program = Crystal::Program.new
+      prelude = Crystal::Require.new("wasm_gc/prelude")
+      sources = Crystal::WasmGC::QuerySources.new(prelude)
+      program.wasm_gc_sources = sources
+      sources.finish(prelude, program)
+      checked = Set(String).new
+      program.types.each do |identifier, declared|
+        next if declared.is_a?(Crystal::Const)
+        {declared, declared.metaclass}.each do |receiver|
+          {false, true}.each do |compile_time|
+            node = Crystal::Var.new("receiver")
+            node.location = Crystal::Location.new("query.cr", 3, 8)
+            query = compile_time ? "has_method?" : "responds_to?"
+            message = "wasm32-gc does not support #{query}(:undefined_guest_method) on #{receiver} with the managed prelude"
+            error = expect_raises(Crystal::TypeException, message) do
+              Crystal::WasmGC::SemanticChecks.check_query(node, receiver, "undefined_guest_method", program, macro_query: compile_time)
+            end
+            error.line_number.should eq(3)
+            error.column_number.should eq(8)
+          end
+        end
+        checked << identifier
+      end
+      checked.should contain("GC")
+      checked.should contain("Crystal")
+      checked.should contain("Regex")
+      checked.size.should eq(program.types.values.count { |type| !type.is_a?(Crystal::Const) })
+    end
+
     it "checks the library family for every receiver before answering a runtime or macro query" do
-      program = semantic(<<-'CRYSTAL').program
+      program = Crystal::Program.new
+      prelude = Crystal::Require.new("wasm_gc/prelude")
+      sources = Crystal::WasmGC::QuerySources.new(prelude)
+      program.wasm_gc_sources = sources
+      sources.finish(prelude, program)
+      input = Crystal::Parser.parse(<<-'CRYSTAL')
         class String
           def bytesize : Int32
             0
@@ -318,21 +353,21 @@ describe Crystal::WasmGC::SemanticChecks do
         end
         nil
         CRYSTAL
-      # The column lists the queries for which the frontend has enough
-      # information to answer either true or false. A local method with
-      # the same spelling as a managed helper is an application method.
+      program.semantic(program.normalize(input))
+      # Runtime and macro queries have distinct native controls.
       receivers = [
-        {program.string, %w(finalize bytesize call)},
-        {program.int32, %w(finalize bytesize)},
-        {program.char, %w(finalize)},
-        {program.types["Output"], %w(finalize)},
-        {program.types["Application"], %w(finalize bytesize call wasm_bytes absent)},
-        {program.types["Record"], %w(finalize bytesize call wasm_bytes absent)},
+        {program.string, %w(bytesize call), %w(bytesize)},
+        {program.int32, %w(bytesize), [] of String},
+        {program.char, [] of String, [] of String},
+        {program.types["Output"], [] of String, [] of String},
+        {program.types["Application"], %w(finalize bytesize call wasm_bytes absent), %w(finalize bytesize call wasm_bytes absent)},
+        {program.types["Record"], %w(finalize bytesize call wasm_bytes absent), %w(finalize bytesize call wasm_bytes absent)},
       ]
       cases = 0_u8
-      receivers.each do |receiver, answerable|
+      receivers.each do |receiver, runtime, macro_names|
         %w(finalize bytesize call wasm_bytes absent inspect to_s).each do |name|
           {false, true}.each do |compile_time|
+            answerable = compile_time ? macro_names : runtime
             node = Crystal::Var.new("receiver")
             node.location = Crystal::Location.new("query.cr", 3, 8)
             refused = false
@@ -366,8 +401,67 @@ describe Crystal::WasmGC::SemanticChecks do
       it "refuses a union if even one member lacks its native bytesize" do
         program = Crystal::Program.new
         receiver = program.union_of(program.int32, program.char)
-        expect_raises(Crystal::TypeException, /does not support has_method\?\(:bytesize\) on Char/) do
-          Crystal::WasmGC::SemanticChecks.check_query(Crystal::Var.new("value"), receiver, "bytesize", program, macro_query: true)
+        expect_raises(Crystal::TypeException, /does not support responds_to\?\(:bytesize\) on Char/) do
+          Crystal::WasmGC::SemanticChecks.check_query(Crystal::Var.new("value"), receiver, "bytesize", program, macro_query: false)
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::WasmGC::QuerySources do
+  describe "#finish" do
+    it "commits exactly one prelude after nested requires and keeps later declarations separate" do
+      program = Crystal::Program.new
+      prelude = Crystal::Require.new("wasm_gc/prelude")
+      sources = Crystal::WasmGC::QuerySources.new(prelude)
+      program.wasm_gc_sources = sources
+      program.semantic(program.normalize(Crystal::Parser.parse("module Library\nend")))
+      library = program.types["Library"]
+      sources.application?(library).should be_false
+      sources.finish(Crystal::Require.new("wasm_gc/prelude"), program)
+      program.semantic(program.normalize(Crystal::Parser.parse("class LastLibraryClass\nend")))
+      last = program.types["LastLibraryClass"]
+      sources.application?(last).should be_false
+      sources.finish(prelude, program)
+      sources.application?(library).should be_false
+      sources.application?(last).should be_false
+      program.semantic(program.normalize(Crystal::Parser.parse("class Library::Nested\nend\nclass UserType\nend")))
+      user = program.types["UserType"]
+      sources.application?(user).should be_true
+      sources.application?(library.as(Crystal::ModuleType).types["Nested"]).should be_false
+      sources.finish(prelude, program)
+      sources.application?(user).should be_true
+      sources.application?(last).should be_false
+      program.semantic(program.normalize(Crystal::Parser.parse("class LastLibraryClass\nend")))
+      sources.application?(last).should be_false
+      sources.application?(user).should be_true
+    end
+
+    context "at the boundary" do
+      it "preserves the compiler finalizer marker when a generated expression is copied" do
+        source = Crystal::RespondsTo.new(Crystal::Var.new("object"), "finalize")
+        source.finalizer_registration?.should be_false
+        source.clone.finalizer_registration?.should be_false
+        source.finalizer_registration = true
+        copy = source.clone
+        copy.finalizer_registration?.should be_true
+        source.finalizer_registration = false
+        copy.finalizer_registration?.should be_true
+        source.finalizer_registration?.should be_false
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses missing provenance and missing receiver types" do
+        program = semantic("class Guest\nend").program
+        node = Crystal::RespondsTo.new(Crystal::Var.new("value"), "absent")
+        expect_raises(Crystal::TypeException, "wasm32-gc does not support a method query without a receiver type") do
+          Crystal::WasmGC::SemanticChecks.check_query(node, program)
+        end
+        node.obj.type = program.types["Guest"]
+        expect_raises(Crystal::TypeException, /does not support responds_to\?\(:absent\) on Guest/) do
+          Crystal::WasmGC::SemanticChecks.check_query(node, program)
         end
       end
     end

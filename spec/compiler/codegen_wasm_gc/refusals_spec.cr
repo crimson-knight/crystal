@@ -449,7 +449,7 @@ describe "WasmGC resolved queries" do
   describe ".check_query" do
     it "checks the inherited names against a fresh native prelude and its pinned digest" do
       shipped = File.read("src/compiler/crystal/codegen_wasm_gc/native_methods.tsv")
-      Digest::SHA256.hexdigest(shipped).should eq("21d0e9680b88b2f04e579992db1568efcd2a4ea201fcff7a60e272b4e2db51e5")
+      Digest::SHA256.hexdigest(shipped).should eq("7d7f1b73250ce09b585efbcd2eb9c85182d4d8ece93d771cbe0fa7ddba9c49f1")
       output = IO::Memory.new
       diagnostics = IO::Memory.new
       status = Process.run("bin/crystal", ["run", "--no-color", "--no-debug", "scripts/wasm-gc-native-methods.cr"], output: output, error: diagnostics)
@@ -547,6 +547,58 @@ describe "WasmGC resolved queries" do
           end
           puts {{Names.has_method?(:map)}}
           CRYSTAL
+      end
+
+      it "asks a generic module about its own methods even when an includer supplies the name" do
+        source = <<-'CRYSTAL'
+          class Bag
+            include Enumerable(Int32)
+            def each(& : Int32 ->) : Nil
+              yield 1
+            end
+            def map : Int32
+              1
+            end
+          end
+          puts {{Enumerable(Int32).has_method?(:map)}}
+          CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:10:26/) do
+            compile_refusal(source, release: release)
+          end
+          (error.message || "").should contain("does not support has_method?(:map) on Enumerable(Int32)")
+        end
+      end
+
+      it "checks inherited metaclass names and predefined modules before folding either query" do
+        {
+          {"Point.responds_to?(:unsafe_construct)", "responds_to?(:unsafe_construct) on Point.class"},
+          {"{{Point.class.has_method?(:unsafe_construct)}}", "has_method?(:unsafe_construct) on Point.class"},
+          {"GC.responds_to?(:collect)", "responds_to?(:collect) on GC:Module"},
+          {"Crystal.responds_to?(:main)", "responds_to?(:main) on Crystal:Module"},
+          {"{{Regex.has_method?(:finalize)}}", "has_method?(:finalize) on Regex"},
+          {"{{Char.has_method?(:bytesize)}}", "has_method?(:bytesize) on Char"},
+        }.each do |expression, reason|
+          source = "class Point\nend\nputs #{expression}"
+          {false, true}.each do |release|
+            error = expect_raises(ManagedCompilationError, /refusal\.cr:3:/) do
+              compile_refusal(source, release: release)
+            end
+            (error.message || "").should contain("wasm32-gc does not support #{reason}")
+          end
+        end
+      end
+
+      it "applies the ordinary finalizer check to user expressions inside constructors" do
+        source = <<-'CRYSTAL'
+          class Point
+            def initialize(@count : Int32 = 1)
+              puts "x".responds_to?(:finalize)
+            end
+          end
+          Point.new
+          CRYSTAL
+        expect_refusal(3, "responds_to?(:finalize) on String", source)
       end
 
       it "rejects answers based on managed-only class and private helper names" do

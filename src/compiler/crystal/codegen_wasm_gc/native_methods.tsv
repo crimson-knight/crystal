@@ -1,3 +1,14 @@
+absent	Array	finalize
+absent	Hash	finalize
+absent	Int16	bytesize
+absent	Int32	bytesize
+absent	Int64	bytesize
+absent	Int8	bytesize
+absent	String	call
+absent	UInt16	bytesize
+absent	UInt32	bytesize
+absent	UInt64	bytesize
+absent	UInt8	bytesize
 class	!=
 class	!~
 class	<

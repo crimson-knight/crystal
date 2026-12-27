@@ -21,7 +21,7 @@ module Crystal::WasmGC
     # Checking a module's includers here could turn an unrelated class
     # method into evidence about a declaration on the module itself.
     def self.check_query(node : RespondsTo, program : Program) : Nil
-      return unless type = node.obj.type?
+      type = node.obj.type? || node.raise "wasm32-gc does not support a method query without a receiver type"
       check_query(node, type, node.name, program, macro_query: false)
     end
 
@@ -36,8 +36,11 @@ module Crystal::WasmGC
       # The compiler may narrow a virtual receiver at runtime. A missing
       # answer on any of its possible members must be safe on that member.
       if !macro_query && receiver.is_a?(VirtualType | VirtualMetaclassType)
-        receiver.concrete_types.each { |member| check_query(node, member, name, program, macro_query: false) }
-        return
+        members = receiver.concrete_types
+        unless members.empty?
+          members.each { |member| check_query(node, member, name, program, macro_query: false) }
+          return
+        end
       end
 
       available = if macro_query || receiver.module?
@@ -48,15 +51,7 @@ module Crystal::WasmGC
       return if available && !managed_helper?(name)
 
       owner = receiver.instance_type.devirtualize
-      # These runtime tests have exact native controls in the driver suite.
-      # They say nothing about another receiver or a macro on its class.
-      unless macro_query || receiver.metaclass?
-        return if name == "bytesize" && owner.is_a?(IntegerType)
-        return if name == "call" && owner == program.string
-        if name == "finalize" && owner.is_a?(GenericInstanceType)
-          return if owner.generic_type == program.array || owner.generic_type == program.hash_type
-        end
-      end
+      return if !macro_query && !receiver.metaclass? && verified_absence?(owner, name, program)
 
       if sources = program.wasm_gc_sources
         if sources.application?(owner) && owner.ancestors.all? { |parent| root?(parent, program) || sources.application?(parent) }
@@ -77,7 +72,7 @@ module Crystal::WasmGC
 
     private def self.native_name?(name : String) : Bool
       {% begin %}
-        {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')) %}
+        {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')).reject { |row| row[0] == "absent" } %}
         case name
         when {{rows.map(&.last).uniq.splat}}
           true
@@ -85,6 +80,18 @@ module Crystal::WasmGC
           false
         end
       {% end %}
+    end
+
+    # The native generator checks these precise negative answers. A nested
+    # type with the same spelling cannot inherit the top-level type's proof.
+    private def self.verified_absence?(owner : Type, name : String, program : Program) : Bool
+      declaration = owner.is_a?(GenericInstanceType) ? owner.generic_type : owner
+      {% for row in read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')) %}
+        {% if row[0] == "absent" %}
+          return true if name == {{row[2]}} && declaration == program.types[{{row[1]}}]?
+        {% end %}
+      {% end %}
+      false
     end
 
     private def self.managed_helper?(name : String) : Bool
