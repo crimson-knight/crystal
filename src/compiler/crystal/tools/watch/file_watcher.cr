@@ -49,23 +49,22 @@ module Crystal
     # The backend supplies one wait or one nonblocking drain. A closed
     # stop channel cancels both the initial wait and a pending debounce.
     abstract class BatchedWatcher < FileWatcher
-      protected abstract def read_events(paths : Set(String), stop : Channel(Nil), wait : Bool) : Nil
-
       protected def refresh(paths : Set(String)) : Nil
       end
 
-      @[Override]
-      def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
+      # Collects changes from *read*. Its second argument permits the
+      # initial wait and requests a nonblocking drain after debounce.
+      def wait_for_changes(debounce : Time::Span, stop : Channel(Nil), &read : Set(String), Bool -> Nil) : Array(String)
         changed = Set(String).new
         pending = !debounce.zero?
         loop do
           case Transitions.batch(stop.closed?, !changed.empty?, pending)
           in .wait?
-            read_events(changed, stop, wait: true)
+            read.call(changed, true)
           in .debounce?
             break if stopped_during?(debounce, stop)
             pending = false
-            read_events(changed, stop, wait: false)
+            read.call(changed, false)
           in .deliver?
             refresh(changed)
             return stop.closed? ? [] of String : changed.to_a
@@ -92,6 +91,7 @@ module Crystal
         replace(files, nil)
       end
 
+      protected abstract def read_events(paths : Set(String), stop : Channel(Nil), wait : Bool) : Nil
       protected abstract def install(files : Set(String), refresh : Set(String)?) : Bool
       protected abstract def close_queue : Nil
 
@@ -116,7 +116,7 @@ module Crystal
         if polling = @polling
           return polling.wait_for_changes(debounce, stop)
         end
-        super
+        super(debounce, stop) { |paths, wait| read_events(paths, stop, wait) }
       end
 
       @[Override]
@@ -157,9 +157,7 @@ module Crystal
         nil
       end
 
-      @[Override]
-      protected def read_events(paths : Set(String), stop : Channel(Nil), wait : Bool) : Nil
-        return if wait && stopped_during?(@poll_interval, stop)
+      private def scan(paths : Set(String), stop : Channel(Nil)) : Nil
         current = {} of String => Bytes?
         @fingerprints.each_key do |path|
           return if stop.closed?
@@ -173,7 +171,10 @@ module Crystal
       @[Override]
       def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
         raise IO::Error.new("watcher is closed") if @closed && !stop.closed?
-        super
+        super(debounce, stop) do |paths, wait|
+          next if wait && stopped_during?(@poll_interval, stop)
+          scan(paths, stop)
+        end
       end
 
       @[Override]

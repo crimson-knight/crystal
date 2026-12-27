@@ -552,195 +552,260 @@ end
   end
 {% end %}
 
-{% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) || flag?(:linux) %}
-  {% if flag?(:linux) %}
-    private alias ActiveBackend = Crystal::Watch::InotifyWatcher
-  {% else %}
-    private alias ActiveBackend = Crystal::Watch::KqueueWatcher
-  {% end %}
+{% if flag?(:linux) %}
+  private alias ActiveBackend = Crystal::Watch::InotifyWatcher
+{% elsif flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) %}
+  private alias ActiveBackend = Crystal::Watch::KqueueWatcher
+{% else %}
+  private alias ActiveBackend = Crystal::Watch::Polling
+{% end %}
 
-  # Synchronize with entry into the live native wait or debounce. Never
-  # infer that the waiting fiber is ready from a sleep in the test.
-  private class ActiveWatch < ActiveBackend
-    getter waiting = Channel(Nil).new(1)
-    property? during_debounce = false
-    @signaled = false
+# Synchronize with entry into the live native wait or debounce. Never
+# infer that the waiting fiber is ready from a sleep in the test.
+private class ActiveWatch < ActiveBackend
+  getter waiting = Channel(Nil).new(1)
+  property? during_debounce = false
+  @signaled = false
 
-    private def signal_wait : Nil
-      return if @signaled
-      @signaled = true
-      @waiting.send(nil)
-    end
-
-    @[Override]
-    protected def stopped_during?(duration : Time::Span, stop : Channel(Nil)) : Bool
-      signal_wait if !during_debounce? || duration == 30.seconds
-      super
-    end
-
-    {% if flag?(:linux) %}
-      @[Override]
-      protected def wait_readable : Nil
-        signal_wait unless during_debounce?
-        super
-      end
+  def check_backend : Nil
+    {% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) || flag?(:linux) %}
+      @polling.should be_nil
+    {% else %}
+      @closed.should be_false
     {% end %}
   end
 
-  describe Crystal::Watch::NativeWatcher do
-    describe "#watch" do
-      it "keeps only the requested native paths after a replacement" do
-        with_tempfile("kept-first", "kept-last") do |first, last|
-          File.write(first, "first")
-          File.write(last, "last")
+  private def signal_wait : Nil
+    return if @signaled
+    @signaled = true
+    @waiting.send(nil)
+  end
+
+  @[Override]
+  protected def stopped_during?(duration : Time::Span, stop : Channel(Nil)) : Bool
+    signal_wait if !during_debounce? || duration == 30.seconds
+    super
+  end
+
+  {% if flag?(:linux) %}
+    @[Override]
+    protected def wait_readable : Nil
+      signal_wait unless during_debounce?
+      super
+    end
+  {% end %}
+end
+
+describe Crystal::Watch::NativeWatcher do
+  describe "#watch" do
+    it "keeps only the requested native paths after a replacement" do
+      with_tempfile("kept-first", "kept-last") do |first, last|
+        File.write(first, "first")
+        File.write(last, "last")
+        watcher = ActiveWatch.new
+        begin
+          watcher.watch(Set{first})
+          watcher.watch(Set{last})
+          File.write(first, "ignored")
+          File.write(last, "changed")
+          changed_paths(watcher).should eq([last])
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "at the boundary of an empty registration" do
+      it "can remove every path, then register the original path again" do
+        with_tempfile("again") do |path|
           watcher = ActiveWatch.new
           begin
-            watcher.watch(Set{first})
-            watcher.watch(Set{last})
-            File.write(first, "ignored")
-            File.write(last, "changed")
-            changed_paths(watcher).should eq([last])
+            File.write(path, "one")
+            watcher.watch(Set{path})
+            watcher.watch(Set(String).new)
+            watcher.watch(Set{path})
+            File.write(path, "two")
+            changed_paths(watcher).should eq([path])
           ensure
             watcher.close
           end
         end
       end
-
-      context "at the boundary of an empty registration" do
-        it "can remove every path, then register the original path again" do
-          with_tempfile("again") do |path|
-            watcher = ActiveWatch.new
-            begin
-              File.write(path, "one")
-              watcher.watch(Set{path})
-              watcher.watch(Set(String).new)
-              watcher.watch(Set{path})
-              File.write(path, "two")
-              changed_paths(watcher).should eq([path])
-            ensure
-              watcher.close
-            end
-          end
-        end
-      end
-
-      context "just past the boundary of a valid input" do
-        it "rejects a NUL in the basename before changing the directory set" do
-          with_tempfile("nul-base") do |path|
-            watcher = ActiveWatch.new
-            begin
-              File.write(path, "one")
-              watcher.watch(Set{path})
-              expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{path + "\0suffix"}) }
-              File.write(path, "two")
-              changed_paths(watcher).should eq([path])
-            ensure
-              watcher.close
-            end
-          end
-        end
-      end
     end
 
-    describe "#close" do
-      it "releases the native resources held by a live registration" do
-        with_tempfile("native-close") do |path|
-          File.write(path, "one")
+    context "just past the boundary of a valid input" do
+      it "rejects a NUL in the basename before changing the directory set" do
+        with_tempfile("nul-base") do |path|
           watcher = ActiveWatch.new
-          watcher.watch(Set{path})
-          watcher.close
-          watcher.@backend.closed?.should be_true
-          {% if flag?(:linux) %}
-            watcher.@inotify_io.closed?.should be_true
-          {% else %}
-            watcher.@kq.should eq(-1)
-          {% end %}
-        end
-      end
-
-      context "at the boundary of a second close" do
-        it "leaves a closed native watcher stopped" do
-          watcher = ActiveWatch.new
-          watcher.close
-          watcher.close
-          stop = Channel(Nil).new
-          stop.close
-          watcher.wait_for_changes(Time::Span.zero, stop).should be_empty
-        end
-      end
-
-      context "just past the boundary of native lifetime" do
-        it "rejects an attempt to start again" do
-          watcher = ActiveWatch.new
-          watcher.close
-          expect_raises(IO::Error, "watcher is closed") { watcher.watch(Set{"retired"}) }
+          begin
+            File.write(path, "one")
+            watcher.watch(Set{path})
+            expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{path + "\0suffix"}) }
+            File.write(path, "two")
+            changed_paths(watcher).should eq([path])
+          ensure
+            watcher.close
+          end
         end
       end
     end
   end
 
-  describe Crystal::Watch::BatchedWatcher do
-    describe "#wait_for_changes" do
-      it "delivers a native update after a nonzero debounce" do
-        with_tempfile("native-drain") do |path|
-          File.write(path, "old")
+  describe "#wait_for_changes" do
+    it "keeps the complete set observable after a directory registration fails" do
+      with_tempfile("still-watched", "missing-directory") do |known, directory|
+        missing = File.join(directory, "later.cr")
+        File.write(known, "one")
+        watcher = ActiveWatch.new(1.millisecond)
+        begin
+          watcher.watch(Set{known})
+          watcher.watch(Set{known, missing})
+          Dir.mkdir(directory)
+          File.write(missing, "created")
+          changed_paths(watcher).should eq([missing])
+          File.write(known, "two")
+          changed_paths(watcher).should eq([known])
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "at the boundary of an idle subscription" do
+      it "honors a stop before waiting on the new subscription" do
+        watcher = ActiveWatch.new
+        begin
+          watcher.watch(Set(String).new)
+          stop = Channel(Nil).new
+          stop.close
+          watcher.wait_for_changes(1.millisecond, stop).should be_empty
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "just past the boundary of a working fallback" do
+      it "keeps a pending edit visible after the next request is rejected" do
+        with_tempfile("valid", "missing-root") do |original, directory|
+          missing = File.join(directory, "later.cr")
+          File.write(original, "one")
+          watcher = ActiveWatch.new(1.millisecond)
+          begin
+            watcher.watch(Set{original, missing})
+            File.write(original, "two")
+            expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{"bad\0"}) }
+            changed_paths(watcher).should eq([original])
+          ensure
+            watcher.close
+          end
+        end
+      end
+    end
+  end
+
+  describe "#close" do
+    it "releases the native resources held by a live registration" do
+      with_tempfile("native-close") do |path|
+        File.write(path, "one")
+        watcher = ActiveWatch.new
+        watcher.watch(Set{path})
+        watcher.close
+        expect_raises(IO::Error, "watcher is closed") { watcher.watch(Set{path}) }
+        {% if flag?(:linux) %}
+          watcher.@backend.closed?.should be_true
+          watcher.@inotify_io.closed?.should be_true
+        {% elsif flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) %}
+          watcher.@backend.closed?.should be_true
+          watcher.@kq.should eq(-1)
+        {% else %}
+          watcher.@closed.should be_true
+        {% end %}
+      end
+    end
+
+    context "at the boundary of a second close" do
+      it "leaves a closed native watcher stopped" do
+        watcher = ActiveWatch.new
+        watcher.close
+        watcher.close
+        stop = Channel(Nil).new
+        stop.close
+        watcher.wait_for_changes(Time::Span.zero, stop).should be_empty
+      end
+    end
+
+    context "just past the boundary of native lifetime" do
+      it "rejects an attempt to start again" do
+        watcher = ActiveWatch.new
+        watcher.close
+        expect_raises(IO::Error, "watcher is closed") { watcher.watch(Set{"retired"}) }
+      end
+    end
+  end
+end
+
+describe Crystal::Watch::BatchedWatcher do
+  describe "#wait_for_changes" do
+    it "delivers an update from the platform backend after a nonzero debounce" do
+      with_tempfile("native-drain") do |path|
+        File.write(path, "old")
+        watcher = ActiveWatch.new
+        begin
+          watcher.watch(Set{path})
+          watcher.check_backend
+          File.write(path, "new")
+          changed_paths(watcher, 1.millisecond).should eq([path])
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "at the boundary of an active native wait" do
+      it "stops without an additional edit" do
+        with_tempfile("active-idle") do |path|
+          File.write(path, "one")
           watcher = ActiveWatch.new
           begin
             watcher.watch(Set{path})
-            watcher.@polling.should be_nil
-            File.write(path, "new")
-            changed_paths(watcher, 1.millisecond).should eq([path])
+            watcher.check_backend
+            interrupt_pause(watcher, watcher.waiting, Time::Span.zero).should be_empty
           ensure
             watcher.close
           end
         end
       end
+    end
 
-      context "at the boundary of an active native wait" do
-        it "stops without an additional edit" do
-          with_tempfile("active-idle") do |path|
-            File.write(path, "one")
-            watcher = ActiveWatch.new
-            begin
-              watcher.watch(Set{path})
-              watcher.@polling.should be_nil
-              interrupt_pause(watcher, watcher.waiting, Time::Span.zero).should be_empty
-            ensure
-              watcher.close
-            end
-          end
+    context "just past the boundary of an observed native edit" do
+      it "keeps an invalid registration out of the pending batch" do
+        watcher = ActiveWatch.new
+        begin
+          expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{"\0"}) }
+          stop = Channel(Nil).new
+          stop.close
+          watcher.wait_for_changes(30.seconds, stop).should be_empty
+        ensure
+          watcher.close
         end
       end
 
-      context "just past the boundary of an observed native edit" do
-        it "keeps an invalid registration out of the pending batch" do
+      it "cancels the entire pending batch during debounce" do
+        with_tempfile("active-debounce") do |path|
+          File.write(path, "one")
           watcher = ActiveWatch.new
           begin
-            expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{"\0"}) }
-            stop = Channel(Nil).new
-            stop.close
-            watcher.wait_for_changes(30.seconds, stop).should be_empty
+            watcher.during_debounce = true
+            watcher.watch(Set{path})
+            watcher.check_backend
+            File.write(path, "two")
+            interrupt_pause(watcher, watcher.waiting, 30.seconds).should be_empty
           ensure
             watcher.close
-          end
-        end
-
-        it "cancels the entire pending batch during debounce" do
-          with_tempfile("active-debounce") do |path|
-            File.write(path, "one")
-            watcher = ActiveWatch.new
-            begin
-              watcher.during_debounce = true
-              watcher.watch(Set{path})
-              watcher.@polling.should be_nil
-              File.write(path, "two")
-              interrupt_pause(watcher, watcher.waiting, 30.seconds).should be_empty
-            ensure
-              watcher.close
-            end
           end
         end
       end
     end
   end
-{% end %}
+end
