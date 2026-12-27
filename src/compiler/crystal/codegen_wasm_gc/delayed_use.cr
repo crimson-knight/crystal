@@ -7,7 +7,7 @@ class Crystal::WasmGC::Lowering
   private alias Interval = DelayedRead::Interval
 
   # Dispatch checks each possible observer after selecting on the old tag.
-  private record Consumer, type : Type, observes : Bool, updates_receiver : Bool = false
+  record Consumer, type : Type, observes : Bool, updates_receiver : Bool = false
   private record Transfer, site : Site, intermediate : Type, result : Type, consumers : Array(Consumer), in_block : Bool = false
 
   # A definite final assignment is stronger than a conditional write. Only
