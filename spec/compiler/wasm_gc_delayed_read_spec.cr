@@ -491,6 +491,24 @@ describe Crystal::WasmGC::Lowering do
     end
 
     context "at the boundary" do
+      it "skips call and loop targets and stops at a block with no binding owner" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        frame = pending_frame(program, program.int32)
+        value = Crystal::Var.new("pending")
+        frame.push_target(Crystal::Def.new("run", body: value), nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        frame.push_target(Crystal::Call.new(nil, "report"), nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        frame.push_target(Crystal::While.new(Crystal::Var.new("again"), value), nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        block = Crystal::Block.new
+        frame.push_target(block, nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_false
+        frame.list_of_targets.pop.node.should be(block)
+        compiler.fixed_for_spec(frame, "pending").should be_true
+      end
+
       it "distinguishes declaration and rescue without a write from a binding" do
         program = Crystal::Program.new
         compiler = Crystal::WasmGC::Lowering.new(program)

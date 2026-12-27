@@ -117,13 +117,18 @@ class Crystal::WasmGC::Lowering
     return false if captured_home?(name)
     @frame.list_of_targets.reverse_each do |target|
       scope = target.node
-      next unless scope.is_a?(Def | Block)
-      if scope.is_a?(Block)
+      case scope
+      when Def
+        lexical_body = scope.body
+      when Block
         return false unless variable = @frame.variables.try(&.[name]?)
         return false unless variable.belongs_to?(scope)
+        lexical_body = scope.body
+      else
+        next
       end
       body = Accesses.new
-      scope.body.accept(body)
+      lexical_body.accept(body)
       return !body.unknown? && !body.writes.has_key?(name)
     end
     false
