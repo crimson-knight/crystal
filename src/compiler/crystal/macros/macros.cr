@@ -167,7 +167,8 @@ class Crystal::Program
     end
 
     # Checks that *filename* is the ECR helper of an active stdlib root.
-    private def stdlib_ecr_process_script?(filename : String) : Bool
+    # :nodoc:
+    def stdlib_ecr_process_script?(filename : String) : Bool
       expanded = File.expand_path(filename)
       crystal_path.entries.each do |entry|
         stdlib_dir = File.expand_path(entry)
@@ -179,6 +180,7 @@ class Crystal::Program
     end
 
     private def run_ecr_process_in_process(template_filename : String, buffer_name : String) : MacroRunResult
+      begin_frontend_observation
       template_source = File.read(template_filename)
       infer_reuse_record.try &.add_file_read(template_filename, template_source)
       unless template_source.valid_encoding?
