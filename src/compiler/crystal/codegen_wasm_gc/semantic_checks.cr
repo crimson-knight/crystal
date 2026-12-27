@@ -76,12 +76,15 @@ module Crystal::WasmGC
     end
 
     private def self.native_name?(name : String) : Bool
-      case name
-      when {{read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t').last).uniq.splat}}
-        true
-      else
-        false
-      end
+      {% begin %}
+        {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')) %}
+        case name
+        when {{rows.map(&.last).uniq.splat}}
+          true
+        else
+          false
+        end
+      {% end %}
     end
 
     private def self.managed_helper?(name : String) : Bool
