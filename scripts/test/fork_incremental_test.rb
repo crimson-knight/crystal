@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Run the same group entry point that the Mac workflow calls. The stand-in
+# Run the same group entry point that both workflows call. The stand-in
 # emits the compiler's one-testcase-per-line JUnit format.
 require "fileutils"
 require "open3"
@@ -9,7 +9,7 @@ require "yaml"
 SCRIPTS = File.expand_path("..", __dir__)
 workflow = YAML.safe_load(File.read(File.expand_path("../.github/workflows/fork-ci.yml", SCRIPTS)), aliases: true)
 gate = workflow.fetch("jobs").fetch("spec-slice-coverage")
-launch = 'python3 -I -B "$scripts/test/mac_incremental_states_test.py"'
+launch = 'python3 -I -B "$scripts/test/fork_incremental_states_test.py"'
 fixture = File.readlines(File.join(SCRIPTS, "test/run_fork_spec_group_test.sh"), chomp: true)
 unless gate.fetch("steps").any? { |step| step["run"].to_s.lines.map(&:strip).include?("scripts/test/run_fork_spec_group_test.sh") } &&
        fixture.count(launch) == 1
@@ -23,6 +23,25 @@ FILES = %w[spec/compiler-cli/crystal-build-infer-persist_spec.cr
            spec/compiler/incremental_rebuild_spec.cr
            spec/compiler/new_neighbor_spec.cr
            spec/compiler/skipped_spec.cr].freeze
+
+# A fresh process for every call, with only the image paths mapped back to
+# the temporary checkout. The host's runner and cache variables stay outside.
+IMAGE = <<~'WRAPPER'
+  #!/bin/sh
+  set -eu
+  test "$#" -eq 1
+  case "$1" in
+    "bin/crystal build "*) echo build >> image-calls ;;
+    *".build/fork_spec "*)
+      case "$1" in
+        *"--junit_output /mnt/.ci/"*) echo run >> image-calls ;;
+        *) echo "expected report in mounted tree" >&2; exit 1 ;;
+      esac ;;
+    *) echo "unexpected image command" >&2; exit 1 ;;
+  esac
+  command=$(printf '%s' "$1" | sed 's|/mnt/|./|g')
+  exec env -i PATH="$PATH" CASE="$CASE" INSIDE_IMAGE=yes /bin/sh -c "$command"
+WRAPPER
 
 FAKE = <<~'PROGRAM'
   #!/usr/bin/env ruby
@@ -41,8 +60,9 @@ FAKE = <<~'PROGRAM'
     order == "--order=default" && output_flag == "--junit_output" && !ENV["SPEC_SPLIT"]
   abort "worker limit" unless ENV["CRYSTAL_WORKERS"] == "2"
   variant = ENV.fetch("CASE")
+  linux = ENV["INSIDE_IMAGE"] == "yes"
   files = File.readlines("inputs", chomp: true)
-  rows = files.first(6).map.with_index { |f, n| [f, n + 1, "case #{n}"] }
+  rows = (linux ? files : files.first(6)).map.with_index { |f, n| [f, n + 1, "case #{n}"] }
   rows.insert(1, [files.first, 1, "same line & another name"])
   rows.insert(2, [files.first, 9, "another location"])
   dry = option == "--dry-run"
@@ -70,11 +90,15 @@ FAKE = <<~'PROGRAM'
           when files[5] then "compiler"
           else abort "unassigned rows"
           end
-    assigned = { "inference" => files[0..1], "cli" => files[2..4], "compiler" => [files[5]] }
+    assigned = { "inference" => files[0..1], "cli" => files[2..4], "compiler" => (linux ? files.drop(5) : [files[5]]) }
+    assigned.delete("compiler") if assigned["compiler"].empty?
     abort "file crossed workers" unless rows.map(&:first).uniq == assigned.fetch(key)
     phase = dry ? "listed" : "run"
-    directories = %w[TMPDIR CRYSTAL_CACHE_DIR].map { |k| File.realpath(ENV.fetch(k)) }
-    abort "shared root" unless directories.uniq.size == 2 && directories.all? { |p| p.start_with?(File.realpath("runner") + "/") }
+    keys = %w[TMPDIR CRYSTAL_CACHE_DIR]
+    keys << "HOME" if linux
+    directories = keys.map { |k| File.realpath(ENV.fetch(k)) }
+    root = File.realpath(linux ? ".ci" : "runner")
+    abort "shared root" unless directories.uniq.size == keys.size && directories.all? { |p| p.start_with?(root + "/") }
     directories.each do |path|
       marker = File.join(path, "owner")
       if dry
@@ -84,9 +108,9 @@ FAKE = <<~'PROGRAM'
       end
     end
     File.write("#{phase}-#{key}", directories.join("\n"))
-    if variant == "reverse" && !dry
+    if ["reverse", "two"].include?(variant) && !dry
       assigned.each_key { |worker| wait_for("run-#{worker}") }
-      wait_for("ended-compiler") if key == "cli"
+      wait_for("ended-compiler") if key == "cli" && assigned.key?("compiler")
       wait_for("ended-cli") if key == "inference"
     end
     if key == "cli"
@@ -114,7 +138,10 @@ FAKE = <<~'PROGRAM'
     errors = (variant == "error count" && !dry) ? 1 : 0
     f.puts %(<testsuite tests="#{total}" skipped="#{pending}" errors="#{errors}" failures="#{failures}">)
     rows.each do |file, line, name|
-      path = file == files.first ? File.expand_path(file) : file
+      path = file
+      if file == files.first
+        path = linux && variant != "host path" ? "/mnt/#{file}" : File.expand_path(file)
+      end
       close = variant == "skipped child" && !dry ? "><skipped/></testcase>" : "/>"
       f.puts %(  <testcase file="#{path}" classname="group" name="#{CGI.escapeHTML(name)}" line="#{line}"#{close})
     end
@@ -131,13 +158,18 @@ FAKE = <<~'PROGRAM'
   end
 PROGRAM
 
-def exercise(variant, error = nil, runner_temp: "runner", workers: "7")
+def exercise(variant, error = nil, runner_temp: "runner", workers: "7", linux: false)
   Dir.mktmpdir("incremental") do |folder|
     Dir.chdir(folder) do
-      FileUtils.mkdir_p(%w[bin .build runner fallback])
+      FileUtils.mkdir_p(%w[bin .build .ci runner fallback])
       File.symlink(SCRIPTS, "scripts")
       FILES.each { |f| FileUtils.mkdir_p(File.dirname(f)); File.write(f, "") }
-      File.write("inputs", FILES.join("\n") + "\n")
+      active = variant == "two" ? FILES.first(5) : FILES
+      File.write("inputs", active.join("\n") + "\n")
+      if linux
+        File.write("runner/in-image", IMAGE)
+        File.chmod(0o755, "runner/in-image")
+      end
       File.write("bin/crystal", <<~'BUILD')
         #!/bin/sh
         printf '%s\n' "$@" >> built
@@ -146,8 +178,8 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7")
       File.write(".build/fork_spec", FAKE)
       FileUtils.chmod(0o755, %w[bin/crystal .build/fork_spec])
       skips = variant == "foreign skip" ? "spec/missing.cr" : FILES.last
-      list = variant == "duplicate input" ? FILES + [FILES.first] : FILES
-      env = { "CASE" => variant, "PART" => "incremental", "RUNNER_OS" => "macOS",
+      list = variant == "duplicate input" ? active + [active.first] : active
+      env = { "CASE" => variant, "PART" => "incremental", "RUNNER_OS" => linux ? "Linux" : "macOS",
               "RUNNER_TEMP" => runner_temp == "runner" ? File.expand_path("runner") : runner_temp,
               "TMPDIR" => File.expand_path(runner_temp == "runner" ? "fallback" : "runner"),
               "CRYSTAL_WORKERS" => workers, "FORK_SPEC_FLAGS" => "-D strict_multi_assign",
@@ -156,21 +188,30 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7")
       out, status = Open3.capture2e(env, "scripts/run_fork_spec_group.sh")
       expected = %w[build -D strict_multi_assign -o .build/fork_spec] + list
       raise "build order" unless File.readlines("built", chomp: true) == expected
-      raise "serial build must keep its worker setting" unless File.read("build-workers").chomp == (workers || "unset")
-      raise "private folders left by #{variant}" unless Dir.children("runner").empty?
+      expected_workers = linux ? "unset" : (workers || "unset")
+      raise "serial build must keep its worker setting" unless File.read("build-workers").chomp == expected_workers
+      raise "private folders left by #{variant}" unless Dir.children("runner") == (linux ? ["in-image"] : []) && Dir.children(".ci").empty?
       if error
         raise "#{variant}: expected #{error}\n#{out}" unless !status.success? && out.include?("::error::#{error}")
-        if ["short list", "omitted", "empty", "absent inventory", "skip registers", "foreign skip", "stale"].include?(variant)
+        if ["short list", "omitted", "empty", "absent inventory", "skip registers", "foreign skip", "stale", "host path"].include?(variant)
           raise "a worker executed after an invalid inventory" unless Dir["run-*"].empty?
         end
         raise "unfinished sibling" if variant == "nonzero" && Dir["ended-*"].size != 3
       else
         raise out unless status.success? && out.include?("every spec file of the group ran all its examples")
-        raise out unless out.include?("#{FILES.last}: skips this platform")
-        raise "completion order" unless File.readlines("finish", chomp: true) == %w[compiler cli inference]
-        raise "overlapping worker paths" unless Dir["run-*"].flat_map { |p| File.readlines(p, chomp: true) }.uniq.size == 6
+        order = variant == "two" ? %w[cli inference] : %w[compiler cli inference]
+        raise "completion order" unless File.readlines("finish", chomp: true) == order
+        if linux
+          calls = File.readlines("image-calls", chomp: true)
+          raise "one image build and both passes per worker" unless calls == ["build"] + ["run"] * (1 + 2 * order.size)
+          raise "Linux must check the Mac-only skip" unless out.include?("#{FILES.last}: 1 of 1 examples ran") || variant == "two"
+        else
+          raise out unless out.include?("#{FILES.last}: skips this platform")
+        end
+        count = order.size * (linux ? 3 : 2)
+        raise "overlapping worker paths" unless Dir["run-*"].flat_map { |p| File.readlines(p, chomp: true) }.uniq.size == count
       end
-      puts "ok   Mac incremental #{variant} runner_temp=#{runner_temp.inspect} build_workers=#{workers.inspect}"
+      puts "ok   #{linux ? "Linux" : "Mac"} incremental #{variant} runner_temp=#{runner_temp.inspect} build_workers=#{workers.inspect}"
     end
   end
 end
@@ -188,3 +229,13 @@ end
 ["empty", "absent inventory", "absent report", "malformed", "foreign file", "zero line", "empty name",
  "invalid line", "bad count", "stale", "pending", "symlink", "skipped child", "failure count",
  "error count"].each { |c| exercise(c, "invalid report") }
+
+exercise("reverse", linux: true)
+exercise("two", linux: true)
+exercise("nonzero", "worker failed: cli (exit 7)", linux: true)
+exercise("duplicate input", "duplicate spec file", linux: true)
+exercise("omitted", "missing examples", linux: true)
+["wrong order", "short list", "wrong name", "misplaced"].each { |c| exercise(c, "example mismatch", linux: true) }
+["host path", "foreign file", "empty", "stale", "pending", "symlink", "malformed"].each do |c|
+  exercise(c, "invalid report", linux: true)
+end

@@ -246,7 +246,7 @@ env:
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
     scripts/check_macos_compiler_links.sh scripts/macos_toolchain.rb
     scripts/check_spec_group_files_ran.sh
-    scripts/run_mac_incremental.py
+    scripts/run_fork_incremental.py
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
 
