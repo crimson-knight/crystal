@@ -176,6 +176,9 @@ module Spec
     def report(status : Status, full_description, file, line, elapsed = nil, ex = nil)
       result = Result.new(status, full_description, file, line, elapsed, ex)
 
+      if details = Fiber.current.junit_details
+        details.recording = false
+      end
       report_formatters result
 
       @results[status] << result
@@ -191,6 +194,7 @@ module Spec
 
     def finish(elapsed_time, aborted = false)
       cli.formatters.each(&.finish(elapsed_time, aborted))
+    ensure
       if cli.formatters.any?(&.should_print_summary?)
         print_summary(cli.stdout, elapsed_time, aborted)
       end

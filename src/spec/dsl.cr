@@ -29,6 +29,7 @@ module Spec
 
   # :nodoc:
   class AssertionFailed < SpecError
+    property comparison : {String, String}?
   end
 
   # :nodoc:
@@ -325,6 +326,8 @@ module Spec
       elapsed_time = @start_time.not_nil!.elapsed
       root_context.finish(elapsed_time, @aborted)
       exit 1 if !root_context.succeeded || @aborted || (focus? && ENV["SPEC_FOCUS_NO_FAIL"]? != "1")
+    rescue ex : JUnitFormatter::WriteError
+      abort(ex.message)
     end
 
     # :nodoc:

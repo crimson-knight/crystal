@@ -412,11 +412,11 @@ class Crystal::Command
     reservation
   end
 
-  private def execute(output_filename, run_args, *, error_on_exit = false)
+  private def execute(output_filename, run_args, *, error_on_exit = false, env : Process::Env = nil)
     time = @time && !@progress_tracker.stats?
     status, elapsed_time = @progress_tracker.stage("Execute") do
       elapsed = Time.measure do
-        Process.run(output_filename, args: run_args, input: Process::Redirect::Inherit, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit) do |process|
+        Process.run(output_filename, args: run_args, env: env, input: Process::Redirect::Inherit, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit) do |process|
           {% unless flag?(:wasm32) %}
             # Ignore the signal so we don't exit the running process
             # (the running process can still handle this signal)

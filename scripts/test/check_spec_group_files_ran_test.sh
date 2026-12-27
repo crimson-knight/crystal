@@ -173,6 +173,10 @@ escaped="${fixture_directory}/escaped.xml"
 expect_check 0 "an HTML-escaped name allowed by its plain name" "spec/a_spec.cr: 1 of 1 examples ran" "" "spec/a_spec.cr: the macro's \"run\" <&> example" \
   "${escaped}" "${escaped}" spec/a_spec.cr
 
+sed 's|<skipped/>|<skipped message="waiting"/>|' "${escaped}" >"${fixture_directory}/reason.xml"
+expect_check 1 "pending with a reason" "1 pending" "" "" \
+  "${escaped}" "${fixture_directory}/reason.xml" spec/a_spec.cr
+
 expect_check 2 "no run report" "wrote no JUnit report" "" "" \
   "${listed}" "${fixture_directory}/missing.xml" spec/a_spec.cr
 

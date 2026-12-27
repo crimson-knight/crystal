@@ -125,6 +125,7 @@ class Crystal::Command
 
     compiler.build sources, reservation
     report_warnings
-    execute reservation.path, runtime_options, error_on_exit: warnings_fail_on_exit?
+    execute reservation.path, runtime_options, error_on_exit: warnings_fail_on_exit?,
+      env: {"CRYSTAL_SPEC_FLAGS" => compiler.flags.join(" ")}
   end
 end

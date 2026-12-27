@@ -61,7 +61,7 @@ readonly list_of_skipped_files=" ${SPEC_FILES_SKIPPED_HERE:-} "
 # examples_of REPORT prints one line per example of REPORT: its file, its
 # full name and "pending" or "ran", separated by tabs. The JUnit formatter
 # writes each <testcase> on one line, its attributes HTML-escaped, and a
-# pending one's <skipped/> on the line after it.
+# pending one's <skipped> element on the line after it.
 examples_of() {
   local report="$1"
   if [ ! -f "${report}" ]; then
@@ -92,7 +92,7 @@ examples_of() {
       state = "ran"
       next
     }
-    /<skipped\/>/ { if (file != "") state = "pending"; next }
+    /<skipped[ \/>]/ { if (file != "") state = "pending"; next }
     END { flush() }
   ' "${report}")"
   if [ -z "${list_of_examples}" ]; then

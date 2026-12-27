@@ -1,6 +1,8 @@
 module Spec
   # :nodoc:
   struct EqualExpectation(T)
+    getter expected_value : T
+
     def initialize(@expected_value : T)
     end
 
@@ -503,6 +505,11 @@ module Spec
         self
       else
         failure_message ||= expectation.failure_message(self)
+        if expectation.is_a?(EqualExpectation) && Fiber.current.junit_details
+          failure = AssertionFailed.new(failure_message, file, line)
+          failure.comparison = {expectation.expected_value.pretty_inspect, pretty_inspect}
+          raise failure
+        end
         fail(failure_message, file, line)
       end
     end
@@ -557,6 +564,11 @@ module Spec
     def should_not(expectation, failure_message : String? = nil, *, file = __FILE__, line = __LINE__)
       if expectation.match self
         failure_message ||= expectation.negative_failure_message(self)
+        if expectation.is_a?(EqualExpectation) && Fiber.current.junit_details
+          failure = AssertionFailed.new(failure_message, file, line)
+          failure.comparison = {expectation.expected_value.pretty_inspect, pretty_inspect}
+          raise failure
+        end
         fail(failure_message, file, line)
       else
         self
