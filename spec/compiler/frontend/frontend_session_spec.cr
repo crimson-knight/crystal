@@ -56,7 +56,11 @@ describe Crystal::FrontendAstDepth do
         # The process-wide collector counter can report an entire allocation
         # batch on a single walk (#727). Count requests in a separate program.
         probe = File.read(compiler_datapath("frontend_ast_depth_allocations.cr"))
-        largest = run(probe, inject_primitives: false).to_u64
+        largest = begin
+          run(probe, inject_primitives: false).to_u64
+        rescue error : Process::ExitError
+          fail "#{error.message}\n#{error.result.error}"
+        end
         within_walk_budget?(largest).should(be_true, "expected 1 to 1,023 requested bytes per walk, got #{largest}")
       end
 
