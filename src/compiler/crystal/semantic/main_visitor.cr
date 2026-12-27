@@ -225,8 +225,27 @@ module Crystal
 
     def visit_any(node)
       @unreachable = false
+      if @annotations && !node.is_a?(Annotation) && !node.is_a?(Nop)
+        # Only `visit_statement` hands annotations to a statement. Any other node
+        # comes from another list of statements, such as the next branch.
+        refuse_pending_thread_local
+      end
       mark_annotated_statement(node) if @annotations && !@annotated_class_var
       super
+    end
+
+    # `SemanticVisitor` drops the annotations that no statement took.
+    def end_visit_any(node : ASTNode) : Nil
+      return super unless thread_local = pending_thread_local
+
+      super
+      refuse_thread_local(thread_local) unless @annotations
+    end
+
+    # Visits the body of a method, a block, a proc or a constant to its end.
+    def visit_body(body : ASTNode) : Nil
+      body.accept self
+      refuse_pending_thread_local
     end
 
     # Every annotation in code this visitor reaches is checked where it is
@@ -347,7 +366,7 @@ module Crystal
           type_visitor = MainVisitor.new(@program, meta_vars, const_def)
           type_visitor.current_type = type.namespace
           type_visitor.inside_constant = true
-          type.value.accept type_visitor
+          type_visitor.visit_body(type.value)
 
           # When the constant was declared with `FOO : T = value`, resolve T
           # and either autocast a number/symbol literal or assert the value's
@@ -703,6 +722,7 @@ module Crystal
 
         class_var = visit_class_var var
         class_var.thread_local = true if thread_local
+        select_thread_local(class_var)
       else
         raise "Bug: unexpected var type: #{var.class}"
       end
@@ -855,21 +875,172 @@ module Crystal
     end
 
     def visit(node : Expressions)
-      exp_count = node.expressions.size
-      node.expressions.each_with_index do |exp, i|
-        if i == exp_count - 1
-          exp.accept self
-          node.bind_to exp
-        else
-          ignoring_type_filters { exp.accept self }
-        end
-      end
+      visit_statements(node, 0_u32, node.expressions.size.to_u32)
+      refuse_pending_thread_local unless node.keyword.none?
 
+      # Finish the selection before binding the result. A captured block's
+      # return type can otherwise hide the error at a misplaced annotation.
       if node.empty?
         node.set_type(@program.nil)
+      else
+        node.bind_to node.last
       end
 
       false
+    end
+
+    # A `@[ThreadLocal]` in a method belongs to the class variable that the next
+    # statement writes. While that statement is visited, this holds what the
+    # annotation selected. Expanding the statement can add, wrap or repeat the
+    # write, so the write itself reports the variable (`select_thread_local`).
+    # Blocks and procs have a visitor of their own, so theirs do not.
+    #
+    # `InferPersist` names every class that a visitor holds, so it is public.
+    #
+    # :nodoc:
+    class ThreadLocalSelection
+      # Every annotation on the statement, `thread_local` among them.
+      getter annotations : Array(Annotation)
+      getter thread_local : Annotation
+      # The selection of a statement around this one.
+      getter enclosing : ThreadLocalSelection?
+      property class_var : MetaTypeVar?
+
+      def initialize(@annotations : Array(Annotation), @thread_local : Annotation, @enclosing : ThreadLocalSelection?)
+      end
+    end
+
+    @thread_local_selection : ThreadLocalSelection?
+
+    # Visit each flat element exactly once. Only a waiting ThreadLocal needs
+    # to know which elements came from a single statement.
+    private def visit_statements(node : Expressions, index : UInt32, limit : UInt32) : Nil
+      scope = nil
+      while index < limit
+        statement = node[index]
+        thread_local = pending_thread_local
+        if thread_local
+          group = node.statement_group(statement)
+          refuse_thread_local(thread_local) if scope && !in_statement_group?(group, scope)
+
+          # Select the outermost group inside the annotation's own group.
+          if group && !group.same?(scope)
+            while (parent = group.parent) && !parent.same?(scope)
+              group = parent
+            end
+            stop = index + 1
+            while stop < limit && in_statement_group?(node.statement_group(node[stop]), group)
+              stop += 1
+            end
+            visit_statement(node, index, stop, thread_local) do
+              visit_statements(node, index, stop)
+              refuse_pending_thread_local
+            end
+            index = stop
+            next
+          end
+        end
+
+        if statement.is_a?(Annotation) || statement.is_a?(Nop)
+          thread_local = nil
+        end
+        visit_statement(node, index, index + 1, thread_local) do
+          if index == node.expressions.size - 1
+            statement.accept self
+          else
+            ignoring_type_filters { statement.accept self }
+          end
+        end
+        if (pending = pending_thread_local) && !pending.same?(thread_local)
+          scope = node.statement_group(statement)
+        end
+        index += 1
+      end
+      refuse_pending_thread_local if scope
+    end
+
+    private def in_statement_group?(group : Expressions::StatementGroup?, outer : Expressions::StatementGroup) : Bool
+      while group
+        return true if group.same?(outer)
+        group = group.parent
+      end
+      false
+    end
+
+    private def visit_statement(node : Expressions, index : UInt32, stop : UInt32, thread_local : Annotation?, & : ->) : Nil
+      unless thread_local && (annotations = read_annotations)
+        yield
+        return
+      end
+
+      enclosing = @thread_local_selection
+      selection = ThreadLocalSelection.new(annotations, thread_local, enclosing)
+      @thread_local_selection = selection
+      yield
+      @thread_local_selection = enclosing
+      return if selection.class_var
+
+      while index < stop
+        refuse_thread_local(thread_local) unless expands_to_no_statement?(node[index])
+        index += 1
+      end
+
+      # The next statement takes these, and any that this one expanded to.
+      if inner_annotations = @annotations
+        annotations.concat(inner_annotations)
+      end
+      @annotations = annotations
+    end
+
+    # Whether nothing is left of *node* once its macros are expanded, as with an
+    # `{% if %}` whose condition is false.
+    private def expands_to_no_statement?(node : ASTNode) : Bool
+      case node
+      when Annotation, Nop
+        true
+      when Expressions
+        node.expressions.all? { |exp| expands_to_no_statement?(exp) }
+      when Call, MacroExpression, MacroIf, MacroFor, MacroVerbatim
+        expanded = node.expanded
+        expanded ? expands_to_no_statement?(expanded) : false
+      else
+        false
+      end
+    end
+
+    # Makes *class_var*, which the visited code writes, thread local when a
+    # `@[ThreadLocal]` precedes the statement or one around it.
+    private def select_thread_local(class_var : MetaTypeVar) : Nil
+      selection = @thread_local_selection
+      while selection
+        if selected = selection.class_var
+          unless selected.same?(class_var)
+            selection.thread_local.raise "@[ThreadLocal] applies to one class variable, but the next statement writes #{selected.name} and #{class_var.name}: put one annotation directly on each class variable write"
+          end
+        else
+          check_class_var_annotations(annotation_scope, selection.annotations)
+          selection.class_var = class_var
+          class_var.make_thread_local
+          @program.method_sets_thread_local = true
+        end
+        selection = selection.enclosing
+      end
+    end
+
+    private def pending_thread_local : Annotation?
+      return unless @typed_def
+
+      @annotations.try &.find { |ann| lookup_annotation(ann, annotation_scope) == @program.thread_local_annotation }
+    end
+
+    private def refuse_pending_thread_local : Nil
+      if thread_local = pending_thread_local
+        refuse_thread_local(thread_local)
+      end
+    end
+
+    private def refuse_thread_local(thread_local : Annotation) : NoReturn
+      thread_local.raise "@[ThreadLocal] must precede a statement that writes a class variable, outside of any block or proc in it: put it directly on the class variable write"
     end
 
     def visit(node : Assign)
@@ -1071,6 +1242,7 @@ module Crystal
       var = lookup_class_var(target)
       target.var = var
       var.thread_local = true if thread_local
+      select_thread_local(var)
 
       if casted_value = check_automatic_cast(value, var.type, node)
         value = casted_value
@@ -1261,7 +1433,7 @@ module Crystal
       block_visitor.last_block_kind = :block
       block_visitor.inside_ensure = inside_ensure?
 
-      node.body.accept block_visitor
+      block_visitor.visit_body(node.body)
 
       @block_nest -= 1
 
@@ -1582,7 +1754,7 @@ module Crystal
       block_visitor.parent = self
       block_visitor.is_initialize = @is_initialize
 
-      node.def.body.accept block_visitor
+      block_visitor.visit_body(node.def.body)
       block_visitor.release_inference_state if @program.release_inference_state?
       if block_visitor.vars_released? && @program.trims_proc_literal_vars?
         node.def.vars = block_visitor.trim_proc_literal_vars(node.def)
@@ -2393,7 +2565,7 @@ module Crystal
       visitor.scope = @program
 
       begin
-        body.accept visitor
+        visitor.visit_body(body)
       rescue ex : Crystal::CodeError
         node.raise ex.message, ex
       end
