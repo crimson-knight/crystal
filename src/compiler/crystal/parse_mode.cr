@@ -87,7 +87,7 @@ module Crystal
 
     # Only the literal query in gc/boehm.cr can be replayed. Cache data
     # never supplies a command or argument to a subprocess.
-    COLLECTOR_QUERY = %(pkg-config bdw-gc --silence-errors --modversion || printf "0.0.0")
+    COLLECTOR_QUERY = %(pkg-config "bdw-gc" --silence-errors --modversion || printf "0.0.0")
 
     # Replaces one ticket per source cache. A new ticket also distinguishes A-B-A.
     def self.begin_request(directory : String) : String

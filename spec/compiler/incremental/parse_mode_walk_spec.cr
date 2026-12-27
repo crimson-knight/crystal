@@ -114,6 +114,41 @@ private def each_edit(items : Array(Provider), universe : Array(Provider), & : S
   end
 end
 
+private record ParserBranch, roots : UInt8, pairs : UInt16, counts : Hash(Symbol, UInt16)
+
+private def walk_parser_branch(mode : ParserPolicy, results : Channel(ParserBranch | Exception)) : Nil
+  universe = %w(a b c d).map { |id| Provider.new(id, id, "src", "X") }
+  counts = {} of Symbol => UInt16
+  roots = 0_u8
+  pairs = 0_u16
+  5.times do |size|
+    universe.each_permutation(size) do |items|
+      roots += 1_u8
+      before = items.dup
+      verify_answer(before, items, mode)
+      each_edit(items, universe) do |move|
+        counts[move] = (counts[move]? || 0_u16) + 1_u16
+        middle = items.dup
+        verify_answer(before, middle, mode)
+        each_edit(items, universe) do |_|
+          pairs += 1_u16
+          verify_answer(before, items, mode)
+          verify_answer(middle, items, mode)
+        end
+        items.should eq(middle)
+        verify_answer(middle, items, mode)
+      end
+      items.should eq(before)
+      verify_answer(before, items, mode)
+    end
+  end
+  roots.should eq(65)
+  pairs.should eq(23_396)
+  results.send(ParserBranch.new(roots, pairs, counts))
+rescue failure
+  results.send(failure)
+end
+
 describe "incremental parser proof" do
   it "requires each named premise and finds a counterexample for every dropped guard" do
     started = Time.instant
@@ -141,36 +176,31 @@ describe "incremental parser proof" do
 
   it "agrees with fresh emission through every edit, second edit and undo" do
     started = Time.instant
-    universe = %w(a b c d).map { |id| Provider.new(id, id, "src", "X") }
-    counts = {} of Symbol => UInt32
-    roots = 0_u16
-    pairs = 0_u32
-    [ParserPolicy::Ordered, ParserPolicy::Eager].each do |mode|
-      5.times do |size|
-        universe.each_permutation(size) do |items|
-          roots += 1_u16
-          before = items.dup
-          verify_answer(before, items, mode)
-          each_edit(items, universe) do |move|
-            counts[move] = (counts[move]? || 0_u32) + 1_u32
-            middle = items.dup
-            verify_answer(before, middle, mode)
-            each_edit(items, universe) do |_|
-              pairs += 1_u32
-              verify_answer(before, items, mode)
-              verify_answer(middle, items, mode)
-            end
-            items.should eq(middle)
-            verify_answer(middle, items, mode)
-          end
-          items.should eq(before)
-          verify_answer(before, items, mode)
-        end
+    # Each parser branch owns its mutable tree. Finish both before raising
+    # any worker failure so a failed example leaves no background work.
+    results = Channel(ParserBranch | Exception).new(2)
+    spawn walk_parser_branch(ParserPolicy::Ordered, results)
+    spawn walk_parser_branch(ParserPolicy::Eager, results)
+    counts = {} of Symbol => UInt16
+    roots = 0_u8
+    pairs = 0_u16
+    failure = nil
+    2.times do
+      branch = results.receive
+      if branch.is_a?(Exception)
+        failure = branch
+      else
+        roots += branch.roots
+        pairs += branch.pairs
+        branch.counts.each { |move, count| counts[move] = (counts[move]? || 0_u16) + count }
       end
+    end
+    if error = failure
+      raise error
     end
     roots.should eq(130)
     pairs.should eq(46_792)
-    counts.should eq({:add => 392_u32, :remove => 392_u32, :replace => 392_u32, :reorder => 456_u32, :rename => 392_u32, :move => 392_u32})
+    counts.should eq({:add => 392_u16, :remove => 392_u16, :replace => 392_u16, :reorder => 456_u16, :rename => 392_u16, :move => 392_u16})
     Crystal::ParseRules::MOVES.each { |move| counts.has_key?(move).should be_true }
     if report = ENV["CRYSTAL_PARSE_PROOF_REPORT"]?
       File.write("#{report}.walk", "roots=#{roots} single=#{counts} pairs=#{pairs} seconds=#{(Time.instant - started).total_seconds}\n")

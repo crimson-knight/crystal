@@ -136,3 +136,44 @@ describe "#perform" do
     end
   end
 end
+
+describe "incremental macro observations" do
+  it "changes an ECR template without changing its length or timestamp" do
+    with_tempfile("parser-ecr", "parser-ecr-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %(require "ecr"\nputs ECR.render("page.ecr")\n))
+      project.write("page.ecr", "old")
+      path = File.join(directory, "page.ecr")
+      stamp = File.info(path).modification_time
+      result, text = project.build
+      result.should be_success
+      text.should eq("old\n")
+      project.write("page.ecr", "new")
+      File.touch(path, stamp)
+      result, text = project.build
+      result.should be_success
+      result.output.should_not contain(NO_CHANGES_LINE)
+      text.should eq("new\n")
+    end
+  end
+
+  it "keeps the executable when a macro fails and reports the exact fresh diagnostic" do
+    with_tempfile("parser-macro", "parser-macro-cache", "parser-fresh") do |directory, cache, fresh|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %(puts "original"\n))
+      result, text = project.build
+      result.should be_success
+      text.should eq("original\n")
+      project.write("main.cr", %({{ raise "missing header" }}\n))
+      args = [crystal, "build", "--no-color", "--incremental", "main.cr", "-o", "app"]
+      failed = capture_result_within(args, env: {"CRYSTAL_CACHE_DIR" => cache}, chdir: directory)
+      clean = capture_result_within(args, env: {"CRYSTAL_CACHE_DIR" => fresh}, chdir: directory)
+      clean.status.exit_code.should eq(1)
+      clean.error.should contain("missing header")
+      failed.status.exit_code.should eq(1)
+      failed.error.should eq(clean.error)
+      Process.capture_result(File.join(directory, "app")).output.should eq("original\n")
+      Dir.glob(File.join(fresh, "**", "incremental_cache.json")).should be_empty
+    end
+  end
+end

@@ -254,7 +254,14 @@ describe "`crystal build` with the object stage handoff" do
         # executable of the first build.
         File.write(program_path, "class Greeter\n  def greeting(count)\n    count > 0 ? \"goodbye again\" : \"goodbye\"\n  end\nend\nputs Greeter.new.greeting(ARGV.size)\n")
         File.touch(program_path, Time.utc + 5.seconds)
-        build_program.call(["--link-flags=-lobject_stage_handoff_spec_missing_library"]).should(be_failure)
+        before = File.read(output_path)
+        failed = build_program.call(["--link-flags=-lobject_stage_handoff_spec_missing_library"]).should(be_failure)
+        failed.status.exit_code.should eq(1)
+        failed.error.should contain("object_stage_handoff_spec_missing_library")
+        failed.error.should_not contain(".crystal-link-")
+        File.read(output_path).should eq(before)
+        Process.capture_result(output_path).should(be_success).output.should eq("hello\n")
+        Dir.glob(File.join(File.dirname(output_path), ".crystal-link-*")).should be_empty
 
         edited_build = build_program.call([] of String).should(be_success)
         edited_build.output.should_not contain("No source changes detected")

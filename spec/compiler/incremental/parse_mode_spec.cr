@@ -21,6 +21,17 @@ describe Crystal::ParseMode do
     Crystal::Compiler.new.parse_mode.should be_nil
   end
 
+  it "leaves neighboring CLI configurations on their existing parser policy" do
+    with_tempfile("neighbor.cr") do |path|
+      File.write(path, "")
+      Crystal::Command.new([path]).parse_build_for_spec.compiler.parse_mode.should be_nil
+      ["--release", "-O1", "--no-debug", "--no-codegen", "--single-module", "--prelude=empty", "--cross-compile", "--emit=llvm-ir"].each do |option|
+        request = Crystal::Command.new(["--incremental", option, path]).parse_build_for_spec
+        request.compiler.parse_mode.should be_nil, option
+      end
+    end
+  end
+
   it "preserves the class, full message and status of invalid options" do
     with_tempfile("main.cr") do |path|
       File.write(path, "")
@@ -347,7 +358,8 @@ end
 describe ".capture" do
   it "records the standard collector query and refuses a second unverified command" do
     record = Crystal::InferReuse::SourceRecord.new
-    record.add_command_output(Inputs::COLLECTOR_QUERY, "8.2.12")
+    # Interpolating the Link annotation preserves the literal's quotes.
+    record.add_command_output(%(pkg-config "bdw-gc" --silence-errors --modversion || printf "0.0.0"), "8.2.12")
     parser_receipt(record).parse_inputs.try(&.collector_version).should eq("8.2.12")
     record.add_command_output("other", "value")
     parser_receipt(record).parse_inputs.should be_nil

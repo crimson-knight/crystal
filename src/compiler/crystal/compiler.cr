@@ -2069,7 +2069,7 @@ module Crystal
           @progress_tracker.stage("Codegen (linking)") do
             LinkRecord.delete(output_dir)
             linker_name, command, args = linker_invocation(link_context, units, object_names, output_filename, output_dir)
-            Dir.cd(output_dir) { run_linker linker_name, command, args }
+            Dir.cd(output_dir) { link_and_publish(linker_name, command, args, output_filename) }
             split_into_parts = units.any? { |unit| unit.part_count > 1 }
             remove_private_symbols(output_filename) if split_into_parts && link_context.codegen_target.linux?
           end
@@ -2163,6 +2163,40 @@ module Crystal
       CAllocator.return_free_memory
     end
 
+    # A failed native link can unlink its output. Stage beside the destination
+    # so the public name changes atomically and the executable basename stays
+    # the same. The link record always describes the final, public command.
+    private def link_destination(output : String) : String
+      {% if flag?(:unix) %}
+        if generation = @parse_generation
+          return File.join(File.dirname(output), ".crystal-link-#{generation}", File.basename(output))
+        end
+      {% end %}
+      output
+    end
+
+    # Runs under the output lock in either the compiler or its object stage.
+    private def link_and_publish(linker : String, command : String, arguments : Array(String)?, output : String) : Nil
+      destination = link_destination(output)
+      if destination == output
+        run_linker(linker, command, arguments)
+        return
+      end
+
+      directory = File.dirname(destination)
+      Dir.mkdir(directory, 0o700)
+      begin
+        run_linker(linker, command, arguments)
+        File.rename(destination, output)
+      rescue error : CompilerError
+        message = error.message || raise error
+        raise CompilerError.new(message.sub(Process.quote_posix(destination), Process.quote_posix(output)), status: error.status)
+      ensure
+        File.delete?(destination)
+        Dir.delete(directory)
+      end
+    end
+
     # The linker to run from *output_dir* to link *object_names* into
     # *output_filename* (an absolute path): its name, the shell command, and
     # the command's arguments.
@@ -2172,7 +2206,7 @@ module Crystal
       src_dir = Dir.current
       split_into_parts = units.any? { |unit| unit.part_count > 1 }
       Dir.cd(output_dir) do
-        linker_name, command, args = linker_command(program, object_names, output_filename, output_dir, expand: true, source_dir: src_dir)
+        linker_name, command, args = linker_command(program, object_names, link_destination(output_filename), output_dir, expand: true, source_dir: src_dir)
         command += private_symbols_strip_flag(output_dir) if split_into_parts && program.codegen_target.macos?
         {linker_name, command, args}
       end
@@ -2264,7 +2298,7 @@ module Crystal
         LinkRecord.with_output_lock(output_filename) do
           ParseInputs.check_current(output_dir, @parse_generation)
           LinkRecord.delete(output_dir)
-          Dir.cd(output_dir) { run_linker linker_name, command, args }
+          Dir.cd(output_dir) { link_and_publish(linker_name, command, args, output_filename) }
           if link_record_command
             LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names, @parse_generation)
           end
