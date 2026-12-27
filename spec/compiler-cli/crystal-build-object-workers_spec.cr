@@ -17,6 +17,33 @@ private def build_multi_type(output_path, cache_dir, *extra_args)
 end
 
 describe "`crystal build` with object file workers" do
+  it "reads the bitcode of a generic class whose type variable has the name of a type argument (#573)" do
+    expected_output = <<-OUTPUT
+      instance Builder(Model)
+      Builder(Model)
+      neighbor Builder(UInt8)
+      Query(Model)
+      instance Query(Model)
+
+      OUTPUT
+    with_tempfile("generic-metaclass-cache") do |cache_dir|
+      with_temp_executable "generic-metaclass" do |output_path|
+        # `Class#to_s(io)` takes the class as an argument for an instance and
+        # not for the generic type: with one name for both functions, the
+        # bitcode calls one of them with the arguments of the other. The
+        # program asks for the instance first for the class, and last for the
+        # module.
+        {"no previous .o files were reused", "all previous .o files were reused"}.each do |expected_reuse|
+          build = Process.capture_result(crystal, "build", "--threads", "2", "--stats", "--resident-modules", "2",
+            "-o", output_path, fixture_path("generic-metaclass.cr"),
+            env: {"CRYSTAL_CACHE_DIR" => cache_dir}).should(be_success)
+          build.output.should contain(expected_reuse)
+          Process.capture_result(output_path).should(be_success).output.should eq(expected_output)
+        end
+      end
+    end
+  end
+
   it "builds a multi-module program in worker processes and reuses its objects" do
     with_tempfile("object-workers-cache") do |cache_dir|
       with_temp_executable "object-workers" do |output_path|

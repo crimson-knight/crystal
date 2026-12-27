@@ -4,13 +4,17 @@ module Crystal
   def self.relative_filename(filename)
     return filename unless filename.is_a?(String)
 
-    if base_file = filename.lchop? Dir.current
+    current = Dir.current
+    if base_file = filename.lchop?(current)
+      return filename if base_file.empty?
+
       ::Path::SEPARATORS.each do |sep|
+        # A filesystem root already includes its trailing separator.
+        return base_file if current.ends_with?(sep)
         if file_prefix = base_file.lchop? sep
           return file_prefix
         end
       end
-      return base_file
     end
     filename
   end
