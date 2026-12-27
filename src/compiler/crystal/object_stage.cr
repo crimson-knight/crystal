@@ -114,6 +114,10 @@ module Crystal
         getter stats_report_before_codegen : String
         getter stats_report_after_codegen : String
 
+        # Carries the same request through the worker handoff.
+        @[JSON::Field(emit_null: false)]
+        getter parse_generation : String? = nil
+
         # The incremental cache of this build, written under a pending name:
         # it becomes the cache once the executable is linked.
         getter pending_incremental_cache_filename : String?
@@ -133,13 +137,14 @@ module Crystal
                        @pending_incremental_cache_filename, @list_of_warnings, @error_on_warnings,
                        @list_of_line_patch_checks = [] of LinePatch::Verification::Check,
                        @link_record_command = nil, @list_of_object_names = [] of String,
-                       @list_of_hash_record_names = [] of String)
+                       @list_of_hash_record_names = [] of String, @parse_generation = nil)
         end
 
         # A compiler that builds objects, links and reports as the one this
         # handoff was written by.
         def to_compiler : Compiler
           compiler = settings.to_compiler
+          compiler.parse_generation = @parse_generation
           compiler.verbose = verbose?
           compiler.color = color?
           compiler.cleanup = cleans_cache_directory?
@@ -221,8 +226,19 @@ module Crystal
         # compares against the previous cache and compiles again.
         return unless File.exists?(pending_incremental_cache_filename)
 
-        File.rename(pending_incremental_cache_filename,
-          File.join(File.dirname(pending_incremental_cache_filename), IncrementalCache::CACHE_FILENAME))
+        directory = File.dirname(pending_incremental_cache_filename)
+        destination = File.join(directory, IncrementalCache::CACHE_FILENAME)
+        if generation = @handoff.parse_generation
+          LinkRecord.with_output_lock(@handoff.output_filename) do
+            if ParseInputs.publish?(directory, generation)
+              File.rename(pending_incremental_cache_filename, destination)
+            else
+              File.delete?(pending_incremental_cache_filename)
+            end
+          end
+        else
+          File.rename(pending_incremental_cache_filename, destination)
+        end
       end
 
       private def write_dwarf_companion : Nil

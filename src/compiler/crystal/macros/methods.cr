@@ -36,7 +36,7 @@ module Crystal
         end
 
         # A preferred sibling may appear without changing the old helper.
-        @program.infer_reuse_record.try &.add_require(filename, relative_to, found_filenames)
+        @program.input_record.try &.add_require(filename, relative_to, found_filenames)
         filename = found_filenames.first
       end
       filename
@@ -147,7 +147,7 @@ module Crystal
         arg.accept self
         cmd = @last.to_macro_id
         env_value = ENV[cmd]?
-        @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
+        @program.input_record.try &.add_env_read(cmd, env_value)
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
       end
     end
@@ -309,13 +309,13 @@ module Crystal
           manifest_path = File.join(current_dir, "shard.yml")
           if File.file?(manifest_path)
             content = File.read(manifest_path)
-            @program.infer_reuse_record.try &.add_file_check(manifest_path, true)
-            @program.infer_reuse_record.try &.add_file_read(manifest_path, content)
+            @program.input_record.try &.add_file_check(manifest_path, true)
+            @program.input_record.try &.add_file_read(manifest_path, content)
             version = parse_top_level_shard_version(content)
             return version ? "#{version}\n" : nil
           else
-            @program.infer_reuse_record.try &.add_file_check(manifest_path, File.exists?(manifest_path))
-            @program.infer_reuse_record.try &.add_file_read(manifest_path, nil)
+            @program.input_record.try &.add_file_check(manifest_path, File.exists?(manifest_path))
+            @program.input_record.try &.add_file_read(manifest_path, nil)
           end
           parent_dir = File.dirname(current_dir)
           break if parent_dir == current_dir
@@ -394,7 +394,7 @@ module Crystal
           node.raise "error executing command: #{cmd}: #{exc.message}"
         end
 
-        @program.infer_reuse_record.try &.add_command_output(cmd, $?.success? ? result : nil)
+        @program.input_record.try &.add_command_output(cmd, $?.success? ? result : nil)
 
         if $?.success?
           @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
@@ -421,7 +421,7 @@ module Crystal
         filename = @last.to_macro_id
 
         exists = File.exists?(filename)
-        @program.infer_reuse_record.try &.add_file_check(filename, exists)
+        @program.input_record.try &.add_file_check(filename, exists)
         @last = BoolLiteral.new(exists)
       end
     end
@@ -433,10 +433,10 @@ module Crystal
 
         begin
           content = File.read(filename)
-          @program.infer_reuse_record.try &.add_file_read(filename, content)
+          @program.input_record.try &.add_file_read(filename, content)
           @last = StringLiteral.new(content)
         rescue ex
-          @program.infer_reuse_record.try &.add_file_read(filename, nil)
+          @program.input_record.try &.add_file_read(filename, nil)
           node.raise ex.to_s unless nilable
           @last = NilLiteral.new
         end

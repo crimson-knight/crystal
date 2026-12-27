@@ -3,6 +3,7 @@ require "file_utils"
 require "colorize"
 require "crystal/digest/md5"
 require "crystal/digest/sha256"
+require "./parse_mode"
 require "./incremental_cache"
 require "./c_allocator"
 require "./codegen/cached_object_record"
@@ -644,6 +645,15 @@ module Crystal
     # file fingerprinting, parse caching, and cache persistence.
     property? incremental = false
 
+    # The mode selected once after the build command validates its options.
+    property parse_mode : ParseMode?
+
+    # Captures the CLI environment for this request only.
+    setter parse_environment : Hash(String, String)?
+
+    # Identifies the build that still owns the output at link time.
+    property parse_generation : String?
+
     # If `true`, cache files are never read during compilation (forces recompile of
     # every module), but are still written. Mutually exclusive with `--incremental`.
     # A straight-through build (`#straight_through?`) is always one.
@@ -851,13 +861,21 @@ module Crystal
       @sources_checked_at_unix_ms = Time.utc.to_unix_ms
       @link_skipped = false
 
+      if @parse_mode
+        program.parse_record = InferReuse::SourceRecord.new
+        directory = CacheDir.instance.directory_for(source)
+        LinkRecord.with_output_lock(output_filename) do
+          @parse_generation = ParseInputs.begin_request(directory)
+        end
+      end
+
       node = parse program, source
 
       # Load incremental cache data once for the entire compilation
       if @incremental && !@no_cache
         output_dir_for_cache = CacheDir.instance.directory_for(source)
         @current_cached_data = IncrementalCache.load(
-          output_dir_for_cache, Config.version, @codegen_target.to_s, @flags, @prelude
+          output_dir_for_cache, Config.version, @codegen_target.to_s, @flags, @prelude, bounded: !@parse_mode.nil?
         )
       else
         @current_cached_data = nil
@@ -875,10 +893,11 @@ module Crystal
         cached_data = @current_cached_data
 
         if cached_data && !cached_data.file_fingerprints.empty?
-          any_changed = false
+          any_changed = cached_data.build_shape_identity != build_shape_identity
 
           # Check every file from the previous compilation for changes
           cached_data.file_fingerprints.each_value do |fingerprint|
+            break if any_changed
             file_info = File.info(fingerprint.filename)
             if file_info.modification_time.to_unix_ms != fingerprint.mtime_epoch || file_info.size != fingerprint.byte_size
               any_changed = true
@@ -891,8 +910,6 @@ module Crystal
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
-          # The same sources built with other settings are another build.
-          any_changed ||= cached_data.build_shape_identity != build_shape_identity
 
           unless any_changed || @no_cache || @output_reservation
             # An executable at the output path is kept only when it is the
@@ -900,8 +917,10 @@ module Crystal
             expanded_output = LinkRecord.destination(output_filename)
             cache_directory = CacheDir.instance.directory_for(source)
             LinkRecord.with_output_lock(expanded_output) do
+              ParseInputs.check_current(cache_directory, @parse_generation)
               link_record = LinkRecord.read?(cache_directory)
-              if link_record && link_record.describes_executable?(cache_directory, expanded_output)
+              if link_record && link_record.describes_executable?(cache_directory, expanded_output) &&
+                 (!@parse_mode || ((request_environment = @parse_environment) && cached_data.valid_for?(program, source.first, build_shape_identity, link_record, request_environment)))
                 compilation_skipped = true
                 @compilation_skipped = true
               end
@@ -1002,7 +1021,16 @@ module Crystal
               extract_and_compare_signatures(retained_program)
             end
             @progress_tracker.stage("Cache save") do
-              save_incremental_cache(retained_program, CacheDir.instance.directory_for(source))
+              directory = CacheDir.instance.directory_for(source)
+              if generation = @parse_generation
+                LinkRecord.with_output_lock(output_filename) do
+                  if ParseInputs.publish?(directory, generation)
+                    save_incremental_cache(retained_program, directory)
+                  end
+                end
+              else
+                save_incremental_cache(retained_program, directory)
+              end
             end
           end
           build_succeeded = true
@@ -1112,6 +1140,10 @@ module Crystal
         location = Location.new(program.filename, 1, 1)
         nodes = Expressions.new([Require.new(prelude).at(location), nodes] of ASTNode)
 
+        if mode = @parse_mode
+          stdout << "Incremental parser: #{mode}\n" if @progress_tracker.stats?
+        end
+
         # Discover require graph and parse files in parallel if enabled.
         # Only runs in incremental mode — this double-parses the entire program
         # to pre-populate the parse cache, which is wasteful for one-shot builds.
@@ -1143,7 +1175,7 @@ module Crystal
 
     private def parse(program : Program, source : Source) : ASTNode
       FrontendAstDepth.parse(source.code, source.filename, enforces_limits: program.enforce_frontend_input_limits?) do
-        program.infer_reuse_record.try &.add_source(source.filename, source.code)
+        program.input_record.try &.add_source(source.filename, source.code)
         parser = program.new_parser(source.code)
         parser.filename = source.filename
         parser.wants_doc = wants_doc?
@@ -1159,6 +1191,9 @@ module Crystal
     # Returns true if parallel parsing is enabled.
     # Disabled by setting CRYSTAL_PARALLEL_PARSE=0.
     private def parallel_parse? : Bool
+      if mode = @parse_mode
+        return mode.eager?
+      end
       ENV["CRYSTAL_PARALLEL_PARSE"]? != "0"
     end
 
@@ -1188,7 +1223,7 @@ module Crystal
                   parsed = parser.parse
                   mutex.synchronize do
                     result[filename] = parsed
-                    program.infer_reuse_record.try &.add_source(filename, content)
+                    program.input_record.try &.add_source(filename, content)
                   end
                 rescue
                   # Skip files that fail to parse -- semantic phase handles errors
@@ -1205,7 +1240,7 @@ module Crystal
           filenames.each do |filename|
             begin
               content = File.read(filename)
-              program.infer_reuse_record.try &.add_source(filename, content)
+              program.input_record.try &.add_source(filename, content)
               parser = program.new_parser(content)
               parser.filename = filename
               parser.wants_doc = wants_doc?
@@ -1220,7 +1255,7 @@ module Crystal
         filenames.each do |filename|
           begin
             content = File.read(filename)
-            program.infer_reuse_record.try &.add_source(filename, content)
+            program.input_record.try &.add_source(filename, content)
             parser = program.new_parser(content)
             parser.filename = filename
             parser.wants_doc = wants_doc?
@@ -2019,9 +2054,13 @@ module Crystal
       list_of_hash_record_names = units.map(&.hash_record_name)
 
       LinkRecord.with_output_lock(output_filename, @output_reservation) do
+        ParseInputs.check_current(output_dir, @parse_generation)
         @link_skipped = false
         if all_reused && link_command && (link_record = LinkRecord.read?(output_dir))
-          @link_skipped = link_record.describes_link?(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
+          cached = @current_cached_data
+          same_mode = !@parse_mode || (cached && cached.build_shape_identity == build_shape_identity &&
+                                       link_record.parse_generation && cached.parse_inputs.try(&.generation) == link_record.parse_generation)
+          @link_skipped = !!same_mode && link_record.describes_link?(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
         end
 
         if @link_skipped
@@ -2054,8 +2093,8 @@ module Crystal
         end
 
         # The executable is finished: nothing below changes it.
-        if link_command && !@link_skipped
-          LinkRecord.write(output_dir, output_filename, link_command, object_names, list_of_hash_record_names)
+        if link_command && (!@link_skipped || @parse_generation)
+          LinkRecord.write(output_dir, output_filename, link_command, object_names, list_of_hash_record_names, @parse_generation)
         end
       end
 
@@ -2151,6 +2190,7 @@ module Crystal
     # out, so that changing them reuses everything.
     def build_shape_identity : String
       String.build do |io|
+        io << @parse_mode.try(&.identity)
         io << Crystal::Config.version << '|' << Crystal::Config.build_commit << "|compiler=" << Compiler.executable_stamp
         io << "|target=" << @codegen_target << "|cpu=" << effective_mcpu << "|mattr=" << @mattr << "|mcmodel=" << @mcmodel
         io << "|optimization=" << optimization_mode << "|single_module=" << single_module?
@@ -2222,10 +2262,11 @@ module Crystal
 
       @progress_tracker.stage("Codegen (linking)") do
         LinkRecord.with_output_lock(output_filename) do
+          ParseInputs.check_current(output_dir, @parse_generation)
           LinkRecord.delete(output_dir)
           Dir.cd(output_dir) { run_linker linker_name, command, args }
           if link_record_command
-            LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names)
+            LinkRecord.write(output_dir, output_filename, link_record_command, list_of_object_names, list_of_hash_record_names, @parse_generation)
           end
         end
       end
@@ -2288,6 +2329,7 @@ module Crystal
           signatures_started_at = Time.instant
           extract_and_compare_signatures(program)
           pending_incremental_cache_filename = File.join(output_dir, IncrementalCache::PENDING_CACHE_FILENAME)
+          File.delete?(pending_incremental_cache_filename) if @parse_mode
           save_incremental_cache(program, output_dir, IncrementalCache::PENDING_CACHE_FILENAME)
           @last_signature_and_cache_seconds = (Time.instant - signatures_started_at).total_seconds
           incremental_stats_report = String.build do |io|
@@ -2325,6 +2367,7 @@ module Crystal
           list_of_unit_summaries: units.map(&.summary),
           stats_report_before_codegen: String.build { |io| print_macro_run_stats(macro_run_stats, io) },
           stats_report_after_codegen: incremental_stats_report,
+          parse_generation: @parse_generation,
           pending_incremental_cache_filename: pending_incremental_cache_filename,
           list_of_warnings: warnings.infos,
           error_on_warnings: warnings.error_on_warnings?,
@@ -2579,6 +2622,7 @@ module Crystal
     # depends on. A manifest made with another salt is not used.
     private def ir_skip_salt(program) : String
       String.build do |io|
+        io << @parse_mode.try(&.identity)
         io << Crystal::Config.version << '|' << Crystal::Config.build_commit << '|' << LibLLVM::VERSION
         io << "|compiler=" << IrSkip.compiler_identity
         io << '|' << @codegen_target << "|cpu=" << effective_mcpu << '|' << @mattr << '|' << @mcmodel
@@ -3043,7 +3087,12 @@ module Crystal
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        if !cold_build && pre_read && (content = pre_read[filename]?)
+        if record = program.parse_record
+          content = record.text_by_filename[filename]? || return
+          source_info = File.info(filename)
+          fingerprints[filename] = FileFingerprint.new(filename, source_info.modification_time.to_unix_ms,
+            Crystal::Digest::SHA256.hexdigest(content), content.bytesize.to_i64)
+        elsif !cold_build && pre_read && (content = pre_read[filename]?)
           # Reuse content already read during signature extraction
           file_info = File.info(filename)
           content_hash = Crystal::Digest::MD5.hexdigest(content)
@@ -3059,7 +3108,8 @@ module Crystal
           fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
       rescue IO::Error
-        # A file may disappear between compilation and cache save.
+        # A missing source must never leave an apparently complete receipt.
+        return if @parse_mode
         next
       end
 
@@ -3081,6 +3131,11 @@ module Crystal
         result
       end
 
+      if (record = program.parse_record) && (generation = @parse_generation)
+        return unless warnings.infos.empty?
+        parse_inputs = ParseInputs.capture(record, generation, fingerprints) || return
+      end
+
       data = IncrementalCacheData.new(
         compiler_version: Config.version,
         codegen_target: @codegen_target.to_s,
@@ -3094,6 +3149,7 @@ module Crystal
         macro_program_runs: program.set_of_macro_program_runs.empty? ? nil : program.set_of_macro_program_runs.to_a,
         working_directory: Dir.current,
         sources_checked_at_unix_ms: @sources_checked_at_unix_ms,
+        parse_inputs: parse_inputs,
         build_shape_identity: build_shape_identity,
       )
 

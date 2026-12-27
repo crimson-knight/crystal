@@ -81,3 +81,58 @@ describe "`crystal build --incremental` without a build server" do
     end
   end
 end
+
+describe "#perform" do
+  it "publishes a verified receipt across an explicit parser flip" do
+    with_tempfile("flip-project", "flip-cache") do |directory, cache|
+      project = IncrementalProject.new(directory, cache)
+      project.write("main.cr", %(puts "ok"\n))
+      ["1", "0", "0"].each_with_index do |value, index|
+        result = capture_result_within([crystal, "build", "--stats", "--incremental", "main.cr", "-o", "app"],
+          env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_PARALLEL_PARSE" => value}, chdir: directory)
+        result.should be_success
+        result.output.includes?(NO_CHANGES_LINE).should eq(index == 2)
+        Process.capture_result(File.join(directory, "app")).output.should eq("ok\n")
+      end
+    end
+  end
+
+  context "at the boundary of a complete handoff" do
+    it "reads required files on demand and notices edits with the same size and timestamp" do
+      with_tempfile("parser-project", "parser-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", %(require "./part"\n))
+        project.write("part.cr", %(puts "old"\n))
+        path = File.join(directory, "part.cr")
+        stamp = File.info(path).modification_time
+        result, printed = project.build
+        result.should be_success
+        result.output.should contain("Incremental parser: Ordered")
+        result.output.should contain("Parse cache:")
+        printed.should eq("old\n")
+        project.build.first.output.should contain(NO_CHANGES_LINE)
+        ["new", "old"].each do |value|
+          project.write("part.cr", %(puts "#{value}"\n))
+          File.touch(path, stamp)
+          result, printed = project.build
+          result.should be_success
+          result.output.should_not contain(NO_CHANGES_LINE)
+          printed.should eq("#{value}\n")
+        end
+      end
+    end
+  end
+  context "just past the boundary of valid incremental options" do
+    it "refuses conflicting options before creating a receipt" do
+      with_tempfile("parser-invalid", "parser-invalid-cache") do |directory, cache|
+        project = IncrementalProject.new(directory, cache)
+        project.write("main.cr", "")
+        result = capture_result_within([crystal, "build", "--no-color", "--incremental", "--no-cache", "main.cr"],
+          env: {"CRYSTAL_CACHE_DIR" => cache}, chdir: directory)
+        result.status.exit_code.should eq(1)
+        result.error.should eq("Error: --no-cache and --incremental are mutually exclusive\n")
+        Dir.glob(File.join(cache, "**", "incremental_cache.json")).should be_empty
+      end
+    end
+  end
+end

@@ -44,6 +44,10 @@ module Crystal
     # other, few enough that the cache directory never fills with them.
     OUTPUT_LOCK_STRIPES = 16
 
+    # Identifies the completed request that may publish an incremental receipt.
+    @[JSON::Field(emit_null: false)]
+    getter parse_generation : String? = nil
+
     # The absolute path of the executable.
     getter output_filename : String
 
@@ -64,7 +68,7 @@ module Crystal
     getter list_of_module_hashes : Array(String?)
 
     def initialize(@output_filename, @executable_stamp, @link_command, @list_of_object_names,
-                   @list_of_object_stamps, @list_of_module_hashes)
+                   @list_of_object_stamps, @list_of_module_hashes, @parse_generation = nil)
     end
 
     def self.filename(output_dir : String) : String
@@ -136,14 +140,14 @@ module Crystal
     # whose `.hash` records are *list_of_hash_record_names*. When the
     # executable or an object file is missing, no record is left.
     def self.write(output_dir : String, output_filename : String, link_command : String,
-                   list_of_object_names : Array(String), list_of_hash_record_names : Array(String)) : Nil
+                   list_of_object_names : Array(String), list_of_hash_record_names : Array(String), parse_generation : String? = nil) : Nil
       delete(output_dir)
       executable_stamp = CachedObjectRecord::FileStamp.of?(output_filename) || return
       list_of_object_stamps = stamps_of(output_dir, list_of_object_names) || return
       list_of_module_hashes = module_hashes_of(list_of_hash_record_names)
 
       record = new(output_filename, executable_stamp, link_command, list_of_object_names,
-        list_of_object_stamps, list_of_module_hashes)
+        list_of_object_stamps, list_of_module_hashes, parse_generation)
       # Renamed into place: a reader finds a whole record or none.
       temporary_filename = "#{filename(output_dir)}.#{Process.pid}.tmp"
       File.write(temporary_filename, record.to_json)

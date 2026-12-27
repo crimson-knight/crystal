@@ -134,6 +134,28 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter build_shape_identity : String? = nil
 
+    # The ordered observations of a one-shot build.
+    @[JSON::Field(emit_null: false)]
+    getter parse_inputs : ParseInputs? = nil
+
+    # Checks the bytes actually parsed, the ordered provider choices and the
+    # generation that reached the executable. A stat match alone proves none.
+    def valid_for?(program : Program, source : Compiler::Source, identity : String, link : LinkRecord, environment : Hash(String, String)) : Bool
+      inputs = @parse_inputs || return false
+      return false unless @file_fingerprints.has_key?(source.filename)
+      return false unless inputs.source_digest == Crystal::Digest::SHA256.hexdigest(@file_fingerprints.to_json)
+      current = {} of String => String
+      @file_fingerprints.each do |path, fingerprint|
+        return false unless path == fingerprint.filename
+        text = path == source.filename ? source.code : File.read(path)
+        current[path] = Crystal::Digest::SHA256.hexdigest(text)
+      end
+      inputs.matches?(program, @build_shape_identity, identity, @file_fingerprints.transform_values(&.content_hash),
+        current, @working_directory == Dir.current, ParseInputs.ticket?(inputs.generation) && inputs.generation == link.parse_generation, environment)
+    rescue IO::Error
+      false
+    end
+
     def initialize(@compiler_version : String, @codegen_target : String,
                    @flags : Array(String), @prelude : String,
                    @file_fingerprints : Hash(String, FileFingerprint),
@@ -144,7 +166,7 @@ module Crystal
                    @macro_program_runs : Array(Program::MacroProgramRun)? = nil,
                    @working_directory : String? = nil,
                    @sources_checked_at_unix_ms : Int64? = nil,
-                   @build_shape_identity : String? = nil)
+                   @build_shape_identity : String? = nil, @parse_inputs : ParseInputs? = nil)
     end
   end
 
@@ -160,19 +182,28 @@ module Crystal
 
     # Load cache data from disk. Returns nil if missing, corrupt, or
     # version/target/flags mismatch.
-    def self.load(cache_dir : String, compiler_version : String, codegen_target : String, flags : Array(String), prelude : String) : IncrementalCacheData?
+    def self.load(cache_dir : String, compiler_version : String, codegen_target : String, flags : Array(String), prelude : String, *, bounded : Bool = false) : IncrementalCacheData?
       path = File.join(cache_dir, CACHE_FILENAME)
       return nil unless File.exists?(path)
 
-      data = IncrementalCacheData.from_json(File.read(path))
+      text = File.open(path) do |file|
+        return if bounded && !(0 < file.size <= ParseInputs::MAX_BYTES)
+        file.gets_to_end
+      end
+      receipt = IncrementalCacheData.from_json(text)
+      if bounded
+        return unless ParseInputs.fits?(receipt.file_fingerprints.size.to_u32, text.bytesize.to_u64)
+        # Reject duplicate keys and partial or noncanonical receipts.
+        return unless receipt.parse_inputs && text == receipt.to_json
+      end
 
       # Invalidate if compiler version, target, flags, or prelude changed
-      return nil unless data.compiler_version == compiler_version
-      return nil unless data.codegen_target == codegen_target
-      return nil unless data.flags == flags
-      return nil unless data.prelude == prelude
+      return nil unless receipt.compiler_version == compiler_version
+      return nil unless receipt.codegen_target == codegen_target
+      return nil unless receipt.flags == flags
+      return nil unless receipt.prelude == prelude
 
-      data
+      receipt
     rescue JSON::ParseException
       nil
     rescue IO::Error
@@ -183,7 +214,17 @@ module Crystal
     def self.save(cache_dir : String, data : IncrementalCacheData, cache_filename : String = CACHE_FILENAME) : Nil
       Dir.mkdir_p(cache_dir)
       path = File.join(cache_dir, cache_filename)
-      File.write(path, data.to_json)
+      text = data.to_json
+      if data.parse_inputs
+        return unless ParseInputs.fits?(data.file_fingerprints.size.to_u32, text.bytesize.to_u64)
+      end
+      temporary = "#{path}.#{Process.pid}.tmp"
+      begin
+        File.write(temporary, text)
+        File.rename(temporary, path)
+      ensure
+        File.delete?(temporary)
+      end
     rescue IO::Error
       # Best effort -- don't fail compilation if cache can't be written
     end

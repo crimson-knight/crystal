@@ -99,6 +99,14 @@ module Crystal
     # typed program for the next build (see `InferReuse::SourceRecord`).
     property infer_reuse_record : InferReuse::SourceRecord? = nil
 
+    # Observes external inputs without enabling typed-program retention.
+    property parse_record : InferReuse::SourceRecord?
+
+    # Shares source and macro read sites with the server's recorder.
+    def input_record : InferReuse::SourceRecord?
+      @infer_reuse_record || @parse_record
+    end
+
     # Collects the typed defs that type inference creates while a build
     # server types an edit again (see `InferReuse::Retyper`).
     property infer_reuse_new_typed_defs : Array(Def)? = nil

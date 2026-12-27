@@ -466,3 +466,21 @@ describe "Compiler with --incremental: build-shape settings and the cache identi
     end
   end
 end
+
+describe Crystal::Compiler do
+  it "binds the effective parser to the executable independently of its selection" do
+    compiler = Crystal::Compiler.new
+    original = compiler.build_shape_identity
+    facts = Crystal::ParseRules::ROUTE.transform_values { true }
+    compiler.parse_mode = Crystal::ParseMode.select(facts, nil)
+    ordered = compiler.build_shape_identity
+    ordered.should_not eq(original)
+    compiler.parse_mode = Crystal::ParseMode.select(facts, "0")
+    compiler.build_shape_identity.should eq(ordered)
+    compiler.parse_mode = Crystal::ParseMode.select(facts, "")
+    compiler.build_shape_identity.should_not eq(ordered)
+    compiler.build_shape_identity.should_not eq(original)
+    compiler.parse_mode = nil
+    compiler.build_shape_identity.should eq(original)
+  end
+end

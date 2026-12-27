@@ -69,7 +69,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       node.raise "#{message}\n\n#{notes.join("\n")}"
     end
 
-    @program.infer_reuse_record.try &.add_require(filename, relative_to, filenames)
+    @program.input_record.try &.add_require(filename, relative_to, filenames)
 
     if filenames
       @program.record_glob_require(filename, relative_to, filenames)
@@ -109,7 +109,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
     if !bounded && (compiler = @program.compiler) && compiler.incremental?
       parse_cache = compiler.parse_cache
       content = @program.read_source(filename)
-      @program.infer_reuse_record.try &.add_source(filename, content)
+      @program.input_record.try &.add_source(filename, content)
       content_hash = Crystal::Digest::MD5.hexdigest(content)
 
       if cached_ast = parse_cache.get(filename, content_hash)
@@ -150,7 +150,7 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
       lazy_recorder = @program.lazy_def_bodies? ? ReparsableDefBodies.new(@program, filename, content, nil, ->(parsed : ASTNode) { @program.normalize(parsed, inside_exp: file_inside_exp) }) : nil
       begin
         parsed_nodes = FrontendAstDepth.parse(content, filename, enforces_limits: bounded) do
-          @program.infer_reuse_record.try &.add_source(filename, content)
+          @program.input_record.try &.add_source(filename, content)
           parser = @program.new_parser(content)
           parser.filename = filename
           parser.wants_doc = @program.wants_doc?
