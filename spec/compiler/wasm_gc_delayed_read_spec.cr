@@ -52,6 +52,70 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
   frame
 end
 
+describe Crystal::WasmGC::Frame do
+  describe "#known_proc_literal" do
+    it "keeps the first direct assignment until the same slot is written again" do
+      frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
+      slot = frame.reserve
+      literal = Crystal::ProcLiteral.new
+      frame.known_proc_literal(slot).should be_nil
+      frame.record_proc_assignment(slot, literal)
+      frame.known_proc_literal(slot).should be(literal)
+      frame.record_proc_assignment(slot, literal)
+      frame.known_proc_literal(slot).should be_nil
+    end
+
+    context "at the boundary" do
+      it "checks every four-write history and capture point against the original right hand sides" do
+        program = Crystal::Program.new
+        first = Crystal::ProcLiteral.new
+        second = Crystal::ProcLiteral.new
+        inputs = [first, second, Crystal::Var.new("alias"), first] of Crystal::ASTNode
+        cases = 0_u16
+        [0_u8, 1_u8, 2_u8, 3_u8].each_repeated_permutation(4) do |sequence|
+          5_u8.times do |capture|
+            frame = Crystal::WasmGC::Frame.new(program, 0_u32)
+            slot = frame.reserve
+            other = frame.reserve
+            writes = [] of UInt8
+            4_u8.times do |position|
+              if position == capture
+                frame.captured_slots[slot] = 0_u32
+                frame.known_proc_literal(slot).should be_nil, "A captured cell can be changed by another caller"
+              end
+              input = sequence[position]
+              destination = input == 3_u8 ? other : slot
+              frame.record_proc_assignment(destination, inputs[input])
+              writes << input unless input == 3_u8
+              expected = if position < capture
+                           case writes
+                           when [0_u8] then first
+                           when [1_u8] then second
+                           end
+                         end
+              frame.known_proc_literal(slot).should be(expected),
+                "Only one direct literal write to an uncaptured slot identifies the callee"
+              cases += 1_u16
+            end
+          end
+        end
+        cases.should eq(5_120)
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a nonliteral first assignment unknown when a later assignment is a literal" do
+        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
+        slot = frame.reserve
+        frame.record_proc_assignment(slot, Crystal::Var.new("from_elsewhere"))
+        frame.known_proc_literal(slot).should be_nil
+        frame.record_proc_assignment(slot, Crystal::ProcLiteral.new)
+        frame.known_proc_literal(slot).should be_nil
+      end
+    end
+  end
+end
+
 describe Crystal::WasmGC::Lowering do
   describe "#read_choice" do
     it "keeps a snapshot for an undisturbed place or an unused payload" do

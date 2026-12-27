@@ -34,9 +34,8 @@ module Crystal::WasmGC
     getter captured_slots = {} of UInt32 => UInt32
     # Records late payload reads by the slot that keeps the original tag.
     getter deferred_reads = {} of UInt32 => DeferredRead
-    # A local with exactly one literal assignment has a known proc body.
-    # A second write, or any other source, leaves the body unknown.
-    getter proc_literals = {} of UInt32 => ProcLiteral?
+    # An absent key has no writes. A nil entry has writes but no known body.
+    @proc_literals = {} of UInt32 => ProcLiteral?
     # Maps each lexical receiver slot to the copy its procs share.
     getter self_copies = {} of UInt32 => UInt32
     # Returns the joined Crystal type of all writes to each bound slot.
@@ -60,6 +59,17 @@ module Crystal::WasmGC
 
     # Starts a frame with *parameter_count* slots reserved for parameters.
     def initialize(@owner : Type, @parameter_count : UInt32)
+    end
+
+    # Records the first proc assignment to *slot*. Only a single literal
+    # *expression* identifies a body. Any further assignment invalidates it.
+    def record_proc_assignment(slot : UInt32, expression : ASTNode) : Nil
+      @proc_literals[slot] = @proc_literals.has_key?(slot) ? nil : expression.as?(ProcLiteral)
+    end
+
+    # Returns the single known body for *slot* unless a closure can replace it.
+    def known_proc_literal(slot : UInt32) : ProcLiteral?
+      @proc_literals[slot]? unless @captured_slots.has_key?(slot)
     end
 
     # Registers a destination at the current handler depth. Marks a loop

@@ -214,8 +214,7 @@ class Crystal::WasmGC::Lowering
     return receiver if receiver.is_a?(ProcLiteral)
     return unless receiver.is_a?(Var)
     return unless slot = @frame.bindings[receiver.name]?
-    return if @frame.captured_slots.has_key?(slot)
-    @frame.proc_literals[slot]?
+    @frame.known_proc_literal(slot)
   end
 
   private def reads_argument?(call : Call, target : Def, position : UInt32) : Bool

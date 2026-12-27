@@ -565,10 +565,7 @@ module Crystal::WasmGC
       when Var
         slot = binding(target.name, type)
         stored = @frame.types[slot]
-        if stored.is_a?(ProcInstanceType)
-          literals = @frame.proc_literals
-          literals[slot] = literals.has_key?(slot) ? nil : expression.as?(ProcLiteral)
-        end
+        @frame.record_proc_assignment(slot, expression) if stored.is_a?(ProcInstanceType)
         if cell = @frame.captured_slots[slot]?
           assign_field(slot, cell, 0_u32, type, stored, move)
         elsif stored == type && !has_struct?(type)
