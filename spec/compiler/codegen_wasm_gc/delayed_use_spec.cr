@@ -193,7 +193,7 @@ describe "WasmGC pending places" do
 
   describe "#stable_owner?" do
     it "rejects replacement of the struct holding a delayed field during a call or ensure" do
-      check_pending_error(<<-'CRYSTAL', 16, 15, "(Int32 | String)")
+      check_pending_error(<<-'CRYSTAL', 17, 15, "(Int32 | String)")
         struct Holder
           def initialize(@entry : Int32 | String)
           end
