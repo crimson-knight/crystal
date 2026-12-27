@@ -441,7 +441,7 @@ for path in \
   src/sync/mu.cr src/channel.cr src/channel/select.cr src/fiber/stack_pool.cr \
   src/fiber/execution_context/scheduler.cr src/crystal/scheduler.cr \
   src/crystal/mica/regex/lazy_dfa.cr src/crystal/big_num/integer.cr src/float32x4.cr src/int32x4.cr \
-  src/crystal/mica/encoding/tables.cr src/crystal/mica/encoding/encoder.cr \
+  src/crystal/mica/encoding.cr src/crystal/mica/encoding/tables.cr src/crystal/mica/encoding/encoder.cr \
   src/crystal/mica/encoding/decoders/legacy.cr spec/std/regex_spec.cr \
   spec/std/regex/mica_engine_spec.cr spec/support/thread.cr \
   spec/std/atomic_spec.cr spec/std/thread/race_spec.cr spec/std/fiber/execution_context/pool_spec.cr \

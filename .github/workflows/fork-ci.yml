@@ -260,7 +260,7 @@ env:
     src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
     src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
     src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
-    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding/**
+    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding.cr src/crystal/mica/encoding/**
     src/crystal/big_num.cr src/crystal/big_num/**
     src/float32x4.cr src/int32x4.cr
     spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
@@ -1187,10 +1187,12 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
-    # Release canceled PRs. Keep the final proof on a live failure unless
-    # the complete selection says this PR only needs the prose checks.
+    # Release an obsolete PR canceled before Linux finished. Once all Linux
+    # legs pass, even a manual cancellation for --macos-follow-up must check
+    # the Linux slices. Keep the normal verdict on live failures and full runs.
     if: >-
-      always() && (github.event_name != 'pull_request' || !cancelled()) &&
+      always() && (github.event_name != 'pull_request' || !cancelled() ||
+      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&
       (github.event_name != 'pull_request' ||
       needs.macos-decision.result != 'success' ||
       needs.macos-decision.outputs.decision != 'skip' ||

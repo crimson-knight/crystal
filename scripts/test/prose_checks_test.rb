@@ -193,26 +193,42 @@ end
 expect("Linux parts after build", JOBS.dig("linux", "if"), "${{ !cancelled() && needs.linux-build.result == 'success' }}")
 expect("Linux dependency", JOBS.dig("linux", "needs"), ["linux-build", "macos-decision"])
 coverage = JOBS.dig("spec-slice-coverage", "if")
-live = "github.event_name != 'pull_request' || !cancelled()"
-rule = "Every full run and every live PR outside verified prose needs a coverage verdict"
+report = JOBS.fetch("spec-slice-coverage").fetch("steps").last.fetch("env")
+legs = %w[linux wasm32-simd llvm15-simd]
+passed = legs.map { |leg| "needs.#{leg}.result == 'success'" }
+linux = passed.join(" && ")
+live = "github.event_name != 'pull_request' || !cancelled() || (#{linux})"
+rule = "A Mac cancellation after Linux passed must still check every Linux slice"
 expect(rule, coverage, "always() && (#{live}) && (#{fallback})")
+expect("Linux result at coverage", report.fetch("LINUX_JOBS"), "${{ (#{linux}) && 'passed' || 'failed' }}")
 
-# Read the two clauses from the workflow. A failed, missing or unexpected
-# selector value is a mismatch. Exercise every combination in one process.
-clauses = coverage.delete_prefix("always() && (").delete_suffix(")").split(") && (")
+# Evaluate the actual clauses. In a canceled PR the last expression of
+# the first clause separates a Mac follow-up from an early cancellation.
+clauses = coverage.sub("(#{linux})", "linux_passed").delete_prefix("always() && (").delete_suffix(")").split(") && (")
 predicates = terms.map { |key, value| "#{key} != '#{value}'" }
 cases = 0
-[false, true].repeated_permutation(predicates.size + 1) do |inputs|
-  canceled = inputs.last
+[false, true].repeated_permutation(predicates.size + 1 + legs.size) do |inputs|
+  canceled = inputs[predicates.size]
+  results = passed.zip(inputs.last(legs.size)).to_h
   outcomes = predicates.zip(inputs).to_h.merge("!cancelled()" => !canceled)
+  outcomes["linux_passed"] = linux.split(" && ").all? { |test| results.fetch(test) }
   actual = clauses.all? { |clause| clause.split(" || ").any? { |test| outcomes.fetch(test) } }
   full_run = outcomes.fetch("github.event_name != 'pull_request'")
   verified_prose = inputs.first(predicates.size).none?
-  wanted = full_run || (!canceled && !verified_prose)
-  raise "#{rule}: #{outcomes.inspect}" unless actual == wanted
+  early_cancellation = canceled && inputs.last(legs.size).include?(false)
+  wanted = full_run || (!early_cancellation && !verified_prose)
+  raise "#{rule}: #{outcomes.inspect}, #{results.inspect}" unless actual == wanted
   cases += 1
 end
-expect("coverage combinations", cases, 128)
+expect("coverage combinations", cases, 1_024)
+
+# The follow-up belongs only to a PR with a canceled Mac job and no Mac
+# failure. A failed job must still require the complete set of Mac lists.
+mac = %w[macos-build macos macos-compiler]
+healthy = mac.map { |job| "needs.#{job}.result != 'failure'" }.join(" && ")
+interrupted = mac.map { |job| "needs.#{job}.result == 'cancelled'" }.join(" || ")
+expect("Mac follow-up only on cancellation without failure", report.fetch("MACOS_JOBS"),
+       "${{ (github.event_name == 'pull_request' && #{healthy} && (#{interrupted})) && 'cancelled' || 'finished' }}")
 
 read_terms = JOBS.dig("linux-build", "if").scan(/([\w.-]+) != '([^']+)'/)
 expect("all conditions including the architecture list", read_terms.to_h, terms)

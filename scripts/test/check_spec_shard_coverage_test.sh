@@ -62,12 +62,15 @@ trap 'rm -rf "${fixture_directory}"' EXIT
 failure_count=0
 case_count=0
 
-# A failed prerequisite still needs a verdict. Only a canceled pull request
-# releases the check without giving that run a passing summary.
+# A canceled pull request can release an unfinished Linux run. After Linux
+# passes its lists are required, even when the Mac moves to follow-up.
 gate="$(sed -n '/^  spec-slice-coverage:$/,/^  [a-z][-a-z0-9]*:$/p' "$REPO_ROOT/.github/workflows/fork-ci.yml")"
 case_count=$((case_count + 1))
-if ! grep -Fqx "      always() && (github.event_name != 'pull_request' || !cancelled()) &&" <<<"$gate"; then
-  echo "FAIL coverage must check failures and release canceled pull requests"
+if grep -Fqx "      always() && (github.event_name != 'pull_request' || !cancelled() ||" <<<"$gate" &&
+   grep -Fqx "      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&" <<<"$gate"; then
+  echo "ok   retain Linux coverage for a canceled Mac follow-up"
+else
+  echo "FAIL coverage must check live failures and completed Linux runs"
   failure_count=$((failure_count + 1))
 fi
 
@@ -449,6 +452,10 @@ for platform in linux-x86_64 linux-aarch64; do
 done
 MACOS_JOBS=cancelled expect_platforms "release, decision run, macOS jobs cancelled, no macOS lists" 0 "release slices not required" \
   "${release_linux}" run passed release
+mv "$release_linux/spec-coverage-linux-x86_64-release-1of2" "$fixture_directory/held-release"
+MACOS_JOBS=cancelled expect_platforms "release, canceled Mac still needs every Linux slice" 1 "spec-coverage-linux-x86_64-release-1of2/all-examples.xml is missing or empty" \
+  "$release_linux" run passed release
+mv "$fixture_directory/held-release" "$release_linux/spec-coverage-linux-x86_64-release-1of2"
 write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-x86_64 0 1 2 3
 write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-aarch64 0 1 2
 MACOS_JOBS=cancelled expect_platforms "macOS jobs cancelled, one Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-3of4/all-examples.xml is missing or empty" \
