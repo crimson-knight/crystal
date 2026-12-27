@@ -509,6 +509,30 @@ describe Crystal::WasmGC::Lowering do
         compiler.fixed_for_spec(frame, "pending").should be_true
       end
 
+      it "uses only the owning block and rechecks its body after a write" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        frame = pending_frame(program, program.int32)
+        value = Crystal::Var.new("pending")
+        block = Crystal::Block.new(body: value)
+        frame.push_target(block, nil, program.nil)
+        variables = Crystal::MetaVars.new
+        frame.variables = variables
+        compiler.fixed_for_spec(frame, "pending").should be_false
+        local = Crystal::MetaVar.new("pending", program.int32)
+        variables["pending"] = local
+        local.context = Crystal::Block.new(body: value)
+        compiler.fixed_for_spec(frame, "pending").should be_false,
+          "Only the block that owns a binding can prove it stable"
+        local.context = block
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        block.body = later_assignment("pending", program.int32)
+        compiler.fixed_for_spec(frame, "pending").should be_false,
+          "A write in the owning block invalidates the previous proof"
+        block.body = value
+        compiler.fixed_for_spec(frame, "pending").should be_true
+      end
+
       it "distinguishes declaration and rescue without a write from a binding" do
         program = Crystal::Program.new
         compiler = Crystal::WasmGC::Lowering.new(program)
