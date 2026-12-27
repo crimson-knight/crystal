@@ -1,4 +1,5 @@
 require "digest/sha256"
+require "./transitions"
 
 module Crystal
   module Watch
@@ -11,8 +12,9 @@ module Crystal
       # Replaces any previously watched file set.
       abstract def watch(files : Set(String)) : Nil
 
-      # Block until at least one watched file changes.
-      # Returns the list of changed file paths after debouncing.
+      # Waits for a change and returns the affected paths after *debounce*.
+      # Closing *stop* cancels an active wait or debounce and returns an
+      # empty list. The caller still owns the watcher and closes it.
       abstract def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
 
       # Closing the channel wakes the owner even during a long debounce.
@@ -37,61 +39,146 @@ module Crystal
         {% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) %}
           KqueueWatcher.new(poll_interval)
         {% elsif flag?(:linux) %}
-          InotifyWatcher.new
+          InotifyWatcher.new(poll_interval)
         {% else %}
           Polling.new(poll_interval)
         {% end %}
       end
     end
 
+    # The backend supplies one wait or one nonblocking drain. A closed
+    # stop channel cancels both the initial wait and a pending debounce.
+    abstract class BatchedWatcher < FileWatcher
+      protected abstract def read_events(paths : Set(String), stop : Channel(Nil), wait : Bool) : Nil
+
+      protected def refresh(paths : Set(String)) : Nil
+      end
+
+      @[Override]
+      def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
+        changed = Set(String).new
+        pending = !debounce.zero?
+        loop do
+          case Transitions.batch(stop.closed?, !changed.empty?, pending)
+          in .wait?
+            read_events(changed, stop, wait: true)
+          in .debounce?
+            break if stopped_during?(debounce, stop)
+            pending = false
+            read_events(changed, stop, wait: false)
+          in .deliver?
+            refresh(changed)
+            return stop.closed? ? [] of String : changed.to_a
+          in .stop?
+            break
+          end
+        end
+        [] of String
+      end
+    end
+
+    # A native registration must cover the whole request. Both backends
+    # stage their additions and release provisional handles on refusal.
+    # A refused replacement leaves the last complete state available.
+    abstract class NativeWatcher < BatchedWatcher
+      @backend = Transitions::Backend::Native
+      @polling : Polling?
+
+      def initialize(@poll_interval : Time::Span)
+      end
+
+      @[Override]
+      def watch(files : Set(String)) : Nil
+        replace(files, nil)
+      end
+
+      protected abstract def install(files : Set(String), refresh : Set(String)?) : Bool
+      protected abstract def close_queue : Nil
+
+      protected def replace(files : Set(String), refresh : Set(String)?) : Nil
+        raise IO::Error.new("watcher is closed") if @backend.closed?
+        files.each &.check_no_null_byte
+        native = @backend.native? && install(files, refresh)
+        event = native ? Transitions::Registration::Installed : Transitions::Registration::Fallback
+        destination = Transitions.backend(@backend, event)
+        if destination.polling?
+          # A failed read must leave the previous subscription usable.
+          candidate = @polling || Polling.new(@poll_interval)
+          candidate.watch(files)
+          close_queue if @backend.native?
+          @polling = candidate
+        end
+        @backend = destination
+      end
+
+      @[Override]
+      def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
+        if polling = @polling
+          return polling.wait_for_changes(debounce, stop)
+        end
+        super
+      end
+
+      @[Override]
+      def close : Nil
+        return if @backend.closed?
+        previous = @backend
+        @backend = Transitions.backend(previous, Transitions::Registration::Close)
+        if polling = @polling
+          polling.close
+          @polling = nil
+        else
+          close_queue
+        end
+      end
+    end
+
     # A digest keeps the polling state bounded per path. An absent file
     # stays in the set so its return is a change, even at the same mtime.
-    class Polling < FileWatcher
+    class Polling < BatchedWatcher
       @fingerprints = {} of String => Bytes?
+      @closed = false
 
       def initialize(@poll_interval : Time::Span = 1.second)
       end
 
       @[Override]
       def watch(files : Set(String)) : Nil
+        raise IO::Error.new("watcher is closed") if @closed
+        files.each &.check_no_null_byte
         current = {} of String => Bytes?
         files.each { |path| current[path] = fingerprint(path) }
         @fingerprints = current
       end
 
       private def fingerprint(path : String) : Bytes?
-        ::Digest::SHA256.digest(File.read(path))
+        ::Digest::SHA256.new.file(path).final
       rescue File::NotFoundError
         nil
       end
 
-      private def scan(changed : Set(String), stop : Channel(Nil)) : Nil
-        @fingerprints.each do |path, previous|
+      @[Override]
+      protected def read_events(paths : Set(String), stop : Channel(Nil), wait : Bool) : Nil
+        return if wait && stopped_during?(@poll_interval, stop)
+        current = {} of String => Bytes?
+        @fingerprints.each_key do |path|
           return if stop.closed?
-          current = fingerprint(path)
-          next if current == previous
-          @fingerprints[path] = current
-          changed << path
+          current[path] = fingerprint(path)
         end
+        return if stop.closed?
+        paths.concat(Transitions.changes(@fingerprints, current))
+        @fingerprints = current
       end
 
       @[Override]
       def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
-        changed = Set(String).new
-        loop do
-          return [] of String if stopped_during?(@poll_interval, stop)
-          scan(changed, stop)
-          break unless changed.empty?
-        end
-        unless debounce.zero?
-          return [] of String if stopped_during?(debounce, stop)
-          scan(changed, stop)
-        end
-        stop.closed? ? [] of String : changed.to_a
+        raise IO::Error.new("watcher is closed") if @closed && !stop.closed?
+        super
       end
 
       @[Override]
       def close : Nil
+        @closed = true
         @fingerprints.clear
       end
     end

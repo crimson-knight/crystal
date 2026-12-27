@@ -30,70 +30,97 @@ module Crystal
       )
       end
 
+      # Compiles and observes the active inputs until interrupted. The owner
+      # reaps the running child, closes its watches and reports the stop once.
       def run : Nil
+        entries = @sources.map(&.filename).to_set
         setup_signal_handler
-
+        step = Transitions::Step::Start
+        inputs = nil
+        listening = false
+        changes = [] of String
         loop do
-          break if @stop.closed?
-          clear_terminal if @clear_screen
-          compile_and_watch
+          step = Transitions.advance(step, @stop.closed?, !inputs.nil?, listening, @run_mode, !changes.empty?)
+          case step
+          when .compile?
+            inputs = compile_files
+          when .register?
+            # If the first build failed, its entry points are the only
+            # known inputs. Later failures retain the last complete set.
+            paths = inputs || entries
+            paths.concat(entries) if inputs
+            raise IO::Error.new("no files to watch") if paths.empty?
+            @file_watcher.watch(paths)
+            listening = true
+            subscribed(paths.size.to_u32) if inputs && !@stop.closed?
+          when .launch?
+            spawn_run
+          when .wait?
+            waiting
+            changes = @file_watcher.wait_for_changes(@debounce, @stop)
+          when .changed?
+            kill_running_process if @run_mode
+            notify_changes(changes) unless @stop.closed?
+          when .stop?
+            break
+          end
         end
+      rescue ex : IO::Error | ArgumentError
+        raise Crystal::Error.new("Watch failed: #{ex.message}")
       ensure
-        cleanup
-        STDERR.puts "\n[watch] Interrupted, shutting down..." if @stop.closed?
+        begin
+          kill_running_process if @run_mode
+        ensure
+          @file_watcher.close
+          interrupted if @stop.closed?
+        end
       end
 
-      private def compile_and_watch : Nil
+      protected def compile_files : Set(String)?
+        clear_terminal if @clear_screen
         source_file = @sources.first?.try(&.filename) || "unknown"
         print_status "Compiling #{Crystal.relative_filename(source_file)}..."
 
-        begin
-          fresh_sources = @sources.map do |source|
-            Compiler::Source.new(source.filename, File.read(source.filename))
-          end
-          result = @compiler.compile(fresh_sources, @output_filename)
-          return if @stop.closed?
-
-          # Extract watched files from program.requires
-          watched_files = result.program.requires.dup
-          @file_watcher.watch(watched_files)
-          return if @stop.closed?
-
-          print_success "Compiled successfully (watching #{watched_files.size} files)"
-
-          if @run_mode
-            kill_running_process
-            spawn_run
-          end
-        rescue ex : Crystal::CodeError
-          ex.color = @color
-          STDERR.puts ex
-          print_error "Compilation failed (watching for changes...)"
-        rescue ex : Crystal::Error
-          STDERR.puts ex.message
-          print_error "Compilation failed (watching for changes...)"
-        rescue ex : IO::Error
-          STDERR.puts ex.message
-          print_error "File read error (watching for changes...)"
+        fresh_sources = @sources.map do |source|
+          Compiler::Source.new(source.filename, File.read(source.filename))
         end
-
-        return if @stop.closed?
-
-        print_status "Watching for changes..."
-        changed = @file_watcher.wait_for_changes(@debounce, @stop)
-
-        return if @stop.closed?
-
-        unless changed.empty?
-          kill_running_process if @run_mode
-          changed.each do |path|
-            print_status "Changed: #{Crystal.relative_filename(path)}"
-          end
-          puts
-        end
+        result = @compiler.compile(fresh_sources, @output_filename)
+        result.program.requires.dup
+      rescue ex : Crystal::CodeError
+        ex.color = @color
+        STDERR.puts ex
+        print_error "Compilation failed (watching for changes...)"
+        nil
+      rescue ex : Crystal::Error
+        STDERR.puts ex.message
+        print_error "Compilation failed (watching for changes...)"
+        nil
+      rescue ex : IO::Error
+        STDERR.puts ex.message
+        print_error "File read error (watching for changes...)"
+        nil
       end
 
-      private def spawn_run : Nil
+      protected def subscribed(count : UInt32) : Nil
+        print_success "Compiled successfully (watching #{count} files)"
+      end
+
+      protected def waiting : Nil
+        print_status "Watching for changes..."
+      end
+
+      protected def notify_changes(paths : Array(String)) : Nil
+        paths.each do |path|
+          print_status "Changed: #{Crystal.relative_filename(path)}"
+        end
+        STDOUT.puts
+      end
+
+      protected def interrupted : Nil
+        STDERR.puts "\n[watch] Interrupted, shutting down..."
+      end
+
+      protected def spawn_run : Nil
         executable = @output_filename
 
         if wasm_target?
@@ -124,7 +151,7 @@ module Crystal
         end
       end
 
-      private def kill_running_process : Nil
+      protected def kill_running_process : Nil
         process = @running_process
         return unless process
         @running_process = nil
@@ -144,12 +171,6 @@ module Crystal
         process.wait
       end
 
-      private def cleanup : Nil
-        kill_running_process
-      ensure
-        @file_watcher.close
-      end
-
       private def wasm_target? : Bool
         @compiler.codegen_target.architecture == "wasm32"
       end
@@ -162,11 +183,11 @@ module Crystal
         Process.find_executable("wasmtime")
       end
 
-      private def clear_terminal
-        print "\e[2J\e[H"
+      private def clear_terminal : Nil
+        STDOUT.print "\e[2J\e[H"
       end
 
-      private def setup_signal_handler : Nil
+      protected def setup_signal_handler : Nil
         {% unless flag?(:wasm32) %}
           # The handler runs in a separate fiber. Only the watch loop owns
           # the queue, the running child and the shutdown notice.
