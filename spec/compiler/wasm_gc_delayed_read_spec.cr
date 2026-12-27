@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../support/wasm_gc_transfer_programs"
 
 # Exercise the lowering used by the driver with small typed expressions.
 # The caller supplies the original frame and the later syntax, including
@@ -54,6 +55,20 @@ class Crystal::WasmGC::Lowering
   def verify_indirect_for_spec : Nil
     check_unused_positions
   end
+
+  # Feed a node class through the actual producer and effect gates. The
+  # consumer uses a live payload with a known compatible representation.
+  def class_for_spec(kind : ASTNode.class, site : Site) : {ReadChoice, ReadChoice}
+    type = @program.union_of(@program.int32, @program.nil)
+    consumer = DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true)
+    syntax = DelayedRead.syntax(kind)
+    later = Accesses.new
+    later.record_kind(syntax)
+    {
+      DelayedRead.decide(syntax.origin, Interval::Write, consumer),
+      DelayedRead.decide(Origin::Composite, later.interval, consumer),
+    }
+  end
 end
 
 # An order is a list of up to four distinct assignments. The three high
@@ -94,6 +109,107 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
   frame.bindings["pending"] = slot
   frame.types[slot] = storage
   frame
+end
+
+describe Crystal::WasmGC::DelayedRead do
+  describe ".decide" do
+    it "protects every observed location against both intervening writes at every transfer" do
+      program = semantic(<<-'CRYSTAL').program
+        struct Holder
+          def initialize(@entry : Int32?)
+          end
+        end
+        Holder.new(9)
+        Holder.new(nil)
+        CRYSTAL
+      rows = Set(Crystal::WasmGC::TransferPrograms::Row).new
+      count = 0_u16
+      Crystal::WasmGC::TransferPrograms.each(program, program.types["Holder"]) do |row|
+        count += 1_u16
+        rows << row
+        if row.choice.snapshot?
+          (row.reads & row.writes).should eq(0_u8), "A snapshot cannot observe a location written between evaluation and use"
+        elsif row.choice.home?
+          row.exact.should be_true, "Both conversions must preserve the live representation"
+          (row.parent & row.writes).should eq(0_u8), "A field cannot outlive replacement of its parent"
+        end
+      end
+      count.should eq(51_840)
+      Crystal::WasmGC::DelayedRead::Choice.values.each do |choice|
+        rows.any? { |row| row.choice == choice }.should be_true
+      end
+      queries = Crystal::WasmGC::TransferPrograms.solver(rows)
+      queries.lines.count("(check-sat)").should eq(8)
+      if path = ENV["CRYSTAL_SPEC_WASM_GC_PROOF"]?
+        File.write(path, queries)
+      end
+    end
+
+    context "at the boundary" do
+      it "checks every AST subclass as a producer and an intervening node at each site" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        classes = [] of Crystal::ASTNode.class
+        {% for kind in Crystal::ASTNode.all_subclasses %}
+          classes << {{kind}}
+        {% end %}
+        missing = 0_u16
+        classes.each do |kind|
+          syntax = Crystal::WasmGC::DelayedRead.syntax(kind)
+          Crystal::WasmGC::DelayedRead::Site.values.each do |site|
+            producer, interval = compiler.class_for_spec(kind, site)
+            if syntax.unknown?
+              producer.unproven?.should be_true, "An unlisted producer cannot establish an independent value"
+              interval.unproven?.should be_true, "An unlisted effect cannot establish a quiet interval"
+              missing += 1_u16
+            else
+              producer.snapshot?.should eq(syntax.literal?)
+              interval.snapshot?.should eq(syntax.quiet?)
+            end
+          end
+        end
+        missing.should be > 0
+        classes.size.should eq({{Crystal::ASTNode.all_subclasses.size}})
+        classes.count { |kind| Crystal::WasmGC::DelayedRead.syntax(kind).literal? }.should eq(6)
+        classes.count { |kind| Crystal::WasmGC::DelayedRead.syntax(kind).quiet? }.should eq(13)
+      end
+
+      it "retains an uncaptured parameter through a yield only while the whole body has no assignment" do
+        program = Crystal::Program.new
+        storage = program.union_of(program.int32, program.nil)
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        frame = pending_frame(program, storage)
+        value = Crystal::Var.new("pending", storage)
+        later = [Crystal::Yield.new] of Crystal::ASTNode
+        body = Crystal::Expressions.new([value, later.first] of Crystal::ASTNode)
+        frame.push_target(Crystal::Def.new("run", body: body), nil, storage)
+        compiler.read_for_spec(frame, value, later, program.int32).snapshot?.should be_true
+        body.expressions << later_assignment("pending", program.nil)
+        compiler.read_for_spec(frame, value, later, program.int32).unproven?.should be_true,
+          "Yield can call code that changes a pending value"
+        body.expressions.pop
+        compiler.read_for_spec(frame, value, later, program.int32).snapshot?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a changed intermediate representation even when the final type is the original" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        storage = program.union_of(program.int32, program.nil)
+        frame = pending_frame(program, storage)
+        value = Crystal::Var.new("pending", storage)
+        later = [later_assignment("pending", program.int32)] of Crystal::ASTNode
+        Crystal::WasmGC::DelayedRead::Site.values.each do |site|
+          compiler.read_for_spec(frame, value, later, storage, site: site).home?.should be_true
+          compiler.read_for_spec(frame, value, later, storage, site: site, intermediate: program.object).unproven?.should be_true,
+            "The intermediate type must agree with the original and final types"
+          compiler.read_for_spec(frame, value, later, storage, site: site, result: program.object).unproven?.should be_true
+          compiler.read_for_spec(frame, value, later, storage, site: site).home?.should be_true
+        end
+      end
+    end
+  end
 end
 
 describe Crystal::WasmGC::Lowering do

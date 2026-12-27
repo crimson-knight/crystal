@@ -35,13 +35,21 @@ class Crystal::WasmGC::Lowering
       end
     end
 
+    # Account for the class even when its visitor has no special action.
+    def record_kind(kind : DelayedRead::Syntax) : Nil
+      @quiet = false unless kind.quiet?
+      @unknown = true if kind.unknown?
+    end
+
+    # Until the entire chain has been checked, any effect may reach it.
+    def interval : Interval
+      return Interval::Unknown if @unknown
+      @quiet ? Interval::Quiet : Interval::Write
+    end
+
     # Inspect the entire syntax, including conditional arms and closures.
     def visit(node : ASTNode) : Bool
-      kind = DelayedRead.syntax(node.class)
-      unless kind.literal? || kind.local? || kind.field? || kind.sequence? || kind.conditional? || kind.wrapper?
-        @quiet = false
-      end
-      @unknown = true if kind.unknown?
+      record_kind(DelayedRead.syntax(node.class))
       case node
       when Assign
         write(node.target, nil)
@@ -105,10 +113,15 @@ class Crystal::WasmGC::Lowering
   # Scan the lexical body, including writes following a call in a loop.
   # A caller's captured binding cannot use this proof.
   private def fixed_local?(name : String) : Bool
+    return false unless @frame.bindings.has_key?(name)
     return false if captured_home?(name)
     @frame.list_of_targets.reverse_each do |target|
       scope = target.node
       next unless scope.is_a?(Def | Block)
+      if scope.is_a?(Block)
+        return false unless variable = @frame.variables.try(&.[name]?)
+        return false unless variable.belongs_to?(scope)
+      end
       body = Accesses.new
       scope.body.accept(body)
       return !body.unknown? && !body.writes.has_key?(name)
@@ -207,19 +220,14 @@ class Crystal::WasmGC::Lowering
   # Gather a single set of facts for all five transfer sites. A conditional
   # arm also crosses its join, even if the outer result later narrows again.
   private def read_choice(value : ASTNode, later : Accesses, use : Transfer, *, converted : Bool = false) : ReadChoice
-    kind = DelayedRead.syntax(value.class)
-    origin = Origin::Unknown
-    interval = Interval::Unknown
+    origin = DelayedRead.syntax(value.class).origin
+    interval = later.interval
     storage = nil
     written = nil
-    if !kind.unknown? && !later.unknown?
-      origin = Origin::Composite
-      interval = Interval::Write
-      if kind.literal? || !value.type.passed_by_value?
+    if !origin.unknown? && !interval.unknown?
+      if !value.type.passed_by_value?
         origin = Origin::Fresh
-      elsif later.quiet?
-        interval = Interval::Quiet
-      else
+      elsif !interval.quiet?
         case value
         when Expressions
           if last = value.expressions.last?
@@ -242,7 +250,12 @@ class Crystal::WasmGC::Lowering
           origin = Origin::Place
           storage = local_type(value.name) || value.type
           interval = local_interval(value.name, later)
-          written = later.writes[value.name]? unless captured_home?(value.name) && later.has_call?
+          if later.yields? && interval.separate?
+            origin = Origin::Fixed
+            interval = Interval::Callback
+          elsif !later.yields? && !(captured_home?(value.name) && later.has_call?)
+            written = later.writes[value.name]?
+          end
         when InstanceVar
           origin = Origin::Place
           storage = @frame.owner.lookup_instance_var(value.name).type

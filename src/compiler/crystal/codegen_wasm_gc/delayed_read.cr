@@ -37,6 +37,7 @@ module Crystal::WasmGC::DelayedRead
     Separate
     Write
     ReplacedParent
+    Callback
   end
 
   # The original tag alone can select an overload. A payload may need
@@ -46,7 +47,8 @@ module Crystal::WasmGC::DelayedRead
     def self.at(site : Site, source : Type, intermediate : Type, result : Type, *,
                 observes : Bool, compatible : Bool, in_block : Bool = false) : self
       exact = source == intermediate && intermediate == result && !in_block
-      new(site, !observes, exact, compatible)
+      tag_only = !observes && (site.argument? || site.receiver? || site.yield_argument?)
+      new(site, tag_only, exact, compatible)
     end
   end
 
@@ -55,7 +57,8 @@ module Crystal::WasmGC::DelayedRead
   def self.decide(value : Origin, interval : Interval, consumer : Consumer) : Choice
     return Choice::Unproven if value.unknown? || interval.unknown?
     return Choice::Snapshot if interval.quiet? || value.fresh? || consumer.tag_only
-    return Choice::Snapshot if interval.separate? && (value.fixed? || value.place? || value.composite?)
+    return Choice::Snapshot if value.fixed? && interval.callback?
+    return Choice::Snapshot if interval.separate? && (value.place? || value.composite?)
     return Choice::Home if value.place? && interval.write? && consumer.exact && consumer.compatible
     Choice::Unproven
   end
@@ -77,6 +80,18 @@ module Crystal::WasmGC::DelayedRead
     Handler
     Yield
     Control
+
+    # A quiet container also requires quiet children.
+    def quiet? : Bool
+      literal? || local? || field? || sequence? || conditional? || wrapper?
+    end
+
+    # All other recognized roots need a separate proof of their origin.
+    def origin : Origin
+      return Origin::Unknown if unknown?
+      return Origin::Fresh if literal?
+      Origin::Composite
+    end
   end
 
   # The visitor checks every child of a quiet container separately.
