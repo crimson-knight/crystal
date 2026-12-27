@@ -2,19 +2,22 @@ require "../../spec_helper"
 
 describe "Semantic: static array" do
   it "rejects a literal with no element to infer a type from" do
-    assert_error <<-'CRYSTAL', "missing typeof argument"
-      require "prelude"
-      StaticArray[]
-      CRYSTAL
+    expect_raises(Crystal::SyntaxException, /^Error: missing typeof argument\z/) do
+      semantic(<<-'CRYSTAL')
+        require "prelude"
+        StaticArray[]
+        CRYSTAL
+    end
   end
 
   it "rejects a nested literal when one row is incompatible with the declared grid" do
-    assert_error <<-'CRYSTAL',
+    message = "type must be StaticArray(StaticArray(Int32, 2), 2), not StaticArray(StaticArray(Bool, 2) | StaticArray(Int32, 2), 2)"
+    error = assert_error <<-'CRYSTAL', message
       require "prelude"
       row = StaticArray[4, 5]
       grid : Int32[2][2] = StaticArray[row, StaticArray[true, false]]
       CRYSTAL
-      "type must be StaticArray(StaticArray(Int32, 2), 2), not StaticArray(StaticArray(Bool, 2) | StaticArray(Int32, 2), 2)"
+    error.message.should eq(message)
   end
 
   it "types static array with var declaration" do
