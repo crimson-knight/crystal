@@ -1,0 +1,103 @@
+# crystal: strict
+
+# The place supplying a by-value operand can outlive its evaluation.
+# Keep this decision independent of the AST visitor and the Wasm emitter.
+module Crystal::WasmGC::DelayedRead
+  # How the emitter obtains the operand at the transfer point.
+  enum Choice : UInt8
+    Snapshot
+    Home
+    Unproven
+  end
+
+  # The five sites with delayed transfer semantics.
+  enum Site : UInt8
+    Argument
+    Receiver
+    YieldArgument
+    Exit
+    Handler
+  end
+
+  # A fixed local cannot be assigned anywhere in its lexical scope.
+  # A composite has no address the emitter can recover at the transfer.
+  enum Origin : UInt8
+    Unknown
+    Fresh
+    Fixed
+    Place
+    Composite
+  end
+
+  # Separate means every effect was accounted for and none reaches the
+  # selected place. A replaced parent can detach a previously saved field.
+  enum Interval : UInt8
+    Unknown
+    Quiet
+    Separate
+    Write
+    ReplacedParent
+  end
+
+  # The original tag alone can select an overload. A payload may need
+  # two conversions, for instance a method return followed by a block join.
+  record Consumer, site : Site, tag_only : Bool, exact : Bool, compatible : Bool do
+    # Capture both conversions before any branch is emitted.
+    def self.at(site : Site, source : Type, intermediate : Type, result : Type, *,
+                observes : Bool, compatible : Bool, in_block : Bool = false) : self
+      exact = source == intermediate && intermediate == result && !in_block
+      new(site, !observes, exact, compatible)
+    end
+  end
+
+  # A saved tag is independent of all later payload writes. Only a live
+  # place with both conversions unchanged can supply a replaced payload.
+  def self.decide(value : Origin, interval : Interval, consumer : Consumer) : Choice
+    return Choice::Unproven if value.unknown? || interval.unknown?
+    return Choice::Snapshot if interval.quiet? || value.fresh? || consumer.tag_only
+    return Choice::Snapshot if interval.separate? && (value.fixed? || value.place? || value.composite?)
+    return Choice::Home if value.place? && interval.write? && consumer.exact && consumer.compatible
+    Choice::Unproven
+  end
+
+  # Exact node classes keep a newly introduced AST subclass outside both
+  # positive lists until its lowering and its children have been checked.
+  enum Syntax : UInt8
+    Unknown
+    Literal
+    Local
+    Field
+    Sequence
+    Conditional
+    Wrapper
+    Call
+    Assignment
+    Declaration
+    Rescue
+    Handler
+    Yield
+    Control
+  end
+
+  # The visitor checks every child of a quiet container separately.
+  def self.syntax(kind : ASTNode.class) : Syntax
+    return Syntax::Literal if kind == Nop || kind == NilLiteral || kind == BoolLiteral ||
+                              kind == NumberLiteral || kind == CharLiteral || kind == StringLiteral
+    return Syntax::Local if kind == Var || kind == DocumentedVar
+    return Syntax::Field if kind == InstanceVar
+    return Syntax::Sequence if kind == Expressions
+    return Syntax::Conditional if kind == If
+    return Syntax::Wrapper if kind == FileNode || kind == VisibilityModifier
+    return Syntax::Call if kind == Call
+    return Syntax::Assignment if kind == Assign
+    return Syntax::Declaration if kind == TypeDeclaration
+    return Syntax::Rescue if kind == Rescue
+    return Syntax::Handler if kind == ExceptionHandler
+    return Syntax::Yield if kind == Yield
+    return Syntax::Control if kind == While || kind == Block || kind == Arg || kind == ProcLiteral ||
+                              kind == Def || kind == Next || kind == Return || kind == Break ||
+                              kind == IsA || kind == RespondsTo || kind == Not || kind == Unreachable ||
+                              kind == Path || kind == Generic || kind == Underscore
+    Syntax::Unknown
+  end
+end

@@ -144,7 +144,7 @@ module Crystal::WasmGC
         if node.discarded? || node.target.is_a?(Path)
           code.null # Literal constants are materialized at each read.
         else
-          assign(node.target, node.value, node.type, discarded, read)
+          assign(node.target, node.value, node.type, discarded)
         end
       when TypeDeclaration
         variable = node.var
@@ -153,7 +153,7 @@ module Crystal::WasmGC
         elsif !variable.is_a?(Var)
           node.raise "wasm32-gc does not support #{variable.class} declarations"
         elsif value = node.value
-          assign(variable, value, node.type, discarded, read)
+          assign(variable, value, node.type, discarded)
         else
           # Its first assignment can occur inside a block with cloned bindings.
           if (declared = variable.type?) && !declared.no_return?
@@ -319,9 +319,11 @@ module Crystal::WasmGC
       value = node.exp
       copy_result = false
       if result = target.result
+        method = target.node
+        intermediate = target.branch && method.is_a?(Def) ? method.type : result
         if @frame.list_of_cleanups.size > target.cleanup_depth
           slot = @frame.reserve(@plan.storage(result))
-          read = defer_read(slot, result) if value && exit_home?(value, target, result)
+          read = defer_read(slot, result) if value && exit_home?(value, target, intermediate, result)
         end
         if value
           visit(value, discarded: result.nil_type?, read: read)
@@ -332,8 +334,6 @@ module Crystal::WasmGC
         # Defer the transfer for a function return or a wider join until
         # every crossed ensure has had a chance to write into that home.
         source = value ? value.type : @program.nil
-        method = target.node
-        intermediate = target.branch && method.is_a?(Def) ? method.type : result
         if value && !intermediate.nil_type? && !result.nil_type? && has_struct?(source)
           copy_result = place?(value) && (target.branch.nil? || source != intermediate || intermediate != result)
         end
@@ -556,16 +556,15 @@ module Crystal::WasmGC
       code.gc(opcode.to_u32).u(index).u(@plan.field_index(type, identifier))
     end
 
-    private def assign(target : ASTNode, expression : ASTNode, result : Type, discarded : Bool, read : DeferredRead?) : Nil
+    private def assign(target : ASTNode, expression : ASTNode, result : Type, discarded : Bool) : Nil
       type = expression.type
-      visit(expression, read: read)
+      visit(expression)
       return if target.is_a?(Underscore)
       move = discarded && !place?(expression)
       case target
       when Var
         slot = binding(target.name, type)
         stored = @frame.types[slot]
-        @frame.record_proc_assignment(slot, expression) if stored.is_a?(ProcInstanceType)
         if cell = @frame.captured_slots[slot]?
           assign_field(slot, cell, 0_u32, type, stored, move)
         elsif stored == type && !has_struct?(type)
