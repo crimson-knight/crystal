@@ -147,6 +147,77 @@ describe Crystal::InferReuse::FileEdit do
     end
   end
 
+  {
+    {"statement after a literal", "# one\"; puts 7", "# one\"; puts 8"},
+    {"literal content", "# one\"", "# two\""},
+    {"literal below indentation", "  # one\" # tail\n  # Docs\n  #", "  # two\" # tail\n  # Docs\n  #"},
+  }.each do |description, original, edited|
+    it "checks #{description} above a changed method header in both directions" do
+      before = "class Sample\n  puts \"a\n#{original}\n  def spare(x : Int32); end\nend\n"
+      header = before.sub("Int32", "Int64")
+      compare(header, before).list_of_added_defs.first.new_def.name.should eq("spare")
+      after = header.sub(original, edited)
+      message = "greeter.cr:3 changed outside a method body"
+      refusal_of(after, before).should eq(message)
+      refusal_of(before, after).should eq(message)
+    end
+  end
+
+  {
+    {"quoted symbol", "  puts :\"a\n    # one\"\n"},
+    {"plain closing text", "  puts :\"a\n    one\"\n"},
+    {"percent literal", "  puts %(a\n    # one)\n"},
+    {"heredoc", "  puts <<-TXT\n    # one\n    TXT\n"},
+    {"regular expression", "  puts /a\n    # one/x.source\n"},
+    {"string array", "  puts %w(a\n    # one).last\n"},
+  }.each do |description, literal|
+    it "keeps the last line of a multiline #{description} outside the next method" do
+      before = "class Runner\n#{literal}  def spare(x : Int32) : Int32\n    1\n  end\nend\n"
+      changed = before.sub("one", "two")
+      {changed, changed.sub("x : Int32", "x : Int64")}.each do |after|
+        { {before, after}, {after, before} }.each do |original, edited|
+          refusal = expect_raises(Crystal::InferReuse::Refusal) do
+            Crystal::InferReuse::FileEdit.compare(Crystal::Program.new, "main.cr", original, edited)
+          end
+          refusal.message.should eq("main.cr:3 changed outside a method body")
+        end
+      end
+    end
+  end
+
+  it "finds the body edit below an unchanged multiline quoted symbol" do
+    before = "class Runner\n  puts :\"a\n    # one\"\n  def other : Int32\n    1\n  end\nend\n"
+    edit = compare(before.sub("    1", "    2"), before)
+    edit.bodies_only?.should be_true
+    edit.list_of_changed_defs.size.should eq(1_u8)
+    edit.list_of_changed_defs.first.old_line.should eq(4_u8)
+  end
+
+  it "moves only the documentation belonging to the method" do
+    plain = "class Sample\n  def other; end\nend\n"
+    documented = plain.sub("  def other", "  # First\n  #\n  # Last\n  def spare; end\n  def other")
+    edit = compare(documented, plain)
+    edit.list_of_added_defs.first.new_def.doc.should be_nil
+    edit.line_shift.apply(2).should eq(6)
+    removed = compare(plain, documented)
+    removed.list_of_removed_defs.first.old_def.doc.should be_nil
+    removed.line_shift.apply(6).should eq(2)
+    program = Crystal::Program.new
+    program.wants_doc = true
+    requested = Crystal::InferReuse::FileEdit.compare(program, "greeter.cr", plain, documented)
+    requested.list_of_added_defs.first.new_def.doc.should eq("First\n\nLast")
+    code = documented.sub("# First", "puts 7")
+    refusal_of(code, plain).should eq("greeter.cr:2 changed outside a method body")
+    refusal_of(plain, code).should eq("greeter.cr:2 changed outside a method body")
+  end
+
+  it "recognizes a single bare comment even at the start of the file" do
+    added = "#\ndef spare; end\n"
+    compare(added, "").list_of_added_defs.first.new_def.name.should eq("spare")
+    compare("", added).list_of_removed_defs.first.old_def.name.should eq("spare")
+    compare(added.gsub("\n", "\r\n"), "").list_of_added_defs.first.new_def.name.should eq("spare")
+  end
+
   it "reads a changed method header as a method removed and one added" do
     edit = compare(OLD_TEXT.sub("def greet(name : String) : String", "def greet(name : String) : String?"))
     edit.list_of_removed_defs.map(&.old_def.name).should eq(["greet"])
