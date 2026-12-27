@@ -216,7 +216,10 @@ File.write("output.txt", "Hello WASM!")
 Dir.entries(".").each { |e| puts e }
 ```
 
-**Not available**: `File.chmod`, `File.chown`, `File.delete`, `File.realpath`,
+`File.rename` and `File.delete` work under preopened directories with wasmtime
+and the [browser frontend host](samples/wasm/frontend/crystal_wasi.mjs).
+
+**Not available**: `File.chmod`, `File.chown`, `File.realpath`,
 file locking, blocking mode changes.
 
 ## What's Not Available
@@ -273,6 +276,46 @@ These Crystal features require C libraries that aren't compiled for WASM:
 
 Crystal compiles to `wasm32-wasi`, which requires a WASI implementation to run.
 Browsers don't provide WASI natively, so you need a JavaScript shim.
+
+### Load a project for the browser compiler
+
+[build_bundle.rb](samples/wasm/frontend/build_bundle.rb) maps directories
+and individual public files to absolute guest paths. A directory contributes
+its regular `.cr`, `.ecr` and `shard.yml` files and empty subdirectories.
+**Every included path and file is public.** Review the resulting JSON before
+serving it. An individual mount can add another UTF-8 asset, such as a target
+profile. The generator rejects a file that also serves as a directory,
+including an implicit parent in a different mount.
+
+The generator reports skipped directories and symlinks on standard error.
+It skips `examples`, `samples`, `docs`, `benchmarks`, `tmp`, `.amber` and
+`.minecart` at project and `lib/<shard>` roots. It keeps required files in
+directories such as `src/docs` and `lib/ui/src/components/examples`.
+The existing exclusions for `spec`, `compiler`, `.git`, `.build` and
+`node_modules` still apply. A standard library with a regular `prelude.cr`
+includes the compiler syntax files that its highlighter requires. Mount an
+excluded public tree explicitly to include it.
+
+[pack_assets.mjs](samples/wasm/frontend/pack_assets.mjs) checks both raw
+SHA-256 digests and writes the pair and its gzip and Brotli representations
+under a directory named for the SHA-256 of `manifest.json`. Give the server
+read and traversal access to its parent. Serve the raw URLs with the matching
+`Content-Encoding` and `Vary: Accept-Encoding` when negotiating compression.
+
+Use the approved 64-character lowercase digest as the directory name in
+both URLs. Set the [sample page](samples/wasm/frontend/index.html)'s
+`wasm` and `bundle` query parameters to that directory's `frontend.wasm` and
+`bundle.json` over HTTPS or localhost. The page and
+[Node runner](samples/wasm/frontend/run_node.mjs) verify the manifest against
+that digest, then verify both decoded files before compiling or mounting.
+Both files must belong to one release. Loose paths outside digest directories
+still support local development and rely on the supplied files directly.
+
+In a bundle, `files` maps absolute normalized paths to strings. The optional
+`dirs` array preserves empty wildcard roots. The filesystem checks all entries
+against the existing tree before changing it. For edits, pass a `Uint8Array`
+or `ArrayBuffer` to `writeFile`. A directory stays readable through its open
+handle and returns WASI `ISDIR` on a write.
 
 ### Required WebAssembly Proposals
 
@@ -426,6 +469,14 @@ correct output that all modern runtimes support.
 | `--error-trace` | Show full error traces in compiler errors |
 
 See [Lean release builds](#lean-release-builds) for when to use the last five.
+
+For the browser compiler, a `--release` build with `-Dwithout_llvm` and
+`-Dfrontend_no_fibers` can request two or more release units explicitly.
+With `--release-units 2 --release-partition-workers 1`, LLVM optimizes the
+parts one at a time. The first part owns the WASI exception tag. The other
+part can still throw and catch exceptions. This requires an eligible module
+and LLVM 17 or later. Omitting the unit count, requesting one unit or passing
+`--no-release-partitions` keeps a single object on wasm32-wasi.
 
 ### Binary Size
 
@@ -638,6 +689,67 @@ before normalization. A non-UTF-8 source reports `malformed UTF-8 source`
 at the start of that file. Both errors exit with status 1. Correct the
 source and submit the check again. Ordinary native compilation keeps its
 existing parser policy.
+
+## Recheck a project in one frontend session
+
+Use `Crystal::FrontendIncrementalSession` when embedding the compiler in
+an editor. Give one project a session and serialize calls to `check` in
+the embedding process. A
+`FrontendCheckRequest` names the `entry_filename` and optionally supplies
+`prelude`, `target`, `target_profile_path`, `list_of_defines`,
+`list_of_excluded_warning_paths` and `memory_limit_bytes`. Set the JSON
+field `force_full` (the Crystal argument `forces_full_recheck`) for a fresh
+program. A successful forced check replaces the old generation.
+
+An embedding host can pass `pause_before_full: true` to `check`. A warm
+answer returns normally. If a full pass is necessary, the session retires
+its program and raises `ColdPassRequired`. Retry on a fresh heap with the
+same files and pass the exception's `retyped` count as `confirming:`.
+A missing count requests a normal cold pass. A count, including zero,
+requests a full confirmation and preserves that count in the response.
+
+For example, an edit can remove both a `require` and the file it used to
+load. The session rereads the current entry. If it needs a new heap, the
+pause carries no count. A successful retry reports `cold_full` with zero
+retyped definitions. A successful confirmation reports
+`incremental_retype` with the count the caller supplied.
+
+The session checks the entry and project options before enforcing the
+heap limit. Invalid requests return diagnostics even with a tiny cap.
+A valid request with a limit below the existing heap ends the process
+with exit 3. This also applies to a verified unchanged request.
+
+Read the `FrontendCheckResponse` before choosing the next action.
+
+| Status | Exit code | What to do |
+| --- | ---: | --- |
+| `ok` | 0 | Use the result. The mode identifies the work that ran. |
+| `error` | 1 | Display `list_of_diagnostics` in order. After repair, check again. |
+| `refused` | 2 | Inspect `refusal_reason` and retry the current files from scratch. |
+
+A `cold_full` check reads the project and records the inputs used by
+inference. The session publishes a reusable program only when the evidence
+is complete, consistent and free of warnings. It rechecks ordered lookups,
+template contents, environment reads, helper results and the directories
+used to find a manifest. Native files are compared by content even when an
+edit preserves size and modification time.
+
+The session compares the compiler's source, library, default and cache
+paths and its selected regex engine. A change to these settings can
+return `refused` with `compiler settings changed` even if every required
+file resolves to the same path. An optional read that still fails on a
+regular file continues to produce `nil`. Reads of special files require a
+fresh check each time.
+
+An `unchanged` reply reuses the verified program. Changed source needs a
+full check. Structural and macro input changes can also cause a refusal.
+Use only a completed response. A guest that requests a fresh heap must
+finish checking in that heap before the host publishes a result.
+
+An error or refusal clears retained state. Calling `reset` also retires
+the program and its private locations. The 64th warm request renews the
+program even when no files have changed. Keep only the returned values
+across a reset or renewal.
 
 ## Troubleshooting
 

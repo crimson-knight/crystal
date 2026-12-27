@@ -132,6 +132,15 @@ private def with_project(name, &)
   end
 end
 
+# The server key includes the project directory and its cache. Give each
+# edit its own key even while a previous server is still shutting down.
+private def with_panel_project(edit : String, & : InferReuseProject -> Nil) : String
+  with_project("infer-reuse-panel-#{edit}") do |project|
+    yield project
+    project.directory
+  end
+end
+
 # Compile the same path with a new cache and a separate output, so even
 # a failing control leaves the server's last successful executable intact.
 private def cold_literal_build(project : InferReuseProject) : {Process::Result, String?}
@@ -967,7 +976,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
   bounded_sample = "class Sample\n  BEFORE\n  def original(x : Int32) : Int32\n    x\n  end\nend\nputs Sample.new.original(1)\n"
   spare = "  def spare(z : Int32) : Int32\n    z\n  end\n\n  def original"
   requires = "require \"./helper\"\nrequire \"./routes\"\n"
-  {
+  edits = {
     "a body that names an alias of an alias, beside another annotation"  => {"main.cr", tree.sub("PARAMETER", "@[Deprecated] n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
     "the same body without an annotation"                                => {"main.cr", tree.sub("PARAMETER", "n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
     "an annotation reached by an alias declared below it"                => {"main.cr", wire, "\"z\"", "\"y\"", HELPER, "{\"y\":1}\n"},
@@ -984,9 +993,32 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     "a method removed below a macro call that writes @[Bounds]"          => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits").sub("  def original", "  def spare(x : Int32) : Int32\n    x\n  end\n\n  def original").sub("original(x : Int32)", "original(y : Int32)").sub("    x\n  end\nend", "    y\n  end\nend")}", "  def spare(x : Int32) : Int32\n    x\n  end\n\n", "", HELPER, nil},
     "that call, in a method the program calls"                           => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\ngo\n", "  1\n", "  mark(1)\n", other_file, nil},
     "a call to a macro of a file whose private method has the same name" => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\n", "  1\n", "  mark(1)\n", other_file, ""},
-  }.each do |edit, (name, text, before, after, helper, printed_after)|
+  }
+
+  it "keeps every bounds edit independent of a live neighbor and its cleanup" do
+    edits.size.should eq(16)
+    edits.each_key do |edit|
+      with_panel_project(edit) do |outer|
+        saved = File.join(outer.directory, "main.cr")
+        outer.write("main.cr", edit)
+        File.read(saved).should eq(edit)
+        edits.each_key do |neighbor|
+          next if neighbor == edit
+          directory = with_panel_project(neighbor) do |inner|
+            inner.directory.should_not eq(outer.directory), "Each bounds edit needs a separate project directory"
+            inner.write("main.cr", neighbor)
+            File.read(saved).should eq(edit)
+          end
+          Dir.exists?(directory).should eq(!SPEC_TEMPFILE_CLEANUP)
+          File.read(saved).should eq(edit)
+        end
+      end
+    end
+  end
+
+  edits.each do |edit, (name, text, before, after, helper, printed_after)|
     it "answers as a fresh build after an edit: #{edit}" do
-      with_project("infer-reuse-panel") do |project|
+      with_panel_project(edit) do |project|
         project.write("helper.cr", helper)
         project.write("main.cr", requires)
         project.write(name, text)

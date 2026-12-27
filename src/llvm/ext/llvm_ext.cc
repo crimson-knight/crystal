@@ -276,6 +276,12 @@ Expected<std::unique_ptr<Module>> LLVMExtMaterializePartitionModule(const Partit
     return module_or_error.takeError();
   Module &module = **module_or_error;
 
+  // Only the compiler's exact WASI exception tag is eligible module
+  // assembly. Both the direct reader and the bitcode reader must give it
+  // the same owner before hashing, optimizing or emitting the part.
+  if (index != 0 && !module.getModuleInlineAsm().empty())
+    module.setModuleInlineAsm("");
+
   const auto &function_roles = plan.list_of_function_roles[index];
   const auto &variable_roles = plan.list_of_variable_roles[index];
   if (module.size() != function_roles.size() || module.global_size() != variable_roles.size())
@@ -545,12 +551,17 @@ void LLVMExtSortModuleByName(LLVMModuleRef M) {
 #endif
 }
 
-// Whether `LLVMExtSplitModuleToBitcode` can split this module: it needs
-// LLVM 17 or later, and a module without module-level assembly, which
-// SplitModule cannot keep consistent across parts.
+// Release partitions can own the compiler's single WASI exception tag
+// in partition zero. Arbitrary inline assembly cannot be distributed.
 LLVMBool LLVMExtModuleCanBeSplit(LLVMModuleRef M) {
 #if LLVM_VERSION_MAJOR >= 17
-  return unwrap(M)->getModuleInlineAsm().empty();
+  const Module &module = *unwrap(M);
+  if (module.getModuleInlineAsm().empty())
+    return true;
+  const Triple target(module.getTargetTriple());
+  return target.getArch() == Triple::wasm32 && target.getOS() == Triple::WASI &&
+         module.getModuleInlineAsm() ==
+             ".tagtype __cpp_exception i32\n.globl __cpp_exception\n__cpp_exception:\n";
 #else
   return false;
 #endif
@@ -596,12 +607,12 @@ LLVMBool LLVMExtModuleCanBeSplit(LLVMModuleRef M) {
 // must dispose of it; it must not unwind (it is called from C++).
 //
 // Returns the number of parts handed to `callback` (always `parts`), or 0
-// without changing the module when `LLVMExtModuleCanBeSplit` is false for it.
+// without changing the module for unsupported LLVM or any module assembly.
 unsigned LLVMExtSplitModuleToBitcode(LLVMModuleRef M, unsigned parts,
                                      void (*callback)(void *data, unsigned index,
                                                       LLVMMemoryBufferRef buffer),
                                      void *data) {
-  if (!LLVMExtModuleCanBeSplit(M))
+  if (!LLVMExtModuleCanBeSplit(M) || !unwrap(M)->getModuleInlineAsm().empty())
     return 0;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);
@@ -725,13 +736,13 @@ for (unsigned part_index = 0; part_index < parts; ++part_index) {
 // owns the returned buffer and must dispose of it.
 //
 // Returns null without changing the module when no function belongs to the
-// island, or when `LLVMExtModuleCanBeSplit` is false for it.
+// island, for unsupported LLVM or for any module assembly.
 LLVMMemoryBufferRef LLVMExtSplitOffIslandToBitcode(LLVMModuleRef M,
                                                    const char *const *prefixes,
                                                    unsigned prefix_count,
                                                    unsigned import_instruction_limit,
                                                    unsigned import_depth) {
-  if (!LLVMExtModuleCanBeSplit(M))
+  if (!LLVMExtModuleCanBeSplit(M) || !unwrap(M)->getModuleInlineAsm().empty())
     return nullptr;
 #if LLVM_VERSION_MAJOR >= 17
   Module &module = *unwrap(M);

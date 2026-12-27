@@ -99,6 +99,17 @@ module Crystal
     # typed program for the next build (see `InferReuse::SourceRecord`).
     property infer_reuse_record : InferReuse::SourceRecord? = nil
 
+    # Ancestor directories consulted by a frontend shards version lookup.
+    getter list_of_manifest_directories = Set(String).new
+
+    # Count the input operations separately from their recorded answers.
+    getter frontend_observations = 0_u64
+
+    # Charge an attempted read even when its answer repeats an earlier one.
+    def begin_frontend_observation : Nil
+      @frontend_observations += 1_u64 if frontend_check? && @infer_reuse_record
+    end
+
     # Collects the typed defs that type inference creates while a build
     # server types an edit again (see `InferReuse::Retyper`).
     property infer_reuse_new_typed_defs : Array(Def)? = nil
