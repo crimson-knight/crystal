@@ -80,24 +80,37 @@ class Crystal::Program
     parse_macro_source generated_source, macro_expansion_pragmas, the_macro, node, vars, current_def, inside_type, inside_exp, visibility, &.parse(mode)
   end
 
-  def parse_macro_source(generated_source, macro_expansion_pragmas, the_macro, node, vars, current_def = nil, inside_type = false, inside_exp = false, visibility : Visibility = :public, &)
-    parser = new_macro_parser(generated_source, vars)
+  def parse_macro_source(
+    generated_source : String,
+    macro_expansion_pragmas : Hash(Int32, Array(Lexer::LocPragma))?,
+    the_macro : Macro,
+    node : ASTNode,
+    vars : Set(String) | MetaVars,
+    current_def : Def? = nil,
+    inside_type : Bool = false,
+    inside_exp : Bool = false,
+    visibility : Visibility = :public,
+    &parse_expansion : Parser -> ASTNode
+  ) : ASTNode
     virtual_file = VirtualFile.new(the_macro, generated_source, node.location, @program.macro_source_store)
     # The bodies of the defs this expansion declares can be parsed again
     # from its text once they are let go (see `lazy_def_bodies.cr`).
     lazy_recorder = @program.lazy_def_bodies? && current_def.nil? ? ReparsableDefBodies.new(@program, virtual_file, nil, macro_expansion_pragmas, ->(parsed : ASTNode) { normalize(parsed, inside_exp: inside_exp, current_def: nil) }) : nil
-    parser.def_body_recorder = lazy_recorder
     @program.virtual_files << virtual_file
     infer_reuse_record.try &.method_list_frames.attach(generated_source, virtual_file)
     VirtualFile.current_program_files = @program.virtual_files
-    parser.filename = virtual_file
-    parser.macro_expansion_pragmas = macro_expansion_pragmas
-    parser.visibility = visibility
-    parser.def_nest = 1 if current_def && !current_def.is_a?(External)
-    parser.fun_nest = 1 if current_def && current_def.is_a?(External)
-    parser.type_nest = 1 if inside_type
-    parser.wants_doc = @program.wants_doc?
-    generated_node = yield parser
+    generated_node = FrontendAstDepth.parse(generated_source, virtual_file, enforces_limits: @program.enforce_frontend_input_limits?) do
+      parser = new_macro_parser(generated_source, vars)
+      parser.def_body_recorder = lazy_recorder
+      parser.filename = virtual_file
+      parser.macro_expansion_pragmas = macro_expansion_pragmas
+      parser.visibility = visibility
+      parser.def_nest = 1 if current_def && !current_def.is_a?(External)
+      parser.fun_nest = 1 if current_def && current_def.is_a?(External)
+      parser.type_nest = 1 if inside_type
+      parser.wants_doc = @program.wants_doc?
+      parse_expansion.call(parser)
+    end
     normalized_node = normalize(generated_node, inside_exp: inside_exp, current_def: current_def)
     lazy_recorder.try &.attach_sources
     normalized_node
@@ -176,29 +189,60 @@ class Crystal::Program
         return MacroRunResult.new("", "#{template_filename}: malformed UTF-8 source\n", InProcessMacroStatus.new(1_u8))
       end
       processed = ::ECR.process_string(template_source, template_filename, buffer_name)
-      MacroRunResult.new("#{processed}\n", "", InProcessMacroStatus.new(0_u8))
+      # Match puts in src/ecr/process.cr. A macro can inspect this text
+      # before the compiler parses it as generated Crystal.
+      output = processed.ends_with?("\n") ? processed : "#{processed}\n"
+      MacroRunResult.new(output, "", InProcessMacroStatus.new(0_u8))
     rescue ex : ::ECR::Lexer::SyntaxException
       error_line = "Syntax error in #{template_filename}:#{ex.line_number}:#{ex.column_number}: #{ex.message}"
       MacroRunResult.new("", "#{error_line}\n", InProcessMacroStatus.new(1_u8))
     rescue ex : IO::Error
       infer_reuse_record.try &.add_file_read(template_filename, nil)
-      MacroRunResult.new("", "#{template_filename}: #{ex.message}\n", InProcessMacroStatus.new(1_u8))
+      # File::Error already includes the filename. A plain IO::Error,
+      # such as a directory read, needs that context added here.
+      message = ex.is_a?(File::Error) ? ex.message.to_s : "#{template_filename}: #{ex.message}"
+      MacroRunResult.new("", "#{message}\n", InProcessMacroStatus.new(1_u8))
     end
   {% else %}
     # Captures the output and exit status of a native helper.
     record MacroRunResult, stdout : String, stderr : String, status : Process::Status
 
-    # Runs a compiled helper using the ordinary compiler's shared cache.
+    # Runs a fresh helper for an editor check. Ordinary builds keep the
+    # program and disk caches for repeated calls to the same helper.
     def macro_run(filename : String, args : Array(String)) : MacroRunResult
-      compiled_macro_run = @compiled_macros_cache[filename] ||= macro_compile(filename)
-      # Compiling the macro program made its own virtual files the current ones.
-      VirtualFile.current_program_files = @program.virtual_files
-      compiled_file = compiled_macro_run.filename
+      return run_frontend_helper(filename, args) if frontend_check?
 
+      compiled = @compiled_macros_cache[filename] ||= macro_compile(filename)
+      VirtualFile.current_program_files = @program.virtual_files
+      execute_macro_helper(compiled.filename, args)
+    end
+
+    private def run_frontend_helper(filename : String, args : Array(String)) : MacroRunResult
+      source = Compiler::Source.new(filename, File.read(filename))
+      output = TempExecutable.reserve("frontend-helper", Dir.tempdir)
+      compile_frontend_helper(source, output)
+      execute_macro_helper(output, args)
+    ensure
+      TempExecutable.delete(output) if output
+    end
+
+    private def compile_frontend_helper(source : Compiler::Source, output : String) : Compiler::Result
+      host_compiler.compile_configure_program(source, output) do |child|
+        child.frontend_check = true
+        child.enforce_frontend_input_limits = true
+      end
+    ensure
+      # Keep error locations alive through the exception itself. Release
+      # the compiler and restore the outer context even on a failed build.
+      @host_compiler = nil
+      VirtualFile.current_program_files = @program.virtual_files
+    end
+
+    private def execute_macro_helper(compiled_file : String, args : Array(String)) : MacroRunResult
       out_io = IO::Memory.new
       err_io = IO::Memory.new
-      Process.run(compiled_file, args: args, output: out_io, error: err_io)
-      MacroRunResult.new(out_io.to_s, err_io.to_s, $?)
+      status = Process.run(compiled_file, args: args, output: out_io, error: err_io)
+      MacroRunResult.new(out_io.to_s, err_io.to_s, status)
     end
   {% end %}
 

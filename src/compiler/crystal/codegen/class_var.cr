@@ -136,13 +136,7 @@ class Crystal::CodeGenVisitor
         define_main_function(init_function_name, ([] of LLVM::Type), llvm_context.void, needs_alloca: true) do |func|
           set_internal_fun_debug_location(func, init_function_name, node.location)
 
-          with_cloned_context do
-            # "self" in a constant is the class_var owner
-            context.type = class_var.owner
-
-            # Start with fresh variables
-            context.vars = LLVMVars.new
-
+          with_initializer_context(class_var.owner) do
             alloca_vars initializer.meta_vars
 
             request_value(node)
@@ -374,12 +368,19 @@ class Crystal::CodeGenVisitor
     end
   end
 
-  def class_var_global_name(class_var : MetaTypeVar)
-    "#{class_var.owner.llvm_name}#{class_var.name.gsub('@', ':')}"
+  # The name of the global that holds *class_var*: `Foo..x` for `@@x` of
+  # `Foo`. `@` is written as `.`, as it is in the names of methods and strings.
+  #
+  # The name must be one that no constant can have. The constant `X` of `Foo`
+  # is the global `Foo::X`, and both kinds of global are looked up by name, so
+  # with one name for both they would share one piece of memory.
+  def class_var_global_name(class_var : MetaTypeVar) : String
+    "#{class_var.owner.llvm_name}#{class_var.name.gsub('@', '.')}"
   end
 
-  def class_var_global_initialized_name(class_var : MetaTypeVar)
-    "#{class_var.owner.llvm_name}#{class_var.name.gsub('@', ':')}:init"
+  # The name of the flag that says whether *class_var* is initialized.
+  def class_var_global_initialized_name(class_var : MetaTypeVar) : String
+    "#{class_var_global_name(class_var)}:init"
   end
 
   private def declare_class_var_debug_info(global, class_var)
@@ -392,11 +393,11 @@ class Crystal::CodeGenVisitor
     file, dir = file_and_dir(location.filename)
     builder = di_builder(@main_module_info)
     file_metadata = builder.create_file(file, dir)
-    global_name = class_var_global_name(class_var)
     gv_expr = builder.create_global_variable_expression(
       scope: file_metadata,
-      name: global_name,
-      linkage_name: global_name,
+      # The name to type in a debugger.
+      name: "#{class_var.owner.llvm_name}#{class_var.name.gsub('@', ':')}",
+      linkage_name: class_var_global_name(class_var),
       file: file_metadata,
       line: location.line_number,
       type: debug_type,

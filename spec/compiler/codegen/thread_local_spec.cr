@@ -63,4 +63,23 @@ describe "Codegen: thread local" do
     0
     CRYSTAL
   end
+
+  # An uppercase class variable is deprecated, and still compiles.
+  it "keeps a class variable apart from the constant of the same name (#573)" do
+    run(<<-CRYSTAL).to_string.should eq("[1, 2, 0] 3")
+    require "prelude"
+
+    class Foo
+      X = [1, 2, ARGV.size]
+      @[ThreadLocal]
+      @@X : Int32 = 3 + ARGV.size
+
+      def self.both : String
+        "\#{X} \#{@@X}"
+      end
+    end
+
+    Foo.both
+    CRYSTAL
+  end
 end

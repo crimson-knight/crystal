@@ -1930,7 +1930,9 @@ module Crystal
 
     def to_s_with_options(io : IO, skip_union_parens : Bool = false, generic_args : Bool = true, codegen : Bool = false) : Nil
       super
-      if generic_args
+      # A type variable can have the name of a type: in LLVM names the type
+      # variables are left out, so `Foo` differs from its instance `Foo(T)`.
+      if generic_args && !codegen
         io << '('
         type_vars.each_with_index do |type_var, i|
           io << ", " if i > 0
@@ -1994,7 +1996,9 @@ module Crystal
 
     def to_s_with_options(io : IO, skip_union_parens : Bool = false, generic_args : Bool = true, codegen : Bool = false) : Nil
       super
-      if generic_args
+      # A type variable can have the name of a type: in LLVM names the type
+      # variables are left out, so `Foo` differs from its instance `Foo(T)`.
+      if generic_args && !codegen
         io << '('
         type_vars.each_with_index do |type_var, i|
           io << ", " if i > 0
@@ -2156,7 +2160,7 @@ module Crystal
     end
 
     def to_s_with_options(io : IO, skip_union_parens : Bool = false, generic_args : Bool = true, codegen : Bool = false) : Nil
-      generic_type.append_full_name(io)
+      generic_type.append_full_name(io, codegen: codegen)
       if generic_args
         io << '('
         first = true
@@ -3039,13 +3043,13 @@ module Crystal
     end
 
     def to_s_with_options(io : IO, skip_union_parens : Bool = false, generic_args : Bool = true, codegen : Bool = false) : Nil
-      if codegen
-        if (namespace = instance_type.namespace).is_a?(FileModule)
-          namespace.to_s_with_options(io, generic_args: false, codegen: codegen)
-          io << "::"
-        end
+      # `Class` is the one metaclass whose name does not come from its instance type.
+      if codegen && !same?(program.class_type)
+        instance_type.to_s_with_options(io, codegen: true)
+        io << (instance_type.module? ? ":Module" : ".class")
+      else
+        io << @name
       end
-      io << @name
     end
 
     def type_desc

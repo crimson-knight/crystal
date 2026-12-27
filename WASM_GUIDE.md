@@ -216,7 +216,10 @@ File.write("output.txt", "Hello WASM!")
 Dir.entries(".").each { |e| puts e }
 ```
 
-**Not available**: `File.chmod`, `File.chown`, `File.delete`, `File.realpath`,
+`File.rename` and `File.delete` work under preopened directories with wasmtime
+and the [browser frontend host](samples/wasm/frontend/crystal_wasi.mjs).
+
+**Not available**: `File.chmod`, `File.chown`, `File.realpath`,
 file locking, blocking mode changes.
 
 ## What's Not Available
@@ -273,6 +276,46 @@ These Crystal features require C libraries that aren't compiled for WASM:
 
 Crystal compiles to `wasm32-wasi`, which requires a WASI implementation to run.
 Browsers don't provide WASI natively, so you need a JavaScript shim.
+
+### Load a project for the browser compiler
+
+[build_bundle.rb](samples/wasm/frontend/build_bundle.rb) maps directories
+and individual public files to absolute guest paths. A directory contributes
+its regular `.cr`, `.ecr` and `shard.yml` files and empty subdirectories.
+**Every included path and file is public.** Review the resulting JSON before
+serving it. An individual mount can add another UTF-8 asset, such as a target
+profile. The generator rejects a file that also serves as a directory,
+including an implicit parent in a different mount.
+
+The generator reports skipped directories and symlinks on standard error.
+It skips `examples`, `samples`, `docs`, `benchmarks`, `tmp`, `.amber` and
+`.minecart` at project and `lib/<shard>` roots. It keeps required files in
+directories such as `src/docs` and `lib/ui/src/components/examples`.
+The existing exclusions for `spec`, `compiler`, `.git`, `.build` and
+`node_modules` still apply. A standard library with a regular `prelude.cr`
+includes the compiler syntax files that its highlighter requires. Mount an
+excluded public tree explicitly to include it.
+
+[pack_assets.mjs](samples/wasm/frontend/pack_assets.mjs) checks both raw
+SHA-256 digests and writes the pair and its gzip and Brotli representations
+under a directory named for the SHA-256 of `manifest.json`. Give the server
+read and traversal access to its parent. Serve the raw URLs with the matching
+`Content-Encoding` and `Vary: Accept-Encoding` when negotiating compression.
+
+Use the approved 64-character lowercase digest as the directory name in
+both URLs. Set the [sample page](samples/wasm/frontend/index.html)'s
+`wasm` and `bundle` query parameters to that directory's `frontend.wasm` and
+`bundle.json` over HTTPS or localhost. The page and
+[Node runner](samples/wasm/frontend/run_node.mjs) verify the manifest against
+that digest, then verify both decoded files before compiling or mounting.
+Both files must belong to one release. Loose paths outside digest directories
+still support local development and rely on the supplied files directly.
+
+In a bundle, `files` maps absolute normalized paths to strings. The optional
+`dirs` array preserves empty wildcard roots. The filesystem checks all entries
+against the existing tree before changing it. For edits, pass a `Uint8Array`
+or `ArrayBuffer` to `writeFile`. A directory stays readable through its open
+handle and returns WASI `ISDIR` on a write.
 
 ### Required WebAssembly Proposals
 
@@ -427,6 +470,14 @@ correct output that all modern runtimes support.
 
 See [Lean release builds](#lean-release-builds) for when to use the last five.
 
+For the browser compiler, a `--release` build with `-Dwithout_llvm` and
+`-Dfrontend_no_fibers` can request two or more release units explicitly.
+With `--release-units 2 --release-partition-workers 1`, LLVM optimizes the
+parts one at a time. The first part owns the WASI exception tag. The other
+part can still throw and catch exceptions. This requires an eligible module
+and LLVM 17 or later. Omitting the unit count, requesting one unit or passing
+`--no-release-partitions` keeps a single object on wasm32-wasi.
+
 ### Binary Size
 
 A hello-world program compiles to roughly **1-6 MB** depending on optimization:
@@ -553,7 +604,36 @@ absolute source paths:
 `__FILE__` and `__DIR__` in your own code still expand to absolute paths.
 Check a build with `strings app.wasm | grep -c "$HOME"`, which should print 0.
 
+## Limiting the frontend heap
+
+The frontend command accepts `--memory-limit` in bytes from 0 through
+4,294,967,295 on both native and wasm32 builds. Zero or omission selects
+an uncapped check. Previously, zero failed and a native command could
+accept a number too large for a wasm32 word. Callers that parse native
+limits directly with `FrontendMemoryLimit.bytes` retain that method's
+positive host-size range.
+
+The command checks the memory settings, target, profile, warning paths
+and entry encoding before installing a limit. An invalid setting exits
+with status 1, even with a one-byte cap. An unreadable entry reports
+`Error: cannot read file 'PATH'` and exits with status 1.
+
+A positive cap includes the heap already allocated, including the input.
+If the starting heap is larger than the cap or a later allocation needs
+more space than the cap allows, the process exits with status 3. Leave
+room for other linear memory, stack space and the host. A collector-off
+ceiling must be lower than the cap.
+
+The collector has one cap per process. Run one capped check at a time.
+Call `FrontendMemoryLimit.reset` when the check ends to release the cap
+and restore the host's allocation-failure callback before the next check.
+Use separate processes or Wasm instances for simultaneous capped checks.
+
 ## Checking a project with templates
+
+Save browser templates as UTF-8. The frontend reports malformed bytes at
+the template path. For valid input the in-process ECR helper produces the
+same text as the native helper, including its final newline.
 
 The LLVM-free frontend expands `ECR.render` in process. Mount the standard
 library (including `prelude.cr` and `ecr/process.cr`) and each template at
@@ -573,6 +653,42 @@ When upgrading, mount the current manifest even if a saved target profile
 already answers this command. The live version takes precedence. Other
 commands still use the profile, and ordinary native builds retain their
 existing macro execution and caching behavior.
+
+When embedding the native compiler in an editor, set both switches on
+the program. Set `program.frontend_check = true` for a fresh private
+helper on every `run`. Set `program.enforce_frontend_input_limits = true`
+to check the encoding and syntax depth of each entry, required file and
+macro expansion. A failed helper compilation reports the calling `run`
+first, followed by the helper's diagnostic frames. The LLVM-free browser
+frontend supports the built-in ECR helper only.
+
+### Target profiles and warnings
+
+The frontend checks the target named by `--target`, then falls back to the
+target in `--target-profile` or the host target when both are omitted.
+The profile still supplies its flags and recorded shell answers when you
+override the target. The frontend normalizes aliases such as `amd64` and
+`arm64` and accepts architectures with known pointer and size widths
+(`avr`, `arm`, `i386`, `wasm32`, `aarch64` and `x86_64`).
+
+When upgrading, expect fewer warnings from dependencies. A fresh check
+excludes the project's `lib` path and each `CRYSTAL_PATH` root named `lib`
+by default. One or more `--exclude-warnings PATH` options replace all these
+defaults with the listed paths. To keep a library excluded alongside a
+custom path, list both. The compiler matches expanded path prefixes.
+An empty exclusion is an error. The JSON success report counts only
+warnings the command actually reports.
+
+### Source limits
+
+Each entry, required file, prelude and macro expansion can have up to
+128 nested syntax nodes. The root counts as one. Parameter annotations
+and declaration names count as children. The frontend reports
+`syntax nesting too deep (exceeds 128)` at the first node over the limit
+before normalization. A non-UTF-8 source reports `malformed UTF-8 source`
+at the start of that file. Both errors exit with status 1. Correct the
+source and submit the check again. Ordinary native compilation keeps its
+existing parser policy.
 
 ## Troubleshooting
 

@@ -39,6 +39,7 @@ puts Greeter.new("browser").greet
   <pre id="stats" class="muted"></pre>
 </main>
 <script type="module">
+import { loadFrontendAssets } from "./load_assets.mjs";
 import { MemoryFileSystem, WasiHost } from "./crystal_wasi.mjs";
 
 const params = new URLSearchParams(location.search);
@@ -49,14 +50,21 @@ const status = document.getElementById("status");
 const stats = document.getElementById("stats");
 const button = document.getElementById("check");
 
-const loadStart = performance.now();
-const [module, bundle] = await Promise.all([
-  WebAssembly.compileStreaming(fetch(wasmUrl)),
-  fetch(bundleUrl).then((response) => response.json()),
-]);
-const loadMs = performance.now() - loadStart;
-status.textContent = "ready";
-button.disabled = false;
+let module, bundle, loadMs;
+
+async function readAsset(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("HTTP " + response.status + " for " + url.pathname);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+function showFailure(error) {
+  output.textContent = String(error);
+  output.className = "err";
+  stats.textContent = "";
+  status.textContent = "type check failed";
+  document.body.dataset.result = JSON.stringify({ exit_code: -1, error: String(error) });
+}
 
 // *mainPath* names a bundled file to check in place (its relative requires
 // resolve from its own directory); otherwise *source* is checked as /work/main.cr.
@@ -92,23 +100,39 @@ async function check(source, extraArgs = [], mainPath = null) {
 async function runAndShow(source, extraArgs, mainPath = null) {
   button.disabled = true;
   status.textContent = "checking…";
-  const { text, result } = await check(source, extraArgs, mainPath);
-  output.textContent = text;
-  output.className = result.exit_code === 0 ? "ok" : "err";
-  stats.textContent = JSON.stringify(result, null, 2);
-  status.textContent = result.exit_code === 0 ? "type check passed" : "type check failed";
-  document.body.dataset.result = JSON.stringify(result);
-  // ?report=<url> posts the result there (used by headless checks).
-  const report = params.get("report");
-  if (report) await fetch(report, { method: "POST", body: JSON.stringify({ ...result, output: text.slice(0, 4000) }) });
-  button.disabled = false;
+  try {
+    const { text, result } = await check(source, extraArgs, mainPath);
+    output.textContent = text;
+    output.className = result.exit_code === 0 ? "ok" : "err";
+    stats.textContent = JSON.stringify(result, null, 2);
+    status.textContent = result.exit_code === 0 ? "type check passed" : "type check failed";
+    document.body.dataset.result = JSON.stringify(result);
+    // ?report=<url> posts the result there (used by headless checks).
+    const report = params.get("report");
+    if (report) await fetch(report, { method: "POST", body: JSON.stringify({ ...result, output: text.slice(0, 4000) }) });
+  } catch (error) {
+    showFailure(error);
+  } finally {
+    button.disabled = false;
+  }
 }
 
-button.addEventListener("click", () => runAndShow(document.getElementById("source").value, []));
-// ?auto=1 runs once on load (headless checks read data-result from the page).
-if (params.get("auto")) {
-  const extraArgs = (params.get("args") || "").split(" ").filter(Boolean);
-  await runAndShow(document.getElementById("source").value, extraArgs, params.get("main"));
+try {
+  const started = performance.now();
+  const assets = await loadFrontendAssets(new URL(wasmUrl, location.href), new URL(bundleUrl, location.href), readAsset);
+  bundle = assets.bundle;
+  module = await WebAssembly.compile(assets.wasm);
+  loadMs = performance.now() - started;
+  status.textContent = "ready";
+  button.disabled = false;
+  button.addEventListener("click", () => runAndShow(document.getElementById("source").value, []));
+  // ?auto=1 runs once on load (headless checks read data-result from the page).
+  if (params.get("auto")) {
+    const extraArgs = (params.get("args") || "").split(" ").filter(Boolean);
+    await runAndShow(document.getElementById("source").value, extraArgs, params.get("main"));
+  }
+} catch (error) {
+  showFailure(error);
 }
 </script>
 </body>

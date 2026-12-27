@@ -55,6 +55,9 @@
 # Both run x86_64. A platform match also selects aarch64. A Linux-only file
 # can require ARM tests even when its skip_file excludes macOS. The existing
 # stdout contract remains one line, run or skip, for the macOS consumers.
+# The separate prose check can replace the Linux matrix with a docs build
+# only on a pull request where this decision says skip. The whole-file
+# platform rules below apply to every change.
 #
 # The changed files are the files that differ between the merge base of the
 # pull request's base and head commits and its head commit, with renames
@@ -297,7 +300,8 @@ native_content() {
     # A Darwin exclusion can leave assembly and new C bindings live on
     # Linux. Sample and library sources are additional Linux inputs only.
     if [[ "$kind" == linux ]] || skips_macos_arm64 "$contents"; then
-      if [[ "$contents" =~ $declaration_regex || "$contents" =~ $platform_branch_regex ]]; then
+      # A lib or fun can follow a require. Match its anchor on every line.
+      if grep -qE "$declaration_regex" <<<"$contents" || [[ "$contents" =~ $platform_branch_regex ]]; then
         linux_match="$changed_file contains platform code outside the Mac scan"
       fi
       continue

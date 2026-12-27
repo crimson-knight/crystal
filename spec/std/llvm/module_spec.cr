@@ -789,3 +789,101 @@ describe LLVM::Module do
     {% end %}
   end
 end
+
+private WASI_EXCEPTION_TAG = ".tagtype __cpp_exception i32\n.globl __cpp_exception\n__cpp_exception:\n"
+
+private def plan_wasi_parts(mod : LLVM::Module) : LLVM::PartitionPlan?
+  mod.plan_partitions(2, cluster_share: 1.0, import_instruction_limit: 64, import_depth: 4,
+    local_import_instruction_limit: 64, wider_import_instruction_limit: 320, import_limit_decay: 0.7)
+end
+
+private def check_wasi_part(plan : LLVM::PartitionPlan, index : UInt32) : String
+  direct_context, direct, digest = plan.load_part(index)
+  direct.verify
+  buffer = plan.part_bitcode(index)
+  digest.should eq(LLVM::Blake3.hexdigest(buffer.to_slice))
+  parsed_context = LLVM::Context.new
+  parsed = LLVM::Module.parse(buffer, parsed_context)
+  parsed.verify
+  direct.to_s.should eq(parsed.to_s)
+  direct.to_s
+ensure
+  buffer.try(&.dispose)
+  parsed_context.try(&.dispose)
+  direct_context.try(&.dispose)
+end
+
+describe LLVM::Module do
+  describe "#plan_partitions" do
+    it "preserves the original tagged module when ordinary splitting or island extraction refuses it" do
+      context = LLVM::Context.new
+      mod = parse_ir_module(context, PARTITIONED_IR)
+      mod.target = "wasm32-unknown-wasi"
+      mod.append_inline_asm(WASI_EXCEPTION_TAG)
+      original = mod.to_s
+      mod.split_to_bitcode(2) { |_, _| fail "unexpected bitcode" }.should be_false
+      mod.to_s.should eq(original)
+      mod.split_off_island_to_bitcode(["aaa_root"], 64, 4).should be_nil
+      mod.to_s.should eq(original)
+    ensure
+      context.try(&.dispose)
+    end
+
+    context "at the boundary of two WASI release parts" do
+      it "gives the WASI tag to part zero in both readers and keeps it after a failed read" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, PARTITIONED_IR)
+        mod.target = "wasm32-unknown-wasi"
+        mod.append_inline_asm(WASI_EXCEPTION_TAG)
+        mod.can_be_split?.should eq({{ !LibLLVM::IS_LT_170 }})
+        original = mod.to_s
+        plan = plan_wasi_parts(mod)
+        {% if LibLLVM::IS_LT_170 %}
+          plan.should be_nil
+          mod.to_s.should eq(original)
+        {% else %}
+          fail "the WASI tag prevented partitioning" unless plan
+          owner = check_wasi_part(plan, 0_u32)
+          owner.should contain(".tagtype __cpp_exception i32")
+          owner.should contain("__cpp_exception:")
+          other = check_wasi_part(plan, 1_u32)
+          other.should_not contain("__cpp_exception")
+          message = "BUG: failed to read release partition 2: no such release partition"
+          expect_raises(LLVM::PartitionPlan::Error, message) { plan.load_part(2_u32) }
+          expect_raises(LLVM::PartitionPlan::Error, message) { plan.part_bitcode(2_u32) }
+          check_wasi_part(plan, 0_u32).should eq(owner)
+          check_wasi_part(plan, 1_u32).should eq(other)
+        {% end %}
+      ensure
+        plan.try(&.dispose)
+        context.try(&.dispose)
+      end
+    end
+
+    context "just past the boundary of the compiler's WASI tag" do
+      it "requires the exact tag and target before allowing partitioning" do
+        context = LLVM::Context.new
+        mod = parse_ir_module(context, PARTITIONED_IR)
+        mod.append_inline_asm(WASI_EXCEPTION_TAG)
+        mod.can_be_split?.should be_false
+        plan_wasi_parts(mod).should be_nil
+        {"wasm32-unknown-unknown", "wasm64-unknown-wasi", "aarch64-apple-darwin"}.each do |triple|
+          mod.target = triple
+          original = mod.to_s
+          mod.can_be_split?.should be_false
+          plan_wasi_parts(mod).should be_nil
+          mod.to_s.should eq(original)
+        end
+        mod.target = "wasm32-unknown-wasi"
+        mod.can_be_split?.should eq({{ !LibLLVM::IS_LT_170 }})
+        mod.append_inline_asm(".globl another\n")
+        original = mod.to_s
+        mod.can_be_split?.should be_false
+        plan_wasi_parts(mod).should be_nil
+        mod.to_s.should eq(original)
+      ensure
+        context.try(&.dispose)
+      end
+    end
+  end
+end
