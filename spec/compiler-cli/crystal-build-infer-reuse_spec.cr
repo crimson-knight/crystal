@@ -239,7 +239,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "456\n", reused: false)
       project.write("main.cr", marked)
       report = expect_build(project, "123\n", reused: false)
-      report["reason"].as_s.should contain("a method makes a class variable thread local")
+      report.reason.should contain("a method makes a class variable thread local")
 
       project.write("main.cr", misplaced)
       list_of_errors = Array.new(2) do
@@ -255,7 +255,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "123\n", reused: true)
       project.write("main.cr", shared)
       report = expect_build(project, "456\n", reused: false)
-      report["reason"].as_s.should contain("a method makes a class variable thread local")
+      report.reason.should contain("a method makes a class variable thread local")
     end
   end
 
