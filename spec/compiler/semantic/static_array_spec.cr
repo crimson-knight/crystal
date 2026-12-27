@@ -2,12 +2,14 @@ require "../../spec_helper"
 
 describe "Semantic: static array" do
   it "rejects a literal with no element to infer a type from" do
-    expect_raises(Crystal::SyntaxException, /^Error: missing typeof argument\z/) do
+    message = "missing typeof argument"
+    error = expect_raises(Crystal::SyntaxException, message) do
       semantic(<<-'CRYSTAL')
         require "prelude"
         StaticArray[]
         CRYSTAL
     end
+    error.message.should eq(message)
   end
 
   it "rejects a nested literal when one row is incompatible with the declared grid" do
