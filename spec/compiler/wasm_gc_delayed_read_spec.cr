@@ -176,6 +176,94 @@ describe Crystal::WasmGC::Lowering do
     end
 
     context "at the boundary" do
+      it "distinguishes a field, a getter, a conditional and a dispatched getter under the same writes" do
+        program = semantic(<<-'CRYSTAL').program
+          struct Amount
+            def initialize(@units : Int32)
+            end
+          end
+          struct Count
+            def initialize(@value : Int32)
+            end
+          end
+          class Container
+            def initialize(@entry : Amount | Count)
+            end
+          end
+          Container.new(Amount.new(1))
+          Container.new(Count.new(2))
+          CRYSTAL
+        owner = program.types["Container"]
+        amount = program.types["Amount"]
+        storage = owner.lookup_instance_var("@entry").type
+        frame = Crystal::WasmGC::Frame.new(owner, 0_u32)
+        field = Crystal::InstanceVar.new("@entry")
+        field.type = storage
+        getter = Crystal::Def.new("entry", body: field)
+        getter.owner = owner
+        getter.type = storage
+        call = Crystal::Call.new(Crystal::Var.new("container"), "entry")
+        call.type = storage
+        call.target_defs = [getter]
+        choice = Crystal::If.new(Crystal::Var.new("flag"), field, call)
+        choice.type = storage
+        dispatched = Crystal::Call.new(Crystal::Var.new("container"), "entry")
+        dispatched.type = storage
+        alternative = Crystal::Def.new("entry", body: field)
+        alternative.type = storage
+        alternative.owner = owner
+        dispatched.target_defs = [getter, alternative]
+        same_field = Crystal::Assign.new(Crystal::InstanceVar.new("@entry"), field)
+        different_field = Crystal::Assign.new(Crystal::InstanceVar.new("@other"), field)
+        invoke = Crystal::Call.new(nil, "update")
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        [field, call, choice, dispatched].each do |expression|
+          compiler.read_for_spec(frame, expression, [different_field] of Crystal::ASTNode, amount).snapshot?.should be_true,
+            "Writing an unrelated field leaves a saved selection alone"
+          [same_field, invoke].each do |writer|
+            later = [writer] of Crystal::ASTNode
+            if expression.same?(dispatched)
+              compiler.read_for_spec(frame, expression, later, amount).unproven?.should be_true,
+                "A getter with multiple targets cannot name one concrete field across a possible write"
+            else
+              compiler.read_for_spec(frame, expression, later, amount, updates: true).home?.should be_true,
+                "A single field selection keeps a writable home across a compatible replacement"
+              compiler.read_for_spec(frame, expression, later, amount, observes: false).snapshot?.should be_true,
+                "An unused field payload needs only the original tag"
+              compiler.read_for_spec(frame, expression, later, amount, restricted: true).unproven?.should be_true,
+                "A restricted transfer cannot promise the original field after a possible change"
+            end
+          end
+        end
+      end
+
+      it "allows a read of matching reference fields but refuses a write through a detached copy" do
+        program = semantic(<<-'CRYSTAL').program
+          struct Label
+            def initialize(@text : String)
+            end
+          end
+          struct AliasLabel
+            def initialize(@value : String)
+            end
+          end
+          Label.new("first")
+          AliasLabel.new("second")
+          CRYSTAL
+        label = program.types["Label"]
+        other = program.types["AliasLabel"]
+        storage = program.union_of(label, other)
+        frame = pending_frame(program, storage)
+        value = Crystal::Var.new("pending")
+        value.type = storage
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        later = [later_assignment("pending", other)] of Crystal::ASTNode
+        compiler.read_for_spec(frame, value, later, label).home?.should be_true,
+          "Reading a rebuilt view can use the current reference"
+        compiler.read_for_spec(frame, value, later, label, updates: true).unproven?.should be_true,
+          "A write through a temporary view would miss the live reference field"
+      end
+
       it "compares each edited write sequence with its original syntax and with a fresh lowering" do
         program = semantic(<<-'CRYSTAL').program
           struct Original
