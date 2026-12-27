@@ -55,8 +55,11 @@ module MacExtension
   end
 
   def install(path, bytes)
-    File.open(path, "wx", 0644) { |f| f.write(bytes) }
+    File.open(path, "wbx", 0644) { |f| f.write(bytes) }
     raise Invalid, "SHA-256 mismatch" unless read_object(path) == bytes
+  rescue Errno::EEXIST
+    # A second writer may have claimed this path since the check.
+    raise Invalid, "unexpected existing object"
   end
 
   def probe(*args)
@@ -138,6 +141,7 @@ module MacExtension
     bytes = read_object(OBJECT)
     raise Invalid, "invalid object" unless bytes
     raise Invalid, "SHA-256 mismatch" unless Digest::SHA256.hexdigest(bytes) == pair[2]
+    raise Invalid, "unexpected existing object" unless read_object(".build/llvm_ext.o").nil?
     install(".build/llvm_ext.o", bytes)
     output("extension", "#{key}:#{pair[2]}")
   end
@@ -146,7 +150,8 @@ module MacExtension
     receipt = ENV["EXPECTED_EXTENSION"].to_s
     bytes = read_object(DOWNLOAD)
     sha = bytes && Digest::SHA256.hexdigest(bytes)
-    key = identity(local_inputs, ENV["EXPECTED_SHA256"]) if PAIR.match?(receipt) && sha
+    pair = PAIR.match(receipt)
+    key = identity(local_inputs, ENV["EXPECTED_SHA256"]) if pair && sha == pair[2]
     action = decision(receipt, sha, key)
     raise Invalid, action if action.is_a?(String)
     raise Invalid, "unexpected existing object" unless read_object(OBJECT).nil?

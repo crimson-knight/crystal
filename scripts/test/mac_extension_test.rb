@@ -133,10 +133,16 @@ puts "PASS #{starts.size} starts, #{singles.values.sum} edits, #{orders.values.s
 class Slot
   include MacExtension
   attr_accessor :sdk, :triple, :unit, :recipe, :configuration, :can_build, :driver, :argument
-  attr_reader :commands
+  attr_accessor :compiler, :include_dir, :jobs, :collision
+  attr_reader :commands, :probes, :installations
 
   def initialize
     @commands = []
+    @probes = []
+    @installations = []
+    @compiler = "/usr/bin/c++"
+    @include_dir = "#{Dir.pwd}/Cellar/llvm@21/21.1.8_1/include"
+    @jobs = 1
     @sdk = "26A1"
     @triple = "arm64-apple-macosx26.0"
     @unit = "expanded headers"
@@ -148,9 +154,9 @@ class Slot
   end
 
   def probe(*argv)
-    include_dir = "#{Dir.pwd}/Cellar/llvm@21/21.1.8_1/include"
+    probes << argv
     case argv
-    when ["/bin/sh", "-c", "command -v c++"] then "/usr/bin/c++"
+    when ["/bin/sh", "-c", "command -v c++"] then compiler
     when [@configuration, "--includedir"] then include_dir
     when [{"CXXFLAGS" => "-I.ci/llvm/include"}, "/usr/bin/make", "-Bn", "llvm_ext"]
       @recipe + " -I#{include_dir} -std=c++17 -stdlib=libc++ -fno-exceptions -funwind-tables" \
@@ -159,7 +165,11 @@ class Slot
     when ["/usr/bin/xcrun", "--show-sdk-build-version"] then @sdk
     else
       raise Unknown unless argv.first == "/usr/bin/c++"
-      return %("#{@driver}" "-cc1" "-triple" "#{@triple}" "#{@argument}" "#{include_dir}") if argv[1] == "-###"
+      if argv[1] == "-###"
+        line = %("#{@driver}" "-cc1" "-triple" "#{@triple}" "#{@argument}" "#{include_dir}" ) +
+               %("-fdebug-compilation-dir=#{Dir.pwd}" "-fcoverage-compilation-dir=#{Dir.pwd}")
+        return Array.new(jobs, line).join("\n")
+      end
       return @unit if argv[1,4] == ["-E", "-P", "-I.ci/llvm/include", SOURCE]
       raise Unknown
     end
@@ -169,6 +179,12 @@ class Slot
     commands << args
     File.binwrite(OBJECT, "local object") if can_build
     can_build
+  end
+
+  def install(path, bytes)
+    installations << path
+    File.binwrite(path, "a concurrent writer") if collision
+    super
   end
 
   def run(mode)
@@ -274,6 +290,7 @@ end
       end
       refuse(expected) { slot.run(:restore) }
       check(!File.exist?(OBJECT) && slot.commands.empty?, "refusal before install #{form}")
+      check(slot.probes.empty? && !File.symlink?(MacExtension::INCLUDE), "refusal before probe #{form}")
     end
   end
 end
@@ -289,3 +306,115 @@ in_slot do |slot|
   check(!File.exist?(STAGED), "unverified release bytes stay local")
 end
 puts "PASS Mac compiler handoff, restored bytes, compatibility, refusals and CI callers"
+
+# A different well-formed run changes the key. Invalid inputs must also keep
+# a producer from building and advertising a reusable object in the first place.
+overrides = %w[CXX CXXFLAGS MAKEFLAGS CPATH CPLUS_INCLUDE_PATH CCC_OVERRIDE_OPTIONS]
+identifiers = [nil, "", "0", "01", "-1", "a", "1\n"]
+invalid_inputs = {
+  "GITHUB_RUN_ID"=>identifiers, "GITHUB_RUN_ATTEMPT"=>identifiers,
+  "GITHUB_SHA"=>[nil, "", "a"*39, "a"*41, "A"*40, "g"*40],
+  "LLVM_BOTTLE_SHA256"=>[nil, "", "b"*63, "b"*65, "B"*64, "z"*64],
+  :compiler=>["", "/opt/custom/c++"], :include_dir=>["Cellar/llvm@21/22.1.8_1/include", "other/include"],
+  :jobs=>[0, 2]
+}
+overrides.each { |var| invalid_inputs[var] = ["x"] }
+invalid_inputs.each do |name, variants|
+  variants.each do |value|
+    [:prepare, :restore].each do |role|
+      in_slot do |slot|
+        if name == :include_dir
+          # A real directory ensures the shape, not existence, forces fallback.
+          slot.include_dir = File.expand_path(value)
+          FileUtils.mkdir_p(slot.include_dir)
+        elsif name.is_a?(Symbol)
+          slot.public_send("#{name}=", value)
+        else
+          ENV[name] = value
+        end
+        if role == :restore
+          ENV["EXPECTED_EXTENSION"] = receipt
+          File.binwrite(DOWNLOAD, object)
+        end
+        slot.run(role)
+        reason = "#{role} #{name}=#{value.inspect}"
+        check(!File.exist?("output") && !File.exist?(STAGED), "no receipt on #{reason}")
+        if role == :prepare
+          check(slot.commands.empty? && !File.exist?(OBJECT), "skip unsupported producer #{reason}")
+        else
+          check(slot.commands == [["make", "llvm_ext"]], "fresh on unsupported consumer #{reason}")
+        end
+      end
+    end
+  end
+end
+in_slot do |slot|
+  overrides.each { |name| ENV[name] = "" }
+  ENV["GITHUB_RUN_ID"] = ENV["GITHUB_RUN_ATTEMPT"] = "1"
+  slot.run(:prepare)
+  check(File.file?("output") && slot.commands.size == 1, "run and attempt start at one with empty overrides")
+end
+in_slot do |slot|
+  ENV["EXPECTED_EXTENSION"] = receipt
+  File.binwrite(DOWNLOAD, object)
+  slot.collision = true
+  refuse("unexpected existing object") { slot.run(:restore) }
+  check(File.binread(OBJECT) == "a concurrent writer", "restore preserves a concurrent object")
+end
+puts "PASS #{invalid_inputs.values.map(&:size).sum} input refusals on both producer and consumer"
+
+# Execute the same CLI as the workflow, including exact stderr and process
+# status. Only the fresh make command is a stand-in in this isolated slot.
+def cli(arguments, error = nil)
+  cmd = ["/usr/bin/ruby", "--disable-gems", File.join(ROOT, "scripts/mac_extension.rb")]
+  out, err, status = Open3.capture3(*cmd, *arguments)
+  expected = error ? "macOS extension: #{error}\n" : ""
+  check([status.exitstatus, out, err] == [error ? 1 : 0, "", expected],
+        "CLI #{arguments.inspect} expected #{expected.inspect}, got #{[status.exitstatus,out,err].inspect}")
+end
+
+in_slot do
+  ENV["RUNNER_ENVIRONMENT"] = "github-hosted"
+  [[], ["unknown"], ["prepare","extra"]].each { |args| cli(args, "expected prepare, publish or restore") }
+  cli(["prepare"])
+  cli(["publish"])
+  check(!File.exist?("output") && !File.exist?(STAGED), "unsupported CLI producer keeps only the compiler")
+  ENV["EXPECTED_EXTENSION"] = A
+  cli(["restore"], "invalid receipt")
+  ENV["EXPECTED_EXTENSION"] = receipt
+  cli(["restore"], "invalid object")
+  File.binwrite(DOWNLOAD, object + "!")
+  cli(["restore"], "SHA-256 mismatch")
+  check(!File.exist?(OBJECT) && !File.exist?(".build/crystal"), "CLI refused before installation")
+
+  Dir.mkdir("bin")
+  File.write("bin/make", "#!/bin/sh\n[ \"$*\" = llvm_ext ] && echo fresh > #{OBJECT}\n")
+  File.chmod(0755, "bin/make")
+  ENV["PATH"] = File.expand_path("bin")
+  File.binwrite(DOWNLOAD, object)
+  cli(["restore"])
+  check(File.read(OBJECT) == "fresh\n", "hosted restore uses the original recipe")
+end
+in_slot do |slot|
+  bytes = "\xCF\xFA\xED\xFE\0\xFF".b
+  File.binwrite(OBJECT, bytes)
+  hash = Digest::SHA256.hexdigest(bytes)
+  ENV["BUILT_EXTENSION"] = "#{C}:#{hash}"
+  cli(["publish"])
+  output = File.read("output")
+  check(output == "extension=#{MacExtension.identity(C,A)}:#{hash}\n" && File.binread(STAGED) == bytes,
+        "CLI publishes the exact binary bytes and receipt")
+  File.binwrite(STAGED, "existing")
+  cli(["publish"], "unexpected existing object")
+  check(File.read("output") == output && File.read(STAGED) == "existing", "publisher preserves existing data")
+  File.unlink(STAGED)
+  File.symlink("absent", STAGED)
+  refuse("unexpected existing object") { slot.run(:publish) }
+  check(slot.installations.empty?, "publisher refuses existing output before install")
+  check(File.symlink?(STAGED) && !File.exist?(".build/absent"), "publisher preserves the link")
+  File.unlink(STAGED)
+  slot.collision = true
+  refuse("unexpected existing object") { slot.run(:publish) }
+  check(File.read("output") == output && File.binread(STAGED) == "a concurrent writer", "publisher collision")
+end
+puts "PASS CLI arguments, successful routes, refusals, bytes and exclusive installation"
