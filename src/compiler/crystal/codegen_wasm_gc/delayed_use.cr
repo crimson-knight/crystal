@@ -132,18 +132,25 @@ class Crystal::WasmGC::Lowering
     when Var
       local_interval(object.name, later).separate?
     when InstanceVar
-      !later.has_call? && !later.written_fields.includes?(object.name) && stable_owner?(nil, @frame.owner, later)
+      stable_field?(object.name, @frame.owner, later) && stable_owner?(nil, @frame.owner, later)
     when Call
       return false if object.block
       return false unless targets = object.target_defs
       return true if targets.size > 0 && targets.all? { |target| !inline_place?(target) }
       return false unless targets.size == 1 && (field = targets.first.body).is_a?(InstanceVar)
-      !later.has_call? && !later.written_fields.includes?(field.name) && stable_owner?(object.obj, targets.first.owner, later)
+      stable_field?(field.name, targets.first.owner, later) && stable_owner?(object.obj, targets.first.owner, later)
     when Expressions
       !!((last = object.expressions.last?) && stable_owner?(last, owner, later))
     else
       false
     end
+  end
+
+  # struct_writer overwrites a concrete struct field recursively. Only
+  # storage that can change layout can detach that field from its parent.
+  private def stable_field?(name : String, owner : Type, later : Accesses) : Bool
+    return true unless later.has_call? || later.written_fields.includes?(name)
+    @plan.copy_value?(owner.lookup_instance_var(name).type)
   end
 
   # A nested expression cannot supply a deferred address. The only
@@ -322,13 +329,46 @@ class Crystal::WasmGC::Lowering
     access.unknown? || access.variables.includes?(parameter.name)
   end
 
+  # An indirect call can reach any closure. Collect only the positions
+  # observed anywhere in the module. Result adapters forward these same
+  # arguments. Even a body emitted after the call can invalidate a proof.
+  @observed_positions = Set(UInt32).new
+  @closure_arity = 0_u32
+  @unused_positions = {} of UInt32 => ASTNode
+
+  private def observe_closure(definition : Def) : Nil
+    access = Accesses.new
+    definition.body.accept(access)
+    definition.args.each_with_index(0_u32) do |arg, position|
+      if access.unknown? || access.variables.includes?(arg.name)
+        @observed_positions << position
+      end
+    end
+    count = definition.args.size.to_u32
+    @closure_arity = count if count > @closure_arity
+  end
+
+  private def check_unused_positions : Nil
+    @unused_positions.each do |position, value|
+      if position >= @closure_arity || @observed_positions.includes?(position)
+        value.raise "wasm32-gc does not support a delayed read of #{value.type} across a possible replacement"
+      end
+    end
+  end
+
   private def argument_home?(call : Call, targets : Array(Def), expression : ASTNode, position : UInt32) : Bool
     return false unless expression.type.passed_by_value?
     later = following(call.args, position + 1_u32)
     consumers = targets.map do |target|
       Consumer.new(target.args[position].type, reads_argument?(call, target, position))
     end
-    delayed_home?(expression, later, Transfer.new(Site::Argument, expression.type, expression.type, consumers))
+    use = Transfer.new(Site::Argument, expression.type, expression.type, consumers)
+    if !call.obj.is_a?(ProcLiteral) && targets.size == 1 && proc_call?(targets.first) &&
+       read_choice(expression, later, use).unproven?
+      @unused_positions[position] ||= expression
+      consumers[0] = Consumer.new(consumers.first.type, false)
+    end
+    delayed_home?(expression, later, use)
   end
 
   private def yield_home?(node : Yield, block : Block, expression : ASTNode, position : UInt32, type : Type) : Bool

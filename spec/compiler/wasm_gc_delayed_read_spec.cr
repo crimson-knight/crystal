@@ -5,16 +5,31 @@ require "./spec_helper"
 # assignments that are guarded or occur inside a later call.
 class Crystal::WasmGC::Lowering
   # Returns the production decision for one pending transfer.
-  def read_for_spec(frame : Frame, value : ASTNode, later : Array(ASTNode), target : Type,
-                    *, observes : Bool = true, updates : Bool = false, restricted : Bool = false) : ReadChoice
+  def read_for_spec(frame : Frame, value : ASTNode, later : Array(ASTNode), target : Type, *,
+                    site : Site = Site::Argument, intermediate : Type = value.type, result : Type = value.type,
+                    observes : Bool = true, updates : Bool = false, restricted : Bool = false) : ReadChoice
     @frame = frame
-    read_choice(value, following(later, 0_u32), [Consumer.new(target, observes, updates)], restricted: restricted)
+    use = Transfer.new(site, intermediate, result, [Consumer.new(target, observes, updates)], restricted)
+    read_choice(value, following(later, 0_u32), use)
   end
 
   # Runs the source diagnostic used at the transfer point.
   def delayed_home_for_spec(frame : Frame, value : ASTNode, later : Array(ASTNode), target : Type) : Bool
     @frame = frame
-    delayed_home?(value, following(later, 0_u32), [Consumer.new(target, true)])
+    use = Transfer.new(Site::Argument, value.type, value.type, [Consumer.new(target, true)])
+    delayed_home?(value, following(later, 0_u32), use)
+  end
+
+  # Ask the source visitor about a proc call before argument evaluation.
+  def observes_for_spec(receiver : ASTNode?, position : UInt32) : Bool
+    target = Def.new("call", body: Primitive.new("proc_call"))
+    reads_argument?(Call.new(receiver, "call"), target, position)
+  end
+
+  # A reference to a local can precede another write in the same loop.
+  def fixed_for_spec(frame : Frame, name : String) : Bool
+    @frame = frame
+    fixed_local?(name)
   end
 end
 
@@ -58,109 +73,102 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
   frame
 end
 
-describe Crystal::WasmGC::Frame do
-  describe "#record_proc_assignment" do
-    it "leaves a different slot alone when the first one is reassigned" do
-      frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
-      first = frame.reserve
-      second = frame.reserve
-      held = Crystal::ProcLiteral.new
-      frame.record_proc_assignment(first, Crystal::ProcLiteral.new)
-      frame.record_proc_assignment(second, held)
-      frame.record_proc_assignment(first, held)
-      frame.known_proc_literal(first).should be_nil
-      frame.known_proc_literal(second).should be(held)
-    end
-
-    context "at the boundary" do
-      it "records a first assignment at the last representable index" do
-        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, UInt32::MAX)
-        slot = frame.reserve
-        slot.should eq(UInt32::MAX)
-        frame.known_proc_literal(slot).should be_nil
-        literal = Crystal::ProcLiteral.new
-        frame.record_proc_assignment(slot, literal)
-        frame.known_proc_literal(slot).should be(literal)
-      end
-    end
-
-    context "just past the boundary" do
-      it "leaves the last assignment intact if allocating the next slot overflows" do
-        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, UInt32::MAX)
-        last = frame.reserve
-        held = Crystal::ProcLiteral.new
-        frame.record_proc_assignment(last, held)
-        expect_raises(OverflowError) { frame.record_proc_assignment(frame.reserve, held) }
-        frame.known_proc_literal(last).should be(held)
-        frame.known_proc_literal(0_u32).should be_nil
-      end
-    end
-  end
-
-  describe "#known_proc_literal" do
-    it "keeps the first direct assignment until the same slot is written again" do
-      frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
-      slot = frame.reserve
-      literal = Crystal::ProcLiteral.new
-      frame.known_proc_literal(slot).should be_nil
-      frame.record_proc_assignment(slot, literal)
-      frame.known_proc_literal(slot).should be(literal)
-      frame.record_proc_assignment(slot, literal)
-      frame.known_proc_literal(slot).should be_nil
-    end
-
-    context "at the boundary" do
-      it "checks every four-write history and capture point against the original right hand sides" do
-        program = Crystal::Program.new
-        first = Crystal::ProcLiteral.new
-        second = Crystal::ProcLiteral.new
-        inputs = [first, second, Crystal::Var.new("alias"), first] of Crystal::ASTNode
-        cases = 0_u16
-        [0_u8, 1_u8, 2_u8, 3_u8].each_repeated_permutation(4) do |sequence|
-          5_u8.times do |capture|
-            frame = Crystal::WasmGC::Frame.new(program, 0_u32)
-            slot = frame.reserve
-            other = frame.reserve
-            writes = [] of UInt8
-            4_u8.times do |position|
-              if position == capture
-                frame.captured_slots[slot] = 0_u32
-                frame.known_proc_literal(slot).should be_nil, "A captured cell can be changed by another caller"
-              end
-              input = sequence[position]
-              destination = input == 3_u8 ? other : slot
-              frame.record_proc_assignment(destination, inputs[input])
-              writes << input unless input == 3_u8
-              expected = if position < capture
-                           case writes
-                           when [0_u8] then first
-                           when [1_u8] then second
-                           end
-                         end
-              frame.known_proc_literal(slot).should be(expected),
-                "Only one direct literal write to an uncaptured slot identifies the callee"
-              cases += 1_u16
-            end
-          end
-        end
-        cases.should eq(5_120)
-      end
-    end
-
-    context "just past the boundary" do
-      it "keeps a nonliteral first assignment unknown when a later assignment is a literal" do
-        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
-        slot = frame.reserve
-        frame.record_proc_assignment(slot, Crystal::Var.new("from_elsewhere"))
-        frame.known_proc_literal(slot).should be_nil
-        frame.record_proc_assignment(slot, Crystal::ProcLiteral.new)
-        frame.known_proc_literal(slot).should be_nil
-      end
-    end
-  end
-end
-
 describe Crystal::WasmGC::Lowering do
+  describe "#reads_argument?" do
+    it "reads the directly invoked proc body at the declared argument" do
+      compiler = Crystal::WasmGC::Lowering.new(Crystal::Program.new)
+      args = [Crystal::Arg.new("value"), Crystal::Arg.new("order")]
+      literal = Crystal::ProcLiteral.new(Crystal::Def.new("->", args, Crystal::Var.new("order")))
+      compiler.observes_for_spec(literal, 0_u32).should be_false
+      compiler.observes_for_spec(literal, 1_u32).should be_true
+      compiler.observes_for_spec(literal, 2_u32).should be_true
+    end
+
+    context "at the boundary" do
+      it "keeps the same indirect call unknown before and after either literal or a capture" do
+        compiler = Crystal::WasmGC::Lowering.new(Crystal::Program.new)
+        args = [Crystal::Arg.new("value")]
+        reads = Crystal::ProcLiteral.new(Crystal::Def.new("->", args, Crystal::Var.new("value")))
+        ignores = Crystal::ProcLiteral.new(Crystal::Def.new("->", args))
+        variable = Crystal::Var.new("callback")
+        [reads, ignores, ignores, reads].each do |literal|
+          compiler.observes_for_spec(variable, 0_u32).should be_true
+          compiler.observes_for_spec(literal, 0_u32).should eq(literal.same?(reads))
+          closure = Crystal::ProcLiteral.new(Crystal::Def.new("->", args, variable))
+          compiler.observes_for_spec(closure, 0_u32).should be_false
+          compiler.observes_for_spec(variable, 0_u32).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "requires every argument from a missing or indirect receiver" do
+        compiler = Crystal::WasmGC::Lowering.new(Crystal::Program.new)
+        compiler.observes_for_spec(nil, 0_u32).should be_true
+        compiler.observes_for_spec(Crystal::Var.new("callback"), UInt32::MAX).should be_true
+        compiler.observes_for_spec(Crystal::ProcLiteral.new, UInt32::MAX).should be_true
+      end
+    end
+  end
+
+  describe "#fixed_local?" do
+    it "checks the whole body before and after a loop write following the call" do
+      program = Crystal::Program.new
+      compiler = Crystal::WasmGC::Lowering.new(program)
+      frame = pending_frame(program, program.int32)
+      call = Crystal::Call.new(nil, "report", [Crystal::Var.new("pending")] of Crystal::ASTNode)
+      body = Crystal::Expressions.new([call] of Crystal::ASTNode)
+      scope = Crystal::Def.new("run", body: Crystal::While.new(Crystal::Var.new("again"), body))
+      frame.push_target(scope, nil, program.nil)
+      compiler.fixed_for_spec(frame, "pending").should be_true
+      body.expressions << later_assignment("other", program.int32)
+      compiler.fixed_for_spec(frame, "pending").should be_true
+      body.expressions << later_assignment("pending", program.int32)
+      compiler.fixed_for_spec(frame, "pending").should be_false
+      body.expressions.pop
+      compiler.fixed_for_spec(frame, "pending").should be_true
+      body.expressions.first.should be(call)
+      frame.captured_slots[frame.slot("pending")] = 0_u32
+      compiler.fixed_for_spec(frame, "pending").should be_false
+    end
+
+    context "at the boundary" do
+      it "distinguishes declaration and rescue without a write from a binding" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        storage = program.union_of(program.int32, program.nil)
+        frame = pending_frame(program, storage)
+        value = Crystal::Var.new("pending", storage)
+        declaration = Crystal::TypeDeclaration.new(value, Crystal::Path.new("Int32"))
+        handler = Crystal::Rescue.new
+        body = Crystal::Expressions.new([declaration, handler] of Crystal::ASTNode)
+        frame.push_target(Crystal::Def.new("run", body: body), nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        declaration.value = Crystal::Var.new("absent", program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_false
+        compiler.read_for_spec(frame, value, [declaration] of Crystal::ASTNode, program.int32).unproven?.should be_true
+        declaration.value = nil
+        compiler.fixed_for_spec(frame, "pending").should be_true
+        handler.name = "pending"
+        compiler.fixed_for_spec(frame, "pending").should be_false, "A rescue binding writes the enclosing local"
+        compiler.read_for_spec(frame, value, [handler] of Crystal::ASTNode, program.int32).unproven?.should be_true
+        handler.name = nil
+        compiler.fixed_for_spec(frame, "pending").should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps a missing scope or an opaque body unproven" do
+        program = Crystal::Program.new
+        frame = pending_frame(program, program.int32)
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        compiler.fixed_for_spec(frame, "pending").should be_false
+        frame.push_target(Crystal::Def.new("run", body: Crystal::Primitive.new("opaque")), nil, program.nil)
+        compiler.fixed_for_spec(frame, "pending").should be_false
+      end
+    end
+  end
+
   describe "#read_choice" do
     it "keeps a snapshot for an undisturbed place or an unused payload" do
       program = Crystal::Program.new

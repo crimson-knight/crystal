@@ -266,6 +266,7 @@ class Crystal::WasmGC::Lowering
 
   private def closure(node : ProcLiteral) : Nil
     definition = node.def
+    observe_closure(definition)
     outer = @frame
     names = outer.bindings.keys
     fields = names.map do |identifier|

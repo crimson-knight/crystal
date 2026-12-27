@@ -66,6 +66,7 @@ module Crystal::WasmGC
         @builder.start = @builder.add_function("initialize_literals", signature, [] of Storage, initializer)
       end
       emit_proc_reads
+      check_unused_positions
       @builder.encode
     rescue error : Unsupported
       node.raise "wasm32-gc does not support #{error.message}"
