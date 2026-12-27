@@ -158,6 +158,52 @@ describe "WasmGC delayed transfers" do
         run_managed_source(source, release: true).should eq(expected)
       end
 
+      it "uses a direct ignoring literal even when another closure reads the cleared position" do
+        source = <<-'CRYSTAL'
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def number : Int32
+              @number
+            end
+          end
+          def run(flag : Bool) : Nil
+            reader = ->(tag : Tag, order : Int32) { puts tag.number; nil }
+            value = flag ? Tag.new(4) : nil
+            if value
+              (->(tag : Tag, order : Int32) { puts order; nil }).call(value, (value = nil; 3))
+            end
+            reader.call(Tag.new(9), 2)
+          end
+          run(true)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("3\n9\n")
+          indirect = source.sub("(->(tag : Tag, order : Int32) { puts order; nil }).call",
+            "callback = ->(tag : Tag, order : Int32) { puts order; nil }\n    callback.call")
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:13:19/) { compile_refusal(indirect, release: release) }
+          (error.message || "").should contain("wasm32-gc does not support a delayed read of Tag across a possible replacement")
+        end
+      end
+
+      it "reads the replacement on the loop iteration after assigning a different proc" do
+        source = <<-'CRYSTAL'
+          def run(flag : Bool) : Nil
+            callback = ->(item : Int32 | String, order : Int32) { puts order; nil }
+            iteration = 0_u8
+            while iteration < 2_u8
+              value = flag ? 1 : "unused"
+              callback.call(value, (value = 8; 3))
+              callback = ->(item : Int32 | String, order : Int32) { puts item if item.is_a?(Int32); nil }
+              iteration += 1_u8
+            end
+          end
+          run(true)
+          CRYSTAL
+        run_managed_source(source).should eq("3\n8\n")
+        run_managed_source(source, release: true).should eq("3\n8\n")
+      end
+
       it "keeps a receiver with a block and a widened yield when the location stays unchanged" do
         source = <<-'CRYSTAL'
           struct Tag

@@ -31,6 +31,29 @@ class Crystal::WasmGC::Lowering
     @frame = frame
     fixed_local?(name)
   end
+
+  # Record an actual indirect call whose pending payload cannot be read
+  # after the next argument clears it. Its position needs a later proof.
+  def indirect_for_spec(frame : Frame, value : Var, clear : Assign) : Bool
+    @frame = frame
+    parameter = Arg.new("pending")
+    parameter.type = @program.int32
+    target = Def.new("call", [parameter, Arg.new("order")], Primitive.new("proc_call"))
+    call = Call.new(Var.new("callback"), "call", [value, clear] of ASTNode)
+    argument_home?(call, [target], value, 0_u32)
+  end
+
+  def observe_for_spec(definition : Def) : Nil
+    observe_closure(definition)
+  end
+
+  def unused_for_spec(position : UInt32) : Bool
+    unused_position?(position)
+  end
+
+  def verify_indirect_for_spec : Nil
+    check_unused_positions
+  end
 end
 
 # An order is a list of up to four distinct assignments. The three high
@@ -74,6 +97,110 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
 end
 
 describe Crystal::WasmGC::Lowering do
+  describe "#check_unused_positions" do
+    it "requires a witness and invalidates a held argument at the first later reader" do
+      program = Crystal::Program.new
+      compiler = Crystal::WasmGC::Lowering.new(program)
+      storage = program.union_of(program.int32, program.nil)
+      frame = pending_frame(program, storage)
+      value = Crystal::Var.new("pending", storage)
+      value.location = Crystal::Location.new("callback.cr", 3, 7)
+      clear = later_assignment("pending", program.nil)
+      compiler.verify_indirect_for_spec.should be_nil
+      compiler.indirect_for_spec(frame, value, clear).should be_false
+      error = "wasm32-gc does not support a delayed read of (Int32 | Nil) across a possible replacement"
+      expect_raises(Crystal::TypeException, error) { compiler.verify_indirect_for_spec }
+      parameters = [Crystal::Arg.new("value"), Crystal::Arg.new("order")]
+      compiler.observe_for_spec(Crystal::Def.new("->", parameters, Crystal::Var.new("order")))
+      compiler.unused_for_spec(0_u32).should be_true
+      compiler.unused_for_spec(1_u32).should be_false
+      compiler.unused_for_spec(2_u32).should be_false
+      compiler.verify_indirect_for_spec.should be_nil
+      another = Crystal::Var.new("pending", storage)
+      another.location = Crystal::Location.new("callback.cr", 5, 11)
+      compiler.indirect_for_spec(frame, another, clear).should be_false
+      compiler.verify_indirect_for_spec.should be_nil
+      compiler.observe_for_spec(Crystal::Def.new("->", parameters, Crystal::Var.new("value")))
+      compiler.unused_for_spec(0_u32).should be_false
+      failure = expect_raises(Crystal::TypeException, error) { compiler.verify_indirect_for_spec }
+      failure.line_number.should eq(3)
+      failure.column_number.should eq(7)
+      compiler.observe_for_spec(Crystal::Def.new("->", parameters))
+      expect_raises(Crystal::TypeException, error) { compiler.verify_indirect_for_spec }
+    end
+
+    context "at the boundary" do
+      it "checks every edited closure order against each observed parameter and the fresh program" do
+        program = Crystal::Program.new
+        # The four original declarations have zero arguments, read the
+        # first, read the second or ignore both. Edits rename a binding,
+        # exchange the reads or put the read in an escaping nested proc.
+        definitions = [] of Crystal::Def
+        32_u8.times do |code|
+          arity = code & 3_u8
+          first = (code & 4_u8) == 0 ? "x" : "other"
+          args = arity == 0 ? [] of Crystal::Arg : [Crystal::Arg.new(first), Crystal::Arg.new("y")]
+          names = (code & 8_u8) == 0 ? {"x", "y"} : {"y", "x"}
+          body = case arity
+                 when 1_u8 then Crystal::Var.new(names[0])
+                 when 2_u8 then Crystal::Var.new(names[1])
+                 else           Crystal::Nop.new
+                 end
+          body = Crystal::ProcLiteral.new(Crystal::Def.new("->", body: body)) if (code & 16_u8) != 0
+          definitions << Crystal::Def.new("->", args, body)
+        end
+        paths = 0_u32
+        (0_u8..4_u8).each do |length|
+          [0_u8, 1_u8, 2_u8, 3_u8].each_permutation(length.to_i32) do |start|
+            each_write_edit(start) do |middle|
+              each_write_edit(middle) do |order|
+                paths += 1_u32
+                reused = Crystal::WasmGC::Lowering.new(program)
+                reused.unused_for_spec(0_u32).should be_false
+                prefix = [] of UInt8
+                order.each do |code|
+                  prefix << code
+                  reused.observe_for_spec(definitions[code])
+                  fresh = Crystal::WasmGC::Lowering.new(program)
+                  prefix.reverse_each { |entry| fresh.observe_for_spec(definitions[entry]) }
+                  # Interpret the bindings on the raw input. A read of a
+                  # renamed x belongs to the outer scope. A zero-argument
+                  # closure supplies no evidence for either position.
+                  witness = prefix.any? { |entry| (entry & 3_u8) != 0 }
+                  reads_x = prefix.any? { |entry| {1_u8, 10_u8}.includes?(entry & 15_u8) }
+                  reads_y = prefix.any? { |entry| {2_u8, 9_u8}.includes?(entry & 11_u8) }
+                  reused.unused_for_spec(0_u32).should eq(witness && !reads_x),
+                    "Every emitted closure must ignore the first argument"
+                  reused.unused_for_spec(1_u32).should eq(witness && !reads_y),
+                    "A read in a nested closure observes its captured argument"
+                  reused.unused_for_spec(0_u32).should eq(fresh.unused_for_spec(0_u32))
+                  reused.unused_for_spec(1_u32).should eq(fresh.unused_for_spec(1_u32))
+                end
+              end
+            end
+          end
+        end
+        paths.should eq(94_577)
+      end
+    end
+
+    context "just past the boundary" do
+      it "counts unrecognized syntax as a reader before an indirect call" do
+        program = Crystal::Program.new
+        compiler = Crystal::WasmGC::Lowering.new(program)
+        storage = program.union_of(program.int32, program.nil)
+        compiler.observe_for_spec(Crystal::Def.new("->", [Crystal::Arg.new("x")], Crystal::Primitive.new("opaque")))
+        compiler.unused_for_spec(0_u32).should be_false
+        compiler.unused_for_spec(UInt32::MAX).should be_false
+        value = Crystal::Var.new("pending", storage)
+        compiler.indirect_for_spec(pending_frame(program, storage), value, later_assignment("pending", program.nil)).should be_false
+        expect_raises(Crystal::TypeException, "wasm32-gc does not support a delayed read of (Int32 | Nil) across a possible replacement") do
+          compiler.verify_indirect_for_spec
+        end
+      end
+    end
+  end
+
   describe "#reads_argument?" do
     it "reads the directly invoked proc body at the declared argument" do
       compiler = Crystal::WasmGC::Lowering.new(Crystal::Program.new)

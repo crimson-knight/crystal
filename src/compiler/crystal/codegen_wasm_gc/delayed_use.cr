@@ -350,10 +350,14 @@ class Crystal::WasmGC::Lowering
 
   private def check_unused_positions : Nil
     @unused_positions.each do |position, value|
-      if position >= @closure_arity || @observed_positions.includes?(position)
+      unless unused_position?(position)
         value.raise "wasm32-gc does not support a delayed read of #{value.type} across a possible replacement"
       end
     end
+  end
+
+  private def unused_position?(position : UInt32) : Bool
+    position < @closure_arity && !@observed_positions.includes?(position)
   end
 
   private def argument_home?(call : Call, targets : Array(Def), expression : ASTNode, position : UInt32) : Bool
