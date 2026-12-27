@@ -15,7 +15,7 @@ module Crystal
       @file_watcher : FileWatcher
       @running_process : Process?
       @color : Bool
-      @interrupted : Bool = false
+      @stop = Channel(Nil).new
 
       def initialize(
         @compiler : Compiler,
@@ -34,29 +34,30 @@ module Crystal
         setup_signal_handler
 
         loop do
-          break if @interrupted
+          break if @stop.closed?
           clear_terminal if @clear_screen
           compile_and_watch
         end
       ensure
         cleanup
+        STDERR.puts "\n[watch] Interrupted, shutting down..." if @stop.closed?
       end
 
-      private def compile_and_watch
+      private def compile_and_watch : Nil
         source_file = @sources.first?.try(&.filename) || "unknown"
         print_status "Compiling #{Crystal.relative_filename(source_file)}..."
 
-        # Re-read source files from disk (content may have changed)
-        fresh_sources = @sources.map do |source|
-          Compiler::Source.new(source.filename, File.read(source.filename))
-        end
-
         begin
+          fresh_sources = @sources.map do |source|
+            Compiler::Source.new(source.filename, File.read(source.filename))
+          end
           result = @compiler.compile(fresh_sources, @output_filename)
+          return if @stop.closed?
 
           # Extract watched files from program.requires
           watched_files = result.program.requires.dup
           @file_watcher.watch(watched_files)
+          return if @stop.closed?
 
           print_success "Compiled successfully (watching #{watched_files.size} files)"
 
@@ -76,12 +77,12 @@ module Crystal
           print_error "File read error (watching for changes...)"
         end
 
-        return if @interrupted
+        return if @stop.closed?
 
         print_status "Watching for changes..."
-        changed = @file_watcher.wait_for_changes(@debounce)
+        changed = @file_watcher.wait_for_changes(@debounce, @stop)
 
-        return if @interrupted
+        return if @stop.closed?
 
         unless changed.empty?
           kill_running_process if @run_mode
@@ -114,7 +115,7 @@ module Crystal
         else
           print_status "Running: #{executable}"
           @running_process = Process.new(
-            executable,
+            File.expand_path(executable),
             args: @run_args,
             input: Process::Redirect::Inherit,
             output: Process::Redirect::Inherit,
@@ -124,35 +125,28 @@ module Crystal
       end
 
       private def kill_running_process : Nil
-        if process = @running_process
-          @running_process = nil
-          begin
-            # Try graceful termination first
-            process.signal(Signal::TERM)
-
-            # Wait up to 2 seconds for graceful shutdown
-            terminated = false
-            20.times do
-              if process.terminated?
-                terminated = true
-                break
-              end
+        process = @running_process
+        return unless process
+        @running_process = nil
+        begin
+          unless process.terminated?
+            process.terminate
+            20_u8.times do
+              break if process.terminated?
               sleep 100.milliseconds
             end
-
-            # Force kill if still running
-            unless terminated
-              process.signal(Signal::KILL)
-              process.wait
-            end
-          rescue ex
-            # Process already exited, ignore
+            process.terminate(graceful: false) unless process.terminated?
           end
+        rescue ex : RuntimeError
+          # The child can finish between checking its status and signaling it.
+          raise ex unless ex.os_error == Errno::ESRCH
         end
+        process.wait
       end
 
-      private def cleanup
+      private def cleanup : Nil
         kill_running_process
+      ensure
         @file_watcher.close
       end
 
@@ -172,22 +166,13 @@ module Crystal
         print "\e[2J\e[H"
       end
 
-      private def setup_signal_handler
+      private def setup_signal_handler : Nil
         {% unless flag?(:wasm32) %}
-          watcher = self
-          Signal::INT.trap do
-            watcher.handle_interrupt
-          end
+          # The handler runs in a separate fiber. Only the watch loop owns
+          # the queue, the running child and the shutdown notice.
+          stop = @stop
+          Signal::INT.trap { stop.close }
         {% end %}
-      end
-
-      # Called from signal handler -- must be safe for signal context.
-      # Sets a flag and lets the main loop exit gracefully.
-      protected def handle_interrupt
-        @interrupted = true
-        STDERR.puts "\n[watch] Interrupted, shutting down..."
-        cleanup
-        exit 0
       end
 
       private def print_status(message : String)

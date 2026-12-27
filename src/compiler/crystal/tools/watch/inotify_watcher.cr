@@ -79,12 +79,14 @@
           end
         end
 
-        def wait_for_changes(debounce : Time::Span) : Array(String)
+        @[Override]
+        def wait_for_changes(debounce : Time::Span, stop : Channel(Nil)) : Array(String)
           changed = Set(String).new
           buf = Bytes.new(4096)
 
-          # Poll for events with a 1-second sleep between attempts
+          # The read timeout also bounds the wait for an interrupt.
           loop do
+            return [] of String if stop.closed?
             begin
               Crystal::EventLoop.current.wait_readable(@inotify_io)
             rescue IO::TimeoutError
@@ -100,7 +102,7 @@
 
           # Debounce: wait then drain additional events
           unless debounce.zero?
-            sleep debounce
+            return [] of String if stopped_during?(debounce, stop)
 
             loop do
               bytes_read = LibC.read(@inotify_fd, buf.to_unsafe, buf.size)
@@ -109,7 +111,7 @@
             end
           end
 
-          changed.to_a
+          stop.closed? ? [] of String : changed.to_a
         end
 
         def close : Nil
