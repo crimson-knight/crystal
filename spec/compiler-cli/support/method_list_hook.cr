@@ -132,7 +132,75 @@ module MethodListHook
     puts "ok"
     CRYSTAL
 
+  private def self.hook_error(label : String, test : String) : {String, String, String, String}
+    source = <<-CRYSTAL
+      class Witness
+        def secret : String
+          "v2"
+        end
+      end
+      class Subject
+        macro method_added(item)
+          {% if #{test} %}{% raise "hook #{label}" %}{% end %}
+        end
+        def secret : String
+          "v1"
+        end
+      end
+      puts "ok"
+      CRYSTAL
+    {"hook-#{label}", source, source.sub(%q("v1"), %q("v2")), "hook #{label}"}
+  end
+
+  HOOK_SOURCE = <<-'CRYSTAL'
+    class Base
+      macro method_added(m)
+        OBSERVED = {{ "#{m}" }}
+      end
+      def a : UInt8
+        1_u8
+      end
+    end
+    puts Base::OBSERVED.includes?("2_u8")
+    CRYSTAL
+  HOOK_NAME = HOOK_SOURCE.sub(%q("#{m}"), "m.name.stringify")
+    .sub(%q(.includes?("2_u8")), "\nputs Base.new.a")
+
+  CURRENT_SOURCE = <<-'CRYSTAL'
+    macro inspect_current
+      {{ "#{@def}".includes?("2_u8") }}
+    end
+    class ReadSelf
+      def a
+        amount = 1_u8
+        inspect_current
+      end
+    end
+    puts ReadSelf.new.a
+    CRYSTAL
+  CURRENT_NAME = CURRENT_SOURCE.sub(%q("#{@def}".includes?("2_u8")), "@def.name.stringify")
+
+  # The hook must be rechecked even when its expansion reads only a name.
+  # A name-only read of the current method has no such dependency.
+  LIST_OF_HEADER_EDITS = {
+    {"hook-name", HOOK_NAME, "a\n1\n", "a\n2\n", false},
+    {"current-name", CURRENT_NAME, "a\n", "a\n", true},
+  }
+
+  LIST_OF_MACRO_EDITS = {
+    {"hook-output", HOOK_SOURCE},
+    {"hook-container", HOOK_SOURCE.sub(%q("#{m}"), "[m].stringify")},
+    {"hook-alias", HOOK_SOURCE.sub(%q("#{m}"), %q([@caller.first.args.first].join("|")))},
+    {"current-body", CURRENT_SOURCE},
+  }.map do |label, source|
+    {label, source, source.sub("1_u8", "2_u8"), "false\n", "true\n"}
+  end
+
   LIST_OF_BODY_ERRORS = {
+    hook_error("eq", "item == Witness.methods.first"),
+    hook_error("neq", "!(item != Witness.methods.first)"),
+    hook_error("interp", %q("#{item}".includes?("v2"))),
+    hook_error("join", %q([item].join("|").includes?("v2"))),
     {"equal", EQUAL_CHECK, EQUAL_CHECK.sub(%q("first"), %q("second")), "same def body"},
     {"unequal", UNEQUAL_CHECK.sub(%q("second"), %q("first")), UNEQUAL_CHECK, "changed def body"},
     {"interpolated", INTERPOLATED_CHECK, INTERPOLATED_CHECK.sub(%q("v1"), %q("v2")), "macro saw v2"},

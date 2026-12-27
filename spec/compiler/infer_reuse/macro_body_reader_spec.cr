@@ -1,0 +1,175 @@
+# crystal: strict
+require "../../spec_helper"
+
+private def physical_method(name : String) : Crystal::Def
+  parse("def #{name}; 7; end", filename: "body.cr").as(Crystal::Def)
+end
+
+describe Crystal::Def do
+  describe "#body" do
+    it "records an actual body read and leaves its identity intact" do
+      declaration = physical_method("observed")
+      record = Crystal::InferReuse::SourceRecord.new
+      body = declaration.body
+      record.list_of_def_body_reads.should be_empty
+      Crystal::InferReuse.with_macro_body_reads(record) do
+        declaration.name.should eq("observed")
+        record.list_of_def_body_reads.should be_empty
+        declaration.body.should be(body)
+        record.list_of_def_body_reads.map(&.name).should eq(["observed"])
+        declaration.body.should be(body)
+      end
+      record.list_of_def_body_reads.size.should eq(1_u8)
+      record.blocked_reason.should be_nil
+    end
+
+    context "at the boundary of a deferred read" do
+      it "records the physical source for a later reader of a cached listing" do
+        producer = Crystal::InferReuse::SourceRecord.new
+        consumer = Crystal::InferReuse::SourceRecord.new
+        declaration = physical_method("deferred")
+        view = declaration.for_macro_listing(producer)
+        view.location = nil
+        view.end_location = nil
+        producer.list_of_def_body_reads.should be_empty
+        view.body.should be(declaration.body)
+        view.lazy_body?.should be_false
+        producer.list_of_def_body_reads.map(&.name).should eq(["deferred"])
+        consumer.list_of_def_body_reads.should be_empty
+        Crystal::InferReuse.with_macro_body_reads(consumer) { view.body }
+        consumer.blocked_reason.should be_nil
+        consumer.list_of_def_body_reads.map(&.name).should eq(["deferred"])
+        consumer.list_of_def_body_reads.should eq(producer.list_of_def_body_reads)
+      end
+
+      it "records both consumers on the first access in another evaluation" do
+        producer = Crystal::InferReuse::SourceRecord.new
+        consumer = Crystal::InferReuse::SourceRecord.new
+        declaration = physical_method("shared")
+        view = declaration.for_macro_listing(producer)
+        view.lazy_body?.should be_true
+        Crystal::InferReuse.with_macro_body_reads(consumer) { view.body }
+        view.lazy_body?.should be_false
+        producer.list_of_def_body_reads.map(&.name).should eq(["shared"])
+        consumer.list_of_def_body_reads.should eq(producer.list_of_def_body_reads)
+      end
+    end
+
+    context "just past the boundary of a physical source" do
+      it "refuses a missing span only when the body is read" do
+        declaration = Crystal::Def.new("absent")
+        record = Crystal::InferReuse::SourceRecord.new
+        Crystal::InferReuse.with_macro_body_reads(record) do
+          declaration.name.should eq("absent")
+          record.blocked_reason.should be_nil
+          declaration.body
+        end
+        record.list_of_def_body_reads.should be_empty
+        record.blocked_reason.should eq("a macro read the body of method 'absent', which has no source lines (`body` at )")
+      end
+    end
+  end
+
+  describe "#body_independent_of_hooks?" do
+    it "accepts the original declaration with no hook" do
+      physical_method("plain").body_independent_of_hooks?.should be_true
+    end
+
+    context "at the boundary of the first hook" do
+      it "refuses the declaration as soon as an empty expansion runs" do
+        method = physical_method("once")
+        method.hook_expansions.should be_nil
+        method.body_independent_of_hooks?.should be_true
+        method.add_hook_expansion(Crystal::Nop.new)
+        method.body_independent_of_hooks?.should be_false
+      end
+    end
+
+    context "just past the boundary of the last retained expansion" do
+      it "still refuses a method after its expansion list is emptied" do
+        method = physical_method("cleared")
+        method.add_hook_expansion(Crystal::Nop.new)
+        list = method.hook_expansions || fail "missing expansion"
+        list.size.should eq(1_u8)
+        list.clear
+        method.hook_expansions.should be(list)
+        method.body_independent_of_hooks?.should be_false
+      end
+    end
+  end
+end
+
+describe Crystal::InferReuse do
+  describe ".with_macro_body_reads" do
+    it "restores the surrounding consumer after a nested call and a disabled evaluation" do
+      parent = Crystal::InferReuse::SourceRecord.new
+      child = Crystal::InferReuse::SourceRecord.new
+      first = physical_method("before")
+      last = physical_method("after")
+      nested = physical_method("nested")
+      ignored = physical_method("ignored")
+      answer = Crystal::InferReuse.with_macro_body_reads(parent) do
+        first.body
+        Crystal::InferReuse.with_macro_body_reads(child) do
+          Crystal::InferReuse.with_macro_body_reads(nil) { ignored.body }
+          child.list_of_def_body_reads.should be_empty
+          nested.body
+        end
+        parent.list_of_def_body_reads.map(&.name).should eq(["before"])
+        last.body
+      end
+      answer.should be(last.body)
+      ignored.body
+      parent.list_of_def_body_reads.map(&.name).should eq(["before", "after"])
+      child.list_of_def_body_reads.map(&.name).should eq(["nested"])
+      Fiber.current.crystal_macro_body_reads.should be_nil
+    end
+
+    context "at the boundary of a fiber switch" do
+      it "keeps two active evaluations separate until they both return" do
+        parent = Crystal::InferReuse::SourceRecord.new
+        child = Crystal::InferReuse::SourceRecord.new
+        left = physical_method("left")
+        right = physical_method("right")
+        other = physical_method("other")
+        ready = Channel(Nil).new
+        resume = Channel(Nil).new
+        done = Channel(Nil).new
+        Crystal::InferReuse.with_macro_body_reads(parent) do
+          spawn do
+            other.body
+            Crystal::InferReuse.with_macro_body_reads(child) do
+              ready.send(nil)
+              resume.receive
+              right.body
+            end
+            done.send(nil)
+          end
+          ready.receive
+          left.body
+          resume.send(nil)
+          done.receive
+          Fiber.current.crystal_macro_body_reads.should be(parent)
+        end
+        parent.list_of_def_body_reads.map(&.name).should eq(["left"])
+        child.list_of_def_body_reads.map(&.name).should eq(["right"])
+      end
+    end
+
+    context "just past the boundary of a successful expansion" do
+      it "restores the consumer when a macro raises and keeps the original exception" do
+        parent = Crystal::InferReuse::SourceRecord.new
+        child = Crystal::InferReuse::SourceRecord.new
+        original = Exception.new("macro error")
+        Crystal::InferReuse.with_macro_body_reads(parent) do
+          error = expect_raises(Exception, "macro error") do
+            Crystal::InferReuse.with_macro_body_reads(child) { raise original }
+          end
+          error.should be(original)
+          Fiber.current.crystal_macro_body_reads.should be(parent)
+        end
+        Fiber.current.crystal_macro_body_reads.should be_nil
+      end
+    end
+  end
+end

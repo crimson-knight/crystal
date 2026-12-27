@@ -1,0 +1,56 @@
+# tab-separated facts for the evaluator, edit walk, and solver
+# route, label, expansion, operand
+route	methods	inline	Observed.methods.first
+route	all_methods	inline	Derived.all_methods.find { |candidate| candidate.name == "target" }
+route	method_added	named	item
+route	@def	named	@def
+route	@def-inline	inline	@def
+route	@caller	named	@caller.first.args.first
+# operation, label, observed input, macro expression
+operation	body	body	$.body
+operation	output	body	$
+operation	interpolation	body	"#{$}"
+operation	stringify	body	$.stringify
+operation	id	body	$.id
+operation	symbolize	body	$.symbolize
+operation	join	body	[$].join("|")
+operation	array	body	[$].stringify
+operation	tuple	body	{$}.stringify
+operation	hash	body	{:key => $}.stringify
+operation	named tuple	body	{key: $}.stringify
+operation	nested	body	[{key: [$]}].stringify
+operation	equal	body	$ == Peer.methods.first
+operation	reversed	body	Peer.methods.first == $
+operation	unequal	body	$ != Peer.methods.first
+operation	membership	body	[$].includes?(Peer.methods.first)
+operation	unique	body	[$, Peer.methods.first].uniq.size
+operation	array comparison	body	[$] == [Peer.methods.first]
+operation	name	header	$.name
+operation	args	header	$.args.size
+operation	splat_index	header	$.splat_index
+operation	double_splat	header	$.double_splat
+operation	block_arg	header	$.block_arg
+operation	accepts_block?	header	$.accepts_block?
+operation	return_type	header	$.return_type
+operation	free_vars	header	$.free_vars
+operation	receiver	header	$.receiver
+operation	visibility	header	$.visibility
+operation	abstract?	header	$.abstract?
+operation	annotation	header	$.annotation(BodyTag)
+operation	annotations	header	$.annotations.size
+operation	filename	header	$.filename
+operation	line_number	header	$.line_number
+operation	column_number	header	$.column_number
+operation	end_line_number	header	$.end_line_number
+operation	end_column_number	header	$.end_column_number
+operation	doc	header	$.doc
+operation	doc_comment	header	$.doc_comment
+operation	is_a?	header	$.is_a?(Def)
+operation	class_name	header	$.class_name
+operation	nil?	header	$.nil?
+# state, operation, return type, literal
+state	seed	UInt8	1_u8
+state	body	UInt8	2_u8
+state	head	UInt8 | UInt16	2_u8
+state	undo head	UInt8	2_u8
+state	undo body	UInt8	1_u8

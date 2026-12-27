@@ -358,7 +358,25 @@ describe "`crystal build --incremental` with persisted type inference (CRYSTAL_I
     end
   end
 
-  MethodListHook::LIST_OF_DECLARATION_EDITS.each do |label, original, edited, before, after|
+  MethodListHook::LIST_OF_HEADER_EDITS.each do |label, original, before, after, reused|
+    it "tracks the saved #{label} header on edit, repeat and undo" do
+      with_project("saved-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false)
+        project.write("main.cr", original.sub("1_u8", "2_u8"))
+        expect_build(project, after, reused: reused)
+        reason = expect_loaded_listing(project, reused: reused)
+        reason.should eq("method 'a' runs a method_added hook") unless reused
+        File.delete(File.join(project.directory, "app"))
+        expect_build(project, after, reused: true)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: reused)
+        expect_loaded_listing(project, reused: reused)
+      end
+    end
+  end
+
+  (MethodListHook::LIST_OF_DECLARATION_EDITS + MethodListHook::LIST_OF_MACRO_EDITS).each do |label, original, edited, before, after|
     it "checks the saved #{label} dependency on edit, repeat and undo" do
       with_project("disk-#{label}") do |project|
         settings = {"CRYSTAL_INFER_REUSE_VERIFY" => "0"}

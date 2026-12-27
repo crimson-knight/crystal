@@ -1,4 +1,26 @@
+class Fiber
+  # :nodoc:
+  # Holds the innermost macro evaluation's record on this fiber only.
+  property crystal_macro_body_reads : Crystal::InferReuse::SourceRecord?
+end
+
 class Crystal::Def
+  # Records actual body access, including a method reached through a call
+  # argument, a constant, a container or an implicit macro variable.
+  @[Override]
+  def body : ASTNode
+    if record = Fiber.current.crystal_macro_body_reads
+      record.note_body_read(self, "body", location)
+    end
+    previous_def
+  end
+
+  # A method with a recorded hook must repeat the declaration pass even
+  # when the hook only used its name or returned an empty expansion.
+  def body_independent_of_hooks? : Bool
+    hook_expansions.nil?
+  end
+
   # Keep the real declaration in the type's method table. A macro sees a
   # shallow copy of the same class with its own slot for the lazy source.
   def for_macro_listing(record : InferReuse::SourceRecord) : Def
@@ -13,17 +35,32 @@ class Crystal::Def
 end
 
 module Crystal::InferReuse
+  # Selects the consumer of method bodies for this evaluation. A nested
+  # compiler can use a distinct record or run with recording disabled.
+  def self.with_macro_body_reads(record : SourceRecord?, & : -> T) : T forall T
+    fiber = Fiber.current
+    previous = fiber.crystal_macro_body_reads
+    begin
+      fiber.crystal_macro_body_reads = record
+      yield
+    ensure
+      fiber.crystal_macro_body_reads = previous
+    end
+  end
+
   # Def#body materializes this on the first read, including reads by
   # printing, cloning, visiting, comparing and hashing nested containers.
   # Reading a name or signature leaves the source and the record alone.
   class ListedBody < LazyDefBody
+    getter original : Def
+
     def initialize(@original : Def, @record : SourceRecord)
     end
 
     @[Override]
     def body_for(a_def : Def) : ASTNode
-      @record.note_body_read(@original, "body", @original.location)
-      @original.body
+      # The copy may outlive the expansion that supplied it.
+      InferReuse.with_macro_body_reads(@record) { @original.body }
     end
   end
 

@@ -74,9 +74,11 @@ module Crystal::InferReuse
 
     # Interpretation and direct output depend on the same source body.
     def note_body_read(a_def : Def, operation : String, site : Location?) : Nil
-      # A listed copy records its original only when Def#body is read.
-      # The legacy dispatch checks still cover ordinary, unlisted defs.
-      return if a_def.lazy_body.is_a?(ListedBody)
+      # A copy can outlive its original evaluation. Even when the body
+      # is already materialized, its source belongs to the declaration.
+      if source = a_def.lazy_body.as?(ListedBody)
+        a_def = source.original
+      end
       location = a_def.location
       ending = a_def.end_location
       filename = location.try(&.filename)

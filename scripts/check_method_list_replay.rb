@@ -105,15 +105,20 @@ obligation("No two declared events can reverse", "(and #{direct} #{other} (< eve
 # are exercised by method_history_spec. Here a present table has an
 # identity; an absent table is a separate case in the production branch.
 record = source("infer_reuse/source_record")
-required(source("macros/interpreter"), 'note_body_read(emitted, "emit", node.location)', "direct output")
-required(source("macros/methods"), "note_body_read(self, method, name_loc)", "body inspection")
+interpreter = source("macros/interpreter")
+dispatch_methods = source("macros/methods")
+required(source("semantic/top_level_visitor"), ':method_added, node, Call.new("method_added", node).at(node)', "hook argument")
+required(interpreter, "when \"@def\"\n@last = @def || NilLiteral.new", "current method")
+required(interpreter, "when \"@caller\"\n@last = if call = @call\nArrayLiteral.map [call], &.itself", "caller alias")
+required(dispatch_methods, "InferReuse.with_macro_body_reads(interpreter.@program.infer_reuse_record) { body }", "direct inspection")
+required(dispatch_methods, "if MACRO_METHODS_WITHOUT_BODY.includes?(method)\nsuper\nelse\nInferReuse.with_macro_body_reads(interpreter.@program.infer_reuse_record) { super }", "direct comparison")
 # A macro's copy starts with the lazy sentinel. Derive which accessor
 # branch materializes it. The original may itself have a parser source.
 syntax = source("syntax/ast")
 required(methods, "dup.with_listed_body(InferReuse::ListedBody.new(self, record))", "listed copy")
 required(methods, "@rare_fields = @rare_fields.try(&.dup)\ndrop_body(source)", "independent source")
 required(methods, "ArrayLiteral.map(list_of_defs) { |entry| entry.for_macro_listing(record) }", "both list routes")
-required(methods, '@record.note_body_read(@original, "body", @original.location)' + "\n@original.body", "read before materialization")
+required(methods, "InferReuse.with_macro_body_reads(@record) { @original.body }", "producer access")
 required(syntax, "self.lazy_body = source\n@body = LAZY_BODY", "install sentinel")
 required(syntax, "@body = source.body_for(self)", "cache first read")
 left_branch, right_branch = extract(syntax, /^body\.same\?\(LAZY_BODY\) \? (\w+) : (\w+)$/, "body accessor")
@@ -146,7 +151,67 @@ obligation("A newly synthesized method invalidates its own reader", "same-owner"
   before, pad, after = extract(retyper, match, "#{kind} source range")
   skip = "(or (#{before} j old) (#{after} (+ size #{pad || 0}) i))"
   facts = "(and (<= 1 i) (<= i j) (<= 1 old) (<= old size) (<= old j) (<= i size))"
+  puts "(define-fun skip-changed () Bool #{skip})" if kind == "changed"
   obligation("An emitted body cannot skip a #{kind} line", facts, "(not #{skip})")
+end
+
+# The Crystal walk demonstrates which expressions reach the getter and
+# what they print. Here that classification is an input. Derive whether
+# the expansion supplies a consumer, the getter records a physical source,
+# and an overlapping edit reaches the refusal. Test the observation even
+# if a second, independent hook guard would also force a fresh check.
+rows = File.readlines(File.expand_path("../spec/compiler/infer_reuse/macro_body_cases.tsv", __dir__))
+           .reject { |line| line.start_with?("#") }.map { |line| line.chomp.split("\t") }
+abort "invalid observation row" unless rows.all? { |row| row.size == 4 }
+parts = rows.group_by(&:first)
+routes, operations, states = parts.fetch("route"), parts.fetch("operation"), parts.fetch("state")
+headers = extract(dispatch_methods, /MACRO_METHODS_WITHOUT_BODY = \{\n(.*?)\n\}/m, "header methods").first.scan(/"([^"]+)"/).flatten
+abort "unproved header operation" unless headers == operations.select { |row| row[2] == "header" }.map { |row| row[1] }
+required(syntax, "def_equals_and_hash @name, @args, body, receiver", "method equality")
+required(record, "if source = a_def.lazy_body.as?(ListedBody)\na_def = source.original\nend", "cached declaration")
+required(record, "elsif location && ending && filename.is_a?(String) && ending.filename == filename", "same document")
+required(record, 'block("a macro read the body of method', "missing source")
+required(retyper, "next unless read.filename == edit.filename", "edited document")
+required(methods, "previous = fiber.crystal_macro_body_reads\nbegin\nfiber.crystal_macro_body_reads = record\nyield\nensure\nfiber.crystal_macro_body_reads = previous", "restore caller")
+
+forms = {}
+expansions = source("macros/macros").split(/^def expand_macro\(/).drop(1)
+abort "expected named and inline expansion" unless expansions.size == 2
+expansions.each do |body|
+  form = {"a_macro" => "named", "node" => "inline"}.fetch(body.split(":").first.strip)
+  required(body, "record = infer_reuse_record", form)
+  arg = extract(body, /InferReuse.with_macro_body_reads\((record|nil)\) do\ninterpreter = MacroInterpreter.new/, form).first
+  required(body, ".accept interpreter\noutput = interpreter.to_s\n{output, interpreter.macro_expansion_pragmas}\nend", form)
+  forms[form] = arg == "record"
+end
+gate = extract(methods, /^def body : ASTNode\nif record = Fiber\.current\.crystal_macro_body_reads\nrecord\.note_body_read\(self, "body", location\)(?: if (true|false))?\nend\nprevious_def\nend$/, "method reader").first
+puts "(define-fun observes ((consumer Bool) (reached Bool)) Bool (and consumer reached #{gate || 'true'}))"
+absent_hook = extract(methods, /^def body_independent_of_hooks\? : Bool\n(!?)hook_expansions\.nil\?\nend$/, "hook presence").first
+allows = absent_hook.empty? ? "(not hooked)" : "hooked"
+puts "(declare-const hooked Bool)"
+%w[check_eligible removable_instances].each do |caller|
+  body = retyper.split("private def #{caller}(", 2).fetch(1).split("private def ", 2).first
+  guard = extract(body, /^refuse.call\("runs a method_added hook"\) (if|unless) program_def.body_independent_of_hooks\?$/, caller).first
+  refusal = guard == "unless" ? "(not #{allows})" : allows
+  obligation("#{caller} rejects a present hook even if empty", "hooked", refusal)
+  obligation("#{caller} leaves an absent hook eligible", "(not hooked)", "(not #{refusal})")
+end
+obligation("An inactive evaluation records nothing", "true", "(not (observes false true))")
+
+# Use the same symbolic source intervals as the production overlap test.
+# An edit of a declaration head takes a different path through FileEdit.
+# At every state verify the new read, including after each undo.
+overlap = "(and (<= 1 i) (<= i j) (<= 1 old) (<= old size) (<= old j) (<= i size))"
+routes.product(operations).each do |route, op|
+  reached = {"body" => true, "header" => false}.fetch(op[2])
+  read = "(observes #{forms.fetch(route[2])} #{reached})"
+  states.each_with_index do |state, index|
+    previous = states.fetch([index - 1, 0].max)
+    body_edit = previous[2] == state[2] && previous[3] != state[3]
+    observed = reached ? read : "(not #{read})"
+    effect = body_edit && reached ? "(and #{read} (not skip-changed))" : "true"
+    obligation("Body walk | #{route[1]} | #{op[1]} | #{state[1]}", overlap, "(and #{observed} #{effect})")
+  end
 end
 
 # The prefix is the count of retained and inserted definitions so far.

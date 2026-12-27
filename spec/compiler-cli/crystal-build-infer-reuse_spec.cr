@@ -327,7 +327,22 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
-  MethodListHook::LIST_OF_DECLARATION_EDITS.each do |label, original, edited, before, after|
+  MethodListHook::LIST_OF_HEADER_EDITS.each do |label, original, before, after, reused|
+    it "tracks the #{label} header on edit, repeat and undo" do
+      with_project("live-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+        project.write("main.cr", original.sub("1_u8", "2_u8"))
+        report = expect_build(project, after, reused: reused)
+        report["reason"].as_s.should eq("method 'a' runs a method_added hook") unless reused
+        expect_build(project, after, reused: true)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: reused)
+      end
+    end
+  end
+
+  (MethodListHook::LIST_OF_DECLARATION_EDITS + MethodListHook::LIST_OF_MACRO_EDITS).each do |label, original, edited, before, after|
     it "checks the #{label} dependency on edit, repeat and undo" do
       with_project("origin-#{label}") do |project|
         project.write("main.cr", original)

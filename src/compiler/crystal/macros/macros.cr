@@ -32,10 +32,12 @@ class Crystal::Program
     end
     output = nil
     begin
-      interpreter = MacroInterpreter.new self, scope, path_lookup || scope, a_macro, call, a_def, in_macro: true
-      a_macro.body.accept interpreter
-      output = interpreter.to_s
-      {output, interpreter.macro_expansion_pragmas}
+      InferReuse.with_macro_body_reads(record) do
+        interpreter = MacroInterpreter.new self, scope, path_lookup || scope, a_macro, call, a_def, in_macro: true
+        a_macro.body.accept interpreter
+        output = interpreter.to_s
+        {output, interpreter.macro_expansion_pragmas}
+      end
     ensure
       record.try &.method_list_frames.pop(output)
     end
@@ -55,11 +57,13 @@ class Crystal::Program
     end
     output = nil
     begin
-      interpreter = MacroInterpreter.new self, scope, path_lookup || scope, node.location, def: a_def, in_macro: false
-      interpreter.free_vars = free_vars
-      node.accept interpreter
-      output = interpreter.to_s
-      {output, interpreter.macro_expansion_pragmas}
+      InferReuse.with_macro_body_reads(record) do
+        interpreter = MacroInterpreter.new self, scope, path_lookup || scope, node.location, def: a_def, in_macro: false
+        interpreter.free_vars = free_vars
+        node.accept interpreter
+        output = interpreter.to_s
+        {output, interpreter.macro_expansion_pragmas}
+      end
     ensure
       record.try &.method_list_frames.pop(output)
     end

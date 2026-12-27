@@ -493,6 +493,7 @@ module Crystal::InferReuse
       owner = program_def.owner
       refuse.call("belongs to a generic instance") if owner.is_a?(GenericInstanceType)
       refuse.call("is an initializer") if program_def.name.in?("initialize", "new", "finalize")
+      refuse.call("runs a method_added hook") unless program_def.body_independent_of_hooks?
       refuse.call("takes a block") if program_def.block_arg || program_def.block_arity || program_def.uses_block_arg?
       refuse.call("has default values, a splat or free variables") if program_def.splat_index || program_def.double_splat ||
                                                                       program_def.free_vars || program_def.args.any?(&.default_value)
@@ -523,7 +524,7 @@ module Crystal::InferReuse
       name = "'#{program_def.name}'"
       refuse = ->(why : String) { raise Refusal.new("removed method #{name} #{why}") }
       refuse.call("is an initializer or a hook") if program_def.name.in?(LIFECYCLE_NAMES)
-      refuse.call("runs a method_added hook") if program_def.hook_expansions
+      refuse.call("runs a method_added hook") unless program_def.body_independent_of_hooks?
       refuse.call("is written by a macro") if program_def.macro_def?
       refuse.call("is abstract") if program_def.abstract?
       refuse.call("redefines or is redefined by another method") if program_def.previous || program_def.next
