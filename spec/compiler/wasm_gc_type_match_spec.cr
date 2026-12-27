@@ -410,6 +410,84 @@ describe Crystal::WasmGC::SemanticChecks do
 end
 
 describe Crystal::WasmGC::QuerySources do
+  describe "#application?" do
+    it "recognizes a declared type after the prelude closes" do
+      program = Crystal::Program.new
+      entry = Crystal::Require.new("wasm_gc/prelude")
+      sources = Crystal::WasmGC::QuerySources.new(entry)
+      sources.finish(entry, program)
+      program.semantic(program.normalize(Crystal::Parser.parse("class Application\nend")))
+      sources.application?(program.types["Application"]).should be_true
+    end
+
+    context "at the boundary" do
+      it "checks the generic declaration when a new instance appears after the prelude" do
+        program = Crystal::Program.new
+        entry = Crystal::Require.new("wasm_gc/prelude")
+        sources = Crystal::WasmGC::QuerySources.new(entry)
+        program.semantic(program.normalize(Crystal::Parser.parse("class Library(T)\nend")))
+        sources.finish(entry, program)
+        input = Crystal::Parser.parse("class Application(T)\nend\nLibrary(Int32).new\nApplication(Int32).new")
+        typed = program.semantic(program.normalize(input))
+        body = typed.as?(Crystal::Expressions) || raise "Missing generic declarations and calls"
+        sources.application?(body.expressions[-2].type).should be_false
+        sources.application?(body.expressions.last.type).should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects predeclared modules reopened in application source" do
+        program = Crystal::Program.new
+        entry = Crystal::Require.new("wasm_gc/prelude")
+        sources = Crystal::WasmGC::QuerySources.new(entry)
+        sources.finish(entry, program)
+        program.semantic(program.normalize(Crystal::Parser.parse("module GC\nend\nmodule Crystal\nend")))
+        sources.application?(program.types["GC"]).should be_false
+        sources.application?(program.types["Crystal"]).should be_false
+      end
+    end
+  end
+end
+
+describe Crystal::Def do
+  describe "#fill_body_from_initialize" do
+    it "marks only the compiler's finalizer test in a generated constructor" do
+      program = Crystal::Program.new
+      constructor = Crystal::Def.new("new", [Crystal::Arg.new("value")])
+      constructor.fill_body_from_initialize(program.string)
+      body = constructor.body.as?(Crystal::Expressions) || raise "Missing constructor sequence"
+      test = body.expressions[2].as?(Crystal::If) || raise "Missing registration branch"
+      probe = test.cond.as?(Crystal::RespondsTo) || raise "Missing finalizer query"
+      probe.name.should eq("finalize")
+      probe.finalizer_registration?.should be_true
+      probe.clone.finalizer_registration?.should be_true
+    end
+
+    context "at the boundary" do
+      it "marks the registration branch of a constructor without an initializer" do
+        constructor = Crystal::Def.argless_new(Crystal::Program.new.string)
+        body = constructor.body.as?(Crystal::Expressions) || raise "Missing constructor sequence"
+        test = body.expressions[1].as?(Crystal::If) || raise "Missing registration branch"
+        probe = test.cond.as?(Crystal::RespondsTo) || raise "Missing finalizer query"
+        probe.finalizer_registration?.should be_true
+        probe.name.should eq("finalize")
+      end
+    end
+
+    context "just past the boundary" do
+      it "keeps the ordinary query guard on a source finalizer test" do
+        program = Crystal::Program.new
+        node = Crystal::RespondsTo.new(Crystal::Var.new("item", program.string), "finalize")
+        node.finalizer_registration?.should be_false
+        expect_raises(Crystal::TypeException, "wasm32-gc does not support responds_to?(:finalize) on String with the managed prelude") do
+          Crystal::WasmGC::SemanticChecks.check_query(node, program)
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::WasmGC::QuerySources do
   describe "#finish" do
     it "commits exactly one prelude after nested requires and keeps later declarations separate" do
       program = Crystal::Program.new

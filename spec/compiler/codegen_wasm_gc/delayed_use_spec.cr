@@ -13,17 +13,6 @@ private def delayed_error(source : String) : String
   message
 end
 
-# Keep both compiler modes at the source of the pending value.
-private def check_pending_error(source : String, line : UInt8, column : UInt8, type : String) : Nil
-  message = "Error: wasm32-gc does not support a delayed read of #{type} across a possible replacement"
-  {false, true}.each do |release|
-    error = expect_raises(ManagedCompilationError, "refusal.cr:#{line}:#{column}") do
-      compile_refusal(source, release: release)
-    end
-    (error.message || "").lines.last.should eq(message)
-  end
-end
-
 describe "WasmGC pending places" do
   before_each { require_wasm_gc_tools }
 
@@ -90,7 +79,7 @@ describe "WasmGC pending places" do
 
     context "just past the boundary" do
       it "rejects a narrowed return widened into a method result or an inline block join" do
-        check_pending_error(<<-'CRYSTAL', 8, 12, "Tag")
+        source = <<-'CRYSTAL'
           struct Tag
             def initialize(@number : Int32)
             end
@@ -106,7 +95,11 @@ describe "WasmGC pending places" do
           end
           puts pick(true).is_a?(Tag)
           CRYSTAL
-        check_pending_error(<<-'CRYSTAL', 9, 12, "Tag")
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:8:12") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of Tag across a possible replacement")
+        end
+        source = <<-'CRYSTAL'
           struct Tag
             def initialize(@number : Int32)
             end
@@ -127,10 +120,14 @@ describe "WasmGC pending places" do
           end
           run(false)
           CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:9:12") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of Tag across a possible replacement")
+        end
       end
 
       it "refuses dispatch across a rescue that writes the argument slot" do
-        check_pending_error(<<-'CRYSTAL', 9, 8, "(Exception | Int32)")
+        source = <<-'CRYSTAL'
           def show(value : Int32, order : Int32) : Nil
             puts value
           end
@@ -147,10 +144,14 @@ describe "WasmGC pending places" do
           end
           run(true)
           CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:9:8") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Exception | Int32) across a possible replacement")
+        end
       end
 
       it "refuses a hidden place returned by yield or by a compound yielding body" do
-        check_pending_error(<<-'CRYSTAL', 3, 5, "(Int32 | Nil)")
+        source = <<-'CRYSTAL'
           def hand(clear : Proc(Nil), &) : Int32?
             begin
               yield
@@ -165,7 +166,11 @@ describe "WasmGC pending places" do
           end
           run(true)
           CRYSTAL
-        check_pending_error(<<-'CRYSTAL', 15, 12, "(Int32 | Nil)")
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:3:5") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Int32 | Nil) across a possible replacement")
+        end
+        source = <<-'CRYSTAL'
           class Holder
             def initialize(@entry : Int32?)
             end
@@ -187,13 +192,17 @@ describe "WasmGC pending places" do
           end
           puts pick(true).nil?
           CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:15:12") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Int32 | Nil) across a possible replacement")
+        end
       end
     end
   end
 
   describe "#stable_owner?" do
     it "rejects replacement of the struct holding a delayed field during a call or ensure" do
-      check_pending_error(<<-'CRYSTAL', 17, 15, "(Int32 | String)")
+      source = <<-'CRYSTAL'
         struct Holder
           def initialize(@entry : Int32 | String)
           end
@@ -214,7 +223,11 @@ describe "WasmGC pending places" do
         end
         run(true)
         CRYSTAL
-      check_pending_error(<<-'CRYSTAL', 12, 19, "(Int32 | String)")
+      {false, true}.each do |release|
+        error = expect_raises(ManagedCompilationError, "refusal.cr:17:15") { compile_refusal(source, release: release) }
+        (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Int32 | String) across a possible replacement")
+      end
+      source = <<-'CRYSTAL'
         struct Holder
           def initialize(@entry : Int32 | String)
           end
@@ -233,6 +246,10 @@ describe "WasmGC pending places" do
         end
         puts pick(true).is_a?(String)
         CRYSTAL
+      {false, true}.each do |release|
+        error = expect_raises(ManagedCompilationError, "refusal.cr:12:19") { compile_refusal(source, release: release) }
+        (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Int32 | String) across a possible replacement")
+      end
     end
 
     context "at the boundary" do
@@ -264,7 +281,7 @@ describe "WasmGC pending places" do
 
     context "just past the boundary" do
       it "checks a replaced mixed parent of a concrete field before entering the receiver block" do
-        check_pending_error(<<-'CRYSTAL', 19, 17, "Tag")
+        source = <<-'CRYSTAL'
           struct Tag
             def initialize(@number : Int32)
             end
@@ -288,10 +305,14 @@ describe "WasmGC pending places" do
           end
           run(true)
           CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:19:17") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of Tag across a possible replacement")
+        end
       end
 
       it "refuses a narrowed struct getter detached by a sibling assignment" do
-        check_pending_error(<<-'CRYSTAL', 19, 21, "(Int32 | Nil)")
+        source = <<-'CRYSTAL'
           struct One
             def initialize(@entry : Int32?)
             end
@@ -319,6 +340,10 @@ describe "WasmGC pending places" do
           end
           puts pick(true).nil?
           CRYSTAL
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, "refusal.cr:19:21") { compile_refusal(source, release: release) }
+          (error.message || "").lines.last.should eq("Error: wasm32-gc does not support a delayed read of (Int32 | Nil) across a possible replacement")
+        end
       end
     end
   end

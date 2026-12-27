@@ -111,6 +111,111 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
   frame
 end
 
+describe Crystal::WasmGC::DelayedRead::Consumer do
+  describe ".at" do
+    it "preserves the observation and both types for a direct receiver" do
+      type = Crystal::Program.new.int32
+      site = Crystal::WasmGC::DelayedRead::Site::Receiver
+      facts = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true)
+      facts.site.should eq(site)
+      facts.exact.should be_true
+      facts.compatible.should be_true
+      facts.tag_only.should be_false
+    end
+
+    context "at the boundary" do
+      it "retains only the tag of an ignored operand at a dispatch or yield" do
+        type = Crystal::Program.new.int32
+        Crystal::WasmGC::DelayedRead::Site.values.each do |site|
+          facts = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: false, compatible: false)
+          facts.tag_only.should eq(!site.exit? && !site.handler?)
+          facts.compatible.should be_false
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a home when a join changes type or a block can retain the receiver" do
+        program = Crystal::Program.new
+        site = Crystal::WasmGC::DelayedRead::Site::Receiver
+        type = program.int32
+        widened = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, program.object, type, observes: true, compatible: true)
+        widened.exact.should be_false
+        held = Crystal::WasmGC::DelayedRead::Consumer.at(site, type, type, type, observes: true, compatible: true, in_block: true)
+        held.exact.should be_false
+      end
+    end
+  end
+end
+
+describe Crystal::WasmGC::DelayedRead::Syntax do
+  describe "#quiet?" do
+    it "accepts a local read or an already computed field" do
+      Crystal::WasmGC::DelayedRead::Syntax::Local.quiet?.should be_true
+      Crystal::WasmGC::DelayedRead::Syntax::Field.quiet?.should be_true
+    end
+
+    context "at the boundary" do
+      it "lets the visitor inspect the children of a conditional" do
+        Crystal::WasmGC::DelayedRead::Syntax::Conditional.quiet?.should be_true
+        Crystal::WasmGC::DelayedRead::Syntax::Sequence.quiet?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "counts each possible writer and opaque callback as an effect" do
+        {Crystal::Assign, Crystal::TypeDeclaration, Crystal::Rescue, Crystal::Yield, Crystal::Call, Crystal::Primitive}.each do |kind|
+          Crystal::WasmGC::DelayedRead.syntax(kind).quiet?.should be_false
+        end
+      end
+    end
+  end
+
+  describe "#origin" do
+    it "gives a literal an independent payload" do
+      Crystal::WasmGC::DelayedRead::Syntax::Literal.origin.fresh?.should be_true
+    end
+
+    context "at the boundary" do
+      it "requires a getter or an ordinary call to supply its own proof" do
+        Crystal::WasmGC::DelayedRead::Syntax::Call.origin.composite?.should be_true
+        Crystal::WasmGC::DelayedRead::Syntax::Field.origin.composite?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves an unlisted kind without a source" do
+        origin = Crystal::WasmGC::DelayedRead::Syntax::Unknown.origin
+        origin.unknown?.should be_true
+        origin.fresh?.should be_false
+      end
+    end
+  end
+end
+
+describe Crystal::WasmGC::DelayedRead do
+  describe ".syntax" do
+    it "distinguishes a local read from the field of a receiver" do
+      Crystal::WasmGC::DelayedRead.syntax(Crystal::Var).local?.should be_true
+      Crystal::WasmGC::DelayedRead.syntax(Crystal::InstanceVar).field?.should be_true
+    end
+
+    context "at the boundary" do
+      it "accepts a documented variable by its exact class" do
+        Crystal::WasmGC::DelayedRead.syntax(Crystal::DocumentedVar).local?.should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "denies a different subclass of Var even though it inherits the same visitor" do
+        other = Crystal::WasmGC::DelayedRead.syntax(Crystal::MetaTypeVar)
+        other.local?.should be_false
+        other.unknown?.should be_true
+      end
+    end
+  end
+end
+
 describe Crystal::WasmGC::DelayedRead do
   describe ".decide" do
     it "protects every observed location against both intervening writes at every transfer" do
@@ -193,6 +298,16 @@ describe Crystal::WasmGC::DelayedRead do
     end
 
     context "just past the boundary" do
+      it "requires a compatible payload even when the two conversions agree" do
+        type = Crystal::Program.new.int32
+        facts = Crystal::WasmGC::DelayedRead::Consumer.at(Crystal::WasmGC::DelayedRead::Site::Exit,
+          type, type, type, observes: true, compatible: false)
+        result = Crystal::WasmGC::DelayedRead.decide(Crystal::WasmGC::DelayedRead::Origin::Place,
+          Crystal::WasmGC::DelayedRead::Interval::Write, facts)
+        result.home?.should be_false
+        result.snapshot?.should be_false
+      end
+
       it "rejects a changed intermediate representation even when the final type is the original" do
         program = Crystal::Program.new
         compiler = Crystal::WasmGC::Lowering.new(program)
@@ -350,6 +465,7 @@ describe Crystal::WasmGC::Lowering do
         compiler.observes_for_spec(nil, 0_u32).should be_true
         compiler.observes_for_spec(Crystal::Var.new("callback"), UInt32::MAX).should be_true
         compiler.observes_for_spec(Crystal::ProcLiteral.new, UInt32::MAX).should be_true
+        compiler.unused_for_spec(UInt32::MAX).should be_false
       end
     end
   end
