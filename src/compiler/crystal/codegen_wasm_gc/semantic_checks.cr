@@ -72,7 +72,7 @@ module Crystal::WasmGC
 
     private def self.native_name?(name : String) : Bool
       {% begin %}
-        {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')).reject { |row| row[0] == "absent" } %}
+        {% rows = read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')).select { |row| row.size == 2 } %}
         case name
         when {{rows.map(&.last).uniq.splat}}
           true
