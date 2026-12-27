@@ -342,13 +342,19 @@ end
             expect_raises(ArgumentError, "String contains null byte") do
               watcher.watch(Set{partial, "bad\0name"})
             end
-            File.write(original, "changed")
-            changed_paths(watcher).should eq([original])
+            # Rejection keeps the old handle. A subsequent edit can rearm
+            # the vnode and acquire a different slot before retiring it.
             watcher.@polling.should be_nil
             watcher.@watched_fds.keys.should eq([original])
             watcher.@watched_fds[original].should eq(held)
             watcher.@fd_to_path.keys.should eq([held])
             watcher.@fd_to_path[held].should eq(original)
+            File.write(original, "changed")
+            changed_paths(watcher).should eq([original])
+            current = watcher.@watched_fds[original]
+            watcher.@fd_to_path.keys.should eq([current])
+            watcher.@fd_to_path[current].should eq(original)
+            released_watch_slot(held, "replaced file") unless held == current
           ensure
             watcher.close
           end
@@ -368,13 +374,19 @@ end
               watcher.watch(Set{partial, fault})
             end
             error.os_error.should eq(Errno::ELOOP)
-            File.write(original, "changed")
-            changed_paths(watcher).should eq([original])
+            # Rejection keeps the old handle. A subsequent edit can rearm
+            # the vnode and acquire a different slot before retiring it.
             watcher.@polling.should be_nil
             watcher.@watched_fds.keys.should eq([original])
             watcher.@watched_fds[original].should eq(held)
             watcher.@fd_to_path.keys.should eq([held])
             watcher.@fd_to_path[held].should eq(original)
+            File.write(original, "changed")
+            changed_paths(watcher).should eq([original])
+            current = watcher.@watched_fds[original]
+            watcher.@fd_to_path.keys.should eq([current])
+            watcher.@fd_to_path[current].should eq(original)
+            released_watch_slot(held, "replaced file") unless held == current
           ensure
             watcher.close
           end
