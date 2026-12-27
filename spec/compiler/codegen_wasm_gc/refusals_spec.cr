@@ -449,7 +449,7 @@ describe "WasmGC resolved queries" do
   describe ".check_query" do
     it "checks the inherited names against a fresh native prelude and its pinned digest" do
       shipped = File.read("src/compiler/crystal/codegen_wasm_gc/native_methods.tsv")
-      Digest::SHA256.hexdigest(shipped).should eq("e4e23cdb1b85324affd5cc7fafd5dce9639a66bc83f8fde605c2ce08a15bd2f7")
+      Digest::SHA256.hexdigest(shipped).should eq("21d0e9680b88b2f04e579992db1568efcd2a4ea201fcff7a60e272b4e2db51e5")
       output = IO::Memory.new
       diagnostics = IO::Memory.new
       status = Process.run("bin/crystal", ["run", "--no-color", "--no-debug", "scripts/wasm-gc-native-methods.cr"], output: output, error: diagnostics)

@@ -1116,7 +1116,9 @@ module Crystal
 
         # Prepend the prelude to the parsed program
         location = Location.new(program.filename, 1, 1)
-        nodes = Expressions.new([Require.new(prelude).at(location), nodes] of ASTNode)
+        entry = Require.new(prelude).at(location)
+        program.wasm_gc_sources = WasmGC::QuerySources.new(entry) if @codegen_target.wasm_gc?
+        nodes = Expressions.new([entry, nodes] of ASTNode)
 
         # Discover require graph and parse files in parallel if enabled.
         # Only runs in incremental mode — this double-parses the entire program
