@@ -892,6 +892,50 @@ describe "OptionParser" do
     bar.should be_false
     args.should eq(%w(file --bar))
   end
+
+  describe "#consumes_next_arg?" do
+    it "checks whether an option consumes the next argument" do
+      parser = OptionParser.new do |opts|
+        opts.on("-v", "--verbose", "") { }
+        opts.on("-e VALUE", "--example=VALUE", "") { }
+        opts.on("-o [VALUE]", "--opt [VALUE]", "") { }
+      end
+
+      parser.consumes_next_arg?("-e", "dir").should be_true
+      parser.consumes_next_arg?("--example", "dir").should be_true
+      parser.consumes_next_arg?("-ve", "dir").should be_true
+      parser.consumes_next_arg?("-edir", "dir").should be_false
+      parser.consumes_next_arg?("-vedir", "dir").should be_false
+      parser.consumes_next_arg?("--example=dir", "dir").should be_false
+      parser.consumes_next_arg?("-v", "dir").should be_false
+      parser.consumes_next_arg?("-o", "dir").should be_true
+      parser.consumes_next_arg?("--opt", "dir").should be_true
+      parser.consumes_next_arg?("-vo", "dir").should be_true
+      parser.consumes_next_arg?("-o", "-v").should be_false
+      parser.consumes_next_arg?("--opt", "--verbose").should be_false
+      parser.consumes_next_arg?("-o", "--unknown").should be_true
+      parser.consumes_next_arg?("--", "dir").should be_false
+
+      parser.gnu_optional_args = true
+      parser.consumes_next_arg?("-o", "dir").should be_false
+      parser.consumes_next_arg?("--opt", "dir").should be_false
+      parser.consumes_next_arg?("-vo", "dir").should be_false
+    end
+
+    context "at the boundary" do
+      it "consumes even a flag as a required value" do
+        parser = Spec::CLI.new.option_parser
+        parser.consumes_next_arg?("-ve", "-v").should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an absent value in the actual parser" do
+        parser = Spec::CLI.new.option_parser
+        expect_raises(OptionParser::MissingOption, "Missing option: -e") { parser.parse(["-ve"]) }
+      end
+    end
+  end
 end
 
 describe "OptionParser with summary_width and summary_indent" do

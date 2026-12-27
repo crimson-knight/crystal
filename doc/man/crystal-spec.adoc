@@ -11,7 +11,12 @@ crystal-spec - Compile and run Crystal spec files
 
 == Synopsis
 
-*crystal spec* [options] [files]
+*crystal spec* [options] [files] [-- runtime_options]
+
+Runner option values stay with their option even when they name a file or
+directory. A named directory must contain at least one +*_spec.cr+ file.
+With no targets, empty discovery runs the default runner and reports zero
+examples. Arguments after *--* go directly to the runner.
 
 == Options
 
