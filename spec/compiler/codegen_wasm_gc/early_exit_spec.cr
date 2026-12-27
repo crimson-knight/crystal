@@ -917,4 +917,351 @@ describe "WasmGC mixed union results" do
     run_managed_source(source).should eq(expected)
     run_managed_source(source, release: true).should eq(expected)
   end
+
+  describe "#fallthrough_type" do
+    it "enters a method before its narrowed result becomes unreachable" do
+      source = <<-'CRYSTAL'
+        def report(error : Exception) : Nil
+          if error.is_a?(ArgumentError)
+            puts "ArgumentError"
+            return
+          end
+          puts "Exception"
+          puts error.message
+        end
+        report(ArgumentError.new("arg"))
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("ArgumentError\n")
+      end
+    end
+
+    it "uses an expanded type test for both the live fallback and a direct return" do
+      source = <<-'CRYSTAL'
+        def report(error : Exception) : Nil
+          {% for child in Exception.subclasses %}
+            if error.is_a?({{child}})
+              puts {{child.stringify}}
+              return
+            end
+          {% end %}
+          puts "Exception"
+          puts error.message
+        end
+        begin
+          raise Exception.new("kept")
+        rescue error : Exception
+          report(error)
+        end
+        report(ArgumentError.new("kept"))
+
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("Exception\nkept\nArgumentError\n")
+      end
+    end
+
+    it "returns the computed integer before a dead call can supply a value" do
+      source = <<-'CRYSTAL'
+        def increment(number : Int32) : Int32
+          return number + 9 if number.is_a?(Int32)
+          number + 17
+        end
+        puts increment(1)
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("10\n")
+      end
+    end
+
+    it "keeps an ordinary Nil distinct from an excluded argument" do
+      source = <<-'CRYSTAL'
+        def emit(value : Int32) : Nil
+          puts "entered"
+          return if value.is_a?(Int32)
+          puts value
+        end
+
+        def ordinary : Nil
+          puts "ordinary"
+          1
+        end
+
+        def receive(value : Nil) : Nil
+          puts "nil"
+        end
+
+        receive(emit(3))
+        receive(ordinary)
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("entered\nnil\nordinary\nnil\n")
+      end
+    end
+
+    it "delivers the method result or the block break to the caller" do
+      source = <<-'CRYSTAL'
+        def choose(number : Int32, & : -> Nil) : Int32
+          yield
+          return number if number.is_a?(Int32)
+          number + 1
+        end
+        def pick(stop : Bool) : Nil
+          result = choose(7) do
+            break "stopped" if stop
+          end
+          if result.is_a?(Int32)
+            puts "number"
+            puts result
+          else
+            puts "text"
+            puts result
+          end
+        end
+        pick(false)
+        pick(true)
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("number\n7\ntext\nstopped\n")
+      end
+    end
+
+    it "distinguishes block next from a return to the enclosing method" do
+      source = <<-'CRYSTAL'
+        def once(& : -> Nil) : Nil
+          yield
+          puts "resumed"
+        end
+
+        def step(number : Int32, stop : Bool) : Nil
+          once do
+            puts number
+            if stop
+              return if number.is_a?(Int32)
+              puts number
+            end
+            next if number.is_a?(Int32)
+            puts number
+          end
+          puts "done"
+        end
+
+        step(1, false)
+        step(2, true)
+        puts "end"
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("1\nresumed\ndone\n2\nend\n")
+      end
+    end
+
+    it "returns to a proc caller after the last reachable write" do
+      source = <<-'CRYSTAL'
+        emit = ->(input : Int32) do
+          puts input
+          return if input.is_a?(Int32)
+          puts input
+        end
+        emit.call(7)
+        puts "done"
+        CRYSTAL
+      {false, true}.each do |release|
+        run_managed_source(source, release: release).should eq("7\ndone\n")
+      end
+    end
+
+    context "at the boundary" do
+      it "uses the selected if and case arms while retaining a live fallback" do
+        source = <<-'CRYSTAL'
+          def by_branch(value : Int32, active : Bool) : Nil
+            if active
+              return if value.is_a?(Int32)
+              puts value
+            end
+            puts "after if"
+          end
+
+          def by_case(value : Int32, active : Bool) : Int32
+            case
+            when active
+              return value + 1 if value.is_a?(Int32)
+              value + 2
+            else
+              value
+            end
+          end
+
+          by_branch(1, true)
+          by_branch(1, false)
+          puts by_case(4, true)
+          puts by_case(4, false)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("after if\n5\n4\n")
+        end
+      end
+
+      it "retains the next and break targets across loop iterations" do
+        source = <<-'CRYSTAL'
+          def walk(number : Int32) : Nil
+            first = true
+            while true
+              if first
+                first = false
+                puts "next"
+                next if number.is_a?(Int32)
+                puts number
+              end
+              puts "break"
+              break if number.is_a?(Int32)
+              puts number
+            end
+            puts "done"
+          end
+          walk(4)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("next\nbreak\ndone\n")
+        end
+      end
+
+      it "runs an ensure once before delivering an early integer result" do
+        source = <<-'CRYSTAL'
+          def read_value(number : Int32) : Int32
+            puts "before"
+            return 7 if number.is_a?(Int32)
+            number + 2
+          ensure
+            puts "after"
+          end
+          puts read_value(1)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("before\nafter\n7\n")
+        end
+      end
+
+      it "keeps a rescued value reachable beside a branch that returns" do
+        source = <<-'CRYSTAL'
+          def show(value : Int32, fail_first : Bool) : Nil
+            raise ArgumentError.new("rescued") if fail_first
+            puts "before"
+            return if value.is_a?(Int32)
+            puts value
+          rescue error : ArgumentError
+            puts error.message
+          ensure
+            puts "after"
+          end
+          show(4, false)
+          show(5, true)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("before\nafter\nrescued\nafter\n")
+        end
+      end
+
+      it "lets a raising ensure replace the saved return" do
+        source = <<-'CRYSTAL'
+          def read_value(number : Int32) : Int32
+            return 7 if number.is_a?(Int32)
+            number
+          ensure
+            raise ArgumentError.new("replaced")
+          end
+          begin
+            puts read_value(1)
+          rescue error : ArgumentError
+            puts error.message
+          end
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("replaced\n")
+        end
+      end
+
+      it "keeps the live fallthrough when a condition is false" do
+        source = <<-'CRYSTAL'
+          def choose(value : Int32) : Nil
+            if value > 0
+              puts value
+              return
+            end
+            puts "tail"
+          end
+          choose(3)
+          choose(0)
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("3\ntail\n")
+        end
+      end
+
+      it "copies only the live struct result of a conditional" do
+        source = <<-'CRYSTAL'
+          struct Cell
+            def initialize(@number : Int32)
+            end
+
+            def number : Int32
+              @number
+            end
+
+            def replace : Nil
+              @number = 8
+            end
+          end
+
+          def copy_cell(value : Int32, stop : Bool) : Cell
+            original = Cell.new(3)
+            copied = if stop
+                       return Cell.new(7) if value.is_a?(Int32)
+                       Cell.new(value)
+                     else
+                       original
+                     end
+            copied.replace
+            puts original.number
+            copied
+          end
+
+          puts copy_cell(4, true).number
+          puts copy_cell(4, false).number
+          CRYSTAL
+        {false, true}.each do |release|
+          run_managed_source(source, release: release).should eq("7\n3\n8\n")
+        end
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a missing method, missing required value and invalid proc exit at the source" do
+        {false, true}.each do |release|
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:1:1\b/) do
+            compile_refusal("return", release: release)
+          end
+          (error.message || "").lines.last.should eq("Error: can't return from top level")
+
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:1:12\b/) do
+            compile_refusal("def read : Int32\n  return\nend\nputs read", release: release)
+          end
+          (error.message || "").lines.last.should eq("Error: method ::read must return Int32 but it is returning Nil")
+
+          error = expect_raises(ManagedCompilationError, /refusal\.cr:4:5\b/) do
+            compile_refusal(<<-'CRYSTAL', release: release)
+              emit = ->(value : Int32) do
+                if value.is_a?(Int32)
+                  puts "branch"
+                  next
+                end
+                puts "tail"
+              end
+              emit.call(1)
+              CRYSTAL
+          end
+          (error.message || "").lines.last.should eq("Error: invalid next")
+        end
+      end
+    end
+  end
 end

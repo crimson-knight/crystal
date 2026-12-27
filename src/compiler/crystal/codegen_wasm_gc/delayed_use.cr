@@ -225,35 +225,38 @@ class Crystal::WasmGC::Lowering
   # Gather a single set of facts for all five transfer sites. A conditional
   # arm also crosses its join, even if the outer result later narrows again.
   private def read_choice(value : ASTNode, later : Accesses, use : Transfer, *, converted : Bool = false) : ReadChoice
+    source = fallthrough_type(value)
+    return ReadChoice::Unproven if source.no_return?
     origin = DelayedRead.syntax(value.class).origin
     interval = later.interval
     storage = nil
     written = nil
     if !origin.unknown? && !interval.unknown?
-      if !value.type.passed_by_value?
+      if !source.passed_by_value?
         origin = Origin::Fresh
       elsif !interval.quiet?
         case value
         when Expressions
           if last = value.expressions.last?
-            return read_choice(last, later, use, converted: converted || last.type != value.type)
+            return read_choice(last, later, use, converted: converted || fallthrough_type(last) != source)
           end
         when FileNode
-          return read_choice(value.node, later, use, converted: converted || value.node.type != value.type)
+          return read_choice(value.node, later, use, converted: converted || fallthrough_type(value.node) != source)
         when VisibilityModifier
-          return read_choice(value.exp, later, use, converted: converted || value.exp.type != value.type)
+          return read_choice(value.exp, later, use, converted: converted || fallthrough_type(value.exp) != source)
         when If
           result = ReadChoice::Snapshot
           {value.then, value.else}.each do |arm|
-            next unless arm.type?
-            choice = read_choice(arm, later, use, converted: converted || arm.type != value.type)
+            arm_type = fallthrough_type(arm)
+            next if arm_type.no_return?
+            choice = read_choice(arm, later, use, converted: converted || arm_type != source)
             return choice if choice.unproven?
             result = choice if choice.home?
           end
           return result
         when Var
           origin = Origin::Place
-          storage = local_type(value.name) || value.type
+          storage = local_type(value.name) || source
           interval = local_interval(value.name, later)
           if later.yields? && interval.separate?
             origin = Origin::Fixed
@@ -297,7 +300,7 @@ class Crystal::WasmGC::Lowering
         !consumer.observes || members.all? { |member| compatible_read?(member, consumer) }
       end
     end
-    expected = DelayedRead::Consumer.new(use.site, value.type, use.intermediate, use.result,
+    expected = DelayedRead::Consumer.new(use.site, source, use.intermediate, use.result,
       observes: use.consumers.any?(&.observes), compatible: compatible, in_block: use.in_block || converted)
     DelayedRead.decide(origin, interval, expected)
   end

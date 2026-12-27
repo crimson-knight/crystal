@@ -67,10 +67,13 @@ class Crystal::WasmGC::Lowering
     @frame.push_target(node, code, node.type)
     @frame.push_target(target, code, node.type)
     visit_as(target.body, target.type)
-    if target.type != node.type && !node.type.nil_type? && target.body.type == target.type
-      transfer(target.body)
+    body_type = fallthrough_type(target.body)
+    unless body_type.no_return?
+      if target.type != node.type && !node.type.nil_type? && body_type == target.type
+        transfer(target.body)
+      end
+      coerce(target.type, node.type)
     end
-    coerce(target.type, node.type)
     @frame.list_of_targets.pop
     @frame.list_of_targets.pop
     leave

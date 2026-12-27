@@ -173,19 +173,20 @@ module Crystal::WasmGC
       when If
         # Cleanup deliberately leaves an impossible arm untyped. Evaluate
         # the condition for side effects and lower only the live branch.
+        result_type = fallthrough_type(node)
         if node.truthy? || node.falsey?
           visit(node.cond, discarded: true)
           code.op(0x1a)
-          visit_as(node.truthy? ? node.then : node.else, node.type, discarded: discarded, read: read)
+          visit_as(node.truthy? ? node.then : node.else, result_type, discarded: discarded, read: read)
         else
           condition(node.cond)
-          enter(4, @plan.storage(node.type))
-          visit_as(node.then, node.type, discarded: discarded, read: read)
+          enter(4, @plan.storage(result_type))
+          visit_as(node.then, result_type, discarded: discarded, read: read)
           code.op(5)
-          visit_as(node.else, node.type, discarded: discarded, read: read)
+          visit_as(node.else, result_type, discarded: discarded, read: read)
           leave
         end
-        code.op(0) if node.type.no_return?
+        code.op(0) if result_type.no_return?
       when While
         emit_while(node)
       when IsA, RespondsTo
@@ -284,7 +285,8 @@ module Crystal::WasmGC
     end
 
     private def emit_while(node : While) : Nil
-      result = node.type unless node.type.nil_type? || node.type.no_return?
+      result_type = fallthrough_type(node)
+      result = result_type unless result_type.nil_type? || result_type.no_return?
       enter(2, result ? @plan.storage(result) : VOID, :done)
       done = code
       enter(3, VOID, :repeat)
@@ -312,8 +314,8 @@ module Crystal::WasmGC
       leave
       code.op(0) if result
       leave
-      code.op(0) if node.type.no_return?
-      code.null if node.type.nil_type?
+      code.op(0) if result_type.no_return?
+      code.null if result_type.nil_type?
     end
 
     private def emit_exit(node : ControlExpression, target : ExitTarget) : Nil
@@ -375,18 +377,35 @@ module Crystal::WasmGC
       type.is_a?(PrimitiveType) && !type.nil_type?
     end
 
+    # A type test can exclude the argument used at the end of a sequence.
+    # As in codegen_return and Phi#add, an absent result has no fallthrough.
+    # A typed Nil still contributes a value.
+    private def fallthrough_type(node : ASTNode) : Type
+      node.type? || @program.no_return
+    end
+
     private def visit_as(node : ASTNode, type : Type, *, discarded : Bool = false, read : DeferredRead? = nil) : Nil
-      visit(node, discarded: discarded || type.nil_type?, read: node.type == type ? read : nil)
-      transfer(node) if node.type != type && !type.nil_type? && !discarded
-      coerce(node.type, type)
+      source = fallthrough_type(node)
+      visit(node, discarded: discarded || type.nil_type?, read: source == type ? read : nil)
+      finish_result(node, source, type, copy: !discarded && source != type)
     end
 
     # Only an ordinary function returns an independent value. A generated
     # constructor already owns its allocation, and native getters return places.
     private def function_result(body : ASTNode, type : Type, *, returns_place : Bool = false) : Nil
       visit(body, discarded: type.nil_type?)
-      transfer(body) unless returns_place || type.nil_type?
-      coerce(body.type, type)
+      finish_result(body, fallthrough_type(body), type, copy: !returns_place)
+    end
+
+    private def finish_result(body : ASTNode, source : Type, destination : Type, *, copy : Bool) : Nil
+      if source.no_return?
+        # Typed exits already terminate the instruction stream. Mark an
+        # untyped end only after emitting all effects and earlier exits.
+        code.op(0) unless body.type?
+      else
+        transfer(body) if copy && !destination.nil_type?
+        coerce(source, destination)
+      end
     end
 
     private def transfer(node : ASTNode) : Nil
@@ -408,8 +427,9 @@ module Crystal::WasmGC
         return false unless targets = node.target_defs
         targets.any? { |target| target.type == node.type && inline_place?(target) }
       when If
-        (!node.falsey? && node.then.type == node.type && place?(node.then)) ||
-          (!node.truthy? && node.else.type == node.type && place?(node.else))
+        type = fallthrough_type(node)
+        (!node.falsey? && fallthrough_type(node.then) == type && place?(node.then)) ||
+          (!node.truthy? && fallthrough_type(node.else) == type && place?(node.else))
       else
         true
       end
@@ -417,7 +437,7 @@ module Crystal::WasmGC
 
     private def inline_place?(target : Def) : Bool
       body = target.body
-      (body.is_a?(InstanceVar) || body.is_a?(Var)) && CodeGenVisitor.inlines_body_at_call?(target, body) && body.type == target.type
+      (body.is_a?(InstanceVar) || body.is_a?(Var)) && CodeGenVisitor.inlines_body_at_call?(target, body) && fallthrough_type(body) == target.type
     end
 
     # Converts the value on the stack between two static types. The branches
@@ -1037,9 +1057,10 @@ module Crystal::WasmGC
     end
 
     private def handle(node : ExceptionHandler) : Nil
-      result = @frame.reserve(@plan.storage(node.type)) unless node.type.no_return?
+      type = fallthrough_type(node)
+      result = @frame.reserve(@plan.storage(type)) unless type.no_return?
       if cleanup_body = node.ensure
-        defer_read(result, node.type) if result
+        defer_read(result, type) if result
         # The block delivers a fresh reason on every execution, including a
         # new iteration after next. Zero completes, -1 rethrows, positive
         # indices select saved branches. Only this outer try covers rescue/else.
@@ -1073,14 +1094,15 @@ module Crystal::WasmGC
       end
       # An end instruction restores Wasm reachability even when every
       # preceding path transferred control. NoReturn has no dummy eqref.
-      result ? load_current(result, node.type) : code.op(0)
+      result ? load_current(result, type) : code.op(0)
     end
 
     private def handle_rescues(node : ExceptionHandler, result : UInt32?) : Nil
       alternative = node.else
+      result_type = fallthrough_type(node)
       unless rescues = node.rescues
-        handler_value(node.body, node.type, alternative ? nil : result)
-        handler_value(alternative, node.type, result) if alternative
+        handler_value(node.body, result_type, alternative ? nil : result)
+        handler_value(alternative, result_type, result) if alternative
         return
       end
 
@@ -1088,7 +1110,7 @@ module Crystal::WasmGC
       enter(2, VOID, :handled)
       enter(2, VOID, :succeeded)
       begin_catch
-      handler_value(node.body, node.type, alternative ? nil : result)
+      handler_value(node.body, result_type, alternative ? nil : result)
       code.op(0x0c).u(code.depth(:succeeded))
       end_catch
       code.store(exception)
@@ -1111,19 +1133,19 @@ module Crystal::WasmGC
           coerce(@program.object, @frame.types[slot])
           cell ? code.gc(5).u(cell).u(0) : code.store(slot)
         end
-        handler_value(handler.body, node.type, result)
+        handler_value(handler.body, result_type, result)
         code.op(0x0c).u(code.depth(:handled))
         leave
       end
       code.load(exception).op(8).u(@exception_tag)
       leave
-      handler_value(alternative, node.type, result) if alternative
+      handler_value(alternative, result_type, result) if alternative
       leave
     end
 
     private def handler_value(expression : ASTNode, type : Type, result : UInt32?) : Nil
       if result
-        read = @frame.deferred_reads[result]?
+        read = @frame.deferred_reads[result]? unless fallthrough_type(expression).no_return?
         if read && !handler_home?(expression, type)
           code.i(0).store(read.selector)
           read = nil
