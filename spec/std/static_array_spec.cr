@@ -1,6 +1,9 @@
 require "spec"
 require "spec/helpers/iterate"
 
+private class StaticArrayElementError < Exception
+end
+
 private module StaticArrayLiteralSpec
   ROW  = StaticArray[4, 5]
   GRID = StaticArray[ROW, StaticArray[6, 7]]
@@ -11,7 +14,7 @@ private module StaticArrayLiteralSpec
 
   def self.record(trace : Array(UInt8), value : UInt8) : UInt8
     trace << value
-    raise "stop here" if value == 0_u8
+    raise StaticArrayElementError.new("stop here") if value == 0_u8
     value
   end
 end
@@ -29,8 +32,11 @@ describe "StaticArray" do
         grid.should be_a(Int32[2][2])
         grid[0][0].should eq(4)
         grid[1][1].should eq(7)
-        expect_raises(IndexError) { grid[2] }
-        expect_raises(IndexError) { grid[1][2] }
+        grid[-2][-2].should eq(4)
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[2] }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[1][2] }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[-3] }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[0][-3] }
         grid[1][1].should eq(7)
       end
     end
@@ -59,7 +65,7 @@ describe "StaticArray" do
       it "stops on the first raising element before publishing the new value" do
         trace = [] of UInt8
         grid = StaticArray[StaticArray[8_u8, 9_u8], StaticArray[6_u8, 7_u8]]
-        expect_raises(Exception, "stop here") do
+        expect_raises(StaticArrayElementError, /\Astop here\z/) do
           grid = StaticArray[
             StaticArray[StaticArrayLiteralSpec.record(trace, 1_u8), StaticArrayLiteralSpec.record(trace, 2_u8)],
             StaticArray[StaticArrayLiteralSpec.record(trace, 0_u8), StaticArrayLiteralSpec.record(trace, 3_u8)],
@@ -80,8 +86,17 @@ describe "StaticArray" do
         changed[1] = 'c'
         grid[1][1].should eq('b')
         grid[1] = changed
-        expect_raises(IndexError) { grid[2] = row }
-        expect_raises(IndexError) { changed[2] = 10 }
+        first = grid[0]
+        grid[-2] = row
+        grid[0][0].should eq(9)
+        grid[0] = first
+        changed[-2] = 8
+        changed[0].should eq(8)
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[2] = row }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { changed[2] = 10 }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { grid[-3] = row }
+        expect_raises(IndexError, /\AIndex out of bounds\z/) { changed[-3] = 10 }
+        changed.should eq(StaticArray[8, 'c'])
         grid[0].should eq(StaticArray[4, 'a'])
         grid[1].should eq(StaticArray[6, 'c'])
       end
