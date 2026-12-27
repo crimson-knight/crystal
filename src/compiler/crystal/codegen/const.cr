@@ -128,13 +128,7 @@ class Crystal::CodeGenVisitor
   def initialize_no_init_flag_const(const)
     global = declare_const(const)
 
-    with_cloned_context do
-      # "self" in a constant is the constant's namespace
-      context.type = const.namespace
-
-      # Start with fresh variables
-      context.vars = LLVMVars.new
-
+    with_initializer_context(const.namespace) do
       set_current_debug_location const.locations.try &.first? if @debug.line_numbers?
 
       alloca_vars const.fake_def.try(&.vars), const.fake_def
@@ -153,7 +147,7 @@ class Crystal::CodeGenVisitor
     global
   end
 
-  # Returns the storage for a declared constant. An address read always
+  # Returns the storage for *const*. An address read always
   # uses the guarded reader, so the declaration must set the same flag.
   def initialize_const(const : Const) : LLVM::Value
     const.no_init_flag = true unless const.read? || const.pointer_read?
@@ -183,13 +177,7 @@ class Crystal::CodeGenVisitor
       define_main_function(fun_name, ([] of LLVM::Type), llvm_context.void, needs_alloca: true) do |func|
         set_internal_fun_debug_location(func, fun_name, const.locations.try &.first?)
 
-        with_cloned_context do
-          # "self" in a constant is the constant's namespace
-          context.type = const.namespace
-
-          # Start with fresh variables
-          context.vars = LLVMVars.new
-
+        with_initializer_context(const.namespace) do
           alloca_vars const.fake_def.try(&.vars), const.fake_def
 
           request_value(const.value)
@@ -242,7 +230,7 @@ class Crystal::CodeGenVisitor
       end
   end
 
-  # Returns the address used by both a value read and pointerof. A first
+  # Returns the address of *const* for value reads and pointerof. A first
   # read can run an initializer before its declaration and raise.
   def read_const_pointer(const : Const) : LLVM::Value
     record_ir_const_pointer(const)
