@@ -1139,7 +1139,7 @@ describe Process do
   {% end %}
 
   describe ".exec" do
-    it "redirects STDIN and STDOUT to files", tags: %w[slow] do
+    it "redirects STDIN and STDOUT to files", tags: %w[slow compile] do
       with_tempfile("crystal-exec-stdin", "crystal-exec-stdout") do |stdin_path, stdout_path|
         File.write(stdin_path, "foobar")
 
@@ -1186,7 +1186,7 @@ describe Process do
 
   describe ".chroot" do
     {% if flag?(:unix) && !flag?(:android) %}
-      it "raises when unprivileged", tags: %w[slow] do
+      it "raises when unprivileged", tags: %w[slow compile] do
         status, output, _ = compile_and_run_source <<-'CRYSTAL'
           # Try to drop privileges. Ignoring any errors because dropping is only
           # necessary for a privileged user and it doesn't matter when it fails

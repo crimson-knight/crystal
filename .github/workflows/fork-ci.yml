@@ -260,14 +260,16 @@ env:
     src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
     src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
     src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
-    src/crystal/mica/regex/cache_pool.cr src/crystal/big_num.cr src/crystal/big_num/**
+    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding.cr src/crystal/mica/encoding/**
+    src/crystal/big_num.cr src/crystal/big_num/**
     src/float32x4.cr src/int32x4.cr
     spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
     spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
     spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
     spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
     spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
-    spec/std/crystal/mica/regex/** spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/regex* spec/std/regex/** spec/support/thread.cr
+    spec/std/crystal/big_num* spec/std/crystal/big_num/**
     spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
 
 jobs:
@@ -1204,8 +1206,13 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, macos-build, macos, macos-compiler]
+    # Release an obsolete PR canceled before Linux finished. Once all Linux
+    # legs pass, even a manual cancellation for --macos-follow-up must check
+    # the Linux slices. Keep the normal verdict on live failures and full runs.
     if: >-
-      always() && (github.event_name != 'pull_request' ||
+      always() && (github.event_name != 'pull_request' || !cancelled() ||
+      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&
+      (github.event_name != 'pull_request' ||
       needs.macos-decision.result != 'success' ||
       needs.macos-decision.outputs.decision != 'skip' ||
       needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||

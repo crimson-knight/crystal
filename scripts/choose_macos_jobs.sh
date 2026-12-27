@@ -300,7 +300,8 @@ native_content() {
     # A Darwin exclusion can leave assembly and new C bindings live on
     # Linux. Sample and library sources are additional Linux inputs only.
     if [[ "$kind" == linux ]] || skips_macos_arm64 "$contents"; then
-      if [[ "$contents" =~ $declaration_regex || "$contents" =~ $platform_branch_regex ]]; then
+      # A lib or fun can follow a require. Match its anchor on every line.
+      if grep -qE "$declaration_regex" <<<"$contents" || [[ "$contents" =~ $platform_branch_regex ]]; then
         linux_match="$changed_file contains platform code outside the Mac scan"
       fi
       continue
