@@ -18,6 +18,12 @@ describe "WasmGC prelude" do
       it "distinguishes an uninitialized slot and a missing key" do
         run_managed_source("puts Array(UInt8).new[0_u8]", exit_code: 1_u8, error_text: "Index out of bounds\n").should eq("")
         run_managed_source(%(puts Hash(String, UInt8).new["x"]), exit_code: 1_u8, error_text: "Missing hash key\n").should eq("")
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Array\(UInt8\)#\[\]' \(given 0, expected 1\)$/m) do
+          compile_refusal("Array(UInt8).new.[]()")
+        end
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Hash\(String, UInt8\)#\[\]' \(given 0, expected 1\)$/m) do
+          compile_refusal("Hash(String, UInt8).new.[]()")
+        end
       end
     end
   end
@@ -175,6 +181,9 @@ describe "WasmGC prelude" do
       it "rejects source and destination overruns before copying" do
         run_managed_source("Buffer(UInt8).new(1_u32).resized(2_u32, 2_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
         run_managed_source("Buffer(UInt8).new(2_u32).resized(1_u32, 2_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Buffer\(UInt8\)#resized' \(given 1, expected 2\)$/m) do
+          compile_refusal("Buffer(UInt8).new(0_u32).resized(0_u32)")
+        end
       end
     end
   end
@@ -302,6 +311,9 @@ describe "WasmGC prelude" do
     context "just past the boundary" do
       it "raises for the first index after the string" do
         run_managed_source(%(puts "é".byte_at(2_u8)), exit_code: 1_u8, error_text: "Index out of bounds\n").should eq("")
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#byte_at' \(given 0, expected 1\)$/m) do
+          compile_refusal(%("x".byte_at()))
+        end
       end
     end
   end
