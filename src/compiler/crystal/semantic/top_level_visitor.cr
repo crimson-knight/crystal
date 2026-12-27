@@ -386,6 +386,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     alias_type = AliasType.new(@program, scope, name, node.value)
+    @program.names_of_aliases << name
     process_annotations(annotations) do |annotation_type, ann|
       alias_type.add_annotation(annotation_type, ann)
     end
@@ -508,6 +509,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     replaced = target_type.add_def node
+    @program.list_of_bounded_methods << node if node.annotation(@program.bounds_annotation)
     @program.record_declared_def(node, target_type, replaced)
     @program.strict_tool_recorder.try &.record_declaration(node, target_type, replaced)
 
@@ -815,6 +817,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     when Expressions
       visit_enum_members(node, member.expressions, existed, enum_type, previous_counter)
     when Arg
+      # An annotation above a member stays queued for the next declaration.
+      record_unclaimed_annotations
       if existed
         node.raise "can't reopen enum and add more constants to it"
       end
@@ -997,6 +1001,54 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     end
 
     false
+  end
+
+  # The annotations no method took, each with the type its name is looked up
+  # from. One left at the end of a type's body is dropped only after the
+  # type, where its name can mean something else, so the first type counts.
+  @dropped_annotations = Hash(Annotation, Type).new.compare_by_identity
+
+  # Leaves the annotations still waiting for a declaration, which no method
+  # takes, for `#check_dropped_annotations`.
+  def record_unclaimed_annotations : Nil
+    @annotations.try &.each { |ann| @dropped_annotations.put_if_absent(ann, current_type) }
+  end
+
+  # This pass sees every declaration, so an annotation it drops was written
+  # above something else.
+  def drop_annotations : Nil
+    record_unclaimed_annotations
+    super
+  end
+
+  # An annotation above a `require` belongs to nothing.
+  def visit(node : Require) : Bool
+    record_unclaimed_annotations
+    super
+  end
+
+  # An annotation left at the end of a file belongs to nothing.
+  private def require_file(node : Require, filename : String) : FileNode
+    file_node = super
+    record_unclaimed_annotations
+    file_node
+  end
+
+  # An annotation left at the end of a type's body belongs to nothing, and
+  # its name is one the body can see.
+  def pushing_type(type : ModuleType, &)
+    super(type) do
+      yield
+      record_unclaimed_annotations
+    end
+  end
+
+  # Refuses a `@[Bounds]` among the annotations no method took. Call it once
+  # every declaration is known and the aliases are resolved: an alias or an
+  # annotation declared further down can still decide what a name means.
+  def check_dropped_annotations : Nil
+    @dropped_annotations.each { |ann, scope| @program.refuse_misplaced_bounds(ann, scope) }
+    @dropped_annotations.clear
   end
 
   def visit(node : VisibilityModifier)
@@ -1327,7 +1379,7 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
   end
 
   def process_def_annotations(node, annotations, &)
-    process_annotations(annotations) do |annotation_type, ann|
+    process_annotations(annotations, on_method: !node.is_a?(External)) do |annotation_type, ann|
       case annotation_type
       when @program.no_inline_annotation
         node.no_inline = true
@@ -1446,6 +1498,8 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       expansion = expand_macro(hook.macro, hook.macro, visibility: :public) do
         @program.expand_macro hook.macro.body, hook.scope
       end
+      # The next hook's code belongs to another place.
+      record_unclaimed_annotations
       program.add_finished_hook(hook.scope, hook.macro, expansion)
     end
   end
