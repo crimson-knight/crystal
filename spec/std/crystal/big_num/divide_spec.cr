@@ -65,7 +65,9 @@ describe Crystal::BigNum::Integer do
   it "refuses one byte of overhead per measured input pair" do
     check_division_allocations(0_u64)
     check_division_allocations(19_999_u64)
-    expect_raises(Spec::AssertionFailed) { check_division_allocations(20_000_u64) }
+    expect_raises(Spec::AssertionFailed, /\AExpected 20000 to be LessThan 20000\z/) do
+      check_division_allocations(20_000_u64)
+    end
   end
 
   it "raises DivisionByZeroError for a zero divisor in every variant" do
