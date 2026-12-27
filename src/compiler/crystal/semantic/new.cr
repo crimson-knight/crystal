@@ -209,7 +209,9 @@ module Crystal
       exps = Array(ASTNode).new(4)
       exps << assign
       exps << init
-      exps << If.new(RespondsTo.new(obj.clone, "finalize").at(self),
+      probe = RespondsTo.new(obj.clone, "finalize").at(self)
+      probe.finalizer_registration = true
+      exps << If.new(probe,
         Call.new(Path.global("GC").at(self), "add_finalizer", obj.clone).at(self))
       exps << obj
 
@@ -239,7 +241,9 @@ module Crystal
       call = Call.new(Path.global("GC").at(loc), "add_finalizer", var.clone).at(loc)
       exps = Array(ASTNode).new(3)
       exps << assign
-      exps << If.new(RespondsTo.new(var.clone, "finalize").at(loc), call).at(loc)
+      probe = RespondsTo.new(var.clone, "finalize").at(loc)
+      probe.finalizer_registration = true
+      exps << If.new(probe, call).at(loc)
       exps << var.clone
 
       a_def = Def.new("new", body: exps).at(loc)

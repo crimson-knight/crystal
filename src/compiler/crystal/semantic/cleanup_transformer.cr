@@ -977,11 +977,8 @@ module Crystal
     def transform(node : RespondsTo)
       super
       reset_last_status
-      if @program.codegen_target.wasm_gc?
-        # Only the compiler's allocation protocol probes for a finalizer
-        # that it will register itself. A source query still needs proof.
-        generated = @current_def.try(&.new?) && node.name == "finalize"
-        WasmGC::SemanticChecks.check_query(node, @program) unless generated
+      if @program.codegen_target.wasm_gc? && !node.finalizer_registration?
+        WasmGC::SemanticChecks.check_query(node, @program)
       end
       transform_is_a_or_responds_to node, &.filter_by_responds_to(node.name)
     end
