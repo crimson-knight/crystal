@@ -42,13 +42,14 @@ private class InferReuseProject
   end
 
   # Builds `main.cr` and returns the build result, what the program printed
-  # (or `nil` when the build failed) and the build server's report.
-  def build(list_of_extra_args = [] of String) : {Process::Result, String?, InferenceReport?}
+  # (or `nil` when the build failed) and the build server's report. *verify*
+  # controls comparison with a fresh type check.
+  def build(list_of_extra_args : Array(String) = [] of String, *, verify : Bool = true) : {Process::Result, String?, InferenceReport?}
     File.delete?(report_filename)
     env = {
       "CRYSTAL_CACHE_DIR"                 => File.join(@directory, "cache"),
       "CRYSTAL_INFER_REUSE"               => "1",
-      "CRYSTAL_INFER_REUSE_VERIFY"        => "1",
+      "CRYSTAL_INFER_REUSE_VERIFY"        => verify ? "1" : nil,
       "CRYSTAL_INFER_REUSE_REPORT"        => report_filename,
       "CRYSTAL_INFER_SERVER_IDLE_SECONDS" => "120",
     }
@@ -131,13 +132,26 @@ private def with_project(name, &)
   end
 end
 
-private def expect_build(project, expected_output, reused : Bool, list_of_extra_args = [] of String)
-  result, printed, report = project.build(list_of_extra_args)
+# Compile the same path with a new cache and a separate output, so even
+# a failing control leaves the server's last successful executable intact.
+private def cold_literal_build(project : InferReuseProject) : {Process::Result, String?}
+  with_tempfile("infer-reuse-literal-control") do |directory|
+    Dir.mkdir_p(directory)
+    executable = File.join(directory, "cold")
+    env = {"CRYSTAL_CACHE_DIR" => File.join(directory, "cache")}
+    result = capture_result_within([crystal, "build", "main.cr", "-o", executable], env: env, chdir: project.directory)
+    printed = result.status.exit_code == 0 ? Process.capture(executable) : nil
+    {result, printed}
+  end
+end
+
+private def expect_build(project : InferReuseProject, expected_output : String, reused : Bool, list_of_extra_args : Array(String) = [] of String, *, verify : Bool = true) : InferenceReport
+  result, printed, report = project.build(list_of_extra_args, verify: verify)
   result.should be_success
   printed.should eq(expected_output)
   report ||= fail "missing inference decision"
   report.reused?.should eq(reused)
-  if reused
+  if reused && verify
     report.verify_differences.should eq(0_u32)
   end
   report
@@ -214,6 +228,109 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "verifies removal of an original method down to an empty class and back" do
+    with_project("infer-reuse-original-remove") do |project|
+      two = <<-CRYSTAL
+        class Runner
+          def configure : Int32
+            3
+          end
+
+          def other : Int32
+            1
+          end
+        end
+
+        puts 11
+        CRYSTAL
+      one = two.sub("  def configure : Int32\n    3\n  end\n\n", "")
+      empty = one.sub("  def other : Int32\n    1\n  end\n", "")
+      project.write("main.cr", two)
+      expect_build(project, "11\n", reused: false)
+      {one, empty, one, two}.each do |source|
+        project.write("main.cr", source)
+        expect_build(project, "11\n", reused: true)
+      end
+    end
+  end
+
+  it "verifies addition to an original single-method class" do
+    with_project("infer-reuse-original-add") do |project|
+      main = "class Runner\n  def original; end\nend\nputs 11\n"
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      project.write("main.cr", main.sub("  def original", "  def spare; end\n  def original"))
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  it "rechecks the code emitted by a removed original method's hook" do
+    with_project("infer-reuse-original-hook") do |project|
+      main = <<-CRYSTAL
+        class Runner
+          macro method_added(definition)
+            puts 7
+          end
+          def configure; end
+          def other; end
+        end
+        puts 11
+        CRYSTAL
+      project.write("main.cr", main)
+      expect_build(project, "7\n7\n11\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; end\n", ""))
+      expect_build(project, "7\n11\n", reused: false)
+      expect_build(project, "7\n11\n", reused: true)
+    end
+  end
+
+  { {"direct", "{{ Base.methods.size }}"}, {"proc", "->{ {{ Base.methods.size }} }.call"} }.each do |form, count|
+    it "rejects stale inherited hook output and keeps the original program for the #{form} case" do
+      with_project("infer-reuse-inherited-output-#{form}") do |project|
+        source = <<-CRYSTAL
+        class Watch
+          macro inherited
+            puts #{count}
+          end
+        end
+        class Base
+          def other; 1; end
+        end
+        class Kid < Watch
+        end
+        puts 11
+        CRYSTAL
+        project.write("main.cr", source)
+        expect_build(project, "1\n11\n", reused: false)
+        project.write("main.cr", source.sub("  def other", "  def spare; 2; end\n  def other"))
+        result, printed, _ = project.build
+        result.status.exit_code.should eq(1)
+        result.error.should contain("Error: infer reuse verification failed: 1 typed defs differ from a fresh type check\n  <root>\n")
+        printed.should be_nil
+        Process.capture(File.join(project.directory, "app")).should eq("1\n11\n")
+
+        project.write("main.cr", source)
+        expect_build(project, "1\n11\n", reused: true)
+      end
+    end
+  end
+
+  it "still rejects the removal of a called original method" do
+    with_project("infer-reuse-original-call") do |project|
+      main = "class Runner\n  def configure; 3; end\nend\nputs Runner.new.configure\n"
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: false)
+      project.write("main.cr", main.sub("  def configure; 3; end\n", ""))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      printed.should be_nil
+      result.error.should contain("undefined method 'configure' for Runner")
+
+      project.write("main.cr", main)
+      expect_build(project, "3\n", reused: true)
+    end
+  end
+
   it "re-types a body that grew, with the lines after it moved" do
     with_project("infer-reuse-lines") do |project|
       expect_build(project, "Hello world\n11\n0\n", reused: false)
@@ -227,6 +344,113 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
       expect_build(project, "Hello world\n11\n0\n", reused: true)
       project.write("main.cr", MAIN)
       expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
+  it "types a statement after the end of an added or removed method afresh" do
+    with_project("infer-reuse-shared-line") do |project|
+      main = "class Runner\n  def other\n    1\n  end\nend\nputs 11\n"
+      added = main.sub("  def other", "  def spare : Int32\n    1\n  end; puts 7\n\n  def other")
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+
+      project.write("main.cr", added)
+      expect_build(project, "7\n11\n", reused: false)
+      expect_build(project, "7\n11\n", reused: true)
+
+      project.write("main.cr", main)
+      expect_build(project, "11\n", reused: false)
+      expect_build(project, "11\n", reused: true)
+    end
+  end
+
+  {
+    {"statement", "# one\"; puts 7", "# one\"; puts 8", "a\n# one\n7\n1\n", "a\n# one\n8\n1\n"},
+    {"text", "# one\"", "# two\"", "a\n# one\n1\n", "a\n# two\n1\n"},
+  }.each do |change, original, edited, before_output, after_output|
+    it "matches a clean build for a multiline literal #{change} edit and its reversal" do
+      with_project("infer-reuse-literal-#{change}") do |project|
+        before = "class Runner\n  puts \"a\n#{original}\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("Int32", "Int64")
+        project.write("main.cr", before)
+        expect_build(project, before_output, reused: false)
+        { {after, after_output}, {before, before_output} }.each do |source, expected|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0_u8)
+          printed ||= fail "missing output from the successful clean build"
+          printed.should eq(expected)
+          expect_build(project, printed, reused: false)
+        end
+      end
+    end
+  end
+
+  {
+    {"text", "# one", "# two", "Int32"},
+    {"header", "one", "two", "Int64"},
+  }.each do |change, original, edited, argument_type|
+    it "matches a clean build after a multiline quoted symbol #{change} edit and its reversal" do
+      with_project("infer-reuse-symbol-#{change}") do |project|
+        before = "class Runner\n  puts :\"a\n    #{original}\"\n  def spare(x : Int32) : Int32\n    1\n  end\n  def other : Int32\n    1\n  end\nend\nputs Runner.new.other\n"
+        after = before.sub(original, edited).sub("x : Int32", "x : #{argument_type}")
+        project.write("main.cr", before)
+        expect_build(project, "a\n    #{original}\n1\n", reused: false)
+        { {after, edited}, {before, original} }.each do |source, text|
+          project.write("main.cr", source)
+          cold, printed = cold_literal_build(project)
+          cold.status.exit_code.should eq(0_u8)
+          printed ||= fail "missing output from the successful clean build"
+          printed.should eq("a\n    #{text}\n1\n")
+          expect_build(project, printed, reused: false)
+        end
+
+        project.write("main.cr", before.sub("other : Int32\n    1", "other : Int32\n    2"))
+        expect_build(project, "a\n    #{original}\n2\n", reused: true)
+      end
+    end
+  end
+
+  it "reports the line after a multiline quoted symbol and keeps the last program on error" do
+    with_project("infer-reuse-symbol-error") do |project|
+      source = "puts :\"a\nb\"\nputs __LINE__\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: false)
+      project.write("main.cr", source.sub("puts __LINE__", "MissingSymbolType"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1_u8)
+      cold.error.should contain("In main.cr:3:1")
+      cold.error.should contain("Error: undefined constant MissingSymbolType")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1_u8)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\nb\n3\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\nb\n3\n", reused: true)
+    end
+  end
+
+  it "keeps the last program when a multiline literal loses its closing quote" do
+    with_project("infer-reuse-literal-missing") do |project|
+      source = "class Runner\n  puts \"a\n# one\"\n  def spare(x : Int32); 1; end\n  def other; 1; end\nend\nputs Runner.new.other\n"
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: false)
+      project.write("main.cr", source.sub("# one\"", "# one").sub("Int32", "Int64"))
+      failed, printed, _ = project.build
+      cold, cold_output = cold_literal_build(project)
+      cold.status.exit_code.should eq(1)
+      cold.error.should contain("Error: Unterminated string literal")
+      cold_output.should be_nil
+      failed.status.exit_code.should eq(1)
+      failed.error.should eq(cold.error)
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("a\n# one\n1\n")
+
+      project.write("main.cr", source)
+      expect_build(project, "a\n# one\n1\n", reused: true)
     end
   end
 
@@ -457,6 +681,21 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
+  it "reselects a nested macro helper when a preferred sibling appears" do
+    with_project("infer-reuse-helper-selection") do |project|
+      Dir.mkdir_p(File.join(project.directory, "select_number"))
+      project.write("select_number/select_number.cr", "puts 7\n")
+      project.write("main.cr", MAIN + "puts {{ run(\"./select_number\") }}\n")
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+      project.write("select_number.cr", "puts 8\n")
+      project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+      expect_build(project, "Hello world\n15\n0\n8\n", reused: false)
+      File.delete(File.join(project.directory, "select_number.cr"))
+      project.write("helper.cr", HELPER)
+      expect_build(project, "Hello world\n11\n0\n7\n", reused: false)
+    end
+  end
+
   it "rechecks a newly preferred dependency before keeping generator output" do
     with_project("preferred-reuse") do |project|
       Dir.mkdir_p(File.join(project.directory, "tools"))
@@ -596,6 +835,202 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
 
       project.write("main.cr", MAIN.sub("Helper.value + 10", "Helper.value + 20"))
       expect_build(project, "Hello world\n21\n0\n", reused: true)
+    end
+  end
+
+  it "accepts a @[Bounds] in an edited body nobody calls, and refuses it in one the program calls, as a fresh build does" do
+    with_project("infer-reuse-bounds-in-body") do |project|
+      with_spare = MAIN.sub("  def total : Int32\n", "  def spare : Int32\n    2\n  end\n\n  def total : Int32\n")
+      project.write("main.cr", with_spare)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+
+      project.write("main.cr", with_spare.sub("    2\n", "    @[Bounds(x: 1..2)]\n    y = 2\n    y\n"))
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+
+      project.write("main.cr", with_spare.sub("    Helper.value + 10\n", "    @[Bounds(x: 1..2)]\n    y = Helper.value + 10\n    y\n"))
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods. Name the parameters on the method annotation")
+      report ||= fail "missing inference decision"
+      report.reused?.should be_false
+      report.reason.should contain("@[Bounds] applies to methods")
+    end
+  end
+
+  it "types the whole program again when a method is added or removed in a file with a @[Bounds], and only then" do
+    with_project("infer-reuse-moved-annotation") do |project|
+      total = "  def total : Int32\n"
+      bonus = "  def bonus : Int32\n    5\n  end\n\n"
+      # Another annotation, also right above the added method, changes nothing.
+      ["@[AlwaysInline]", "@[NoInline]"].each_with_index do |other, index|
+        annotated = MAIN.sub(total, "  #{other}\n#{total}")
+        project.write("main.cr", annotated)
+        expect_build(project, "Hello world\n11\n0\n", reused: false)
+        project.write("main.cr", index == 0 ? annotated.sub(total, "#{bonus}#{total}") : annotated.sub("  #{other}\n", "#{bonus}  #{other}\n"))
+        expect_build(project, "Hello world\n11\n0\n", reused: true, verify: false)
+      end
+
+      greet = "  def greet(name : String) : String\n"
+      bounded = MAIN.sub(greet, "  @[Bounds(name: 1..9)]\n#{greet}")
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      # A changed body adds and removes no method.
+      project.write("main.cr", bounded.sub("Hello", "Howdy"))
+      expect_build(project, "Howdy world\n11\n0\n", reused: true)
+      project.write("main.cr", bounded.sub("Hello", "Howdy").sub(total, "#{bonus}#{total}"))
+      report = expect_build(project, "Howdy world\n11\n0\n", reused: false)
+      report.reason.should contain("has a method with @[Bounds], and a method was added or removed there")
+
+      # A method added to another file keeps the program.
+      project.write("helper.cr", HELPER.sub("  def self.value", "  def self.spare : Int32\n    2\n  end\n\n  def self.value"))
+      expect_build(project, "Howdy world\n11\n0\n", reused: true, verify: false)
+    end
+  end
+
+  it "refuses, as a fresh build does, when a removed method hid a macro that writes @[Bounds] from a call the program makes" do
+    with_project("infer-reuse-hidden-macro") do |project|
+      total = "  def total : Int32\n"
+      macro_text = "macro limits\n  @[Bounds(x: 1..2)]\n  y = 1\n  y\nend\n\n"
+      caller = "  def spare : Int32\n    limits\n  end\n\n"
+      hiding = "  def limits : Int32\n    2\n  end\n\n"
+      with_hiding = macro_text + MAIN.sub(total, "#{hiding}#{caller}#{total}") + "puts counter.spare\n"
+      project.write("main.cr", with_hiding)
+      expect_build(project, "Hello world\n11\n0\n2\n", reused: false)
+
+      project.write("main.cr", with_hiding.sub(hiding, ""))
+      result, printed, report = project.build
+      result.status.success?.should be_false
+      printed.should be_nil
+      result.error.should contain("@[Bounds] applies to methods")
+      report ||= fail "missing inference decision"
+      report.reused?.should be_false
+    end
+  end
+
+  # An edit can change which method or macro a call reaches in a body that
+  # stays as it was. Each answer here is the one a fresh build gives.
+  bounds_macro = "macro limits(x)\n  @[Bounds(x: 1..2)]\n  y = 1\nend\n\n"
+  holder = "class Holder\n  def limits(x : Int32) : Int32\n    x\n  end\nend\n\n"
+  runs_with = "  def configure(&)\n    with Holder.new yield\n  end\n\n"
+  runner = "class Runner\n#{runs_with}  def other : Int32\n    1\n  end\nend\n\n"
+  caller = "def configure(&)\n  yield\nend\n\ndef spare\n  configure { limits(1) }\nend\n\n"
+
+  it "PL44: answers as a fresh build when a method that runs a block with an object comes, changes and goes" do
+    with_project("infer-reuse-block-object") do |project|
+      code = "#{bounds_macro}#{holder}#{runner}#{caller}" + MAIN
+      # The comparison with a fresh type check fails for any method removed
+      # from a first build (#537), so it is off here.
+      ["", runs_with, runs_with.sub("with Holder.new yield", "yield"), runs_with, ""].each do |method|
+        project.write("main.cr", code.sub(runs_with, method))
+        result, printed, _ = project.build(verify: false)
+        result.should be_success
+        printed.should eq("Hello world\n11\n0\n")
+      end
+    end
+  end
+
+  it "refuses, as a fresh build does, a @[Bounds] that an inserted method takes, and a limit whose constant changed" do
+    with_project("infer-reuse-moved-bounds") do |project|
+      greet = "  def greet(name : String) : String\n"
+      bounded = "LONGEST = 5\n\n#{MAIN.sub(greet, "  @[Bounds(name: 1..LONGEST)]\n#{greet}")}"
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: false)
+      {
+        bounded.sub(greet, "  def bonus(size : Int32) : Int32\n    size\n  end\n\n#{greet}") => "unknown @[Bounds] parameter 'name' on 'bonus'",
+        bounded.sub("LONGEST = 5", "LONGEST = 0")                                            => "empty range for 'name'",
+      }.each do |text, message|
+        project.write("main.cr", text)
+        result, printed, report = project.build
+        result.status.success?.should be_false
+        printed.should be_nil
+        result.error.should contain(message)
+        report ||= fail "missing inference decision"
+        report.reused?.should be_false
+      end
+      project.write("main.cr", bounded)
+      expect_build(project, "Hello world\n11\n0\n", reused: true)
+    end
+  end
+
+  # The edits the design panel of #529 named, each compared with a fresh build
+  # of the same text: the same exit status, output and error.
+  bounded_text = "@[Bounds(x: 1..2)]"
+  tree = "alias Tree = Children\nalias Children = Array(Tree)\n\ndef spare(PARAMETER) : Int32\n  BODY\nend\nputs 1\n"
+  wire = "require \"json\"\n\nclass Row\n  include JSON::Serializable\n  @[Wire(key: \"z\")]\n  getter x : Int32 = 1\n\n  def initialize\n  end\nend\n\nalias Wire = JSON::Field\nputs Row.new.to_json\n"
+  block_files = "macro mark(x)\n  #{bounded_text}\n  y = {{x}}\nend\n\ndef run(&)\n  yield\nend\n"
+  method_of_foo = "macro mark(name)\n  #{bounded_text}\n  def marked(x : Int32)\n  end\nend\nmark(1)\n\nclass Foo\n  def mark(name)\n    name + 100\n  end\nend\n\ndef configure(&)\n  with Foo.new yield\nend\n"
+  free_variable = "class T\n  macro limits\n    #{bounded_text}\n    y = 1\n  end\nend\n\nclass Row\n  def self.limits\n    7\n  end\nend\n\ndef read(x : T) forall T\n  BODY\nend\n\nputs read(Row.new)\n"
+  constant = "macro mark(name)\n  #{bounded_text}\n  def marked(x : Int32)\n  end\nend\nmark(1)\n\nprivate def mark(name)\n  name + 100\nend\nprivate LIMIT = VALUE\nputs LIMIT\n"
+  other_file = "macro mark(x)\n  #{bounded_text}\n  y = {{x}}\nend\n\nprivate def mark(x)\n  x + 1\nend\n"
+  sample = "class Sample\n  def original : Int32\n    1\n  end\nend\nputs Sample.new.original\n"
+  bounded_sample = "class Sample\n  BEFORE\n  def original(x : Int32) : Int32\n    x\n  end\nend\nputs Sample.new.original(1)\n"
+  spare = "  def spare(z : Int32) : Int32\n    z\n  end\n\n  def original"
+  requires = "require \"./helper\"\nrequire \"./routes\"\n"
+  {
+    "a body that names an alias of an alias, beside another annotation"  => {"main.cr", tree.sub("PARAMETER", "@[Deprecated] n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
+    "the same body without an annotation"                                => {"main.cr", tree.sub("PARAMETER", "n : Int32").sub("BODY", "0"), "  0\n", "  Children.new(n).size\n", HELPER, "1\n"},
+    "an annotation reached by an alias declared below it"                => {"main.cr", wire, "\"z\"", "\"y\"", HELPER, "{\"y\":1}\n"},
+    "a top-level block that calls a macro that writes @[Bounds]"         => {"routes.cr", "puts 5\n", "puts 5\n", "run { mark(1) }\n", block_files, nil},
+    "a typeof of that call in a top-level block"                         => {"routes.cr", "puts 5\n", "puts 5\n", "run { typeof(mark(1)) }\n", block_files, nil},
+    "a typeof of a call that reaches the method the block runs with"     => {"routes.cr", "puts 5\n", "puts 5\n", "configure do\n  list = [] of typeof(mark(1))\n  list << 3\n  puts list\nend\n", method_of_foo, "[3]\n"},
+    "a call through a free variable that has the name of a class"        => {"main.cr", free_variable.sub("BODY", "7"), "forall T\n  7", "forall T\n  T.limits", HELPER, "7\n"},
+    "a private constant whose value calls a private method"              => {"main.cr", constant.sub("VALUE", "101"), "LIMIT = 101", "LIMIT = mark(1)", HELPER, "101\n"},
+    "a method with the name of a macro"                                  => {"main.cr", "macro spare\nend\n\n#{sample}", "class Sample\n", "class Sample\n  def spare : Int32\n    2\n  end\n\n", HELPER, "1\n"},
+    "a method added with @[Bounds] on its parameter"                     => {"main.cr", sample, "class Sample\n", "class Sample\n  def spare(#{bounded_text} x : Int32) : Int32\n    x\n  end\n\n", HELPER, nil},
+    "a class method added with @[Bounds] on its parameter"               => {"main.cr", sample, "class Sample\n", "class Sample\n  def self.spare(#{bounded_text} x : Int32) : Int32\n    x\n  end\n\n", HELPER, nil},
+    "a method added below @[Bounds] and macro code that writes nothing"  => {"main.cr", bounded_sample.sub("BEFORE", "#{bounded_text}\n  {% if flag?(:never) %}\n    puts 1\n  {% end %}"), "  def original", spare, HELPER, nil},
+    "a method added below a macro call that writes @[Bounds]"            => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits")}", "  def original", spare, HELPER, nil},
+    "a method removed below a macro call that writes @[Bounds]"          => {"main.cr", "macro limits\n  #{bounded_text}\nend\n\n#{bounded_sample.sub("BEFORE", "limits").sub("  def original", "  def spare(x : Int32) : Int32\n    x\n  end\n\n  def original").sub("original(x : Int32)", "original(y : Int32)").sub("    x\n  end\nend", "    y\n  end\nend")}", "  def spare(x : Int32) : Int32\n    x\n  end\n\n", "", HELPER, nil},
+    "that call, in a method the program calls"                           => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\ngo\n", "  1\n", "  mark(1)\n", other_file, nil},
+    "a call to a macro of a file whose private method has the same name" => {"main.cr", "require \"./helper\"\n\nprivate def go\n  1\nend\n", "  1\n", "  mark(1)\n", other_file, ""},
+  }.each do |edit, (name, text, before, after, helper, printed_after)|
+    it "answers as a fresh build after an edit: #{edit}" do
+      with_project("infer-reuse-panel") do |project|
+        project.write("helper.cr", helper)
+        project.write("main.cr", requires)
+        project.write(name, text)
+        # The fresh build below is the comparison. The server's own fails for
+        # any method added to or removed from a first build (#537).
+        project.build(verify: false)[0].should be_success
+
+        edited = text.sub(before, after)
+        edited.should_not eq(text)
+        project.write(name, edited)
+        result, printed, _ = project.build(verify: false)
+        printed.should eq(printed_after)
+        fresh_env = {"CRYSTAL_CACHE_DIR" => File.join(project.directory, "fresh-cache")}
+        fresh = capture_result_within([crystal, "build", "main.cr", "-o", "fresh"], env: fresh_env, chdir: project.directory)
+        result.status.success?.should eq(fresh.status.success?)
+        result.error.should eq(fresh.error)
+        Process.capture_result(File.join(project.directory, "fresh")).output.should eq(printed) if printed
+      end
+    end
+  end
+
+  # A required file reaches the compiler the same way with and without
+  # `--incremental`, so both commands are checked.
+  it "refuses a @[Bounds] above a require or at the end of a required file, whatever the next file declares" do
+    with_project("bounds-end-of-file") do |project|
+      message = "@[Bounds] applies to methods"
+      method = "def read(x : Int32) : Int32\n  x\nend\n"
+      Dir.mkdir(File.join(project.directory, "parts"))
+      {
+        "at the end of the first file"       => {"require \"./parts/first\"\nrequire \"./parts/second\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
+        "there, with one require for both"   => {"require \"./parts/*\"\nputs read(1)\n", "@[Bounds(x: 1..2)]\n", method, false},
+        "there, with the method in the main" => {"require \"./parts/first\"\n#{method}puts read(1)\n", "@[Bounds(x: 1..2)]\n", "", false},
+        "above a require"                    => {"@[Bounds(x: 1..2)]\nrequire \"./parts/second\"\nputs read(1)\n", "", method, false},
+        "on the method"                      => {"require \"./parts/*\"\nputs read(1)\n", "", "@[Bounds(x: 1..2)]\n#{method}", true},
+      }.each_value do |(main, first, second, accepted)|
+        project.write("main.cr", main)
+        project.write("parts/first.cr", first)
+        project.write("parts/second.cr", second)
+        [["build", "main.cr", "-o", "app"], ["build", "--incremental", "main.cr", "-o", "app"], ["docs", "main.cr", "-o", "docs", "--project-name=P", "--project-version=1"]].each do |arguments|
+          result = capture_result_within([crystal, *arguments], env: {"CRYSTAL_CACHE_DIR" => File.join(project.directory, "cache")}, chdir: project.directory)
+          result.status.success?.should eq(accepted)
+          (result.output + result.error).should contain(message) unless accepted
+        end
+      end
     end
   end
 

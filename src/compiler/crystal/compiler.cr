@@ -1242,7 +1242,7 @@ module Crystal
         # Discover require graph and parse files in parallel if enabled.
         # Only runs in incremental mode — this double-parses the entire program
         # to pre-populate the parse cache, which is wasteful for one-shot builds.
-        if @incremental && parallel_parse?
+        if @incremental && !program.enforce_frontend_input_limits? && parallel_parse?
           begin
             discoverer = RequireGraphDiscoverer.new(program)
             discovered_files = discoverer.discover(nodes, prelude)
@@ -1268,24 +1268,26 @@ module Crystal
       end
     end
 
-    private def parse(program, source : Source)
-      if @incremental || @records_source_digests
-        if record = program.infer_reuse_record
-          if prior = record.text_by_filename[source.filename]?
-            record.block("different sources share the root #{source.filename}") if prior != source.code
+    private def parse(program : Program, source : Source) : ASTNode
+      FrontendAstDepth.parse(source.code, source.filename, enforces_limits: program.enforce_frontend_input_limits?) do
+        if @incremental || @records_source_digests
+          if record = program.infer_reuse_record
+            if prior = record.text_by_filename[source.filename]?
+              record.block("different sources share the root #{source.filename}") if prior != source.code
+            end
+          end
+          digest = record_parsed_source_content(source.filename, source.code)
+          if @incremental
+            @list_of_source_roots << source.filename
+            @list_of_root_hashes << digest
           end
         end
-        digest = record_parsed_source_content(source.filename, source.code)
-        if @incremental
-          @list_of_source_roots << source.filename
-          @list_of_root_hashes << digest
-        end
+        program.infer_reuse_record.try &.add_source(source.filename, source.code)
+        parser = program.new_parser(source.code)
+        parser.filename = source.filename
+        parser.wants_doc = wants_doc?
+        parser.parse
       end
-      program.infer_reuse_record.try &.add_source(source.filename, source.code)
-      parser = program.new_parser(source.code)
-      parser.filename = source.filename
-      parser.wants_doc = wants_doc?
-      parser.parse
     rescue ex : InvalidByteSequenceError
       stderr.print colorize("Error: ").red.bold
       stderr.print colorize("file '#{Crystal.relative_filename(source.filename)}' is not a valid Crystal source file: ").bold
@@ -3111,13 +3113,15 @@ module Crystal
                    parser.filename = filename
                    parser.parse
                  end
+
         extractor = SignatureExtractor.new
         parsed.accept(extractor)
-        file_sigs = extractor.build_signatures
+        file_signatures = extractor.build_signatures
+
         # The extractor may produce signatures for the file and for other
         # files referenced by location. We only take the one for this file.
-        if sig = file_sigs[filename]?
-          all_signatures[filename] = sig
+        if signature = file_signatures[filename]?
+          all_signatures[filename] = signature
         else
           # File had no top-level declarations -- store an empty signature
           all_signatures[filename] = FileTopLevelSignature.new(
@@ -3129,7 +3133,8 @@ module Crystal
           )
         end
       rescue IO::Error | CodeError | InvalidByteSequenceError
-        # Best effort. The main compilation already succeeded.
+        # This optional pass reads files again after compilation. An editor
+        # may have removed a file or left it incomplete between the two reads.
         next
       end
 
@@ -4823,7 +4828,7 @@ module Crystal
         if emit_targets.obj?
           filename = "#{output_filename}#{@object_extension}"
           if from_cache
-            FileUtils.cp(object_name, filename)
+            File.copy(object_name, filename)
           else
             compile_to_object(filename, optimize: false)
           end
