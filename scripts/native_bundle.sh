@@ -23,7 +23,8 @@ version=1.22.3-incremental-12
 file=agent-crystal-$version.$sys.bottle.1.tar.gz
 tap "https://github.com/crimson-knight/homebrew-agent-crystal/releases/download/agent-crystal-$version/$file" "inputs/$file" "$sha" tool
 cp -R tool/share/agent-crystal/src bundle/src
-cp -R tool/libexec/gc bundle/libexec/
+mkdir -p bundle/libexec/gc/lib
+cp tool/libexec/gc/lib/libgc.a bundle/libexec/gc/lib/
 cp tool/libexec/agent-crystal-bin bundle/libexec/
 cp tool/LICENSE tool/NOTICE.md bundle/
 echo add764b787a6a1af0f31003e0e1c1cf263382b0e >bundle/SOURCE_COMMIT.txt
@@ -42,9 +43,9 @@ while read -r platform formula version_pin digest; do
   fetch "https://ghcr.io/v2/homebrew/core/${formula//@//}/blobs/sha256:$digest" "$input" "$digest"
   mkdir "$formula"
   tar xzf "$input" -C "$formula" --strip-components 2
-  test -f "$formula/INSTALL_RECEIPT.json"
+  test -d "$formula/lib"
   mkdir "bundle/licenses/$formula"
-  find "$formula" -maxdepth 1 -iname '*license*' -exec cp {} "bundle/licenses/$formula/" \;
+  find "$formula" -maxdepth 1 \( -iname '*license*' -o -iname COPYING \) -exec cp {} "bundle/licenses/$formula/" \;
 done < scripts/native_pins.txt
 if [[ $sys = arm64_tahoe ]]; then
   cp -L llvm@21/lib/libLLVM.dylib zstd/lib/libzstd.1.dylib bundle/lib/
