@@ -19,7 +19,7 @@ describe IO::FileDescriptor do
     end
   end
 
-  it "reopen STDIN with the right mode", tags: %w[slow] do
+  it "reopen STDIN with the right mode", tags: %w[slow compile] do
     code = %q(print "#{STDIN.blocking} #{STDIN.info.type}")
     compile_source(code) do |binpath|
       File.open(binpath) do |input|
@@ -36,7 +36,7 @@ describe IO::FileDescriptor do
       end
     end
 
-    it "returns false for standard streams redirected to null device", tags: %w[slow] do
+    it "returns false for standard streams redirected to null device", tags: %w[slow compile] do
       code = %q(print STDIN.tty?, ' ', STDERR.tty?)
       compile_source(code) do |binpath|
         File.open(File::NULL) do |null|
@@ -77,7 +77,7 @@ describe IO::FileDescriptor do
     end
   end
 
-  it "opens STDIN in binary mode", tags: %w[slow] do
+  it "opens STDIN in binary mode", tags: %w[slow compile] do
     code = %q(print STDIN.gets_to_end.includes?('\r'))
     compile_source(code) do |binpath|
       io_in = IO::Memory.new("foo\r\n")
@@ -87,7 +87,7 @@ describe IO::FileDescriptor do
     end
   end
 
-  it "opens STDOUT in binary mode", tags: %w[slow] do
+  it "opens STDOUT in binary mode", tags: %w[slow compile] do
     code = %q(puts "foo")
     compile_source(code) do |binpath|
       io = IO::Memory.new
@@ -96,7 +96,7 @@ describe IO::FileDescriptor do
     end
   end
 
-  it "opens STDERR in binary mode", tags: %w[slow] do
+  it "opens STDERR in binary mode", tags: %w[slow compile] do
     code = %q(STDERR.puts "foo")
     compile_source(code) do |binpath|
       io = IO::Memory.new

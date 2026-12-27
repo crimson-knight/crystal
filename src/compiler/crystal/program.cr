@@ -81,6 +81,14 @@ module Crystal
     # files loaded by `require` nodes are only processed once.
     getter requires = Set(String).new
 
+    # Checks current input bytes and bounds syntax before normalization.
+    # An embedded native frontend can select the same limits as the CLI.
+    property? enforce_frontend_input_limits : Bool = {{ flag?(:without_llvm) }}
+
+    # Gives native editor checks fresh macro helpers and located errors.
+    # The LLVM-free compiler always runs in frontend mode.
+    property? frontend_check : Bool = {{ flag?(:without_llvm) || flag?(:wasm32) }}
+
     # Pre-parsed ASTs from parallel file parsing (Phase 3).
     # Maps absolute filename to parsed (but not yet normalized) AST.
     # Used by require_file in semantic_visitor.cr to skip re-parsing
@@ -90,6 +98,17 @@ module Crystal
     # What this program's build read, for a build server that keeps the
     # typed program for the next build (see `InferReuse::SourceRecord`).
     property infer_reuse_record : InferReuse::SourceRecord? = nil
+
+    # Ancestor directories consulted by a frontend shards version lookup.
+    getter list_of_manifest_directories = Set(String).new
+
+    # Count the input operations separately from their recorded answers.
+    getter frontend_observations = 0_u64
+
+    # Charge an attempted read even when its answer repeats an earlier one.
+    def begin_frontend_observation : Nil
+      @frontend_observations += 1_u64 if frontend_check? && @infer_reuse_record
+    end
 
     # Collects the typed defs that type inference creates while a build
     # server types an edit again (see `InferReuse::Retyper`).
@@ -345,6 +364,12 @@ module Crystal
       types["TypeOnce"] = @type_once_annotation = AnnotationType.new self, self, "TypeOnce"
       types["Override"] = @override_annotation = AnnotationType.new self, self, "Override"
       types["TypeBound"] = @type_bound_annotation = AnnotationType.new self, self, "TypeBound"
+
+      # `@[Bounds]` names this one wherever the program declares no annotation
+      # of that name (`SemanticVisitor#lookup_annotation`), so the name
+      # `Bounds` stays free for the program's own types, also in code that
+      # reopens or includes `Crystal`.
+      crystal.types["MethodBounds"] = @bounds_annotation = AnnotationType.new self, crystal, "MethodBounds"
 
       # definition in `macros/types.cr`
       define_macro_types
@@ -729,7 +754,7 @@ module Crystal
                      always_inline_annotation naked_annotation returns_twice_annotation
                      raises_annotation primitive_annotation call_convention_annotation
                      flags_annotation link_annotation extern_annotation deprecated_annotation experimental_annotation
-                     type_once_annotation override_annotation type_bound_annotation) %}
+                     type_once_annotation override_annotation type_bound_annotation bounds_annotation) %}
       def {{name.id}}
         @{{name.id}}.not_nil!
       end

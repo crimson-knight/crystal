@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Compile the complete group in definition order on every platform. Only the
-# release run is split. The incremental run keeps its original per-file check.
+# Compile the complete group in definition order on every platform. Release
+# slices share a definition order. Incremental workers share one binary.
 set -euo pipefail
 
 unset SPEC_SPLIT SPEC_GROUP_ALL_EXAMPLES
@@ -55,6 +55,15 @@ run_in_checkout() {
 }
 
 read -r -a flags <<< "${FORK_SPEC_FLAGS:?}"
+if [[ "$PART" = incremental && "$RUNNER_OS" = Linux ]]; then
+  if [[ -z ${RUNNER_TEMP:-} || ! -f $RUNNER_TEMP/in-image || ! -x $RUNNER_TEMP/in-image ]]; then
+    echo "::error::Linux incremental needs the image wrapper"
+    exit 1
+  fi
+  # Linux checks every file except its own declared platform exclusions.
+  export SPEC_FILES_SKIPPED_HERE="${INCREMENTAL_SPEC_FILES_SKIPPED_ON_LINUX:-}"
+  unset SPEC_EXAMPLES_ALLOWED_PENDING
+fi
 run_in_checkout bin/crystal build "${flags[@]}" -o .build/fork_spec "${list_of_spec_files[@]}"
 if [ "$RUNNER_OS" = macOS ]; then
   # Specs that call .build/crystal directly need the checkout's standard library.
@@ -64,8 +73,9 @@ fi
 listed=.build/fork_spec_listed.xml
 report=.build/fork_spec_report.xml
 if [ "$PART" = incremental ]; then
-  run_in_checkout .build/fork_spec --dry-run --junit_output "$listed" > /dev/null
-  run_in_checkout .build/fork_spec --verbose --junit_output "$report"
+  # Bound nested compilers in the file groups after the single group build.
+  export CRYSTAL_WORKERS=2
+  exec python3 -I -B scripts/run_fork_incremental.py "${list_of_spec_files[@]}"
 else
   slice="${PART#release-}"
   split="${slice%of*}%${slice#*of}"

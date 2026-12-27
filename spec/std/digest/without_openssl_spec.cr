@@ -5,7 +5,7 @@ require "../spec_helper"
 # `OpenSSL` and binds no `LibCrypto`. It is its own program, since the answer
 # depends on what the whole program requires.
 describe "Digest without OpenSSL" do
-  it "leaves OpenSSL out of a program that requires digest, oauth, oauth2, uuid, bcrypt and random/secure", tags: %w[slow] do
+  it "leaves OpenSSL out of a program that requires digest, oauth, oauth2, uuid, bcrypt and random/secure", tags: %w[slow compile] do
     with_tempfile("digest_without_openssl.cr") do |source_file|
       File.write(source_file, <<-CRYSTAL)
         require "digest"

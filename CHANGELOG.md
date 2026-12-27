@@ -2,6 +2,48 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **`@[Bounds]` states a method's accepted inputs once.** The new built-in
+  annotation goes directly above a `def` and names ordinary typed parameters
+  (and `returns`): a range for a number, a String's characters, an Array's
+  items or the bytes of a `Bytes`; a list of allowed values; `:non_nil` or
+  `:nilable`. A limit may name a constant (`1..MAX_PORT`, `-LIMIT..LIMIT`),
+  and a rule may name the exception class and message the method raises. The
+  compiler checks every declaration, used or not. The annotation declares;
+  the method keeps its own guard.
+
+  Upgrade notes: the annotation is `Crystal::MethodBounds`, and `@[Bounds]` names
+  it wherever a program has no annotation of its own called `Bounds`. No
+  top-level name is taken: your own `Bounds` type or annotation keeps
+  working. The standard library's own methods carry no `@[Bounds]` yet.
+
+  A `@[Bounds]` above anything but a method is an error in `crystal build`
+  and `crystal docs`. One written inside a method, a `fun`, a constant's value
+  or a `typeof` is an error when the compiler types that code: in a method
+  nothing calls it goes unreported (#555), and `crystal docs` accepts it.
+  Every other annotation behaves as before.
+
+- **Fixed: two types could have one name in the generated code** (#573). A
+  generic type and its instance shared a name when the type argument was a
+  class with the name of the type variable: with `class Model` and
+  `class Builder(Model)`, `Builder` and `Builder(Model)`. The build then
+  stopped with "Invalid record", or a method of one ran for the other.
+  Private generic types with the same name in two files, and types inside
+  private types with the same name in two files, shared a name too, so one
+  file could run the other file's method. Each of them now has its own name.
+  A symbol names a generic owner without its type variables
+  (`*Array(Int32)@Indexable#each` where it was `@Indexable(T)#each`), and so
+  does the output of `CRYSTAL_DUMP_TYPE_INFO`. `to_s` and `name` of a type
+  print what they printed before.
+
+- **Fixed: a class variable and a constant with the same name shared one
+  piece of memory** (#573). A program with `X = [1, 2, ARGV.size]` and
+  `@@X : String` in one class stopped with an invalid memory access. The
+  symbol of a class variable is now `Foo..x` where it was `Foo::x`. A
+  debugger still shows it as `Foo::x`.
+
+- **The LLDB formatter shows the value of a union that holds a private type**
+  (#573).
+
 - **LLVM bitcode emission** works with `--no-cache` and
   `--straight-through` (#409). Use `--emit llvm-bc` to save the same
   unoptimized module as a cached native build. A bitcode file that cannot be

@@ -308,6 +308,43 @@ describe "`crystal build --target wasm32-wasi`" do
     end
   end
 
+  it "partitions only explicit WASI frontend releases and links one working exception tag" do
+    if reason = missing_wasm32_link_tools
+      pending!("needs a wasm32 toolchain: #{reason}")
+    end
+    pending!("needs wasmtime on PATH") unless Process.find_executable("wasmtime")
+
+    with_tempfile("wasm32-frontend-parts.wasm") do |program_path|
+      with_fibers = LEAN_RELEASE_FLAGS.reject { |flag| flag == "-Dfrontend_no_fibers" }
+      {
+        {LEAN_RELEASE_FLAGS, %w[-Dwithout_llvm --release-units 2], true},
+        {LEAN_RELEASE_FLAGS, %w[-Dwithout_llvm --release-units 1], false},
+        {LEAN_RELEASE_FLAGS, %w[-Dwithout_llvm], false},
+        {LEAN_RELEASE_FLAGS, %w[--release-units 2], false},
+        {with_fibers, %w[-Dwithout_llvm --release-units 2], false},
+        {LEAN_RELEASE_FLAGS, %w[-Dwithout_llvm --release-units 2 --no-release-partitions], false},
+      }.each do |(flags, extra_flags, expects_partitions)|
+        build = capture_result_within([crystal, "build", *flags, *extra_flags,
+                                       "--verbose", "--stats", "--threads", "2", "--release-partition-workers", "1",
+                                       "-o", program_path, fixture_path("wasm32-lean-release.cr")],
+          env: {"CRYSTAL_LIBRARY_PATH" => WASM32_LIBRARY_PATH})
+        build.should be_success
+        stats = build.output + build.error
+        stats.should contain("--translate-to-exnref")
+        stats.should contain("-O3 --all-features")
+        if expects_partitions
+          stats.should contain("/2 release partitions of")
+          stats.should contain("1 at a time")
+        else
+          stats.should_not contain("release partitions of")
+        end
+        run = capture_result_within(["wasmtime", "run", "-W", "exceptions=y", program_path])
+        run.should be_success
+        run.output.should contain("rescued: too many steps: 5000")
+      end
+    end
+  end
+
   it "builds a lean release module with no home paths and under its size ceiling" do
     if reason = missing_wasm32_link_tools
       pending!("needs a wasm32 toolchain: #{reason}")

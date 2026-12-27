@@ -47,12 +47,28 @@ struct StaticArray(T, N)
   # ary.class # => StaticArray(Char | Int32, 2)
   # ```
   #
+  # Rows can be named or written inline.
+  #
+  # ```
+  # row = StaticArray[4, 5]
+  # grid = StaticArray[row, StaticArray[6, 7]]
+  # grid[1][1] # => 7
+  # ```
+  #
   # * `Number.static_array` is a convenient alternative for designating a
   #   specific numerical item type.
   macro [](*args)
-    %array = uninitialized ::StaticArray(typeof({{args.splat}}), {{args.size}})
+    # Expand nested macros in the caller's first pass, before typeof.
     {% for arg, i in args %}
-      %array.to_unsafe[{{i}}] = {{arg}}
+      %entry{i} = {{arg}}
+    {% end %}
+    %array = uninitialized ::StaticArray(typeof(
+      {% for arg, i in args %}
+        %entry{i},
+      {% end %}
+    ), {{args.size}})
+    {% for arg, i in args %}
+      %array.to_unsafe[{{i}}] = %entry{i}
     {% end %}
     %array
   end
