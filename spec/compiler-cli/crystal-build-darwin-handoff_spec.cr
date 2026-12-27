@@ -1,5 +1,6 @@
 # crystal: strict
 require "./spec_helper"
+require "../support/darwin_descriptor_snapshot"
 require "json"
 
 {% skip_file unless flag?(:darwin) %}
@@ -18,7 +19,7 @@ private class DarwinHandoff
   @command : Array(String)
   @env : Hash(String, String)
   @server : UInt32? = nil
-  @wait_names : Array(String) = [] of String
+  @wait_handles = [] of DarwinDescriptorSnapshot::Handle
 
   def initialize(@directory : String)
     Dir.mkdir(@directory)
@@ -54,13 +55,13 @@ private class DarwinHandoff
     failed.error.should contain("Error: undefined constant MissingHandoffConstant")
     decision = HandoffDecision.from_json(File.read(@report))
     decision.reused?.should be_false
-    semaphore_names(live).should eq(@wait_names)
+    semaphore_handles(live).should eq(@wait_handles)
     check_output("left")
     build(source("right", retype), "right", retype)
     checked
   ensure
     if pid = @server
-      if working_directory_of_process(pid.to_i64) == File.realpath(@directory)
+      if DarwinDescriptorSnapshot.owns_directory?(pid, @directory)
         Process.signal(Signal::TERM, pid.to_i64)
       end
     end
@@ -100,32 +101,21 @@ private class DarwinHandoff
     @server = pid
     decision.reused?.should eq(reused)
     (decision.reason == "the server holds no typed program yet").should eq(!seeded)
-    names = semaphore_names(pid)
+    handles = semaphore_handles(pid)
     if reused
-      names.should eq(@wait_names)
+      handles.should eq(@wait_handles)
     else
-      shared = names & @wait_names
+      shared = handles.map(&.name) & @wait_handles.map(&.name)
       shared.should(be_empty, "Fresh image inherited wait handles #{shared} from the previous server")
     end
-    @wait_names = names
+    @wait_handles = handles
     check_output(expected)
   end
 
-  private def semaphore_names(pid : UInt32) : Array(String)
-    listing = capture_result_within(["/usr/sbin/lsof", "-nP", "-a", "-p", pid.to_s, "-Fftn"])
-    listing.status.success?.should(be_true, listing.error)
-    rows = listing.output.lines
-    rows.first.should eq("p#{pid}")
-    names = rows.select(&.starts_with?("n/CRYSTAL/"))
-    names.size.should eq(rows.count("tPSXSEM"))
-
-    # The main thread opens its own handle and the monitor's. When a
-    # syscall blocks, the monitor can open a third for a pool thread.
-    # Retain duplicate creator names so a leaked handle cannot disappear.
-    names.size.should be >= 2_u8
-    names.size.should(be <= 3_u8, "Too many wait handles in server #{pid}: #{names}")
-    names.uniq.size.should eq(names.size == 2_u8 ? 1_u8 : 2_u8)
-    names.sort
+  private def semaphore_handles(pid : UInt32) : Array(DarwinDescriptorSnapshot::Handle)
+    DarwinDescriptorSnapshot.owns_directory?(pid, @directory).should(be_true,
+      "Cannot confirm the working directory of the reported server #{pid}")
+    DarwinDescriptorSnapshot.wait_handles(pid)
   end
 
   private def check_output(value : String) : Nil

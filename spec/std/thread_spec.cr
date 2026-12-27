@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "../support/thread"
+require "../support/darwin_descriptor_snapshot"
 
 {% if flag?(:darwin) %}
   private def private_wait_handle?(handle : LibC::SemT*) : Bool
@@ -18,11 +19,23 @@ require "../support/thread"
     fail "no one-byte name available for the test"
   end
 
-  private def descriptor_report_after_exec : String
-    output = IO::Memory.new
-    status = Process.run("/bin/sh", ["-c", %q(/usr/sbin/lsof -nP -a -p "$$" -Fft; exit $?)], output: output)
-    status.success?.should be_true
-    output.to_s
+  # Hold this shell after exec so the parent can inspect that exact image.
+  # Read the token over the inherited descriptor after checking its kind.
+  private def check_descriptors_after_exec(reader : Int32, wait_fd : UInt32) : Nil
+    command = %q(printf 'ready\n'; IFS= read -r ack && IFS= read -r token <&"$1" && printf '%s\n' "$token")
+    errors = IO::Memory.new
+    status, _ = Process.run(["/bin/sh", "-c", command, "handoff", reader.to_s], error: errors) do |child|
+      child.output.gets.should(eq("ready"), "exec child #{child.pid} did not reach its descriptor check")
+      descriptors = DarwinDescriptorSnapshot.read(child.pid.to_u32)
+      descriptors[reader.to_u32]?.should(eq(DarwinDescriptorSnapshot::PROX_FDTYPE_PIPE),
+        "exec child #{child.pid} lost shared pipe #{reader}")
+      descriptors[wait_fd]?.should_not(eq(DarwinDescriptorSnapshot::PROX_FDTYPE_PSEM),
+        "exec child #{child.pid} inherited parent wait handle #{wait_fd}")
+      child.input.puts("checked")
+      child.input.close
+      child.output.gets.should(eq("shared"), "exec child #{child.pid} did not read the token from pipe #{reader}")
+    end
+    status.success?.should(be_true, "exec child exited with #{status.exit_code}: #{errors}")
   end
 
   describe Crystal::System::Thread do
@@ -33,17 +46,18 @@ require "../support/thread"
 
       it "closes the thread semaphore across exec but preserves an explicitly shared pipe" do
         handle = Thread.current.@semaphore
-        private_wait_handle?(handle).should be_true
+        private_wait_handle?(handle).should(be_true, "parent wait handle lacks FD_CLOEXEC before exec")
         IO.pipe do |reader, writer|
           reader.close_on_exec = false
-          reader.close_on_exec?.should be_false
-          writer.close_on_exec?.should be_true
-          report = descriptor_report_after_exec
-          report.should contain("\nf#{reader.fd}\ntPIPE\n")
-          report.should_not contain("\nf#{handle.address}\ntPSXSEM\n")
-          reader.close_on_exec?.should be_false
-          Thread.current.@semaphore.should eq(handle)
-          private_wait_handle?(handle).should be_true
+          reader.close_on_exec?.should(be_false, "shared reader is private before exec")
+          writer.close_on_exec?.should(be_true, "pipe writer is inheritable before exec")
+          writer.puts("shared")
+          writer.flush
+          check_descriptors_after_exec(reader.fd, handle.address.to_u32)
+          reader.close_on_exec?.should(be_false, "shared reader became private in the parent")
+          writer.close_on_exec?.should(be_true, "pipe writer became inheritable in the parent")
+          Thread.current.@semaphore.should(eq(handle), "parent wait handle changed across exec")
+          private_wait_handle?(handle).should(be_true, "parent wait handle lost FD_CLOEXEC after exec")
         end
       end
 
@@ -127,8 +141,13 @@ require "../support/thread"
           error.message.should eq("sem_open: #{Errno::ENAMETOOLONG.message}")
         end
 
-        {"\0", "/embedded-#{Process.pid}\0extra"}.each do |name|
-          it "refuses a NUL in #{name.inspect} before a C call" do
+        # The fixture is process-specific. The dry run and the test run
+        # must register the same names in their independent processes.
+        {
+          {"a NUL by itself", "\0"},
+          {"an embedded NUL", "/embedded-#{Process.pid}\0extra"},
+        }.each do |(label, name)|
+          it "refuses #{label} before a C call" do
             error = expect_raises(ArgumentError) do
               handle = Crystal::System::Thread.open_private_semaphore(name)
               LibC.sem_close(handle)
