@@ -199,7 +199,7 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
         result.should be_failure
         result.error
       end
-      list_of_errors.first.should contain("@[ThreadLocal] must precede a statement that writes a class variable")
+      list_of_errors.first.should contain("@[ThreadLocal] must precede a statement that writes a class variable, outside of any block or proc in it: put it directly on the class variable write")
       list_of_errors.last.should eq(list_of_errors.first)
 
       # The server still keeps the program of this same text.

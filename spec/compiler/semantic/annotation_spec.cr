@@ -1438,7 +1438,7 @@ describe Crystal::MainVisitor do
 
     context "just past the boundary" do
       it "refuses a dangling tag in a captured block" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("capture { 1; @[ThreadLocal] }; @@flag = 1") }
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) { semantic thread_local_example("capture { 1; @[ThreadLocal] }; @@flag = 1") }
       end
     end
   end
@@ -1456,7 +1456,7 @@ describe Crystal::MainVisitor do
 
     context "just past the boundary" do
       it "refuses a tag at the end of a group in a value" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("x = (1; @[ThreadLocal]); @@flag = 1") }
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) { semantic thread_local_example("x = (1; @[ThreadLocal]); @@flag = 1") }
       end
     end
   end
@@ -1880,7 +1880,7 @@ describe Crystal::MainVisitor do
       it "refuses one ThreadLocal of a macro for the two class variables of a group" do
         ["{% begin %} @[ThreadLocal] {% end %}", "mark_next"].each do |annotated|
           assert_error thread_local_example("#{annotated}; (@@flag = 1; @@other = 2)", "macro mark_next; @[ThreadLocal]; end"),
-            "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other"
+            "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other: put one annotation directly on each class variable write"
         end
       end
 
@@ -2195,7 +2195,7 @@ describe Crystal::SemanticVisitor do
 
     context "just past the boundary" do
       it "keeps a verbatim annotation inside its own group" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("(1; {% verbatim do %}@[ThreadLocal]{% end %}); @@flag = 1") }
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) { semantic thread_local_example("(1; {% verbatim do %}@[ThreadLocal]{% end %}); @@flag = 1") }
       end
     end
   end
@@ -2400,7 +2400,7 @@ describe Crystal::Call do
 
     context "just past the boundary" do
       it "rejects a group whose only write is in the callee" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic thread_local_example("@[ThreadLocal]; (1; writeflag)") }
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) { semantic thread_local_example("@[ThreadLocal]; (1; writeflag)") }
       end
     end
   end
@@ -2420,7 +2420,7 @@ describe Crystal::MetaTypeVar do
 
     context "just past the boundary" do
       it "refuses a second target in the inner group" do
-        expect_raises(Crystal::TypeException, "writes @@flag and @@other") { semantic thread_local_example("@[ThreadLocal]; (@@flag = 1; (1; @@other = 2))") }
+        expect_raises(Crystal::TypeException, "@[ThreadLocal] applies to one class variable, but the next statement writes @@flag and @@other: put one annotation directly on each class variable write") { semantic thread_local_example("@[ThreadLocal]; (@@flag = 1; (1; @@other = 2))") }
       end
     end
   end

@@ -1,5 +1,7 @@
 require "../../spec_helper"
 
+private THREAD_LOCAL_WITHOUT_WRITE = "@[ThreadLocal] must precede a statement that writes a class variable, outside of any block or proc in it: put it directly on the class variable write"
+
 # Finds the list that starts with an annotation.
 private class AnnotatedListFinder < Visitor
   getter list : Expressions?
@@ -136,7 +138,7 @@ describe Crystal::Expressions do
 
     context "just past the boundary of the same expansion" do
       it "rejects the annotation before a write outside the parentheses" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") do
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) do
           semantic "class C; @@x = 0; macro mark; (1; @[ThreadLocal]); end; def self.f; mark; @@x = 1; end; end; C.f"
         end
       end
@@ -165,7 +167,7 @@ describe Crystal::Expressions do
     context "just past the boundary of the cloned group" do
       it "refuses to take a write from the next statement" do
         tree = Program.new.normalize(Parser.parse("class C; @@x = 0; def self.f; @[ThreadLocal]; (1; 2); @@x = 1; end; end; C.f"))
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") { semantic tree.clone }
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) { semantic tree.clone }
       end
     end
   end
@@ -186,7 +188,7 @@ describe Crystal::Normalizer do
 
     context "just past the boundary of a lowered statement" do
       it "refuses to take the write that follows the setter" do
-        expect_raises(Crystal::TypeException, "put it directly on the class variable write") do
+        expect_raises(Crystal::TypeException, THREAD_LOCAL_WITHOUT_WRITE) do
           semantic "class C; @@x = 0; def count; nil; end; def count=(value); end; def self.f; @[ThreadLocal]; new.count ||= 1; @@x = 2; end; end; C.f"
         end
       end

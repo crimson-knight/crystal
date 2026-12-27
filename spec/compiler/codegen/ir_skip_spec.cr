@@ -434,7 +434,7 @@ describe Crystal::CodeGenVisitor do
     context "just past the boundary with one call for both types" do
       it "rechecks the virtual read" do
         with_grouped_reader("@@flag", "[Parent.new, Child.new].sum(&.flag)") do |project|
-          expect_raises(Crystal::TypeException, "thread local class variable @@flag") { project.build }
+          expect_raises(Crystal::TypeException, "thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own") { project.build }
         end
       end
     end
@@ -460,7 +460,7 @@ describe Crystal::CodeGenVisitor do
     context "just past the boundary with a virtual address" do
       it "reports the original location on replay" do
         with_grouped_reader("pointerof(@@flag).value", "[Parent.new, Child.new].sum(&.flag)") do |project|
-          error = expect_raises(Crystal::TypeException, "thread local class variable @@flag") { project.build }
+          error = expect_raises(Crystal::TypeException, "thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own") { project.build }
           {error.line_number, error.column_number}.should eq({4, 15})
         end
       end
