@@ -10,6 +10,12 @@ class Crystal::WasmGC::Lowering
     @frame = frame
     read_choice(value, following(later, 0_u32), [Consumer.new(target, observes, updates)], restricted: restricted)
   end
+
+  # Runs the source diagnostic used at the transfer point.
+  def delayed_home_for_spec(frame : Frame, value : ASTNode, later : Array(ASTNode), target : Type) : Bool
+    @frame = frame
+    delayed_home?(value, following(later, 0_u32), [Consumer.new(target, true)])
+  end
 end
 
 # An order is a list of up to four distinct assignments. The three high
@@ -53,6 +59,44 @@ private def pending_frame(program : Crystal::Program, storage : Crystal::Type) :
 end
 
 describe Crystal::WasmGC::Frame do
+  describe "#record_proc_assignment" do
+    it "leaves a different slot alone when the first one is reassigned" do
+      frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
+      first = frame.reserve
+      second = frame.reserve
+      held = Crystal::ProcLiteral.new
+      frame.record_proc_assignment(first, Crystal::ProcLiteral.new)
+      frame.record_proc_assignment(second, held)
+      frame.record_proc_assignment(first, held)
+      frame.known_proc_literal(first).should be_nil
+      frame.known_proc_literal(second).should be(held)
+    end
+
+    context "at the boundary" do
+      it "records a first assignment at the last representable index" do
+        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, UInt32::MAX)
+        slot = frame.reserve
+        slot.should eq(UInt32::MAX)
+        frame.known_proc_literal(slot).should be_nil
+        literal = Crystal::ProcLiteral.new
+        frame.record_proc_assignment(slot, literal)
+        frame.known_proc_literal(slot).should be(literal)
+      end
+    end
+
+    context "just past the boundary" do
+      it "leaves the last assignment intact if allocating the next slot overflows" do
+        frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, UInt32::MAX)
+        last = frame.reserve
+        held = Crystal::ProcLiteral.new
+        frame.record_proc_assignment(last, held)
+        expect_raises(OverflowError) { frame.record_proc_assignment(frame.reserve, held) }
+        frame.known_proc_literal(last).should be(held)
+        frame.known_proc_literal(0_u32).should be_nil
+      end
+    end
+  end
+
   describe "#known_proc_literal" do
     it "keeps the first direct assignment until the same slot is written again" do
       frame = Crystal::WasmGC::Frame.new(Crystal::Program.new, 0_u32)
@@ -230,6 +274,12 @@ describe Crystal::WasmGC::Lowering do
           "A call can clear a captured value even without a visible assignment"
         compiler.read_for_spec(frame, value, later, program.int32, observes: false).snapshot?.should be_true
         compiler.read_for_spec(frame, value, later, program.int32, restricted: true).unproven?.should be_true
+        value.location = Crystal::Location.new("capture.cr", 4, 7)
+        error = expect_raises(Crystal::TypeException, /does not support a delayed read of .* across a possible replacement/) do
+          compiler.delayed_home_for_spec(frame, value, later, program.int32)
+        end
+        error.line_number.should eq(4)
+        error.column_number.should eq(7)
       end
     end
   end
