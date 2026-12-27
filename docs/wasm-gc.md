@@ -72,26 +72,26 @@ The compiler points to the pending expression if it cannot prove a safe transfer
 
 ## Ladder
 
-The compiler and prelude at `3e72e88a5` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
+The compiler and prelude at `2256eccee` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
 
 | Rung | Behavior | Evidence | Bytes |
 | --- | --- | --- | ---: |
-| 01 | Literal line | Pass | 776 |
-| 02 | Checked arithmetic and overflow rescue | Pass | 8,274 |
-| 03 | While, conditionals and recursion | Pass | 1,041 |
-| 04 | Mutable class instances | Pass | 1,187 |
-| 05 | Virtual dispatch | Pass | 1,080 |
-| 06 | Nilable and reference unions | Pass | 1,423 |
-| 07 | Mixed unions | Pass | 1,315 |
-| 08 | Generic specializations | Pass | 991 |
-| 09 | Struct assignment | Pass | 1,283 |
-| 10 | Yield, break and next | Pass | 1,233 |
-| 11 | Independent captured state | Pass | 1,334 |
-| 12 | Raise, rescue and ensure | Pass | 1,272 |
-| 13 | String building and UTF-8 indexing | Pass | 3,528 |
-| 14 | Array growth and bounds | Pass | 3,401 |
-| 15 | Hash update and missing lookup | Pass | 4,972 |
-| 16 | Retained linked graph under allocation | Pass | 1,558 |
+| 01 | Literal line | Pass | 779 |
+| 02 | Checked arithmetic and overflow rescue | Pass | 8,277 |
+| 03 | While, conditionals and recursion | Pass | 1,044 |
+| 04 | Mutable class instances | Pass | 1,190 |
+| 05 | Virtual dispatch | Pass | 1,083 |
+| 06 | Nilable and reference unions | Pass | 1,426 |
+| 07 | Mixed unions | Pass | 1,318 |
+| 08 | Generic specializations | Pass | 994 |
+| 09 | Struct assignment | Pass | 1,286 |
+| 10 | Yield, break and next | Pass | 1,236 |
+| 11 | Independent captured state | Pass | 1,337 |
+| 12 | Raise, rescue and ensure | Pass | 1,275 |
+| 13 | String building and UTF-8 indexing | Pass | 3,531 |
+| 14 | Array growth and bounds | Pass | 3,404 |
+| 15 | Hash update and missing lookup | Pass | 4,975 |
+| 16 | Retained linked graph under allocation | Pass | 1,561 |
 
 A separate test checks that two closures sharing one captured variable observe each other’s writes and later assignments by the caller. The closure holds a function reference and an environment of managed cells. The release-mode hello module wrote the same line. An uncaught raise wrote only its message and LF on fd 2 and exited 1.
 
