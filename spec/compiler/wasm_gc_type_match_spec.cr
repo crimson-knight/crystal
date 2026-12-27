@@ -252,3 +252,82 @@ describe Crystal::WasmGC::TypePlanner do
     end
   end
 end
+
+describe Crystal::WasmGC::SemanticChecks do
+  describe ".check_query" do
+    it "checks the library family for every receiver before answering a runtime or macro query" do
+      program = semantic(<<-'CRYSTAL').program
+        class String
+          def bytesize : Int32
+            0
+          end
+          def wasm_bytes : Nil
+          end
+          class Builder
+          end
+        end
+        class Output < String::Builder
+        end
+        class Application
+          def wasm_bytes : Nil
+          end
+        end
+        struct Record
+        end
+        nil
+        CRYSTAL
+      # The column lists the queries for which the frontend has enough
+      # information to answer either true or false. A local method with
+      # the same spelling as a managed helper is an application method.
+      receivers = [
+        {program.string, %w(finalize bytesize call)},
+        {program.int32, %w(finalize bytesize)},
+        {program.char, %w(finalize)},
+        {program.types["Output"], %w(finalize)},
+        {program.types["Application"], %w(finalize bytesize call wasm_bytes absent)},
+        {program.types["Record"], %w(finalize bytesize call wasm_bytes absent)},
+      ]
+      cases = 0_u8
+      receivers.each do |receiver, answerable|
+        %w(finalize bytesize call wasm_bytes absent inspect to_s).each do |name|
+          {false, true}.each do |compile_time|
+            node = Crystal::Var.new("receiver")
+            node.location = Crystal::Location.new("query.cr", 3, 8)
+            refused = false
+            begin
+              Crystal::WasmGC::SemanticChecks.check_query(node, receiver, name, program, macro_query: compile_time)
+            rescue error : Crystal::TypeException
+              refused = true
+              query = compile_time ? "has_method?" : "responds_to?"
+              error.line_number.should eq(3)
+              error.column_number.should eq(8)
+              (error.message || "").should contain("wasm32-gc does not support #{query}(:#{name}) on #{receiver}")
+            end
+            refused.should eq(!answerable.includes?(name)),
+              "A method query must respect its receiver's native ancestors and its own declarations"
+            cases += 1_u8
+          end
+        end
+      end
+      cases.should eq(84)
+    end
+
+    context "at the boundary" do
+      it "accepts the two resolved answers for a String or integer receiver" do
+        program = semantic("class String\n  def bytesize : Int32\n    0\n  end\nend").program
+        receiver = program.union_of(program.string, program.int32)
+        Crystal::WasmGC::SemanticChecks.check_query(Crystal::Var.new("value"), receiver, "bytesize", program, macro_query: false).should be_nil
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses a union if even one member lacks its native bytesize" do
+        program = Crystal::Program.new
+        receiver = program.union_of(program.int32, program.char)
+        expect_raises(Crystal::TypeException, /does not support has_method\?\(:bytesize\) on Char/) do
+          Crystal::WasmGC::SemanticChecks.check_query(Crystal::Var.new("value"), receiver, "bytesize", program, macro_query: true)
+        end
+      end
+    end
+  end
+end
