@@ -98,7 +98,7 @@ module Crystal::WasmGC::TransferPrograms
   # Each route evaluates two operations. A single reachable write matters
   # even if the next operation restores the old value. Passing only a tag
   # to a method that ignores an argument observes no payload.
-  def self.each(program : Program, owner : Type, & : Row -> Nil) : Nil
+  def self.each(program : Program, owner : Type, &check : Row -> Nil) : Nil
     storage = owner.lookup_instance_var("@entry").type
     frame = Frame.new(owner, 0_u32)
     bind(frame, "value", storage)
@@ -126,7 +126,7 @@ module Crystal::WasmGC::TransferPrograms
                 consumes = observes || site.exit? || site.handler?
                 reads = consumes ? source.reads : 0_u8
                 exact = storage == intermediate && storage == result
-                yield Row.new(reads, source.parent, writes, exact, choice)
+                check.call(Row.new(reads, source.parent, writes, exact, choice))
               end
             end
           end

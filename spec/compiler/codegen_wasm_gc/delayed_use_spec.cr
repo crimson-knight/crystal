@@ -13,6 +13,317 @@ private def delayed_error(source : String) : String
   message
 end
 
+# Keep both compiler modes at the source of the pending value.
+private def check_pending_error(source : String, line : UInt8, column : UInt8, type : String) : Nil
+  message = "Error: wasm32-gc does not support a delayed read of #{type} across a possible replacement"
+  {false, true}.each do |release|
+    error = expect_raises(ManagedCompilationError, "refusal.cr:#{line}:#{column}") do
+      compile_refusal(source, release: release)
+    end
+    (error.message || "").lines.last.should eq(message)
+  end
+end
+
+describe "WasmGC pending places" do
+  before_each { require_wasm_gc_tools }
+
+  describe "#exit_home?" do
+    it "observes a rescue name binding after either original tag" do
+      source = <<-'CRYSTAL'
+        def pick(flag : Bool) : Int32 | Exception
+          value = flag ? 1 : Exception.new("old")
+          begin
+            return value
+          ensure
+            begin
+              raise "new"
+            rescue value
+            end
+          end
+        end
+        def show(flag : Bool) : Nil
+          result = pick(flag)
+          if result.is_a?(Exception)
+            puts result.message
+          else
+            puts result
+          end
+        end
+        show(true)
+        show(false)
+        CRYSTAL
+      run_managed_source(source).should eq("new\nnew\n")
+      run_managed_source(source, release: true).should eq("new\nnew\n")
+    end
+
+    context "at the boundary" do
+      it "keeps a reference receiver's field live through a compatible write in ensure" do
+        source = <<-'CRYSTAL'
+          class Holder
+            def initialize(@entry : Int32 | String)
+            end
+            def entry : Int32 | String
+              @entry
+            end
+            def replace(@entry : Int32 | String) : Nil
+            end
+          end
+          def pick(flag : Bool) : Int32 | String
+            holder = Holder.new(flag ? 1 : "before")
+            begin
+              return holder.entry
+            ensure
+              holder.replace(8)
+            end
+          end
+          result = pick(true)
+          if result.is_a?(Int32)
+            puts result
+          else
+            puts result
+          end
+          CRYSTAL
+        run_managed_source(source).should eq("8\n")
+        run_managed_source(source, release: true).should eq("8\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "rejects a narrowed return widened into a method result or an inline block join" do
+        check_pending_error(<<-'CRYSTAL', 8, 12, "Tag")
+          struct Tag
+            def initialize(@number : Int32)
+            end
+          end
+          def pick(flag : Bool) : Tag | Int32
+            value = flag ? Tag.new(1) : 2
+            begin
+              return value if value.is_a?(Tag)
+            ensure
+              value = 9
+            end
+            0
+          end
+          puts pick(true).is_a?(Tag)
+          CRYSTAL
+        check_pending_error(<<-'CRYSTAL', 9, 12, "Tag")
+          struct Tag
+            def initialize(@number : Int32)
+            end
+          end
+          def pick(flag : Bool, &) : Tag
+            value = flag ? Tag.new(1) : nil
+            yield
+            begin
+              return value if value
+            ensure
+              value = nil
+            end
+            Tag.new(0)
+          end
+          def run(stop : Bool) : Nil
+            result = pick(true) { break nil if stop }
+            puts result.nil?
+          end
+          run(false)
+          CRYSTAL
+      end
+
+      it "refuses dispatch across a rescue that writes the argument slot" do
+        check_pending_error(<<-'CRYSTAL', 9, 8, "(Exception | Int32)")
+          def show(value : Int32, order : Int32) : Nil
+            puts value
+          end
+          def show(value : Exception, order : Int32) : Nil
+            puts value.message
+          end
+          def run(flag : Bool) : Nil
+            value = flag ? 1 : Exception.new("old")
+            show(value, (begin
+              raise "new"
+            rescue value
+              0
+            end))
+          end
+          run(true)
+          CRYSTAL
+      end
+
+      it "refuses a hidden place returned by yield or by a compound yielding body" do
+        check_pending_error(<<-'CRYSTAL', 3, 5, "(Int32 | Nil)")
+          def hand(clear : Proc(Nil), &) : Int32?
+            begin
+              yield
+            ensure
+              clear.call
+            end
+          end
+          def run(flag : Bool) : Nil
+            value = flag ? 7 : nil
+            clear = -> { value = nil }
+            puts hand(clear) { value }.nil?
+          end
+          run(true)
+          CRYSTAL
+        check_pending_error(<<-'CRYSTAL', 15, 12, "(Int32 | Nil)")
+          class Holder
+            def initialize(@entry : Int32?)
+            end
+            def hand(&) : Int32?
+              yield
+              @entry
+            end
+            def clear : Nil
+              @entry = nil
+            end
+          end
+          def pick(flag : Bool) : Int32?
+            holder = Holder.new(flag ? 7 : nil)
+            begin
+              holder.hand { }
+            ensure
+              holder.clear
+            end
+          end
+          puts pick(true).nil?
+          CRYSTAL
+      end
+    end
+  end
+
+  describe "#stable_owner?" do
+    it "rejects replacement of the struct holding a delayed field during a call or ensure" do
+      check_pending_error(<<-'CRYSTAL', 16, 15, "(Int32 | String)")
+        struct Holder
+          def initialize(@entry : Int32 | String)
+          end
+          def entry : Int32 | String
+            @entry
+          end
+        end
+        def show(value : Int32, order : Int32) : Nil
+          puts value
+        end
+        def show(value : String, order : Int32) : Nil
+          puts value
+        end
+        def run(flag : Bool) : Nil
+          holder = Holder.new(flag ? 1 : "before")
+          replacement = Holder.new(8)
+          show(holder.entry, (holder = replacement; 0))
+        end
+        run(true)
+        CRYSTAL
+      check_pending_error(<<-'CRYSTAL', 12, 19, "(Int32 | String)")
+        struct Holder
+          def initialize(@entry : Int32 | String)
+          end
+          def entry : Int32 | String
+            @entry
+          end
+        end
+        def pick(flag : Bool) : Int32 | String
+          holder = Holder.new(flag ? 1 : "before")
+          replacement = Holder.new(8)
+          begin
+            return holder.entry
+          ensure
+            holder = replacement
+          end
+        end
+        puts pick(true).is_a?(String)
+        CRYSTAL
+    end
+
+    context "at the boundary" do
+      it "preserves a fixed struct receiver across a write to a different local" do
+        source = <<-'CRYSTAL'
+          struct Holder
+            def initialize(@entry : Int32?)
+            end
+            def entry : Int32?
+              @entry
+            end
+          end
+          def pick(flag : Bool) : Int32?
+            holder = Holder.new(flag ? 1 : nil)
+            other = Holder.new(3)
+            begin
+              return holder.entry
+            ensure
+              other = Holder.new(8)
+              puts other.entry || 0
+            end
+          end
+          puts pick(true) || 0
+          CRYSTAL
+        run_managed_source(source).should eq("8\n1\n")
+        run_managed_source(source, release: true).should eq("8\n1\n")
+      end
+    end
+
+    context "just past the boundary" do
+      it "checks a replaced mixed parent of a concrete field before entering the receiver block" do
+        check_pending_error(<<-'CRYSTAL', 19, 17, "Tag")
+          struct Tag
+            def initialize(@number : Int32)
+            end
+            def run(&) : Int32
+              yield
+              @number
+            end
+          end
+          struct Holder
+            def initialize(@tag : Tag)
+            end
+            def tag : Tag
+              @tag
+            end
+          end
+          def run(flag : Bool) : Nil
+            holder = flag ? Holder.new(Tag.new(1)) : 2
+            if holder.is_a?(Holder)
+              puts holder.tag.run { holder = 8; holder = Holder.new(Tag.new(9)) }
+            end
+          end
+          run(true)
+          CRYSTAL
+      end
+
+      it "refuses a narrowed struct getter detached by a sibling assignment" do
+        check_pending_error(<<-'CRYSTAL', 19, 21, "(Int32 | Nil)")
+          struct One
+            def initialize(@entry : Int32?)
+            end
+            def entry : Int32?
+              @entry
+            end
+          end
+          struct Two
+            def initialize(@entry : Int32?)
+            end
+            def entry : Int32?
+              @entry
+            end
+          end
+          def pick(flag : Bool) : Int32?
+            holder = flag ? One.new(7) : Two.new(3)
+            begin
+              if holder.is_a?(One)
+                return holder.entry
+              end
+            ensure
+              holder = Two.new(nil)
+            end
+            0
+          end
+          puts pick(true).nil?
+          CRYSTAL
+      end
+    end
+  end
+end
+
 describe "WasmGC delayed transfers" do
   before_each { require_wasm_gc_tools }
 
