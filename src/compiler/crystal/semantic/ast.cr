@@ -1149,6 +1149,29 @@ module Crystal
     # to global and class variables.
     property? thread_local = false
 
+    # Makes this class variable thread local for the types that inherit it too.
+    # They copy the variable when they first use it, which can be before or after
+    # the method that has the annotation is typed (see
+    # `ClassVarContainer#lookup_class_var?`).
+    def make_thread_local : Nil
+      return if thread_local?
+
+      @thread_local = true
+      each_observer do |observer|
+        observer.make_thread_local if observer.is_a?(MetaTypeVar) && observer.name == name
+      end
+
+      # A virtual type writes to the variable of the type that `self` has.
+      base_type =
+        case owner = self.owner
+        when VirtualType          then owner.base_type
+        when VirtualMetaclassType then owner.instance_type.base_type
+        end
+      if (container = base_type.try(&.class_var_owner)).is_a?(ClassVarContainer)
+        container.lookup_class_var(name).make_thread_local
+      end
+    end
+
     # Is this variable "unsafe" (no need to check if it was initialized)?
     property? uninitialized = false
 
@@ -1363,7 +1386,7 @@ module Crystal
     # b.cr`). A `skip_file` in one of those sources ends that source alone
     # (see `TopLevelVisitor#visit(Expressions)`); in any other `Expressions`
     # it ends the rest of the list.
-    property? holds_the_sources_given_to_the_compiler = false
+    flag_property? holds_the_sources_given_to_the_compiler, 2
   end
 
   # Fictitious node that means "all these nodes come from this file"
