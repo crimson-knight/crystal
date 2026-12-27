@@ -303,30 +303,66 @@ module Crystal::System::Thread
     # Darwin returns a descriptor as the handle and ignores O_CLOEXEC
     # in sem_open. Apply FD_CLOEXEC before leaving the process lock.
     def self.open_private_semaphore(sem_name : String) : LibC::SemT*
+      acquire_semaphore(sem_name, DarwinSemaphores.new)
+    end
+
+    # The OS and the spec's recording implementation execute this same
+    # sequence. Only the primitive operations differ.
+    private def self.acquire_semaphore(sem_name : String, system : T) : LibC::SemT* forall T
       sem_name.check_no_null_byte("sem_name")
       raise RuntimeError.from_os_error("sem_open", Errno::EINVAL) if sem_name.empty?
-      with_semaphore_lock do
-        handle = LibC.sem_open(sem_name, LibC::O_CREAT | LibC::O_EXCL, 0o644_u32, 0_u32)
+      with_semaphore_lock(system) do
+        handle = system.open(sem_name, LibC::O_CREAT | LibC::O_EXCL)
         raise RuntimeError.from_errno("sem_open") if handle == Pointer(LibC::SemT).new(-1.to_u64!) # LibC::SEM_FAILED
         begin
-          LibC.sem_unlink(sem_name)
+          system.unlink(sem_name)
           fd = handle.address.to_i32
-          flags = Crystal::System::FileDescriptor.fcntl(fd, LibC::F_GETFD)
-          Crystal::System::FileDescriptor.fcntl(fd, LibC::F_SETFD, flags | LibC::FD_CLOEXEC)
+          flags = system.read_flags(fd)
+          system.set_flags(fd, flags | LibC::FD_CLOEXEC)
           handle
         rescue exception
-          LibC.sem_close(handle)
+          system.close(handle)
           raise exception
         end
       end
     end
 
-    private def self.with_semaphore_lock(& : -> LibC::SemT*) : LibC::SemT*
+    private def self.with_semaphore_lock(system : T, & : -> LibC::SemT*) : LibC::SemT* forall T
       # The main thread initializes its handle before Thread.current
       # exists. Initializing the process lock then would reenter Thread.current
       # through Crystal.once. Worker creation runs in an initialized thread.
-      return yield unless current_thread?
-      Crystal::System::Process.lock_read { yield }
+      return yield unless system.initialized?
+      system.lock_read { yield }
+    end
+
+    private struct DarwinSemaphores
+      def initialized? : Bool
+        !!Crystal::System::Thread.current_thread?
+      end
+
+      def lock_read(& : -> LibC::SemT*) : LibC::SemT*
+        Crystal::System::Process.lock_read { yield }
+      end
+
+      def open(name : String, flags : Int32) : LibC::SemT*
+        LibC.sem_open(name, flags, 0o644_u32, 0_u32)
+      end
+
+      def unlink(name : String) : Nil
+        raise RuntimeError.from_errno("sem_unlink") if LibC.sem_unlink(name) == -1
+      end
+
+      def read_flags(fd : Int32) : Int32
+        Crystal::System::FileDescriptor.fcntl(fd, LibC::F_GETFD)
+      end
+
+      def set_flags(fd : Int32, flags : Int32) : Nil
+        Crystal::System::FileDescriptor.fcntl(fd, LibC::F_SETFD, flags)
+      end
+
+      def close(handle : LibC::SemT*) : Nil
+        LibC.sem_close(handle)
+      end
     end
   {% end %}
 

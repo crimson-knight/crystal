@@ -987,6 +987,11 @@ jobs:
         timeout-minutes: 25
         run: make std_spec threads=1
 
+      - name: Verify Darwin wait-handle transitions and descriptor flags
+        if: matrix.part == 'std'
+        timeout-minutes: 5
+        run: /usr/bin/ruby --disable-gems scripts/check_darwin_semaphore.rb --check
+
       - name: Primitives specs
         if: matrix.part == 'std'
         timeout-minutes: 15
