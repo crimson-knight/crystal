@@ -23,6 +23,10 @@ private def build_balanced_and_tree(depth : UInt8) : Crystal::ASTNode
   Crystal::And.new(build_balanced_and_tree(depth - 1_u8), build_balanced_and_tree(depth - 1_u8))
 end
 
+private def within_walk_budget?(requested : UInt64) : Bool
+  0_u64 < requested < 1_024_u64
+end
+
 private def build_single_chain(length : UInt16) : Crystal::ASTNode
   node : Crystal::ASTNode = Crystal::BoolLiteral.new(true)
   length.times do
@@ -49,13 +53,17 @@ describe Crystal::FrontendAstDepth do
       end
 
       it "checks a 1,023-node balanced tree within the allocation budget" do
-        fixed_tree = build_balanced_and_tree(10_u8)
-        Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/warmup.cr")
+        # The process-wide collector counter can report an entire allocation
+        # batch on a single walk (#727). Count requests in a separate program.
+        probe = File.read(compiler_datapath("frontend_ast_depth_allocations.cr"))
+        largest = run(probe, inject_primitives: false).to_u64
+        within_walk_budget?(largest).should(be_true, "expected 1 to 1,023 requested bytes per walk, got #{largest}")
+      end
 
-        before_bytes = GC.stats.total_bytes
-        Crystal::FrontendAstDepth.check(fixed_tree, "/app/budget.cr")
-        allocated_bytes = GC.stats.total_bytes - before_bytes
-        allocated_bytes.should be < 1_024_u64
+      it "accepts 1,023 bytes and rejects 1,024 bytes or a missing measurement" do
+        within_walk_budget?(1_023_u64).should be_true
+        within_walk_budget?(1_024_u64).should be_false
+        within_walk_budget?(0_u64).should be_false
       end
     end
 
