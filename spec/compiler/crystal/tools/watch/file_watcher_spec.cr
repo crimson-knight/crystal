@@ -259,6 +259,56 @@ end
     end
 
     describe "#watch" do
+      it "keeps the old native subscription live after a rejected replacement with a NUL" do
+        with_tempfile("old-nul", "partial-nul") do |original, partial|
+          File.write(original, "one")
+          File.write(partial, "two")
+          watcher = NativeWatch.new(1.millisecond)
+          begin
+            watcher.watch(Set{original})
+            held = watcher.@watched_fds[original]
+            expect_raises(ArgumentError, "String contains null byte") do
+              watcher.watch(Set{partial, "bad\0name"})
+            end
+            File.write(original, "changed")
+            changed_paths(watcher).should eq([original])
+            watcher.@polling.should be_nil
+            watcher.@watched_fds.keys.should eq([original])
+            watcher.@watched_fds[original].should eq(held)
+            watcher.@fd_to_path.keys.should eq([held])
+            watcher.@fd_to_path[held].should eq(original)
+          ensure
+            watcher.close
+          end
+        end
+      end
+
+      it "keeps the old native subscription live after a rejected replacement with a failed fallback" do
+        with_tempfile("old-loop", "partial-loop", "rejected-loop") do |original, partial, fault|
+          File.write(original, "one")
+          File.write(partial, "two")
+          File.symlink(fault, fault)
+          watcher = NativeWatch.new(1.millisecond)
+          begin
+            watcher.watch(Set{original})
+            held = watcher.@watched_fds[original]
+            error = expect_raises(File::Error) do
+              watcher.watch(Set{partial, fault})
+            end
+            error.os_error.should eq(Errno::ELOOP)
+            File.write(original, "changed")
+            changed_paths(watcher).should eq([original])
+            watcher.@polling.should be_nil
+            watcher.@watched_fds.keys.should eq([original])
+            watcher.@watched_fds[original].should eq(held)
+            watcher.@fd_to_path.keys.should eq([held])
+            watcher.@fd_to_path[held].should eq(original)
+          ensure
+            watcher.close
+          end
+        end
+      end
+
       it "releases the old registrations and the triggering descriptor before polling every path" do
         with_tempfile("first", "last") do |first, last|
           File.write(first, "one")

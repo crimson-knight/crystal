@@ -24,8 +24,8 @@ private class WatchSession
     end
   end
 
-  def wait_for(marker : String, count : UInt8 = 1_u8) : String
-    deadline = Time.instant + 90.seconds
+  def wait_for(marker : String, count : UInt8 = 1_u8, *, within : Time::Span = 90.seconds) : String
+    deadline = Time.instant + within
     loop do
       text = File.read(@log)
       return text if text.lines.count { |line| line.includes?(marker) } >= count
@@ -60,6 +60,25 @@ private class WatchSession
 end
 
 describe "crystal watch" do
+  it "compiles the corrected entry after a failed first compile" do
+    with_tempfile("watch-first-error") do |directory|
+      Dir.mkdir(directory)
+      source = File.join(directory, "corrected.cr")
+      File.write(source, "value =\n")
+      watch = WatchSession.new(directory, ["--poll", "corrected.cr"], 256_u16, 1_u8)
+      begin
+        watch.wait_for("Watching for changes...").should contain("Compilation failed")
+        File.write(source, "STDOUT.puts \"recovered\"\n")
+        watch.wait_for("[watch] Compiling ", 2_u8, within: 8.seconds)
+        watch.wait_for("Watching for changes...", 2_u8).should contain("Compiled successfully")
+        Process.capture(File.join(directory, "corrected")).should eq("recovered\n")
+        watch.interrupt
+      ensure
+        watch.finish
+      end
+    end
+  end
+
   it "launches the local executable outside PATH with its arguments and replaces it after an edit" do
     with_tempfile("watch program") do |directory|
       Dir.mkdir(directory)
