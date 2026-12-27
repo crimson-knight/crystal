@@ -155,6 +155,12 @@ private class SkipProgram
   end
 
   def build(verify : Bool = false, line_patch : Bool = true) : Crystal::IrSkip::Stats
+    compiler = compile_program(verify, line_patch)
+    compiler.last_ir_skip_stats || raise "the build kept no keys"
+  end
+
+  # Returns the driver so a whole-program hit can be checked before IR generation.
+  def compile_program(verify : Bool, line_patch : Bool) : Crystal::Compiler
     compiler = Crystal::Compiler.new
     compiler.incremental = true
     compiler.n_threads = 2
@@ -162,7 +168,7 @@ private class SkipProgram
     compiler.line_patch = line_patch
     ENV["CRYSTAL_SPEC_COMPILER_FLAGS"]?.try { |flags| compiler.flags.concat(flags.split) }
     compiler.compile(Crystal::Compiler::Source.new(program, File.read(program)), executable)
-    compiler.last_ir_skip_stats || raise "the build kept no keys"
+    compiler
   end
 
   def output : String
@@ -306,6 +312,48 @@ describe "Code gen: skipping IR generation for unchanged modules" do
     end
   end
 
+  it "generates a method again when a class variable it picks by type became thread local (#543)" do
+    with_tempfile("ir_skip_thread_local_picked_by_type") do |directory|
+      skip_program = SkipProgram.new(directory)
+      File.write(skip_program.program, <<-CRYSTAL)
+        class Parent
+          @@flag = 0
+
+          def flag
+            @@flag
+          end
+
+          def self.mark
+            # shared
+            @@flag = 1
+          end
+        end
+
+        class Child < Parent
+        end
+
+        Child.mark
+        puts [Parent.new, Child.new].sum(&.flag)
+        CRYSTAL
+      skip_program.build
+      skip_program.output.should eq("1\n")
+
+      skip_program.edit("program.cr", "# shared", "@[ThreadLocal]")
+      error = expect_raises(Crystal::TypeException) { skip_program.build }
+      error.message.should eq("thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own")
+      {error.line_number, error.column_number}.should eq({5, 5})
+
+      skip_program.edit("program.cr", "@[ThreadLocal]", "# shared")
+      skip_program.compile_program(verify: false, line_patch: true).compilation_skipped?.should be_true
+      skip_program.output.should eq("1\n")
+
+      # A distinct source with the same semantics exercises the IR cache too.
+      skip_program.comment("program.cr")
+      skip_program.build.skipped_units.should be > 10
+      skip_program.output.should eq("1\n")
+    end
+  end
+
   it "generates a module again when it is asked for another function" do
     with_skip_program("ir_skip_new_function") do |skip_program|
       skip_program.edit("bystander.cr", "class Bystander\n", "class Bystander\n  def other\n    ARGV.size &+ 1\n  end\n\n")
@@ -350,6 +398,91 @@ describe "Code gen: skipping IR generation for unchanged modules" do
           skip_program.build(verify: true)
         end
         error.message.to_s.should contain("Bystander: every key matched, but the bitcode differs")
+      end
+    end
+  end
+end
+
+# Reuse a call to an unchanged reader while a different method gains a tag.
+private def with_grouped_reader(read : String, calls : String, & : SkipProgram ->) : Nil
+  with_tempfile("ir_skip_grouped_reader") do |directory|
+    project = SkipProgram.new(directory)
+    File.write(project.program, <<-CRYSTAL)
+      class Parent
+        @@flag = 0
+        def flag
+          #{read}
+        end
+        def self.mark
+          # shared
+          (saved = 1; @@flag = saved)
+        end
+      end
+      class Child < Parent
+      end
+      def total
+        #{calls}
+      end
+      Child.mark
+      puts total
+      CRYSTAL
+    project.build
+    project.output.should eq("1\n")
+    project.edit("program.cr", "# shared", "@[ThreadLocal]")
+    yield project
+  end
+end
+
+describe Crystal::CodeGenVisitor do
+  describe "#request_target_def_fun" do
+    it "replays the call to the concrete reader" do
+      with_grouped_reader("@@flag", "Child.new.flag") do |project|
+        project.build.skipped_units.should be > 0
+        project.output.should eq("1\n")
+      end
+    end
+
+    context "at the boundary with a call per type" do
+      it "keeps the target of each call" do
+        with_grouped_reader("@@flag", "Parent.new.flag &+ Child.new.flag") do |project|
+          project.build
+          project.output.should eq("1\n")
+        end
+      end
+    end
+
+    context "just past the boundary with one call for both types" do
+      it "rechecks the virtual read" do
+        with_grouped_reader("@@flag", "[Parent.new, Child.new].sum(&.flag)") do |project|
+          expect_raises(Crystal::TypeException, "thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own") { project.build }
+        end
+      end
+    end
+  end
+
+  describe "#request_class_var_pointer_in_main" do
+    it "reuses the concrete address after marking the group" do
+      with_grouped_reader("pointerof(@@flag).value", "Child.new.flag") do |project|
+        project.build.skipped_units.should be > 0
+        project.output.should eq("1\n")
+      end
+    end
+
+    context "at the boundary with two addresses" do
+      it "keeps one address per type" do
+        with_grouped_reader("pointerof(@@flag).value", "Parent.new.flag &+ Child.new.flag") do |project|
+          project.build
+          project.output.should eq("1\n")
+        end
+      end
+    end
+
+    context "just past the boundary with a virtual address" do
+      it "reports the original location on replay" do
+        with_grouped_reader("pointerof(@@flag).value", "[Parent.new, Child.new].sum(&.flag)") do |project|
+          error = expect_raises(Crystal::TypeException, "thread local class variable @@flag can't be reached by one call on Parent and its subclasses yet: call each class on its own") { project.build }
+          {error.line_number, error.column_number}.should eq({4, 15})
+        end
       end
     end
   end

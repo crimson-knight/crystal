@@ -293,6 +293,7 @@ class Crystal::CodeGenVisitor
         class_var = walk.list_of_class_vars[entry.subject_index]?
         return "a class variable of the trace is not among the class variables of the def" unless class_var
         return "#{class_var.name} is in another state than when the trace was recorded" unless ir_class_var_state(class_var) == entry.detail
+        return "#{class_var.name} is thread local and picked by type" if picks_thread_local_by_type?(class_var)
 
         request_class_var_pointer_in_main(class_var)
       in .metaclass?

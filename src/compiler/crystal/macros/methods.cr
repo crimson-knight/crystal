@@ -486,14 +486,13 @@ module Crystal
         node.raise "error executing macro 'run': #{error_message}"
       end
 
-      # The same query can select a new file outside the old tool's tree.
-      # Absolute names have exactly one candidate, already fingerprinted.
+      # find_source_file already recorded the interpreter's lookup. The
+      # generator also needs the selection to recheck its own publication.
       unless original_filename.starts_with?('/')
         origin = @location.try &.original_filename
         selected = [filename]
         query = Program::RecordedRequire.new(original_filename, origin, selected)
         @program.record_generator_selection(query)
-        @program.infer_reuse_record.try &.add_require(original_filename, origin, selected)
       end
 
       run_args = [] of String
