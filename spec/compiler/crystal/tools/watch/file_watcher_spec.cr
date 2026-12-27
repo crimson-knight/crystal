@@ -1,6 +1,6 @@
 # crystal: strict
 require "spec"
-require "../../support/tempfile"
+require "../../../../support/tempfile"
 require "compiler/crystal/tools/watch/file_watcher"
 require "compiler/crystal/tools/watch/kqueue_watcher"
 require "compiler/crystal/tools/watch/inotify_watcher"
@@ -19,6 +19,199 @@ private def changed_paths(watcher : Crystal::Watch::FileWatcher) : Array(String)
   result
 ensure
   stop.try &.close
+end
+
+# Observe the point at which a poll or debounce timer would start. Closing
+# the stop channel there makes the cancellation test independent of timing.
+private class PausingWatch < Crystal::Watch::Polling
+  getter waiting = Channel(Nil).new(1)
+
+  @[Override]
+  protected def stopped_during?(duration : Time::Span, stop : Channel(Nil)) : Bool
+    @waiting.send(nil) if duration == 30.seconds
+    super
+  end
+end
+
+private def interrupt_pause(watcher : PausingWatch, debounce : Time::Span) : Array(String)
+  stop = Channel(Nil).new
+  changes = Channel(Array(String)).new(1)
+  spawn { changes.send(watcher.wait_for_changes(debounce, stop)) }
+  select
+  when watcher.waiting.receive
+    stop.close.should be_true
+    stop.close.should be_false
+  when timeout(3.seconds)
+    fail "The watch did not reach the requested pause"
+  end
+  select
+  when paths = changes.receive
+    paths
+  when timeout(3.seconds)
+    fail "An interrupted wait kept sleeping"
+  end
+ensure
+  stop.try &.close
+end
+
+describe Crystal::Watch::FileWatcher do
+  describe ".create" do
+    it "honors an explicit polling request" do
+      watcher = Crystal::Watch::FileWatcher.create(force_polling: true)
+      begin
+        watcher.should be_a(Crystal::Watch::Polling)
+      ensure
+        watcher.close
+      end
+    end
+
+    it "observes the first change on the default platform backend" do
+      with_tempfile("default-backend") do |path|
+        watcher = Crystal::Watch::FileWatcher.create(poll_interval: 1.millisecond)
+        begin
+          File.write(path, "before")
+          watcher.watch(Set{path})
+          File.write(path, "after")
+          changed_paths(watcher).should eq([path])
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "at the boundary of an empty set" do
+      it "lets a stopped session leave the default backend before any registration" do
+        watcher = Crystal::Watch::FileWatcher.create
+        begin
+          watcher.watch(Set(String).new)
+          stop = Channel(Nil).new
+          stop.close
+          watcher.wait_for_changes(Time::Span.zero, stop).should be_empty
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "just past the boundary of a usable file name" do
+      it "keeps a NUL out of the polling backend's system calls" do
+        watcher = Crystal::Watch::FileWatcher.create(force_polling: true)
+        begin
+          expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{"bad\0name"}) }
+        ensure
+          watcher.close
+        end
+      end
+    end
+  end
+end
+
+describe Crystal::Watch::Polling do
+  describe "#wait_for_changes" do
+    it "leaves a long poll on the first stop request" do
+      watcher = PausingWatch.new(30.seconds)
+      interrupt_pause(watcher, Time::Span.zero).should be_empty
+    end
+
+    context "at the boundary of delivering an observed change" do
+      it "cancels the pending batch during debounce" do
+        with_tempfile("debounce") do |path|
+          watcher = PausingWatch.new(1.millisecond)
+          begin
+            File.write(path, "before")
+            watcher.watch(Set{path})
+            File.write(path, "after")
+            interrupt_pause(watcher, 30.seconds).should be_empty
+            watcher.@fingerprints[path].should eq(::Digest::SHA256.digest("after"))
+          ensure
+            watcher.close
+          end
+        end
+      end
+    end
+
+    context "just past the boundary of a readable input" do
+      it "propagates a symlink error while waiting for a file change" do
+        pending! "requires Unix symlink error handling" unless {{ flag?(:unix) }}
+        with_tempfile("looping-path") do |path|
+          watcher = Crystal::Watch::FileWatcher.create(force_polling: true, poll_interval: 1.millisecond)
+          begin
+            File.write(path, "before")
+            watcher.watch(Set{path})
+            File.delete(path)
+            File.symlink(path, path)
+            expected = expect_raises(File::Error) { File.read(path) }
+            error = expect_raises(File::Error) { changed_paths(watcher) }
+            error.os_error.should eq(Errno::ELOOP)
+            error.message.should eq(expected.message)
+          ensure
+            watcher.close
+          end
+        end
+      end
+    end
+  end
+
+  describe "#watch" do
+    it "replaces the watched set, retaining a missing name for its first creation" do
+      with_tempfile("departed", "arriving") do |first, last|
+        watcher = Crystal::Watch::Polling.new(1.millisecond)
+        begin
+          File.write(first, "old")
+          watcher.watch(Set{first})
+          watcher.@fingerprints.keys.should eq([first])
+          watcher.watch(Set{last})
+          watcher.@fingerprints.keys.should eq([last])
+          watcher.@fingerprints[last].should be_nil
+          File.write(first, "ignored")
+          File.write(last, "new")
+          changed_paths(watcher).should eq([last])
+          watcher.@fingerprints[last].should eq(::Digest::SHA256.digest("new"))
+        ensure
+          watcher.close
+        end
+      end
+    end
+
+    context "at the boundary of a file disappearing" do
+      it "reports the deletion once and continues observing other files" do
+        with_tempfile("gone", "present") do |gone, present|
+          watcher = Crystal::Watch::Polling.new(1.millisecond)
+          begin
+            File.write(gone, "kept")
+            File.write(present, "original")
+            watcher.watch(Set{gone, present})
+            File.delete(gone)
+            changed_paths(watcher).should eq([gone])
+            File.write(present, "changed")
+            changed_paths(watcher).should eq([present])
+            File.write(gone, "back")
+            changed_paths(watcher).should eq([gone])
+          ensure
+            watcher.close
+          end
+        end
+      end
+    end
+
+    context "just past the boundary of a valid replacement set" do
+      it "keeps the original set when a new path contains a zero byte" do
+        with_tempfile("retained") do |path|
+          watcher = Crystal::Watch::Polling.new(1.millisecond)
+          begin
+            File.write(path, "old")
+            watcher.watch(Set{path})
+            expect_raises(ArgumentError, "String contains null byte") { watcher.watch(Set{"x\0"}) }
+            watcher.@fingerprints.keys.should eq([path])
+            File.write(path, "new")
+            changed_paths(watcher).should eq([path])
+          ensure
+            watcher.close
+          end
+        end
+      end
+    end
+  end
 end
 
 {% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) %}
