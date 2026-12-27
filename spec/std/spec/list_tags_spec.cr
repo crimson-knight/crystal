@@ -2,7 +2,7 @@ require "./spec_helper"
 
 describe Spec do
   describe "list_tags" do
-    it "lists the count of all tags", tags: %w[slow] do
+    it "lists the count of all tags", tags: %w[slow compile] do
       compile_and_run_source(<<-CRYSTAL, flags: %w(--no-debug), runtime_args: %w(--list-tags))[1].lines.should eq <<-OUT.lines
         require "spec"
 
@@ -54,7 +54,7 @@ describe Spec do
         OUT
     end
 
-    it "lists the count of slow tags", tags: %w[slow] do
+    it "lists the count of slow tags", tags: %w[slow compile] do
       compile_and_run_source(<<-CRYSTAL, flags: %w(--no-debug), runtime_args: %w(--list-tags --tag slow))[1].lines.should eq <<-OUT.lines
         require "spec"
 
@@ -105,7 +105,7 @@ describe Spec do
         OUT
     end
 
-    it "does nothing if there are no examples", tags: %w[slow] do
+    it "does nothing if there are no examples", tags: %w[slow compile] do
       compile_and_run_source(<<-CRYSTAL, flags: %w(--no-debug), runtime_args: %w(--list-tags))[1].lines.should eq <<-OUT.lines
         require "spec"
 

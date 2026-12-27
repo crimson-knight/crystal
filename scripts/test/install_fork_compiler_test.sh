@@ -42,3 +42,32 @@ run_slice "$digest"
 cmp original .build/crystal
 test -f ran-spec
 echo "ok   exact digest restores execute permission and runs the slice"
+
+# The extension is a compiler prerequisite. Exercise Make with known times
+# so this also distinguishes an equal timestamp from a later edit.
+mkdir -p src/llvm/ext
+object=src/llvm/ext/llvm_ext.o
+echo object > "$object"
+echo source > input.cr
+printf '%s\n' '.build/crystal: src/llvm/ext/llvm_ext.o input.cr' $'\t@exit 1' > Makefile
+touch -t 202501010001.00 .build/crystal "$object" input.cr
+make -q .build/crystal
+for input in "$object" input.cr; do
+  touch -t 202501010001.01 "$input"
+  result=0
+  make -q .build/crystal || result=$?
+  [ "$result" -eq 1 ]
+  EXPECTED_SHA256="$digest" "$installer"
+  make -q .build/crystal
+  cmp original .build/crystal
+  touch -t 202501010001.00 .build/crystal "$input"
+  echo "ok   installing after $input restores freshness"
+done
+mv "$object" saved-object
+result=0
+make -q .build/crystal 2>missing || result=$?
+[ "$result" -eq 2 ]
+grep -Fq "$object" missing
+mv saved-object "$object"
+make -q .build/crystal
+echo "ok   a missing prerequisite stops the slice"

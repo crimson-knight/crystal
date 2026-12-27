@@ -66,6 +66,21 @@ class Crystal::CodeGenVisitor
     with_context(new_context.clone) { |ctx| yield ctx }
   end
 
+  # Gives an initializer its own locals and captures in *owner*. A forward
+  # read can generate it inside a caller that already has a closure.
+  def with_initializer_context(owner : Type, & : -> Nil) : Nil
+    caller = @context
+    @context = caller.clone
+    begin
+      context.type = owner
+      context.vars = LLVMVars.new
+      context.reset_closure
+      yield
+    ensure
+      @context = caller
+    end
+  end
+
   def with_context(new_context, &)
     old_context = @context
     @context = new_context

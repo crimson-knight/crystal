@@ -1,6 +1,6 @@
 name: Fork CI
 
-# The checks every pull request to crystal-alpha runs. They cover the platforms
+# The full checks cover the platforms
 # the fork ships (the agent-crystal Homebrew tap bottles arm64 macOS, x86_64
 # Linux and arm64 Linux) and the fork's own work. Each platform builds the
 # compiler once with the bootstrap compiler and LLVM the tap builds with
@@ -124,6 +124,7 @@ env:
     spec/compiler/machine_cores_spec.cr
   INCREMENTAL_SPEC_GROUP: >-
     spec/compiler-cli/crystal-build*_spec.cr
+    spec/compiler-cli/crystal-frontend_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
     spec/compiler-cli/crystal-tool-type-worklist_spec.cr
     spec/compiler-cli/crystal-tool-strict_spec.cr
@@ -172,9 +173,13 @@ env:
   # `flag? :linux`, `has_flag?("win32")`, `.macos?`, `.apple?`), or a spec/
   # Crystal file that branches on any operating system;
   # scripts/choose_macos_jobs.sh finds those itself.
-  # Pure standard library and compiler semantic changes skip them; Linux
-  # runs every job on every pull request, and the push and release tags run
-  # macOS.
+  # Portable pull requests run the x86_64 build and its eight test parts.
+  # The same scan selects both Linux architectures for platform changes,
+  # including ARM code excluded on macOS. Pushes and manual runs keep all jobs.
+  # A PR entirely within the audited prose list runs the upstream guard,
+  # both selection jobs and the documentation build. A file with its own
+  # proof, such as WASM.md, keeps the regular checks. Pushes, releases
+  # and manual runs use the full matrix.
   # `*` matches within one path segment, `/**` everything under a directory.
   #   - C and OS bindings: LibC for every target, the system layer shared by
   #     all platforms and its unix (Linux and Darwin) side, LLVM's bindings
@@ -244,10 +249,33 @@ env:
     scripts/choose_macos_jobs.sh scripts/choose_macos_runner.sh
     scripts/check_spec_shard_coverage.sh scripts/check_spec_shard_platforms.sh
     scripts/install_fork_compiler.sh scripts/run_fork_spec_group.sh
-    scripts/check_macos_compiler_links.sh
+    scripts/check_macos_compiler_links.sh scripts/macos_toolchain.rb scripts/mac_extension.rb
     scripts/check_spec_group_files_ran.sh
+    scripts/run_fork_incremental.py
     scripts/check_no_upstream_merge.sh scripts/upstream_separation.sh
     scripts/test/**
+
+  # These files can change layout, calling conventions, instruction lowering
+  # or memory ordering without containing a target flag. Linux ARM tests
+  # them in addition to NATIVE_BINDING_PATHS. The macOS list stays separate.
+  LINUX_ARM_PATHS: >-
+    src/compiler/crystal/codegen.cr src/compiler/crystal/codegen/**
+    src/atomic.cr src/primitives.cr src/sync.cr src/sync/**
+    src/mutex.cr src/wait_group.cr src/channel.cr src/channel/**
+    src/crystal/*lock*.cr src/crystal/atomic*.cr src/crystal/once.cr
+    src/crystal/scheduler.cr src/fiber.cr src/fiber/** src/thread.cr src/thread/**
+    src/crystal/mica/regex/program.cr src/crystal/mica/regex/lazy_dfa.cr
+    src/crystal/mica/regex/cache_pool.cr src/crystal/mica/encoding.cr src/crystal/mica/encoding/**
+    src/crystal/big_num.cr src/crystal/big_num/**
+    src/float32x4.cr src/int32x4.cr
+    spec/compiler/codegen/** spec/compiler-cli/fixtures/** spec/compiler/data/loader/**
+    spec/std/atomic* spec/std/primitives* spec/std/mutex* spec/std/wait_group*
+    spec/std/channel* spec/std/channel/** spec/std/sync* spec/std/sync/**
+    spec/std/thread* spec/std/thread/** spec/std/fiber* spec/std/fiber/**
+    spec/std/crystal/*lock* spec/std/crystal/atomic* spec/std/crystal/scheduler*
+    spec/std/regex* spec/std/regex/** spec/support/thread.cr
+    spec/std/crystal/big_num* spec/std/crystal/big_num/**
+    spec/std/float32x4* spec/std/int32x4* samples/mt_gc_test.cr samples/Makefile
 
 jobs:
   no-upstream-merge:
@@ -289,12 +317,22 @@ jobs:
 
   linux-build:
     name: "Linux ${{ matrix.arch }} (build)"
+    needs: [macos-decision]
+    # Only a complete, successful prose decision can replace the matrix.
+    # Keep the jobs runnable when the decision itself fails.
+    if: &test-code >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      needs.macos-decision.result != 'success' ||
+      needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||
+      needs.macos-decision.outputs.docs_only != 'true' ||
+      needs.macos-decision.outputs.check_docs != 'true') }}
     runs-on: &linux-runner ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: &linux-architectures ${{ fromJSON(needs.macos-decision.outputs.linux_arches || '["x86_64","aarch64"]') }}
     # Each matrix leg sets only its own key. Completion order cannot
     # substitute the digest from the other architecture.
     outputs:
@@ -377,13 +415,14 @@ jobs:
 
   linux:
     name: "Linux ${{ matrix.arch }} (${{ matrix.part }})"
-    needs: [linux-build]
+    needs: [linux-build, macos-decision]
+    if: ${{ !cancelled() && needs.linux-build.result == 'success' }}
     runs-on: *linux-runner
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: *linux-architectures
         part: [std, release-0of2, release-1of2, incremental, compiler-0of4, compiler-1of4, compiler-2of4, compiler-3of4]
     env: *linux-env
     defaults:
@@ -520,8 +559,10 @@ jobs:
           retention-days: 7
 
   wasm32-simd:
+    needs: [macos-decision]
+    if: *test-code
     # The SIMD vector types (Float32x4, Int32x4) exist for wasm32's simd128
-    # code, so every pull request builds their standard library specs for
+    # code, so the full matrix builds their standard library specs for
     # wasm32-wasi twice, with --mattr=+simd128 and without it (the scalar
     # fallback lowering), and runs both under wasmtime. The full wasm32 suite
     # (wasm32.yml) still runs by hand.
@@ -538,6 +579,8 @@ jobs:
       BINARYEN_SHA256: e487e0eac1f02a6739816c617270b033e5d3f8ca90439301fd0286460322fd76
       WASM_LIBS_VERSION: 0.0.3
       WASM_LIBS_SHA256: cd36f319f8f9f9cd08f723d10e6ec2b92f2e44d3ce3b20344b8041386d85c261
+      NODE_VERSION: 24.24.0
+      NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
       WASM32_FLAGS: --target wasm32-wasi -Dwithout_mt -Dwithout_iconv -Dwithout_openssl -Dwithout_zlib
     defaults:
       run:
@@ -548,7 +591,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen and the wasm32 libraries, verified by sha256
+      - name: Download wasmtime, wasm-ld (wasi-sdk), Binaryen, Node and the wasm32 libraries, verified by sha256
         run: |
           mkdir -p .ci/tools/bin .ci/wasm-libs "$RUNNER_TEMP/downloads"
           cd "$RUNNER_TEMP/downloads"
@@ -574,9 +617,18 @@ jobs:
           curl -fsSL -o wasm32-wasi-libs.tar.gz "https://github.com/lbguilherme/wasm-libs/releases/download/${WASM_LIBS_VERSION}/wasm32-wasi-libs.tar.gz"
           echo "${WASM_LIBS_SHA256}  wasm32-wasi-libs.tar.gz" | sha256sum -c -
           tar -xzf wasm32-wasi-libs.tar.gz -C "$GITHUB_WORKSPACE/.ci/wasm-libs"
+
+          curl -fsSL -o node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
+          echo "${NODE_SHA256}  node.tar.xz" | sha256sum -c -
+          tar -xJf node.tar.xz "node-v${NODE_VERSION}-linux-x64/bin/node"
+          install -m 755 "node-v${NODE_VERSION}-linux-x64/bin/node" "$GITHUB_WORKSPACE/.ci/tools/bin/node"
           rm -rf "$RUNNER_TEMP/downloads"
 
           "$GITHUB_WORKSPACE/.ci/tools/bin/wasmtime" --version
+
+      - name: Build and load browser source bundles
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/build_bundle_spec.mjs
 
       - name: Prepare the build image
         run: |
@@ -626,6 +678,14 @@ jobs:
         timeout-minutes: 5
         run: .ci/tools/bin/wasmtime run -W exceptions=y .build/simd_specs_scalar.wasm < /dev/null
 
+      - name: Check WASI file handles and guest memory
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test --test-concurrency=1 spec/wasm32/crystal_wasi_fs_spec.mjs
+
+      - name: Verify browser frontend asset pairs
+        timeout-minutes: 2
+        run: .ci/tools/bin/node --test spec/wasm32/pack_assets_spec.mjs
+
       - name: Run the wasm32 build specs (wasm-ld, Binaryen)
         timeout-minutes: 30
         run: |
@@ -642,8 +702,10 @@ jobs:
           "$RUNNER_TEMP/in-image" 'CRYSTAL_SPEC_WASM32_LIBS=/mnt/.ci/wasm-libs CRYSTAL_SPEC_COMPILER_BIN=/mnt/.build/crystal .build/wasm32_boundary_spec --verbose < /dev/null'
 
   llvm15-simd:
+    needs: [macos-decision]
+    if: *test-code
     # Before LLVM 19 the SIMD float min and max lower to compares and selects
-    # (llvm.minimum/maximum crash the x86 backend there), so every pull request
+    # (llvm.minimum/maximum crash the x86 backend there), so the full matrix
     # builds the compiler against LLVM 15 and runs the SIMD codegen specs and
     # the Float32x4/Int32x4 standard library specs with it. LLVM 15.0.6 is the
     # last LLVM 15 release with an x86_64 Linux build; it links statically.
@@ -792,6 +854,7 @@ jobs:
     timeout-minutes: 100
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
+      extension: ${{ steps.digest.outputs.extension }}
     defaults:
       run:
         shell: bash
@@ -806,7 +869,9 @@ jobs:
         # standard library specs link against: Crystal's OpenSSL bindings ask
         # pkg-config for the library's version, and openssl@3 is keg-only, so
         # PKG_CONFIG_PATH points at its keg.
-        # Each Homebrew bottle below is downloaded from GHCR by its pinned
+        # A prepared slot verifies the owner's receipt, original archives and
+        # relocated kegs before invoking brew. On a cold or older slot, each
+        # Homebrew bottle below is downloaded from GHCR by its pinned
         # sha256, checked against that sha256, and poured from the file, in the
         # order listed (dependencies first). The runner image's own formula
         # data and preinstalled kegs play no part, so a new runner image cannot
@@ -836,6 +901,10 @@ jobs:
             pkgconf 3.0.11_0 arm64_tahoe 84d9b76f2382bca438590bb86a0e1d464147ec70d0bc9a20c25b665c29535aa3
         run: |
           set -euo pipefail
+          # Exit 3 selects the original install. Corruption fails this job.
+          tool_status=0
+          /usr/bin/ruby --disable-gems "$GITHUB_WORKSPACE/scripts/macos_toolchain.rb" || tool_status=$?
+          case "$tool_status" in 0|3) ;; *) exit "$tool_status" ;; esac
           mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/crystal" "$RUNNER_TEMP/bottles"
           cd "$RUNNER_TEMP/downloads"
           curl -fsSL -o crystal.tar.gz https://github.com/crystal-lang/crystal/releases/download/1.20.0/crystal-1.20.0-1-darwin-universal.tar.gz
@@ -846,26 +915,29 @@ jobs:
           echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
           core_tap_path="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
           core_tap_before="$([ -d "$core_tap_path" ] && echo present || echo absent)"
-          while read -r formula pinned_version bottle_tag bottle_sha256; do
-            bottle_version="${pinned_version%_0}"
-            ghcr_repository="${formula//@//}"
-            bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
-            curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
-              "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
-            echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
-            # A keg the runner image preinstalled comes out first, so the keg
-            # in use is the one poured from the checked file.
-            if brew list --versions "$formula" >/dev/null 2>&1; then
-              echo "replacing the runner image's $(brew list --versions "$formula")"
-              brew uninstall --force --ignore-dependencies "$formula"
-            fi
-            brew install --ignore-dependencies "$bottle_file"
-            installed="$(brew list --versions "$formula")"
-            if [ "$installed" != "$formula $bottle_version" ]; then
-              echo "::error::installed '$installed', pinned '$formula $bottle_version'"
-              exit 1
-            fi
-          done <<< "$HOMEBREW_BOTTLE_PINS"
+          if [ "$tool_status" = 3 ]; then
+            # Keep pin input separate from stdin consumed by installers.
+            while read -r formula pinned_version bottle_tag bottle_sha256 <&3; do
+              bottle_version="${pinned_version%_0}"
+              ghcr_repository="${formula//@//}"
+              bottle_file="$RUNNER_TEMP/bottles/${formula}--${bottle_version}.${bottle_tag}.bottle.tar.gz"
+              curl -fsSL -H "Authorization: Bearer QQ==" -o "$bottle_file" \
+                "https://ghcr.io/v2/homebrew/core/${ghcr_repository}/blobs/sha256:${bottle_sha256}"
+              echo "${bottle_sha256}  ${bottle_file}" | shasum -a 256 -c -
+              # A keg the runner image preinstalled comes out first, so the keg
+              # in use is the one poured from the checked file.
+              if brew list --versions "$formula" >/dev/null 2>&1; then
+                echo "replacing the runner image's $(brew list --versions "$formula")"
+                brew uninstall --force --ignore-dependencies "$formula"
+              fi
+              brew install --ignore-dependencies "$bottle_file"
+              installed="$(brew list --versions "$formula")"
+              if [ "$installed" != "$formula $bottle_version" ]; then
+                echo "::error::installed '$installed', pinned '$formula $bottle_version'"
+                exit 1
+              fi
+            done 3<<< "$HOMEBREW_BOTTLE_PINS"
+          fi
 
           # Homebrew read no homebrew/core clone: the step leaves the tap as
           # the runner image had it.
@@ -879,7 +951,7 @@ jobs:
           # comes from the checked bottle, is on the pinned list, so every
           # library a keg loads was poured from a checked file too.
           list_of_pinned_formulae="$(cut -d' ' -f1 <<< "$HOMEBREW_BOTTLE_PINS" | sort)"
-          while read -r formula _; do
+          while read -r formula _ <&3; do
             list_of_dependencies="$(jq -r '.runtime_dependencies[].full_name' "$(brew --prefix "$formula")/INSTALL_RECEIPT.json" | sort)"
             echo "$formula receipt runtime dependencies: ${list_of_dependencies//$'\n'/ }"
             list_of_unpinned_dependencies="$(comm -23 <(echo "$list_of_dependencies" | grep .) <(echo "$list_of_pinned_formulae") || true)"
@@ -887,11 +959,12 @@ jobs:
               echo "::error::$formula depends on formulae that are not pinned: ${list_of_unpinned_dependencies//$'\n'/ }"
               exit 1
             fi
-          done <<< "$HOMEBREW_BOTTLE_PINS"
+          done 3<<< "$HOMEBREW_BOTTLE_PINS"
 
           echo "$RUNNER_TEMP/crystal/bin" >> "$GITHUB_PATH"
           {
             echo "LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config"
+            echo "LLVM_BOTTLE_SHA256=$(awk '$1 == "llvm@21" {print $4}' <<< "$HOMEBREW_BOTTLE_PINS")"
             echo "CRYSTAL_LIBRARY_PATH=$RUNNER_TEMP/crystal/embedded/lib"
             echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig"
           } >> "$GITHUB_ENV"
@@ -908,9 +981,11 @@ jobs:
         run: scripts/test/check_macos_compiler_links_test.sh
 
       - name: Build the compiler from this branch
+        id: extension
         run: |
           crystal --version
           "$LLVM_CONFIG" --version
+          /usr/bin/ruby --disable-gems scripts/mac_extension.rb prepare
           make crystal stats=1
           bin/crystal --version
 
@@ -938,15 +1013,20 @@ jobs:
 
       - name: Publish the compiler SHA-256
         id: digest
+        env:
+          BUILT_EXTENSION: ${{ steps.extension.outputs.built }}
         run: |
           digest="$(shasum -a 256 .build/crystal)"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          EXPECTED_SHA256="${digest%% *}" /usr/bin/ruby --disable-gems scripts/mac_extension.rb publish
 
       - name: Share the release compiler with this platform's slices
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compiler-macos-arm64
-          path: .build/crystal
+          path: |
+            .build/crystal
+            .build/llvm_ext.o
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
@@ -985,8 +1065,9 @@ jobs:
       - name: Verify and install the compiler before running any specs
         env:
           EXPECTED_SHA256: ${{ needs.macos-build.outputs.sha256 }}
+          EXPECTED_EXTENSION: ${{ needs.macos-build.outputs.extension }}
         run: |
-          make llvm_ext
+          /usr/bin/ruby --disable-gems scripts/mac_extension.rb restore
           scripts/install_fork_compiler.sh
           make -q .build/crystal
           echo "$EXPECTED_SHA256  .build/crystal" | shasum -a 256 -c -
@@ -1036,7 +1117,9 @@ jobs:
 
       - name: Compiler specs (${{ matrix.part }})
         if: startsWith(matrix.part, 'release-') || matrix.part == 'incremental'
-        timeout-minutes: 50
+        # On #589, 383 examples took 44m55s (46m12s for the step). #529 hit
+        # 50 minutes in the last file. Its 8m30s setup plus 80 fits the 100-minute job.
+        timeout-minutes: ${{ matrix.part == 'incremental' && 80 || 50 }}
         env:
           PART: ${{ matrix.part }}
           SPEC_FILES_SKIPPED_HERE: ${{ matrix.part == 'incremental' && env.INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS || '' }}
@@ -1082,6 +1165,9 @@ jobs:
         shell: bash
     outputs:
       decision: ${{ steps.choose.outputs.decision }}
+      linux_arches: ${{ steps.choose.outputs.linux_arches }}
+      docs_only: ${{ steps.choose.outputs.docs_only }}
+      check_docs: ${{ steps.choose.outputs.check_docs }}
     steps:
       - name: Download Crystal source with its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1094,11 +1180,22 @@ jobs:
       - name: Test the decision on fixture histories
         run: scripts/test/choose_macos_jobs_test.sh
 
-      - name: Test push scheduling and Mac evidence
-        run: ruby scripts/test/mac_push_test.rb
+      - name: Test the prepared macOS toolchain and cold install
+        run: ruby scripts/test/macos_toolchain_test.rb
+
+      - name: Test the macOS extension handoff and all input changes
+        run: ruby scripts/test/mac_extension_test.rb
 
       - name: Test release.yml's macOS gate on fixture runs
         run: scripts/test/check_release_macos_gate_test.sh
+
+      - name: Test push scheduling and Mac evidence
+        run: ruby scripts/test/mac_push_test.rb
+
+      - name: Check the prose decision and released documentation tool
+        run: |
+          ruby --disable-gems scripts/test/prose_checks_test.rb
+          ruby --disable-gems scripts/test/build_fork_docs_test.rb
 
       - name: Decide for this event
         id: choose
@@ -1107,8 +1204,30 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          decision="$(scripts/choose_macos_jobs.sh)"
-          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+          # Publish both selections together. A failing second selector
+          # leaves Linux's fallback to both architectures intact.
+          set -euo pipefail
+          result="$(mktemp "$RUNNER_TEMP/selection.XXXXXX")"
+          trap 'rm -f "$result"' EXIT
+          select_checks() {
+            local GITHUB_OUTPUT="$1" decision
+            decision="$(LINUX_ARCHES_OUTPUT="$GITHUB_OUTPUT" scripts/choose_macos_jobs.sh)"
+            echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+            MACOS_DECISION="$decision" ruby --disable-gems scripts/choose_prose_checks.rb >> "$GITHUB_OUTPUT"
+          }
+          select_checks "$result"
+          cat "$result" >> "$GITHUB_OUTPUT"
+
+  documentation:
+    name: Build documentation with released crystal-alpha
+    needs: [macos-decision]
+    if: github.event_name == 'pull_request' && needs.macos-decision.result == 'success' && needs.macos-decision.outputs.check_docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Verify the released compiler and render the checkout's docs
+        run: scripts/build_fork_docs.sh
 
   macos-compiler:
     # The macOS compiler slices: the macos job's steps, for the compiler-NofM
@@ -1138,7 +1257,18 @@ jobs:
     # timeout), which `agent-merge --macos-follow-up` reruns after the merge.
     name: "Compiler spec slices cover the suite"
     needs: [linux, wasm32-simd, llvm15-simd, macos-decision, newer-push, macos-build, macos, macos-compiler]
-    if: always()
+    # Release an obsolete PR canceled before Linux finished. Once all Linux
+    # legs pass, even a manual cancellation for --macos-follow-up must check
+    # the Linux slices. Keep the normal verdict on live failures and full runs.
+    if: >-
+      always() && (github.event_name != 'pull_request' || !cancelled() ||
+      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&
+      (github.event_name != 'pull_request' ||
+      needs.macos-decision.result != 'success' ||
+      needs.macos-decision.outputs.decision != 'skip' ||
+      needs.macos-decision.outputs.linux_arches != '["x86_64"]' ||
+      needs.macos-decision.outputs.docs_only != 'true' ||
+      needs.macos-decision.outputs.check_docs != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -1171,6 +1301,7 @@ jobs:
             github.run_attempt == '1' && needs.newer-push.result == 'success' && needs.newer-push.outputs.superseded == '1' &&
             needs.macos-build.result == 'skipped' && needs.macos.result == 'skipped' &&
             needs.macos-compiler.result == 'skipped') && 'skip' || needs.macos-decision.outputs.decision }}
+          LINUX_ARCHES: ${{ needs.macos-decision.outputs.linux_arches }}
           LINUX_JOBS: ${{ (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success') && 'passed' || 'failed' }}
           # `cancelled` only on a pull request, and only when a macOS job was
           # cancelled and none failed. Tags and dispatches require every Mac slice.

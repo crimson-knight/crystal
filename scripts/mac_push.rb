@@ -46,12 +46,15 @@ class MacPush
     age = @clock.call - started
     return unless age >= 0 && age < WINDOW
 
-    text = "Mac jobs skipped for #{sha}. The newer Fork CI push #{pending.fetch('head_sha')} " \
+    text = "If this step publishes a skip for #{sha}, the newer Fork CI push #{pending.fetch('head_sha')} " \
            "(run #{pending.fetch('id')}) carries the Mac checks. Branch run #{run.fetch('id')} started Mac work " \
-           "at #{started.utc.iso8601}. Linux coverage is still required. This run supplies no Mac release proof."
-    File.open(@env.fetch("GITHUB_STEP_SUMMARY"), "a") { |f| f.puts text }
+           "at #{started.utc.iso8601}. Linux coverage is still required. A skipped run supplies no Mac release proof."
+    # Secure the output destination first. Publish only after the summary closes.
+    File.open(@env.fetch("GITHUB_OUTPUT"), "a") do |output|
+      File.open(@env.fetch("GITHUB_STEP_SUMMARY"), "a") { |f| f.puts text }
+      output.puts "superseded=1"
+    end
     puts text
-    File.open(@env.fetch("GITHUB_OUTPUT"), "a") { |f| f.puts "superseded=1" }
   rescue StandardError => error
     # A transport, schema or reporting error supplies no skip signal.
     warn "Incomplete Mac scheduling evidence (#{error.class}). Keeping the full Mac suite."

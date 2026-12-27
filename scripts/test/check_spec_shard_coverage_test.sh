@@ -62,6 +62,18 @@ trap 'rm -rf "${fixture_directory}"' EXIT
 failure_count=0
 case_count=0
 
+# A canceled pull request can release an unfinished Linux run. After Linux
+# passes its lists are required, even when the Mac moves to follow-up.
+gate="$(sed -n '/^  spec-slice-coverage:$/,/^  [a-z][-a-z0-9]*:$/p' "$REPO_ROOT/.github/workflows/fork-ci.yml")"
+case_count=$((case_count + 1))
+if grep -Fqx "      always() && (github.event_name != 'pull_request' || !cancelled() ||" <<<"$gate" &&
+   grep -Fqx "      (needs.linux.result == 'success' && needs.wasm32-simd.result == 'success' && needs.llvm15-simd.result == 'success')) &&" <<<"$gate"; then
+  echo "ok   retain Linux coverage for a canceled Mac follow-up"
+else
+  echo "FAIL coverage must check live failures and completed Linux runs"
+  failure_count=$((failure_count + 1))
+fi
+
 # write_report PATH EXAMPLE...
 #
 # Each EXAMPLE is "file:line:description"; the report holds one testcase per
@@ -361,6 +373,43 @@ for platform in linux-x86_64 linux-aarch64 macos-arm64; do
     write_report "${slice}/examples-run.xml" "${list_of_suite_examples[index]}" "${list_of_suite_examples[index+2]}"
   done
 done
+# Only an explicit portable PR may omit Linux ARM. Legacy callers require both.
+portable="$fixture_directory/portable"
+both='["x86_64","aarch64"]'
+one='["x86_64"]'
+write_platform_slices "$portable" linux-x86_64 0 1 2 3
+cp -R "$release/spec-coverage-linux-x86_64-release-0of2" "$portable/"
+cp -R "$release/spec-coverage-linux-x86_64-release-1of2" "$portable/"
+for suite in compiler release; do
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "portable $suite" 0 \
+    "$suite specs, linux-x86_64: every example ran exactly once" "$portable" skip passed "$suite"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$both" expect_platforms "ARM required on Linux-only $suite" 1 \
+    "linux-aarch64: no slice left its example lists" "$portable" skip passed "$suite"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$both" expect_platforms "ARM required with macOS $suite" 1 \
+    "linux-aarch64: no slice left its example lists" "$portable" run passed "$suite"
+done
+for event in push workflow_dispatch ""; do
+  GITHUB_EVENT_NAME="$event" LINUX_ARCHES="$one" expect_platforms "reduced matrix outside PR ($event)" 1 \
+    "invalid Linux architecture selection" "$portable" skip passed
+done
+for selection in "" '[]' '["aarch64"]' '["x86_64","other"]'; do
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$selection" expect_platforms "invalid matrix ($selection)" 1 \
+    "invalid Linux architecture selection" "$portable" skip passed
+done
+GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "reduced native matrix" 1 \
+  "invalid Linux architecture selection" "$portable" run passed
+expect_platforms "legacy callers require ARM" 1 "linux-aarch64: no slice left its example lists" "$portable" skip passed
+for part in compiler-3of4 release-1of2; do
+  dir="spec-coverage-linux-x86_64-$part"
+  mv "$portable/$dir" "$fixture_directory/$dir"
+  GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "last x86_64 $part missing" 1 \
+    "$dir/all-examples.xml is missing" "$portable" skip passed "${part%-*}"
+  mv "$fixture_directory/$dir" "$portable/$dir"
+done
+write_platform_slices "$portable" linux-aarch64 0
+GITHUB_EVENT_NAME=pull_request LINUX_ARCHES="$one" expect_platforms "unexpected partial ARM" 1 \
+  "linux-aarch64-compiler-1of4/all-examples.xml is missing" "$portable" skip passed
+
 expect_platforms "release, decision run, every platform complete" 0 "release specs, macos-arm64: every example ran exactly once" \
   "$release" run passed release
 expect_platforms "release, decision skip, macOS lists present are still checked" 0 "release specs, macos-arm64: every example ran exactly once" \
@@ -403,6 +452,10 @@ for platform in linux-x86_64 linux-aarch64; do
 done
 MACOS_JOBS=cancelled expect_platforms "release, decision run, macOS jobs cancelled, no macOS lists" 0 "release slices not required" \
   "${release_linux}" run passed release
+mv "$release_linux/spec-coverage-linux-x86_64-release-1of2" "$fixture_directory/held-release"
+MACOS_JOBS=cancelled expect_platforms "release, canceled Mac still needs every Linux slice" 1 "spec-coverage-linux-x86_64-release-1of2/all-examples.xml is missing or empty" \
+  "$release_linux" run passed release
+mv "$fixture_directory/held-release" "$release_linux/spec-coverage-linux-x86_64-release-1of2"
 write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-x86_64 0 1 2 3
 write_platform_slices "${fixture_directory}/platforms-macos-cancelled-short" linux-aarch64 0 1 2
 MACOS_JOBS=cancelled expect_platforms "macOS jobs cancelled, one Linux slice missing" 1 "spec-coverage-linux-aarch64-compiler-3of4/all-examples.xml is missing or empty" \

@@ -878,18 +878,16 @@ module Crystal
           any_changed = false
 
           # Check every file from the previous compilation for changes
-          cached_data.file_fingerprints.each_value do |fp|
-            begin
-              info = File.info(fp.filename)
-              if info.modification_time.to_unix_ms != fp.mtime_epoch || info.size != fp.byte_size
-                any_changed = true
-                break
-              end
-            rescue IO::Error
-              # File no longer exists — treat as changed
+          cached_data.file_fingerprints.each_value do |fingerprint|
+            file_info = File.info(fingerprint.filename)
+            if file_info.modification_time.to_unix_ms != fingerprint.mtime_epoch || file_info.size != fingerprint.byte_size
               any_changed = true
               break
             end
+          rescue IO::Error
+            # File no longer exists — treat as changed
+            any_changed = true
+            break
           end
 
           any_changed ||= !reason_unfingerprinted_inputs_changed(program, cached_data, output_filename).nil?
@@ -1117,7 +1115,7 @@ module Crystal
         # Discover require graph and parse files in parallel if enabled.
         # Only runs in incremental mode — this double-parses the entire program
         # to pre-populate the parse cache, which is wasteful for one-shot builds.
-        if @incremental && parallel_parse?
+        if @incremental && !program.enforce_frontend_input_limits? && parallel_parse?
           begin
             discoverer = RequireGraphDiscoverer.new(program)
             discovered_files = discoverer.discover(nodes, prelude)
@@ -1143,12 +1141,14 @@ module Crystal
       end
     end
 
-    private def parse(program, source : Source)
-      program.infer_reuse_record.try &.add_source(source.filename, source.code)
-      parser = program.new_parser(source.code)
-      parser.filename = source.filename
-      parser.wants_doc = wants_doc?
-      parser.parse
+    private def parse(program : Program, source : Source) : ASTNode
+      FrontendAstDepth.parse(source.code, source.filename, enforces_limits: program.enforce_frontend_input_limits?) do
+        program.infer_reuse_record.try &.add_source(source.filename, source.code)
+        parser = program.new_parser(source.code)
+        parser.filename = source.filename
+        parser.wants_doc = wants_doc?
+        parser.parse
+      end
     rescue ex : InvalidByteSequenceError
       stderr.print colorize("Error: ").red.bold
       stderr.print colorize("file '#{Crystal.relative_filename(source.filename)}' is not a valid Crystal source file: ").bold
@@ -1499,18 +1499,22 @@ module Crystal
       CacheDir.instance.cleanup if @cleanup
     end
 
-    # The number of parts the single optimized module is emitted as: more than
-    # one only for an optimized single-module build of an executable or shared
-    # library for this host on macOS or Linux, where every part's object goes
-    # straight to the linker, and only when LLVM can split the module and
-    # compile the parts on several threads; at most `n_threads` unless the
-    # build is partitioned (see `#release_partitions?`).
-    private def release_parts_for(program, is_single_module, llvm_modules) : Int32
+    # Returns the number of objects to emit. A native single module can
+    # use either split strategy. Only explicit release partitions can
+    # assign the WASI frontend's exception tag to exactly one object.
+    private def release_parts_for(program : Program, is_single_module : Bool, llvm_modules : Hash(String, CodeGenVisitor::ModuleInfo)) : Int32
       return 1 unless is_single_module && llvm_modules.size == 1
       return 1 if @optimization_mode.o0? || @cross_compile || !@emit_targets.none?
 
       target = program.codegen_target
-      return 1 unless target.macos? || (target.linux? && !target.android?)
+      unless target.macos? || (target.linux? && !target.android?)
+        return 1 unless target.wasi? && target.architecture == "wasm32" &&
+                        program.has_flag?("frontend_no_fibers") && program.has_flag?("without_llvm") &&
+                        !release_units_follow_machine? && release_partitions_for?(release_units)
+        # Unit setup normally sets this later. LLVM needs the target here
+        # to distinguish the WASI tag from arbitrary module assembly.
+        llvm_modules.first_value.mod.target = target_machine.triple
+      end
       return 1 unless llvm_modules.first_value.mod.can_be_split?
       {% unless flag?(:without_mt) %}
         return 1 unless LLVM.multithreaded?
@@ -1745,7 +1749,6 @@ module Crystal
       elsif program.has_flag? "android"
         link_flags = @link_flags || ""
         link_flags += " -shared -fPIC" if shared?
-        target_triple = program.codegen_target.to_s
         # Extract API level from environment (e.g. "linux-android31" -> "31")
         api_level = program.codegen_target.environment.scan(/android(\d+)/)[0]?.try(&.[1]) || "21"
         ndk_arch_triple = "#{program.codegen_target.architecture}-linux-android#{api_level}"
@@ -2034,6 +2037,11 @@ module Crystal
         end
 
         if link_context.has_flag?("wasm32")
+          # Return the disposed partitions' pages before Binaryen builds its IR.
+          if units.any? { |unit| unit.part_count > 1 }
+            return_free_memory_to_os
+            return_free_malloc_memory_to_os
+          end
           @progress_tracker.stage("Codegen (wasm-opt)") do
             # C-4 fix: the frontend-only build (-Dfrontend_no_fibers) removes the
             # asyncify layer, so skip the --asyncify pass and the asyncify_helper
@@ -2985,76 +2993,74 @@ module Crystal
 
     # Extract FileTopLevelSignature for each required file by parsing it
     # and running the SignatureExtractor visitor.
-    private def extract_file_signatures(program) : {Hash(String, FileTopLevelSignature), Hash(String, String)}
+    private def extract_file_signatures(program : Program) : {Hash(String, FileTopLevelSignature), Hash(String, String)}
       all_signatures = {} of String => FileTopLevelSignature
       all_contents = {} of String => String
 
       program.requires.each do |filename|
-        begin
-          content = File.read(filename)
-          all_contents[filename] = content
-          content_hash = Crystal::Digest::MD5.hexdigest(content)
+        content = File.read(filename)
+        all_contents[filename] = content
+        content_hash = Crystal::Digest::MD5.hexdigest(content)
 
-          # Reuse cached AST from the parse stage if available (avoids re-parsing)
-          parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
-                     cached_ast
-                   else
-                     parser = Parser.new(content, program.string_pool)
-                     parser.filename = filename
-                     parser.parse
-                   end
+        # Reuse cached AST from the parse stage if available (avoids re-parsing)
+        parsed = if @incremental && (cached_ast = @parse_cache.get(filename, content_hash))
+                   cached_ast
+                 else
+                   parser = Parser.new(content, program.string_pool)
+                   parser.filename = filename
+                   parser.parse
+                 end
 
-          extractor = SignatureExtractor.new
-          parsed.accept(extractor)
-          file_sigs = extractor.build_signatures
+        extractor = SignatureExtractor.new
+        parsed.accept(extractor)
+        file_signatures = extractor.build_signatures
 
-          # The extractor may produce signatures for the file and for other
-          # files referenced by location. We only take the one for this file.
-          if sig = file_sigs[filename]?
-            all_signatures[filename] = sig
-          else
-            # File had no top-level declarations -- store an empty signature
-            all_signatures[filename] = FileTopLevelSignature.new(
-              type_declarations: [] of TypeDeclarationSig,
-              method_signatures: [] of MethodSig,
-              mixins: [] of String,
-              constants: [] of String,
-              has_top_level_macro_calls: false,
-            )
-          end
-        rescue
-          # If a file can't be read/parsed, skip it.
-          # This is best-effort; the main compilation already succeeded.
+        # The extractor may produce signatures for the file and for other
+        # files referenced by location. We only take the one for this file.
+        if signature = file_signatures[filename]?
+          all_signatures[filename] = signature
+        else
+          # File had no top-level declarations -- store an empty signature
+          all_signatures[filename] = FileTopLevelSignature.new(
+            type_declarations: [] of TypeDeclarationSig,
+            method_signatures: [] of MethodSig,
+            mixins: [] of String,
+            constants: [] of String,
+            has_top_level_macro_calls: false,
+          )
         end
+      rescue IO::Error | CodeError | InvalidByteSequenceError
+        # This optional pass reads files again after compilation. An editor
+        # may have removed a file or left it incomplete between the two reads.
+        next
       end
 
       {all_signatures, all_contents}
     end
 
-    private def save_incremental_cache(program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME)
+    private def save_incremental_cache(program : Program, output_dir : String, cache_filename : String = IncrementalCache::CACHE_FILENAME) : Nil
       fingerprints = {} of String => FileFingerprint
       cold_build = @current_cached_data.nil?
       pre_read = @last_file_contents
       program.requires.each do |filename|
-        begin
-          if !cold_build && pre_read && (content = pre_read[filename]?)
-            # Reuse content already read during signature extraction
-            info = File.info(filename)
-            content_hash = Crystal::Digest::MD5.hexdigest(content)
-            fingerprints[filename] = FileFingerprint.new(
-              filename: filename,
-              mtime_epoch: info.modification_time.to_unix_ms,
-              content_hash: content_hash,
-              byte_size: info.size,
-            )
-          elsif cold_build
-            fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
-          else
-            fingerprints[filename] = IncrementalCache.fingerprint(filename)
-          end
-        rescue IO::Error
-          # File may have been deleted between compilation and cache save
+        if !cold_build && pre_read && (content = pre_read[filename]?)
+          # Reuse content already read during signature extraction
+          file_info = File.info(filename)
+          content_hash = Crystal::Digest::MD5.hexdigest(content)
+          fingerprints[filename] = FileFingerprint.new(
+            filename: filename,
+            mtime_epoch: file_info.modification_time.to_unix_ms,
+            content_hash: content_hash,
+            byte_size: file_info.size,
+          )
+        elsif cold_build
+          fingerprints[filename] = IncrementalCache.fingerprint_fast(filename)
+        else
+          fingerprints[filename] = IncrementalCache.fingerprint(filename)
         end
+      rescue IO::Error
+        # A file may disappear between compilation and cache save.
+        next
       end
 
       # Capture allocation sizing hints from the current compilation

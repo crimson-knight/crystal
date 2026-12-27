@@ -1,5 +1,7 @@
 #!/usr/bin/env ruby
 require "tmpdir"
+require "open3"
+require "rbconfig"
 require "yaml"
 require "stringio"
 require_relative "../mac_push"
@@ -231,6 +233,74 @@ trial("moved while comparing") { |f| f.on_compare=-> { f.compare["commits"]=[{"s
 [IOError, Timeout::Error, JSON::ParserError].each { |err| trial("unavailable #{err}") { |f| f.failure=err } }
 trial("Summary and release") { |f| f.env.delete("GITHUB_STEP_SUMMARY") }
 trial("unwritable summary") { |f| f.env["GITHUB_STEP_SUMMARY"]=File.dirname(f.env["GITHUB_STEP_SUMMARY"]) }
+trial("missing output file") { |f| f.env.delete("GITHUB_OUTPUT") }
+trial("unwritable output file") { |f| f.env["GITHUB_OUTPUT"]=File.dirname(f.env["GITHUB_OUTPUT"]) }
+
+# Run the workflow's command in a child with only the clock and HTTP
+# transport replaced. Both command files belong to this one invocation.
+def command_trial(name, age, result, fault = nil)
+  Dir.mktmpdir("push-cli-") do |folder|
+    f = PushFixture.new(folder)
+    f.age(age)
+    case fault
+    when :rerun then f.env["GITHUB_RUN_ATTEMPT"] = "2"
+    when :absent then f.runs.delete(f.prior)
+    when :missing_output then f.env.delete("GITHUB_OUTPUT")
+    when :missing_summary then f.env.delete("GITHUB_STEP_SUMMARY")
+    when :broken_output then f.env["GITHUB_OUTPUT"] = folder
+    when :broken_summary then f.env["GITHUB_STEP_SUMMARY"] = folder
+    end
+    paths = [MacPush::RUNS, "actions/runs/104/jobs?filter=latest&per_page=100",
+             "compare/#{"5"*40}...incremental-compilation"]
+    f.env["REPLIES"] = JSON.generate(paths.to_h { |path| [path, f.fetch(path)] })
+    f.env["NOW_UTC"] = f.now.to_i.to_s
+    transport = File.join(folder, "transport.rb")
+    File.write(transport, <<~'RUBY')
+      require "net/http"
+      require "json"
+      now = Time.at(Integer(ENV.fetch("NOW_UTC"))).utc
+      Time.define_singleton_method(:now) { now }
+      replies = JSON.parse(ENV.fetch("REPLIES"))
+      Net::HTTP.define_singleton_method(:get_response) do |uri|
+        path = uri.request_uri.delete_prefix("/repos/crimson-knight/crystal/")
+        body = JSON.generate(replies.fetch(path))
+        reply = Net::HTTPOK.new("1.1", "200", "OK")
+        reply.define_singleton_method(:body) { body }
+        reply
+      end
+    RUBY
+    command = File.expand_path("../mac_push.rb", __dir__)
+    out, err, status = Open3.capture3(f.env, RbConfig.ruby, "--disable-gems", "-r", transport,
+                                       command, unsetenv_others: true)
+    read = ->(path) { File.file?(path) ? File.read(path) : "" }
+    output = read.call("#{folder}/output")
+    summary = read.call("#{folder}/summary")
+    error = case fault
+            when :missing_output, :missing_summary then "KeyError"
+            when :broken_output, :broken_summary then "Errno::EISDIR"
+            end
+    warning = error ? "Incomplete Mac scheduling evidence (#{error}). Keeping the full Mac suite.\n" : ""
+    check(status.success? && err == warning, "#{name}: command status #{status} #{err}")
+    check(output == (result == :skip ? "superseded=1\n" : ""), "#{name}: command output")
+    check(out == summary, "#{name}: command announcement")
+    if result == :skip
+      check(summary.lines.one? && summary.include?("6" * 40) && summary.include?("run 106"),
+            "#{name}: command replacement")
+    else
+      check(summary.empty?, "#{name}: command claimed a skip")
+    end
+  end
+  puts "ok   #{name}"
+end
+
+command_trial("Command", 43_199, :skip)
+command_trial("Command at 12 hours", 43_200, :keep)
+command_trial("Output delivery", 43_199, :keep, :missing_output)
+command_trial("Summary delivery", 43_199, :keep, :missing_summary)
+command_trial("Output is a directory", 43_199, :keep, :broken_output)
+command_trial("Summary is a directory", 43_199, :keep, :broken_summary)
+command_trial("Command with missing evidence", 43_199, :keep, :absent)
+command_trial("Command on rerun", 43_199, :keep, :rerun)
 
 # Exercise the workflow's expression text with fixture results. Accept
 # only the operators and names used here, leaving GitHub syntax to actionlint.
@@ -299,7 +369,20 @@ check(earlier["steps"].first.dig("with","persist-credentials")==false,"checkout 
 check(choice.dig("outputs","decision")=='${{ steps.choose.outputs.decision }}' &&
       choice["steps"].first.dig("with","fetch-depth")==0,"decision signal and full history")
 check(choice["steps"].any? { |s| s["run"]=="ruby scripts/test/mac_push_test.rb" },"exercise the scheduler")
-check(coverage["if"]=="always()" && coverage["needs"].include?("newer-push"),"coverage after replacement")
+# The Linux and coverage guards share the same positive prose evidence.
+# A push always reaches coverage, even when its replacement skipped the Mac.
+linux_guard=jobs.fetch("linux-build").fetch("if")
+fallback=linux_guard.delete_prefix('${{ !cancelled() && (').delete_suffix(') }}')
+required=%w[linux wasm32-simd llvm15-simd]
+passed=required.map { |n| "needs.#{n}.result == 'success'" }.join(" && ")
+live="github.event_name != 'pull_request' || !cancelled() || (#{passed})"
+check(coverage.fetch("if")=="always() && (#{live}) && (#{fallback})" &&
+      coverage.fetch("needs")==required+%w[macos-decision newer-push macos-build macos macos-compiler],
+      "coverage after replacement")
+check(coverage.fetch("steps").last.dig("env","LINUX_ARCHES")=='${{ needs.macos-decision.outputs.linux_arches }}',
+      "Linux architecture selection survives replacement")
+check(choice.dig("outputs","linux_arches")=='${{ steps.choose.outputs.linux_arches }}',"Linux output")
+check(choice.fetch("steps").any? { |s| s["run"]=="ruby scripts/test/macos_toolchain_test.rb" },"prepared tools stay checked")
 check([build,parts,compiler].all? { |job| job["timeout-minutes"]==100 },"Mac budgets")
 check(parts["needs"].include?("macos-build") && compiler["needs"].include?("macos-build"),"parts wait for build")
 check(config.dig("concurrency","group")==%q(${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/incremental-compilation' && format('manual-{0}', github.run_id) || github.ref }}),"manual run separated from default push")

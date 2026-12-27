@@ -5,7 +5,7 @@ require "../spec_helper"
 CALL_STACK_SPEC_BUILD_FLAGS = %w(--dsymutil)
 
 describe "Backtrace" do
-  it "prints file line:column", tags: %w[slow] do
+  it "prints file line:column", tags: %w[slow compile] do
     source_file = datapath("backtrace_sample")
 
     # CallStack tries to make files relative to the current dir,
@@ -32,21 +32,21 @@ describe "Backtrace" do
     output.should_not contain("src/raise.cr")
   end
 
-  it "prints file line:column for the call instruction (followed by no return)", tags: %w[slow] do
+  it "prints file line:column for the call instruction (followed by no return)", tags: %w[slow compile] do
     source_file = datapath("backtrace_sample_noreturn")
     _, _, error = compile_and_run_file(source_file, CALL_STACK_SPEC_BUILD_FLAGS)
     error.should match(/backtrace_sample_noreturn:2(:3)? in 'show'/)
     error.should match(/backtrace_sample_noreturn:7(:3)? in 'run'/)
   end
 
-  it "prints file line:column for the call instruction (not last statement)", tags: %w[slow] do
+  it "prints file line:column for the call instruction (not last statement)", tags: %w[slow compile] do
     source_file = datapath("backtrace_sample_notlast")
     _, _, error = compile_and_run_file(source_file, CALL_STACK_SPEC_BUILD_FLAGS)
     error.should match(/backtrace_sample_notlast:2(:3)? in 'maybe_raise'/)
     error.should match(/backtrace_sample_notlast:6(:3)? in 'not_last_statement'/)
   end
 
-  it "doesn't relativize paths outside of current dir (#10169)", tags: %w[slow] do
+  it "doesn't relativize paths outside of current dir (#10169)", tags: %w[slow compile] do
     with_tempfile("source_file") do |source_file|
       source_path = Path.new(source_file)
       source_path.absolute?.should be_true
@@ -64,7 +64,7 @@ describe "Backtrace" do
     end
   end
 
-  it "prints exception backtrace to stderr", tags: %w[slow] do
+  it "prints exception backtrace to stderr", tags: %w[slow compile] do
     sample = datapath("exception_backtrace_sample")
 
     _, output, error = compile_and_run_file(sample)
@@ -77,7 +77,7 @@ describe "Backtrace" do
     # FIXME: the segfault handler doesn't work on OpenBSD
     pending "prints crash backtrace to stderr"
   {% else %}
-    it "prints crash backtrace to stderr", tags: %w[slow] do
+    it "prints crash backtrace to stderr", tags: %w[slow compile] do
       sample = datapath("crash_backtrace_sample")
 
       _, output, error = compile_and_run_file(sample)
@@ -91,7 +91,7 @@ describe "Backtrace" do
   # symbol names carry `~at~` for that `@` (see `Crystal.safe_mangling`); a
   # backtrace without debug info reads the name from the dynamic symbol table
   # and still prints it with `@`.
-  it "names an inherited method with its owner in a backtrace without debug info", tags: %w[slow] do
+  it "names an inherited method with its owner in a backtrace without debug info", tags: %w[slow compile] do
     _, output, _ = compile_and_run_source(<<-CRYSTAL, %w(--no-debug))
       abstract class InheritedBase
         def fail_here(value : Int32) : Int32
@@ -115,7 +115,7 @@ describe "Backtrace" do
   end
 
   {% unless flag?(:openbsd) %}
-    it "names an inherited method with its owner in a crash backtrace without debug info", tags: %w[slow] do
+    it "names an inherited method with its owner in a crash backtrace without debug info", tags: %w[slow compile] do
       _, _, error = compile_and_run_source(<<-CRYSTAL, %w(--no-debug))
         abstract class CrashBase
           # The faulting function itself is not in the trace that the
@@ -147,7 +147,7 @@ describe "Backtrace" do
   # Solaris: https://man.freebsd.org/cgi/man.cgi?query=rmdir&sektion=2&manpath=SunOS+5.10
   # Windows: https://docs.microsoft.com/en-us/cpp/c-runtime-library/reference/rmdir-wrmdir?view=msvc-170#remarks
   {% unless flag?(:win32) || flag?(:solaris) %}
-    it "print exception with non-existing PWD", tags: %w[slow] do
+    it "print exception with non-existing PWD", tags: %w[slow compile] do
       source_file = datapath("blank_test_file.txt")
       compile_file(source_file) do |executable_file|
         output, error = IO::Memory.new, IO::Memory.new
