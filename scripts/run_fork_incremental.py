@@ -1,5 +1,6 @@
-"""Run one Mac incremental binary in parallel, keeping each file together."""
+"""Run the incremental binary in whole-file groups on the same CI runner."""
 import os
+import shlex
 from contextlib import ExitStack
 from itertools import zip_longest
 from pathlib import Path
@@ -17,6 +18,7 @@ INVENTORY_RULE = "Each worker must return exactly its listed examples in order."
 
 def group(file):
     # On #589 these three sets accounted for 898, 933 and 865 seconds.
+    # On Linux run 52022369858 they accounted for 451, 680 and 663 seconds.
     # New files join their family, with no stored counts or line numbers.
     if file in ("spec/compiler-cli/crystal-build-infer-persist_spec.cr",
                 "spec/compiler-cli/crystal-build-infer-reuse_spec.cr"):
@@ -52,7 +54,22 @@ def read_report(path, files):
         raise ValueError(f"invalid report {path}: {error}") from error
 
 
-def run_workers(folder, parts, files, listing):
+def command(args, image, **directories):
+    """Python stays on the runner. Linux runs the binary inside the build image."""
+    if image is None:
+        return args, dict(os.environ, **{name: str(path) for name, path in directories.items()})
+
+    def mounted(path):
+        return str(Path("/mnt") / path.relative_to(Path.cwd()))
+
+    settings = [f"{name}={mounted(path)}" for name, path in directories.items()]
+    words = [mounted(arg) if isinstance(arg, Path) else arg for arg in args]
+    # in-image takes one POSIX shell command and starts with a clean environment.
+    inside = ["env", "CRYSTAL_WORKERS=" + os.environ["CRYSTAL_WORKERS"], *settings, *words]
+    return [image, shlex.join(inside) + " < /dev/null"], None
+
+
+def run_workers(folder, parts, files, listing, image=None):
     # All output paths are fresh, even when a previous run was interrupted.
     jobs = []
     option = "--dry-run" if listing else "--verbose"
@@ -72,8 +89,10 @@ def run_workers(folder, parts, files, listing):
             if len(parts) > 1:
                 for file, line in dict.fromkeys((f, n) for f, n, _ in rows):
                     args.extend(["--location", f"{file}:{line}"])
-            env = dict(os.environ, TMPDIR=str(folder / str(index)),
-                       CRYSTAL_CACHE_DIR=str(folder / (key + "-cache")))
+            dirs = {"TMPDIR": folder / str(index), "CRYSTAL_CACHE_DIR": folder / (key + "-cache")}
+            if image is not None:
+                dirs["HOME"] = folder / (key + "-home")
+            args, env = command(args, image, **dirs)
             with log.open("xb") as stream:
                 process = children.enter_context(subprocess.Popen(
                     args, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT))
@@ -83,7 +102,8 @@ def run_workers(folder, parts, files, listing):
         for key, process, output, log in jobs:
             status = process.wait()
             if status or not listing:
-                print(f"Mac incremental {key} {option}", flush=True)
+                platform = "Linux" if image is not None else "Mac"
+                print(f"{platform} incremental {key} {option}", flush=True)
                 with log.open("rb") as stream:
                     shutil.copyfileobj(stream, sys.stdout.buffer)
                 sys.stdout.buffer.flush()
@@ -102,17 +122,20 @@ def run_workers(folder, parts, files, listing):
     return reports
 
 
-def run(paths, folder):
+def run(paths, folder, image):
     files = {}
+    resolved = set()
     for path in paths:
-        absolute = str(Path(path).resolve(strict=True))
-        if absolute in files or path in files:
+        absolute = Path(path).resolve(strict=True)
+        if absolute in resolved:
             raise ValueError(f"duplicate spec file: {path}")
-        files[absolute] = files[path] = path
+        resolved.add(absolute)
+        reported = Path("/mnt") / path if image is not None else absolute
+        files[str(reported)] = files[path] = path
     skips = set(os.environ.get("SPEC_FILES_SKIPPED_HERE", "").split())
     full = folder / "listed.xml"
-    subprocess.run([BINARY, "--dry-run", "--order=default", "--junit_output", full],
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+    args, env = command([BINARY, "--dry-run", "--order=default", "--junit_output", full], image)
+    subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
     inventory, _ = read_report(full, files)
     listed = {file for file, _, _ in inventory}
     if skips - set(paths) or skips & listed:
@@ -127,11 +150,13 @@ def run(paths, folder):
     for index, key in enumerate(parts):
         (folder / str(index)).mkdir(mode=0o700)
         (folder / (key + "-cache")).mkdir(mode=0o700)
+        if image is not None:
+            (folder / (key + "-home")).mkdir(mode=0o700)
 
     # Prove the locations select the full assigned lists before running.
     if len(parts) > 1:
-        run_workers(folder, parts, files, True)
-    reports = run_workers(folder, parts, files, False)
+        run_workers(folder, parts, files, True, image)
+    reports = run_workers(folder, parts, files, False, image)
     combined = ET.Element("testsuite", tests=str(len(inventory)), skipped="0", errors="0", failures="0")
     combined.text = "\n"
     for suite in reports.values():
@@ -145,9 +170,12 @@ def run(paths, folder):
 
 if __name__ == "__main__":
     try:
-        # The short runner temp path leaves room for the build server's
-        # Unix socket name. Clean up after all children, on either result.
-        with tempfile.TemporaryDirectory(prefix="i", dir=os.environ.get("RUNNER_TEMP") or None) as directory:
-            run(sys.argv[1:], Path(directory).resolve())
+        # Linux mounts the checkout at /mnt. The host's RUNNER_TEMP holds
+        # the wrapper but is outside the mount. Keep both socket paths short.
+        linux = os.environ.get("RUNNER_OS") == "Linux"
+        image = Path(os.environ["RUNNER_TEMP"]) / "in-image" if linux else None
+        parent = ".ci" if linux else os.environ.get("RUNNER_TEMP") or None
+        with tempfile.TemporaryDirectory(prefix="i", dir=parent) as directory:
+            run(sys.argv[1:], Path(directory).resolve(), image)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"::error::{error}")
