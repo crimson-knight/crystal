@@ -51,7 +51,7 @@ module Crystal::WasmGC
       return if available && !managed_helper?(name)
 
       owner = receiver.instance_type.devirtualize
-      return if !macro_query && !receiver.metaclass? && verified_absence?(owner, name, program)
+      return if !receiver.metaclass? && verified_absence?(owner, name, program, macro_query: macro_query)
 
       if sources = program.wasm_gc_sources
         if sources.application?(owner) && owner.ancestors.all? { |parent| root?(parent, program) || sources.application?(parent) }
@@ -84,7 +84,10 @@ module Crystal::WasmGC
 
     # The native generator checks these precise negative answers. A nested
     # type with the same spelling cannot inherit the top-level type's proof.
-    private def self.verified_absence?(owner : Type, name : String, program : Program) : Bool
+    private def self.verified_absence?(owner : Type, name : String, program : Program, *, macro_query : Bool) : Bool
+      # A generic family is sufficient for the container runtime control.
+      # A macro must have evidence for its precise concrete receiver.
+      return false if macro_query && owner.is_a?(GenericClassType | GenericInstanceType)
       declaration = owner.is_a?(GenericInstanceType) ? owner.generic_type : owner
       {% for row in read_file("#{__DIR__}/native_methods.tsv").lines.map(&.split('\t')) %}
         {% if row[0] == "absent" %}

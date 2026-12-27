@@ -354,20 +354,19 @@ describe Crystal::WasmGC::SemanticChecks do
         nil
         CRYSTAL
       program.semantic(program.normalize(input))
-      # Runtime and macro queries have distinct native controls.
+      # A recorded concrete receiver has both runtime and macro evidence.
       receivers = [
-        {program.string, %w(bytesize call), %w(bytesize)},
-        {program.int32, %w(bytesize), [] of String},
-        {program.char, [] of String, [] of String},
-        {program.types["Output"], [] of String, [] of String},
-        {program.types["Application"], %w(finalize bytesize call wasm_bytes absent), %w(finalize bytesize call wasm_bytes absent)},
-        {program.types["Record"], %w(finalize bytesize call wasm_bytes absent), %w(finalize bytesize call wasm_bytes absent)},
+        {program.string, %w(bytesize call)},
+        {program.int32, %w(bytesize)},
+        {program.char, [] of String},
+        {program.types["Output"], [] of String},
+        {program.types["Application"], %w(finalize bytesize call wasm_bytes absent)},
+        {program.types["Record"], %w(finalize bytesize call wasm_bytes absent)},
       ]
       cases = 0_u8
-      receivers.each do |receiver, runtime, macro_names|
+      receivers.each do |receiver, answerable|
         %w(finalize bytesize call wasm_bytes absent inspect to_s).each do |name|
           {false, true}.each do |compile_time|
-            answerable = compile_time ? macro_names : runtime
             node = Crystal::Var.new("receiver")
             node.location = Crystal::Location.new("query.cr", 3, 8)
             refused = false

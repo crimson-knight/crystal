@@ -753,6 +753,18 @@ describe "WasmGC resolved queries" do
     context "at the boundary" do
       it "folds a known negative byte-count query" do
         run_managed_source("puts 1.responds_to?(:bytesize)").should eq("false\n")
+        source = <<-'CRYSTAL'
+          alias Word = Int32
+          puts {{Int8.has_method?(:bytesize)}}
+          puts {{Int32.has_method?(:bytesize)}}
+          puts {{Word.has_method?(:bytesize)}}
+          puts {{UInt64.has_method?(:bytesize)}}
+          puts {{String.has_method?(:bytesize)}}
+          puts {{String.has_method?(:call)}}
+          CRYSTAL
+        expected = "false\nfalse\nfalse\nfalse\ntrue\nfalse\n"
+        run_managed_source(source).should eq(expected)
+        run_managed_source(source, release: true).should eq(expected)
       end
 
       it "preserves the constructor's finalize check for both guest containers" do
@@ -771,6 +783,20 @@ describe "WasmGC resolved queries" do
     end
 
     context "just past the boundary" do
+      it "requires distinct absence evidence for wider integers, metaclasses and generic macros" do
+        {
+          {"UInt128", "bytesize"},
+          {"Int32.class", "bytesize"},
+          {"Array(Int32)", "finalize"},
+        }.each do |receiver, method|
+          {false, true}.each do |release|
+            source = "puts {{#{receiver}.has_method?(:#{method})}}"
+            error = expect_raises(ManagedCompilationError, "refusal.cr:1:") { compile_refusal(source, release: release) }
+            (error.message || "").lines.last.should eq("Error: wasm32-gc does not support has_method?(:#{method}) on #{receiver} with the managed prelude")
+          end
+        end
+      end
+
       it "refuses an expanded query about an absent numeric method with a source diagnostic" do
         source = "macro check(value)\n  {{ value }}.responds_to?(:abs)\nend\nputs check(1)"
         error = expect_raises(ManagedCompilationError, /refusal\.cr:4:/) { compile_refusal(source) }
