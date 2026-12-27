@@ -108,7 +108,7 @@ describe "WasmGC language basics" do
     context "just past the boundary" do
       it "requires exactly one operand" do
         run_managed_source("puts !false").should eq("true\n")
-        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/) do
+        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/m) do
           compile_refusal("!")
         end
       end
@@ -136,7 +136,7 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects 1.%() with missing input" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#%' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#%' \(given 0, expected 1\)$/m) do
           compile_refusal("1.%()")
         end
       end
@@ -163,7 +163,7 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects 1.//() with missing input" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#\/\/' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Int32#\/\/' \(given 0, expected 1\)$/m) do
           compile_refusal("1.//()")
         end
       end
@@ -244,7 +244,7 @@ describe "WasmGC language basics" do
 
     context "just past the boundary" do
       it "rejects [1].each with missing input" do
-        expect_raises(ManagedCompilationError, /^Error: 'Array\(Int32\)#each' is expected to be invoked with a block, but no block was given$/) do
+        expect_raises(ManagedCompilationError, /^Error: 'Array\(Int32\)#each' is expected to be invoked with a block, but no block was given$/m) do
           compile_refusal("[1].each")
         end
       end
@@ -299,10 +299,10 @@ describe "Crystal::LiteralExpander" do
     context "just past the boundary" do
       it "rejects an untyped empty literal and a mismatched element" do
         run_managed_source("puts ![1]").should eq("false\n")
-        expect_raises(ManagedCompilationError, /^Error: for empty arrays use '\[\] of ElementType'$/) do
+        expect_raises(ManagedCompilationError, /^Error: for empty arrays use '\[\] of ElementType'$/m) do
           compile_refusal("[]")
         end
-        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(Int32\)#<<' to be Int32, not String$/) do
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(Int32\)#<<' to be Int32, not String$/m) do
           compile_refusal(%(["x"] of Int32))
         end
       end

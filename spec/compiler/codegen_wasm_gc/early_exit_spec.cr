@@ -446,7 +446,7 @@ describe "wasm32-gc early exits and exception handlers" do
   end
 
   it "keeps the native diagnostic for next in a proc literal" do
-    expect_raises(ManagedCompilationError, /^Error: invalid next$/) do
+    expect_raises(ManagedCompilationError, /^Error: invalid next$/m) do
       compile_refusal("callback = -> { next 1 }\nputs callback.call")
     end
   end

@@ -16,7 +16,7 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "publishes nothing for an incomplete expression" do
-        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/) do
+        expect_raises(ManagedCompilationError, /^Error: unexpected token: EOF$/m) do
           compile_refusal("puts (")
         end
       end
@@ -36,7 +36,7 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "fails on an unresolved name before emitting a module" do
-        expect_raises(ManagedCompilationError, /^Error: undefined local variable or method 'missing_text' for top-level$/) do
+        expect_raises(ManagedCompilationError, /^Error: undefined local variable or method 'missing_text' for top-level$/m) do
           compile_refusal("puts missing_text")
         end
       end
@@ -56,7 +56,7 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "keeps an unknown target on the normal target diagnostic path" do
-        expect_raises(ManagedCompilationError, /^Error: Invalid target triple: wasm32-gcx$/) do
+        expect_raises(ManagedCompilationError, /^Error: Invalid target triple: wasm32-gcx$/m) do
           compile_refusal(%(puts "hello"), target: "wasm32-gcx")
         end
       end
@@ -81,13 +81,13 @@ describe "wasm32-gc driver" do
 
     context "just past the boundary" do
       it "rejects a missing argument in semantic analysis" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 0, expected 1\)$/m) do
           compile_refusal("puts")
         end
       end
 
       it "rejects an extra argument in semantic analysis" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 2, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'puts' \(given 2, expected 1\)$/m) do
           compile_refusal(%(puts "a", "b"))
         end
       end

@@ -60,7 +60,7 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects a missing operand" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#==' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#==' \(given 0, expected 1\)$/m) do
           compile_refusal(%("a".==()))
         end
       end
@@ -81,7 +81,7 @@ describe "WasmGC prelude" do
     context "just past the boundary" do
       it "returns nil beyond the last byte and rejects an absent index" do
         run_managed_source(%(puts "absent" unless "é".byte_at?(2_u32))).should eq("absent\n")
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#byte_at\?' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String#byte_at\?' \(given 0, expected 1\)$/m) do
           compile_refusal(%("é".byte_at?))
         end
       end
@@ -115,7 +115,7 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "refuses an omitted message or exception" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'raise' \(given 0, expected 1\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'raise' \(given 0, expected 1\)$/m) do
           compile_refusal("raise")
         end
       end
@@ -142,7 +142,7 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects a reference buffer" do
-        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'String\.from_buffer' to be Buffer\(UInt8\), not Buffer\(String\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'String\.from_buffer' to be Buffer\(UInt8\), not Buffer\(String\)$/m) do
           compile_refusal("puts String.from_buffer(Buffer(String).new(1_u32))")
         end
       end
@@ -219,7 +219,7 @@ describe "WasmGC prelude" do
 
     context "just past the boundary" do
       it "rejects an element of a different type" do
-        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(UInt8\)#<<' to be UInt8, not String$/) do
+        expect_raises(ManagedCompilationError, /^Error: expected argument #1 to 'Array\(UInt8\)#<<' to be UInt8, not String$/m) do
           compile_refusal(%(Array(UInt8).new << "wrong"))
         end
       end
@@ -386,7 +386,7 @@ describe "WasmGC live prefixes" do
         {"0_u32, 2_u32", "4294967295_u32, 0_u32"}.each do |range|
           run_managed_source("#{prefix}b.copy_from(b, #{range})", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
         end
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Buffer\(UInt8\)#copy_from' \(given 2, expected 3\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'Buffer\(UInt8\)#copy_from' \(given 2, expected 3\)$/m) do
           compile_refusal("#{prefix}b.copy_from(b, 0_u32)")
         end
       end
@@ -444,7 +444,7 @@ describe "WasmGC live prefixes" do
 
     context "just past the boundary" do
       it "rejects a logical size one past the backing array" do
-        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String::Builder#to_s' \(given 1, expected 0\)$/) do
+        expect_raises(ManagedCompilationError, /^Error: wrong number of arguments for 'String::Builder#to_s' \(given 1, expected 0\)$/m) do
           compile_refusal("String::Builder.new.to_s(0_u32)")
         end
         run_managed_source("String.from_buffer(Buffer(UInt8).new(0_u32), 1_u32)", exit_code: 1_u8, error_text: "Invalid buffer prefix\n", native_difference: "Buffer is specific to the managed prelude").should eq("")
