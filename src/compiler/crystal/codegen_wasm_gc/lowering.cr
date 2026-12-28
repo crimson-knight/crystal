@@ -97,7 +97,7 @@ module Crystal::WasmGC
           visit(expression, discarded: discarded || !last, read: last ? read : nil)
         end
       when FileNode
-        visit(node.node, discarded: discarded, read: read)
+        visit_file(node)
       when VisibilityModifier
         visit(node.exp, discarded: discarded, read: read)
       when Nop, NilLiteral, Annotation, AnnotationDef, Macro, LibDef, FunDef, Alias
@@ -213,6 +213,24 @@ module Crystal::WasmGC
       # Generated nodes have no position. An enclosing expression has one.
       raise error unless node.location
       node.raise "wasm32-gc does not support #{error.message}"
+    end
+
+    # A require shares the instruction stream with its caller. The file
+    # owns its names, inferred types and closure cells, just as in the
+    # semantic visitor. New slots stay distinct even after a nested file.
+    private def visit_file(node : FileNode) : Nil
+      bindings = @frame.bindings
+      variables = @frame.variables
+      begin
+        file = @program.file_module(node.filename)
+        @frame.bindings = {} of String => UInt32
+        prepare_variables(file.vars?, file)
+        # FileNode has type Nil regardless of its last statement.
+        visit_as(node.node, @program.nil, discarded: true)
+      ensure
+        @frame.bindings = bindings
+        @frame.variables = variables
+      end
     end
 
     # The type of a class name says which class it is, so the value itself is

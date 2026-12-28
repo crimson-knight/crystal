@@ -214,7 +214,7 @@ class Crystal::WasmGC::Lowering
 
   # A Wasm local lasts for the entire function. Reentering an inlined scope
   # must recreate its cells and restore its implicit nil assignments.
-  private def prepare_variables(variables : MetaVars?, scope : Def | Block | Nil = nil, *, inline : Bool = false) : Nil
+  private def prepare_variables(variables : MetaVars?, scope : Def | Block | FileModule | Nil = nil, *, inline : Bool = false) : Nil
     @frame.variables = variables
     return unless variables
     variables.each_value do |variable|

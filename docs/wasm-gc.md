@@ -70,6 +70,12 @@ A later argument, block or cleanup can write a value after the program evaluates
 
 The compiler points to the pending expression if it cannot prove a safe transfer. Examples include a replaced struct enclosing a field, an incompatible payload, a write during a widening return and an opaque yielding body whose result may alias a changed field. The [driver examples](../spec/compiler/codegen_wasm_gc/delayed_use_spec.cr) cover both command modes. The [compiler tests](../spec/compiler/wasm_gc_delayed_read_spec.cr) check each AST node class and compare the decision with writes to the original locations.
 
+Each file loaded with `require` has its own top-level locals. If the
+caller sets `counter = 11` and the required file sets `counter = 22`,
+the caller still sees 11 afterward. A proc in the required file shares
+that file's binding. Requiring the same file again keeps the first
+load's effects and runs its statements only once.
+
 ## Ladder
 
 The compiler and prelude at `2256eccee` produced all 16 modules. Binaryen 126 and wasm-tools 1.264.0 validated each. Node 25.2.1 and Chrome Headless Shell 137.0.7151.119 matched the proof fixtures from `9f83e9c4e` byte for byte with empty stderr and status 0. The size column counts unoptimized module bytes. The [proof ladder](https://github.com/crimson-knight/crystal/pull/515) supplies the independent native fixtures. The tests in `spec/compiler/codegen_wasm_gc/` also probe invalid inputs and transitions.
