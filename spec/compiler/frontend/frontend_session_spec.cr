@@ -55,13 +55,24 @@ describe Crystal::FrontendAstDepth do
       it "checks a 1,023-node balanced tree within the allocation budget" do
         # The process-wide collector counter can report an entire allocation
         # batch on a single walk (#727). Count requests in a separate program.
-        probe = File.read(compiler_datapath("frontend_ast_depth_allocations.cr"))
+        # The aggregate spec requires every .cr below compiler/. Only the child
+        # should load the allocation and traversal counters.
+        probe = File.read(compiler_datapath("frontend_ast_depth_allocations.cr.txt"))
         largest = begin
           run(probe, inject_primitives: false).to_u64
         rescue error : Process::ExitError
           fail "#{error.message}\n#{error.result.error}"
         end
         within_walk_budget?(largest).should(be_true, "expected 1 to 1,023 requested bytes per walk, got #{largest}")
+      end
+
+      it "keeps the child traversal counter out of repeated parent walks" do
+        tree = build_balanced_and_tree(10_u8)
+        # Each walk visits 1,022 children. A shared UInt16 counter would
+        # overflow on the 65th walk even if it had started at zero.
+        66_u8.times do
+          Crystal::FrontendAstDepth.check(tree, "/app/parent.cr").should be_nil
+        end
       end
 
       it "accepts 1,023 bytes and rejects 1,024 bytes or a missing measurement" do
