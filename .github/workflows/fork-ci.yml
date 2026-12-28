@@ -121,6 +121,7 @@ env:
     spec/compiler-cli/crystal-build*_spec.cr
     spec/compiler-cli/crystal-frontend_spec.cr
     spec/compiler-cli/crystal-run*_spec.cr
+    spec/compiler-cli/crystal-spec_spec.cr
     spec/compiler-cli/crystal-tool-type-worklist_spec.cr
     spec/compiler-cli/crystal-tool-strict_spec.cr
     spec/compiler/incremental_rebuild_spec.cr

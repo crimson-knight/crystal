@@ -459,10 +459,14 @@ class OptionParser
     end
   end
 
-  # Returns whether *arg* takes *next_arg* as a value using the current
-  # flag definitions. Checks bundles and attached values without running handlers.
-  def consumes_next_arg?(arg : String, next_arg : String) : Bool
-    return false if arg == "--" || !arg.starts_with?('-')
+  # Returns whether *arg* claims a separate value under the current flag
+  # definitions. Checks bundles and attached values without running handlers.
+  #
+  # A required value is claimed even when *next_arg* is nil, so the caller
+  # can report a missing option. An empty string is a present value.
+  # Optional values follow the same rules as `#parse`.
+  def consumes_next_arg?(arg : String, next_arg : String?) : Bool
+    return false if arg == "-" || arg == "--" || !arg.starts_with?('-')
 
     value_type =
       if bundle = validate_bundle(arg)
@@ -475,11 +479,17 @@ class OptionParser
         handler.value_type
       end
 
+    expects_separate_value?(value_type, next_arg)
+  end
+
+  # Required values take the next token. Optional values take a present,
+  # unregistered token only in the default mode.
+  private def expects_separate_value?(value_type : FlagValue, next_arg : String?) : Bool
     case value_type
     in FlagValue::Required
       true
     in FlagValue::Optional
-      !gnu_optional_args? && !@handlers.has_key?(next_arg)
+      !gnu_optional_args? && !next_arg.nil? && !@handlers.has_key?(next_arg)
     in FlagValue::None
       false
     end
@@ -524,25 +534,13 @@ class OptionParser
   # Resolves the value for a *value_type* flag that had no inline value, consuming the next
   # argument if appropriate.
   private def consume_next_arg_as_value(value_type : FlagValue, flag : String, arg_index : Int32, args : Array(String), handled_args : Array(Int32)) : {String?, Int32}
-    case value_type
-    in FlagValue::Required
-      next_value = args[arg_index + 1]?
+    next_value = args[arg_index + 1]?
+    if expects_separate_value?(value_type, next_value)
       if next_value
         handled_args << arg_index + 1
         return {next_value, arg_index + 1}
-      else
-        @missing_option.call(flag)
       end
-    in FlagValue::Optional
-      unless gnu_optional_args?
-        next_value = args[arg_index + 1]?
-        if next_value && !@handlers.has_key?(next_value)
-          handled_args << arg_index + 1
-          return {next_value, arg_index + 1}
-        end
-      end
-    in FlagValue::None
-      # do nothing
+      @missing_option.call(flag)
     end
 
     {nil, arg_index}
