@@ -2357,7 +2357,7 @@ module Crystal
     private def parallel_codegen(units : Array(CompilationUnit), n_threads : UInt32) : Nil
       {% if !flag?(:without_mt) %}
         raise "LLVM isn't multithreaded and cannot fork compiler in multithread mode." unless LLVM.multithreaded?
-        capacity = Math.min(n_threads * 2_u32, units.size.to_u32)
+        capacity = ObjectQueue.channel_capacity(n_threads, units.size.to_u32)
         channel = Channel(CompilationUnit).new(capacity.to_i32)
         mutex = Sync::Mutex.new
 
@@ -2369,13 +2369,9 @@ module Crystal
             end
           end
 
-          units.each do |unit|
-            break if queue.failed?
-            # Only the producer can use the shared LLVM contexts. Workers
-            # parse the resulting bitcode in their own isolated contexts.
-            unit.generate_bitcode
-            channel.send(unit)
-          end
+          # Only the producer can use the shared LLVM contexts. Workers
+          # parse the resulting bitcode in their own isolated contexts.
+          queue.produce(units.each) { |unit| unit.generate_bitcode }
         end
       {% else %}
         sequential_codegen(units)
