@@ -970,6 +970,10 @@ describe Process do
   end
 
   describe ".capture" do
+    it "passes report options to the process helper after the separator" do
+      Process.capture(exe, "pu", "echo", "--", "--junit_output", "report.xml").should eq("--junit_output\nreport.xml\n")
+    end
+
     it "splat overload" do
       Process.capture(exe, "pu", "echo", "hello").should eq "hello\n"
     end

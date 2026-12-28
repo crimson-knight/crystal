@@ -92,10 +92,48 @@ class WorkDirectory:
         return MemoryReport(name)
 
 
+def check_grouped_reports(runner, files):
+    with TemporaryDirectory() as temp:
+        path = Path(temp) / "run.xml"
+        totals = dict(tests="1", failures="0", errors="0", skipped="0")
+        root = ET.Element("testsuites", totals)
+        suite = ET.SubElement(root, "testsuite", totals)
+        ET.SubElement(suite, "properties")
+        case = ET.SubElement(suite, "testcase", file=FILES[0], line="1", name="case-0")
+        for child in ("properties", "system-out", "system-err"):
+            ET.SubElement(case, child)
+
+        def check(reason=None):
+            ET.ElementTree(root).write(path)
+            try:
+                rows, _ = runner.read_report(path, files)
+            except ValueError as error:
+                if not reason or reason not in str(error):
+                    raise
+            else:
+                if reason or rows != inventory((0,)):
+                    raise AssertionError(f"wrong grouped report verdict: {reason} {rows}")
+
+        check()
+        for node in (root, suite):
+            node.set("tests", "2")
+            check("empty or incomplete suite")
+            node.set("tests", "1")
+            node.set("errors", "1")
+            check("failed or pending examples")
+            node.set("errors", "0")
+        for tag in ("failure", "error", "skipped", "unknown"):
+            child = ET.SubElement(case, tag)
+            check("unexpected result")
+            case.remove(child)
+        check()
+
+
 def compare(edges):
     sys.path.insert(0, str(SCRIPTS))
     import run_mac_incremental as runner
     files = {file: file for file in (*FILES, SENTINEL[0])}
+    check_grouped_reports(runner, files)
     folder = WorkDirectory()
 
     class Worker:

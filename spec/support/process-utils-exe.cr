@@ -7,7 +7,8 @@ require "option_parser"
 # Alternatively, it can be built as a standalone executable.
 {% if @type.has_constant?(:Spec) %}
   class Spec::CLI
-    def main(args)
+    # Match the runner's signature so child commands reach this definition first.
+    def main(args : Array(String), environment : ENV.class = ENV) : Nil
       return previous_def unless args[0]? == "pu"
 
       ProcessUtils.main(args[1..])

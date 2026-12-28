@@ -259,3 +259,143 @@ describe Crystal::SpecArguments do
     end
   end
 end
+
+describe "JUnit reports" do
+  it "keeps a second fiber's writes on the console and out of the example" do
+    with_tempdir "junit-fibers" do
+      File.write("streams_spec.cr", <<-'CR'
+        require "spec"
+        it "writes" do
+          finished = Channel(Nil).new
+          STDOUT.print "out-before"
+          STDERR.print "err-before"
+          spawn do
+            STDOUT.print "child-out"
+            STDERR.print "child-err"
+          ensure
+            finished.send(nil)
+          end
+          finished.receive
+          STDOUT.print "out-after"
+          STDERR.print "err-after"
+        end
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "streams_spec.cr", "--junit_output=out.xml"])
+      run.should be_success
+      run.output.should contain("out-beforechild-outout-after")
+      run.error.should eq("err-beforechild-errerr-after")
+      report = File.read("out.xml")
+      report.should_not contain("child-")
+      example = report.partition(%(name="writes"))[2].partition("</testcase>")[0]
+      example.should contain("<system-out>out-beforeout-after</system-out>")
+      example.should contain("<system-err>err-beforeerr-after</system-err>")
+    end
+  end
+
+  it "exits with the report write error even when every example passed" do
+    with_tempdir "junit-write" do
+      File.write("write_spec.cr", <<-'CR'
+        require "spec"
+        output = File.new("out.xml", "w")
+        Spec.cli.add_formatter(Spec::JUnitFormatter.new(Spec.cli, output))
+        it("passes") { output.close }
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "write_spec.cr", "--tap"])
+      run.should be_failure(1)
+      run.output.should eq("ok 1 - passes\n1..1\n")
+      run.error.should eq("Cannot write JUnit report 'out.xml': Closed stream\n")
+    end
+  end
+
+  it "prints the failure summary once when closing the report raises" do
+    with_tempdir "junit-close" do
+      File.write("close_spec.cr", <<-'CR'
+        require "spec"
+        class RefusingReport < IO::Memory
+          def close : Nil
+            super
+            raise IO::Error.new("No space left on device")
+          end
+        end
+        Spec.cli.add_formatter(Spec::JUnitFormatter.new(Spec.cli, RefusingReport.new))
+        it("fails") { 1.should eq(2) }
+        CR
+      )
+      run = capture_result_within([crystal, "spec", "close_spec.cr", "--no-color"])
+      run.should be_failure(1)
+      run.error.should eq("Cannot write JUnit report 'output': No space left on device\n")
+      run.output.lines.count("1 examples, 1 failures, 0 errors, 0 pending").should eq(1), run.output
+      run.output.should contain("crystal spec close_spec.cr:9 # fails\n")
+    end
+  end
+
+  it "matches console totals and keeps output, properties and failures with their examples" do
+    with_tempdir "junit-run" do
+      Dir.mkdir("spec")
+      File.write("spec/a_spec.cr", <<-'CR'
+        require "spec"
+        describe "Pay", tags: "money" do
+          context "card" do
+            it "accepts", tags: "sale" do
+              Spec.report_property("story", "old")
+              Spec.report_property("story", "12 & 3")
+              puts "paid"
+              STDERR.write_byte(33_u8)
+            end
+            it("refuses") { 1.should eq(2), "mismatch" }
+            it("waits") { pending! "waiting for \e[31mdata" }
+          end
+        end
+        CR
+      )
+      File.write("spec/b_spec.cr", %(require "spec"\nit("raises") { raise "red \\e[31mtext" }\n))
+      run = capture_result_within([crystal, "spec", "-Dpayments", "--order", "17", "--junit_output", "out.xml"], env: {"SPEC_COMMIT" => "abcd"})
+      run.should be_failure(1)
+      run.output.should contain("4 examples, 1 failures, 1 errors, 1 pending")
+      run.output.should contain("paid")
+      run.error.should contain("!")
+      report = File.read("out.xml")
+      paid = report.partition(%(name="Pay card accepts"))[2].partition("</testcase>")[0]
+      paid.should contain("<system-out>paid&#10;</system-out>")
+      paid.should contain("<system-err>!</system-err>")
+      paid.should contain(%(name="story" value="12 &amp; 3"))
+      report.should contain(%(<testsuites tests="4" skipped="1" errors="1" failures="1"))
+      report.should contain(%(<testsuite name="spec/a_spec.cr" tests="3" skipped="1" errors="0" failures="1"))
+      report.should contain(%(<testsuite name="spec/b_spec.cr" tests="1" skipped="0" errors="1" failures="0"))
+      report.should contain(%(name="crystal.version" value="#{Crystal::VERSION}"))
+      report.should contain(%(name="flags" value="payments"))
+      report.should contain(%(name="seed" value="17"))
+      report.should contain(%(name="commit" value="abcd"))
+      report.should contain(%(name="group" value="Pay / card"))
+      report.should contain(%(name="group.0" value="Pay"))
+      report.should contain(%(name="group.1" value="card"))
+      report.should contain(%(name="tags" value="sale,money"))
+      report.should contain(%(name="tag.0" value="sale"))
+      report.should contain(%(name="tag.1" value="money"))
+      report.scan(/name="story" value="12 &amp; 3"/).size.should eq(1)
+      report.scan(/<system-out>paid&#10;<\/system-out>/).size.should eq(1)
+      report.scan(/<system-err>!<\/system-err>/).size.should eq(1)
+      report.should contain(%(name="Pay card refuses" line="10" time="))
+      report.should contain(%(<failure type="Spec::AssertionFailed" message="mismatch">))
+      report.should contain(%(name="expected" value="2"))
+      report.should contain(%(name="actual" value="1"))
+      report.should contain(%(name="failure.file" value="spec/a_spec.cr"))
+      report.should contain(%(name="failure.line" value="10"))
+      report.should contain(%(<skipped message="waiting for �[31mdata"/>))
+      report.should contain(%(<error type="Exception" message="red �[31mtext">))
+    end
+  end
+
+  {% unless flag?(:win32) %}
+    it "reports the OS refusal, destination and failure status" do
+      with_tempdir "junit-error" do
+        Dir.mkdir("out.xml")
+        run = capture_result_within([crystal, "spec", "--junit_output", "out.xml"])
+        run.should be_failure(1)
+        run.error.should eq("Error: Cannot write JUnit report 'out.xml': Error opening file with mode 'w': 'out.xml': Is a directory\n")
+      end
+    end
+  {% end %}
+end

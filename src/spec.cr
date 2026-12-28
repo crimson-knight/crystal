@@ -108,10 +108,15 @@ module Spec
       end
     end
 
-    def main(args)
+    getter report_flags = ""
+    getter report_commit : String?
+
+    def main(args : Array(String), environment : ENV.class = ENV) : Nil
+      @report_flags = environment["CRYSTAL_SPEC_FLAGS"]? || ""
+      @report_commit = environment["SPEC_COMMIT"]? || environment["CI_COMMIT_SHA"]? || environment["CIRCLE_SHA1"]? || environment["GITHUB_SHA"]?
       begin
         option_parser.parse(args)
-      rescue e : OptionParser::InvalidOption
+      rescue e : OptionParser::InvalidOption | OptionParser::MissingOption | JUnitFormatter::WriteError
         abort("Error: #{e.message}")
       end
 

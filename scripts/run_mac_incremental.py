@@ -27,19 +27,32 @@ def group(file):
     return "compiler"
 
 
+def check_totals(suite, count):
+    if not count or int(suite.attrib["tests"]) != count:
+        raise ValueError("empty or incomplete suite")
+    if any(int(suite.attrib[key]) for key in ("errors", "failures", "skipped")):
+        raise ValueError("failed or pending examples")
+
+
 def read_report(path, files):
     """Keep all names at a shared source line, including their multiplicity."""
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError("expected a regular file")
-        suite = ET.parse(path).getroot()
-        if suite.tag != "testsuite" or not len(suite) or int(suite.attrib["tests"]) != len(suite):
-            raise ValueError("empty or incomplete suite")
-        if any(int(suite.attrib[key]) for key in ("errors", "failures", "skipped")):
-            raise ValueError("failed or pending examples")
+        root = ET.parse(path).getroot()
+        suites = list(root) if root.tag == "testsuites" else [root]
+        cases = []
+        for suite in suites:
+            if suite.tag != "testsuite" or any(node.tag not in ("properties", "testcase") for node in suite):
+                raise ValueError("unexpected result")
+            group_cases = suite.findall("testcase")
+            check_totals(suite, len(group_cases))
+            cases.extend(group_cases)
+        if root.tag == "testsuites":
+            check_totals(root, len(cases))
         rows = []
-        for case in suite:
-            if case.tag != "testcase" or len(case):
+        for case in cases:
+            if any(child.tag not in ("properties", "system-out", "system-err") for child in case):
                 raise ValueError("unexpected result")
             file = files[case.attrib["file"]]
             line = int(case.attrib["line"])
@@ -47,7 +60,7 @@ def read_report(path, files):
             if line < 1 or not name:
                 raise ValueError("missing example location or name")
             rows.append((file, line, name))
-        return rows, suite
+        return rows, cases
     except (ET.ParseError, OSError, ValueError, KeyError) as error:
         raise ValueError(f"invalid report {path}: {error}") from error
 

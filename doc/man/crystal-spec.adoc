@@ -53,3 +53,27 @@ Print statistics about the progress for the current build.
 Print statistics about the execution time.
 *--no-color*::
 Disable colored output.
+
+== JUnit reports
+
+*--junit_output* _PATH_ writes _PATH_ when it ends in +.xml+ and
+_PATH_/output.xml otherwise. The command creates parent directories.
+A write failure reports the destination and operating system error and exits 1.
+
+The +testsuites+ root contains one +testsuite+ per project-relative file.
+Each case keeps its full name, class, file and line. Times are in seconds.
+Suite properties include +crystal.version+, +flags+ (user definitions), the
+random +seed+ when used and +commit+ when supplied by +SPEC_COMMIT+,
++CI_COMMIT_SHA+, +CIRCLE_SHA1+ or +GITHUB_SHA+, in that order.
+
+An example can call +Spec.report_property("states", "65")+ to record a
+string. The last value for a key wins. Use a nonempty key distinct from
++group+, +tags+, indexed +group.N+ and +tag.N+, +expected+, +actual+,
++failure.file+ and +failure.line+. The indexed entries preserve individual
+group and tag names. Equality assertions provide both comparison values.
+A pending example carries its reason or the label +Pending+.
+
+The report copies standard output and standard error written by the
+example's own fiber before its result. Child processes and other fibers
+keep their normal output. XML 1.0 whitespace round-trips. Invalid UTF-8
+and characters outside the XML character set become U+FFFD.

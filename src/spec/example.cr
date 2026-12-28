@@ -21,28 +21,40 @@ module Spec
       @parent.cli.root_context.check_nesting_spec(file, line) do
         @parent.cli.formatters.each(&.before_example(description))
 
-        if @parent.cli.dry_run?
-          @parent.report(:success, description, file, line)
-          return
+        previous = Fiber.current.junit_details
+        begin
+          if @parent.cli.formatters.any?(JUnitFormatter)
+            Fiber.current.junit_details = JUnitFormatter::Details.new(self)
+          end
+          run_example
+        ensure
+          Fiber.current.junit_details = previous
         end
-
-        unless block = @block
-          @parent.report(:pending, description, file, line)
-          return
-        end
-
-        non_nil_block = block
-        start = Time.instant
-
-        ran = @parent.run_around_each_hooks(Example::Procsy.new(self) { internal_run(start, non_nil_block) })
-        ran || internal_run(start, non_nil_block)
-
-        # We do this to give a chance for signals (like CTRL+C) to be handled,
-        # which currently are only handled when there's a fiber switch
-        # (IO stuff, sleep, etc.). Without it the user might wait more than needed
-        # after pressing CTRL+C to quit the tests.
-        Fiber.yield
       end
+    end
+
+    private def run_example : Nil
+      if @parent.cli.dry_run?
+        @parent.report(:success, description, file, line)
+        return
+      end
+
+      unless block = @block
+        @parent.report(:pending, description, file, line)
+        return
+      end
+
+      non_nil_block = block
+      start = Time.instant
+
+      ran = @parent.run_around_each_hooks(Example::Procsy.new(self) { internal_run(start, non_nil_block) })
+      ran || internal_run(start, non_nil_block)
+
+      # We do this to give a chance for signals (like CTRL+C) to be handled,
+      # which currently are only handled when there's a fiber switch
+      # (IO stuff, sleep, etc.). Without it the user might wait more than needed
+      # after pressing CTRL+C to quit the tests.
+      Fiber.yield
     end
 
     private def internal_run(start, block)
@@ -53,7 +65,7 @@ module Spec
       @parent.report(:fail, description, file, line, start.elapsed, ex)
       @parent.cli.abort! if @parent.cli.fail_fast?
     rescue ex : Spec::ExamplePending
-      @parent.report(:pending, description, file, line, start.elapsed)
+      @parent.report(:pending, description, file, line, start.elapsed, ex)
     rescue ex
       @parent.report(:error, description, file, line, start.elapsed, ex)
       @parent.cli.abort! if @parent.cli.fail_fast?
