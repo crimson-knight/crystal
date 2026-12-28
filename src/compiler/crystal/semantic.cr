@@ -53,7 +53,6 @@ class Crystal::Program
 
     @progress_tracker.stage("Semantic (cleanup)") do
       cleanup_types
-      cleanup_files
     end
     MemoryCensus.report_owner_shapes(self, result) if MemoryCensus.enabled?
 
@@ -62,6 +61,8 @@ class Crystal::Program
     end
 
     result
+  ensure
+    cleanup_files
   end
 
   # Processes type declarations and instance/class/global vars

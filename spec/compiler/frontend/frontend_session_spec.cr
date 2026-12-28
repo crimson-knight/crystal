@@ -2187,6 +2187,8 @@ describe Crystal::FrontendIncrementalSession do
       request = Crystal::FrontendCheckRequest.new(entry_filename: entry, prelude: "empty")
       session.check(request).ok?.should be_true
       kept = session.@kept_state || fail "missing recorded helper"
+      lookups = kept.source_record.list_of_requires.select { |lookup| lookup.filename == "./print_value" }
+      lookups.should eq([Crystal::InferReuse::SourceRecord::RequireResult.new("./print_value", entry, [helper])])
       run = kept.source_record.list_of_program_runs.first
       original = Crystal::VirtualFile.current_program_files
       begin

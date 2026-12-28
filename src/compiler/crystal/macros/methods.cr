@@ -146,8 +146,11 @@ module Crystal
         arg.accept self
         cmd = @last.to_macro_id
         @program.begin_frontend_observation
-        env_value = ENV[cmd]?
+        env_value = Config.environment_value(cmd)
         @program.infer_reuse_record.try &.add_env_read(cmd, env_value)
+        {% unless flag?(:without_llvm) %}
+          @program.compiler.try &.direct_evidence.record_environment(cmd, env_value) if @program.macro_program_inputs
+        {% end %}
         @last = env_value ? StringLiteral.new(env_value) : NilLiteral.new
       end
     end
@@ -284,6 +287,18 @@ module Crystal
         end
       end
 
+      {% unless flag?(:without_llvm) %}
+        if previous = @program.pending_macro_commands.shift?
+          unless previous[0] == cmd
+            node.raise "macro command order changed during incremental compilation"
+          end
+          result = previous[1]
+          @program.infer_reuse_record.try &.add_command_output(cmd, result)
+          @program.compiler.try &.direct_evidence.record_command(cmd, result)
+          @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
+          return @last = MacroId.new(result)
+        end
+      {% end %}
       run_macro_system_command(node, cmd)
     end
 
@@ -401,6 +416,9 @@ module Crystal
         @program.infer_reuse_record.try &.add_command_output(cmd, $?.success? ? result : nil)
 
         if $?.success?
+          {% unless flag?(:without_llvm) %}
+            @program.compiler.try &.direct_evidence.record_command(cmd, result) if @program.macro_program_inputs
+          {% end %}
           @program.recorded_macro_shell_output_by_command.try &.[]=(cmd, result)
           @last = MacroId.new(result)
         elsif result.empty?
@@ -427,6 +445,7 @@ module Crystal
         @program.begin_frontend_observation
         exists = File.exists?(filename)
         @program.infer_reuse_record.try &.add_file_check(filename, exists)
+        @program.compiler.try &.record_macro_file_check(filename, exists)
         @last = BoolLiteral.new(exists)
       end
     end
@@ -440,9 +459,15 @@ module Crystal
           @program.begin_frontend_observation
           content = File.read(filename)
           @program.infer_reuse_record.try &.add_file_read(filename, content)
+          @program.compiler.try &.record_macro_read_file(filename, content)
           @last = StringLiteral.new(content)
         rescue ex
-          @program.infer_reuse_record.try &.add_file_read(filename, nil)
+          # A NUL can never name a file. Trying to construct a path for it
+          # here would raise again before an optional read could return nil.
+          unless filename.includes?('\0')
+            @program.infer_reuse_record.try &.add_file_read(filename, nil)
+            @program.compiler.try &.record_macro_read_file(filename, nil)
+          end
           node.raise ex.to_s unless nilable
           @last = NilLiteral.new
         end
@@ -459,6 +484,15 @@ module Crystal
 
       filename = find_source_file(original_filename) do |error_message|
         node.raise "error executing macro 'run': #{error_message}"
+      end
+
+      # find_source_file already recorded the interpreter's lookup. The
+      # generator also needs the selection to recheck its own publication.
+      unless original_filename.starts_with?('/')
+        origin = @location.try &.original_filename
+        selected = [filename]
+        query = Program::RecordedRequire.new(original_filename, origin, selected)
+        @program.record_generator_selection(query)
       end
 
       run_args = [] of String

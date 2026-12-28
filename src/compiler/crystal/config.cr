@@ -4,6 +4,16 @@ module Crystal
   module Config
     class_property path : String = {{env("CRYSTAL_CONFIG_PATH") || ""}}
 
+    # Read the live process environment at each invocation. Watch builds
+    # in the same compiler can supply different macro inputs.
+    class_getter process_environment : ENV.class = ENV
+
+    # The process value observed by a macro or a build setting. An empty
+    # value and a missing variable are distinct compiler inputs.
+    def self.environment_value(key : String) : String?
+      process_environment[key]?
+    end
+
     def self.version
       {{ read_file("#{__DIR__}/../../VERSION").chomp }}
     end

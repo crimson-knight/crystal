@@ -633,7 +633,9 @@ describe "Compiler front-end memory lifecycle" do
       program.union_of(program.int32, program.string)
       program.requires << "sample.cr"
       program.file_dependencies["sample.cr"] << "dependency.cr"
-      program.compiled_macros_cache["macro.cr"] = Crystal::Program::CompiledMacroRun.new("macro", Time::Span.zero, false)
+      manifest = Crystal::Program::MacroCompilation.new([] of Crystal::Program::RequireWithTimestamp,
+        Crystal::MacroProgramInputs.new([] of String), "", "", "", "", [] of String)
+      program.compiled_macros_cache["macro.cr"] = Crystal::Program::CompiledMacroRun.new("macro", Time::Span.zero, false, manifest, "macro")
       program.symbols << "sample_symbol"
       macro_node = Crystal::Macro.new("m", [] of Crystal::Arg, Crystal::Nop.new)
       program.virtual_files << Crystal::VirtualFile.new(macro_node, "code", nil)

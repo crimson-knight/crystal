@@ -11,6 +11,75 @@ private def build_checked_frontend_record : Tuple(Crystal::Program, Crystal::Fro
 end
 
 describe Crystal::FrontendIncrementalSession::CheckedSourceRecord do
+  it "keeps the first file bytes and refuses every later disagreement even after undo" do
+    [nil, "", "a", "b"].each_repeated_permutation(4_u8) do |history|
+      program, editor = build_checked_frontend_record
+      build = Crystal::InferReuse::SourceRecord.new
+      editor.complete_for?(program).should be_true
+      editor.content_by_read_file.should be_empty
+      build.content_by_read_file.should be_empty
+      agrees = true
+      history.each do |content|
+        program.begin_frontend_observation
+        editor.complete_for?(program).should be_false
+        editor.add_file_read("input", content)
+        build.add_file_read("input", content)
+        agrees &&= history.first == content
+        editor.content_by_read_file["input"].should eq(history.first)
+        build.content_by_read_file["input"].should eq(history.first)
+        editor.complete_for?(program).should eq(agrees)
+        editor.blocked_reason.should eq(agrees ? nil : "incomplete or conflicting frontend observations")
+        build.blocked_reason.should eq(agrees ? nil : "a macro read different versions of input")
+      end
+      program.frontend_observations.should eq(4_u64)
+    end
+  end
+
+  it "keeps the first file presence and refuses every later disagreement even after undo" do
+    [false, true].each_repeated_permutation(4_u8) do |history|
+      program, editor = build_checked_frontend_record
+      build = Crystal::InferReuse::SourceRecord.new
+      editor.complete_for?(program).should be_true
+      editor.existence_by_checked_file.should be_empty
+      build.existence_by_checked_file.should be_empty
+      agrees = true
+      history.each do |exists|
+        program.begin_frontend_observation
+        editor.complete_for?(program).should be_false
+        editor.add_file_check("input", exists)
+        build.add_file_check("input", exists)
+        agrees &&= history.first == exists
+        editor.existence_by_checked_file["input"].should eq(history.first)
+        build.existence_by_checked_file["input"].should eq(history.first)
+        editor.complete_for?(program).should eq(agrees)
+        editor.blocked_reason.should eq(agrees ? nil : "incomplete or conflicting frontend observations")
+        build.blocked_reason.should eq(agrees ? nil : "a macro saw input appear or disappear")
+      end
+      program.frontend_observations.should eq(4_u64)
+    end
+  end
+
+  it "preserves the first refusal while another path or observation changes" do
+    program, editor = build_checked_frontend_record
+    build = Crystal::InferReuse::SourceRecord.new
+    {editor, build}.each do |record|
+      record.block("earlier refusal")
+      record.add_file_read("input", nil)
+      record.add_file_read("other", "one")
+      record.add_file_read("input", "two")
+      record.content_by_read_file["input"].should be_nil
+      record.content_by_read_file["other"].should eq("one")
+      record.blocked_reason.should eq("earlier refusal")
+      record.add_file_check("input", false)
+      record.add_file_check("other", true)
+      record.add_file_check("input", true)
+      record.existence_by_checked_file["input"].should be_false
+      record.existence_by_checked_file["other"].should be_true
+      record.blocked_reason.should eq("earlier refusal")
+    end
+    editor.complete_for?(program).should be_false
+  end
+
   describe "#add_require" do
     it "records the lookup, its caller, and the resolved files" do
       program, record = build_checked_frontend_record

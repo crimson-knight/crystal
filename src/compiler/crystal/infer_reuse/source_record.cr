@@ -25,12 +25,8 @@ module Crystal::InferReuse
     record ProgramRun, filename : String, list_of_arguments : Array(String), output : String?
     getter list_of_program_runs = [] of ProgramRun
 
-    # When the build that typed the program read its sources, or a later
-    # build that reused it compared them: a file modified after this moment
-    # may hold something the program has not seen (see `Retyper`). Kept as
-    # Unix milliseconds, a plain number a type-inference snapshot
-    # (`InferPersist`) holds as it is; the truncation only moves the moment
-    # earlier, so no change is missed.
+    # Legacy comparison time retained for snapshot compatibility. Generator
+    # reuse checks the recorded contents and directory listings directly.
     @sources_checked_at_unix_ms : Int64 = Time.utc.to_unix_ms
 
     def sources_checked_at : Time
@@ -58,12 +54,29 @@ module Crystal::InferReuse
       @env_value_by_name[name] = value unless @env_value_by_name.has_key?(name)
     end
 
+    # Keeps the first bytes read from *filename*, including an observed absence.
     def add_file_read(filename : String, content : String?) : Nil
-      @content_by_read_file[filename] = content unless @content_by_read_file.has_key?(filename)
+      if first_file_content(filename, content) != content
+        block("a macro read different versions of #{filename}")
+      end
     end
 
+    # Keeps the first existence check for *filename* across repeated probes.
     def add_file_check(filename : String, exists : Bool) : Nil
-      @existence_by_checked_file[filename] = exists unless @existence_by_checked_file.has_key?(filename)
+      if first_file_presence(filename, exists) != exists
+        block("a macro saw #{filename} appear or disappear")
+      end
+    end
+
+    # Both recorders keep the same first answer. The editor also accounts for
+    # each completed interpreter operation and reports its own refusal reason.
+    protected def first_file_content(filename : String, content : String?) : String?
+      @content_by_read_file.put_if_absent(filename, content)
+    end
+
+    # Returns the first answer even when the file was initially absent.
+    protected def first_file_presence(filename : String, exists : Bool) : Bool
+      @existence_by_checked_file.put_if_absent(filename, exists)
     end
 
     # The output of a command a macro ran (`nil` when it failed); a later
@@ -79,7 +92,7 @@ module Crystal::InferReuse
 
     def add_program_run(filename : String, list_of_arguments : Array(String), output : String?) : Nil
       run = ProgramRun.new(filename, list_of_arguments, output)
-      @list_of_program_runs << run unless @list_of_program_runs.includes?(run)
+      @list_of_program_runs << run
     end
 
     # Source lines whose line number macro output holds (`line_number`, a

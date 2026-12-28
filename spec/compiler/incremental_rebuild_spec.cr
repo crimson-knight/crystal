@@ -253,7 +253,7 @@ describe "Compiler with --incremental" do
       # A build that compared bitcode files would find every module changed.
       list_of_cached(program, /\.bc\z/).each { |filename| File.write(filename, "not bitcode") }
 
-      File.touch(helper, Time.utc + 5.seconds)
+      File.write(helper, HELPER_SOURCE + "# force rebuild\n")
       build_incrementally(program, executable)
       modification_times(list_of_cached(program, /\.o\z/)).should eq(objects_before)
       Process.capture(executable).should eq("111\n")

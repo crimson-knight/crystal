@@ -1,6 +1,12 @@
 require "json"
+require "llvm"
+require "crystal/digest/sha256"
+{% unless flag?(:without_mt) %}
+  require "wait_group"
+{% end %}
 require "./syntax/ast"
 require "./syntax/visitor"
+require "./macro_program_inputs"
 
 module Crystal
   # Structural signature of a type declaration (class, struct, module, enum, lib).
@@ -50,12 +56,19 @@ module Crystal
   # Stored in the incremental cache so that subsequent compilations can
   # pre-size hash tables and string pools, reducing rehash overhead.
   record AllocationHints,
-    string_pool_capacity : Int32 = 0,
-    unions_capacity : Int32 = 0,
-    total_types_count : Int32 = 0,
-    total_defs_count : Int32 = 0,
-    module_count : Int32 = 0 do
+    string_pool_capacity : UInt32 = 0_u32,
+    unions_capacity : UInt32 = 0_u32,
+    total_types_count : UInt32 = 0_u32,
+    total_defs_count : UInt64 = 0_u64,
+    module_count : UInt32 = 0_u32 do
     include JSON::Serializable
+
+    # Returns the initial pool size with 25% headroom. Bound the count
+    # before multiplying, even when an old cache supplies UInt32::MAX.
+    def initial_string_pool_capacity : UInt32
+      return 8_u32 if string_pool_capacity <= 8_u32
+      string_pool_capacity.clamp(8_u32, 800_000_u32) * 5_u32 // 4_u32
+    end
   end
 
   # Fingerprint of a single source file for incremental compilation tracking.
@@ -68,7 +81,7 @@ module Crystal
     filename : String,
     mtime_epoch : Int64,
     content_hash : String,
-    byte_size : Int64 do
+    byte_size : UInt64 do
     include JSON::Serializable
   end
 
@@ -80,11 +93,24 @@ module Crystal
   class IncrementalCacheData
     include JSON::Serializable
 
+    INPUT_FORMAT = "execution-evidence-v2"
+
+    # Hash the original bytes read once, so another writer cannot attach
+    # its own cache file to the observations this process decoded.
+    @[JSON::Field(ignore: true)]
+    property serialized_hash : String = ""
+
+    getter input_format : String
     getter compiler_version : String
     getter codegen_target : String
     getter flags : Array(String)
     getter prelude : String
     getter file_fingerprints : Hash(String, FileFingerprint)
+
+    # Roots in command-line order, including duplicates. Old records have
+    # none and cannot match a build, which always has at least one root.
+    getter list_of_source_roots : Array(String)
+    getter list_of_root_hashes : Array(String)
 
     # Per-file top-level signatures extracted after the TopLevelVisitor pass.
     # Used by Phase 6 signature tracking to determine whether a changed file
@@ -110,29 +136,30 @@ module Crystal
     @[JSON::Field(emit_null: false)]
     getter file_dependencies : Hash(String, Array(String))? = nil
 
-    # The glob requires of the previous compilation and the files each found:
-    # a file added to or removed from a globbed folder changes the program
-    # though no fingerprinted file changed. Nil in an old cache.
-    @[JSON::Field(emit_null: false)]
-    getter glob_requires : Array(Program::GlobRequire)? = nil
+    # A build with zero macro calls still supplies an explicit empty node.
+    getter macro_program_inputs : MacroProgramInputs
+    getter working_directory : String
+    getter build_shape_identity : String
+    delegate macro_program_runs, macro_read_files, macro_file_checks, list_of_requires, to: @macro_program_inputs
 
-    # The programs the macros of the previous compilation ran (`run`), with
-    # their arguments, the folder the compilation ran in, and when it began to
-    # read the sources: a file such a program reads that changed since then
-    # changes the program though no fingerprinted file changed. Nil in an old
-    # cache.
-    @[JSON::Field(emit_null: false)]
-    getter macro_program_runs : Array(Program::MacroProgramRun)? = nil
-    @[JSON::Field(emit_null: false)]
-    getter working_directory : String? = nil
+    # A single positive decision for all application early returns. The
+    # product check is separate so it runs under the destination lock.
+    def inputs_match?(program : Program, roots : Array(String), hashes : Array(String),
+                      digests : Hash(String, {String, UInt32}), shape : String, threads : UInt32) : Bool
+      return false if program.source_overrides || roots.empty? || roots.size != hashes.size
+      return false unless @working_directory == Dir.current && @build_shape_identity == shape
+      return false unless @list_of_source_roots == roots && @list_of_root_hashes == hashes
+      return false unless @macro_program_inputs.required_sources(roots) == @file_fingerprints.keys.to_set
+      return false if IncrementalCache.any_file_changed?(@file_fingerprints, precomputed_digests: digests, n_threads: threads)
+      return false if @macro_program_inputs.direct_evidence.reason_changed(false)
+      @macro_program_inputs.reason_changed(threads, program, direct_checked: true).nil?
+    rescue IO::Error | ArgumentError | CrystalPath::NotFoundError
+      false
+    end
+
+    # Legacy timestamp retained for decoding older records only.
     @[JSON::Field(emit_null: false)]
     getter sources_checked_at_unix_ms : Int64? = nil
-
-    # Every setting of the previous compilation that changes what a build
-    # writes (`Compiler#build_shape_identity`): a build with unchanged sources
-    # and other settings is another build. Nil in an old cache.
-    @[JSON::Field(emit_null: false)]
-    getter build_shape_identity : String? = nil
 
     def initialize(@compiler_version : String, @codegen_target : String,
                    @flags : Array(String), @prelude : String,
@@ -140,11 +167,13 @@ module Crystal
                    @file_signatures : Hash(String, FileTopLevelSignature)? = nil,
                    @allocation_hints : AllocationHints? = nil,
                    @file_dependencies : Hash(String, Array(String))? = nil,
-                   @glob_requires : Array(Program::GlobRequire)? = nil,
-                   @macro_program_runs : Array(Program::MacroProgramRun)? = nil,
-                   @working_directory : String? = nil,
+                   @working_directory : String = Dir.current,
                    @sources_checked_at_unix_ms : Int64? = nil,
-                   @build_shape_identity : String? = nil)
+                   @build_shape_identity : String = "",
+                   @macro_program_inputs : MacroProgramInputs = MacroProgramInputs.new([] of String),
+                   @list_of_source_roots : Array(String) = [] of String,
+                   @list_of_root_hashes : Array(String) = [] of String)
+      @input_format = INPUT_FORMAT
     end
   end
 
@@ -158,24 +187,84 @@ module Crystal
     # is still linking in another process (see `Compiler::ObjectStage`).
     PENDING_CACHE_FILENAME = "incremental_cache.pending.json"
 
+    # Buffer size for streaming file hashes without per-file heap allocations.
+    HASH_BUFFER_SIZE = 65_536_u32
+
+    # Minimum number of files to hash before fanning out across worker fibers.
+    PARALLEL_HASH_THRESHOLD = 32_u8
+
+    # Computes the content hash of *bytes*, tagged with the algorithm name so
+    # records from older cache formats (empty string or untagged MD5) never
+    # match and trigger a clean rebuild.
+    def self.content_hash(bytes : Bytes) : String
+      {% if LibLLVM::IS_LT_150 %}
+        "sha256:#{Crystal::Digest::SHA256.hexdigest(bytes)}"
+      {% else %}
+        "blake3:#{LLVM::Blake3.hexdigest(bytes)}"
+      {% end %}
+    end
+
+    # :ditto:
+    def self.content_hash(content : String) : String
+      content_hash(content.to_slice)
+    end
+
+    # Streams *filename* through the content hash using *buffer* so verifying
+    # many files allocates no per-file content strings.
+    #
+    # Raises `ArgumentError` when *buffer* is empty: a read into an empty
+    # buffer returns zero bytes, which would hash every file as empty.
+    def self.hash_file(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : String
+      hash_file_with_size(filename, buffer)[0]
+    end
+
+    private def self.check_hash_buffer(buffer : Bytes) : Nil
+      raise ArgumentError.new("The hash buffer is empty: a read into it returns no bytes") if buffer.empty?
+    end
+
+    private def self.hash_file_with_size(filename : String, buffer : Bytes) : {String, UInt64}
+      check_hash_buffer(buffer)
+      File.open(filename, "rb") { |file| hash_stream(file, buffer) }
+    end
+
+    # A streamed macro input can exceed the maximum size of a Crystal String.
+    private def self.hash_stream(file : File, buffer : Bytes) : {String, UInt64}
+      total_bytes = 0_u64
+      hasher = {% if LibLLVM::IS_LT_150 %}
+                 Crystal::Digest::SHA256.new
+               {% else %}
+                 LLVM::Blake3.new
+               {% end %}
+      while (bytes_read = file.read(buffer)) > 0
+        total_bytes += bytes_read.to_u64
+        hasher.update(buffer[0, bytes_read])
+      end
+      {% if LibLLVM::IS_LT_150 %}
+        {"sha256:#{hasher.final.hexstring}", total_bytes}
+      {% else %}
+        {"blake3:#{hasher.hexfinal}", total_bytes}
+      {% end %}
+    end
+
     # Load cache data from disk. Returns nil if missing, corrupt, or
     # version/target/flags mismatch.
     def self.load(cache_dir : String, compiler_version : String, codegen_target : String, flags : Array(String), prelude : String) : IncrementalCacheData?
       path = File.join(cache_dir, CACHE_FILENAME)
       return nil unless File.exists?(path)
 
-      data = IncrementalCacheData.from_json(File.read(path))
+      bytes = File.read(path)
+      cache_record = IncrementalCacheData.from_json(bytes)
+      cache_record.serialized_hash = content_hash(bytes)
 
       # Invalidate if compiler version, target, flags, or prelude changed
-      return nil unless data.compiler_version == compiler_version
-      return nil unless data.codegen_target == codegen_target
-      return nil unless data.flags == flags
-      return nil unless data.prelude == prelude
+      return nil unless cache_record.input_format == IncrementalCacheData::INPUT_FORMAT
+      return nil unless cache_record.compiler_version == compiler_version
+      return nil unless cache_record.codegen_target == codegen_target
+      return nil unless cache_record.flags == flags
+      return nil unless cache_record.prelude == prelude
 
-      data
-    rescue JSON::ParseException
-      nil
-    rescue IO::Error
+      cache_record
+    rescue JSON::Error | IO::Error | ArgumentError | OverflowError
       nil
     end
 
@@ -183,57 +272,185 @@ module Crystal
     def self.save(cache_dir : String, data : IncrementalCacheData, cache_filename : String = CACHE_FILENAME) : Nil
       Dir.mkdir_p(cache_dir)
       path = File.join(cache_dir, cache_filename)
-      File.write(path, data.to_json)
+      atomic_write(path, data.to_json)
     rescue IO::Error
-      # Best effort -- don't fail compilation if cache can't be written
+      # The link cannot certify a different generation of inputs.
     end
 
-    # Compute a fingerprint for a single file using stat info and MD5 hash.
-    def self.fingerprint(filename : String) : FileFingerprint
-      info = File.info(filename)
-      content = File.read(filename)
-      content_hash = Crystal::Digest::MD5.hexdigest(content)
-
-      FileFingerprint.new(
-        filename: filename,
-        mtime_epoch: info.modification_time.to_unix_ms,
-        content_hash: content_hash,
-        byte_size: info.size,
-      )
+    # Replaces a record only after all its bytes have reached the file.
+    def self.atomic_write(path : String, contents : String) : Nil
+      temporary = "#{path}.#{Process.pid}.#{Random::Secure.hex(12)}"
+      File.write(temporary, contents)
+      File.rename(temporary, path)
+    ensure
+      File.delete?(temporary) if temporary
     end
 
-    # Fast fingerprint using only stat info (mtime + size). Skips reading
-    # file content and computing MD5 hash. Used on cold builds where no
-    # prior fingerprint exists to compare against.
-    def self.fingerprint_fast(filename : String) : FileFingerprint
-      info = File.info(filename)
-      FileFingerprint.new(
-        filename: filename,
-        mtime_epoch: info.modification_time.to_unix_ms,
-        content_hash: "",
-        byte_size: info.size,
-      )
+    # Streams one already-opened snapshot and leaves it ready for decoding.
+    def self.snapshot_hash(file : File) : String
+      start = file.pos
+      begin
+        file.rewind
+        hash_stream(file, Bytes.new(HASH_BUFFER_SIZE))[0]
+      ensure
+        file.pos = start
+      end
     end
 
-    # Compare old fingerprints against a current set of files.
+    # Computes a fingerprint for *filename* using stat info and a content hash,
+    # reading the file once and recording the exact byte count hashed.
+    #
+    # Raises `ArgumentError` when *buffer* is empty (see `.hash_file`).
+    def self.fingerprint(filename : String, buffer : Bytes = Bytes.new(HASH_BUFFER_SIZE)) : FileFingerprint
+      check_hash_buffer(buffer)
+      File.open(filename, "rb") do |file|
+        file_info = file.info
+        digest, total_bytes = hash_stream(file, buffer)
+
+        FileFingerprint.new(
+          filename: filename,
+          mtime_epoch: file_info.modification_time.to_unix_ms,
+          content_hash: digest,
+          byte_size: total_bytes,
+        )
+      end
+    end
+
+    # Checks whether any file in *fingerprints* differs from its recorded
+    # content hash.
+    #
+    # *precomputed_digests* holds `{content_hash, byte_size}` pairs already
+    # read during the current compilation; those are verified directly without
+    # re-reading from disk.
+    #
+    # For remaining files, a stat pass rejects missing files, non-regular
+    # files, missing recorded hashes, and byte-size mismatches immediately,
+    # and orders mtime-changed files first so edited builds fail fast. Reuse
+    # (`false`) is returned only after the content hash of every file matches.
+    def self.any_file_changed?(
+      fingerprints : Hash(String, FileFingerprint),
+      precomputed_digests : Hash(String, {String, UInt32})? = nil,
+      n_threads : UInt32 = 1_u32,
+    ) : Bool
+      return true if fingerprints.empty?
+
+      stat_changed = [] of FileFingerprint
+      stat_unchanged = [] of FileFingerprint
+
+      fingerprints.each do |path, fp|
+        return true if fp.filename != path || fp.content_hash.empty?
+
+        if precomputed_digests && (digest_entry = precomputed_digests[fp.filename]?)
+          actual_hash, actual_size = digest_entry
+          return true if actual_size != fp.byte_size || actual_hash != fp.content_hash
+          next
+        end
+
+        begin
+          file_info = File.info(fp.filename)
+          return true unless file_info.file?
+          return true if file_info.size != fp.byte_size
+
+          if file_info.modification_time.to_unix_ms != fp.mtime_epoch
+            stat_changed << fp
+          else
+            stat_unchanged << fp
+          end
+        rescue IO::Error
+          return true
+        end
+      end
+
+      # Check stat-changed files first so a real same-size edit fails fast
+      # after hashing only the modified file(s).
+      unless stat_changed.empty?
+        return true if any_content_hash_mismatch?(stat_changed, n_threads)
+      end
+
+      # Verify every remaining file's content hash before allowing reuse.
+      unless stat_unchanged.empty?
+        return true if any_content_hash_mismatch?(stat_unchanged, n_threads)
+      end
+
+      false
+    end
+
+    private def self.file_content_matches?(fp : FileFingerprint, buffer : Bytes) : Bool
+      return false if fp.content_hash.empty?
+
+      actual_hash, total_bytes = hash_file_with_size(fp.filename, buffer)
+      total_bytes == fp.byte_size && actual_hash == fp.content_hash
+    rescue IO::Error
+      false
+    end
+
+    private def self.any_content_hash_mismatch?(list_of_fingerprints : Array(FileFingerprint), n_threads : UInt32) : Bool
+      {% unless flag?(:without_mt) %}
+        count = list_of_fingerprints.size.to_u32
+        worker_count = {n_threads, count}.min
+        if worker_count > 1 && count >= PARALLEL_HASH_THRESHOLD
+          mismatch = Atomic(Bool).new(false)
+          next_index = Atomic(UInt32).new(0_u32)
+          wg = WaitGroup.new
+
+          worker_count.times do
+            wg.spawn do
+              buffer = Bytes.new(HASH_BUFFER_SIZE)
+              loop do
+                break if mismatch.get(:relaxed)
+                index = next_index.add(1_u32, :relaxed)
+                break if index >= count
+
+                unless file_content_matches?(list_of_fingerprints[index], buffer)
+                  mismatch.set(true, :relaxed)
+                  break
+                end
+              end
+            end
+          end
+
+          wg.wait
+          return mismatch.get(:acquire)
+        end
+      {% end %}
+
+      buffer = Bytes.new(HASH_BUFFER_SIZE)
+      list_of_fingerprints.each do |fp|
+        return true unless file_content_matches?(fp, buffer)
+      end
+      false
+    end
+
+    # Compare old fingerprints against a current set of files by content hash.
     # Returns the set of filenames that have changed (new, modified, or removed).
-    def self.changed_files(old_data : IncrementalCacheData, current_files : Set(String)) : Set(String)
+    def self.changed_files(
+      old_data : IncrementalCacheData,
+      current_files : Set(String),
+      precomputed_digests : Hash(String, {String, UInt32})? = nil,
+    ) : Set(String)
       changed = Set(String).new
+      buffer = Bytes.new(HASH_BUFFER_SIZE)
 
       # Check for new or modified files
       current_files.each do |filename|
         old_fp = old_data.file_fingerprints[filename]?
 
-        if old_fp.nil?
-          # New file not in previous cache
+        if old_fp.nil? || old_fp.content_hash.empty?
           changed.add(filename)
           next
         end
 
-        # Quick check: stat-based (mtime + size) before expensive hash
+        if precomputed_digests && (digest_entry = precomputed_digests[filename]?)
+          actual_hash, actual_size = digest_entry
+          if actual_size != old_fp.byte_size || actual_hash != old_fp.content_hash
+            changed.add(filename)
+          end
+          next
+        end
+
         begin
           info = File.info(filename)
-          if info.modification_time.to_unix_ms != old_fp.mtime_epoch || info.size != old_fp.byte_size
+          if !info.file? || info.size != old_fp.byte_size || !file_content_matches?(old_fp, buffer)
             changed.add(filename)
           end
         rescue IO::Error
@@ -440,7 +657,7 @@ module Crystal
       return false unless filename
 
       receiver_prefix = if (recv = node.receiver)
-                          "#{recv.to_s}."
+                          "#{recv}."
                         else
                           ""
                         end
