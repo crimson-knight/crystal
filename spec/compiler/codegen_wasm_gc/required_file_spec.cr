@@ -12,10 +12,57 @@ private def required_file_output(main : String, other : String, *, release : Boo
   output
 end
 
+# Each level has one binding. A matching name in a nested file must
+# still leave the original increment visible on return.
+private def file_scope_body(binding : String, start : UInt16, captured : Bool, child : String) : String
+  update = "#{binding} += 1"
+  update = "step_#{binding} = -> { #{update} }\nstep_#{binding}.call" if captured
+  "#{binding} = #{start}\nputs #{binding}\n#{update}\n#{child}\nputs #{binding}\n"
+end
+
+private def file_scope_walk(directory : String) : {String, String}
+  commands = [] of String
+  answers = [] of String
+  sequence = 0_u8
+  # The five equality partitions of three names, times all eight
+  # choices of which locals a proc captures.
+  [
+    {"a", "a", "a"}, {"a", "a", "b"}, {"a", "b", "a"},
+    {"a", "b", "b"}, {"a", "b", "c"},
+  ].each do |outer, middle, inner|
+    8_u8.times do |mask|
+      base = 1_000_u16 + sequence.to_u16 * 10_u16
+      leaf = file_scope_body("#{inner}#{sequence}", base + 2_u16, (mask & 4_u8) != 0_u8, "")
+      File.write(File.join(directory, "leaf#{sequence}.cr"), leaf)
+      branch = file_scope_body("#{middle}#{sequence}", base + 1_u16, (mask & 2_u8) != 0_u8, "require \"./leaf#{sequence}\"")
+      File.write(File.join(directory, "branch#{sequence}.cr"), branch)
+      commands << file_scope_body("#{outer}#{sequence}", base, (mask & 1_u8) != 0_u8, "require \"./scope_tree/branch#{sequence}\"")
+      {0_u16, 1_u16, 2_u16, 3_u16, 2_u16, 1_u16}.each do |offset|
+        answers << (base + offset).to_s
+      end
+      sequence += 1_u8
+    end
+  end
+  {commands.join("\n"), answers.join("\n") + "\n"}
+end
+
 describe "wasm32-gc required files" do
   before_each { require_wasm_gc_tools }
 
   describe "#visit_file" do
+    it "walks all 40 name partitions and capture choices across three file levels" do
+      # run_managed_source creates the entry point in spec_helper's directory.
+      with_tempfile("scope_tree", file: "spec_helper.cr") do |directory|
+        Dir.mkdir(directory)
+        main, expected = file_scope_walk(directory)
+        expected.lines.size.should eq(240_u8)
+        {false, true}.each do |release|
+          run_managed_source(main, release: release).should eq(expected),
+            "Keep each of 240 observations attached to its lexical binding"
+        end
+      end
+    end
+
     it "keeps a same-name local separate from its caller" do
       main = "counter = 11\nrequire \"./other\"\nputs counter"
       {false, true}.each do |release|
@@ -116,12 +163,28 @@ describe "wasm32-gc required files" do
         end
       end
 
-      it "discards final file values, accepts an empty file and honors exit before returning" do
+      it "discards final file values and accepts an empty file" do
         main = "counter = 11\nrequire \"./other\"\nputs counter"
         {false, true}.each do |release|
           required_file_output(main, "", release: release).should eq("11\n")
           required_file_output(main, "counter = 22\ncounter", release: release).should eq("11\n")
-          required_file_output(main, "counter = 22\nputs counter\nexit(0)", release: release).should eq("22\n")
+        end
+      end
+
+      it "stops the parent when a required file raises and locates an unavailable exit method" do
+        main = "counter = 11\nrequire \"./other\"\nputs counter"
+        with_required_file("other", "counter = 22\nputs counter\nraise \"stopped\"") do
+          {false, true}.each do |release|
+            run_managed_source(main, exit_code: 1_u8, error_text: "stopped\n", release: release).should eq("22\n")
+          end
+        end
+        with_required_file("other", "counter = 22\nputs counter\nexit(0)") do
+          {false, true}.each do |release|
+            error = expect_raises(ManagedCompilationError, /other\.cr:3:1\b/) do
+              compile_refusal(main, release: release)
+            end
+            (error.message || "").strip.lines.last.should eq("Error: undefined method 'exit' for top-level")
+          end
         end
       end
     end
