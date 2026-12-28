@@ -54,6 +54,16 @@ module Crystal
         raise "missing allocation sample" if requested.zero?
         requested
       end
+
+      # Check the refusal and the number of children that triggered it.
+      def self.check_refusal(root : ASTNode, expected_children : UInt16) : Nil
+        measure(root)
+      rescue error
+        raise error unless error.message == "incomplete syntax traversal"
+        raise "expected #{expected_children} children, visited #{@@children}" unless @@children == expected_children
+      else
+        raise "accepted a traversal with #{expected_children} children"
+      end
     end
 
     private def self.tree(depth : UInt8) : ASTNode
@@ -74,6 +84,17 @@ module Crystal
 
       fixed_tree = tree(10_u8)
       check(BoolLiteral.new(true), "/app/warmup.cr")
+
+      # Removing one branch point leaves 511 + 255 + 255 children. Wrapping
+      # the full tree adds one. Each refusal must leave the next walk fresh.
+      shorter = Expressions.new([tree(9_u8), tree(8_u8), tree(8_u8)])
+      Walker.measure(fixed_tree)
+      Walker.check_refusal(shorter, 1_021_u16)
+      Walker.measure(fixed_tree)
+      Walker.check_refusal(Not.new(fixed_tree), 1_023_u16)
+      Walker.measure(fixed_tree)
+      Walker.check_refusal(BoolLiteral.new(true), 0_u16)
+
       maximum = 0_u64
       512_u16.times do
         requested = Walker.measure(fixed_tree)
