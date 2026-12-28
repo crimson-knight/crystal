@@ -41,15 +41,15 @@ module Crystal
       # Records exact bytes or an explicit missing file.
       @[Override]
       def add_file_read(filename : String, content : String?) : Nil
-        super
-        complete(SessionRules.observed?(content_by_read_file.has_key?(filename), content_by_read_file[filename]?, content))
+        saved = first_file_content(filename, content)
+        complete(SessionRules.observed?(content_by_read_file.has_key?(filename), saved, content))
       end
 
       # Checks the result of an existence test, including false.
       @[Override]
       def add_file_check(filename : String, exists : Bool) : Nil
-        super
-        complete(existence_by_checked_file.has_key?(filename) && existence_by_checked_file[filename] == exists)
+        saved = first_file_presence(filename, exists)
+        complete(existence_by_checked_file.has_key?(filename) && saved == exists)
       end
 
       # Requires a successful, consistent command result.
