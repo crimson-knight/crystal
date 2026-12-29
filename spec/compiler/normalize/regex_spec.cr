@@ -1,4 +1,121 @@
 require "../../spec_helper"
+require "../../support/env"
+
+describe Crystal::Program::RegexEngine do
+  describe ".choose" do
+    mica = Crystal::Program::RegexEngine::Mica
+    pcre = Crystal::Program::RegexEngine::PCRE
+    pcre2 = Crystal::Program::RegexEngine::PCRE2
+    # use_pcre2, use_pcre, USE_PCRE1, use_mica, ordinary, class extension
+    list_of_choices = {
+      {false, false, false, false, mica, pcre2},
+      {false, false, false, true, mica, mica},
+      {false, false, true, false, pcre, pcre},
+      {false, false, true, true, pcre, pcre},
+      {false, true, false, false, pcre, pcre},
+      {false, true, false, true, pcre, pcre},
+      {false, true, true, false, pcre, pcre},
+      {false, true, true, true, pcre, pcre},
+      {true, false, false, false, pcre2, pcre2},
+      {true, false, false, true, pcre2, pcre2},
+      {true, false, true, false, pcre2, pcre2},
+      {true, false, true, true, pcre2, pcre2},
+      {true, true, false, false, pcre2, pcre2},
+      {true, true, false, true, pcre2, pcre2},
+      {true, true, true, false, pcre2, pcre2},
+      {true, true, true, true, pcre2, pcre2},
+    }
+
+    it "changes only the implicit default when a tool requests the class" do
+      Crystal::Program::RegexEngine.choose(false, false, false, false, false).should eq(mica)
+      Crystal::Program::RegexEngine.choose(false, false, false, false, true).should eq(pcre2)
+    end
+
+    context "at the boundary with an ordinary syntax client" do
+      it "keeps explicit regex choices ahead of the Mica default" do
+        list_of_choices.each do |use_pcre2, use_pcre, legacy, use_mica, ordinary, _|
+          Crystal::Program::RegexEngine.choose(use_pcre2, use_pcre, legacy, use_mica, false).should eq(ordinary)
+        end
+      end
+    end
+
+    context "just past the boundary with an upstream class extension" do
+      it "refuses the automatic PCRE2 choice when the user requests Mica" do
+        Crystal::Program::RegexEngine.choose(false, false, false, true, true).should_not eq(pcre2)
+      end
+
+      it "keeps explicit regex choices ahead of the syntax class default" do
+        list_of_choices.each do |use_pcre2, use_pcre, legacy, use_mica, _, extended|
+          Crystal::Program::RegexEngine.choose(use_pcre2, use_pcre, legacy, use_mica, true).should eq(extended)
+        end
+      end
+    end
+  end
+end
+
+private def program_for_location_client(list_of_flags : Array(String)) : Crystal::Program
+  program = Crystal::Program.new
+  list_of_flags.each { |flag| program.flags.add(flag) }
+  program.define_crystal_constants
+  program
+end
+
+describe Crystal::Program do
+  describe "#define_crystal_constants" do
+    it "keeps the ordinary prelude on Mica" do
+      with_env("USE_PCRE1": nil) do
+        ordinary = program_for_location_client([] of String)
+        ordinary.uses_mica_regex_engine?.should be_true
+        ordinary.has_flag?("use_pcre2").should be_false
+      end
+    end
+
+    context "at the boundary with default settings" do
+      it "selects PCRE2 only for the class prelude" do
+        with_env("USE_PCRE1": "") do
+          extended = program_for_location_client(["syntax_location_class"])
+          extended.uses_mica_regex_engine?.should be_false
+          extended.has_flag?("use_pcre2").should be_true
+        end
+      end
+    end
+
+    context "just past the boundary with an explicit choice" do
+      it "keeps the Mica prelude on a direct class build" do
+        with_env("USE_PCRE1": nil) do
+          explicit = program_for_location_client(["syntax_location_class", "use_mica"])
+          explicit.uses_mica_regex_engine?.should be_true
+          explicit.has_flag?("use_pcre2").should be_false
+        end
+      end
+    end
+  end
+
+  describe "#regex_engine" do
+    it "uses PCRE when both PCRE and Mica are explicit" do
+      program_for_location_client(["use_mica", "use_pcre"]).regex_engine.should eq(Crystal::Program::RegexEngine::PCRE)
+    end
+
+    context "at the boundary with an empty legacy setting" do
+      it "keeps the class default" do
+        with_env("USE_PCRE1": "") do
+          program_for_location_client(["syntax_location_class"]).regex_engine.should eq(Crystal::Program::RegexEngine::PCRE2)
+        end
+      end
+    end
+
+    context "just past the boundary with a nonempty legacy setting" do
+      it "honors a nonempty legacy setting unless PCRE2 is explicit" do
+        with_env("USE_PCRE1": "1") do
+          legacy = program_for_location_client(["syntax_location_class"])
+          legacy.regex_engine.should eq(Crystal::Program::RegexEngine::PCRE)
+          legacy.has_flag?("use_pcre2").should be_false
+          program_for_location_client(["use_pcre2"]).regex_engine.should eq(Crystal::Program::RegexEngine::PCRE2)
+        end
+      end
+    end
+  end
+end
 
 private def assert_expand_regex_const(from : String, to, *, flags = nil, file = __FILE__, line = __LINE__)
   from_nodes = Parser.parse(from)

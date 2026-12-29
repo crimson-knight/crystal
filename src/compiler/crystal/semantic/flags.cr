@@ -24,13 +24,35 @@ class Crystal::Program
     flags.includes?(name)
   end
 
-  # Returns `true` if the program's `Regex` runs on the Mica engine, which is
-  # the default: `-Duse_pcre2` selects PCRE2, and `-Duse_pcre` or the env var
-  # `USE_PCRE1` selects the legacy PCRE. Makes the same choice as
-  # `src/regex/engine.cr`; change both together.
-  def uses_mica_regex_engine? : Bool
-    return false if has_flag?("use_pcre2") || has_flag?("use_pcre")
+  # Describes the regex dialect that the target program will run.
+  enum RegexEngine : UInt8
+    Mica
+    PCRE
+    PCRE2
+
+    # Keeps explicit engine choices ahead of the syntax tool default.
+    def self.choose(pcre2 : Bool, pcre : Bool, legacy : Bool, mica : Bool, class_location : Bool) : self
+      return PCRE2 if pcre2
+      return PCRE if pcre || legacy
+      return Mica if mica
+      class_location ? PCRE2 : Mica
+    end
+  end
+
+  # Reads the legacy build setting at the same boundary as the target flags.
+  private def legacy_pcre_unset? : Bool
     ENV.fetch("USE_PCRE1", "").empty?
+  end
+
+  # Selects the target engine before the prelude and literal validation.
+  def regex_engine : RegexEngine
+    RegexEngine.choose(has_flag?("use_pcre2"), has_flag?("use_pcre"), !legacy_pcre_unset?,
+      has_flag?("use_mica"), has_flag?("syntax_location_class"))
+  end
+
+  # Returns whether regex literals need Mica's syntax check.
+  def uses_mica_regex_engine? : Bool
+    regex_engine.mica?
   end
 
   # Returns the value of a flag in the format `"#{key}=#{value}"`.

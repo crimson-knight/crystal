@@ -433,6 +433,9 @@ module Crystal
 
     # Defines a predefined constant in the Crystal module, such as BUILD_DATE and VERSION.
     def define_crystal_constants
+      # Use the same prelude for a direct class build and an automatic retry.
+      flags.add("use_pcre2") if has_flag?("syntax_location_class") && regex_engine.pcre2?
+
       if build_commit = Crystal::Config.build_commit
         build_commit_const = define_crystal_string_constant "BUILD_COMMIT", build_commit
       else

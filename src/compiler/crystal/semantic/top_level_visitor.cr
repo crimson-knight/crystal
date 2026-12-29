@@ -62,6 +62,18 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
     ReferenceStorageType
   end
 
+  # Identifies a kind conflict on the syntax library's dual-form declaration.
+  class LocationClassRequest < TypeException
+    # Looks through the diagnostic frames of nested requires and macros.
+    def self.requested?(error : TypeException) : Bool
+      while error.is_a?(TypeException)
+        return true if error.is_a?(LocationClassRequest)
+        error = error.inner
+      end
+      false
+    end
+  end
+
   def visit(node : ClassDef)
     check_outside_exp node, "declare class"
 
@@ -100,7 +112,12 @@ class Crystal::TopLevelVisitor < Crystal::SemanticVisitor
       end
 
       if node.struct? != type.struct?
-        node.raise "#{name} is not a #{node.struct? ? "struct" : "class"}, it's a #{type.type_desc}"
+        message = "#{name} is not a #{node.struct? ? "struct" : "class"}, it's a #{type.type_desc}"
+        if name == "Location" && scope == @program.crystal && scope.types.has_key?("LOCATION_ACCEPTS_CLASS_EXTENSION") &&
+           !@program.has_flag?("syntax_location_class")
+          raise LocationClassRequest.for_node(node, message)
+        end
+        node.raise message
       end
 
       if type_vars = node.type_vars

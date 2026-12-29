@@ -1,13 +1,21 @@
 require "weak_ref"
 
-# A location of an `ASTnode`, including its filename, line number and column number.
-#
-# A location is one 64-bit word containing a filename index, a line and a
-# column. By default the process shares the tables behind these words.
-# A frontend can select its own tables on the checking fiber. Read those
-# words inside that program's scope, including when formatting diagnostics.
-struct Crystal::Location
+# The location source can also be required on its own, before the parser.
+class Crystal::VirtualFile
+end
+
+# The compiler and syntax clients share this one implementation. AST nodes
+# store only the word in either case. A frontend can select its own tables
+# on the checking fiber, so read the word in the owning program's scope.
+private macro define_syntax_location
   include Comparable(self)
+
+  {% if @type.class? %}
+    # Source extensions can read these three fields directly.
+    @filename : String | VirtualFile | Nil
+    @line_number : Int32 = 0
+    @column_number : Int32 = 0
+  {% end %}
 
   # Bits of the word, from the top: one bit that marks an index into the
   # overflow table, then the file index, the line number and the column number.
@@ -30,20 +38,25 @@ struct Crystal::Location
   @@line_shift_by_file_index = {} of UInt32 => LineShift
   @@first_index_by_file_index = {} of UInt32 => UInt32
   @@has_line_shifts = false
-  {% if flag?(:preview_mt) %}
-    @@mutex = Thread::Mutex.new
-  {% end %}
+  # Syntax clients can use multiple workers on a default build. The last
+  # filename and its index must change together with the tables they name.
+  @@mutex = Thread::Mutex.new
 
   # The word that represents this location (see `.from_bits?`).
   getter bits : UInt64
 
   def initialize(filename : String | VirtualFile | Nil, line_number : Int32, column_number : Int32)
-    file_index = {% if Crystal.has_constant?("FrontendLocationTable") %}
+    {% if @type.class? %}
+      @filename = filename
+      @line_number = line_number
+      @column_number = column_number
+    {% end %}
+    file_index = \{% if Crystal.has_constant?("FrontendLocationTable") %}
                    table = Fiber.current.frontend_location_table
                    table && filename.is_a?(String) ? table.file_index(filename) : Location.file_index(filename)
-                 {% else %}
+                 \{% else %}
                    Location.file_index(filename)
-                 {% end %}
+                 \{% end %}
     if file_index < (1_u32 << FILE_BITS) && 0 <= line_number < (1 << LINE_BITS) && 0 <= column_number < (1 << COLUMN_BITS)
       @bits = (file_index.to_u64 << (LINE_BITS + COLUMN_BITS)) | (line_number.to_u64 << COLUMN_BITS) | column_number.to_u64
     else
@@ -52,6 +65,11 @@ struct Crystal::Location
   end
 
   protected def initialize(@bits : UInt64)
+    {% if @type.class? %}
+      @filename = filename
+      @line_number = line_number
+      @column_number = column_number
+    {% end %}
   end
 
   # Returns the location that *bits* represents, or `nil` when *bits* is zero.
@@ -66,11 +84,11 @@ struct Crystal::Location
 
   def filename : String | VirtualFile | Nil
     index = unpack[0]
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
+    \{% if Crystal.has_constant?("FrontendLocationTable") %}
       if table = Fiber.current.frontend_location_table
         return table.filename_at(index)
       end
-    {% end %}
+    \{% end %}
     Location.filename_at(index)
   end
 
@@ -95,10 +113,10 @@ struct Crystal::Location
         }
       end
     return unpacked unless @@has_line_shifts
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
+    \{% if Crystal.has_constant?("FrontendLocationTable") %}
       # A process file version can have the same index as a frontend file.
       return unpacked if Fiber.current.frontend_location_table
-    {% end %}
+    \{% end %}
     Location.shifted(unpacked)
   end
 
@@ -209,11 +227,7 @@ struct Crystal::Location
   end
 
   private def self.synchronize(&)
-    {% if flag?(:preview_mt) %}
-      @@mutex.synchronize { yield }
-    {% else %}
-      yield
-    {% end %}
+    @@mutex.synchronize { yield }
   end
 
   # The filename table, the overflow table and the line shifts, which give
@@ -267,11 +281,11 @@ struct Crystal::Location
   # as long as its locations are in use (the program does, for the files of
   # its macro expansions).
   def self.register(file : VirtualFile) : UInt32
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
+    \{% if Crystal.has_constant?("FrontendLocationTable") %}
       if table = Fiber.current.frontend_location_table
         return table.append_file(file)
       end
-    {% end %}
+    \{% end %}
     synchronize do
       @@files << WeakRef.new(file)
       (@@files.size - 1).to_u32
@@ -327,11 +341,11 @@ struct Crystal::Location
   end
 
   protected def self.add_overflow(file_index : UInt32, line_number : Int32, column_number : Int32) : UInt64
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
+    \{% if Crystal.has_constant?("FrontendLocationTable") %}
       if table = Fiber.current.frontend_location_table
         return table.add_overflow(file_index, line_number, column_number).to_u64
       end
-    {% end %}
+    \{% end %}
     synchronize do
       @@overflow << {file_index, line_number, column_number}
       (@@overflow.size - 1).to_u64
@@ -339,11 +353,11 @@ struct Crystal::Location
   end
 
   protected def self.overflow_at(index : Int32) : {UInt32, Int32, Int32}
-    {% if Crystal.has_constant?("FrontendLocationTable") %}
+    \{% if Crystal.has_constant?("FrontendLocationTable") %}
       if table = Fiber.current.frontend_location_table
         return table.overflow_at(index.to_u32)
       end
-    {% end %}
+    \{% end %}
     synchronize { @@overflow[index] }
   end
 
@@ -463,3 +477,19 @@ struct Crystal::Location
     finish.line_number - start.line_number + 1
   end
 end
+
+{% if flag?(:syntax_location_class) %}
+  # A source location extended as a class by a syntax tool.
+  class Crystal::Location
+    define_syntax_location
+  end
+{% else %}
+  # :nodoc:
+  # Marks this declaration for the compiler even if a class came first.
+  Crystal::LOCATION_ACCEPTS_CLASS_EXTENSION = true
+
+  # A source location packed into one 64-bit word.
+  struct Crystal::Location
+    define_syntax_location
+  end
+{% end %}
