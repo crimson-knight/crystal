@@ -60,8 +60,12 @@ describe Crystal::Location do
     (point <=> Position.new("a", 2, 1)).should eq(-1)
     (point <=> Position.new("b", 1, 2)).should be_nil
     point.should_not eq(Position.new("b", 1, 2))
+    Position.parse("a:1:1").should eq(Position.new("a", 1, 1))
     Position.parse("a:2147483647:2147483647").should eq(Position.new("a", Int32::MAX, Int32::MAX))
+    expect_raises(ArgumentError, "cursor location must be file:line:column") { Position.parse("a::1") }
     expect_raises(ArgumentError, "cursor location must be file:line:column") { Position.parse("a:1") }
+    expect_raises(ArgumentError, "line must be a positive integer, not 0") { Position.parse("a:0:1") }
+    expect_raises(ArgumentError, "column must be a positive integer, not 0") { Position.parse("a:1:0") }
     expect_raises(ArgumentError, "line must be a positive integer, not 2147483648") { Position.parse("a:2147483648:1") }
     expect_raises(ArgumentError, "column must be a positive integer, not 2147483648") { Position.parse("a:1:2147483648") }
   end
@@ -97,13 +101,13 @@ describe Crystal::Location do
       Position.new(left, 3, 5).filename.should eq(left)
       Position.new(right, 3, 5).filename.should eq(right)
     end
-    ready = Atomic(UInt32).new(0_u32)
+    ready = Atomic(UInt8).new(0_u8)
     mismatches = Atomic(UInt32).new(0_u32)
     list_of_threads = list_of_paths.map do |left, right|
       Thread.new do
         wrong = 0_u32
-        ready.add(1_u32)
-        until ready.get == 2_u32
+        ready.add(1_u8)
+        until ready.get == 2_u8
           Thread.yield
         end
         100_000_u32.times do |index|
