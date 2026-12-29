@@ -441,6 +441,23 @@ jobs:
           scripts/install_fork_compiler.sh
           "$RUNNER_TEMP/in-image" 'make -q .build/crystal && bin/crystal --version'
 
+      - name: Check out Ameba 1.7.1
+        if: matrix.part == 'release-1of2' && matrix.arch == 'x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: crystal-ameba/ameba
+          ref: a0eb6df4bab9f7056c7d154bdec0be00694d9c28
+          path: .ci/ameba
+          persist-credentials: false
+
+      - name: Build unmodified Ameba with this compiler
+        if: matrix.part == 'release-1of2' && matrix.arch == 'x86_64'
+        timeout-minutes: 5
+        run: |
+          test "$(git -C .ci/ameba rev-parse HEAD^{tree})" = a7ba632b73d1461a2bce880e67eda8085f824942
+          "$RUNNER_TEMP/in-image" 'cd .ci/ameba && export PATH=/mnt/.build:$PATH CRYSTAL=/mnt/.build/crystal && make && bin/ameba --version'
+          git -C .ci/ameba diff --exit-code HEAD
+
       - name: Check formatting with this branch's formatter
         if: matrix.part == 'std' && matrix.arch == 'x86_64'
         # The sources of `make format`, less the vendored copies of Mica and

@@ -2,6 +2,12 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Ameba builds from its published sources** (#539). A tool that reopens
+  `Crystal::Location` as a class gets PCRE2 unless it selects an engine
+  explicitly. Ordinary programs keep the eight-byte struct and Mica.
+  Use `-Dsyntax_location_class` to select the class before compilation and
+  [avoid repeating early macros](doc/regex_mica.md#syntax-tools).
+
 - **`@[Bounds]` states a method's accepted inputs once.** The new built-in
   annotation goes directly above a `def` and names ordinary typed parameters
   (and `returns`): a range for a number, a String's characters, an Array's

@@ -21,10 +21,10 @@ $ otool -L app      # or ldd: no libpcre2-8
 | `crystal build -Duse_pcre app.cr`, or the env var `USE_PCRE1` set | legacy PCRE (links `libpcre`) |
 | `crystal build -Duse_mica app.cr` | Mica; the flag is accepted so build scripts written while Mica was opt-in keep working |
 
-`-Duse_pcre2` wins over `-Duse_pcre`, and either one wins over
-`-Duse_mica`. `src/regex/engine.cr` makes the choice for the program, and
-`Crystal::Program#uses_mica_regex_engine?` makes the same choice in the
-compiler.
+`-Duse_pcre2` takes precedence, followed by `-Duse_pcre` or a nonempty
+`USE_PCRE1`, then `-Duse_mica`. Explicit choices take precedence over the
+[syntax tool default](#syntax-tools). The compiler sets the engine flag
+before loading the prelude so literal checks and runtime matches agree.
 
 YAML has its own default and opt-out (`-Duse_libyaml`, see
 `doc/yaml_mica.md`); the two choices are independent.
@@ -41,6 +41,22 @@ interleaved pairs per route): CPU time, memory and latency per request
 equal to PCRE2 within the 95% intervals on every route, 370 of 370 specs
 on both engines, and a release binary 1.21 times as large (5,018,672
 against 4,163,632 bytes).
+
+## Syntax tools
+
+A program that reopens the syntax library's `Crystal::Location` as a class
+gets PCRE2 by default. This lets tools such as Ameba use the original
+`@filename`, `@line_number` and `@column_number` fields and patterns such as
+lookahead and backreferences. PCRE2 requires `libpcre2-8`. Install it with
+`brew install pcre2` on macOS or `apt install libpcre2-dev` on Debian or Ubuntu.
+Programs that use the type as supplied or reopen the struct keep the
+eight-byte value and the usual Mica default.
+
+When the compiler encounters the class and struct conflict on this type,
+it starts the build again once with the class selected. Top-level macro
+programs before the conflict can run twice. A macro after the conflict
+runs on the second pass only. Use `-Dsyntax_location_class` to select the
+class directly when a macro needs to run just once.
 
 ## How Mica reaches the standard library
 
