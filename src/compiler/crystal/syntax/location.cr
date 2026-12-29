@@ -38,9 +38,9 @@ private macro define_syntax_location
   @@line_shift_by_file_index = {} of UInt32 => LineShift
   @@first_index_by_file_index = {} of UInt32 => UInt32
   @@has_line_shifts = false
-  {% if flag?(:preview_mt) %}
-    @@mutex = Thread::Mutex.new
-  {% end %}
+  # Syntax clients can use multiple workers on a default build. The last
+  # filename and its index must change together with the tables they name.
+  @@mutex = Thread::Mutex.new
 
   # The word that represents this location (see `.from_bits?`).
   getter bits : UInt64
@@ -227,11 +227,7 @@ private macro define_syntax_location
   end
 
   private def self.synchronize(&)
-    {% if flag?(:preview_mt) %}
-      @@mutex.synchronize { yield }
-    {% else %}
-      yield
-    {% end %}
+    @@mutex.synchronize { yield }
   end
 
   # The filename table, the overflow table and the line shifts, which give

@@ -89,6 +89,36 @@ describe Crystal::Location do
     {% end %}
   end
 
+  it "keeps the filename and its index together across two native workers" do
+    list_of_paths = [{"alpha.cr", "beta.cr"}, {"green.cr", "orange.cr"}]
+    # Register both pairs first. A lookup can race even when the tables
+    # have stopped growing and the four strings stay alive.
+    list_of_paths.each do |left, right|
+      Position.new(left, 3, 5).filename.should eq(left)
+      Position.new(right, 3, 5).filename.should eq(right)
+    end
+    ready = Atomic(UInt32).new(0_u32)
+    mismatches = Atomic(UInt32).new(0_u32)
+    list_of_threads = list_of_paths.map do |left, right|
+      Thread.new do
+        wrong = 0_u32
+        ready.add(1_u32)
+        until ready.get == 2_u32
+          Thread.yield
+        end
+        100_000_u32.times do |index|
+          path = index.even? ? left : right
+          first = Position.new(path, 3, 5)
+          last = Position.new(path, 4, 7)
+          wrong += 1 unless first.filename == path && last.filename == path && first < last
+        end
+        mismatches.add(wrong)
+      end
+    end
+    list_of_threads.each(&.join)
+    mismatches.get.should eq(0_u32)
+  end
+
   it "checks literals and dynamic patterns in the same dialect" do
     /ab/.matches?("ab").should be_true
     Regex.new("ab").matches?("ac").should be_false

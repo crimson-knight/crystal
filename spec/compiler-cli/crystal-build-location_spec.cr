@@ -29,7 +29,7 @@ describe "Reopening the syntax library's Location" do
         result = capture_result_within([File.join(project, "app"), "--no-color"])
         result.should be_success
         result.output.should start_with(extended ? "true\nRegex::PCRE2\n" : "false\nRegex::MicaEngine\n")
-        result.output.should contain("4 examples, 0 failures, 0 errors, 0 pending")
+        result.output.should contain("5 examples, 0 failures, 0 errors, 0 pending")
       end
     end
   end
