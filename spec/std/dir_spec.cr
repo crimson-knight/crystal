@@ -115,6 +115,54 @@ describe "Dir" do
   end
 
   describe ".mkdir_p" do
+    context "at the boundary of a competing creation" do
+      it "accepts a parent and leaf created between the check and mkdir", tags: %w[slow compile] do
+        # In a separate process, let a competing mkdir win each race. Both
+        # attempts use the real system call. The String overload is unchanged.
+        source = <<-'CRYSTAL'
+          class Dir
+            def self.mkdir(path : Path, mode : Int32) : Nil
+              mkdir(path.to_s, mode)
+              puts path
+              mkdir(path.to_s, mode)
+            end
+          end
+
+          Dir.mkdir_p(ARGV.first, 0o700)
+          CRYSTAL
+        with_tempfile("mkdir_p-race") do |parent|
+          leaf = File.join(parent, "leaf")
+          Dir.exists?(parent).should be_false
+          status, output, error = compile_and_run_source(source, runtime_args: [leaf])
+          status.success?.should be_true, error
+          output.lines.should eq([parent, leaf])
+          Dir.exists?(leaf).should be_true
+        end
+      end
+    end
+
+    context "just past the boundary of a usable path" do
+      it "preserves the mkdir error when a file blocks the parent or leaf" do
+        with_tempfile("mkdir_p-file") do |path|
+          File.write(path, "keep")
+          message = "Unable to create directory: '#{path.inspect_unquoted}'"
+          expected = expect_raises(File::AlreadyExistsError, message) { Dir.mkdir(path) }
+          {path, File.join(path, "child")}.each do |target|
+            error = expect_raises(File::AlreadyExistsError, message) { Dir.mkdir_p(target) }
+            error.message.should eq(expected.message)
+            error.file.should eq(path)
+            File.read(path).should eq("keep")
+          end
+        end
+      end
+
+      it "propagates the original failure on an empty path" do
+        expected = expect_raises(File::NotFoundError, "Unable to create directory: ''") { Dir.mkdir("") }
+        error = expect_raises(File::NotFoundError, "Unable to create directory: ''") { Dir.mkdir_p("") }
+        error.message.should eq(expected.message)
+      end
+    end
+
     it "with a new path" do
       with_tempfile("mkdir_p-new") do |path|
         Dir.mkdir_p(path)

@@ -248,8 +248,16 @@ class Crystal::Program
     include JSON::Serializable
   end
 
+  struct RequireWithTimestamp
+    # Checks the same paths and timestamps independent of discovery order.
+    def self.same_files?(saved : Array(self), observed : Array(self)) : Bool
+      saved.size == observed.size && saved.sort_by(&.filename) == observed.sort_by(&.filename)
+    end
+  end
+
   {% unless flag?(:without_llvm) %}
-  def macro_compile(filename)
+  # Returns a complete executable for a native macro run.
+  def macro_compile(filename : String) : CompiledMacroRun
     time = Time.instant
 
     source = File.read(filename)
@@ -282,7 +290,19 @@ class Crystal::Program
       return CompiledMacroRun.new(seeded_executable_path, time.elapsed, true)
     end
 
-    result = host_compiler.compile Compiler::Source.new(filename, source), executable_path
+    # The linker lock ends before readers run the helper. Give each writer
+    # its own sibling so readers see a complete file across replacement.
+    TempExecutable.delete_stale(program_dir)
+    staged_path = TempExecutable.reserve("macro_run", program_dir)
+    begin
+      result = host_compiler.compile Compiler::Source.new(filename, source), staged_path
+      unless MacroRunAction.for_file(staged_path, staged: true, current: true).rename?
+        raise Error.new("linker did not produce an executable macro helper for #{filename.inspect}")
+      end
+      File.rename(staged_path, executable_path)
+    ensure
+      TempExecutable.delete(staged_path)
+    end
 
     # Write the new files from which 'filename' depends into the cache dir
     # (here we store how to obtain these files, because a require might use
@@ -483,9 +503,8 @@ class Crystal::Program
       host_compiler.debug = Crystal::Debug::None
     end
   end
-  {% end %}
 
-  private def can_reuse_previous_compilation?(filename, executable_path, recorded_requires_path, requires_path)
+  private def can_reuse_previous_compilation?(filename : String, executable_path : String, recorded_requires_path : String, requires_path : String) : Bool
     return false unless File.exists?(executable_path)
     return false unless File.exists?(recorded_requires_path)
     return false unless File.exists?(requires_path)
@@ -520,14 +539,8 @@ class Crystal::Program
       RequireWithTimestamp.new(required_file, epoch)
     end
 
-    # Quick check: if there are a different number of files, something changed
-    if requires_with_timestamps.size != new_requires_with_timestamps.size
-      return false
-    end
-
-    # Sort both requires and check if they are the same
-    requires_with_timestamps.sort_by! &.filename
-    new_requires_with_timestamps.sort_by! &.filename
-    requires_with_timestamps == new_requires_with_timestamps
+    current = RequireWithTimestamp.same_files?(requires_with_timestamps, new_requires_with_timestamps)
+    MacroRunAction.for_file(executable_path, staged: false, current: current).run?
   end
+  {% end %}
 end

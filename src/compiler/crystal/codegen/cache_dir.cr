@@ -1,4 +1,5 @@
 require "./throwaway_directories"
+require "../error"
 
 module Crystal
   # Manages cache files in the ".crystal" directory.
@@ -90,11 +91,11 @@ module Crystal
       end
     end
 
-    private def compute_dir
+    private def compute_dir : String
       dir = @dir
       return dir if dir
 
-      # Try to use one of these as a cache directory, in order
+      # The explicit root comes first, followed by the automatic choices.
       candidates = {% begin %}
         [
           ENV["CRYSTAL_CACHE_DIR"]?,
@@ -110,6 +111,17 @@ module Crystal
           ".crystal",
         ]
       {% end %}
+
+      # An explicit root isolates independent builds. Falling back would
+      # silently merge their caches (or clear the wrong one).
+      if requested = candidates.first
+        unless requested.empty?
+          candidate = File.expand_path(requested)
+          return @dir = candidate if prepare_directory?(candidate)
+        end
+        raise Error.new("can't use CRYSTAL_CACHE_DIR=#{requested.inspect}: expected a writable directory")
+      end
+
       candidates = candidates
         .compact
         .map! { |file| File.expand_path(file) }
@@ -139,6 +151,16 @@ module Crystal
 
       puts msg
       exit 1
+    end
+
+    private def prepare_directory?(path : String) : Bool
+      Dir.mkdir_p(path)
+      {% if flag?(:unix) %}
+        return false unless File::Info.executable?(path)
+      {% end %}
+      File::Info.writable?(path) && File::Info.readable?(path)
+    rescue File::Error
+      false
     end
 
     private def cleanup_dirs(entries)
