@@ -30,6 +30,32 @@ class CompanionRelinkCompiler < Crystal::Compiler
   end
 end
 
+describe Crystal::TopLevelVisitor::LocationClassRequest do
+  describe ".requested?" do
+    it "recognizes the direct request" do
+      request = Crystal::TopLevelVisitor::LocationClassRequest.new("Location is not a class, it's a struct")
+      Crystal::TopLevelVisitor::LocationClassRequest.requested?(request).should be_true
+    end
+
+    context "at the boundary with a typed request" do
+      it "recognizes the class request inside a require" do
+        outer = Crystal::TypeException.new("while requiring an extension")
+        outer.inner = Crystal::TopLevelVisitor::LocationClassRequest.new("Location is not a class, it's a struct")
+        Crystal::TopLevelVisitor::LocationClassRequest.requested?(outer).should be_true
+      end
+    end
+
+    context "just past the boundary with an ordinary kind error" do
+      it "refuses a missing request and the same message on an unrelated type" do
+        outer = Crystal::TypeException.new("while requiring an extension")
+        Crystal::TopLevelVisitor::LocationClassRequest.requested?(outer).should be_false
+        outer.inner = Crystal::TypeException.new("Location is not a class, it's a struct")
+        Crystal::TopLevelVisitor::LocationClassRequest.requested?(outer).should be_false
+      end
+    end
+  end
+end
+
 describe "Compiler" do
   around_each do |example|
     with_gc_tuning_state_restored { example.run }
@@ -37,6 +63,36 @@ describe "Compiler" do
 
   it "has a valid version" do
     SemanticVersion.parse(Crystal::Config.version)
+  end
+
+  it "keeps a syntax class request local to one build on a reused compiler" do
+    compiler = Crystal::Compiler.new
+    compiler.no_codegen = true
+    compiler.flags << "use_mica"
+    source = %(require "compiler/crystal/syntax/location"\n)
+    extension = "class Crystal::Location; end\n"
+    {true, false, true}.each do |extended|
+      client = Crystal::Compiler::Source.new("client.cr", extended ? source + extension : source)
+      list_of_attempts = [] of Bool
+      result = compiler.compile_configure_program(client, "unused") do |program|
+        list_of_attempts << program.has_flag?("syntax_location_class")
+      end
+      list_of_attempts.should eq(extended ? [false, true] : [false])
+      result.program.uses_mica_regex_engine?.should be_true
+      result.program.crystal.types["Location"].struct?.should eq(!extended)
+      compiler.flags.should eq(["use_mica"])
+    end
+
+    # A declaration before the require can also request the class.
+    early = Crystal::Compiler::Source.new("early.cr", extension + source)
+    compiler.top_level_semantic(early).program.crystal.types["Location"].struct?.should be_false
+    compiler.flags.should eq(["use_mica"])
+
+    mixed = Crystal::Compiler::Source.new("mixed.cr", source + extension + "struct Crystal::Location; end")
+    expect_raises(Crystal::TypeException, "Location is not a struct, it's a class") do
+      compiler.compile(mixed, "unused")
+    end
+    compiler.flags.should eq(["use_mica"])
   end
 
   it "compiles a file" do

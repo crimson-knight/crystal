@@ -757,8 +757,27 @@ module Crystal
     #
     # Yields a `Program` instance before compiling.
     def compile_configure_program(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
-      with_compilation_scope do
-        compile_with_cache(source, output_filename) { |program| yield program }
+      with_syntax_location do
+        with_compilation_scope do
+          compile_with_cache(source, output_filename) { |program| yield program }
+        end
+      end
+    end
+
+    # A class extension can arrive after the prelude and the syntax library.
+    # Start one fresh program with its own flags so the engine, the literal
+    # check and the cache identity all agree, even on a reused Compiler.
+    private def with_syntax_location(& : -> T) : T forall T
+      yield
+    rescue error : TypeException
+      raise error unless TopLevelVisitor::LocationClassRequest.requested?(error)
+      previous_flags = @flags
+      begin
+        @flags = previous_flags.dup
+        @flags << "syntax_location_class"
+        yield
+      ensure
+        @flags = previous_flags
       end
     end
 
@@ -780,8 +799,10 @@ module Crystal
     # server), drops them right after `Codegen (crystal)` and hands their freed
     # heap pages back to the OS before LLVM optimizes and emits object files.
     def build(source : Source | Array(Source), output_filename : String) : Nil
-      with_compilation_scope do
-        build_with_cache(source, output_filename)
+      with_syntax_location do
+        with_compilation_scope do
+          build_with_cache(source, output_filename)
+        end
       end
     end
 
@@ -1049,14 +1070,16 @@ module Crystal
     # valid UTF-8.
     def top_level_semantic(source : Source | Array(Source)) : Result
       source = [source] unless source.is_a?(Array)
-      program = new_program(source)
-      node = parse program, source
-      node, _ = program.top_level_semantic(node)
+      with_syntax_location do
+        program = new_program(source)
+        node = parse program, source
+        node, _ = program.top_level_semantic(node)
 
-      @progress_tracker.clear
-      print_macro_run_stats(snapshot_macro_run_stats(program))
+        @progress_tracker.clear
+        print_macro_run_stats(snapshot_macro_run_stats(program))
 
-      Result.new program, node
+        Result.new program, node
+      end
     end
 
     # Set maximum level of optimization.
@@ -3314,6 +3337,9 @@ module Crystal
         when nil
           # abnormal exit
           exit_code = 1
+        end
+        if missing_library_hint.list_of_missing_libraries == ["pcre2-8"]
+          raise CompilerError.new("Missing libpcre2-8. Run `brew install pcre2` on macOS or `apt install libpcre2-dev` on Debian or Ubuntu.", status: exit_code)
         end
         STDERR << colorize(missing_library_hint.to_s).yellow.bold if missing_library_hint.any_known_library_missing?
         raise CompilerError.new("execution of command failed with exit status #{status}: #{command}", status: exit_code)
