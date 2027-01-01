@@ -10,6 +10,12 @@ struct LLVM::BasicBlock
     InstructionCollection.new self
   end
 
+  # Returns whether the block ends in a terminator (a return, a branch or
+  # another instruction that leaves the block).
+  def terminated? : Bool
+    !LibLLVM.get_basic_block_terminator(self).null?
+  end
+
   def delete
     LibLLVM.delete_basic_block self
   end

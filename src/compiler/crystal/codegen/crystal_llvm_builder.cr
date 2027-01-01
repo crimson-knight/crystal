@@ -57,23 +57,15 @@ module Crystal
       end
     end
 
-    # One builder emits every block of its module. Remember only nonempty
-    # blocks we left unfinished, so storage follows nesting depth instead
-    # of the total number of blocks in the module.
-    @suspended_blocks = Set(LLVM::BasicBlock).new
-
     # Resumes emission only if the destination can accept instructions.
+    #
+    # The block itself is asked, since this builder is not the only one that
+    # writes to it: before LLVM 19 a debug declaration is an instruction, and
+    # `LLVM::DIBuilder` puts it into a block while this builder is elsewhere.
     def position_at_end(block : LLVM::BasicBlock) : Bool
-      unless @end
-        previous = insert_block
-        @suspended_blocks.add(previous) unless previous.to_unsafe.null? || previous.instructions.empty?
-      end
-
       @builder.position_at_end block
       # The first type-table function restores an unset insertion point.
-      # An empty block is always open, including a new block allocated at
-      # the address of a deleted one.
-      @end = !block.to_unsafe.null? && !block.instructions.empty? && !@suspended_blocks.delete(block)
+      @end = !block.to_unsafe.null? && block.terminated?
     end
 
     def insert_block
