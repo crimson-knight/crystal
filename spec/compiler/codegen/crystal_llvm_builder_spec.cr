@@ -172,7 +172,7 @@ describe Crystal::CrystalLLVMBuilder do
       issue_order = [BuilderBlockMove::SelectFirst, BuilderBlockMove::SelectSecond, BuilderBlockMove::DeclareInFirst,
                      BuilderBlockMove::SelectFirst, BuilderBlockMove::Add, BuilderBlockMove::Return]
       orders.should contain(issue_order)
-      case_count.should be > 50_000
+      case_count.should eq(52_130)
     end
 
     context "at the boundary of the first insertion" do
