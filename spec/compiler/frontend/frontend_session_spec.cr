@@ -23,6 +23,10 @@ private def build_balanced_and_tree(depth : UInt8) : Crystal::ASTNode
   Crystal::And.new(build_balanced_and_tree(depth - 1_u8), build_balanced_and_tree(depth - 1_u8))
 end
 
+private def within_walk_budget?(requested : UInt64) : Bool
+  0_u64 < requested < 1_024_u64
+end
+
 private def build_single_chain(length : UInt16) : Crystal::ASTNode
   node : Crystal::ASTNode = Crystal::BoolLiteral.new(true)
   length.times do
@@ -47,15 +51,39 @@ describe Crystal::FrontendAstDepth do
         at_limit_chain = build_single_chain((Crystal::FrontendAstDepth::MAX_AST_DEPTH - 1_u8).to_u16)
         Crystal::FrontendAstDepth.check(at_limit_chain, "/app/edge.cr").should be_nil
       end
+    end
 
-      it "checks a 1,023-node balanced tree within the allocation budget" do
-        fixed_tree = build_balanced_and_tree(10_u8)
-        Crystal::FrontendAstDepth.check(Crystal::BoolLiteral.new(true), "/app/warmup.cr")
+    context "at the per-walk allocation limit" do
+      it "checks a 1,023-node balanced tree before and after refused traversals" do
+        # The process-wide collector counter can report an entire allocation
+        # batch on a single walk (#727). Count requests in a separate program.
+        # The aggregate spec requires every .cr below compiler/. Only the child
+        # should load the allocation and traversal counters.
+        probe = File.read(compiler_datapath("frontend_ast_depth_allocations.cr.txt"))
+        largest = begin
+          run(probe, inject_primitives: false).to_u64
+        rescue error : Process::ExitError
+          fail "#{error.message}\n#{error.result.error}"
+        end
+        within_walk_budget?(largest).should(be_true, "expected 1 to 1,023 requested bytes per walk, got #{largest}")
+      end
 
-        before_bytes = GC.stats.total_bytes
-        Crystal::FrontendAstDepth.check(fixed_tree, "/app/budget.cr")
-        allocated_bytes = GC.stats.total_bytes - before_bytes
-        allocated_bytes.should be < 1_024_u64
+      it "accepts 1 and 1,023 bytes and rejects 0 and 1,024 bytes" do
+        within_walk_budget?(0_u64).should be_false
+        within_walk_budget?(1_u64).should be_true
+        within_walk_budget?(1_023_u64).should be_true
+        within_walk_budget?(1_024_u64).should be_false
+      end
+    end
+
+    context "when the compiler suite loads the depth specs" do
+      it "keeps the child traversal counter out of repeated parent walks" do
+        tree = build_balanced_and_tree(10_u8)
+        # Each walk visits 1,022 children. A shared UInt16 counter would
+        # overflow on the 65th walk even if it had started at zero.
+        66_u8.times do
+          Crystal::FrontendAstDepth.check(tree, "/app/parent.cr").should be_nil
+        end
       end
     end
 
