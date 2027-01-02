@@ -72,6 +72,28 @@ module Crystal::InferReuse
       @output_by_command[command] = output unless @output_by_command.has_key?(command)
     end
 
+    # Interpretation and direct output depend on the same source body.
+    def note_body_read(a_def : Def, operation : String, site : Location?) : Nil
+      # A copy can outlive its original evaluation. Even when the body
+      # is already materialized, its source belongs to the declaration.
+      if source = a_def.lazy_body.as?(ListedBody)
+        a_def = source.original
+      end
+      location = a_def.location
+      ending = a_def.end_location
+      filename = location.try(&.filename)
+      if filename.is_a?(VirtualFile)
+        # Macro source changes already require fresh typing. Its own input
+        # reads were registered when that macro expanded.
+        return
+      elsif location && ending && filename.is_a?(String) && ending.filename == filename
+        add_def_body_read(filename, a_def.name, location.line_number, ending.line_number)
+      else
+        place = site.try { |macro_location| macro_location.macro_location || macro_location }
+        block("a macro read the body of method '#{a_def.name}', which has no source lines (`#{operation}` at #{place})")
+      end
+    end
+
     def add_def_body_read(filename : String, name : String, first_line : Int32, last_line : Int32) : Nil
       read = DefBodyRead.new(filename, name, first_line, last_line)
       @list_of_def_body_reads << read unless @list_of_def_body_reads.includes?(read)
@@ -145,7 +167,38 @@ module Crystal::InferReuse
       (@constant_name_reads_by_type_id[type.object_id] ||= Set(String).new) << name
     end
 
+    @owners_with_changed_order : Set(Type)?
+    @owners_with_generated_methods : Set(Type)?
+
+    # Inference can synthesize methods in response to a call. A table
+    # recorded in either build can therefore depend on the old call graph.
+    def note_generated_method(owner : ModuleType) : Nil
+      (@owners_with_generated_methods ||= Set(Type).new).add(owner)
+    end
+
+    def check_generated_methods : Nil
+      owners = @owners_with_generated_methods || return
+      @list_of_method_list_expansions.each do |expansion|
+        expansion.list_of_reads.each do |read|
+          if owners.any? { |owner| MethodListReplay.lists?(read.type, read.kind, owner) }
+            raise Refusal.new("a macro read methods of #{read.type} generated during type inference")
+          end
+        end
+      end
+    end
+
+    # The method table appends a new name. Only an existing observation
+    # can replay that edit against the declaration order it recorded.
+    def note_changed_method_order(owner : Type) : Nil
+      (@owners_with_changed_order ||= Set(Type).new).add(owner)
+    end
+
     def add_method_list_read(read : MethodListRead) : Nil
+      if read.kind != "has_method?" && (owners = @owners_with_changed_order)
+        if owners.any? { |owner| MethodListReplay.lists?(read.type, read.kind, owner) }
+          raise Refusal.new("a new macro read the methods of #{read.type} after its method table changed")
+        end
+      end
       expansion = @method_list_frames.current
       unless expansion
         block("a macro read the methods of #{read.type} outside a macro expansion")

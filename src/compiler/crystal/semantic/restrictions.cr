@@ -59,6 +59,20 @@ module Crystal
   end
 
   struct DefWithMetadata
+    # Return the insertion position and whether it replaces an equivalent
+    # signature. Incomparable overloads keep their insertion order. Both a
+    # fresh declaration and a replay of a macro's method list use this rule.
+    @[AlwaysInline]
+    def insertion_point(list_of_overloads : Array(DefWithMetadata), owner : ModuleType) : {UInt32, Bool}
+      list_of_overloads.each_with_index do |existing, index|
+        comparison = compare_strictness(existing, owner)
+        if comparison && comparison <= 0
+          return {index.to_u32, comparison.zero?}
+        end
+      end
+      {list_of_overloads.size.to_u32, false}
+    end
+
     # Compares two defs based on overload order. Has a return value similar to
     # `Comparable`; that is, `self.compare_strictness(other)` returns:
     #

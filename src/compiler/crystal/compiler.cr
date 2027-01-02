@@ -758,9 +758,7 @@ module Crystal
     # Yields a `Program` instance before compiling.
     def compile_configure_program(source : Source | Array(Source), output_filename : String, & : Program -> Nil) : Result
       with_syntax_location do
-        return compile_with_cache(source, output_filename) { |program| yield program } unless straight_through?
-
-        CacheDir.instance.with_throwaway_directory do
+        with_compilation_scope do
           compile_with_cache(source, output_filename) { |program| yield program }
         end
       end
@@ -802,10 +800,20 @@ module Crystal
     # heap pages back to the OS before LLVM optimizes and emits object files.
     def build(source : Source | Array(Source), output_filename : String) : Nil
       with_syntax_location do
-        return build_with_cache(source, output_filename) unless straight_through?
-
-        CacheDir.instance.with_throwaway_directory do
+        with_compilation_scope do
           build_with_cache(source, output_filename)
+        end
+      end
+    end
+
+    # A helper can compile synchronously on an expanding macro's fiber.
+    # Each compilation owns its reads, even when its parent keeps a record.
+    private def with_compilation_scope(& : -> T) : T forall T
+      InferReuse.with_macro_body_reads(nil) do
+        if straight_through?
+          CacheDir.instance.with_throwaway_directory { yield }
+        else
+          yield
         end
       end
     end

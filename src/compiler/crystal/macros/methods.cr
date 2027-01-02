@@ -1824,31 +1824,10 @@ module Crystal
       "name", "args", "splat_index", "double_splat", "block_arg", "accepts_block?", "return_type",
       "free_vars", "receiver", "visibility", "abstract?", "annotation", "annotations", "filename",
       "line_number", "column_number", "end_line_number", "end_column_number", "doc", "doc_comment",
-      "==", "!=", "is_a?", "class_name", "nil?",
+      "is_a?", "class_name", "nil?",
     }
 
     def interpret(method : String, args : Array(ASTNode), named_args : Hash(String, ASTNode)?, block : Crystal::Block?, interpreter : Crystal::MacroInterpreter, name_loc : Location?)
-      unless MACRO_METHODS_WITHOUT_BODY.includes?(method)
-        # A build server re-types a changed method body alone only when no
-        # macro output can depend on it (see `InferReuse::Retyper`): it notes
-        # the lines of each method whose body a macro read.
-        interpreter.@program.infer_reuse_record.try do |record|
-          location = self.location
-          end_location = self.end_location
-          filename = location.try(&.filename)
-          if filename.is_a?(VirtualFile)
-            # A method a macro expansion wrote: its text came from a macro body
-            # (outside any method body, so an edit there types the program
-            # fresh) or from what macros read, which is recorded where read.
-          elsif location && end_location && filename.is_a?(String) && end_location.filename == filename
-            record.add_def_body_read(filename, @name, location.line_number, end_location.line_number)
-          else
-            place = name_loc.try { |macro_location| macro_location.macro_location || macro_location }
-            record.block("a macro read the body of method '#{@name}', which has no source lines (`#{method}` at #{place})")
-          end
-        end
-      end
-
       case method
       when "name"
         interpret_check_args { MacroId.new(@name) }
@@ -1875,7 +1854,7 @@ module Crystal
           end
         end
       when "body"
-        interpret_check_args { body }
+        interpret_check_args { InferReuse.with_macro_body_reads(interpreter.@program.infer_reuse_record) { body } }
       when "receiver"
         interpret_check_args { receiver || Nop.new }
       when "visibility"
@@ -1895,7 +1874,13 @@ module Crystal
           ArrayLiteral.map(annotations, &.itself)
         end
       else
-        super
+        # Direct interpreter clients also go through Def#body. Comparing
+        # equal headers may inspect the bodies of both operands.
+        if MACRO_METHODS_WITHOUT_BODY.includes?(method)
+          super
+        else
+          InferReuse.with_macro_body_reads(interpreter.@program.infer_reuse_record) { super }
+        end
       end
     end
   end

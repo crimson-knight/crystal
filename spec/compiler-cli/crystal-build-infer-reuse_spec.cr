@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "./support/method_list_hook"
 require "json"
 require "file_utils"
 
@@ -23,7 +24,7 @@ private class InferReuseProject
 
   # Builds `main.cr` and returns the build result, what the program printed
   # (or `nil` when the build failed) and the build server's report. *verify*
-  # turns off the comparison with a fresh type check.
+  # controls comparison with a fresh type check.
   def build(list_of_extra_args = [] of String, verify : Bool = true) : {Process::Result, String?, JSON::Any}
     File.delete?(report_filename)
     env = {
@@ -117,12 +118,12 @@ private def cold_literal_build(project : InferReuseProject) : {Process::Result, 
   end
 end
 
-private def expect_build(project, expected_output, reused : Bool, list_of_extra_args = [] of String)
-  result, printed, report = project.build(list_of_extra_args)
+private def expect_build(project, expected_output, reused : Bool, list_of_extra_args = [] of String, *, verify : Bool = true)
+  result, printed, report = project.build(list_of_extra_args, verify: verify)
   result.should be_success
   printed.should eq(expected_output)
   report["reused"].as_bool.should eq(reused)
-  if reused
+  if reused && verify
     report["verify_differences"].as_i.should eq(0)
   end
   report
@@ -320,34 +321,349 @@ describe "`crystal build --incremental` with the build server (CRYSTAL_INFER_REU
     end
   end
 
-  { {"direct", "{{ Base.methods.size }}"}, {"proc", "->{ {{ Base.methods.size }} }.call"} }.each do |form, count|
-    it "rejects stale inherited hook output and keeps the original program for the #{form} case" do
-      with_project("infer-reuse-inherited-output-#{form}") do |project|
-        source = <<-CRYSTAL
+  MethodListHook::LIST_OF_TRIGGERS.each do |hook, owner, trigger|
+    it "observes the method list at the #{hook} hook trigger" do
+      with_project("infer-reuse-hook-#{hook}") do |project|
+        empty = MethodListHook.source(hook, owner, trigger)
+        one = empty.sub("class Base\n", "class Base\n  def other; 1; end\n")
+        two = one.sub("  def other", "  def spare; 2; end\n  def other")
+        three = two.sub("  def spare", "  def third; 3; end\n  def spare")
+        project.write("main.cr", empty)
+        expect_build(project, "0\n11\n", reused: false)
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+        project.write("main.cr", two)
+        expect_build(project, "2\n11\n", reused: false)
+        expect_build(project, "2\n11\n", reused: true)
+        project.write("main.cr", three)
+        expect_build(project, "3\n11\n", reused: false)
+        project.write("main.cr", two)
+        expect_build(project, "2\n11\n", reused: false)
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+        project.write("main.cr", empty)
+        expect_build(project, "0\n11\n", reused: false)
+      end
+    end
+
+    it "observes new methods inside a proc at the #{hook} hook trigger" do
+      with_project("infer-reuse-proc-#{hook}") do |project|
+        source = MethodListHook.source(hook, owner, trigger, "->{ {{ Base.methods.size }} }.call")
+        one = source.sub("class Base\n\nend", "class Base\n  def other; 1; end\nend")
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+        project.write("main.cr", one.sub("  def other", "  def spare; 2; end\n  def other"))
+        expect_build(project, "2\n11\n", reused: false)
+        expect_build(project, "2\n11\n", reused: true)
+        project.write("main.cr", one)
+        expect_build(project, "1\n11\n", reused: false)
+      end
+    end
+  end
+
+  {
+    {"first", MethodListHook.first_definition_sources(is_emitted: false)},
+    {"last", MethodListHook.last_definition_sources},
+    {"emitted", MethodListHook.first_definition_sources(is_emitted: true)},
+  }.each do |endpoint, sources|
+    it "rechecks the #{endpoint} definition when two overloads survive a removal" do
+      with_project("overloads-#{endpoint}") do |project|
+        original, changed, before, after = sources
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+        project.write("main.cr", changed)
+        expect_build(project, after, reused: false, verify: false)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+      end
+    end
+  end
+
+  MethodListHook::LIST_OF_BODY_ERRORS.each do |label, original, edited, message|
+    it "checks the #{label} macro diagnostic after a body edit" do
+      with_project("observed-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: false, verify: false)
+        project.write("main.cr", edited)
+        failed, printed, _ = project.build(verify: false)
+        cold, cold_output = cold_literal_build(project)
+        cold.status.exit_code.should eq(1_u8)
+        cold.error.should contain("Error: #{message}")
+        cold_output.should be_nil
+        failed.status.exit_code.should eq(1_u8)
+        failed.error.should eq(cold.error)
+        printed.should be_nil
+        Process.capture(File.join(project.directory, "app")).should eq("ok\n")
+
+        project.write("main.cr", original)
+        expect_build(project, "ok\n", reused: true)
+      end
+    end
+  end
+
+  MethodListHook::LIST_OF_HELPER_CASES.each do |row|
+    next unless row[3] == "live"
+
+    it "#{row[1]} (#{row[2]} helper, live)" do
+      with_project("live-reader-#{row[2]}") do |project|
+        warm = row[2] == "warm"
+        MethodListHook.prepare_helper(project.directory, warm)
+        source = MethodListHook::HELPER_READER
+        project.write("main.cr", source)
+        settings = ["--stats"]
+        result, printed, _ = project.build(settings)
+        MethodListHook.check_helper_cache(result, warm)
+        printed.should eq("3\n7\n4\n1\n")
+
+        project.write("helper.cr", HELPER.sub("    1\n", "    5\n"))
+        expect_build(project, "3\n7\n4\n5\n", reused: true, list_of_extra_args: settings)
+        project.write("main.cr", source.sub("    4\n", "    8\n"))
+        expect_build(project, "3\n7\n8\n5\n", reused: false, list_of_extra_args: settings)
+        project.write("main.cr", source)
+        expect_build(project, "3\n7\n4\n5\n", reused: false, list_of_extra_args: settings)
+      end
+    end
+  end
+
+  MethodListHook::LIST_OF_HEADER_EDITS.each do |label, original, before, after, reused|
+    it "tracks the #{label} header on edit, repeat and undo" do
+      with_project("live-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+        project.write("main.cr", original.sub("1_u8", "2_u8"))
+        report = expect_build(project, after, reused: reused)
+        report["reason"].as_s.should eq("method 'a' runs a method_added hook") unless reused
+        expect_build(project, after, reused: true)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: reused)
+      end
+    end
+  end
+
+  (MethodListHook::LIST_OF_DECLARATION_EDITS + MethodListHook::LIST_OF_MACRO_EDITS).each do |label, original, edited, before, after|
+    it "checks the #{label} dependency on edit, repeat and undo" do
+      with_project("origin-#{label}") do |project|
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+        project.write("main.cr", edited)
+        expect_build(project, after, reused: false, verify: false)
+        File.delete(File.join(project.directory, "app"))
+        expect_build(project, after, reused: true, verify: false)
+        project.write("main.cr", original)
+        expect_build(project, before, reused: false, verify: false)
+      end
+    end
+  end
+
+  it "observes a user method before a generated initializer" do
+    with_project("generated-initialize") do |project|
+      project.write("main.cr", MethodListHook::EMPTY_STRUCT)
+      expect_build(project, "initialize\n", reused: false, verify: false)
+      project.write("main.cr", MethodListHook::STRUCT_WITH_METHOD)
+      expect_build(project, "a\n", reused: false, verify: false)
+      project.write("main.cr", MethodListHook::EMPTY_STRUCT)
+      expect_build(project, "initialize\n", reused: false, verify: false)
+    end
+  end
+
+  it "retains the literal spelling of the first name on insertion and removal" do
+    with_project("literal-first") do |project|
+      original, before = MethodListHook.literal_sources(is_first: true)
+      project.write("main.cr", original)
+      expect_build(project, "phase__temp_7\n11\n", reused: false, verify: false)
+      project.write("main.cr", before)
+      expect_build(project, "phase__temp_8\n11\n", reused: false, verify: false)
+      project.write("main.cr", original)
+      expect_build(project, "phase__temp_7\n11\n", reused: false, verify: false)
+    end
+  end
+
+  MethodListHook::LIST_OF_OBSERVERS.each do |hook, owner, trigger|
+    {true, false}.each do |is_first|
+      endpoint = is_first ? "first" : "last"
+      it "observes the #{hook} #{endpoint} name alone on either side" do
+        with_project("#{hook}-#{endpoint}") do |project|
+          original, before, after = MethodListHook.single_sources(hook, owner, trigger, is_first)
+          project.write("main.cr", original)
+          expect_build(project, "other\n11\n", reused: false, verify: !is_first)
+          { {before, is_first}, {after, !is_first} }.each do |source, changes_answer|
+            project.write("main.cr", source)
+            expected = changes_answer ? "spare\n11\n" : "other\n11\n"
+            expect_build(project, expected, reused: !changes_answer, verify: !is_first)
+            project.write("main.cr", original)
+            expect_build(project, "other\n11\n", reused: !changes_answer, verify: !is_first)
+          end
+        end
+      end
+    end
+
+    it "rechecks the #{hook} order after removing the first overload" do
+      with_project("overload-#{hook}") do |project|
+        original, removed = MethodListHook.overload_sources(hook, owner, trigger)
+        project.write("main.cr", original)
+        expect_build(project, "a\nb\n11\n", reused: false, verify: false)
+        project.write("main.cr", removed)
+        expect_build(project, "b\na\n11\n", reused: false, verify: false)
+        project.write("main.cr", original)
+        expect_build(project, "a\nb\n11\n", reused: false, verify: false)
+      end
+    end
+
+    it "preserves the #{hook} listing order without verification" do
+      with_project("order-#{hook}") do |project|
+        original, before, after = MethodListHook.ordered_sources(hook, owner, trigger)
+        project.write("main.cr", original)
+        expect_build(project, "other\nother\n11\n", reused: false, verify: false)
+        { {before, "spare\nother"}, {after, "other\nspare"} }.each do |source, names|
+          project.write("main.cr", source)
+          expect_build(project, "#{names}\n11\n", reused: false, verify: false)
+          project.write("main.cr", original)
+          expect_build(project, "other\nother\n11\n", reused: false, verify: false)
+        end
+      end
+    end
+  end
+
+  {true, false}.each do |is_hook|
+    {true, false}.each do |is_staged|
+      it "preserves one registry entry for a #{is_hook ? "hook" : "plain"} macro in #{is_staged ? "two edits" : "one edit"}" do
+        with_project("register-#{is_hook}-#{is_staged}") do |project|
+          original, added, exposed = MethodListHook.registration_sources(is_hook)
+          project.write("main.cr", original)
+          expect_build(project, "1000\n", reused: false)
+          if is_staged
+            project.write("main.cr", added)
+            expect_build(project, "1000\n", reused: false)
+          end
+          project.write("main.cr", exposed)
+          expect_build(project, "1\n", reused: is_staged)
+        end
+      end
+    end
+  end
+
+  it "checks a first method-list observation after an earlier insertion" do
+    with_project("later-read") do |project|
+      original, added, observed = MethodListHook.later_sources
+      project.write("main.cr", original)
+      expect_build(project, "initial\n", reused: false)
+      project.write("main.cr", added)
+      expect_build(project, "initial\n", reused: true)
+      project.write("main.cr", observed)
+      expect_build(project, "spare\n", reused: false)
+    end
+  end
+
+  it "reports a deliberate verification disagreement at the root and keeps the old executable" do
+    with_project("different-root") do |project|
+      # Verification.fresh_digest removes the build-server flag. The two
+      # processes therefore expand different literals at the same root.
+      source = <<-'CRYSTAL'
+        class Runner
+          def spare
+            7_u8
+          end
+        end
+        puts {{ env("CRYSTAL_INFER_REUSE") ? 1 : 2 }}
+        CRYSTAL
+      project.write("main.cr", source)
+      expect_build(project, "1\n", reused: false)
+      project.write("main.cr", source.sub("7_u8", "8_u8"))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1_u8)
+      result.error.should contain("Error: infer reuse verification failed: 1 typed defs differ from a fresh type check\n  <root>\n")
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("1\n")
+    end
+  end
+
+  it "keeps an unrelated edit and observes the moved hook trigger" do
+    with_project("infer-reuse-hook-moved") do |project|
+      source = "class Peer\nend\n" + MethodListHook.source("inherited", "class Watch", "class Kid < Watch\nend")
+      one = source.sub("class Base\n", "class Base\n  def other; 1; end\n") + "\nclass Base\nend\n"
+      project.write("main.cr", one)
+      expect_build(project, "1\n11\n", reused: false)
+
+      later = one.sub("class Base\nend", "class Base\n  def later; 3; end\nend")
+      project.write("main.cr", later)
+      expect_build(project, "1\n11\n", reused: true)
+      moved = later.sub("class Peer\n", "class Peer\n  def peer\n    7\n  end\n")
+      project.write("main.cr", moved)
+      expect_build(project, "1\n11\n", reused: true)
+
+      project.write("main.cr", moved.sub("  def other", "  def spare; 2; end\n  def other"))
+      expect_build(project, "2\n11\n", reused: false)
+    end
+  end
+
+  it "observes a hook trigger generated by another macro" do
+    with_project("infer-reuse-hook-generated") do |project|
+      source = "macro declare_kid\n  class Kid < Watch\n  end\nend\n" + MethodListHook.source("inherited", "class Watch", "declare_kid")
+      one = source.sub("class Base\n", "class Base\n  def other; 1; end\n") + "\nclass Base\nend\n"
+      project.write("main.cr", one)
+      expect_build(project, "1\n11\n", reused: false)
+      later = one.sub("class Base\nend", "class Base\n  def later; 3_u8; end\nend")
+      project.write("main.cr", later)
+      expect_build(project, "1\n11\n", reused: true)
+      project.write("main.cr", later.sub("  def other", "  def spare; 2; end\n  def other"))
+      expect_build(project, "2\n11\n", reused: false)
+    end
+  end
+
+  it "rechecks a hook trigger after a method is added in a required file" do
+    with_project("infer-reuse-hook-required") do |project|
+      source = MethodListHook.source("included", "module Watch", "class Kid\n  include Watch\nend")
+      project.write("main.cr", source.sub("class Base\n\nend", %(require "./helper")))
+      helper = "class Base\n  def other; 1; end\nend\n"
+      project.write("helper.cr", helper)
+      expect_build(project, "1\n11\n", reused: false)
+      project.write("helper.cr", helper.sub("  def other", "  def spare; 2; end\n  def other"))
+      expect_build(project, "2\n11\n", reused: false)
+    end
+  end
+
+  it "keeps the original program when a hook trigger raises on the new list" do
+    with_project("infer-reuse-hook-error") do |project|
+      source = MethodListHook.source("inherited", "class Watch", "class Kid < Watch\nend")
+      checked = source.sub("    puts {{", "    {% if Base.methods.size > 1 %}\n      {% raise \"only one method\" %}\n    {% end %}\n    puts {{")
+      one = checked.sub("class Base\n", "class Base\n  def other; 1; end\n")
+      project.write("main.cr", one)
+      expect_build(project, "1\n11\n", reused: false)
+      project.write("main.cr", one.sub("  def other", "  def spare; 2; end\n  def other"))
+      result, printed, _ = project.build
+      result.status.exit_code.should eq(1)
+      result.error.should contain("Error: only one method")
+      printed.should be_nil
+      Process.capture(File.join(project.directory, "app")).should eq("1\n11\n")
+
+      project.write("main.cr", one)
+      expect_build(project, "1\n11\n", reused: true)
+    end
+  end
+
+  it "keeps call-based and finished hook triggers at their own stages" do
+    with_project("infer-reuse-hook-stages") do |project|
+      source = <<-CRYSTAL
         class Watch
-          macro inherited
-            puts #{count}
+          macro method_added(method)
+            puts {{ Base.methods.size }}
+          end
+          macro finished
+            puts {{ Base.methods.size }}
           end
         end
         class Base
           def other; 1; end
         end
-        class Kid < Watch
+        class Watch
+          def trigger; 1; end
         end
         puts 11
         CRYSTAL
-        project.write("main.cr", source)
-        expect_build(project, "1\n11\n", reused: false)
-        project.write("main.cr", source.sub("  def other", "  def spare; 2; end\n  def other"))
-        result, printed, _ = project.build
-        result.status.exit_code.should eq(1)
-        result.error.should contain("Error: infer reuse verification failed: 1 typed defs differ from a fresh type check\n  <root>\n")
-        printed.should be_nil
-        Process.capture(File.join(project.directory, "app")).should eq("1\n11\n")
-
-        project.write("main.cr", source)
-        expect_build(project, "1\n11\n", reused: true)
-      end
+      project.write("main.cr", source)
+      expect_build(project, "1\n11\n1\n", reused: false)
+      project.write("main.cr", source.sub("  def other", "  def spare; 2; end\n  def other"))
+      expect_build(project, "2\n11\n2\n", reused: false)
     end
   end
 
