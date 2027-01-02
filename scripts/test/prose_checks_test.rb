@@ -164,9 +164,18 @@ expect("prose output", choose["run"].include?('MACOS_DECISION="$decision" ruby -
 %w[prose_checks build_fork_docs].each do |test|
   expect("runs #{test} fixture", decision["steps"].any? { |s| s["run"].to_s.include?("scripts/test/#{test}_test.rb") }, true)
 end
+# A verified prose decision must continue to block every Mac entry.
+# Check the complete guards, including the optional default-push check.
+selection = "needs.macos-decision.outputs.decision == 'run'"
+passed = %w[linux wasm32-simd llvm15-simd macos-runner macos-decision].map { |id| "needs.#{id}.result == 'success'" }
+replacement = "github.repository == 'crimson-knight/crystal' && github.event_name == 'push' && " \
+              "github.ref == 'refs/heads/incremental-compilation' && github.run_attempt == '1' && " \
+              "needs.newer-push.result == 'success' && needs.newer-push.outputs.superseded == '1'"
+build_guard = "!cancelled() && #{passed.join(' && ')} && #{selection} && !(#{replacement})"
+part_guard = "!cancelled() && needs.macos-build.result == 'success' && #{selection}"
 %w[macos-build macos macos-compiler].each do |name|
   job = JOBS.fetch(name)
-  expect("#{name} guard", job.fetch("if"), "needs.macos-decision.outputs.decision == 'run'")
+  expect("#{name} guard", job.fetch("if"), name == "macos-build" ? build_guard : part_guard)
   expect("#{name} dependency", job.fetch("needs").include?("macos-decision"), true)
   expect("#{name} limit", job.fetch("timeout-minutes"), 100)
 end

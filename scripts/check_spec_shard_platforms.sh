@@ -95,7 +95,7 @@ case "${LINUX_ARCHES-$all_linux}" in
   *) echo "::error::invalid Linux architecture selection"; exit 1 ;;
 esac
 if [ "${macos_decision}" = skip ]; then
-  echo "macos-arm64: ${suite} slices skipped on purpose (no macOS-specific path changed); not required"
+  echo "macos-arm64: ${suite} slices skipped on purpose by the Mac job decision"
 elif [ "${linux_jobs}" = failed ]; then
   echo "macos-arm64: not required, because the Linux jobs it waits on did not pass (the run fails on Linux)"
 elif [ "${macos_jobs}" = cancelled ]; then

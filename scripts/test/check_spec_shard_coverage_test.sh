@@ -307,7 +307,7 @@ write_linux_slices() {
 }
 
 write_linux_slices "${fixture_directory}/platforms-skip"
-expect_platforms "macOS slices skipped on purpose, Linux complete" 0 "macos-arm64: compiler slices skipped on purpose" \
+expect_platforms "macOS slices skipped on purpose, Linux complete" 0 "macos-arm64: compiler slices skipped on purpose by the Mac job decision" \
   "${fixture_directory}/platforms-skip" skip passed
 
 write_linux_slices "${fixture_directory}/platforms-all"
