@@ -60,8 +60,9 @@ if [[ "$PART" = incremental && "$RUNNER_OS" = Linux ]]; then
     echo "::error::Linux incremental needs the image wrapper"
     exit 1
   fi
-  # A file that skips macOS can have required examples on Linux.
-  unset SPEC_FILES_SKIPPED_HERE SPEC_EXAMPLES_ALLOWED_PENDING
+  # Linux checks every file except its own declared platform exclusions.
+  export SPEC_FILES_SKIPPED_HERE="${INCREMENTAL_SPEC_FILES_SKIPPED_ON_LINUX:-}"
+  unset SPEC_EXAMPLES_ALLOWED_PENDING
 fi
 run_in_checkout bin/crystal build "${flags[@]}" -o .build/fork_spec "${list_of_spec_files[@]}"
 if [ "$RUNNER_OS" = macOS ]; then

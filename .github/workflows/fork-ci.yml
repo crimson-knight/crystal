@@ -152,6 +152,9 @@ env:
   # example on macOS and must be one of the group's files.
   INCREMENTAL_SPEC_FILES_SKIPPED_ON_MACOS: >-
     spec/compiler-cli/crystal-build-keep-text-section-prefix_spec.cr
+  # Darwin alone uses named POSIX semaphores for thread wait handles.
+  INCREMENTAL_SPEC_FILES_SKIPPED_ON_LINUX: >-
+    spec/compiler-cli/crystal-build-darwin-handoff_spec.cr
   # Examples of the release group that may be pending in the Linux build
   # image, one per line as "SPEC_FILE: FULL NAME" (the name the JUnit report
   # gives): the image has no mold, so the release_units order example for
@@ -1058,6 +1061,11 @@ jobs:
         if: matrix.part == 'std'
         timeout-minutes: 25
         run: make std_spec threads=1
+
+      - name: Verify Darwin wait-handle transitions and descriptor flags
+        if: matrix.part == 'std'
+        timeout-minutes: 5
+        run: /usr/bin/ruby --disable-gems scripts/check_darwin_semaphore.rb --check
 
       - name: Primitives specs
         if: matrix.part == 'std'

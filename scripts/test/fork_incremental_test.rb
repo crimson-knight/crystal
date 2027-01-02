@@ -8,6 +8,9 @@ require "yaml"
 
 SCRIPTS = File.expand_path("..", __dir__)
 workflow = YAML.safe_load(File.read(File.expand_path("../.github/workflows/fork-ci.yml", SCRIPTS)), aliases: true)
+DARWIN_HANDOFF = "spec/compiler-cli/crystal-build-darwin-handoff_spec.cr"
+LINUX_SKIPS = workflow.fetch("env").fetch("INCREMENTAL_SPEC_FILES_SKIPPED_ON_LINUX").split.freeze
+raise "Linux must exempt the Darwin handoff exactly once" unless LINUX_SKIPS.count(DARWIN_HANDOFF) == 1
 gate = workflow.fetch("jobs").fetch("spec-slice-coverage")
 launch = 'python3 -I -B "$scripts/test/fork_incremental_states_test.py"'
 fixture = File.readlines(File.join(SCRIPTS, "test/run_fork_spec_group_test.sh"), chomp: true)
@@ -62,7 +65,10 @@ FAKE = <<~'PROGRAM'
   variant = ENV.fetch("CASE")
   linux = ENV["INSIDE_IMAGE"] == "yes"
   files = File.readlines("inputs", chomp: true)
-  rows = (linux ? files : files.first(6)).map.with_index { |f, n| [f, n + 1, "case #{n}"] }
+  registered = linux ? files.dup : files.first(6)
+  registered.pop if ["Darwin handoff", "missing declaration", "second omission"].include?(variant)
+  registered.pop if variant == "second omission"
+  rows = registered.map.with_index { |f, n| [f, n + 1, "case #{n}"] }
   rows.insert(1, [files.first, 1, "same line & another name"])
   rows.insert(2, [files.first, 9, "another location"])
   dry = option == "--dry-run"
@@ -90,7 +96,7 @@ FAKE = <<~'PROGRAM'
           when files[5] then "compiler"
           else abort "unassigned rows"
           end
-    assigned = { "inference" => files[0..1], "cli" => files[2..4], "compiler" => (linux ? files.drop(5) : [files[5]]) }
+    assigned = { "inference" => files[0..1], "cli" => files[2..4], "compiler" => registered.drop(5) }
     assigned.delete("compiler") if assigned["compiler"].empty?
     abort "file crossed workers" unless rows.map(&:first).uniq == assigned.fetch(key)
     phase = dry ? "listed" : "run"
@@ -108,7 +114,7 @@ FAKE = <<~'PROGRAM'
       end
     end
     File.write("#{phase}-#{key}", directories.join("\n"))
-    if ["reverse", "two"].include?(variant) && !dry
+    if ["reverse", "two", "Darwin handoff"].include?(variant) && !dry
       assigned.each_key { |worker| wait_for("run-#{worker}") }
       wait_for("ended-compiler") if key == "cli" && assigned.key?("compiler")
       wait_for("ended-cli") if key == "inference"
@@ -165,6 +171,12 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7", linux: f
       File.symlink(SCRIPTS, "scripts")
       FILES.each { |f| FileUtils.mkdir_p(File.dirname(f)); File.write(f, "") }
       active = variant == "two" ? FILES.first(5) : FILES
+      linux_skip = nil
+      if ["Darwin handoff", "missing declaration", "second omission", "registered handoff", "foreign declaration"].include?(variant)
+        active = active + [DARWIN_HANDOFF] unless variant == "foreign declaration"
+        linux_skip = LINUX_SKIPS.join(" ") unless variant == "missing declaration"
+        File.write(DARWIN_HANDOFF, "") if active.include?(DARWIN_HANDOFF)
+      end
       File.write("inputs", active.join("\n") + "\n")
       if linux
         File.write("runner/in-image", IMAGE)
@@ -184,6 +196,7 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7", linux: f
               "TMPDIR" => File.expand_path(runner_temp == "runner" ? "fallback" : "runner"),
               "CRYSTAL_WORKERS" => workers, "FORK_SPEC_FLAGS" => "-D strict_multi_assign",
               "INCREMENTAL_SPEC_GROUP" => list.join(" "), "SPEC_FILES_SKIPPED_HERE" => skips,
+              "INCREMENTAL_SPEC_FILES_SKIPPED_ON_LINUX" => linux_skip,
               "SPEC_FILES_THAT_MAY_BE_ABSENT" => "", "FORK_SPEC_EXCLUDED" => "", "SPEC_SPLIT" => "1%2" }
       out, status = Open3.capture2e(env, "scripts/run_fork_spec_group.sh")
       expected = %w[build -D strict_multi_assign -o .build/fork_spec] + list
@@ -193,7 +206,8 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7", linux: f
       raise "private folders left by #{variant}" unless Dir.children("runner") == (linux ? ["in-image"] : []) && Dir.children(".ci").empty?
       if error
         raise "#{variant}: expected #{error}\n#{out}" unless !status.success? && out.include?("::error::#{error}")
-        if ["short list", "omitted", "empty", "absent inventory", "skip registers", "foreign skip", "stale", "host path"].include?(variant)
+        if ["short list", "omitted", "empty", "absent inventory", "skip registers", "foreign skip", "stale", "host path",
+            "missing declaration", "second omission", "registered handoff", "foreign declaration"].include?(variant)
           raise "a worker executed after an invalid inventory" unless Dir["run-*"].empty?
         end
         raise "unfinished sibling" if variant == "nonzero" && Dir["ended-*"].size != 3
@@ -205,6 +219,9 @@ def exercise(variant, error = nil, runner_temp: "runner", workers: "7", linux: f
           calls = File.readlines("image-calls", chomp: true)
           raise "one image build and both passes per worker" unless calls == ["build"] + ["run"] * (1 + 2 * order.size)
           raise "Linux must check the Mac-only skip" unless out.include?("#{FILES.last}: 1 of 1 examples ran") || variant == "two"
+          if variant == "Darwin handoff"
+            raise "Linux must account for the Darwin handoff" unless out.include?("#{DARWIN_HANDOFF}: skips this platform")
+          end
         else
           raise out unless out.include?("#{FILES.last}: skips this platform")
         end
@@ -235,6 +252,11 @@ exercise("two", linux: true)
 exercise("nonzero", "worker failed: cli (exit 7)", linux: true)
 exercise("duplicate input", "duplicate spec file", linux: true)
 exercise("omitted", "missing examples", linux: true)
+exercise("Darwin handoff", linux: true)
+exercise("missing declaration", "missing examples: #{DARWIN_HANDOFF}", linux: true)
+exercise("second omission", "missing examples: #{FILES.last}", linux: true)
+exercise("registered handoff", "invalid platform skip", linux: true)
+exercise("foreign declaration", "invalid platform skip", linux: true)
 ["wrong order", "short list", "wrong name", "misplaced"].each { |c| exercise(c, "example mismatch", linux: true) }
 ["host path", "foreign file", "empty", "stale", "pending", "symlink", "malformed"].each do |c|
   exercise(c, "invalid report", linux: true)
