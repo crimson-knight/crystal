@@ -44,6 +44,8 @@ end
 
 private OPENSSL_CLIENT_OUTPUT = "true Crystal::Beryl::TLS::Context::Client Crystal::Beryl::TLS::Context::Client"
 
+# Four independent groups let workers share the compiler runs while keeping
+# the full example names and the order of each import pair.
 describe "HTTP::Server TLS as an opt-in" do
   it "leaves OpenSSL out of a program that requires only http/server", tags: %w[slow compile] do
     output = run_program("plain_server", <<-CRYSTAL)
@@ -76,7 +78,9 @@ describe "HTTP::Server TLS as an opt-in" do
   it "adds the TLS listener when openssl is required before http/server", tags: %w[slow compile] do
     run_program("openssl_before", %(require "openssl"\nrequire "http/server"\n#{PROBE})).should eq "true false true"
   end
+end
 
+describe "HTTP::Server TLS as an opt-in" do
   # The listener runs on Beryl in every build, so neither brings OpenSSL in.
   it "adds the TLS listener with require \"http/server/tls\"", tags: %w[slow compile] do
     run_program("server_tls", %(require "http/server/tls"\n#{PROBE})).should eq "false false true"
@@ -94,7 +98,9 @@ describe "HTTP::Server TLS as an opt-in" do
       CRYSTAL
     output.should eq "HTTP::WebSocket"
   end
+end
 
+describe "HTTP::Server TLS as an opt-in" do
   it "keeps bind_tls for an OpenSSL context when the program requires openssl", tags: %w[slow compile] do
     certificate_chain = datapath("openssl", "openssl.crt")
     private_key = datapath("openssl", "openssl.key")
@@ -129,7 +135,9 @@ describe "HTTP::Server TLS as an opt-in" do
   it "keeps HTTP::Client's tls for an OpenSSL context when openssl is required after http/client", tags: %w[slow compile] do
     run_program("client_openssl_after", openssl_client_program(%w(http/client openssl))).should eq OPENSSL_CLIENT_OUTPUT
   end
+end
 
+describe "HTTP::Server TLS as an opt-in" do
   # A shard that requires openssl/hmac (which loads all of openssl) leaves
   # Beryl-only calls on `#tls` compiling.
   it "keeps #tls Beryl's context in a program that also requires openssl/hmac", tags: %w[slow compile] do

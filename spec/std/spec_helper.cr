@@ -76,6 +76,12 @@ def spawn_and_check(before : Proc(_), file = __FILE__, line = __LINE__, &block :
   end
 end
 
+# Reads the cache of the worker running this example. Crystal::CACHE_DIR
+# records the directory used when the test executable itself was built.
+def spec_compiler_cache_dir : String
+  ENV["CRYSTAL_CACHE_DIR"]?.presence || Crystal::CACHE_DIR
+end
+
 def compile_file(source_file, *, bin_name = "executable_file", flags = %w(), file = __FILE__, &)
   with_temp_executable(bin_name, file: file) do |executable_file|
     compiler = ENV["CRYSTAL_SPEC_COMPILER_BIN"]? || "bin/crystal"
@@ -84,7 +90,7 @@ def compile_file(source_file, *, bin_name = "executable_file", flags = %w(), fil
     status = Process.run(compiler, args, env: {
       "CRYSTAL_PATH"         => Crystal::PATH,
       "CRYSTAL_LIBRARY_PATH" => Crystal::LIBRARY_PATH,
-      "CRYSTAL_CACHE_DIR"    => Crystal::CACHE_DIR,
+      "CRYSTAL_CACHE_DIR"    => spec_compiler_cache_dir,
     }, output: output, error: output)
 
     unless status.success?
@@ -109,7 +115,7 @@ def assert_compile_error(source, expected_error, *, flags = %w(), file = __FILE_
       status = Process.run(compiler, args, env: {
         "CRYSTAL_PATH"         => Crystal::PATH,
         "CRYSTAL_LIBRARY_PATH" => Crystal::LIBRARY_PATH,
-        "CRYSTAL_CACHE_DIR"    => Crystal::CACHE_DIR,
+        "CRYSTAL_CACHE_DIR"    => spec_compiler_cache_dir,
         "NO_COLOR"             => "1",
       }, output: output, error: output)
 
