@@ -1,5 +1,6 @@
 require "spec"
 require "option_parser"
+require "../support/argument_binding_proof"
 
 private def expect_capture_option(args, option, value)
   flag = nil
@@ -891,6 +892,170 @@ describe "OptionParser" do
     foo.should be_true
     bar.should be_false
     args.should eq(%w(file --bar))
+  end
+
+  describe "#parse" do
+    it "passes a separate required value to the handler and leaves the next positional argument" do
+      values = [] of String
+      parser = OptionParser.new
+      parser.on("-e VALUE", "") { |value| values << value }
+      tokens = ["-e", "dir", "a.cr"]
+      parser.parse(tokens)
+      values.should eq(["dir"])
+      tokens.should eq(["a.cr"])
+    end
+
+    context "at the boundary of a required option" do
+      it "delivers an empty value and an attached value in order" do
+        values = [] of String
+        parser = OptionParser.new
+        parser.on("-e VALUE", "--example=VALUE", "") { |value| values << value }
+        tokens = ["-e", "", "--example=", "-eend"]
+        parser.parse(tokens)
+        values.should eq(["", "", "end"])
+        tokens.should be_empty
+      end
+    end
+
+    context "just past the boundary of a required option" do
+      it "preserves the tokens when the handler raises and accepts the next parse" do
+        values = [] of String
+        parser = OptionParser.new
+        parser.on("-e VALUE", "") { |value| values << value }
+        tokens = ["-e"]
+        expect_raises(OptionParser::MissingOption, "Missing option: -e") { parser.parse(tokens) }
+        tokens.should eq(["-e"])
+        values.should be_empty
+        tokens << "after"
+        parser.parse(tokens)
+        values.should eq(["after"])
+        tokens.should be_empty
+      end
+    end
+  end
+
+  describe "#consumes_next_arg?" do
+    it "checks whether an option consumes the next argument" do
+      parser = OptionParser.new do |opts|
+        opts.on("-v", "--verbose", "") { }
+        opts.on("-e VALUE", "--example=VALUE", "") { }
+        opts.on("-o [VALUE]", "--opt [VALUE]", "") { }
+      end
+
+      parser.consumes_next_arg?("-e", "dir").should be_true
+      parser.consumes_next_arg?("--example", "dir").should be_true
+      parser.consumes_next_arg?("-ve", "dir").should be_true
+      parser.consumes_next_arg?("-edir", "dir").should be_false
+      parser.consumes_next_arg?("-vedir", "dir").should be_false
+      parser.consumes_next_arg?("--example=dir", "dir").should be_false
+      parser.consumes_next_arg?("-v", "dir").should be_false
+      parser.consumes_next_arg?("-o", "dir").should be_true
+      parser.consumes_next_arg?("--opt", "dir").should be_true
+      parser.consumes_next_arg?("-vo", "dir").should be_true
+      parser.consumes_next_arg?("-o", "-v").should be_false
+      parser.consumes_next_arg?("--opt", "--verbose").should be_false
+      parser.consumes_next_arg?("-o", "--unknown").should be_true
+      parser.consumes_next_arg?("--", "dir").should be_false
+
+      parser.gnu_optional_args = true
+      parser.consumes_next_arg?("-o", "dir").should be_false
+      parser.consumes_next_arg?("--opt", "dir").should be_false
+      parser.consumes_next_arg?("-vo", "dir").should be_false
+    end
+
+    context "at the boundary" do
+      it "consumes even a flag as a required value" do
+        parser = OptionParser.new
+        parser.on("-v", "") { }
+        parser.on("-e VALUE", "") { }
+        parser.consumes_next_arg?("-ve", "-v").should be_true
+      end
+    end
+
+    context "just past the boundary" do
+      it "refuses an absent value in the actual parser" do
+        parser = OptionParser.new
+        parser.on("-v", "") { }
+        parser.on("-e VALUE", "") { }
+        expect_raises(OptionParser::MissingOption, "Missing option: -e") { parser.parse(["-ve"]) }
+      end
+    end
+
+    it "predicts the next token without calling a handler or changing the arguments" do
+      rule = "A required flag claims its value. An optional flag claims only a present unregistered token in the default mode."
+      observations = [] of String
+      events = [] of String
+      scanned = [] of String
+      missing = [] of String
+      parser = OptionParser.new
+      parser.on("-v", "--verbose", "") { events << "verbose" }
+      parser.on("-e VALUE", "--example=VALUE", "") { |value| events << value }
+      parser.on("-o [VALUE]", "--opt [VALUE]", "") { |value| events << value }
+      parser.before_each { |token| scanned << token }
+      parser.missing_option { |flag| missing << flag }
+      parser.invalid_option { |flag| events << flag }
+
+      # Spellings with inline values and malformed bundles take no further
+      # token. Use the registered definitions for the three remaining forms.
+      forms = [
+        {parser.@handlers["-e"].value_type, %w(-e --example -ve -vve)},
+        {parser.@handlers["-o"].value_type, %w(-o --opt -vo -vvo)},
+        {parser.@handlers["-v"].value_type, ["", "-", "--", "dir", "-v", "--verbose", "-vv", "-x", "-vx", "--unknown",
+                                             "-edir", "-vedir", "--example=", "--example=dir", "-odir", "-vodir",
+                                             "--opt=", "--opt=dir", "-vdir", "--verbose=dir"]},
+      ]
+      forms.each do |kind, spellings|
+        spellings.each do |arg|
+          {nil, "", "dir", "a.cr", "-", "--", "-v", "--verbose", "--unknown", "-e", "--opt=dir"}.each do |following|
+            tokens = [arg]
+            tokens << following if following
+            {false, true, false}.each do |gnu|
+              parser.gnu_optional_args = gnu
+              scanned.clear
+              missing.clear
+              events.clear
+              detail = "#{rule} Arguments #{tokens.inspect}, GNU #{gnu}"
+              registered = !following.nil? && parser.@handlers.has_key?(following)
+              predicted = parser.consumes_next_arg?(arg, following)
+              silent = events.empty? && missing.empty? && scanned.empty?
+              silent.should(be_true, "Looking ahead runs zero callbacks. #{detail}")
+
+              # before_each sees the option and every token left over. The
+              # separator ends parsing, and a missing required value invokes
+              # the missing-option handler even when that handler returns.
+              parser.parse(tokens.dup)
+              claimed = following.nil? ? !missing.empty? : arg != "--" && scanned == [arg]
+              required = kind.required?
+              optional = kind.optional?
+              expected = required || (optional && !gnu && !following.nil? && !registered)
+              predicted.should(eq(expected), detail)
+              claimed.should(eq(predicted), "Lookahead must agree with actual parsing. #{detail}")
+              observations << "(violates #{required} #{optional} #{gnu} #{!following.nil?} #{registered} #{silent} #{predicted} #{claimed})"
+            end
+          end
+        end
+      end
+      question = ArgumentBindingProof.question(rule,
+        "required optional gnu present registered silent predicted claimed",
+        "(or (not silent) (xor predicted claimed) (xor predicted (or required (and optional (not gnu) present (not registered)))))",
+        observations)
+      question.should eq(File.read(File.join(__DIR__, "option_parser.smt2")))
+    end
+
+    it "uses the current definitions each time a following token is registered" do
+      events = [] of String
+      parser = OptionParser.new
+      parser.on("-o [VALUE]", "") { |value| events << value }
+      parser.consumes_next_arg?("-o", "-x").should be_true
+      events.should be_empty
+      parser.parse(["-o", "-x"])
+      events.should eq(["-x"])
+      parser.on("-x", "") { events << "flag" }
+      parser.consumes_next_arg?("-o", "-x").should be_false
+      events.should eq(["-x"])
+      parser.parse(["-o", "-x"])
+      events.should eq(["-x", "", "flag"])
+    end
   end
 end
 

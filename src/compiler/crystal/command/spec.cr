@@ -10,12 +10,14 @@
 
 # Gain access to OptionParser for spec runner to include it in the usage
 # instructions.
-require "spec/cli"
+require "./spec_arguments"
 
 class Crystal::Command
   private def spec
     compiler = new_compiler
     link_flags = [] of String
+    before_dash = [] of String
+    after_dash = [] of String
     parse_with_crystal_opts do |opts|
       opts.banner = "Usage: crystal spec [options] [files] [-- runtime_options]\n\nOptions:"
       setup_simple_compiler_options compiler, opts
@@ -36,20 +38,21 @@ class Crystal::Command
       opts.on("--link-flags FLAGS", "Additional flags to pass to the linker") do |some_link_flags|
         link_flags << some_link_flags
       end
+
+      opts.unknown_args do |before, after|
+        before_dash = before
+        after_dash = after
+      end
     end
 
     compiler.link_flags = link_flags.join(' ') unless link_flags.empty?
+
     apply_straight_through_setting(compiler)
 
     # The specs run right away: keep file and line numbers in their backtraces.
     compiler.dsymutil = true if compiler.dsymutil.nil?
 
-    # Assume spec files end with ".cr" and optionally with a colon and a number
-    # (for the target line number), or is a directory. Everything else is an option we forward.
-    filenames = options.select do |option|
-      option =~ /\.cr(\:\d+)?\Z/ || Dir.exists?(option)
-    end
-    options.reject! { |option| filenames.includes?(option) }
+    filenames, runtime_options = SpecArguments.split_targets(before_dash) { |path| Dir.exists?(path) }
 
     locations = [] of {String, String}
 
@@ -67,8 +70,16 @@ class Crystal::Command
           locations << {file, line}
         else
           if Dir.exists?(filename)
-            filename = ::Path[filename].to_posix
-            target_filenames.concat Dir["#{filename}/**/*_spec.cr"]
+            begin
+              Dir.open(filename) { } # `Dir.[]` skips a directory it cannot read
+              dir_filenames = Dir.cd(filename) { Dir["**/*_spec.cr"] }
+            rescue ex : File::Error
+              abort! ex.message, :USAGE_ERROR
+            end
+            if dir_filenames.empty?
+              abort! "'#{filename}' contains no spec files", :USAGE_ERROR
+            end
+            target_filenames.concat dir_filenames.map { |file| File.join(filename, file) }
           elsif File.file?(filename)
             target_filenames << filename
           else
@@ -81,23 +92,27 @@ class Crystal::Command
     if target_filenames.size == 1
       if locations.size == 1
         # This is in case other spec runners use `-l`, we keep compatibility
-        options << "-l" << locations.first[1]
+        runtime_options << "-l" << locations.first[1]
       end
     else
       locations.each do |(file, line)|
-        options << "--location" << "#{file}:#{line}"
+        runtime_options << "--location" << "#{file}:#{line}"
       end
     end
 
     unless @color
-      options << "--no-color"
+      runtime_options << "--no-color"
     end
+
+    runtime_options.concat(after_dash)
 
     source_filename = File.expand_path("spec")
 
     source = target_filenames.join('\n') do |filename|
       %(require "./#{::Path[filename].relative_to(Dir.current).to_posix.to_s.inspect_unquoted}")
     end
+    # Empty discovery still needs a runner to print the zero-example summary.
+    source = %(require "spec") if target_filenames.empty?
     sources = [Compiler::Source.new(source_filename, source)]
 
     reservation = reserve_temp_executable "spec"
@@ -110,6 +125,6 @@ class Crystal::Command
 
     compiler.build sources, reservation
     report_warnings
-    execute reservation.path, options, error_on_exit: warnings_fail_on_exit?
+    execute reservation.path, runtime_options, error_on_exit: warnings_fail_on_exit?
   end
 end
