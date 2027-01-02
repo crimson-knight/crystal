@@ -13,6 +13,8 @@ end
 
 # What a walk can do to the two blocks of a function. `Declare*` stands for
 # `LLVM::DIBuilder`, which writes to a block without moving the builder.
+# It is not private: `.values` names each member from `src/enum.cr`, where a
+# type private to this file is unknown.
 enum BuilderBlockMove
   SelectFirst
   SelectSecond
@@ -26,8 +28,8 @@ end
 # The facts of a walk: which block is selected (none at the start), how many
 # instructions each block holds and which blocks have returned.
 private class BlockWalk
-  getter selected : UInt32? = nil
-  getter instruction_counts = [0_u32, 0_u32]
+  getter selected : UInt8? = nil
+  getter instruction_counts = [0_u8, 0_u8]
   getter returned = [false, false]
 
   # A block takes instructions until it returns. An unset position takes none.
@@ -42,8 +44,8 @@ private class BlockWalk
 
   def apply(move : BuilderBlockMove) : Nil
     case move
-    in .select_first?      then @selected = 0_u32
-    in .select_second?     then @selected = 1_u32
+    in .select_first?      then @selected = 0_u8
+    in .select_second?     then @selected = 1_u8
     in .select_none?       then @selected = nil
     in .declare_in_first?  then @instruction_counts[0] += 1
     in .declare_in_second? then @instruction_counts[1] += 1
@@ -158,7 +160,7 @@ describe Crystal::CrystalLLVMBuilder do
       # Every order grows by one move at a time. One that is refused is not
       # continued.
       orders = [[] of BuilderBlockMove]
-      case_count = 0_u32
+      case_count = 0_u16
       6.times do
         orders = orders.flat_map do |order|
           BuilderBlockMove.values.compact_map do |move|

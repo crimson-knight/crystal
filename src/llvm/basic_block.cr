@@ -11,9 +11,11 @@ struct LLVM::BasicBlock
   end
 
   # Returns whether the block ends in a terminator (a return, a branch or
-  # another instruction that leaves the block).
+  # another instruction that leaves the block). An unset block, as in
+  # `LLVM::BasicBlock.null`, has none, and LLVM is not asked: it would read
+  # the null pointer.
   def terminated? : Bool
-    !LibLLVM.get_basic_block_terminator(self).null?
+    !@unwrap.null? && !LibLLVM.get_basic_block_terminator(self).null?
   end
 
   def delete

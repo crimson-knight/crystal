@@ -64,8 +64,9 @@ module Crystal
     # `LLVM::DIBuilder` puts it into a block while this builder is elsewhere.
     def position_at_end(block : LLVM::BasicBlock) : Bool
       @builder.position_at_end block
-      # The first type-table function restores an unset insertion point.
-      @end = !block.to_unsafe.null? && block.terminated?
+      # The first type-table function restores an unset insertion point, which
+      # is open.
+      @end = block.terminated?
     end
 
     def insert_block
