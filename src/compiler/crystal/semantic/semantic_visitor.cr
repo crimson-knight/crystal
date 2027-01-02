@@ -87,6 +87,9 @@ abstract class Crystal::SemanticVisitor < Crystal::Visitor
 
     node.expanded = expanded
     node.bind_to(expanded)
+    if sources = @program.wasm_gc_sources
+      sources.finish(node, @program)
+    end
     false
   end
 

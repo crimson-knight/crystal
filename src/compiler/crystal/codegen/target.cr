@@ -72,6 +72,11 @@ class Crystal::Codegen::Target
     end
   end
 
+  # Selects the managed WebAssembly backend independently of WASI.
+  def wasm_gc? : Bool
+    @architecture == "wasm32" && @environment == "gc"
+  end
+
   def environment_parts
     @environment.split('-')
   end

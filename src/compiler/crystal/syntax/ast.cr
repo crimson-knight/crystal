@@ -1962,6 +1962,9 @@ module Crystal
     property obj : ASTNode
     property name : String
 
+    # Set only on the finalizer registration test synthesized by new.
+    flag_property? finalizer_registration, 0
+
     def initialize(@obj, @name)
     end
 
@@ -1970,7 +1973,9 @@ module Crystal
     end
 
     def clone_without_location
-      RespondsTo.new(@obj.clone, @name)
+      copy = RespondsTo.new(@obj.clone, @name)
+      copy.finalizer_registration = finalizer_registration?
+      copy
     end
 
     def_equals_and_hash @obj, @name
