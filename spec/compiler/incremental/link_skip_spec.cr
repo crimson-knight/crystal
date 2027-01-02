@@ -1,6 +1,10 @@
 require "../../spec_helper"
 require "digest/sha256"
 
+# The standard library of this checkout, wherever the spec is started from. The
+# examples that start the built compiler hand it this as CRYSTAL_PATH.
+private CHECKOUT_LIBRARY = File.expand_path("../../../src", __DIR__)
+
 # A program without the prelude, so that each build takes a fraction of a
 # second: it prints `Helper.value`, which is 111 when run without arguments.
 private PROGRAM_SOURCE = <<-CRYSTAL
@@ -413,7 +417,7 @@ describe "Compiler with --incremental: skipping the linker" do
             File.open(real) do |parent|
               expect_raises(IO::Error) { parent.flock_shared(blocking: false) }
             end
-            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache, "CC" => linker}, error: errors)
+            process = Process.new(compiler, args, env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_PATH" => CHECKOUT_LIBRARY, "CC" => linker}, error: errors)
             begin
               deadline = Time.instant + 60.seconds
               until writer_holds_stripe?(stripe) || process.terminated? || Time.instant > deadline
@@ -969,7 +973,8 @@ end
 private def link_in_object_stage(program : String, output : String, cache : String) : Process::Result
   compiler = ENV.fetch("CRYSTAL_SPEC_COMPILER_BIN") { File.expand_path(".build/crystal") }
   Process.capture_result(compiler, "build", program, "--prelude=empty", "--no-debug", "--no-cache",
-    "--threads", "2", "--stats", "--no-color", "-o", output, env: {"CRYSTAL_CACHE_DIR" => cache})
+    "--threads", "2", "--stats", "--no-color", "-o", output,
+    env: {"CRYSTAL_CACHE_DIR" => cache, "CRYSTAL_PATH" => CHECKOUT_LIBRARY})
 end
 
 describe "#link_object_files" do
