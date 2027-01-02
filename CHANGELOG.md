@@ -8,6 +8,11 @@
   Use `-Dsyntax_location_class` to select the class before compilation and
   [avoid repeating early macros](doc/regex_mica.md#syntax-tools).
 
+- **A compiler built with LLVM 18 or earlier keeps method bodies with full
+  debug info** (#571). With `--debug`, such a compiler could leave a method
+  without its body and stop with "Broken module found". The fault came after
+  incremental-12. Our release binaries use LLVM 21 and never had it.
+
 - **`@[Bounds]` states a method's accepted inputs once.** The new built-in
   annotation goes directly above a `def` and names ordinary typed parameters
   (and `returns`): a range for a number, a String's characters, an Array's
