@@ -294,16 +294,22 @@ class Dir
   # intermediate directories. The linux-style permission mode can be specified,
   # with a default of 777 (0o777).
   #
-  # Does nothing if a directory already exists.
+  # Accepts directories created by another process during this call.
+  # Raises `File::AlreadyExistsError` if a file occupies a required directory.
   def self.mkdir_p(path : Path | String, mode : Int32 = 0o777) : Nil
     return if Dir.exists?(path)
 
     path = Path.new path
 
-    path.each_parent do |parent|
-      mkdir(parent, mode) unless Dir.exists?(parent)
-    end
-    mkdir(path, mode) unless Dir.exists?(path)
+    path.each_parent { |parent| mkdir_p_component(parent, mode) }
+    mkdir_p_component(path, mode)
+  end
+
+  private def self.mkdir_p_component(path : Path, mode : Int32) : Nil
+    mkdir(path, mode) unless exists?(path)
+  rescue ex : File::AlreadyExistsError
+    # Another creator may have won the race after the first check.
+    raise ex unless exists?(path)
   end
 
   # Removes the directory at *path*. Raises `File::Error` on failure.

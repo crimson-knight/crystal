@@ -2,6 +2,15 @@
 
 ## crystal-alpha (crimson-knight fork), unreleased
 
+- **Concurrent first builds can share a template helper** (#764). Each
+  compiler links its own file and renames it to `macro_run` when complete.
+  `Dir.mkdir_p` accepts a directory another process just created and still
+  reports a file blocking the path.
+
+  Builds now exit with status 1 and name the requested folder when
+  `CRYSTAL_CACHE_DIR` is empty or unusable. Set it to a writable directory
+  or unset it to use automatic cache discovery.
+
 - **Ameba builds from its published sources** (#539). A tool that reopens
   `Crystal::Location` as a class gets PCRE2 unless it selects an engine
   explicitly. Ordinary programs keep the eight-byte struct and Mica.
