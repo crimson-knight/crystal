@@ -15,7 +15,7 @@ module Crystal
       @file_watcher : FileWatcher
       @running_process : Process?
       @color : Bool
-      @interrupted : Bool = false
+      @stop = Channel(Nil).new
 
       def initialize(
         @compiler : Compiler,
@@ -30,69 +30,97 @@ module Crystal
       )
       end
 
+      # Compiles and observes the active inputs until interrupted. The owner
+      # reaps the running child, closes its watches and reports the stop once.
       def run : Nil
+        entries = @sources.map(&.filename).to_set
         setup_signal_handler
-
+        step = Transitions::Step::Start
+        inputs = nil
+        listening = false
+        changes = [] of String
         loop do
-          break if @interrupted
-          clear_terminal if @clear_screen
-          compile_and_watch
+          step = Transitions.advance(step, @stop.closed?, !inputs.nil?, listening, @run_mode, !changes.empty?)
+          case step
+          when .compile?
+            inputs = compile_files
+          when .register?
+            # If the first build failed, its entry points are the only
+            # known inputs. Later failures retain the last complete set.
+            paths = inputs || entries
+            paths.concat(entries) if inputs
+            raise IO::Error.new("no files to watch") if paths.empty?
+            @file_watcher.watch(paths)
+            listening = true
+            subscribed(paths.size.to_u32) if inputs && !@stop.closed?
+          when .launch?
+            spawn_run
+          when .wait?
+            waiting
+            changes = @file_watcher.wait_for_changes(@debounce, @stop)
+          when .changed?
+            kill_running_process if @run_mode
+            notify_changes(changes) unless @stop.closed?
+          when .stop?
+            break
+          end
         end
+      rescue ex : IO::Error | ArgumentError
+        raise Crystal::Error.new("Watch failed: #{ex.message}")
       ensure
-        cleanup
+        begin
+          kill_running_process if @run_mode
+        ensure
+          @file_watcher.close
+          interrupted if @stop.closed?
+        end
       end
 
-      private def compile_and_watch
+      protected def compile_files : Set(String)?
+        clear_terminal if @clear_screen
         source_file = @sources.first?.try(&.filename) || "unknown"
         print_status "Compiling #{Crystal.relative_filename(source_file)}..."
 
-        # Re-read source files from disk (content may have changed)
         fresh_sources = @sources.map do |source|
           Compiler::Source.new(source.filename, File.read(source.filename))
         end
-
-        begin
-          result = @compiler.compile(fresh_sources, @output_filename)
-
-          # Extract watched files from program.requires
-          watched_files = result.program.requires.dup
-          @file_watcher.watch(watched_files)
-
-          print_success "Compiled successfully (watching #{watched_files.size} files)"
-
-          if @run_mode
-            kill_running_process
-            spawn_run
-          end
-        rescue ex : Crystal::CodeError
-          ex.color = @color
-          STDERR.puts ex
-          print_error "Compilation failed (watching for changes...)"
-        rescue ex : Crystal::Error
-          STDERR.puts ex.message
-          print_error "Compilation failed (watching for changes...)"
-        rescue ex : IO::Error
-          STDERR.puts ex.message
-          print_error "File read error (watching for changes...)"
-        end
-
-        return if @interrupted
-
-        print_status "Watching for changes..."
-        changed = @file_watcher.wait_for_changes(@debounce)
-
-        return if @interrupted
-
-        unless changed.empty?
-          kill_running_process if @run_mode
-          changed.each do |path|
-            print_status "Changed: #{Crystal.relative_filename(path)}"
-          end
-          puts
-        end
+        result = @compiler.compile(fresh_sources, @output_filename)
+        result.program.requires.dup
+      rescue ex : Crystal::CodeError
+        ex.color = @color
+        STDERR.puts ex
+        print_error "Compilation failed (watching for changes...)"
+        nil
+      rescue ex : Crystal::Error
+        STDERR.puts ex.message
+        print_error "Compilation failed (watching for changes...)"
+        nil
+      rescue ex : IO::Error
+        STDERR.puts ex.message
+        print_error "File read error (watching for changes...)"
+        nil
       end
 
-      private def spawn_run : Nil
+      protected def subscribed(count : UInt32) : Nil
+        print_success "Compiled successfully (watching #{count} files)"
+      end
+
+      protected def waiting : Nil
+        print_status "Watching for changes..."
+      end
+
+      protected def notify_changes(paths : Array(String)) : Nil
+        paths.each do |path|
+          print_status "Changed: #{Crystal.relative_filename(path)}"
+        end
+        STDOUT.puts
+      end
+
+      protected def interrupted : Nil
+        STDERR.puts "\n[watch] Interrupted, shutting down..."
+      end
+
+      protected def spawn_run : Nil
         executable = @output_filename
 
         if wasm_target?
@@ -114,7 +142,7 @@ module Crystal
         else
           print_status "Running: #{executable}"
           @running_process = Process.new(
-            executable,
+            File.expand_path(executable),
             args: @run_args,
             input: Process::Redirect::Inherit,
             output: Process::Redirect::Inherit,
@@ -123,37 +151,24 @@ module Crystal
         end
       end
 
-      private def kill_running_process : Nil
-        if process = @running_process
-          @running_process = nil
-          begin
-            # Try graceful termination first
-            process.signal(Signal::TERM)
-
-            # Wait up to 2 seconds for graceful shutdown
-            terminated = false
-            20.times do
-              if process.terminated?
-                terminated = true
-                break
-              end
+      protected def kill_running_process : Nil
+        process = @running_process
+        return unless process
+        @running_process = nil
+        begin
+          unless process.terminated?
+            process.terminate
+            20_u8.times do
+              break if process.terminated?
               sleep 100.milliseconds
             end
-
-            # Force kill if still running
-            unless terminated
-              process.signal(Signal::KILL)
-              process.wait
-            end
-          rescue ex
-            # Process already exited, ignore
+            process.terminate(graceful: false) unless process.terminated?
           end
+        rescue ex : RuntimeError
+          # The child can finish between checking its status and signaling it.
+          raise ex unless ex.os_error == Errno::ESRCH
         end
-      end
-
-      private def cleanup
-        kill_running_process
-        @file_watcher.close
+        process.wait
       end
 
       private def wasm_target? : Bool
@@ -168,26 +183,17 @@ module Crystal
         Process.find_executable("wasmtime")
       end
 
-      private def clear_terminal
-        print "\e[2J\e[H"
+      private def clear_terminal : Nil
+        STDOUT.print "\e[2J\e[H"
       end
 
-      private def setup_signal_handler
+      protected def setup_signal_handler : Nil
         {% unless flag?(:wasm32) %}
-          watcher = self
-          Signal::INT.trap do
-            watcher.handle_interrupt
-          end
+          # The handler runs in a separate fiber. Only the watch loop owns
+          # the queue, the running child and the shutdown notice.
+          stop = @stop
+          Signal::INT.trap { stop.close }
         {% end %}
-      end
-
-      # Called from signal handler -- must be safe for signal context.
-      # Sets a flag and lets the main loop exit gracefully.
-      protected def handle_interrupt
-        @interrupted = true
-        STDERR.puts "\n[watch] Interrupted, shutting down..."
-        cleanup
-        exit 0
       end
 
       private def print_status(message : String)
